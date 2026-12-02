@@ -489,19 +489,20 @@ const rexStatus = (runner, env, session, block) => rexBlock(runner, env, session
 
 export function rexMux({ runner, env, clock }) {
   const rex = (args) => runner(rexBin(env), args);
-  const at = (state) => ["-s", state.ids.session, "-b", state.ids.pane];
+  const sessionOf = (state) => state.ids.session || state.ids.pane;
+  const at = (state) => ["-s", sessionOf(state), "-b", state.ids.pane];
   const screen = (state) => {
-    const text = rexScreen(runner, env, state.ids.session, state.ids.pane);
+    const text = rexScreen(runner, env, sessionOf(state), state.ids.pane);
     return text === null ? null : screenText(text);
   };
   // The shell a Workrex tab types the harness into outlives it, so the harness has exited once that shell is back in the foreground.
   const gone = (state) => {
-    const process = rexBlock(runner, env, state.ids.session, state.ids.pane, "process");
+    const process = rexBlock(runner, env, sessionOf(state), state.ids.pane, "process");
     return !process || process.last_exit !== null || (state.ids.shell && process.child?.pid !== undefined && process.foreground?.pid === process.child.pid);
   };
   // A done or idle record from an earlier turn stays until the harness reports again, so only one newer than the turn counts.
   const status = (state, turnAt) => {
-    const record = rexStatus(runner, env, state.ids.session, state.ids.pane);
+    const record = rexStatus(runner, env, sessionOf(state), state.ids.pane);
     if (!record) return null;
     if (record.state === "blocked" || record.state === "working") return record.state;
     return Date.parse(record.updated_at) >= turnAt ? record.state : null;
@@ -512,12 +513,13 @@ export function rexMux({ runner, env, clock }) {
     if (r.status !== 0) throw new Error(`rex send-key failed: ${failure(r)}`);
   };
   const openTab = (state, cwd, argv) => {
-    const session = env.REX_SESSION;
-    const r = rex(["window", "new", "-s", session, state.name, "-c", cwd, "--focus=false", "--json", "--", ...argv]);
+    const target = env.REX_SESSION || env.REX_BLOCK;
+    const r = rex(["window", "new", "-s", target, state.name, "-c", cwd, "--focus=false", "--json", "--", ...argv]);
     let opened = null;
     try { opened = JSON.parse(r.stdout); } catch {}
     if (r.status !== 0 || !opened?.block_ids?.[0]) throw new Error(`rex window new failed: ${failure(r)}`);
-    return { session, window: opened.window_id, pane: opened.block_ids[0] };
+    const pane = opened.block_ids[0];
+    return { session: env.REX_SESSION || pane, window: opened.window_id, pane };
   };
   const live = (session, block) => rexBlock(runner, env, session, block, "process")?.last_exit === null;
   // The layout file of a launcher's pane holds how many times each of its seats' panes was halved.
@@ -546,19 +548,18 @@ export function rexMux({ runner, env, clock }) {
   // A seat that works in its launcher's directory opens as a pane in the launcher's tab, so one task's agents stay grouped.
   // A worker with a worktree of its own is a task of its own and gets a tab. The first seat takes half of the launcher's pane. Each later one halves the largest live seat, down then right in turn, which tiles the seats as a grid.
   const openPane = (state, cwd, argv) => {
-    const session = env.REX_SESSION;
     return withLayout(env.REX_BLOCK, (halved) => {
-      for (const block of Object.keys(halved)) if (!live(session, block)) delete halved[block];
+      for (const block of Object.keys(halved)) if (!live(env.REX_SESSION || block, block)) delete halved[block];
       const [anchor, depth] = Object.entries(halved).sort((a, b) => a[1] - b[1])[0] ?? [env.REX_BLOCK, null];
       const split = depth === null || depth % 2 ? "right" : "below";
-      const r = rex(["split", "-s", session, "-b", anchor, "--split", split, "--label", state.name, "-c", cwd, "--focus=false", "--json", "--", ...argv]);
+      const r = rex(["split", "-s", env.REX_SESSION || anchor, "-b", anchor, "--split", split, "--label", state.name, "-c", cwd, "--focus=false", "--json", "--", ...argv]);
       let opened = null;
       try { opened = JSON.parse(r.stdout); } catch {}
       if (r.status !== 0 || !opened?.block_ids?.[0]) throw new Error(`rex split failed: ${failure(r)}`);
       const pane = opened.block_ids[0];
       if (depth !== null) halved[anchor] = depth + 1;
       halved[pane] = depth === null ? 0 : depth + 1;
-      return { session, pane, split: true };
+      return { session: env.REX_SESSION || pane, pane, split: true };
     });
   };
   const openWorkrex = (state, cwd, argv) => {
@@ -574,14 +575,15 @@ export function rexMux({ runner, env, clock }) {
     if (r.status !== 0) throw new Error(`workrex add failed: ${failure(r)}`);
     const reported = () => (existsSync(marker) ? readFileSync(marker, "utf8").split("\n") : []);
     for (let i = 0; i < 120 && reported().length < 4; i++) clock.sleep(250);
-    const [session, pane, root] = reported();
-    if (!root) throw new Error(`workrex add opened ${handle}, but no pane started the agent; the Workrex panes need one with command: <agent>, and Workrex's sandbox is not supported`);
+    const [reportedSession, pane, root] = reported();
+    if (!root || !pane) throw new Error(`workrex add opened ${handle}, but no pane started the agent; the Workrex panes need one with command: <agent>, and Workrex's sandbox is not supported`);
     Object.assign(state.worktree, { path: root, cwd: resolve(root, sub) });
     state.cwd = state.worktree.cwd;
-    const inspected = rex(["block", "inspect", "-s", session, pane, "--json"]);
+    const target = reportedSession || pane;
+    const inspected = rex(["block", "inspect", "-s", target, pane, "--json"]);
     let window = null;
     try { window = JSON.parse(inspected.stdout).block.window_id; } catch {}
-    return { session, window, pane, shell: true };
+    return { session: target, window, pane, shell: true };
   };
   return {
     id: "rex",
@@ -611,22 +613,22 @@ export function rexMux({ runner, env, clock }) {
     wait: (state, timeoutMs) => settle(state, { fresh: turnPending(state, clock.now()), timeoutMs, turnAt: state.turnAt }),
     keys(state, keys, timeoutMs) {
       press(state, keys.map((k) => (k.length === 1 ? k : REX_KEYS[k.toLowerCase()] ?? k.toLowerCase())));
-      for (let i = 0; i < 20 && rexStatus(runner, env, state.ids.session, state.ids.pane)?.state === "blocked"; i++) clock.sleep(250);
+      for (let i = 0; i < 20 && rexStatus(runner, env, sessionOf(state), state.ids.pane)?.state === "blocked"; i++) clock.sleep(250);
       return settle(state, { fresh: Boolean(state.awaitTurn), timeoutMs });
     },
     alive: (state) => !gone(state),
     peek(state) {
-      const text = rexScreen(runner, env, state.ids.session, state.ids.pane);
+      const text = rexScreen(runner, env, sessionOf(state), state.ids.pane);
       return text === null ? "(unreadable: rex format failed)" : screenText(text);
     },
     close(state) {
       if (state.ids?.split) {
-        const closed = rex(["block", "close", "-s", state.ids.session, state.ids.pane]).status === 0 || gone(state);
+        const closed = rex(["block", "close", "-s", sessionOf(state), state.ids.pane]).status === 0 || gone(state);
         if (closed && state.parent?.pane) withLayout(state.parent.pane, (halved) => { delete halved[state.ids.pane]; });
         return closed;
       }
       if (!state.ids?.window) return true;
-      return rex(["window", "close", "-s", state.ids.session, state.ids.window]).status === 0 || gone(state);
+      return rex(["window", "close", "-s", sessionOf(state), state.ids.window]).status === 0 || gone(state);
     },
   };
 }
@@ -685,22 +687,23 @@ const muxes = {
     },
   },
   rex: {
-    detect: (env) => Boolean(env.REX_SESSION && env.REX_BLOCK),
+    detect: (env) => Boolean(env.REX_BLOCK),
     // Rex is the terminal app, so its variables reach any herdr, tuios, or tmux started inside it, and that one is the nearer multiplexer.
     outermost: true,
     paneEnv: "REX_BLOCK",
     paneId: /^block:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
     sessionEnv: "REX_SESSION",
-    server: (env) => env.REX_SERVER ?? env.REX_SESSION,
+    server: (env) => env.REX_SERVER ?? env.REX_SESSION ?? (env.REX_BLOCK ? "rex" : undefined),
     backend: rexMux,
     blocked(deps, parent) {
-      const record = rexStatus(deps.runner, deps.env, parent.session, parent.pane);
+      const session = parent.session || parent.pane;
+      const record = rexStatus(deps.runner, deps.env, session, parent.pane);
       if (record) return record.state === "blocked";
       if (!classifierEnabled(deps.env)) return false;
-      return screenBlocked(deps, rexScreen(deps.runner, deps.env, parent.session, parent.pane));
+      return screenBlocked(deps, rexScreen(deps.runner, deps.env, session, parent.pane));
     },
     typeInto({ runner, env, clock }, parent, line) {
-      const at = ["-s", parent.session, "-b", parent.pane];
+      const at = ["-s", parent.session || parent.pane, "-b", parent.pane];
       const text = runner(rexBin(env), ["send", ...at, "--", line]);
       if (text.status !== 0) return [text];
       clock.sleep(PASTE_SETTLE_MS);
@@ -729,7 +732,7 @@ const muxFor = (id, deps) => {
 function parentOf(muxId, env) {
   const { paneEnv, sessionEnv } = muxes[muxId];
   if (!env[paneEnv]) return null;
-  return { mux: muxId, pane: env[paneEnv], ...(sessionEnv ? { session: env[sessionEnv] } : {}) };
+  return { mux: muxId, pane: env[paneEnv], ...(sessionEnv && env[sessionEnv] ? { session: env[sessionEnv] } : {}) };
 }
 
 export function selfState(deps) {

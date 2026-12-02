@@ -1,8 +1,42 @@
 # Agent watchdog
 
-A background agent can stop without any notice reaching you. A subagent that ends its turn to wait on its own background child never wakes, because the child's notice goes to the top-level session. A Claude Code restart kills every subagent in flight and reports nothing. Waiting for a notice in either case waits forever. The watchdog checks each agent in flight on a timer that runs outside the Claude Code process.
+A background agent can stop without any notice reaching you. A subagent that ends its turn to wait on its own background child never wakes, because the child's notice goes to the top-level session. A Claude Code restart kills every subagent in flight and reports nothing. An external Workrex lane started with `workrex add -b` or resumed with `workrex send` emits no wake-up event back to the coordinator when it finishes. Waiting for a notice in any of these cases waits forever.
 
-Arm it for every run that leaves agents running in the background while nobody watches, such as a figure-it-out run or an autonomous run. The orchestrate playbook calls no scripts, so it judges its workers by their pushes and PR activity instead. [liveness.mjs](../scripts/liveness.mjs) keeps the run's state in one run directory, such as the folder that holds the decision trail.
+Arm a recurring watchdog timer for every unattended, multi-turn, or multi-wave run (`autonomous-run`, `autopilot-full`, `figure-it-out`, or any "don't stop" run). For external Workrex lanes, pair that recurring timer with a background `workrex wait` before ending each turn. The orchestrate playbook calls no scripts, so it judges its workers by their pushes and PR activity instead. [liveness.mjs](../scripts/liveness.mjs) keeps the run's state in one run directory, such as the folder that holds the decision trail.
+
+## Wait for Workrex lanes
+
+External Workrex lanes started with `workrex add ... -b` (local or `--remote <host>`) or resumed with `workrex send <handle> ...` emit no automatic wake-up event. Arm a background `workrex wait` before you end any turn that still has active Workrex lanes.
+
+### When to use `workrex wait`
+
+- **Active external lanes.** Arm a background `workrex wait` whenever you launched one or more Workrex lanes via `workrex add ... -b` (local or `--remote <host>`) or resumed one via `workrex send <handle> ...` and are about to end your turn while those lanes remain active.
+- **Multi-lane runs.** Pass `--any` when several lanes are in flight and any single completion unblocks the next step, such as launching an independent review as soon as the first lane opens a PR or advancing a wave. Act on the completed lane, then re-arm `workrex wait` over the remaining active handles before ending each turn.
+- **Unattended runs.** Pair background `workrex wait` with a recurring 15 to 20 minute watchdog timer per [Arm it](#arm-it) whenever a run is unattended, multi-turn, or multi-wave (`autonomous-run`, `autopilot-full`, or any "don't stop" run). The recurring timer catches a turn that ended without re-arming `workrex wait`, and it catches non-Workrex waits such as GitHub CI checks or merge-queue runs where no Workrex lane is active.
+- **Native and pane-agent children.** Skip `workrex wait` for children launched through native `Agent` or `invoke_subagent` calls, because the runtime already notifies on completion, or through `pane-agent.mjs launch`, which already blocks in the background until verdict.
+- **Mid-turn snapshots and polling.** Run `workrex status <handles>` when you only need an immediate snapshot mid-turn. Never poll in a loop with `sleep` and `workrex status`, and never block synchronously on a long `workrex wait`.
+
+### Operational protocol
+
+Before ending any turn with active Workrex lanes, start one background shell command covering every active handle:
+
+```sh
+workrex wait <handle-1> <handle-2> --any --timeout 600
+```
+
+Adjust `--timeout` to fit the task. On Claude Code, pass `run_in_background: true`. On Antigravity, call `run_command` with `WaitMsBeforeAsync: 500` and set `NotificationTimeoutSeconds` slightly above `--timeout`, such as `630` for `--timeout 600`.
+
+After `workrex send <handle> ...`, `workrex wait` tracks only the turn that `send` started. Re-arming `workrex wait` right after `workrex send` does not return a stale `done` from the prior turn.
+
+Handle every `workrex wait` exit code explicitly:
+
+| exit | meaning | you do |
+| --- | --- | --- |
+| `0` | target status (`done`) reached | Inspect `workrex capture <handle>`, git state, and PR state. Act on the completed lane, then re-arm `workrex wait` over the remaining active handles before ending the turn. |
+| `1` | timeout | Run `workrex status` and `workrex capture <handle>` to separate active work from a silent stall. Check GitHub CI or merge-queue progress, act on anything ready, and re-arm `workrex wait`. |
+| `2` | unknown handle | Reconcile active handles with `workrex status --all`, update your handle list, and re-arm `workrex wait` for the live handles. |
+| `3` | agent exited | Run `workrex capture <handle>` and inspect git and PR state before deciding to advance, fix, or relaunch. |
+| `4` | stalled or waiting on a dialog | Run `workrex capture <handle>`. Answer a safe prompt or intervene with `workrex send <handle> ...`, then re-arm `workrex wait`. If `workrex send` refuses an open dialog with exit `3` (`agent_waiting`), send the keystroke with `rex send-key` on the block ID, or ask the user when the prompt requests ungranted authority. |
 
 ## Arm it
 
@@ -13,7 +47,8 @@ Arm it for every run that leaves agents running in the background while nobody w
    ```
 
    The task posts a tick into this thread every 20 minutes (`--every <minutes>` changes it) and keeps firing across a Claude Code restart.
-2. Outside T3 Code, arm a heartbeat at the same interval with the `loop` skill, using the printed `prompt`. It runs inside Claude Code, so it catches a subagent that waits on its own child but dies in a restart.
+2. Outside T3 Code on Claude Code, arm a heartbeat every 15 to 20 minutes with the `loop` skill, using the printed `prompt`. It runs inside Claude Code, so it catches a subagent that waits on its own child, a missed `workrex wait` re-arm, or a CI wait, but it dies in a restart.
+3. On Antigravity, arm a recurring cron every 15 to 20 minutes with `schedule` (`CronExpression: "*/15 * * * *"` or `"*/20 * * * *"`, `IsDaemon: false`, and a `Prompt` that checks `workrex status`, open PR checks, and the run checklist). Record the returned task ID so you can cancel it when the run finishes.
 
 ## Keep the registry
 
@@ -49,4 +84,8 @@ The tick lists each file as `PENDING`, launches it, and deletes the file once T3
 
 ## Disarm it
 
-When the run ends, delete the task with `delete_scheduled_task`, or stop the loop, and confirm with `list_scheduled_tasks` that it is gone. A watchdog left armed keeps waking the thread.
+When the run finishes, disarm the recurring watchdog so it stops waking the thread:
+
+- Inside T3 Code, delete the task with `delete_scheduled_task` and confirm with `list_scheduled_tasks` that it is gone.
+- On Claude Code outside T3 Code, stop the `/loop` schedule.
+- On Antigravity, cancel the recurring `schedule` task with `manage_task` (`Action: "kill"` on its task ID from `Action: "list"`).

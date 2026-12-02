@@ -9,18 +9,19 @@ The Antigravity CLI (`agy`) loads the native pstack plugin manifest, the skills,
 | Read a file | `read_file` |
 | Create a file | `write_file` |
 | Edit a file | `edit_file` |
-| Run a shell command | `run_command` (and `manage_task` to inspect, send input to, or kill background tasks) |
+| Run a shell command (or a background shell command with `run_in_background: true`) | `run_command` (pass `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds` for background waits; use `manage_task` to inspect, send input to, or kill background tasks) |
 | Search file contents / find files | Run `rg` to search file contents and `rg --files` or `fd` to find files via `run_command` |
 | Fetch a URL / search the web | `search_web` or `curl` via `run_command` |
 | Invoke a skill (the `Skill` tool, `/command`) | Use `read_file` on the path in the `<skills>` catalog. Read `poteto-mode/SKILL.md` in full: the native loader includes only the first 24,000 bytes of a skill body. |
 | Dispatch a subagent (the `Agent`/`Task` tool) | `invoke_subagent` with `TypeName`, `Role`, `Prompt`, `Model`, and `Workspace` |
 | Dispatch N parallel subagents in one turn | N `invoke_subagent` calls in one response |
-| Wait for a subagent result | End the turn (call no more tools). Antigravity resumes the session automatically when a subagent sends a message or finishes. |
+| Wait for a native subagent result | End the turn (call no more tools). Antigravity resumes the session automatically when an `invoke_subagent` child sends a message or finishes. |
+| Wait for external Workrex lanes (`workrex add -b` or `workrex send`) | Before ending the turn, start `workrex wait <handles...> --any --timeout 600` via `run_command` with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds` set above `--timeout`. Pair with a recurring `schedule` cron on unattended runs per [Wait for Workrex lanes](watchdog.md#wait-for-workrex-lanes). |
 | Continue or steer a subagent (`SendMessage`) | `send_message` with `Recipient` set to the subagent's `conversationId` and `Message` |
 | List or stop subagents | `manage_subagents` with `Action: "list"`, `"kill"`, or `"kill_all"` and `ConversationIds` |
 | Track tasks (the todolist; `TaskCreate` / `TaskUpdate`, or `TodoWrite` on Claude Code) | Keep an uncommitted `todo.md` Markdown checklist in the work dir (or `.audit/<task-slug>.todo.md` when sessions share a checkout) |
 | Ask the human a fixed-choice question (`AskUserQuestion`) | `ask_question` with `questions` (`question`, `options`, `is_multi_select`) |
-| Schedule a self-paced re-invocation (`ScheduleWakeup`, the `loop` skill) | `schedule` with `DurationSeconds` (one-shot timer) or `CronExpression` (recurring schedule) and `Prompt` |
+| Schedule a self-paced re-invocation (`ScheduleWakeup`, the `loop` skill, recurring watchdog) | `schedule` with `DurationSeconds` (one-shot timer) or `CronExpression` (recurring schedule) and `Prompt`. Cancel recurring tasks with `manage_task` when the run finishes. |
 | Call an MCP tool (`mcp__<server>__<tool>`) | Call the MCP tool directly as declared in the session's tool list |
 | Search Claude Code transcripts under `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/` | Read Antigravity transcripts under `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` (or `antigravity` / `antigravity-ide` under `~/.gemini/`). Do not read Claude Code's projects directory. |
 

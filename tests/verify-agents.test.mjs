@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { brief, defaultEntries, judge, planSeat, sandbox, splitEntries } from "../plugins/pstack/skills/pstack-verify-agents/scripts/verify-agents.mjs";
+import { brief, defaultEntries, judge, planSeat, resolveUserSession, sandbox, splitEntries } from "../plugins/pstack/skills/pstack-verify-agents/scripts/verify-agents.mjs";
 
 const directories = [];
 afterEach(() => {
@@ -126,4 +126,19 @@ test("brief and judge refuse an entry cut short by a redirect, on stderr, since 
     expect(run.stdout).toBe("");
     expect(run.stderr).toContain("codex-: grammar:");
   }
+});
+
+test("resolveUserSession accepts a session ID, resolves a block ID, and falls back to REX_SESSION or rex whoami", () => {
+  const calls = [];
+  const rex = (args) => {
+    calls.push(args);
+    if (args[0] === "whoami") return { session_id: "session:from-whoami" };
+    if (args[0] === "block" && args[1] === "inspect") return { session_id: "session:from-block" };
+    return {};
+  };
+  expect(resolveUserSession("session:explicit", { env: {}, rex })).toBe("session:explicit");
+  expect(resolveUserSession("block:abc", { env: {}, rex })).toBe("session:from-block");
+  expect(resolveUserSession("", { env: { REX_SESSION: "session:from-env" }, rex })).toBe("session:from-env");
+  expect(resolveUserSession(undefined, { env: {}, rex })).toBe("session:from-whoami");
+  expect(calls).toEqual([["block", "inspect", "-s", "block:abc", "block:abc"], ["whoami"]]);
 });

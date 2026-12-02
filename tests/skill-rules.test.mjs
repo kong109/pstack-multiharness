@@ -191,6 +191,26 @@ const rules = [
     file: "no-comments/SKILL.md",
     phrase: "unless the report cites a documentation page or source file that refutes the rule",
   },
+  {
+    source: "workrex wait reactive wake-up trigger in poteto-mode",
+    file: "poteto-mode/SKILL.md",
+    phrase: "Before ending a turn with active external Workrex lanes (`workrex add -b` or `workrex send`), arm a background `workrex wait --any`",
+  },
+  {
+    source: "workrex wait and watchdog pairing in autonomous-run",
+    file: "poteto-mode/playbooks/autonomous-run.md",
+    phrase: "arm a background `workrex wait --any` before ending each turn and pair it with a 15 to 20 minute recurring watchdog",
+  },
+  {
+    source: "disarm recurring watchdog on exit in autonomous-run",
+    file: "poteto-mode/playbooks/autonomous-run.md",
+    phrase: "Stop when the predicate is met, and disarm the recurring watchdog.",
+  },
+  {
+    source: "workrex wait and watchdog pairing in autopilot-full",
+    file: "poteto-mode/playbooks/autopilot-full.md",
+    phrase: "When owners or verifiers run as external Workrex lanes (`workrex add -b` or `workrex send`), arm a background `workrex wait --any`",
+  },
 ];
 
 describe("port-local skill rules", () => {

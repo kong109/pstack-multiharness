@@ -172,11 +172,17 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
 
 export const readLog = (log) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 
+export function resolveUserSession(given, { env = process.env, rex = rexJson } = {}) {
+  if (given?.startsWith("block:")) return rex(["block", "inspect", "-s", given, given])?.session_id ?? given;
+  if (given) return given;
+  return env.REX_SESSION || rex(["whoami"])?.session_id || undefined;
+}
+
 const usage = `usage: verify-agents.mjs plan <entry>...
        verify-agents.mjs sandbox
        verify-agents.mjs brief <entry>...
        verify-agents.mjs watch --log <file> --stop <file> --panes <dir>
-       verify-agents.mjs judge --log <file> --user-session <id> <entry>...`;
+       verify-agents.mjs judge --log <file> [--user-session <id>] <entry>...`;
 
 // stderr, because a shell redirect that caused a problem also swallows stdout.
 const report = (planned, kind) => {
@@ -209,7 +215,7 @@ export function main(argv) {
     const worktrees = existsSync(join(sandboxDir, ".git")) ? git(sandboxDir, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).map((l) => l.slice("worktree ".length)) : [];
     const planned = seats();
     if (report(planned, "grammar")) return 2;
-    const verdict = judge(readLog(values.log), planned, { sandboxDir, userSession: values["user-session"], worktrees });
+    const verdict = judge(readLog(values.log), planned, { sandboxDir, userSession: resolveUserSession(values["user-session"]), worktrees });
     console.log(JSON.stringify(verdict, null, 2));
     return verdict.ok ? 0 : 1;
   }

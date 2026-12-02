@@ -68,10 +68,10 @@ For each seat, read its screen once while it works and note the model and effort
 When the coordinator is done, run:
 
 ```sh
-node verify-agents.mjs judge --log <run>/log.jsonl --user-session "$REX_SESSION" <entries>
+node verify-agents.mjs judge --log <run>/log.jsonl <entries>
 ```
 
-It matches each planned seat to a pane agent the coordinator launched with the same harness and model, and checks these:
+`judge` resolves the user's Rex session from `REX_SESSION` or `rex whoami --json`, and accepts `--user-session <id>` (a session or block ID) when run from another session. It matches each planned seat to a pane agent the coordinator launched with the same harness and model, and checks these:
 
 - `launched`. The seat ran as a pane agent. A native Claude seat counts too, because in Rex with Workrex a write seat runs on the pane route.
 - `effort`. The seat ran at the planned effort.

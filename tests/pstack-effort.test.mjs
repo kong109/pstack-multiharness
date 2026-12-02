@@ -383,6 +383,11 @@ test("warns when the sheet routes to another harness and the shell has no multip
   apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: { REX_SESSION: "session:x", REX_BLOCK: "block:y" }, log: (line) => logs.push(line) });
   expect(logs.join("\n")).toContain("wrote");
   expect(logs.join("\n")).not.toContain("run as T3 Code subagents");
+  writeFileSync(sheetPath, twoNative);
+  logs.length = 0;
+  apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: { REX_BLOCK: "block:y" }, log: (line) => logs.push(line) });
+  expect(logs.join("\n")).toContain("wrote");
+  expect(logs.join("\n")).not.toContain("run as T3 Code subagents");
   const native = "feature: opus->claude@high\n";
   writeFileSync(sheetPath, native);
   logs.length = 0;

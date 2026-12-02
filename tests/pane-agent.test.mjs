@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { isAbsolute, join } from "node:path";
 import { worker, workerKickoff } from "../plugins/pstack/skills/poteto-mode/scripts/foreign-launch.mjs";
 import {
-  askParent, briefText, close, closeFinished, detectMux, harnessArgs, launch, launchPrompt, list, main, nudgePrompt, panesRoot, peek, script, send, sh, waitFor,
+  askParent, briefText, close, closeFinished, detectMux, harnessArgs, launch, launchPrompt, list, main, nudgePrompt, panesRoot, peek, script, selfState, send, sh, waitFor,
 } from "../plugins/pstack/skills/poteto-mode/scripts/pane-agent.mjs";
 
 let root;
@@ -452,6 +452,10 @@ test("detectMux picks the running multiplexer and refuses to guess", () => {
   expect(detectMux({ ...rex, HERDR_ENV: "1" })).toBe("herdr");
   expect(detectMux({ ...rex, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
   expect(() => detectMux({ ...rex, HERDR_ENV: "1", TUIOS_ENV: "1" })).toThrow("pass --mux herdr or --mux tuios");
+  const rexBlockOnly = { REX_BLOCK: "block:y" };
+  expect(detectMux(rexBlockOnly)).toBe("rex");
+  expect(detectMux({ ...rexBlockOnly, HERDR_ENV: "1" })).toBe("herdr");
+  expect(detectMux({ ...rexBlockOnly, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
 });
 
 test("detectMux finds tmux and names every multiplexer it finds when more than one is set", () => {
@@ -1508,7 +1512,7 @@ test("rex send --keys waits for a dialog's blocked status to clear before it set
 });
 
 // Runs the --agent script with Rex's variables, with true standing in for the harness.
-function workrexRules(dir, { pane = rexChild, removeFails = false, trees = `${dir}__worktrees` } = {}) {
+function workrexRules(dir, { pane = rexChild, session = "session:s1", removeFails = false, trees = `${dir}__worktrees` } = {}) {
   const agents = [];
   return {
     agents,
@@ -1521,7 +1525,10 @@ function workrexRules(dir, { pane = rexChild, removeFails = false, trees = `${di
         agents.push({ args, opts, shell, body, tree, marker: join(runDir(), "block") });
         gitIn(opts.cwd, "worktree", "add", "-q", "-b", args[1], tree, args[args.indexOf("--base") + 1]);
         if (pane) {
-          const ran = spawnSync("sh", ["-c", body.replace(/exec .*\n$/, "exec pwd\n")], { cwd: tree, encoding: "utf8", env: { ...process.env, REX_SESSION: "session:s1", REX_BLOCK: pane } });
+          const childEnv = { ...process.env, REX_BLOCK: pane };
+          if (session) childEnv.REX_SESSION = session;
+          else delete childEnv.REX_SESSION;
+          const ran = spawnSync("sh", ["-c", body.replace(/exec .*\n$/, "exec pwd\n")], { cwd: tree, encoding: "utf8", env: childEnv });
           agents.at(-1).pwd = ran.stdout.trim();
         }
         return text("");
@@ -1718,4 +1725,82 @@ test("a done verdict names the close command, a later launch lists finished agen
   expect(list({ env: rexEnv() }).map((a) => a.name)).toEqual(["f3"]);
   expect(calls.filter((c) => c[1] === "block" && c[2] === "close").map((c) => c.at(-1))).toEqual(["block:f1", "block:f2"]);
   close("f3", {}, deps());
+});
+
+const rexNoSessionEnv = () => ({ PSTACK_PANES_DIR: join(root, "panes"), REX_BLOCK: rexSelf, REX_SERVER: "unix:///rex.sock" });
+const rexBlockBase = {
+  "rex window new": json({ window_id: "window:w1", block_ids: [rexChild], revision: 3 }),
+  "rex split": json({ anchor_id: rexSelf, block_ids: [rexChild], split_ids: ["split:p1"], revision: 3 }),
+  "rex block close": text(""),
+  [`rex block call -s ${rexChild} -b ${rexChild} process`]: json({ last_exit: null }),
+  [`rex block call -s ${rexChild} -b ${rexChild} format`]: text(JSON.stringify({ content: "codex screen\n" })),
+  "rex send": text(""),
+  "rex send-key": text(""),
+  "rex window close": text(""),
+};
+const childStatusByBlock = `rex block call -s ${rexChild} -b ${rexChild} program_status`;
+
+test("rex without REX_SESSION opens panes, sends, and closes using block IDs for -s", () => {
+  const { runner, calls } = scripted({
+    ...rexBlockBase,
+    [childStatusByBlock]: [json({ records: [] }), json(rexRecord("working", 1)), () => { write("result.md", "rex25 result\n"); return json(rexRecord("done", 4000)); }],
+  });
+  const out = launch(options(), { runner, env: rexNoSessionEnv(), clock: fakeClock() });
+  expect(out).toMatchObject({ verdict: "done", result: "rex25 result\n", mux: "rex" });
+  expect(calls[0].slice(0, 14)).toEqual(["rex", "split", "-s", rexSelf, "-b", rexSelf, "--split", "right", "--label", "arena-a", "-c", root, "--focus=false", "--json"]);
+  const addressed = calls.filter((c) => c[0] === "rex" && c.includes("-b") && c[1] !== "split").map((c) => c.slice(c.indexOf("-s"), c.indexOf("-b") + 2).join(" "));
+  expect(new Set(addressed)).toEqual(new Set([`-s ${rexChild} -b ${rexChild}`]));
+  close("arena-a", {}, { runner, env: rexNoSessionEnv() });
+  expect(calls.at(-1)).toEqual(["rex", "block", "close", "-s", rexChild, rexChild]);
+});
+
+test("rex without REX_SESSION opens and closes tabs via REX_BLOCK and child block ID", () => {
+  const { runner, calls } = scripted({ ...rexBlockBase, [childStatusByBlock]: json({ records: [] }) });
+  launch(options({ wait: false }), { runner, env: { ...rexNoSessionEnv(), PSTACK_REX_PLACEMENT: "tab" }, clock: fakeClock() });
+  expect(calls[0].slice(0, 6)).toEqual(["rex", "window", "new", "-s", rexSelf, "arena-a"]);
+  close("arena-a", {}, { runner, env: rexNoSessionEnv() });
+  expect(calls.at(-1)).toEqual(["rex", "window", "close", "-s", rexChild, "window:w1"]);
+});
+
+test("rex workrex launch without REX_SESSION inspects and closes the tab using the child block ID", () => {
+  const dir = repo();
+  const { rules } = workrexRules(dir, { session: null });
+  const { runner, calls } = scripted({
+    ...rexBlockBase,
+    ...rules,
+    [childStatusByBlock]: [json({ records: [] }), () => { write("result.md", "workrex25\n"); return json(rexRecord("done", 4000)); }],
+  });
+  const out = launch(options({ access: "write", cwd: dir }), { runner, env: rexNoSessionEnv(), clock: fakeClock() });
+  const tree = `${dir}__worktrees/pstack-arena-a`;
+  expect(out).toMatchObject({ verdict: "done", result: "workrex25\n", worktree: tree, route: "workrex" });
+  expect(readFileSync(join(runDir(), "block"), "utf8")).toBe(`\n${rexChild}\n${tree}\n`);
+  expect(calls.find((c) => c[1] === "block" && c[2] === "inspect")).toEqual(["rex", "block", "inspect", "-s", rexChild, rexChild, "--json"]);
+  expect(close("arena-a", {}, { runner, env: rexNoSessionEnv() }).worktree).toEqual({ path: tree, removed: true, branch: null });
+  expect(calls.find((c) => c[1] === "window" && c[2] === "close")).toEqual(["rex", "window", "close", "-s", rexChild, "window:w9"]);
+});
+
+test("rex ask-parent and selfState work without REX_SESSION", () => {
+  const parentStatusByBlock = `rex block call -s ${rexSelf} -b ${rexSelf} program_status`;
+  const { runner, calls } = scripted({
+    ...rexBlockBase,
+    [childStatusByBlock]: [json(rexRecord("working", 1)), () => { write("question.md", "Proceed?\n"); return json(rexRecord("done", 1e9)); }],
+    [parentStatusByBlock]: json({ records: [{ state: "idle", app: "agy", updated_at: "1970-01-01T00:00:00Z" }] }),
+  });
+  const asked = launch(options(), { runner, env: rexNoSessionEnv(), clock: fakeClock() });
+  expect(asked.verdict).toBe("question");
+  const saved = JSON.parse(readFileSync(join(runDir(), "state.json"), "utf8"));
+  expect(saved.parent).toEqual({ mux: "rex", pane: rexSelf });
+  expect(askParent(runDir(), { runner, env: {}, clock: fakeClock() }).sent).toBe(true);
+  const typed = calls.filter((c) => c.includes(rexSelf) && (c[1] === "send" || c[1] === "send-key"));
+  expect(typed).toEqual([
+    ["rex", "send", "-s", rexSelf, "-b", rexSelf, "--", questionLine(asked.questionId)],
+    ["rex", "send-key", "-s", rexSelf, "-b", rexSelf, "enter"],
+  ]);
+  expect(selfState({ runner, env: { PSTACK_PANES_DIR: join(root, "panes"), REX_BLOCK: rexChild, REX_SERVER: "unix:///rex.sock" } })?.name).toBe("arena-a");
+  close("arena-a", {}, { runner, env: rexNoSessionEnv() });
+
+  const minimalEnv = { PSTACK_PANES_DIR: join(root, "panes"), REX_BLOCK: rexSelf };
+  launch(options({ name: "minimal", wait: false }), { runner, env: minimalEnv, clock: fakeClock() });
+  expect(selfState({ runner, env: { PSTACK_PANES_DIR: join(root, "panes"), REX_BLOCK: rexChild } })?.name).toBe("minimal");
+  close("minimal", {}, { runner, env: minimalEnv });
 });

@@ -2,6 +2,13 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. The Cursor-to-Claude rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 0.9.156 - Support Rex preview.25 without REX_SESSION and codify workrex wait watchdog protocol
+
+Fixes Rex detection and session targeting on Rex `0.1.0-preview.25+` (which no longer exports `REX_SESSION`), and documents `workrex wait` paired with a recurring watchdog timer as the standard wake-up protocol for external Workrex lanes.
+
+- **Rex `0.1.0-preview.25+` without `REX_SESSION`.** `pane-agent.mjs` now detects Rex from `REX_BLOCK` alone, falls back to `REX_BLOCK` and child block IDs for `-s` targeting across `openTab`, `openPane`, `openWorkrex`, `askParent`, and `close` when `REX_SESSION` is unset, and falls back in `muxes.rex.server` so `selfState` works without `REX_SESSION` or `REX_SERVER`. `pstack-verify-agents` (`verify-agents.mjs` and `SKILL.md`) resolves the user's Rex session automatically from `REX_SESSION`, `rex block inspect`, or `rex whoami --json`. Updated `foreign-harness.md` and `setup-pstack/SKILL.md` to reference `REX_BLOCK`, with unit test coverage in `tests/pane-agent.test.mjs`, `tests/pstack-effort.test.mjs`, and `tests/verify-agents.test.mjs`.
+- **`workrex wait` and recurring watchdog workflow docs.** Added the canonical `workrex wait` conditions, operational protocol, exit-code table (`0` through `4`), `workrex send` turn-tracking behavior, and multi-runtime watchdog arm and disarm steps (T3 Code, Claude Code, and Antigravity) to `poteto-mode/references/watchdog.md`. Added concise pointers in `poteto-mode/SKILL.md`, `references/foreign-harness.md`, `references/agy-tools.md`, `playbooks/autonomous-run.md`, and `playbooks/autopilot-full.md`, declared the `autonomous-run.md` fork in `tools/forks.json`, and pinned the rules in `tests/skill-rules.test.mjs`.
+
 ## 0.9.155 - Add align-intent, brutal-audit, and brutal-plan fork skills and docs
 
 Bundles `align-intent` into pstack alongside two new fork-specific Rex/Workrex audit-and-planning workflow skills (`brutal-audit` and `brutal-plan`), and documents all three in `README.md` and `docs/reference.md`.

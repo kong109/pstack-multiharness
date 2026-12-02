@@ -45,6 +45,9 @@ if (scenario === 'graphql-refused' && args[0] === 'api' && args[1] === 'graphql'
   value = { data: { repository: { pullRequest: { headRefOid: 'head', baseRef: { target: { oid: 'base' } }, mergeable: 'MERGEABLE', mergeStateStatus: scenario === 'no-ci-blocked' ? 'BLOCKED' : 'CLEAN', reviewDecision: noCi ? null : 'APPROVED', headRefName: 'feature', baseRefName: 'main', state: 'OPEN', mergedAt: null, isDraft: false } } } };
 } else if (args[0] === 'pr' && args[1] === 'checks') {
   if (scenario === 'no-ci-unauthorized') fail('HTTP 401: Bad credentials (https://api.github.com/graphql)');
+  if (scenario === 'no-ci-empty-json') { console.log('[]'); process.exit(0); }
+  // Hint block before the error, as newer gh prints; must still read as no checks.
+  if (scenario === 'no-ci-hint') fail("A new release of gh is available\\ngh: no checks reported on the 'feature' branch");
   if (noCi) fail("no checks reported on the 'feature' branch");
   value = [scenario === 'pending' ? { name: 'ci', state: 'IN_PROGRESS', bucket: 'pending', description: '', link: '', workflow: '' } : { name: 'ci', state: 'SUCCESS', bucket: 'pass', description: '', link: '', workflow: '' }];
 } else if (args.some(a => a.includes('query PrCheckRollup'))) {
@@ -165,9 +168,15 @@ const verdicts = (stdout: string): unknown[] =>
 
 // The no-ci fixtures replay what gh returned for a mergeable PR in a repository
 // with no checks configured: `gh pr checks` exits 1 with "no checks reported"
-// and the head commit's statusCheckRollup is null.
+// and the head commit's statusCheckRollup is null. Empty JSON [] and a hint
+// block before the error must also exit, not retry ChecksUnavailable (#6).
 it("reports a first sighting of no checks on a status-only pass", () => {
-  for (const scenario of ["no-ci", "no-ci-idle-app"]) {
+  for (const scenario of [
+    "no-ci",
+    "no-ci-idle-app",
+    "no-ci-empty-json",
+    "no-ci-hint",
+  ]) {
     const result = run(scenario, ["--status-only", "--max-query-errors", "1"]);
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout.trim())).toMatchObject({

@@ -418,6 +418,11 @@ describe("a PR with no checks configured", () => {
     rollupPages: [{ kind: "no-rollup" }],
     commitRollups: [{ oid: "head", state: null }],
   } as const;
+  const emptyCheckList = {
+    fastPath: { kind: "checks" as const, checks: [] },
+    rollupPages: [{ kind: "no-rollup" as const }],
+    commitRollups: [{ oid: "head", state: null }],
+  } as const;
   const read = (
     overrides: Parameters<typeof fakeReader>[0] = {},
     confirmNoChecks = () => true
@@ -446,6 +451,55 @@ describe("a PR with no checks configured", () => {
     expect(classifyPr(snapshot)).toMatchObject({
       kind: "ready",
       pr: { proof: { ci: { kind: "ci-none" } } },
+    });
+  });
+
+  // Issue #6: an empty check list used to throw retryable ChecksUnavailable, so
+  // --status-only never exited and a CLEAN no-CI PR never reached READY.
+  it("exits status-only on an empty check list instead of retrying ChecksUnavailable", async () => {
+    const clock = ticking();
+    const emitted: ProgressVerdict[] = [];
+    const verdict = await runSimple({
+      dependencies: dependencies(
+        fakeReader({
+          ...emptyCheckList,
+          facts: { reviewDecision: null, mergeStateStatus: "CLEAN" },
+        }),
+        clock,
+        emitted
+      ),
+      contexts: [context(30)],
+      mode: "single",
+      statusOnly: true,
+      options: { ...options, maxQueryErrors: 1 },
+    });
+    expect(emitted).toEqual([]);
+    expect(clock.now()).toBe(0);
+    expect(verdict).toMatchObject({
+      kind: "STATUS",
+      exitCode: 0,
+      terminal: true,
+      rows: [{ kind: "open", ci: { kind: "ci-unreported" } }],
+    });
+  });
+
+  it("reaches READY for a CLEAN PR whose fast path returned an empty check list", async () => {
+    const clock = ticking();
+    const emitted: ProgressVerdict[] = [];
+    const verdict = await run(
+      fakeReader({
+        ...emptyCheckList,
+        facts: { reviewDecision: null, mergeStateStatus: "CLEAN" },
+      }),
+      clock,
+      emitted
+    );
+    expect(kinds(emitted)).toEqual(sixPolls("WAITING:checks-unreported"));
+    expect(clock.now()).toBe(60);
+    expect(verdict).toMatchObject({
+      kind: "READY",
+      exitCode: 0,
+      scope: { pr: { proof: { ci: { kind: "ci-none" } } } },
     });
   });
 

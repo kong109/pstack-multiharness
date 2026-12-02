@@ -9,6 +9,7 @@ import {
   parsePullRequest,
   parseReviewThreadPage,
   PR_FACTS_QUERY,
+  reportsNoChecks,
   resolveChecks,
   resolveContext,
   resolveReviewThreads,
@@ -41,6 +42,32 @@ describe("checks fallback chain", () => {
     expect(reader.calls).toEqual(["checksFastPath", "checkRollupPage:null"]);
   });
 
+  it("reads an empty check list beside a null rollup as no checks, not ChecksUnavailable", async () => {
+    const reader = fakeReader({
+      fastPath: { kind: "checks", checks: [] },
+      rollupPages: [{ kind: "no-rollup" }],
+    });
+    expect(await resolveChecks(reader, context)).toEqual({
+      kind: "no-checks",
+      checks: [],
+    });
+  });
+
+  it("recognizes gh's no-checks stderr even when a hint or gh: prefix comes first", () => {
+    expect(
+      reportsNoChecks("no checks reported on the 'feature' branch")
+    ).toBe(true);
+    expect(
+      reportsNoChecks("gh: no checks reported on the 'feature' branch")
+    ).toBe(true);
+    expect(
+      reportsNoChecks(
+        "A new release of gh is available: 2.80.0 → 2.103.0\nhttps://github.com/cli/cli/releases/tag/v2.103.0\n\nno checks reported on the 'feature' branch"
+      )
+    ).toBe(true);
+    expect(reportsNoChecks("HTTP 401: Bad credentials")).toBe(false);
+  });
+
   it("fails closed when only one read says there are no checks", async () => {
     const oneSided = [
       {
@@ -48,11 +75,11 @@ describe("checks fallback chain", () => {
         rollupPages: [{ kind: "no-rollup" }],
       },
       {
-        fastPath: { kind: "checks", checks: [] },
-        rollupPages: [{ kind: "no-rollup" }],
+        fastPath: { kind: "none-reported" },
+        rollupPages: [{ kind: "contexts", checks: [], endCursor: null }],
       },
       {
-        fastPath: { kind: "none-reported" },
+        fastPath: { kind: "checks", checks: [] },
         rollupPages: [{ kind: "contexts", checks: [], endCursor: null }],
       },
     ] as const;

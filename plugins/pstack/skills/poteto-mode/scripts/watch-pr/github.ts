@@ -48,6 +48,14 @@ export class ChecksUnavailable extends WatcherQueryError {
 }
 const firstLine = (value: string): string =>
   value.trim().split(/\r?\n/, 1)[0]?.slice(0, 240) ?? "";
+/** True when gh's stderr says the head has no checks, not that the query failed. */
+export function reportsNoChecks(stderr: string): boolean {
+  return stderr.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    const message = trimmed.startsWith("gh: ") ? trimmed.slice(4) : trimmed;
+    return message.startsWith("no checks reported on the ");
+  });
+}
 function run(
   argv: readonly [string, ...string[]],
   deadline: WatchDeadline
@@ -670,11 +678,9 @@ export class GhGitHubReader implements T.GitHubReader {
       }
     }
     // Only this stderr line means gh read the head commit and found no checks.
-    // Any other exit 1 is a failed query.
-    if (
-      result.code === 1 &&
-      firstLine(result.stderr).startsWith("no checks reported on the ")
-    )
+    // Any other exit 1 is a failed query. Newer gh may print a hint block before
+    // the error, or prefix the line with "gh: ", so scan every line.
+    if (result.code === 1 && reportsNoChecks(result.stderr))
       return { kind: "none-reported" };
     return { kind: "unusable", exitCode: result.code, stderr: result.stderr };
   }
@@ -859,15 +865,20 @@ export async function resolveChecks(
   const fallback = nonEmpty(checks);
   if (fallback !== null)
     return { kind: "reported", source: "graphql-rollup", checks: fallback };
-  // Both reads have to say it. A null rollup beside a failed fast path can be a
-  // credential that cannot see checks, and a rollup that exists but maps to no
-  // check can hold a context type this reader does not know.
-  if (fast.kind === "none-reported" && !headHasRollup)
+  // Both reads have to say it. An empty check list (none-reported stderr, or a
+  // successful JSON []) beside a null rollup is a repository with no CI. A null
+  // rollup beside a failed fast path can be a credential that cannot see checks,
+  // and a rollup that exists but maps to no check can hold a context type this
+  // reader does not know.
+  const fastSaysNone =
+    fast.kind === "none-reported" ||
+    (fast.kind === "checks" && fast.checks.length === 0);
+  if (fastSaysNone && !headHasRollup)
     return { kind: "no-checks", checks: [] };
   const suffix =
     fast.kind === "unusable"
       ? `fast path exit=${fast.exitCode}; GraphQL rollup was empty${firstLine(fast.stderr) ? `; ${firstLine(fast.stderr)}` : ""}`
-      : fast.kind === "none-reported"
+      : fastSaysNone
         ? "fast path reported no checks; GraphQL rollup exists but listed no readable check"
         : "fast path and GraphQL rollup were empty";
   throw new ChecksUnavailable(`could not read PR checks: ${suffix}`);

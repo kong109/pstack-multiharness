@@ -2,6 +2,13 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. The Cursor-to-Claude rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 0.9.159 - Fix bro-survey SVG namespace rendering
+
+Fixes blank SVG canvases in `/bro-survey` when inline `<svg>` markup omits `xmlns="http://www.w3.org/2000/svg"`.
+
+- **HTML5 SVG parsing (`assets/template.html`).** `sanitizeSvg` now parses SVG strings through `DOMParser().parseFromString(..., "text/html")` so browsers assign the `http://www.w3.org/2000/svg` namespace even when `xmlns` is omitted and tolerate unescaped `&` entities or `xlink:href`, while also sanitizing attributes on the root `<svg>` element itself.
+- **Namespace normalization (`scripts/render.mjs`).** Automatically inserts `xmlns="http://www.w3.org/2000/svg"` on `<svg>` tags that omit it, updated SVG examples in `references/schema.md`, and added regression tests in `tests/bro-survey.test.mjs`.
+
 ## 0.9.158 - Add side-by-side Today vs. Option visuals to bro-survey
 
 Upgrades `/bro-survey` so every question shows both how things work today and how they would work if the selected option were implemented, updating live on option clicks.

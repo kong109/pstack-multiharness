@@ -1159,13 +1159,16 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
   };
 
   const sanitizeSvg = (svgMarkup) => {
-    const parsed = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
-    const svg = parsed.documentElement;
-    if (!svg || svg.nodeName.toLowerCase() !== "svg") return null;
-    for (const bad of svg.querySelectorAll("script, foreignObject")) bad.remove();
-    for (const node of svg.querySelectorAll("*")) {
+    const parsed = new DOMParser().parseFromString(svgMarkup, "text/html");
+    const svg = parsed.body.querySelector("svg") || parsed.querySelector("svg");
+    if (!svg || svg.namespaceURI !== "http://www.w3.org/2000/svg") return null;
+    for (const bad of svg.querySelectorAll("script, foreignObject, iframe, object, embed")) bad.remove();
+    for (const node of [svg, ...svg.querySelectorAll("*")]) {
       for (const attr of [...node.attributes]) {
-        if (/^on/i.test(attr.name) || (/^href|xlink:href$/i.test(attr.name) && /^\s*javascript:/i.test(attr.value))) {
+        if (
+          /^on/i.test(attr.name) ||
+          (/^(?:href|xlink:href)$/i.test(attr.name) && /^\s*(?:javascript:|data:\s*text\/html)/i.test(attr.value))
+        ) {
           node.removeAttribute(attr.name);
         }
       }

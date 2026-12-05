@@ -33,7 +33,7 @@
     "src/checkout/pay.ts currently creates a new gateway key per POST.",
     "Mobile retries on flaky Wi-Fi look identical to a fast double-click."
   ],
-  "todayVisualSvg": "<svg viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Today: two clicks send two charges\">...</svg>",
+  "todayVisualSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Today: two clicks send two charges\">...</svg>",
   "todayCaption": "Today: Click #1 and Click #2 both reach Stripe and create two separate charges.",
   "options": [
     {
@@ -49,7 +49,7 @@
         "Needs a 24h key table with cleanup",
         "Must refresh key if cart changes"
       ],
-      "visualSvg": "<svg viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Option A: click 2 reuses receipt 101\">...</svg>",
+      "visualSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Option A: click 2 reuses receipt 101\">...</svg>",
       "visualCaption": "With Option A: Click #2 hits the key cache and returns Receipt #101 with one charge."
     },
     {
@@ -64,7 +64,7 @@
         "Flaky retries show a false error even when paid",
         "Stale locks need timeout recovery"
       ],
-      "visualSvg": "<svg viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Option B: click 2 rejected with 409\">...</svg>",
+      "visualSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Option B: click 2 rejected with 409\">...</svg>",
       "visualCaption": "With Option B: Click #2 gets blocked by the cart lock and shows a red 409 banner."
     },
     {
@@ -79,7 +79,7 @@
         "Does not stop network retries or multi-tab clicks",
         "Still risks double charges in production"
       ],
-      "visualSvg": "<svg viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Option C: button greyed out but retries still double charge\">...</svg>",
+      "visualSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 460 155\" role=\"img\" aria-label=\"Option C: button greyed out but retries still double charge\">...</svg>",
       "visualCaption": "With Option C: the button grays out on tap #1, but a mobile network retry still sends charge #2."
     }
   ]

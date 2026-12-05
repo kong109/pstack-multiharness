@@ -41,6 +41,15 @@ function normalizeStringList(value, fieldName, { required = false } = {}) {
   return value.map((s) => s.trim());
 }
 
+function normalizeSvg(source) {
+  if (!isNonEmptyString(source)) return null;
+  const trimmed = source.trim();
+  if (!/<svg\b/i.test(trimmed)) return trimmed;
+  return trimmed.replace(/<svg\b([^>]*)>/i, (full, attrs) =>
+    /\bxmlns\s*=/i.test(attrs) ? full : `<svg xmlns="http://www.w3.org/2000/svg"${attrs}>`
+  );
+}
+
 function inlineImage(source, baseDir) {
   if (!isNonEmptyString(source)) return null;
   const trimmed = source.trim();
@@ -86,7 +95,7 @@ export function validateSurvey(raw, { baseDir = process.cwd() } = {}) {
 
     const rawTodaySvg = q.todayVisualSvg ?? q.visualSvg;
     const rawTodayImg = q.todayVisualImage ?? q.visualImage;
-    const todayVisualSvg = isNonEmptyString(rawTodaySvg) ? rawTodaySvg.trim() : null;
+    const todayVisualSvg = normalizeSvg(rawTodaySvg);
     const todayVisualImage = rawTodayImg ? inlineImage(rawTodayImg, baseDir) : null;
     if (!todayVisualSvg && !todayVisualImage) {
       throw new Error(`${prefix} (${id}): todayVisualSvg or todayVisualImage is required to demonstrate how things work today`);
@@ -119,7 +128,7 @@ export function validateSurvey(raw, { baseDir = process.cwd() } = {}) {
 
       const rawOptSvg = opt.visualSvg ?? opt.afterVisualSvg;
       const rawOptImg = opt.visualImage ?? opt.afterVisualImage;
-      const visualSvg = isNonEmptyString(rawOptSvg) ? rawOptSvg.trim() : null;
+      const visualSvg = normalizeSvg(rawOptSvg);
       const visualImage = rawOptImg ? inlineImage(rawOptImg, baseDir) : null;
       if (!visualSvg && !visualImage) {
         throw new Error(`${optPrefix} (${optId}): visualSvg or visualImage is required to demonstrate how things work with this option`);

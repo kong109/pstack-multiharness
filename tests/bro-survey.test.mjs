@@ -120,8 +120,17 @@ describe("bro-survey validation", () => {
     expect(validated.questions[1].bro).toEqual([
       "We cache thumbnails locally so scrolling stays instant, but unbounded growth fills small disks.",
     ]);
+    expect(validated.questions[0].todayVisualSvg).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(validated.questions[0].todayVisualSvg).toContain("2 charges");
+    expect(validated.questions[0].options[1].visualSvg).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(validated.questions[0].options[1].visualSvg).toContain("409 Conflict");
+  });
+
+  test("preserves existing xmlns without duplicating it", () => {
+    const survey = sampleSurvey();
+    survey.questions[0].todayVisualSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 155"><rect width="10" height="10"/></svg>';
+    const validated = validateSurvey(survey);
+    expect(validated.questions[0].todayVisualSvg.match(/xmlns=/g)).toHaveLength(1);
   });
 
   test("supports legacy/shorthand visual aliases on question and options", () => {
@@ -236,6 +245,8 @@ describe("bro-survey renderer and template", () => {
     expect(html).toContain("Copy all results");
     expect(html).toContain("startViewTransition");
     expect(html).toContain("prefers-reduced-motion");
+    expect(html).toContain('parseFromString(svgMarkup, "text/html")');
+    expect(html).not.toContain('parseFromString(svgMarkup, "image/svg+xml")');
   });
 
   test("template script parses as valid JavaScript after data injection", () => {

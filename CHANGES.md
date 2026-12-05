@@ -2,6 +2,14 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. The Cursor-to-Claude rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 0.9.157 - Add bro-survey and bro-status skills
+
+Adds two fork-authored, plain-English skills for fast owner check-ins and rapid blocking-decision triage across all runtimes.
+
+- **`bro-survey`.** Generates a compact, standalone offline HTML decision stepper (`scripts/render.mjs`, `assets/template.html`, `references/schema.md`) showing one blocking question at a time with ELI12/ELI15 explanations, inline animated SVGs or base64-inlined images (with lightbox zoom), at least three options with a marked recommendation and concise pros/cons (validated by `render.mjs`), an automatic "None of the above" option that focuses the comments box, a compact top header displaying every question title and status dot, left and right Prev/Next rail buttons with directional View Transitions, keyboard shortcuts, and a **Copy all results** button on the last question.
+- **`bro-status`.** Provides a strictly read-only, 3-part plain-English status brief grounded in live state: (1) a brief synopsis of the last owner instructions and current goal, (2) a concise done vs. remaining rollup (including waves, Workrex lanes, PRs, or issues for large workflows), and (3) the exact count of owner-blocking issues with a one-line summary per blocker and a pointer to `/bro-survey`.
+- **Tests and documentation.** Added `tests/bro-survey.test.mjs`, updated skill counts and slash-command rows in `docs/reference.md`, and documented both skills in `README.md` and `NOTICE.md`.
+
 ## 0.9.156 - Support Rex preview.25 without REX_SESSION and codify workrex wait watchdog protocol
 
 Fixes Rex detection and session targeting on Rex `0.1.0-preview.25+` (which no longer exports `REX_SESSION`), and documents `workrex wait` paired with a recurring watchdog timer as the standard wake-up protocol for external Workrex lanes.

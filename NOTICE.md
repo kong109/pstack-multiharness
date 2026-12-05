@@ -58,7 +58,7 @@ Port-authored files covered by this notice include:
 - `.agents/plugins/marketplace.json` (repo root)
 - `plugins/pstack/skills/poteto-mode/references/codex-tools.md`
 - `plugins/pstack/skills/babysit/SKILL.md` (independently authored; workflow informed by Cursor's public `/babysit` behavior)
-- `plugins/pstack/skills/align-intent/`, `plugins/pstack/skills/brutal-audit/`, and `plugins/pstack/skills/brutal-plan/` (fork-authored interactive browser interview, dual-auditor architecture audit, reconciliation, HTML presentation, and parallel-wave remediation planning workflows)
+- `plugins/pstack/skills/align-intent/`, `plugins/pstack/skills/bro-survey/`, `plugins/pstack/skills/bro-status/`, `plugins/pstack/skills/brutal-audit/`, and `plugins/pstack/skills/brutal-plan/` (fork-authored interactive browser interview, compact decision survey, plain-English status check, dual-auditor architecture audit, reconciliation, HTML presentation, and parallel-wave remediation planning workflows)
 - `plugins/pstack/hooks/hooks.json`, `plugins/pstack/hooks/codex-hooks.json`, and `plugins/pstack/hooks/session-start-context.md` (each runtime's auto-fire hook and its mandate)
 - `NOTICE.md` (this file)
 - `NOTICE-skills.md`

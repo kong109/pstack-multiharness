@@ -4,7 +4,7 @@ Start with the [README](../README.md) for installation and your first task.
 
 ## Slash commands
 
-The package includes 77 skill directories: 53 public skills and 24 `principle-*` references. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
+The package includes 79 skill directories: 55 public skills and 24 `principle-*` references. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
 
 Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 
@@ -63,10 +63,25 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/brutal-audit` | dual-model blind remote architecture audit (Antigravity Neon XHigh + Claude Opus Max) reconciled locally against code (Claude Fable High) with a standalone HTML presentation |
 | `/brutal-plan` | turn a reconciled audit or review into a live local `align-intent` decision review (max-judgment agent), GitHub issues for confirmed findings, and a parallel-wave remediation plan across Rex remotes and local spillover (model and lane locations overridable) |
 | `/align-intent` | interactive local browser interview with pros/cons per option, option-reactive animated visuals, plain-language `/bro` summaries, Submit/Clarify rounds, and live glossary and decision docs |
+| `/bro-survey` | compact, single-question-at-a-time interactive HTML survey with ELI12/ELI15 explanations, animated visuals or images, 3+ options with recommendation and pros/cons, None of the above + comments, and one-click Copy all results |
+| `/bro-status` | concise 3-part plain-English status brief: last owner instructions and goal, done vs. remaining (including waves/lanes/issues), and blocker count with one-line summaries pointing to `/bro-survey` |
 
 ## Fork-specific workflows
 
-These three skills are built for this fork's personal setup and workflow rather than upstream pstack. `brutal-audit` and `brutal-plan` work in conjunction with **Rex** and the **[Workrex](https://github.com/kong109/workrex)** project to run isolated agents across remote and local git worktrees, and trigger only on explicit request; `align-intent` runs via `/align-intent` or when resolving ambiguous specs before coding. None of the three alter pstack's automatic routing.
+These five skills are built for this fork's personal setup and workflow rather than upstream pstack. `brutal-audit` and `brutal-plan` work in conjunction with **Rex** and the **[Workrex](https://github.com/kong109/workrex)** project to run isolated agents across remote and local git worktrees, and trigger only on explicit request; `align-intent`, `bro-survey`, and `bro-status` work standalone across any harness. None of them alter pstack's automatic routing.
+
+### `bro-survey`
+
+Use `/bro-survey` (or `/pstack:bro-survey` on Claude Code, `/skill:bro-survey` on Pi, `$bro-survey` on Codex) when an agent has blocking owner questions and you want to work through them rapidly in a browser.
+
+- **How it works:** The agent writes only true blocking questions into a JSON file and runs `scripts/render.mjs` to validate the payload (enforcing at least 3 options per question, a marked recommendation, and pros and cons for every choice) and produce a standalone offline HTML page (`assets/template.html`) with local images inlined.
+- **Layout:** Compact top navigation header displaying every question's short title and completion dot, one question at a time with directional slide transitions, Prev and Next rail buttons left and right of the card, an inline animated SVG or image preview with zoom dialog, a compact **None of the above** choice linked directly to the comments box, keyboard shortcuts (`Left`/`Right`, `1`–`9`, `0`, `C`), and a **Copy all results** button on the last question that copies a clean Markdown summary to paste back into chat.
+
+### `bro-status`
+
+Use `/bro-status` for a 10-second plain-English check-in without starting any changes.
+
+- **Output:** Strictly read-only, grounded in live state, and structured into three short parts: (1) a brief synopsis of the last owner instructions and current goal, (2) a concise done vs. remaining rollup (including waves, Workrex lanes, PRs, or issues on multi-lane runs), and (3) the exact count of owner-blocking issues with a one-line summary per blocker and a pointer to `/bro-survey`.
 
 ### `align-intent`
 

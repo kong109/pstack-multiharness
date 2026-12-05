@@ -236,7 +236,7 @@ A localized bug with a demonstrated cause can use the [focused-fix exception](pl
 ## Details
 
 - [Skills and slash commands](docs/reference.md#slash-commands)
-- [Fork-specific workflows (`align-intent`, `brutal-audit`, `brutal-plan`)](docs/reference.md#fork-specific-workflows)
+- [Fork-specific workflows (`align-intent`, `bro-survey`, `bro-status`, `brutal-audit`, `brutal-plan`)](docs/reference.md#fork-specific-workflows)
 - [Runtime setup](docs/reference.md#runtime-support)
 - [Models and dependencies](docs/reference.md#configuration-and-dependencies)
 - [Maintenance and port scope](docs/reference.md#maintenance)
@@ -257,7 +257,7 @@ To support maintenance of this port, [buy the maintainer a coffee](https://buyme
 
 ## Fork-specific workflows
 
-> **Note:** `align-intent`, `brutal-audit`, and `brutal-plan` are authored for this fork's personal setup and workflow. `brutal-audit` and `brutal-plan` work in conjunction with **Rex** (terminal multiplexer/host) and the **[Workrex](https://github.com/kong109/workrex)** project (local and remote git worktree orchestration), and run only when explicitly requested. None of these skills alter pstack's automatic routing.
+> **Note:** `align-intent`, `bro-survey`, `bro-status`, `brutal-audit`, and `brutal-plan` are authored for this fork's personal setup and workflow. `brutal-audit` and `brutal-plan` work in conjunction with **Rex** (terminal multiplexer/host) and the **[Workrex](https://github.com/kong109/workrex)** project (local and remote git worktree orchestration), and run only when explicitly requested. None of these skills alter pstack's automatic routing.
 
 - [`align-intent`](plugins/pstack/skills/align-intent/SKILL.md): local browser interview (`127.0.0.1`) with plain-language `/bro` summaries, pros and cons on every option, product-first recommendations, option-reactive animated SVG previews, Submit/Clarify rounds, and live glossary and decision updates. Runs standalone on any local harness with Node.js, and pairs with `brutal-plan`.
 - [`brutal-audit`](plugins/pstack/skills/brutal-audit/SKILL.md): runs two blind `architecture-auditor` passes in remote Workrex worktrees (Antigravity Gemini 4 Neon XHigh and Claude Opus Max) treating decision records as testable hypotheses, reconciles every finding against the repository in a third local Workrex worktree (Claude Fable High), and builds a comprehensive standalone HTML presentation.

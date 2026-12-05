@@ -63,7 +63,7 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/brutal-audit` | dual-model blind remote architecture audit (Antigravity Neon XHigh + Claude Opus Max) reconciled locally against code (Claude Fable High) with a standalone HTML presentation |
 | `/brutal-plan` | turn a reconciled audit or review into a live local `align-intent` decision review (max-judgment agent), GitHub issues for confirmed findings, and a parallel-wave remediation plan across Rex remotes and local spillover (model and lane locations overridable) |
 | `/align-intent` | interactive local browser interview with pros/cons per option, option-reactive animated visuals, plain-language `/bro` summaries, Submit/Clarify rounds, and live glossary and decision docs |
-| `/bro-survey` | compact, single-question-at-a-time interactive HTML survey with ELI12/ELI15 explanations, animated visuals or images, 3+ options with recommendation and pros/cons, None of the above + comments, and one-click Copy all results |
+| `/bro-survey` | compact, single-question-at-a-time interactive HTML survey with ELI12/ELI15 explanations, side-by-side "Today" vs. "With selected option" animated visuals or images, 3+ options with recommendation and pros/cons, None of the above + comments, and one-click Copy all results |
 | `/bro-status` | concise 3-part plain-English status brief: last owner instructions and goal, done vs. remaining (including waves/lanes/issues), and blocker count with one-line summaries pointing to `/bro-survey` |
 
 ## Fork-specific workflows
@@ -74,8 +74,8 @@ These five skills are built for this fork's personal setup and workflow rather t
 
 Use `/bro-survey` (or `/pstack:bro-survey` on Claude Code, `/skill:bro-survey` on Pi, `$bro-survey` on Codex) when an agent has blocking owner questions and you want to work through them rapidly in a browser.
 
-- **How it works:** The agent writes only true blocking questions into a JSON file and runs `scripts/render.mjs` to validate the payload (enforcing at least 3 options per question, a marked recommendation, and pros and cons for every choice) and produce a standalone offline HTML page (`assets/template.html`) with local images inlined.
-- **Layout:** Compact top navigation header displaying every question's short title and completion dot, one question at a time with directional slide transitions, Prev and Next rail buttons left and right of the card, an inline animated SVG or image preview with zoom dialog, a compact **None of the above** choice linked directly to the comments box, keyboard shortcuts (`Left`/`Right`, `1`–`9`, `0`, `C`), and a **Copy all results** button on the last question that copies a clean Markdown summary to paste back into chat.
+- **How it works:** The agent writes only true blocking questions into a JSON file and runs `scripts/render.mjs` to validate the payload (enforcing a **Today** visual on every question, a per-option **After** visual on every option, at least 3 options per question, a marked recommendation, and pros and cons for every choice) and produce a standalone offline HTML page (`assets/template.html`) with local images inlined.
+- **Layout:** Compact top navigation header displaying every question's short title and completion dot, one question at a time with directional slide transitions, Prev and Next rail buttons left and right of the card, a side-by-side **Today** vs. **With Option X** animated SVG or image comparison stage (clicking any option updates the right-hand visual in place while Today stays steady; clicking Zoom opens both side-by-side), a compact **None of the above** choice linked directly to the comments box, keyboard shortcuts (`Left`/`Right`, `1`–`9`, `0`, `C`), and a **Copy all results** button on the last question that copies a clean Markdown summary to paste back into chat.
 
 ### `bro-status`
 

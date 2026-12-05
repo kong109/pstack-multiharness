@@ -34,8 +34,9 @@ const sampleSurvey = () => ({
         "Pick whether we reuse the first charge, reject the second click, or only disable the button.",
       ],
       details: ["src/checkout/pay.ts generates a fresh gateway token per request."],
-      visualSvg: "<svg viewBox=\"0 0 560 190\"><circle cx=\"60\" cy=\"95\" r=\"20\" style=\"animation:pulseDot 2s infinite\"/></svg>",
-      visualCaption: "Two taps hitting checkout.",
+      todayVisualSvg:
+        '<svg viewBox="0 0 460 155"><circle cx="60" cy="75" r="20" style="animation:pulseDot 2s infinite"/><text x="110" y="80">2 charges</text></svg>',
+      todayCaption: "Two taps hit checkout and create two charges.",
       options: [
         {
           id: "A",
@@ -44,8 +45,8 @@ const sampleSurvey = () => ({
           summary: "Return the same receipt for duplicate clicks.",
           pros: ["Stops duplicate charges on clicks and retries"],
           cons: ["Needs a 24h key table"],
-          visualSvg: "<svg viewBox=\"0 0 560 190\"><rect x=\"10\" y=\"10\" width=\"120\" height=\"40\"/></svg>",
-          visualCaption: "Second click hits cache.",
+          visualSvg: '<svg viewBox="0 0 460 155"><rect x="10" y="10" width="120" height="40"/><text x="20" y="35">1 cached receipt</text></svg>',
+          visualCaption: "Second click returns the cached first receipt.",
         },
         {
           id: "B",
@@ -54,6 +55,8 @@ const sampleSurvey = () => ({
           summary: "Lock the cart and error on the second tap.",
           pros: ["No key table needed"],
           cons: ["Flaky mobile retries see false errors"],
+          visualSvg: '<svg viewBox="0 0 460 155"><rect x="10" y="10" width="120" height="40"/><text x="20" y="35">409 Conflict</text></svg>',
+          visualCaption: "Second click bounces with a 409 error.",
         },
         {
           id: "C",
@@ -62,6 +65,8 @@ const sampleSurvey = () => ({
           summary: "Grey out the button in the browser.",
           pros: ["Fast frontend-only tweak"],
           cons: ["Does not stop network retries"],
+          visualSvg: '<svg viewBox="0 0 460 155"><rect x="10" y="10" width="120" height="40"/><text x="20" y="35">Button greyed</text></svg>',
+          visualCaption: "Button greys out locally; retries still reach the server.",
         },
       ],
     },
@@ -70,6 +75,8 @@ const sampleSurvey = () => ({
       shortTitle: "Cache limit",
       title: "How big should the local image cache grow?",
       bro: "We cache thumbnails locally so scrolling stays instant, but unbounded growth fills small disks.",
+      todayVisualSvg: '<svg viewBox="0 0 460 155"><rect x="20" y="60" width="380" height="28"/><text x="24" y="45">Unbounded disk fill</text></svg>',
+      todayCaption: "Thumbnails accumulate forever with no ceiling.",
       options: [
         {
           id: "A",
@@ -78,6 +85,8 @@ const sampleSurvey = () => ({
           summary: "Evict least-recently-used files past 250 MB.",
           pros: ["Predictable disk ceiling", "Keeps hot assets fast"],
           cons: ["Needs small LRU eviction hook"],
+          visualSvg: '<svg viewBox="0 0 460 155"><rect x="20" y="60" width="150" height="28"/><text x="24" y="45">250 MB LRU cap</text></svg>',
+          visualCaption: "Oldest thumbnails drop cleanly once cache hits 250 MB.",
         },
         {
           id: "B",
@@ -86,6 +95,8 @@ const sampleSurvey = () => ({
           summary: "Higher ceiling before evicting.",
           pros: ["Fewer cache misses for large media"],
           cons: ["Heavy on 256 GB laptops"],
+          visualSvg: '<svg viewBox="0 0 460 155"><rect x="20" y="60" width="280" height="28"/><text x="24" y="45">1 GB cap</text></svg>',
+          visualCaption: "Cache holds up to 1 GB before evicting.",
         },
         {
           id: "C",
@@ -94,6 +105,8 @@ const sampleSurvey = () => ({
           summary: "Drop cached thumbnails each session.",
           pros: ["Zero long-term disk use"],
           cons: ["Slow cold start every launch"],
+          visualSvg: '<svg viewBox="0 0 460 155"><rect x="20" y="60" width="60" height="28"/><text x="24" y="45">Wiped on quit</text></svg>',
+          visualCaption: "Cache resets to zero when the app closes.",
         },
       ],
     },
@@ -107,6 +120,39 @@ describe("bro-survey validation", () => {
     expect(validated.questions[1].bro).toEqual([
       "We cache thumbnails locally so scrolling stays instant, but unbounded growth fills small disks.",
     ]);
+    expect(validated.questions[0].todayVisualSvg).toContain("2 charges");
+    expect(validated.questions[0].options[1].visualSvg).toContain("409 Conflict");
+  });
+
+  test("supports legacy/shorthand visual aliases on question and options", () => {
+    const survey = sampleSurvey();
+    delete survey.questions[1].todayVisualSvg;
+    delete survey.questions[1].todayCaption;
+    survey.questions[1].visualSvg = '<svg viewBox="0 0 460 155"><rect width="40" height="40"/></svg>';
+    survey.questions[1].visualCaption = "Alias today caption";
+
+    delete survey.questions[1].options[0].visualSvg;
+    delete survey.questions[1].options[0].visualCaption;
+    survey.questions[1].options[0].afterVisualSvg = '<svg viewBox="0 0 460 155"><circle r="15"/></svg>';
+    survey.questions[1].options[0].afterCaption = "Alias option caption";
+
+    const validated = validateSurvey(survey);
+    expect(validated.questions[1].todayVisualSvg).toContain("<rect");
+    expect(validated.questions[1].todayCaption).toBe("Alias today caption");
+    expect(validated.questions[1].options[0].visualSvg).toContain("<circle");
+    expect(validated.questions[1].options[0].visualCaption).toBe("Alias option caption");
+  });
+
+  test("rejects missing today visual on a question", () => {
+    const bad = sampleSurvey();
+    delete bad.questions[0].todayVisualSvg;
+    expect(() => validateSurvey(bad)).toThrow("todayVisualSvg or todayVisualImage is required");
+  });
+
+  test("rejects missing per-option visual on any option", () => {
+    const bad = sampleSurvey();
+    delete bad.questions[0].options[1].visualSvg;
+    expect(() => validateSurvey(bad)).toThrow("visualSvg or visualImage is required");
   });
 
   test("rejects fewer than three options per question", () => {
@@ -140,6 +186,7 @@ describe("bro-survey validation", () => {
       summary: "Manual none",
       pros: ["x"],
       cons: ["y"],
+      visualSvg: "<svg/>",
     });
     expect(() => validateSurvey(manualNone)).toThrow("do not include a NONE option manually");
 
@@ -148,19 +195,28 @@ describe("bro-survey validation", () => {
     expect(() => validateSurvey(dupQ)).toThrow('duplicate question id "Q1"');
   });
 
-  test("inlines local visualImage files as base64 data URIs", () => {
+  test("inlines local todayVisualImage and option visualImage files as base64 data URIs", () => {
     const dir = scratch();
-    const imgPath = join(dir, "diagram.png");
-    writeFileSync(imgPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const todayPng = join(dir, "today.png");
+    const optionPng = join(dir, "option-b.png");
+    const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    writeFileSync(todayPng, pngHeader);
+    writeFileSync(optionPng, pngHeader);
+
     const survey = sampleSurvey();
-    survey.questions[1].visualImage = "diagram.png";
+    delete survey.questions[1].todayVisualSvg;
+    survey.questions[1].todayVisualImage = "today.png";
+    delete survey.questions[1].options[1].visualSvg;
+    survey.questions[1].options[1].visualImage = "option-b.png";
+
     const validated = validateSurvey(survey, { baseDir: dir });
-    expect(validated.questions[1].visualImage).toMatch(/^data:image\/png;base64,/);
+    expect(validated.questions[1].todayVisualImage).toMatch(/^data:image\/png;base64,/);
+    expect(validated.questions[1].options[1].visualImage).toMatch(/^data:image\/png;base64,/);
   });
 });
 
 describe("bro-survey renderer and template", () => {
-  test("embeds escaped JSON safely and preserves stepper controls in rendered HTML", () => {
+  test("embeds escaped JSON safely and includes before/after comparison and stepper controls", () => {
     const survey = sampleSurvey();
     survey.questions[0].bro = ["Avoid </script><script>alert(1)</script> injection."];
     const html = renderSurveyHtml(validateSurvey(survey));
@@ -169,6 +225,13 @@ describe("bro-survey renderer and template", () => {
     expect(html).toContain('id="questionNav"');
     expect(html).toContain('id="prevBtn"');
     expect(html).toContain('id="nextBtn"');
+    expect(html).toContain("compare-stage");
+    expect(html).toContain("todayVisualCanvas");
+    expect(html).toContain("afterVisualCanvas");
+    expect(html).toContain("afterPaneTag");
+    expect(html).toContain("Preview: Option");
+    expect(html).toContain("With Option");
+    expect(html).toContain('id="zoomGrid"');
     expect(html).toContain("None of the above");
     expect(html).toContain("Copy all results");
     expect(html).toContain("startViewTransition");

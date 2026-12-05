@@ -99,7 +99,7 @@ body {
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 13.5px;
-  line-height: 1.42;
+  line-height: 1.4;
   display: flex;
   flex-direction: column;
 }
@@ -120,11 +120,11 @@ body {
 }
 
 .topbar-inner {
-  max-width: 1280px;
+  max-width: 1320px;
   margin: 0 auto;
-  padding: 7px 14px;
+  padding: 6px 14px;
   display: grid;
-  gap: 6px;
+  gap: 5px;
 }
 
 .topbar-row {
@@ -144,7 +144,7 @@ body {
 
 .brand h1 {
   margin: 0;
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 700;
   letter-spacing: -0.015em;
   white-space: nowrap;
@@ -222,7 +222,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
+  padding: 3px 9px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--surface-2);
@@ -281,11 +281,11 @@ body {
 .stage-wrap {
   flex: 1;
   width: 100%;
-  max-width: 1280px;
+  max-width: 1320px;
   margin: 0 auto;
-  padding: 12px 14px 18px;
+  padding: 10px 14px 16px;
   display: grid;
-  grid-template-columns: 46px minmax(0, 1fr) 46px;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
   align-items: stretch;
   gap: 10px;
 }
@@ -306,7 +306,7 @@ body {
   font-weight: 700;
   cursor: pointer;
   padding: 8px 4px;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .rail-btn .arrow {
@@ -344,28 +344,30 @@ body {
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
-  padding: 14px 16px;
+  padding: 12px 15px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 10px;
   min-width: 0;
 }
 
-.q-top {
+.q-header {
   display: grid;
-  gap: 12px;
-  align-items: start;
+  gap: 4px;
 }
 
-.q-top.has-visual {
-  grid-template-columns: minmax(0, 1.18fr) minmax(280px, 0.92fr);
+.q-head-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
 }
 
 .q-meta {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
+  gap: 7px;
 }
 
 .q-index {
@@ -395,18 +397,19 @@ body {
 }
 
 .q-title {
-  margin: 0 0 6px;
-  font-size: clamp(17px, 2vw, 20px);
+  margin: 0;
+  font-size: clamp(16px, 1.9vw, 19px);
   font-weight: 750;
   letter-spacing: -0.015em;
   line-height: 1.22;
 }
 
 .bro-copy {
-  display: grid;
-  gap: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
   color: var(--ink-2);
-  font-size: 13.5px;
+  font-size: 13px;
 }
 
 .bro-copy p {
@@ -414,8 +417,7 @@ body {
 }
 
 .tech-details {
-  margin-top: 6px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--ink-2);
 }
 
@@ -423,7 +425,7 @@ body {
   cursor: pointer;
   color: var(--ink-3);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   user-select: none;
   width: fit-content;
 }
@@ -433,35 +435,89 @@ body {
 }
 
 .tech-details ul {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   padding-left: 16px;
   display: grid;
-  gap: 3px;
+  gap: 2px;
 }
 
-/* Compact visual box */
-.visual-box {
+/* Side-by-side Today vs Selected Option comparison stage */
+.compare-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr);
+  gap: 8px;
+  align-items: stretch;
+}
+
+.compare-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 800;
+  user-select: none;
+}
+
+.visual-pane {
   background: var(--surface-2);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  padding: 8px 10px;
-  display: grid;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
   gap: 5px;
+  min-width: 0;
+}
+
+.visual-pane.after-pane {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 32%, var(--surface-2));
+}
+
+.visual-pane.after-pane.custom-pane {
+  border-color: var(--warn-border);
+  background: color-mix(in srgb, var(--warn-soft) 35%, var(--surface-2));
 }
 
 .visual-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
-.visual-label {
+.pane-tag {
   font-family: var(--font-mono);
   font-size: 10.5px;
-  color: var(--ink-3);
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.pane-tag.today-tag {
+  background: var(--line);
+  color: var(--ink-2);
+}
+
+.pane-tag.after-tag {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
+.pane-tag.after-tag.preview-tag {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: var(--ok-border);
+}
+
+.pane-tag.after-tag.custom-tag {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: var(--warn-border);
 }
 
 .zoom-btn {
@@ -471,7 +527,7 @@ body {
   color: var(--ink-2);
   border-radius: 6px;
   padding: 1px 7px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -487,24 +543,48 @@ body {
   justify-content: center;
   overflow: hidden;
   border-radius: 8px;
-  max-height: 195px;
+  height: 152px;
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+}
+
+.visual-canvas.swap-in {
+  animation: visualSwap 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes visualSwap {
+  from { opacity: 0.35; transform: translateY(4px) scale(0.99); }
+  to { opacity: 1; transform: none; }
 }
 
 .visual-canvas svg {
   width: 100%;
-  height: auto;
-  max-height: 190px;
+  height: 100%;
+  max-height: 150px;
   display: block;
 }
 
 .visual-canvas img {
   max-width: 100%;
-  max-height: 190px;
+  max-height: 150px;
   width: auto;
   height: auto;
   border-radius: 6px;
   display: block;
   object-fit: contain;
+}
+
+.custom-visual-note {
+  padding: 12px 14px;
+  text-align: center;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  max-width: 42ch;
+}
+
+.custom-visual-note strong {
+  display: block;
+  color: var(--warn);
+  margin-bottom: 4px;
 }
 
 .visual-caption {
@@ -528,7 +608,7 @@ body {
 }
 
 .options-grid.cols-many {
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
 }
 
 .opt-card {
@@ -539,10 +619,10 @@ body {
   background: var(--surface-2);
   border: 1.5px solid var(--line);
   border-radius: var(--radius-md);
-  padding: 9px 11px;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   cursor: pointer;
   transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
 }
@@ -566,8 +646,8 @@ body {
 }
 
 .opt-radio {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   border-radius: 999px;
   border: 2px solid var(--line-strong);
   display: inline-flex;
@@ -601,7 +681,7 @@ body {
 }
 
 .opt-label {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--ink);
   flex: 1;
@@ -610,7 +690,7 @@ body {
 
 .rec-badge {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -623,17 +703,17 @@ body {
 
 .opt-summary {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--ink-2);
 }
 
 .pros-cons {
   display: grid;
-  gap: 4px;
+  gap: 3px;
   margin-top: auto;
   padding-top: 4px;
   border-top: 1px dashed var(--line);
-  font-size: 12px;
+  font-size: 11.5px;
 }
 
 .pc-list {
@@ -641,7 +721,7 @@ body {
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 2px;
+  gap: 1.5px;
 }
 
 .pc-list li {
@@ -662,7 +742,7 @@ body {
 /* Compact None of the above + comments strip */
 .bottom-strip {
   display: grid;
-  grid-template-columns: minmax(210px, 0.42fr) minmax(0, 1fr);
+  grid-template-columns: minmax(200px, 0.38fr) minmax(0, 1fr);
   gap: 8px;
   align-items: stretch;
 }
@@ -675,11 +755,11 @@ body {
   background: var(--surface-2);
   border: 1.5px dashed var(--line-strong);
   border-radius: var(--radius-md);
-  padding: 8px 11px;
+  padding: 7px 10px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 3px;
+  gap: 2px;
   cursor: pointer;
   transition: border-color 0.14s ease, background 0.14s ease;
 }
@@ -718,15 +798,15 @@ body {
 }
 
 .none-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--ink-2);
-  padding-left: 21px;
+  padding-left: 20px;
 }
 
 .comment-wrap {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .comment-head {
@@ -737,7 +817,7 @@ body {
 }
 
 .comment-label {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--ink-2);
 }
@@ -750,17 +830,17 @@ body {
 
 .comment-input {
   width: 100%;
-  min-height: 52px;
-  max-height: 140px;
+  min-height: 46px;
+  max-height: 130px;
   resize: vertical;
-  padding: 7px 10px;
+  padding: 6px 9px;
   border-radius: var(--radius-sm);
   border: 1.5px solid var(--line);
   background: var(--surface-2);
   color: var(--ink);
   font: inherit;
   font-size: 12.5px;
-  line-height: 1.4;
+  line-height: 1.38;
 }
 
 .comment-input.needs-comment {
@@ -775,7 +855,7 @@ body {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: var(--radius-md);
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
@@ -812,7 +892,7 @@ body {
   font: inherit;
   font-size: 13px;
   font-weight: 700;
-  padding: 8px 16px;
+  padding: 7px 15px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -843,7 +923,7 @@ body {
 }
 
 .preview-pre {
-  margin: 6px 0 0;
+  margin: 5px 0 0;
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
@@ -851,7 +931,7 @@ body {
   font-family: var(--font-mono);
   font-size: 11.5px;
   white-space: pre-wrap;
-  max-height: 180px;
+  max-height: 170px;
   overflow: auto;
 }
 
@@ -862,7 +942,6 @@ body {
   gap: 8px;
   font-size: 11px;
   color: var(--ink-3);
-  padding-top: 2px;
 }
 
 .mobile-nav {
@@ -870,10 +949,10 @@ body {
   gap: 8px;
 }
 
-/* Native lightbox dialog for visual zoom */
+/* Native lightbox dialog showing Today vs Selected side-by-side */
 dialog.zoom-dialog {
-  max-width: min(92vw, 980px);
-  width: fit-content;
+  max-width: min(94vw, 1120px);
+  width: min(94vw, 1120px);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
   background: var(--surface);
@@ -883,7 +962,7 @@ dialog.zoom-dialog {
 }
 
 dialog.zoom-dialog::backdrop {
-  background: rgba(8, 12, 22, 0.7);
+  background: rgba(8, 12, 22, 0.72);
   backdrop-filter: blur(4px);
 }
 
@@ -895,16 +974,34 @@ dialog.zoom-dialog::backdrop {
   margin-bottom: 10px;
 }
 
-.zoom-dialog-body svg {
-  width: min(84vw, 880px);
+.zoom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.zoom-pane {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  display: grid;
+  gap: 6px;
+}
+
+.zoom-pane svg {
+  width: 100%;
   height: auto;
+  max-height: 55vh;
   display: block;
 }
 
-.zoom-dialog-body img {
-  max-width: min(84vw, 880px);
-  max-height: 75vh;
+.zoom-pane img {
+  max-width: 100%;
+  max-height: 55vh;
+  margin: 0 auto;
   display: block;
+  object-fit: contain;
 }
 
 /* Directional View Transitions (modern-web-guidance) */
@@ -955,13 +1052,15 @@ html:active-view-transition-type(backward)::view-transition-new(survey-card) {
 @media (max-width: 920px) {
   .stage-wrap {
     grid-template-columns: minmax(0, 1fr);
-    padding: 10px 10px 16px;
+    padding: 8px 10px 14px;
   }
   .rail-btn { display: none; }
   .mobile-nav { display: flex; }
-  .q-top.has-visual { grid-template-columns: minmax(0, 1fr); }
+  .compare-stage { grid-template-columns: minmax(0, 1fr); }
+  .compare-arrow { transform: rotate(90deg); height: 18px; }
   .options-grid.cols-3, .options-grid.cols-2 { grid-template-columns: minmax(0, 1fr); }
   .bottom-strip { grid-template-columns: minmax(0, 1fr); }
+  .zoom-grid { grid-template-columns: minmax(0, 1fr); }
 }
 </style>
 <style id="survey-custom-css"></style>
@@ -1001,11 +1100,10 @@ html:active-view-transition-type(backward)::view-transition-new(survey-card) {
 
 <dialog id="zoomDialog" class="zoom-dialog">
   <div class="zoom-dialog-head">
-    <strong id="zoomTitle">Visual</strong>
+    <strong id="zoomTitle">Today vs. Selected Option</strong>
     <button type="button" id="zoomCloseBtn" class="ghost-btn">Close</button>
   </div>
-  <div id="zoomBody" class="zoom-dialog-body"></div>
-  <p id="zoomCaption" class="visual-caption" style="margin-top: 8px;"></p>
+  <div id="zoomGrid" class="zoom-grid"></div>
 </dialog>
 
 <script>
@@ -1075,6 +1173,16 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
     return document.importNode(svg, true);
   };
 
+  const renderVisualNode = (container, visual) => {
+    container.replaceChildren();
+    if (visual.svg) {
+      const node = sanitizeSvg(visual.svg);
+      if (node) container.append(node);
+    } else if (visual.image) {
+      container.append(el("img", { src: visual.image, alt: visual.alt || "" }));
+    }
+  };
+
   const getAnswer = (qId) => state.answers[qId] || { choice: null, comment: "" };
 
   const setAnswer = (qId, patch) => {
@@ -1134,48 +1242,69 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
     }
   };
 
-  const resolveVisual = (q, ans) => {
-    const selectedOpt = ans.choice && ans.choice !== "NONE" ? q.options.find((o) => o.id === ans.choice) : null;
-    const recOpt = q.options.find((o) => o.recommended) || null;
-    const sourceOpt = selectedOpt && (selectedOpt.visualSvg || selectedOpt.visualImage)
-      ? selectedOpt
-      : (!ans.choice && recOpt && (recOpt.visualSvg || recOpt.visualImage) ? recOpt : null);
-    if (sourceOpt) {
-      const badge = selectedOpt
-        ? `Selected: Option ${sourceOpt.id}`
-        : `Previewing recommended: Option ${sourceOpt.id}`;
+  const resolveComparison = (q, ans) => {
+    const today = {
+      svg: q.todayVisualSvg,
+      image: q.todayVisualImage,
+      alt: q.todayAlt || `${q.title} (today)`,
+      caption: q.todayCaption || "How it works today",
+      tag: "Today",
+    };
+    if (ans.choice === "NONE") {
       return {
-        svg: sourceOpt.visualSvg,
-        image: sourceOpt.visualImage,
-        alt: sourceOpt.visualAlt || sourceOpt.label,
-        caption: sourceOpt.visualCaption || q.visualCaption || "",
-        badge,
+        today,
+        after: {
+          custom: true,
+          tag: "Your direction (comments)",
+          tagClass: "pane-tag after-tag custom-tag",
+          caption: (ans.comment || "").trim() || "Describe what you want in the comments box below.",
+        },
       };
     }
-    if (q.visualSvg || q.visualImage) {
-      return {
-        svg: q.visualSvg,
-        image: q.visualImage,
-        alt: q.visualAlt || q.title,
-        caption: q.visualCaption || "",
-        badge: "Visual overview",
-      };
-    }
-    return null;
+    const selectedOpt = ans.choice ? q.options.find((o) => o.id === ans.choice) : null;
+    const recOpt = q.options.find((o) => o.recommended) || q.options[0];
+    const target = selectedOpt || recOpt;
+    const isPreview = !selectedOpt;
+    return {
+      today,
+      after: {
+        custom: false,
+        optId: target.id,
+        svg: target.visualSvg,
+        image: target.visualImage,
+        alt: target.visualAlt || target.label,
+        caption: target.visualCaption || target.summary,
+        tag: isPreview
+          ? `Preview: Option ${target.id}${target.recommended ? " (Recommended)" : ""}`
+          : `With Option ${target.id}: ${target.label}`,
+        tagClass: isPreview ? "pane-tag after-tag preview-tag" : "pane-tag after-tag",
+      },
+    };
   };
 
-  const openZoom = (visual, title) => {
+  const openZoom = (comparison, title) => {
     const dialog = document.getElementById("zoomDialog");
     document.getElementById("zoomTitle").textContent = title;
-    const body = document.getElementById("zoomBody");
-    body.replaceChildren();
-    if (visual.svg) {
-      const node = sanitizeSvg(visual.svg);
-      if (node) body.append(node);
-    } else if (visual.image) {
-      body.append(el("img", { src: visual.image, alt: visual.alt }));
-    }
-    document.getElementById("zoomCaption").textContent = visual.caption || "";
+    const grid = document.getElementById("zoomGrid");
+    grid.replaceChildren();
+
+    const makeZoomPane = (tag, tagClass, visual, caption) => {
+      const box = el("div", { className: "zoom-pane" }, el("span", { className: tagClass, text: tag }));
+      const media = el("div", {});
+      if (visual.custom) {
+        media.append(el("p", { className: "custom-visual-note", text: caption }));
+      } else {
+        renderVisualNode(media, visual);
+      }
+      box.append(media);
+      if (!visual.custom && caption) box.append(el("p", { className: "visual-caption", text: caption }));
+      return box;
+    };
+
+    grid.append(
+      makeZoomPane(comparison.today.tag, "pane-tag today-tag", comparison.today, comparison.today.caption),
+      makeZoomPane(comparison.after.tag, comparison.after.tagClass, comparison.after, comparison.after.caption)
+    );
     if (typeof dialog.showModal === "function") dialog.showModal();
   };
 
@@ -1200,18 +1329,19 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
       if (idx === state.index) classes.push("active");
       if (isNone) classes.push("none-picked");
       else if (isAnswered) classes.push("answered");
-      const btn = el(
-        "button",
-        {
-          type: "button",
-          className: classes.join(" "),
-          "aria-current": idx === state.index ? "step" : null,
-          onclick: () => goTo(idx),
-        },
-        el("span", { className: "pill-dot", text: dotText }),
-        el("span", { text: q.shortTitle })
+      nav.append(
+        el(
+          "button",
+          {
+            type: "button",
+            className: classes.join(" "),
+            "aria-current": idx === state.index ? "step" : null,
+            onclick: () => goTo(idx),
+          },
+          el("span", { className: "pill-dot", text: dotText }),
+          el("span", { text: q.shortTitle })
+        )
       );
-      nav.append(btn);
     });
   };
 
@@ -1230,58 +1360,185 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
     nextBtn.title = isLast ? "Copy all results" : "Next (Right Arrow)";
   };
 
-  const renderCard = ({ focusComment = false } = {}) => {
+  const populateAfterPane = (afterPane, q, ans, { animateAfter = false } = {}) => {
+    const comparison = resolveComparison(q, ans);
+    afterPane.className = comparison.after.custom ? "visual-pane after-pane custom-pane" : "visual-pane after-pane";
+    const afterCanvas = el("div", { className: animateAfter ? "visual-canvas swap-in" : "visual-canvas", id: "afterVisualCanvas" });
+    if (comparison.after.custom) {
+      afterCanvas.append(
+        el(
+          "div",
+          { className: "custom-visual-note", id: "customVisualNote" },
+          el("strong", { text: "Custom direction" }),
+          el("span", { id: "customVisualText", text: comparison.after.caption })
+        )
+      );
+    } else {
+      renderVisualNode(afterCanvas, comparison.after);
+    }
+    afterPane.replaceChildren(
+      el(
+        "div",
+        { className: "visual-head" },
+        el("span", { className: comparison.after.tagClass, id: "afterPaneTag", text: comparison.after.tag }),
+        el("button", { type: "button", className: "zoom-btn", text: "Zoom", onclick: () => openZoom(resolveComparison(q, getAnswer(q.id)), `${q.id}: ${q.shortTitle}`) })
+      ),
+      afterCanvas,
+      comparison.after.custom ? null : el("p", { className: "visual-caption", id: "afterPaneCaption", text: comparison.after.caption })
+    );
+  };
+
+  const populateFinishSlot = (finishSlot) => {
+    const total = DATA.questions.length;
+    const unanswered = DATA.questions
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => !getAnswer(item.id).choice);
+    const copyStatus = el("span", { id: "copyStatus", className: "copy-status" });
+    const info = el("div", { className: "finish-info" });
+    if (unanswered.length === 0) {
+      info.append(el("span", { text: `All ${total} questions answered.` }));
+    } else {
+      info.append(el("span", { text: `${total - unanswered.length} of ${total} answered \u00B7 jump to unanswered:` }));
+      for (const { item, idx } of unanswered) {
+        info.append(el("button", { type: "button", className: "missing-chip", text: `${item.id}: ${item.shortTitle}`, onclick: () => goTo(idx) }));
+      }
+    }
+    const copyBtn = el("button", {
+      type: "button",
+      id: "copyAllBtn",
+      className: "copy-btn",
+      text: "Copy all results",
+      onclick: () => copyResults(copyStatus),
+    });
+    const prevDetails = finishSlot.querySelector("details.preview-details");
+    const wasOpen = Boolean(prevDetails && prevDetails.open);
+    const previewDetails = el(
+      "details",
+      { className: "preview-details", open: wasOpen },
+      el("summary", { text: "Preview copied text" }),
+      el("pre", { id: "resultsPreview", className: "preview-pre", text: formatResults() })
+    );
+    finishSlot.replaceChildren(
+      el("div", { className: "finish-bar" }, info, el("div", { style: "display:flex;align-items:center;gap:10px;" }, copyStatus, copyBtn)),
+      previewDetails
+    );
+  };
+
+  const syncSelection = ({ focusComment = false, animateAfter = true } = {}) => {
+    const q = DATA.questions[state.index];
+    const ans = getAnswer(q.id);
+    const isNone = ans.choice === "NONE";
+    const needsComment = isNone && !(ans.comment || "").trim();
+
+    renderHeader();
+
+    const statusTag = document.getElementById("qStatusTag");
+    if (statusTag) {
+      if (isNone) {
+        statusTag.className = "q-status-tag none";
+        statusTag.textContent = "None of the above";
+        statusTag.hidden = false;
+      } else if (ans.choice) {
+        statusTag.className = "q-status-tag answered";
+        statusTag.textContent = `Picked Option ${ans.choice}`;
+        statusTag.hidden = false;
+      } else {
+        statusTag.hidden = true;
+      }
+    }
+
+    const afterPane = document.getElementById("afterPane");
+    if (afterPane) populateAfterPane(afterPane, q, ans, { animateAfter });
+
+    for (const btn of document.querySelectorAll("#card [data-opt-id]")) {
+      const selected = ans.choice === btn.dataset.optId;
+      btn.classList.toggle("selected", selected);
+      btn.setAttribute("aria-checked", selected ? "true" : "false");
+    }
+
+    const noneBtn = document.getElementById("noneBtn");
+    if (noneBtn) {
+      noneBtn.classList.toggle("selected", isNone);
+      noneBtn.setAttribute("aria-checked", isNone ? "true" : "false");
+    }
+
+    const textarea = document.getElementById("commentBox");
+    if (textarea) {
+      textarea.placeholder = isNone ? "Tell the agent what you want instead..." : "Optional notes, tweaks, or constraints for the agent...";
+      textarea.classList.toggle("needs-comment", needsComment);
+      if (focusComment) textarea.focus();
+    }
+    const warnEl = document.getElementById("commentWarn");
+    if (warnEl) warnEl.hidden = !needsComment;
+
+    const finishSlot = document.getElementById("finishSlot");
+    if (finishSlot) populateFinishSlot(finishSlot);
+  };
+
+  const renderCard = ({ focusComment = false, animateAfter = false } = {}) => {
     const q = DATA.questions[state.index];
     const ans = getAnswer(q.id);
     const total = DATA.questions.length;
     const isLast = state.index === total - 1;
-    const visual = resolveVisual(q, ans);
+    const comparison = resolveComparison(q, ans);
 
     const card = document.getElementById("card");
     card.replaceChildren();
 
-    // Top section: explanation + optional visual
-    const topLeft = el("div", {});
-    const meta = el("div", { className: "q-meta" }, el("span", { className: "q-index", text: `${q.id} \u00B7 ${state.index + 1} of ${total}` }));
-    if (ans.choice === "NONE") {
-      meta.append(el("span", { className: "q-status-tag none", text: "None of the above" }));
-    } else if (ans.choice) {
-      meta.append(el("span", { className: "q-status-tag answered", text: `Picked Option ${ans.choice}` }));
-    }
-    topLeft.append(meta);
-    topLeft.append(el("h2", { className: "q-title", text: q.title }));
-    const broBox = el("div", { className: "bro-copy" }, ...q.bro.map((line) => el("p", { text: line })));
-    topLeft.append(broBox);
-
+    // Compact question header + bro copy + optional technical details
+    const statusTag = el("span", {
+      id: "qStatusTag",
+      className: ans.choice === "NONE" ? "q-status-tag none" : "q-status-tag answered",
+      text: ans.choice === "NONE" ? "None of the above" : (ans.choice ? `Picked Option ${ans.choice}` : ""),
+      hidden: !ans.choice,
+    });
+    const meta = el("div", { className: "q-meta" }, el("span", { className: "q-index", text: `${q.id} \u00B7 ${state.index + 1} of ${total}` }), statusTag);
+    const header = el(
+      "section",
+      { className: "q-header" },
+      el("div", { className: "q-head-row" }, el("h2", { className: "q-title", text: q.title }), meta),
+      el("div", { className: "bro-copy" }, ...q.bro.map((line) => el("p", { text: line })))
+    );
     if (q.details && q.details.length > 0) {
-      const list = el("ul", {}, ...q.details.map((d) => el("li", { text: d })));
-      topLeft.append(el("details", { className: "tech-details" }, el("summary", { text: `Technical details (${q.details.length})` }), list));
-    }
-
-    const top = el("section", { className: visual ? "q-top has-visual" : "q-top" }, topLeft);
-    if (visual) {
-      const canvas = el("div", { className: "visual-canvas" });
-      if (visual.svg) {
-        const svgNode = sanitizeSvg(visual.svg);
-        if (svgNode) canvas.append(svgNode);
-      } else if (visual.image) {
-        canvas.append(el("img", { src: visual.image, alt: visual.alt }));
-      }
-      const vbox = el(
-        "aside",
-        { className: "visual-box" },
+      header.append(
         el(
-          "div",
-          { className: "visual-head" },
-          el("span", { className: "visual-label", text: visual.badge }),
-          el("button", { type: "button", className: "zoom-btn", text: "Zoom", onclick: () => openZoom(visual, `${q.id}: ${q.shortTitle}`) })
-        ),
-        canvas,
-        visual.caption ? el("p", { className: "visual-caption", text: visual.caption }) : null
+          "details",
+          { className: "tech-details" },
+          el("summary", { text: `Technical details (${q.details.length})` }),
+          el("ul", {}, ...q.details.map((d) => el("li", { text: d })))
+        )
       );
-      top.append(vbox);
     }
-    card.append(top);
+    card.append(header);
+
+    // Side-by-side visual comparison: 1) Today vs 2) With selected option
+    const todayCanvas = el("div", { className: "visual-canvas", id: "todayVisualCanvas" });
+    renderVisualNode(todayCanvas, comparison.today);
+    const todayPane = el(
+      "aside",
+      { className: "visual-pane today-pane" },
+      el(
+        "div",
+        { className: "visual-head" },
+        el("span", { className: "pane-tag today-tag", text: comparison.today.tag }),
+        el("button", { type: "button", className: "zoom-btn", text: "Zoom", onclick: () => openZoom(resolveComparison(q, getAnswer(q.id)), `${q.id}: ${q.shortTitle}`) })
+      ),
+      todayCanvas,
+      el("p", { className: "visual-caption", text: comparison.today.caption })
+    );
+
+    const afterPane = el("aside", { className: "visual-pane after-pane", id: "afterPane" });
+    populateAfterPane(afterPane, q, ans, { animateAfter });
+
+    card.append(
+      el(
+        "section",
+        { className: "compare-stage", "aria-label": "Before and after visual comparison" },
+        todayPane,
+        el("div", { className: "compare-arrow", "aria-hidden": "true", text: "\u2192" }),
+        afterPane
+      )
+    );
 
     // Options grid
     const optCount = q.options.length;
@@ -1299,30 +1556,32 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
         { className: "pc-list" },
         ...opt.cons.map((c) => el("li", { className: "pc-con" }, el("span", { className: "pc-mark", text: "\u2212" }), el("span", { text: c })))
       );
-      const optBtn = el(
-        "button",
-        {
-          type: "button",
-          role: "radio",
-          "aria-checked": isSelected ? "true" : "false",
-          className: isSelected ? "opt-card selected" : "opt-card",
-          onclick: () => {
-            setAnswer(q.id, { choice: opt.id });
-            renderAll();
-          },
-        },
+      optGrid.append(
         el(
-          "div",
-          { className: "opt-head" },
-          el("span", { className: "opt-radio", "aria-hidden": "true" }),
-          el("span", { className: "opt-id", text: opt.id }),
-          el("span", { className: "opt-label", text: opt.label }),
-          opt.recommended ? el("span", { className: "rec-badge", text: "\u2605 Recommended" }) : null
-        ),
-        el("p", { className: "opt-summary", text: opt.summary }),
-        el("div", { className: "pros-cons" }, prosList, consList)
+          "button",
+          {
+            type: "button",
+            role: "radio",
+            "data-opt-id": opt.id,
+            "aria-checked": isSelected ? "true" : "false",
+            className: isSelected ? "opt-card selected" : "opt-card",
+            onclick: () => {
+              setAnswer(q.id, { choice: opt.id });
+              syncSelection({ animateAfter: true });
+            },
+          },
+          el(
+            "div",
+            { className: "opt-head" },
+            el("span", { className: "opt-radio", "aria-hidden": "true" }),
+            el("span", { className: "opt-id", text: opt.id }),
+            el("span", { className: "opt-label", text: opt.label }),
+            opt.recommended ? el("span", { className: "rec-badge", text: "\u2605 Recommended" }) : null
+          ),
+          el("p", { className: "opt-summary", text: opt.summary }),
+          el("div", { className: "pros-cons" }, prosList, consList)
+        )
       );
-      optGrid.append(optBtn);
     });
     card.append(optGrid);
 
@@ -1333,12 +1592,13 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
       "button",
       {
         type: "button",
+        id: "noneBtn",
         role: "radio",
         "aria-checked": isNone ? "true" : "false",
         className: isNone ? "none-card selected" : "none-card",
         onclick: () => {
           setAnswer(q.id, { choice: "NONE" });
-          renderAll({ focusComment: true });
+          syncSelection({ focusComment: true, animateAfter: true });
         },
       },
       el(
@@ -1363,6 +1623,8 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
       textarea.classList.toggle("needs-comment", stillNeeds);
       const warnEl = document.getElementById("commentWarn");
       if (warnEl) warnEl.hidden = !stillNeeds;
+      const customText = document.getElementById("customVisualText");
+      if (customText) customText.textContent = textarea.value.trim() || "Describe what you want in the comments box below.";
       const preview = document.getElementById("resultsPreview");
       if (preview) preview.textContent = formatResults();
     });
@@ -1382,35 +1644,9 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
 
     // Final question copy bar
     if (isLast) {
-      const unanswered = DATA.questions
-        .map((item, idx) => ({ item, idx }))
-        .filter(({ item }) => !getAnswer(item.id).choice);
-      const copyStatus = el("span", { id: "copyStatus", className: "copy-status" });
-      const info = el("div", { className: "finish-info" });
-      if (unanswered.length === 0) {
-        info.append(el("span", { text: `All ${total} questions answered.` }));
-      } else {
-        info.append(el("span", { text: `${total - unanswered.length} of ${total} answered \u00B7 jump to unanswered:` }));
-        for (const { item, idx } of unanswered) {
-          info.append(el("button", { type: "button", className: "missing-chip", text: `${item.id}: ${item.shortTitle}`, onclick: () => goTo(idx) }));
-        }
-      }
-      const copyBtn = el("button", {
-        type: "button",
-        id: "copyAllBtn",
-        className: "copy-btn",
-        text: "Copy all results",
-        onclick: () => copyResults(copyStatus),
-      });
-      card.append(
-        el("div", { className: "finish-bar" }, info, el("div", { style: "display:flex;align-items:center;gap:10px;" }, copyStatus, copyBtn)),
-        el(
-          "details",
-          { className: "preview-details" },
-          el("summary", { text: "Preview copied text" }),
-          el("pre", { id: "resultsPreview", className: "preview-pre", text: formatResults() })
-        )
-      );
+      const finishSlot = el("div", { id: "finishSlot", style: "display:grid;gap:6px;" });
+      populateFinishSlot(finishSlot);
+      card.append(finishSlot);
     }
 
     // Mobile inline nav + keyboard hint footer
@@ -1422,7 +1658,7 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
       el(
         "div",
         { className: "card-foot" },
-        el("span", { text: `Keys: \u2190/\u2192 navigate \u00B7 1\u2013${q.options.length} pick \u00B7 0 none \u00B7 C comment` }),
+        el("span", { text: `Keys: \u2190/\u2192 navigate \u00B7 1\u2013${q.options.length} pick & preview \u00B7 0 none \u00B7 C comment` }),
         el("div", { className: "mobile-nav" }, mobilePrev, mobileNext)
       )
     );
@@ -1496,7 +1732,7 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
     } else if (evt.key === "0") {
       evt.preventDefault();
       setAnswer(q.id, { choice: "NONE" });
-      renderAll({ focusComment: true });
+      syncSelection({ focusComment: true, animateAfter: true });
     } else if (evt.key.toLowerCase() === "c") {
       evt.preventDefault();
       const box = document.getElementById("commentBox");
@@ -1506,7 +1742,7 @@ const DATA = /*__BRO_SURVEY_DATA__*/null;
       if (picked) {
         evt.preventDefault();
         setAnswer(q.id, { choice: picked.id });
-        renderAll();
+        syncSelection({ animateAfter: true });
       }
     }
   });

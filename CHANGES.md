@@ -2,6 +2,14 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. The Cursor-to-Claude rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 0.9.158 - Add side-by-side Today vs. Option visuals to bro-survey
+
+Upgrades `/bro-survey` so every question shows both how things work today and how they would work if the selected option were implemented, updating live on option clicks.
+
+- **Side-by-side comparison stage (`assets/template.html`).** Displays a compact **Today** pane beside a reactive **With Option X** pane (`152px` canvas height) directly above the options grid. Clicking any option (or pressing `1`–`9`) swaps only the right-hand pane in place with a smooth transition while keeping Today's animation steady; choosing **None of the above** switches the right pane to reflect the user's live comment; clicking **Zoom** opens both panes side-by-side in a native dialog.
+- **Required Before/After visual validation (`scripts/render.mjs`).** Enforces a question-level `todayVisualSvg` or `todayVisualImage` (accepting `visualSvg`/`visualImage` aliases) and a per-option `visualSvg` or `visualImage` (accepting `afterVisualSvg`/`afterVisualImage` aliases) on every option, base64-inlining local images for both.
+- **Skill docs and tests.** Updated `bro-survey/SKILL.md`, `bro-survey/references/schema.md`, `docs/reference.md`, `README.md`, and `tests/bro-survey.test.mjs`.
+
 ## 0.9.157 - Add bro-survey and bro-status skills
 
 Adds two fork-authored, plain-English skills for fast owner check-ins and rapid blocking-decision triage across all runtimes.

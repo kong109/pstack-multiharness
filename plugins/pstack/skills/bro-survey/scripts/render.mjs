@@ -47,12 +47,12 @@ function inlineImage(source, baseDir) {
   if (/^(?:data:|https?:\/\/)/i.test(trimmed)) return trimmed;
   const candidate = isAbsolute(trimmed) ? trimmed : resolve(baseDir, trimmed);
   if (!existsSync(candidate)) {
-    throw new Error(`visualImage file not found: ${trimmed}`);
+    throw new Error(`visual image file not found: ${trimmed}`);
   }
   const ext = extname(candidate).toLowerCase();
   const mime = MIME_BY_EXT[ext];
   if (!mime) {
-    throw new Error(`unsupported visualImage extension "${ext}" for ${trimmed}`);
+    throw new Error(`unsupported visual image extension "${ext}" for ${trimmed}`);
   }
   const encoded = readFileSync(candidate).toString("base64");
   return `data:${mime};base64,${encoded}`;
@@ -84,6 +84,14 @@ export function validateSurvey(raw, { baseDir = process.cwd() } = {}) {
     const bro = normalizeLines(q.bro, `${prefix} (${id}).bro`);
     const details = normalizeStringList(q.details, `${prefix} (${id}).details`);
 
+    const rawTodaySvg = q.todayVisualSvg ?? q.visualSvg;
+    const rawTodayImg = q.todayVisualImage ?? q.visualImage;
+    const todayVisualSvg = isNonEmptyString(rawTodaySvg) ? rawTodaySvg.trim() : null;
+    const todayVisualImage = rawTodayImg ? inlineImage(rawTodayImg, baseDir) : null;
+    if (!todayVisualSvg && !todayVisualImage) {
+      throw new Error(`${prefix} (${id}): todayVisualSvg or todayVisualImage is required to demonstrate how things work today`);
+    }
+
     if (!Array.isArray(q.options) || q.options.length < 3) {
       throw new Error(`${prefix} (${id}): options must have at least 3 choices (got ${Array.isArray(q.options) ? q.options.length : 0})`);
     }
@@ -109,6 +117,14 @@ export function validateSurvey(raw, { baseDir = process.cwd() } = {}) {
       const recommended = Boolean(opt.recommended);
       if (recommended) recommendedCount += 1;
 
+      const rawOptSvg = opt.visualSvg ?? opt.afterVisualSvg;
+      const rawOptImg = opt.visualImage ?? opt.afterVisualImage;
+      const visualSvg = isNonEmptyString(rawOptSvg) ? rawOptSvg.trim() : null;
+      const visualImage = rawOptImg ? inlineImage(rawOptImg, baseDir) : null;
+      if (!visualSvg && !visualImage) {
+        throw new Error(`${optPrefix} (${optId}): visualSvg or visualImage is required to demonstrate how things work with this option`);
+      }
+
       return {
         id: optId,
         label: opt.label.trim(),
@@ -116,10 +132,10 @@ export function validateSurvey(raw, { baseDir = process.cwd() } = {}) {
         recommended,
         pros,
         cons,
-        visualSvg: isNonEmptyString(opt.visualSvg) ? opt.visualSvg.trim() : null,
-        visualImage: opt.visualImage ? inlineImage(opt.visualImage, baseDir) : null,
-        visualAlt: isNonEmptyString(opt.visualAlt) ? opt.visualAlt.trim() : opt.label.trim(),
-        visualCaption: isNonEmptyString(opt.visualCaption) ? opt.visualCaption.trim() : null,
+        visualSvg,
+        visualImage,
+        visualAlt: isNonEmptyString(opt.visualAlt ?? opt.afterAlt) ? (opt.visualAlt ?? opt.afterAlt).trim() : opt.label.trim(),
+        visualCaption: isNonEmptyString(opt.visualCaption ?? opt.afterCaption) ? (opt.visualCaption ?? opt.afterCaption).trim() : opt.summary.trim(),
       };
     });
 
@@ -133,10 +149,10 @@ export function validateSurvey(raw, { baseDir = process.cwd() } = {}) {
       title: q.title.trim(),
       bro,
       details,
-      visualSvg: isNonEmptyString(q.visualSvg) ? q.visualSvg.trim() : null,
-      visualImage: q.visualImage ? inlineImage(q.visualImage, baseDir) : null,
-      visualAlt: isNonEmptyString(q.visualAlt) ? q.visualAlt.trim() : q.title.trim(),
-      visualCaption: isNonEmptyString(q.visualCaption) ? q.visualCaption.trim() : null,
+      todayVisualSvg,
+      todayVisualImage,
+      todayAlt: isNonEmptyString(q.todayAlt ?? q.visualAlt) ? (q.todayAlt ?? q.visualAlt).trim() : `${q.title.trim()} (today)`,
+      todayCaption: isNonEmptyString(q.todayCaption ?? q.visualCaption) ? (q.todayCaption ?? q.visualCaption).trim() : "How it works today",
       options,
     };
   });

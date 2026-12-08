@@ -176,3 +176,57 @@ A new git worktree has a path the agent CLI has not opened before. Depending on 
 - **`epoch` for `resurrect` (Audit S11)**: Read `instance_id` from `rex whoami --json` (or `rex api call server.status '{}'`). Present and stable on both API revision 24 and API revision 31; never restart a Rex server.
 - **Bracketed paste (`send` with `paste: true`)**: Use `rex api call -s <session> block.event '{"block_id":"...","event":{"type":"paste","payload":{"text":"..."}}}'`, followed by `rex send-key -s <session> -b <block> enter` when `submit: true`.
 - **Key translation (`keys`)**: Translate tmux key names to Rex `send-key` syntax (`Enter` to `enter`, `Escape` to `escape`, `BSpace` to `backspace`, `C-c` to `ctrl+c`, `C-d` to `ctrl+d`, `S-Tab`/`BTab` to `shift+tab`, `M-x` to `alt+x`).
+
+## Rex driver implementation (`drivers/rex.mjs`)
+
+Unit 12 implements all 19 methods of `LaneDriver` in `plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs`. Every call passes an argument list to `rex` with `--autostart=false` and `shell: false`. No method constructs a shell string.
+
+### Session references
+
+Each session reference is an opaque, self-contained `rex:1:<base64url>` string that encodes `{ v: 1, kind, host, sessionId, windowId, blockId }`. `kind` is `"session"` for session-mode `open`, `"window"` for window-mode `open`, and `"pane"` for `split` or adopted block IDs. `close`, `rename`, `focus`, and `isCurrent` branch on `kind` so closing a split closes only that block, closing a window-mode lane closes only that window, and closing a session-mode lane kills the whole session.
+
+### `exec` and `put`
+
+- **`exec`**: Rex detached terminal blocks merge `stdout` and `stderr` in a PTY and can prepend login banners or wrap long lines. `drivers/rex.mjs` runs a detached `com.superlogical.terminal.shell` block executing `[jsBin, "-e", helper, "--", payloadJson]`. The helper spawns `argv` with `shell: false`, separates `stdout` and `stderr`, enforces `timeoutMs`, and writes a base64-framed JSON envelope between `__LANE_EXEC_START__` and `__LANE_EXEC_END__`. This preserves exact streams, exit codes, and `env` across API revisions 24, 31, and 37 on macOS, Linux, and Windows. Timeouts return `{ code: 1, ... }` (never exit `124`), and spawn errors throw `LaneError("error", ...)`. The detached block always closes in `finally`, and any temporary session created on an empty host is killed in `finally`.
+- **`put`**: Calls `rex cp` (with Windows drive paths normalized to `:/C:/...`), which replaces existing files atomically. When `rex cp` fails because the target parent directory does not exist, `put` creates the parent directory via `exec` and retries `rex cp`.
+
+### `OpenOpts` approximations
+
+Rex does not expose every `OpenOpts` field directly. `drivers/rex.mjs` applies the nearest behavior and never fails a lane for these differences:
+
+- **`Pane.size`**: Rex layout splits accept a fractional `ratio` between `0.05` and `0.95`, not fixed row or column counts. When `Pane.percentage` is set, the driver converts it to `ratio = 1 - percentage / 100`. When only `Pane.size` is set, the driver uses the default `0.5` split ratio.
+- **`OpenOpts.focus` in session mode**: `session.create` leaves connected GUI clients on their current session. When `focus` is `true` in session mode, the driver focuses the target block inside the new session and calls `rex do session.select` on a best-effort basis. Headless servers without a GUI client ignore client focus failures.
+- **`OpenOpts.focus: false` with `Pane.focus`**: `rex block focus` activates the block's window as a side effect. When `OpenOpts.focus` is `false`, the driver skips `block focus` and `window focus` after window creation so the caller's active window does not move.
+- **`OpenOpts.after: "current"`**: In window mode, when the caller's window is in the target session, the driver runs `rex window move --after <callerWindowId>` on a best-effort basis. Older servers without `window move` or callers outside that session keep the window at the end.
+
+### `epoch` and `resurrect`
+
+`epoch(host)` reads `boot_id` or `instance_id` from `rex --autostart=false whoami --json`, falling back to `rex api call server.status '{}'`. Rex keeps this value stable while the server runs and generates a new one on restart, so `resurrect` reopens a lane only after a server restart.
+
+### `status`, `watch`, and time resolution
+
+- **Block method names across API revisions**: Rex API revision 37 exposes short block method names (`program_status`, `process`, `title`) on `rex block call` instead of `com.superlogical.terminal.<method>`. The driver tries the qualified name first, falls back to the short name on `has no method`, and caches short-name mode per host.
+- **Urgency and foreground ownership**: `selectProgramStatus` filters OSC 7501 records to those owned by the foreground process (`owner.pid` and `owner.name` matching `foreground`) and ranks `blocked > working > error > done > idle`, breaking ties by latest `updated_at`.
+- **Whole-second time resolution**:
+	- `activeAt`: Taken directly from Rex's OSC 7501 `record.updated_at` on the Rex server's clock and truncated to whole seconds.
+	- `changedAt`: Initialized from `activeAt` when a state is first observed and preserved across repeat reads of the same state and across typed input (because Rex advances `updated_at` on repeated identical status reports). A fresh CLI invocation starts tracking `changedAt` from the record's current `updated_at`.
+	- `now`: Rex `program_status` omits a `now` field on tested revisions (24, 31, and 37). When absent, the driver uses the local clock truncated to whole seconds and floored at `max(activeAt, changedAt)` so minor clock skew never puts `now` earlier than `activeAt`.
+- **`watch`**: Subscribes to `rex events -s <session> --json`, refreshes observations on `program_status_changed`, `program_status_removed`, `child_exited`, and `process_changed`, emits `null` once when the block, window, or session closes or returns to shell, and kills the stream child immediately on `AbortSignal`.
+
+### `reportsState(kind)`
+
+`reportsState(kind)` returns `true` for the four agent CLIs confirmed to emit native OSC 7501 reports to Rex:
+
+- `claude`
+- `agy`
+- `codex`
+- `pi`
+
+All other agent kinds (`gemini`, `grok`, `muse`, `opencode`, `copilot`, `omp`, and unknown strings) return `false`.
+
+### Controller conformance result
+
+Verified on the controller against Rex `1.0.2-preview.2` (API revision 37) via `bun test tests/lane-driver-rex.test.mjs`:
+
+- Fake-transport unit tests: 30 passed, 0 failed.
+- Real-Rex `conformance()` suite (with `readFocus`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-61-*` session): 22 passed, 0 failed, 0 skipped, with 0 leftover `probe-61-*` sessions verified afterward.

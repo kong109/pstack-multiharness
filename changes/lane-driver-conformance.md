@@ -1,0 +1,1 @@
+The lane driver conformance suite now accepts distinct window and pane references and waits for startup and watch cancellation under configurable deadlines. It checks pane environments and atomic file replacement. The test driver keeps simulated pane output in memory.

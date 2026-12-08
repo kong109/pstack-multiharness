@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { LaneError } from "../errors.mjs";
+import { PANE_MARKER_PROGRAM } from "./contract.mjs";
 
 /**
  * @typedef {import("../types.mjs").AgentObservation} AgentObservation
@@ -86,7 +86,13 @@ function runLocalExec(argv, opts, baseEnv) {
         child.kill("SIGTERM");
         const hardKill = setTimeout(() => child.kill("SIGKILL"), 250);
         hardKill.unref?.();
-        reject(new LaneError("timeout", `command timed out after ${timeoutMs}ms: ${argv[0]}`));
+        const stderr = Buffer.concat(stderrChunks).toString("utf8");
+        const diagnostic = `command timed out after ${timeoutMs}ms: ${argv[0]}`;
+        resolve({
+          code: 1,
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: stderr ? `${stderr}\n${diagnostic}` : diagnostic,
+        });
       }, timeoutMs);
       timer.unref?.();
     }
@@ -150,59 +156,6 @@ async function runLocalPut(localPath, hostPath) {
 }
 
 /**
- * Evaluate a `+`-concatenated sequence of single-quoted string literals.
- * @param {string} expr
- * @returns {string | null}
- */
-function evalSingleQuotedConcat(expr) {
-  /** @type {string[]} */
-  const parts = [];
-  const tokenRe = /\s*'((?:\\.|[^'\\])*)'\s*/y;
-  let pos = 0;
-  while (pos < expr.length) {
-    tokenRe.lastIndex = pos;
-    const match = tokenRe.exec(expr);
-    if (!match) return null;
-    parts.push(match[1].replaceAll("\\'", "'").replaceAll("\\\\", "\\"));
-    pos = tokenRe.lastIndex;
-    if (pos < expr.length) {
-      if (expr[pos] !== "+") return null;
-      pos++;
-    }
-  }
-  return parts.length > 0 ? parts.join("") : null;
-}
-
-/**
- * Simulate output (and local marker file writes) for `Pane.run` commands in the test driver.
- * @param {string} runText
- * @param {string | null} host
- * @returns {string}
- */
-function simulateRunOutput(runText, host) {
-  const writeRe = /require\(['"]node:fs['"]\)\.writeFileSync\(\s*'((?:\\.|[^'\\])*)'\s*,\s*([^)]+)\)/;
-  const writeMatch = writeRe.exec(runText);
-  if (writeMatch) {
-    const targetPath = writeMatch[1].replaceAll("\\'", "'").replaceAll("\\\\", "\\");
-    const content = evalSingleQuotedConcat(writeMatch[2].trim());
-    if (content !== null && host === null && existsSync(dirname(targetPath))) {
-      writeFileSync(targetPath, content, "utf8");
-    }
-  }
-
-  const logRe = /console\.log\(\s*([^)]+)\)/;
-  const logMatch = logRe.exec(runText);
-  if (logMatch) {
-    const logged = evalSingleQuotedConcat(logMatch[1].trim());
-    if (logged !== null) {
-      return `${logged}\n`;
-    }
-  }
-
-  return `${runText}\n`;
-}
-
-/**
  * Create an in-memory multiplexer driver whose `exec` and `put` run for real locally.
  *
  * @param {{
@@ -238,6 +191,7 @@ function simulateRunOutput(runText, host) {
  *   setFind: (rule: Map<string, string | null> | Record<string, string | null> | ((host: string | null, name: string) => string | null | undefined) | null) => void,
  *   setEpoch: (valOrFn: string | null | ((host: string | null) => string | null)) => void,
  *   setReportsState: (rule: boolean | Set<string> | ((kind: string) => boolean)) => void,
+ *   readPaneMarker: (path: string) => string | null,
  *   paneInfo: (session: string) => { windowIndex: number, paneIndex: number, isSplit: boolean, spec: Pane, host: string | null } | null,
  * }}
  */
@@ -287,6 +241,8 @@ export function createTestDriver(options = {}) {
 
   /** @type {Map<string, SessionRecord>} */
   const sessions = new Map();
+  /** @type {Map<string, string>} */
+  const paneMarkers = new Map();
   /** @type {Map<string, PaneRecord>} */
   const panes = new Map();
   /** @type {Map<string, Array<(Partial<AgentObservation> & { state: DriverState }) | null>>} */
@@ -421,15 +377,21 @@ export function createTestDriver(options = {}) {
 
   /**
    * @param {Pane} spec
-   * @param {string | null} host
+   * @param {Record<string, string>} [openEnv]
    * @returns {{ output: string, atShell: boolean }}
    */
-  function initialPaneState(spec, host) {
+  function initialPaneState(spec, openEnv) {
     if (spec.run === undefined && spec.argv === undefined) {
       return { output: "", atShell: true };
     }
     if (typeof spec.run === "string") {
-      return { output: simulateRunOutput(spec.run, host), atShell: false };
+      if (spec.run.endsWith(` -e '${PANE_MARKER_PROGRAM}'`)) {
+        const env = { ...baseEnv, ...openEnv, ...spec.env };
+        const text = env.LANE_CONF_PREFIX + env.LANE_CONF_SUFFIX;
+        if (env.LANE_CONF_PATH) paneMarkers.set(env.LANE_CONF_PATH, text);
+        return { output: `${text}\n`, atShell: false };
+      }
+      return { output: `${spec.run}\n`, atShell: false };
     }
     if (Array.isArray(spec.argv)) {
       return { output: `${spec.argv.join(" ")}\n`, atShell: false };
@@ -461,6 +423,9 @@ export function createTestDriver(options = {}) {
     },
     setReportsState(rule) {
       reportsStateRule = rule;
+    },
+    readPaneMarker(path) {
+      return paneMarkers.get(path) ?? null;
     },
     paneInfo(sessionRef) {
       const pane = panes.get(sessionRef);
@@ -542,7 +507,7 @@ export function createTestDriver(options = {}) {
         for (let pIdx = 0; pIdx < win.panes.length; pIdx++) {
           const spec = win.panes[pIdx];
           const ref = `test-pane-${++paneSeq}`;
-          const init = initialPaneState(spec, host);
+          const init = initialPaneState(spec, opts.env);
           /** @type {PaneRecord} */
           const pane = {
             ref,
@@ -771,7 +736,7 @@ export function createTestDriver(options = {}) {
       assertReachable(parentPane.host);
 
       const ref = `test-pane-${++paneSeq}`;
-      const init = initialPaneState(paneSpec, parentPane.host);
+      const init = initialPaneState(paneSpec, sessions.get(parentPane.sessionId)?.opts.env);
       /** @type {PaneRecord} */
       const childPane = {
         ref,

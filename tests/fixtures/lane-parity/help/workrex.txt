@@ -1,0 +1,49 @@
+An opinionated workflow tool that orchestrates git worktrees and Rex
+
+Usage: workrex-0.1.284-rex.2 <COMMAND>
+
+Worktree lifecycle:
+  add          Create a new worktree and Rex window
+  remove       Remove a worktree, Rex window, and branch without merging [rm]
+  rename       Rename a worktree, Rex window/session, and optionally branch
+  merge        Merge a branch, then clean up the worktree and Rex window
+  rebase       Rebase a worktree branch onto its base branch
+  open         Open a Rex window for an existing worktree
+  close        Close a worktree's Rex window (keeps the worktree and branch)
+  resurrect    Restore worktree windows after a Rex or computer crash
+
+Monitoring:
+  dashboard    Show a TUI dashboard of all active workrex agents
+  sidebar      Toggle a live agent status sidebar in Rex
+  list         List all worktrees [ls]
+  path         Get the filesystem path of a worktree
+  status       Query agent status for worktrees
+
+Setup and configuration:
+  init         Generate example .workrex.yaml configuration file
+  setup        Set up agent status tracking hooks and install skills
+  config       Manage global configuration
+  sandbox      Manage sandbox settings
+  remote       Manage SSH remotes that run agents
+  sync-files   Re-apply file operations (copy/symlink) to worktrees
+  claude       Claude Code integration commands
+
+Agent interaction:
+  send         Send a prompt or instruction to a running agent
+  capture      Capture terminal output from a running agent
+  wait         Wait for agents to reach a target status
+  run          Run a command in a worktree's window
+  reap-agents  Exit tracked agent processes older than a configured age
+
+Help and updates:
+  docs         Show detailed documentation (renders README.md)
+  changelog    Show the changelog (what's new in each version)
+  update       Update workrex to the latest version
+  completions  Generate shell completions
+  help         Print help for a command
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Run 'workrex docs' for detailed documentation.

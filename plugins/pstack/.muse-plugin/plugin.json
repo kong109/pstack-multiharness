@@ -371,6 +371,11 @@
         "enabledDefault": true
       },
       {
+        "id": "tackle",
+        "path": "skills/tackle/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "tdd",
         "path": "skills/tdd/SKILL.md",
         "enabledDefault": true

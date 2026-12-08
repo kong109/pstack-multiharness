@@ -1,0 +1,3912 @@
+#!/usr/bin/env bun
+
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { basename, isAbsolute, join, resolve } from "node:path";
+
+import { isMain } from "../plugin.mjs";
+
+export const OPERATIONS = Object.freeze([
+  "available",
+  "exec",
+  "put",
+  "open",
+  "send",
+  "keys",
+  "capture",
+  "status",
+  "watch",
+  "alive",
+  "rename",
+  "focus",
+  "close",
+  "isCurrent",
+  "split",
+  "adopt",
+  "find",
+  "epoch",
+]);
+
+const VALID_OS = new Set(["macos", "linux", "windows"]);
+
+const OS_ROLE_LABELS = Object.freeze({
+  linux: "the Linux host",
+  macos: "the macOS host",
+  windows: "the Windows host",
+});
+
+const NAMED_KEYS = Object.freeze({
+  Enter: "enter",
+  Escape: "escape",
+  Tab: "tab",
+  BTab: "shift+tab",
+  "S-Tab": "shift+tab",
+  Space: "space",
+  BSpace: "backspace",
+  DC: "delete",
+  Up: "up",
+  Down: "down",
+  Left: "left",
+  Right: "right",
+  Home: "home",
+  End: "end",
+  PPage: "pageup",
+  NPage: "pagedown",
+});
+
+const MODIFIER_PREFIXES = Object.freeze([
+  ["C-", "ctrl"],
+  ["M-", "alt"],
+  ["S-", "shift"],
+]);
+
+const STATUS_URGENCY = Object.freeze({
+  blocked: 4,
+  working: 3,
+  error: 2,
+  done: 1,
+});
+
+const RESERVED_SANITIZER_WORDS = new Set([
+  "local",
+  "linux",
+  "macos",
+  "windows",
+  "host",
+  "user",
+  "home",
+  "root",
+  "node",
+  "git",
+  "gh",
+  "rex",
+  "probe",
+  "controller",
+  "main",
+  "shell",
+  "window",
+  "session",
+  "block",
+  "pane",
+  "pass",
+  "fail",
+  "none",
+  "true",
+  "false",
+]);
+
+const DEFAULT_TIMINGS = Object.freeze({
+  commandTimeoutMs: 20_000,
+  waitTimeoutSec: 15,
+  pollIntervalMs: 120,
+  readyTimeoutMs: 4_000,
+  repeatStatusDelayMs: 1_150,
+  typeStatusDelayMs: 1_100,
+  afterTypeSettleMs: 250,
+  watchTimeoutMs: 8_000,
+});
+
+export function normalizePlatform(platform = process.platform) {
+  if (platform === "darwin") return "macos";
+  if (platform === "win32") return "windows";
+  if (platform === "linux") return "linux";
+  return String(platform);
+}
+
+export function resolveConfigPath({ cliConfig = null, env = process.env, home = homedir() } = {}) {
+  if (cliConfig) return resolve(cliConfig);
+  const xdg = env?.XDG_CONFIG_HOME;
+  if (typeof xdg === "string" && xdg.trim() && isAbsolute(xdg.trim())) {
+    return join(xdg.trim(), "lane", "config.yaml");
+  }
+  return join(home, ".config", "lane", "config.yaml");
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function parseLaneConfig(yamlText) {
+  if (typeof yamlText !== "string") {
+    throw new Error("lane config must be a string");
+  }
+  if (typeof Bun === "undefined" || typeof Bun.YAML?.parse !== "function") {
+    throw new Error("Bun.YAML.parse is required; run this tool with bun");
+  }
+  let parsed;
+  try {
+    parsed = Bun.YAML.parse(yamlText);
+  } catch (err) {
+    throw new Error(`failed to parse lane config YAML: ${err.message}`);
+  }
+  if (parsed === null || parsed === undefined) {
+    return { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } };
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error("lane config root must be a YAML mapping");
+  }
+
+  const hosts = {};
+  if (parsed.hosts !== undefined && parsed.hosts !== null) {
+    if (!isPlainObject(parsed.hosts)) {
+      throw new Error("lane config 'hosts' must be a mapping");
+    }
+    for (const [key, entry] of Object.entries(parsed.hosts)) {
+      if (!isPlainObject(entry)) {
+        throw new Error(`lane config host '${key}' must be a mapping`);
+      }
+      const os = typeof entry.os === "string" ? entry.os.trim().toLowerCase() : "";
+      if (!VALID_OS.has(os)) {
+        throw new Error(`lane config host '${key}' has invalid os '${entry.os ?? ""}'`);
+      }
+      const projects =
+        typeof entry.projects === "string" && entry.projects.trim() ? entry.projects.trim() : null;
+      const rex = typeof entry.rex === "string" && entry.rex.trim() ? entry.rex.trim() : null;
+      hosts[key] = { os, projects, ...(rex !== null ? { rex } : {}) };
+    }
+  }
+
+  let repo = null;
+  if (parsed.parity !== undefined && parsed.parity !== null) {
+    if (!isPlainObject(parsed.parity)) {
+      throw new Error("lane config 'parity' must be a mapping");
+    }
+    if (typeof parsed.parity.repo === "string" && parsed.parity.repo.trim()) {
+      repo = parsed.parity.repo.trim();
+    }
+  }
+
+  let author = null;
+  let reviewer = null;
+  if (isPlainObject(parsed.github)) {
+    if (typeof parsed.github.author === "string" && parsed.github.author.trim()) {
+      author = parsed.github.author.trim();
+    }
+    if (typeof parsed.github.reviewer === "string" && parsed.github.reviewer.trim()) {
+      reviewer = parsed.github.reviewer.trim();
+    }
+  }
+
+  return { hosts, parity: { repo }, github: { author, reviewer } };
+}
+
+export function loadConfigFromDisk(configPath) {
+  if (!existsSync(configPath)) {
+    throw new Error(`lane config not found at ${configPath}`);
+  }
+  let text;
+  try {
+    text = readFileSync(configPath, "utf8");
+  } catch (err) {
+    throw new Error(`failed to read lane config at ${configPath}: ${err.message}`);
+  }
+  return parseLaneConfig(text);
+}
+
+export function assignHostRoles(hosts = {}, localOs = normalizePlatform()) {
+  const targets = [
+    {
+      role: "the controller",
+      key: "local",
+      os: localOs,
+      rexHost: null,
+      projects: null,
+    },
+  ];
+  const counts = new Map();
+  for (const [key, entry] of Object.entries(hosts)) {
+    const os = entry.os;
+    const baseRole = OS_ROLE_LABELS[os] ?? `the ${os} host`;
+    const seen = (counts.get(os) ?? 0) + 1;
+    counts.set(os, seen);
+    const role = seen === 1 ? baseRole : `${baseRole} #${seen}`;
+    targets.push({
+      role,
+      key,
+      os,
+      rexHost: entry.rex ?? null,
+      projects: entry.projects ?? null,
+    });
+  }
+  return targets;
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function pathVariants(rawPath) {
+  if (typeof rawPath !== "string") return [];
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, "");
+  if (trimmed.length <= 1) return [];
+  const set = new Set([trimmed]);
+  if (trimmed.includes("\\")) set.add(trimmed.replace(/\\/g, "/"));
+  if (trimmed.includes("/")) set.add(trimmed.replace(/\//g, "\\"));
+  return [...set];
+}
+
+function extractHomeFromPath(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) return null;
+  const normalized = filePath.replace(/\\/g, "/");
+  const unixMatch = normalized.match(/^(\/(?:Users|home)\/[^/]+)/i);
+  if (unixMatch) return unixMatch[1];
+  const winMatch = filePath.match(/^([A-Za-z]:[\\/]+Users[\\/]+[^\\/]+)/i);
+  if (winMatch) return winMatch[1];
+  return null;
+}
+
+function extractUserFromHome(homePath) {
+  if (typeof homePath !== "string" || !homePath.trim()) return null;
+  const normalized = homePath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const unixMatch = normalized.match(/^\/(?:Users|home)\/([^/]+)$/i);
+  if (unixMatch) return unixMatch[1];
+  const winMatch = normalized.match(/^[A-Za-z]:\/Users\/([^/]+)$/i);
+  if (winMatch) return winMatch[1];
+  return null;
+}
+
+function parseHostSpecTokens(rawHost) {
+  const hosts = [];
+  const accounts = [];
+  if (typeof rawHost !== "string" || !rawHost.trim()) return { hosts, accounts };
+  const trimmed = rawHost.trim();
+  hosts.push(trimmed);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username) accounts.push(decodeURIComponent(parsed.username));
+      if (parsed.hostname) hosts.push(parsed.hostname);
+      if (parsed.host && parsed.host !== parsed.hostname) hosts.push(parsed.host);
+    } catch {}
+  } else {
+    const atIdx = trimmed.indexOf("@");
+    const hostPart = atIdx >= 0 ? trimmed.slice(atIdx + 1) : trimmed;
+    if (atIdx > 0) accounts.push(trimmed.slice(0, atIdx));
+    const bareHost = hostPart.replace(/:\d+$/, "");
+    if (bareHost) hosts.push(bareHost);
+    if (hostPart && hostPart !== bareHost) hosts.push(hostPart);
+  }
+  return { hosts, accounts };
+}
+
+export function createSanitizer({
+  hostKeys = [],
+  rexHosts = [],
+  projects = [],
+  accounts = [],
+  homes = [],
+  parityRepo = null,
+  extraTokens = [],
+} = {}) {
+  const literalMap = new Map();
+  const boundaryMap = new Map();
+
+  function addLiteral(token, replacement, { caseInsensitive = false } = {}) {
+    if (typeof token !== "string") return;
+    const clean = token.trim();
+    if (clean.length <= 1) return;
+    const key = `${caseInsensitive ? "i" : "s"}:${caseInsensitive ? clean.toLowerCase() : clean}`;
+    if (!literalMap.has(key)) {
+      literalMap.set(key, { token: clean, replacement, caseInsensitive });
+    }
+  }
+
+  function addBoundary(token, replacement) {
+    if (typeof token !== "string") return;
+    const clean = token.trim();
+    if (clean.length <= 1) return;
+    const lower = clean.toLowerCase();
+    if (RESERVED_SANITIZER_WORDS.has(lower)) return;
+    if (!boundaryMap.has(lower)) {
+      boundaryMap.set(lower, { token: clean, replacement });
+    }
+  }
+
+  function add(opts = {}) {
+    for (const proj of opts.projects ?? []) {
+      for (const variant of pathVariants(proj)) {
+        addLiteral(variant, "<projects>", { caseInsensitive: true });
+      }
+      const derivedHome = extractHomeFromPath(proj);
+      if (derivedHome) {
+        for (const variant of pathVariants(derivedHome)) {
+          addLiteral(variant, "<home>", { caseInsensitive: true });
+        }
+        const derivedUser = extractUserFromHome(derivedHome);
+        if (derivedUser) addBoundary(derivedUser, "<user>");
+      }
+    }
+    for (const home of opts.homes ?? []) {
+      for (const variant of pathVariants(home)) {
+        addLiteral(variant, "<home>", { caseInsensitive: true });
+      }
+      const derivedUser = extractUserFromHome(home);
+      if (derivedUser) addBoundary(derivedUser, "<user>");
+    }
+    if (opts.parityRepo) {
+      addLiteral(opts.parityRepo, "<scratch-repo>", { caseInsensitive: true });
+    }
+    for (const extra of opts.extraTokens ?? []) {
+      if (typeof extra === "string") {
+        addLiteral(extra, "<redacted>");
+      } else if (isPlainObject(extra) && typeof extra.token === "string") {
+        if (extra.boundary) {
+          addBoundary(extra.token, extra.replacement ?? "<redacted>");
+        } else {
+          addLiteral(extra.token, extra.replacement ?? "<redacted>", {
+            caseInsensitive: Boolean(extra.caseInsensitive),
+          });
+        }
+      }
+    }
+    for (const host of opts.rexHosts ?? []) {
+      const parsed = parseHostSpecTokens(host);
+      for (const h of parsed.hosts) addBoundary(h, "<host>");
+      for (const a of parsed.accounts) addBoundary(a, "<user>");
+    }
+    for (const key of opts.hostKeys ?? []) {
+      addBoundary(key, "<host>");
+    }
+    for (const account of opts.accounts ?? []) {
+      addBoundary(account, "<user>");
+    }
+  }
+
+  add({ hostKeys, rexHosts, projects, accounts, homes, parityRepo, extraTokens });
+
+  function scrubLiteralTokens(text) {
+    let out = text;
+    const literals = [...literalMap.values()].sort((a, b) => b.token.length - a.token.length);
+    for (const entry of literals) {
+      const flags = entry.caseInsensitive ? "gi" : "g";
+      out = out.replace(new RegExp(escapeRegex(entry.token), flags), entry.replacement);
+    }
+    return out;
+  }
+
+  function scrubStructuredIdentifiers(text) {
+    const discoveredUsers = new Set();
+    const recordUser = (name) => {
+      if (typeof name !== "string") return;
+      const clean = name.trim();
+      if (clean.length > 1 && !RESERVED_SANITIZER_WORDS.has(clean.toLowerCase())) {
+        discoveredUsers.add(clean);
+      }
+    };
+    let out = text
+      .replace(/(?<![A-Za-z0-9._-])\/(?:Users|home)\/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?=$|\/|[\s"'`:;,.)\]])/g, (_m, user) => {
+        recordUser(user);
+        return "<home>";
+      })
+      .replace(/(?<![A-Za-z0-9._-])[A-Za-z]:(?:\\+|\/)Users(?:\\+|\/)([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?=$|\\|\/|[\s"'`:;,.)\]])/gi, (_m, user) => {
+        recordUser(user);
+        return "<home>";
+      })
+      .replace(/\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\.ts\.net\.?/gi, "<tailnet-host>")
+      .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "<email>")
+      .replace(/((?:Logged in|Failed to log in|log in) to [^\s]+ account )([^\s(]+)/gi, "$1<account>")
+      .replace(/(\baccount\s+)([A-Za-z0-9][A-Za-z0-9-]{0,38})(\s+\()/gi, "$1<account>$3")
+      .replace(/((?:-u|--user)(?:=|\s+))([A-Za-z0-9][A-Za-z0-9-]{0,38})\b/gi, "$1<account>");
+    for (const user of discoveredUsers) {
+      out = out.replace(new RegExp(`(?<![A-Za-z0-9])${escapeRegex(user)}(?![A-Za-z0-9])`, "gi"), "<user>");
+    }
+    return out;
+  }
+
+  function scrubBoundaryTokens(text) {
+    let out = text;
+    const boundaries = [...boundaryMap.values()].sort((a, b) => b.token.length - a.token.length);
+    for (const entry of boundaries) {
+      const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegex(entry.token)}(?![A-Za-z0-9])`, "gi");
+      out = out.replace(re, entry.replacement);
+    }
+    return out;
+  }
+
+  function sanitizeString(input) {
+    if (typeof input !== "string" || input.length === 0) return input;
+    return scrubBoundaryTokens(scrubStructuredIdentifiers(scrubLiteralTokens(input)));
+  }
+
+  function sanitize(value) {
+    if (typeof value === "string") return sanitizeString(value);
+    if (Array.isArray(value)) return value.map((item) => sanitize(item));
+    if (isPlainObject(value)) {
+      const result = {};
+      for (const [k, v] of Object.entries(value)) {
+        result[k] = sanitize(v);
+      }
+      return result;
+    }
+    return value;
+  }
+
+  return { add, sanitizeString, sanitize };
+}
+
+export function rexArgs(rexHost, args = []) {
+  return rexHost ? ["-S", rexHost, ...args] : [...args];
+}
+
+export function translateKey(tmuxKey) {
+  if (typeof tmuxKey !== "string" || tmuxKey.length === 0) {
+    throw new Error("tmux key must be a non-empty string");
+  }
+  if (Object.hasOwn(NAMED_KEYS, tmuxKey)) {
+    return NAMED_KEYS[tmuxKey];
+  }
+
+  const modifiers = [];
+  let rest = tmuxKey;
+  let matched = true;
+  while (matched) {
+    matched = false;
+    if (Object.hasOwn(NAMED_KEYS, rest)) {
+      const mapped = NAMED_KEYS[rest];
+      return modifiers.length > 0 ? `${modifiers.join("+")}+${mapped}` : mapped;
+    }
+    for (const [prefix, rexMod] of MODIFIER_PREFIXES) {
+      if (rest.startsWith(prefix) && rest.length > prefix.length) {
+        modifiers.push(rexMod);
+        rest = rest.slice(prefix.length);
+        matched = true;
+        break;
+      }
+    }
+  }
+
+  const base = Object.hasOwn(NAMED_KEYS, rest)
+    ? NAMED_KEYS[rest]
+    : modifiers.length > 0 && /^[A-Za-z]$/.test(rest)
+      ? rest.toLowerCase()
+      : rest;
+
+  return modifiers.length > 0 ? `${modifiers.join("+")}+${base}` : base;
+}
+
+function matchesForegroundName(ownerName, foreground) {
+  if (typeof ownerName !== "string" || !ownerName) return false;
+  const candidates = new Set();
+  for (const field of [foreground.name, foreground.argv0, foreground.command]) {
+    if (typeof field === "string" && field) {
+      candidates.add(field);
+      candidates.add(basename(field));
+    }
+  }
+  if (Array.isArray(foreground.argv) && typeof foreground.argv[0] === "string" && foreground.argv[0]) {
+    candidates.add(foreground.argv[0]);
+    candidates.add(basename(foreground.argv[0]));
+  }
+  return candidates.has(ownerName);
+}
+
+function parseTimestamp(ts) {
+  if (typeof ts !== "string" || !ts) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(ts);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+export function selectProgramStatus(records, foreground = null) {
+  if (!Array.isArray(records) || records.length === 0) return null;
+
+  const eligible = records.filter((record) => {
+    if (!isPlainObject(record)) return false;
+    if (!record.owner || !foreground) return true;
+    if (record.owner.pid !== undefined && foreground.pid !== undefined && record.owner.pid !== foreground.pid) {
+      return false;
+    }
+    if (record.owner.name !== undefined && !matchesForegroundName(record.owner.name, foreground)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (eligible.length === 0) return null;
+
+  let best = eligible[0];
+  let bestUrgency = STATUS_URGENCY[best.state] ?? 0;
+  let bestTime = parseTimestamp(best.updated_at);
+
+  for (let i = 1; i < eligible.length; i += 1) {
+    const candidate = eligible[i];
+    const urgency = STATUS_URGENCY[candidate.state] ?? 0;
+    const time = parseTimestamp(candidate.updated_at);
+    if (urgency > bestUrgency || (urgency === bestUrgency && time > bestTime)) {
+      best = candidate;
+      bestUrgency = urgency;
+      bestTime = time;
+    }
+  }
+
+  return {
+    state: best.state ?? "unknown",
+    updatedAt: best.updated_at ?? null,
+    record: best,
+  };
+}
+
+export function buildTerminalOptions({
+  argv,
+  cwd,
+  env,
+  shell,
+  keepOpen,
+  apiRevision,
+  os = "linux",
+} = {}) {
+  const options = {};
+  const envEntries = isPlainObject(env) ? Object.entries(env) : [];
+  const hasEnv = envEntries.length > 0;
+  const supportsNativeEnv = typeof apiRevision === "number" && apiRevision >= 31;
+
+  if (Array.isArray(argv) && argv.length > 0) {
+    if (hasEnv && !supportsNativeEnv && os !== "windows") {
+      options.command = ["env", ...envEntries.map(([k, v]) => `${k}=${v}`), ...argv];
+    } else {
+      options.command = [...argv];
+    }
+  }
+
+  if (shell !== undefined) {
+    options.shell = shell;
+    if (shell === "none") {
+      options.login = false;
+    }
+  }
+  if (cwd !== undefined && cwd !== null) {
+    options.cwd = cwd;
+  }
+  if (hasEnv && supportsNativeEnv) {
+    options.env = Object.fromEntries(envEntries);
+  }
+  if (keepOpen !== undefined) {
+    options.exit = { on_completion: !keepOpen };
+  }
+
+  return options;
+}
+
+export function stripAnsi(text) {
+  if (typeof text !== "string") return "";
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/\r\n/g, "\n");
+}
+
+export function assertPrefixed(name, prefix) {
+  if (typeof name !== "string" || !name.startsWith(prefix)) {
+    throw new Error(`probe resource '${name}' must start with prefix '${prefix}'`);
+  }
+  return name;
+}
+
+export function createResourceTracker({
+  issueNumber = 53,
+  runId = randomBytes(3).toString("hex"),
+} = {}) {
+  const issuePrefix = `probe-${issueNumber}-`;
+  const runPrefix = `probe-${issueNumber}-${runId}-`;
+  const sessions = new Set();
+  const allCreatedSessions = new Set();
+  const sessionLabels = new Map();
+  const remoteTempPaths = [];
+  const localTempPaths = new Set();
+
+  return {
+    issuePrefix,
+    runPrefix,
+    sessions,
+    allCreatedSessions,
+    sessionLabels,
+    remoteTempPaths,
+    localTempPaths,
+    name(suffix) {
+      return assertPrefixed(`${runPrefix}${suffix}`, issuePrefix);
+    },
+    trackSession(sessionId, label) {
+      assertPrefixed(label, issuePrefix);
+      sessions.add(sessionId);
+      allCreatedSessions.add(sessionId);
+      sessionLabels.set(sessionId, label);
+    },
+    untrackSession(sessionId) {
+      sessions.delete(sessionId);
+    },
+    trackRemoteTempPath({ path, os, relToHome = false }) {
+      assertPrefixed(basename(path), issuePrefix);
+      remoteTempPaths.push({ path, os, relToHome });
+    },
+    removeTrackedRemoteTempPath(path) {
+      const idx = remoteTempPaths.findIndex((item) => item.path === path);
+      if (idx !== -1) remoteTempPaths.splice(idx, 1);
+    },
+    trackLocalTempPath(path) {
+      localTempPaths.add(path);
+    },
+  };
+}
+
+function createAbortError(reason) {
+  const err = new Error(typeof reason === "string" && reason ? reason : "probe aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+}
+
+function wrapAbortableRunner(runner, signal) {
+  if (!signal) return runner;
+  return {
+    run(args, opts = {}) {
+      throwIfAborted(signal);
+      let onAbort;
+      const abortPromise = new Promise((_, reject) => {
+        onAbort = () => reject(createAbortError(signal.reason));
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      return Promise.race([
+        Promise.resolve(runner.run(args, { ...opts, signal })),
+        abortPromise,
+      ]).finally(() => {
+        signal.removeEventListener("abort", onAbort);
+      });
+    },
+    spawnStreaming(args, opts = {}) {
+      throwIfAborted(signal);
+      const stream = runner.spawnStreaming(args, { ...opts, signal });
+      const onAbort = () => stream.kill();
+      signal.addEventListener("abort", onAbort, { once: true });
+      const origKill = stream.kill.bind(stream);
+      return {
+        ...stream,
+        kill() {
+          signal.removeEventListener("abort", onAbort);
+          origKill();
+        },
+      };
+    },
+  };
+}
+
+export function createDefaultRunner() {
+  function run(args, { timeoutMs = DEFAULT_TIMINGS.commandTimeoutMs, env = process.env, signal = null } = {}) {
+    return new Promise((resolveRun) => {
+      if (signal?.aborted) {
+        resolveRun({ code: 143, stdout: "", stderr: "aborted", durationMs: 0, timedOut: false });
+        return;
+      }
+      const started = performance.now();
+      const child = spawn("rex", args, {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk.toString("utf8");
+      });
+
+      const killChild = () => {
+        child.kill("SIGTERM");
+        setTimeout(() => child.kill("SIGKILL"), 500).unref();
+      };
+
+      const onAbort = () => {
+        killChild();
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killChild();
+      }, timeoutMs);
+
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+      };
+
+      child.on("error", (err) => {
+        cleanupListeners();
+        resolveRun({
+          code: 127,
+          stdout,
+          stderr: stderr ? `${stderr}\n${err.message}` : err.message,
+          durationMs: Math.round(performance.now() - started),
+          timedOut,
+        });
+      });
+
+      child.on("close", (code) => {
+        cleanupListeners();
+        resolveRun({
+          code: code ?? (timedOut ? 124 : 1),
+          stdout,
+          stderr,
+          durationMs: Math.round(performance.now() - started),
+          timedOut,
+        });
+      });
+    });
+  }
+
+  function spawnStreaming(args, { env = process.env } = {}) {
+    const child = spawn("rex", args, {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const lineListeners = [];
+    const closeListeners = [];
+    let buffer = "";
+    let stderr = "";
+
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      let nl = buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl).replace(/\r$/, "");
+        buffer = buffer.slice(nl + 1);
+        for (const fn of lineListeners) fn(line);
+        nl = buffer.indexOf("\n");
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    child.on("close", (code) => {
+      if (buffer.trim()) {
+        for (const fn of lineListeners) fn(buffer.trim());
+        buffer = "";
+      }
+      for (const fn of closeListeners) fn(code ?? 0, stderr);
+    });
+
+    return {
+      onLine(fn) {
+        lineListeners.push(fn);
+      },
+      onClose(fn) {
+        closeListeners.push(fn);
+      },
+      kill() {
+        child.kill("SIGTERM");
+        setTimeout(() => child.kill("SIGKILL"), 300).unref();
+      },
+    };
+  }
+
+  return { run, spawnStreaming };
+}
+
+function tryParseJson(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function extractSessionsList(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (isPlainObject(parsed) && Array.isArray(parsed.sessions)) return parsed.sessions;
+  return null;
+}
+
+function extractWindowsList(sessionJson) {
+  if (!isPlainObject(sessionJson)) return [];
+  if (Array.isArray(sessionJson.windows)) return sessionJson.windows;
+  if (Array.isArray(sessionJson.initial_windows)) return sessionJson.initial_windows;
+  return [];
+}
+
+function extractBlockIdsFromWindow(win) {
+  if (!isPlainObject(win)) return [];
+  if (Array.isArray(win.block_ids) && win.block_ids.length > 0) return win.block_ids;
+  if (Array.isArray(win.blocks) && win.blocks.length > 0) {
+    return win.blocks.map((b) => (typeof b === "string" ? b : b?.block_id ?? b?.id)).filter(Boolean);
+  }
+  if (Array.isArray(win.layers)) {
+    const ids = [];
+    for (const layer of win.layers) {
+      if (!Array.isArray(layer?.blocks)) continue;
+      for (const b of layer.blocks) {
+        const id = typeof b === "string" ? b : b?.block_id ?? b?.id;
+        if (id) ids.push(id);
+      }
+    }
+    if (ids.length > 0) return ids;
+  }
+  if (typeof win.focused_block_id === "string" && win.focused_block_id) {
+    return [win.focused_block_id];
+  }
+  return [];
+}
+
+function extractProgramStatusStatesFromEvent(evt) {
+  if (!isPlainObject(evt)) return [];
+  const inner =
+    evt.type === "session_event" && isPlainObject(evt.payload?.event)
+      ? evt.payload.event
+      : evt;
+  if (inner.type === "block_event" && isPlainObject(inner.payload)) {
+    const name = inner.payload.name ?? "";
+    if (name === "program_status_changed" || name.includes("program_status")) {
+      const rec = inner.payload.payload?.record;
+      if (rec?.state) return [rec.state];
+      if (Array.isArray(inner.payload.payload?.records)) {
+        return inner.payload.payload.records.map((r) => r?.state).filter(Boolean);
+      }
+    }
+    return [];
+  }
+  const type = inner.type ?? inner.event ?? "";
+  if (type === "program_status_changed" || type.includes("program_status")) {
+    if (inner.record?.state) return [inner.record.state];
+    if (inner.payload?.record?.state) return [inner.payload.record.state];
+    if (Array.isArray(inner.records)) return inner.records.map((r) => r?.state).filter(Boolean);
+    if (Array.isArray(inner.payload?.records)) return inner.payload.records.map((r) => r?.state).filter(Boolean);
+    if (inner.state) return [inner.state];
+    if (inner.payload?.state) return [inner.payload.state];
+  }
+  return [];
+}
+
+function extractTargetResolveHit(parsed) {
+  if (!isPlainObject(parsed)) return null;
+  if (Array.isArray(parsed.results) && parsed.results.length > 0) {
+    const first = parsed.results[0];
+    if (first?.status === "resolved" && isPlainObject(first.target)) {
+      return first.target;
+    }
+    return null;
+  }
+  if (parsed.session_id || parsed.window_id || parsed.block_id || parsed.id) {
+    return parsed;
+  }
+  return null;
+}
+
+function formatCmd(rexHost, args) {
+  const full = rexHost ? ["rex", "-S", "<host>", ...args] : ["rex", ...args];
+  return full
+    .map((part) => (/\s|['"{}]/.test(part) ? JSON.stringify(part) : part))
+    .join(" ");
+}
+
+function sleep(ms, signal = null) {
+  if (signal?.aborted) return Promise.reject(createAbortError(signal.reason));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolveSleep, rejectSleep) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectSleep(createAbortError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, ms);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function extractWhoamiFields(data) {
+  const server = isPlainObject(data?.server) ? data.server : data ?? {};
+  const location = isPlainObject(data?.location) ? data.location : data ?? {};
+  const tailscale = isPlainObject(data?.tailscale) ? data.tailscale : isPlainObject(server?.tailscale) ? server.tailscale : null;
+  return {
+    rexVersion: server.rex_version ?? data?.rex_version ?? server.version ?? null,
+    apiRevision: server.api_revision ?? data?.api_revision ?? null,
+    instanceId: server.instance_id ?? data?.instance_id ?? null,
+    hostId: server.host_id ?? data?.host_id ?? null,
+    account: data?.account ?? server.account ?? null,
+    logPath: data?.log_path ?? server.log_path ?? null,
+    tailscaleDns: tailscale?.dns_name ?? null,
+    tailscaleLogin: tailscale?.account?.login_name ?? null,
+    sessionId: location.session_id ?? null,
+    windowId: location.window_id ?? null,
+    blockId: location.block_id ?? null,
+  };
+}
+
+async function callBlockMethod(runner, rexHost, sessionId, blockId, method, argsObj, timings) {
+  const baseArgs = ["block", "call", "-s", sessionId, "-b", blockId, method];
+  if (argsObj !== undefined) baseArgs.push(JSON.stringify(argsObj));
+  let res = await runner.run(rexArgs(rexHost, baseArgs), { timeoutMs: timings.commandTimeoutMs });
+  if (res.code !== 0 && method.includes(".")) {
+    const shortMethod = method.split(".").pop();
+    const fallbackArgs = ["block", "call", "-s", sessionId, "-b", blockId, shortMethod];
+    if (argsObj !== undefined) fallbackArgs.push(JSON.stringify(argsObj));
+    const retry = await runner.run(rexArgs(rexHost, fallbackArgs), { timeoutMs: timings.commandTimeoutMs });
+    if (retry.code === 0) res = retry;
+  }
+  return { ...res, parsed: tryParseJson(res.stdout) };
+}
+
+async function execInSession({
+  runner,
+  target,
+  sessionId,
+  argv,
+  cwd,
+  env,
+  shell,
+  interactive,
+  keepOpen = true,
+  apiRevision,
+  timings,
+}) {
+  const started = performance.now();
+  const options = buildTerminalOptions({
+    argv,
+    cwd,
+    env,
+    shell,
+    keepOpen,
+    apiRevision,
+    os: target.os,
+  });
+  if (interactive) {
+    options.interactive = true;
+  }
+  const payload = {
+    flavor: "com.superlogical.terminal.shell",
+    options,
+  };
+  const createArgs = ["api", "call", "-s", sessionId, "session.new_block", JSON.stringify(payload)];
+  const created = await runner.run(rexArgs(target.rexHost, createArgs), {
+    timeoutMs: timings.commandTimeoutMs,
+  });
+  const createdJson = tryParseJson(created.stdout);
+  const blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
+
+  if (created.code !== 0 || !blockId) {
+    return {
+      ok: false,
+      exitCode: null,
+      output: "",
+      stderr: created.stderr || created.stdout,
+      blockId: null,
+      durationMs: Math.round(performance.now() - started),
+      command: formatCmd(target.rexHost, ["api", "call", "-s", "<session>", "session.new_block", "..."]),
+    };
+  }
+
+  try {
+    const waitArgs = [
+      "wait",
+      "-s",
+      sessionId,
+      blockId,
+      "--for",
+      `${timings.waitTimeoutSec}s`,
+      "--json",
+    ];
+    const waitRes = await runner.run(rexArgs(target.rexHost, waitArgs), {
+      timeoutMs: Math.max(timings.commandTimeoutMs, (timings.waitTimeoutSec + 5) * 1000),
+    });
+    const waitJson = tryParseJson(waitRes.stdout);
+    let exitCode =
+      typeof waitJson?.exit_code === "number"
+        ? waitJson.exit_code
+        : typeof waitJson?.payload?.exit_code === "number"
+          ? waitJson.payload.exit_code
+          : typeof waitJson?.exit_status === "number"
+            ? waitJson.exit_status
+            : null;
+
+    if (exitCode === null) {
+      const proc = await callBlockMethod(
+        runner,
+        target.rexHost,
+        sessionId,
+        blockId,
+        "com.superlogical.terminal.process",
+        undefined,
+        timings,
+      );
+      if (typeof proc.parsed?.last_exit?.exit_code === "number") {
+        exitCode = proc.parsed.last_exit.exit_code;
+      }
+    }
+
+    const capArgs = ["capture", "-s", sessionId, "-b", blockId, "--trim", "--unwrap"];
+    const capRes = await runner.run(rexArgs(target.rexHost, capArgs), {
+      timeoutMs: timings.commandTimeoutMs,
+    });
+    const output = stripAnsi(capRes.stdout).trim();
+
+    return {
+      ok: exitCode !== null,
+      exitCode,
+      output,
+      stderr: waitRes.stderr || capRes.stderr || "",
+      blockId,
+      durationMs: Math.round(performance.now() - started),
+      command: formatCmd(target.rexHost, ["api", "call", "-s", "<session>", "session.new_block", "..."]),
+    };
+  } finally {
+    await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", sessionId, blockId]), {
+      timeoutMs: timings.commandTimeoutMs,
+    });
+  }
+}
+
+async function pollCaptureForMarker({
+  runner,
+  rexHost,
+  sessionId,
+  blockId,
+  marker,
+  timings,
+  signal = null,
+}) {
+  const deadline = performance.now() + timings.readyTimeoutMs;
+  let lastOutput = "";
+  while (performance.now() <= deadline) {
+    if (signal?.aborted) throw createAbortError(signal.reason);
+    const cap = await runner.run(
+      rexArgs(rexHost, ["capture", "-s", sessionId, "-b", blockId, "--trim", "--unwrap"]),
+      { timeoutMs: timings.commandTimeoutMs },
+    );
+    lastOutput = stripAnsi(cap.stdout);
+    if (lastOutput.includes(marker)) {
+      return { found: true, output: lastOutput };
+    }
+    if (timings.pollIntervalMs <= 0) break;
+    await sleep(timings.pollIntervalMs, signal);
+  }
+  return { found: lastOutput.includes(marker), output: lastOutput };
+}
+
+async function probeToolingPath({ runner, target, sessionId, apiRevision, timings }) {
+  const tools = ["git", "gh", "node"];
+  const result = {
+    loginShell: {},
+    directNoShell: {},
+    nodeBin: "node",
+    nodeBinResolvedViaLoginShell: false,
+    nodeBinSource: "direct-node",
+    hasJsRuntime: false,
+  };
+
+  for (const mode of ["loginShell", "directNoShell"]) {
+    const shellOpt = mode === "directNoShell" ? "none" : undefined;
+    for (const tool of tools) {
+      const execRes = await execInSession({
+        runner,
+        target,
+        sessionId,
+        argv: [tool, "--version"],
+        shell: shellOpt,
+        apiRevision,
+        timings,
+      });
+      const lines = execRes.output.split("\n").map((l) => l.trim()).filter(Boolean);
+      const firstLine = lines[0] ?? "";
+      const found = execRes.exitCode === 0 && firstLine.length > 0;
+      const errorDetail = found
+        ? null
+        : lines.find((l) => /dyld|not found|command not found|not recognized|error|signal/i.test(l)) ??
+          (execRes.stderr.trim() || (execRes.exitCode !== null ? `exit ${execRes.exitCode}` : "failed"));
+      result[mode][tool] = {
+        found,
+        exitCode: execRes.exitCode,
+        version: found ? firstLine : null,
+        error: errorDetail,
+      };
+    }
+  }
+
+  if (result.directNoShell.node?.found) {
+    result.hasJsRuntime = true;
+  } else {
+    const candidates = [
+      ...(result.loginShell.node?.found
+        ? [{ label: "login-node", opts: { argv: ["node", "-e", "console.log(process.execPath)"], shell: undefined } }]
+        : []),
+      {
+        label: "interactive-node",
+        opts: { argv: ["node", "-e", "console.log(process.execPath)"], shell: undefined, interactive: true },
+      },
+      {
+        label: "login-bun",
+        opts: { argv: ["bun", "-e", "console.log(process.execPath)"], shell: undefined },
+      },
+      {
+        label: "interactive-bun",
+        opts: { argv: ["bun", "-e", "console.log(process.execPath)"], shell: undefined, interactive: true },
+      },
+    ];
+    for (const cand of candidates) {
+      const pathRes = await execInSession({
+        runner,
+        target,
+        sessionId,
+        argv: cand.opts.argv,
+        shell: cand.opts.shell,
+        interactive: cand.opts.interactive,
+        apiRevision,
+        timings,
+      });
+      const resolved = pathRes.output
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l && !/^Last login:/i.test(l))
+        .pop();
+      if (pathRes.exitCode === 0 && resolved && (resolved.startsWith("/") || /^[A-Za-z]:[\\/]/.test(resolved))) {
+        result.nodeBin = resolved;
+        result.nodeBinResolvedViaLoginShell = cand.label === "login-node";
+        result.nodeBinSource = cand.label;
+        result.hasJsRuntime = true;
+        break;
+      }
+    }
+    if (!result.hasJsRuntime && target.key === "local" && process.execPath) {
+      const localCheck = await execInSession({
+        runner,
+        target,
+        sessionId,
+        argv: [process.execPath, "-e", "console.log('PROBE_JS_OK')"],
+        shell: "none",
+        apiRevision,
+        timings,
+      });
+      if (localCheck.exitCode === 0 && localCheck.output.includes("PROBE_JS_OK")) {
+        result.nodeBin = process.execPath;
+        result.nodeBinSource = "controller-execPath";
+        result.hasJsRuntime = true;
+      } else {
+        result.nodeBinSource = "none";
+      }
+    } else if (!result.hasJsRuntime) {
+      result.nodeBinSource = "none";
+    }
+  }
+
+  return result;
+}
+
+async function readRemoteTempFile({ runner, target, sessionId, remoteRel, nodeBin, hasJsRuntime, apiRevision, timings }) {
+  if (hasJsRuntime) {
+    return execInSession({
+      runner,
+      target,
+      sessionId,
+      argv: [
+        nodeBin,
+        "-e",
+        "const fs=require('fs'),os=require('os'),p=require('path');console.log(fs.readFileSync(p.join(os.homedir(),process.argv[1]),'utf8').trim())",
+        remoteRel,
+      ],
+      shell: "none",
+      apiRevision,
+      timings,
+    });
+  }
+  if (target.os === "windows") {
+    return execInSession({
+      runner,
+      target,
+      sessionId,
+      argv: ["cmd", "/c", `type "%USERPROFILE%\\${remoteRel}"`],
+      shell: "none",
+      apiRevision,
+      timings,
+    });
+  }
+  return execInSession({
+    runner,
+    target,
+    sessionId,
+    argv: ["sh", "-c", 'cat -- "$HOME/$1"', "_", remoteRel],
+    shell: "none",
+    apiRevision,
+    timings,
+  });
+}
+
+async function removeRemoteTempFile({ runner, target, sessionId, entry, nodeBin, hasJsRuntime, apiRevision, timings }) {
+  if (hasJsRuntime) {
+    const mode = entry.relToHome ? "rel" : "abs";
+    const rmScript =
+      "const fs=require('fs'),os=require('os'),p=require('path');" +
+      "const t=process.argv[1]==='rel'?p.join(os.homedir(),process.argv[2]):process.argv[2];" +
+      "fs.rmSync(t,{recursive:true,force:true});" +
+      "console.log(fs.existsSync(t)?'STILL_EXISTS':'REMOVED');";
+    return execInSession({
+      runner,
+      target,
+      sessionId,
+      argv: [nodeBin, "-e", rmScript, mode, entry.path],
+      shell: "none",
+      apiRevision,
+      timings,
+    });
+  }
+  if (target.os === "windows") {
+    const fullExpr = entry.relToHome ? `%USERPROFILE%\\${entry.path}` : entry.path;
+    return execInSession({
+      runner,
+      target,
+      sessionId,
+      argv: ["cmd", "/c", `del /f /q "${fullExpr}" & if not exist "${fullExpr}" echo REMOVED`],
+      shell: "none",
+      apiRevision,
+      timings,
+    });
+  }
+  const shScript = entry.relToHome
+    ? 'f="$HOME/$1"; rm -f -- "$f" && [ ! -e "$f" ] && echo REMOVED'
+    : 'f="$1"; rm -f -- "$f" && [ ! -e "$f" ] && echo REMOVED';
+  return execInSession({
+    runner,
+    target,
+    sessionId,
+    argv: ["sh", "-c", shScript, "_", entry.path],
+    shell: "none",
+    apiRevision,
+    timings,
+  });
+}
+
+async function probeWindowsGithub({ runner, target, sessionId, parityRepo, apiRevision, timings }) {
+  if (target.os !== "windows" || !parityRepo) return null;
+
+  const ghAuth = await execInSession({
+    runner,
+    target,
+    sessionId,
+    argv: ["gh", "auth", "status"],
+    shell: undefined,
+    apiRevision,
+    timings,
+  });
+
+  const gitLsRemote = await execInSession({
+    runner,
+    target,
+    sessionId,
+    argv: ["git", "ls-remote", `https://github.com/${parityRepo}.git`, "HEAD"],
+    shell: undefined,
+    apiRevision,
+    timings,
+  });
+
+  const ghDetail =
+    ghAuth.exitCode === 0
+      ? (() => {
+          const store = /keyring/i.test(ghAuth.output) ? "keyring" : "configured";
+          const proto = /protocol:\s*([a-z]+)/i.exec(ghAuth.output)?.[1] ?? "unknown";
+          return `authenticated (${store}, protocol=${proto})`;
+        })()
+      : ghAuth.output || ghAuth.stderr || "failed";
+
+  return {
+    ghAuth: {
+      ok: ghAuth.exitCode === 0,
+      code: ghAuth.exitCode,
+      detail: ghDetail,
+    },
+    gitLsRemote: {
+      ok: gitLsRemote.exitCode === 0,
+      code: gitLsRemote.exitCode,
+      detail:
+        gitLsRemote.exitCode === 0
+          ? "HEAD resolved"
+          : gitLsRemote.output || gitLsRemote.stderr || "failed",
+    },
+  };
+}
+
+function makeSkippedOps(reason) {
+  const ops = {};
+  for (const op of OPERATIONS) {
+    if (op === "available") continue;
+    ops[op] = {
+      status: "not_possible",
+      ok: false,
+      command: "-",
+      durationMs: 0,
+      detail: reason,
+    };
+  }
+  return ops;
+}
+
+async function runOpSafe(fn, fallbackCommand = "-") {
+  const started = performance.now();
+  try {
+    return await fn(started);
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+    return {
+      status: "fail",
+      ok: false,
+      command: fallbackCommand,
+      durationMs: Math.round(performance.now() - started),
+      detail: err?.message ?? String(err),
+    };
+  }
+}
+
+async function cleanupHost({
+  runner,
+  target,
+  tracker,
+  mainSessionId,
+  nodeBin,
+  hasJsRuntime = true,
+  apiRevision,
+  timings,
+  fsOps,
+}) {
+  const remainingFiles = [];
+  const remainingSessions = [];
+  const errors = [];
+
+  if (mainSessionId && tracker.remoteTempPaths.length > 0) {
+    for (const entry of [...tracker.remoteTempPaths]) {
+      try {
+        const res = await removeRemoteTempFile({
+          runner,
+          target,
+          sessionId: mainSessionId,
+          entry,
+          nodeBin,
+          hasJsRuntime,
+          apiRevision,
+          timings,
+        });
+        if (res.exitCode !== 0 || !res.output.includes("REMOVED")) {
+          remainingFiles.push(entry.path);
+          errors.push(`failed to remove remote temp file ${entry.path}`);
+        } else {
+          tracker.removeTrackedRemoteTempPath(entry.path);
+        }
+      } catch (err) {
+        remainingFiles.push(entry.path);
+        errors.push(`remote temp file cleanup error: ${err.message}`);
+      }
+    }
+  } else if (tracker.remoteTempPaths.length > 0) {
+    for (const entry of tracker.remoteTempPaths) {
+      remainingFiles.push(entry.path);
+      errors.push(`no live probe session to remove remote temp file ${entry.path}`);
+    }
+  }
+
+  const killedIds = new Set();
+  for (const sessionId of [...tracker.sessions]) {
+    try {
+      const killRes = await runner.run(rexArgs(target.rexHost, ["kill", sessionId]), {
+        timeoutMs: timings.commandTimeoutMs,
+      });
+      if (killRes.code === 0 || /not found|no such/i.test(killRes.stderr)) {
+        tracker.untrackSession(sessionId);
+        killedIds.add(sessionId);
+      } else {
+        errors.push(`kill ${sessionId} exited ${killRes.code}: ${killRes.stderr.trim()}`);
+      }
+    } catch (err) {
+      errors.push(`kill ${sessionId} threw: ${err.message}`);
+    }
+  }
+
+  if (target.rexHost !== null || target.key === "local") {
+    try {
+      const sweepLsRes = await runner.run(rexArgs(target.rexHost, ["ls", "--json"]), {
+        timeoutMs: timings.commandTimeoutMs,
+      });
+      const sweepList = extractSessionsList(tryParseJson(sweepLsRes.stdout));
+      if (sweepLsRes.code === 0 && Array.isArray(sweepList)) {
+        const orphans = sweepList.filter((sess) => {
+          const id = sess?.session_id ?? sess?.id ?? "";
+          const label = sess?.label ?? sess?.name ?? "";
+          return (
+            id &&
+            !killedIds.has(id) &&
+            (label.startsWith(tracker.runPrefix) || tracker.allCreatedSessions.has(id))
+          );
+        });
+        for (const orphan of orphans) {
+          const orphanId = orphan.session_id ?? orphan.id;
+          try {
+            const killRes = await runner.run(rexArgs(target.rexHost, ["kill", orphanId]), {
+              timeoutMs: timings.commandTimeoutMs,
+            });
+            if (killRes.code === 0 || /not found|no such/i.test(killRes.stderr)) {
+              tracker.untrackSession(orphanId);
+            } else {
+              errors.push(`sweep kill ${orphanId} exited ${killRes.code}: ${killRes.stderr.trim()}`);
+            }
+          } catch (err) {
+            errors.push(`sweep kill ${orphanId} threw: ${err.message}`);
+          }
+        }
+      }
+    } catch (err) {
+      errors.push(`orphan sweep error: ${err.message}`);
+    }
+  }
+
+  for (const localPath of [...tracker.localTempPaths]) {
+    try {
+      fsOps.rmSync(localPath, { recursive: true, force: true });
+      tracker.localTempPaths.delete(localPath);
+    } catch (err) {
+      errors.push(`local temp cleanup failed for ${localPath}: ${err.message}`);
+    }
+  }
+
+  if (target.rexHost !== null || target.key === "local") {
+    try {
+      const lsRes = await runner.run(rexArgs(target.rexHost, ["ls", "--json"]), {
+        timeoutMs: timings.commandTimeoutMs,
+      });
+      const parsed = tryParseJson(lsRes.stdout);
+      const list = extractSessionsList(parsed);
+      if (lsRes.code !== 0 || !list) {
+        errors.push(`cleanup verification 'ls --json' failed (code ${lsRes.code})`);
+      } else {
+        for (const sess of list) {
+          const id = sess?.session_id ?? sess?.id ?? "";
+          const label = sess?.label ?? sess?.name ?? "";
+          if (label.startsWith(tracker.runPrefix) || tracker.allCreatedSessions.has(id)) {
+            remainingSessions.push(label || id);
+          }
+        }
+      }
+    } catch (err) {
+      errors.push(`cleanup verification error: ${err.message}`);
+    }
+  }
+
+  return {
+    verified: remainingSessions.length === 0 && remainingFiles.length === 0 && errors.length === 0,
+    remainingSessions,
+    remainingFiles,
+    errors,
+  };
+}
+
+export async function probeHost({
+  target,
+  runner: rawRunner,
+  sanitizer,
+  parityRepo = null,
+  issueNumber = 53,
+  runId = randomBytes(3).toString("hex"),
+  env = process.env,
+  timings = DEFAULT_TIMINGS,
+  fsOps = { mkdtempSync, writeFileSync, rmSync },
+  signal = null,
+}) {
+  const effectiveTimings = { ...DEFAULT_TIMINGS, ...timings };
+  const runner = wrapAbortableRunner(rawRunner, signal);
+  const tracker = createResourceTracker({ issueNumber, runId });
+  const operations = {};
+
+  if (target.key !== "local" && !target.rexHost) {
+    return {
+      role: target.role,
+      os: target.os,
+      rexVersion: null,
+      apiRevision: null,
+      available: false,
+      toolingPath: null,
+      windowsGithub: null,
+      operations: {
+        available: {
+          status: "not_possible",
+          ok: false,
+          command: "-",
+          durationMs: 0,
+          detail: "no rex host configured",
+        },
+        ...makeSkippedOps("no rex host configured"),
+      },
+      cleanup: { verified: true, remainingSessions: [], remainingFiles: [], errors: [] },
+    };
+  }
+
+  const whoamiCmd = formatCmd(target.rexHost, ["whoami", "--json"]);
+  const whoamiRes = await runner.run(rexArgs(target.rexHost, ["whoami", "--json"]), {
+    timeoutMs: effectiveTimings.commandTimeoutMs,
+  });
+  const whoamiJson = tryParseJson(whoamiRes.stdout);
+
+  if (whoamiRes.code !== 0 || !whoamiJson) {
+    return {
+      role: target.role,
+      os: target.os,
+      rexVersion: null,
+      apiRevision: null,
+      available: false,
+      toolingPath: null,
+      windowsGithub: null,
+      operations: {
+        available: {
+          status: "fail",
+          ok: false,
+          command: whoamiCmd,
+          durationMs: whoamiRes.durationMs,
+          detail: whoamiRes.stderr.trim() || "host unreachable",
+        },
+        ...makeSkippedOps("host unreachable"),
+      },
+      cleanup: { verified: true, remainingSessions: [], remainingFiles: [], errors: [] },
+    };
+  }
+
+  const whoami = extractWhoamiFields(whoamiJson);
+  sanitizer.add({
+    accounts: [whoami.account, whoami.tailscaleLogin].filter(Boolean),
+    homes: [extractHomeFromPath(whoami.logPath)].filter(Boolean),
+    extraTokens: [
+      whoami.tailscaleDns ? { token: whoami.tailscaleDns, replacement: "<tailnet-host>", caseInsensitive: true } : null,
+    ].filter(Boolean),
+  });
+
+  operations.available = {
+    status: "pass",
+    ok: true,
+    command: whoamiCmd,
+    durationMs: whoamiRes.durationMs,
+    detail: `rex ${whoami.rexVersion ?? "unknown"} (api rev ${whoami.apiRevision ?? "unknown"})`,
+  };
+
+  let mainSessionId = null;
+  let toolingPath = null;
+  let windowsGithub = null;
+  let nodeBin = "node";
+  let hasJsRuntime = false;
+  let cleanup = { verified: false, remainingSessions: [], remainingFiles: [], errors: [] };
+
+  try {
+    operations.epoch = await runOpSafe(async (started) => {
+      let id1 = whoami.instanceId;
+      let id2 = null;
+      let usedCmd = whoamiCmd;
+      if (id1) {
+        const secondRes = await runner.run(rexArgs(target.rexHost, ["whoami", "--json"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        id2 = extractWhoamiFields(tryParseJson(secondRes.stdout)).instanceId;
+      }
+      if (!id1 || !id2) {
+        usedCmd = formatCmd(target.rexHost, ["api", "call", "server.status", "{}"]);
+        const s1Res = await runner.run(
+          rexArgs(target.rexHost, ["api", "call", "server.status", "{}"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const s2Res = await runner.run(
+          rexArgs(target.rexHost, ["api", "call", "server.status", "{}"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        id1 = s1Res.code === 0 ? tryParseJson(s1Res.stdout)?.instance_id ?? null : null;
+        id2 = s2Res.code === 0 ? tryParseJson(s2Res.stdout)?.instance_id ?? null : null;
+      }
+      const stable = typeof id1 === "string" && id1.length > 0 && id1 === id2;
+      return {
+        status: stable ? "pass" : "fail",
+        ok: stable,
+        command: usedCmd,
+        durationMs: Math.round(performance.now() - started),
+        detail: stable ? "instance_id non-empty and stable across 2 reads" : "instance_id missing or unstable",
+      };
+    }, whoamiCmd);
+
+    const initialLsRes = await runner.run(rexArgs(target.rexHost, ["ls", "--json"]), {
+      timeoutMs: effectiveTimings.commandTimeoutMs,
+    });
+    const initialSessions = extractSessionsList(tryParseJson(initialLsRes.stdout)) ?? [];
+    const preExistingSession = initialSessions.find((s) => {
+      const label = s?.label ?? s?.name ?? "";
+      return !label.startsWith(tracker.issuePrefix);
+    }) ?? null;
+    if (preExistingSession?.label) {
+      sanitizer.add({
+        extraTokens: [{ token: preExistingSession.label, replacement: "<existing-session>", boundary: true }],
+      });
+    }
+
+    const mainLabel = tracker.name("main");
+    const newMainRes = await runner.run(rexArgs(target.rexHost, ["new", mainLabel, "--json"]), {
+      timeoutMs: effectiveTimings.commandTimeoutMs,
+    });
+    const newMainJson = tryParseJson(newMainRes.stdout);
+    mainSessionId = newMainJson?.session_id ?? newMainJson?.id ?? null;
+    if (newMainRes.code !== 0 || !mainSessionId) {
+      throw new Error(
+        `failed to create main probe session: ${newMainRes.stderr.trim() || newMainRes.stdout.trim()}`,
+      );
+    }
+    tracker.trackSession(mainSessionId, mainLabel);
+
+    toolingPath = await probeToolingPath({
+      runner,
+      target,
+      sessionId: mainSessionId,
+      apiRevision: whoami.apiRevision,
+      timings: effectiveTimings,
+    });
+    nodeBin = toolingPath.nodeBin;
+    hasJsRuntime = toolingPath.hasJsRuntime;
+
+    const homeProbe = await execInSession({
+      runner,
+      target,
+      sessionId: mainSessionId,
+      argv: [nodeBin, "-e", "console.log(require('os').homedir())"],
+      shell: "none",
+      apiRevision: whoami.apiRevision,
+      timings: effectiveTimings,
+    });
+    const remoteHome = homeProbe.output.split("\n").map((l) => l.trim()).filter(Boolean).pop();
+    if (homeProbe.exitCode === 0 && remoteHome) {
+      sanitizer.add({ homes: [remoteHome] });
+    }
+
+    windowsGithub = await probeWindowsGithub({
+      runner,
+      target,
+      sessionId: mainSessionId,
+      parityRepo,
+      apiRevision: whoami.apiRevision,
+      timings: effectiveTimings,
+    });
+
+    operations.exec = await runOpSafe(async (started) => {
+      const argvRes = await execInSession({
+        runner,
+        target,
+        sessionId: mainSessionId,
+        argv: [
+          nodeBin,
+          "-e",
+          "console.log(JSON.stringify(process.argv.slice(1)))",
+          "--",
+          "hello world",
+          "$HOME;echo no",
+        ],
+        shell: "none",
+        apiRevision: whoami.apiRevision,
+        timings: effectiveTimings,
+      });
+      const argvOk = argvRes.exitCode === 0 && argvRes.output.includes('["hello world","$HOME;echo no"]');
+
+      const exitRes = await execInSession({
+        runner,
+        target,
+        sessionId: mainSessionId,
+        argv: [nodeBin, "-e", "process.exit(7)"],
+        shell: "none",
+        apiRevision: whoami.apiRevision,
+        timings: effectiveTimings,
+      });
+      const exitOk = exitRes.exitCode === 7;
+
+      const outRes = await execInSession({
+        runner,
+        target,
+        sessionId: mainSessionId,
+        argv: [nodeBin, "-e", "console.log('PROBE_OUT_OK'); console.error('PROBE_ERR_OK')"],
+        shell: "none",
+        apiRevision: whoami.apiRevision,
+        timings: effectiveTimings,
+      });
+      const outOk =
+        outRes.exitCode === 0 &&
+        outRes.output.includes("PROBE_OUT_OK") &&
+        outRes.output.includes("PROBE_ERR_OK");
+
+      const envRes = await execInSession({
+        runner,
+        target,
+        sessionId: mainSessionId,
+        argv: [nodeBin, "-e", "console.log(process.env.PROBE_ENV_53 || '')"],
+        env: { PROBE_ENV_53: "env-ok-53" },
+        shell: "none",
+        apiRevision: whoami.apiRevision,
+        timings: effectiveTimings,
+      });
+      const envOk = envRes.exitCode === 0 && envRes.output.includes("env-ok-53");
+
+      const allOk = argvOk && exitOk && outOk && envOk;
+      return {
+        status: allOk ? "pass" : "fail",
+        ok: allOk,
+        command: formatCmd(target.rexHost, ["api", "call", "-s", "<session>", "session.new_block", "..."]),
+        durationMs: Math.round(performance.now() - started),
+        detail: `argv=${argvOk}, exitCode=${exitOk}(${exitRes.exitCode}), output=${outOk} (PTY merged), env=${envOk}`,
+        data: {
+          argv: argvOk,
+          exitCode: exitOk,
+          observedExitCode: exitRes.exitCode,
+          output: outOk,
+          ptyMergedStreams: true,
+          env: envOk,
+          envMode:
+            typeof whoami.apiRevision === "number" && whoami.apiRevision >= 31
+              ? "options.env"
+              : "posix-env-wrapper",
+        },
+      };
+    }, formatCmd(target.rexHost, ["api", "call", "-s", "<session>", "session.new_block", "..."]));
+
+    operations.put = await runOpSafe(async (started) => {
+      if (!hasJsRuntime) {
+        const probeShell =
+          target.os === "windows"
+            ? await execInSession({
+                runner,
+                target,
+                sessionId: mainSessionId,
+                argv: ["cmd", "/c", "echo CAN_CLEAN"],
+                shell: "none",
+                apiRevision: whoami.apiRevision,
+                timings: effectiveTimings,
+              })
+            : await execInSession({
+                runner,
+                target,
+                sessionId: mainSessionId,
+                argv: ["sh", "-c", "echo CAN_CLEAN"],
+                shell: "none",
+                apiRevision: whoami.apiRevision,
+                timings: effectiveTimings,
+              });
+        if (probeShell.exitCode !== 0 || !probeShell.output.includes("CAN_CLEAN")) {
+          return {
+            status: "not_possible",
+            ok: false,
+            command: formatCmd(target.rexHost, ["cp", "-s", "<session>", "<local>", ":<remote>"]),
+            durationMs: Math.round(performance.now() - started),
+            detail: "skipped upload: no node, bun, or shell command available to verify and remove remote temp file",
+          };
+        }
+      }
+
+      const localDir = fsOps.mkdtempSync(join(tmpdir(), tracker.runPrefix));
+      tracker.trackLocalTempPath(localDir);
+      const payload = `probe-${issueNumber}-put-payload-${runId}`;
+      const localFile = join(localDir, tracker.name("put-local.txt"));
+      fsOps.writeFileSync(localFile, `${payload}\n`, "utf8");
+
+      const remoteRel = tracker.name("put.txt");
+      tracker.trackRemoteTempPath({ path: remoteRel, os: target.os, relToHome: true });
+
+      const cpArgs = ["cp", "-s", mainSessionId, localFile, `:${remoteRel}`];
+      const cpRes = await runner.run(rexArgs(target.rexHost, cpArgs), {
+        timeoutMs: effectiveTimings.commandTimeoutMs,
+      });
+      if (cpRes.code !== 0) {
+        return {
+          status: "fail",
+          ok: false,
+          command: formatCmd(target.rexHost, ["cp", "-s", "<session>", "<local>", ":<remote>"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: `rex cp exited ${cpRes.code}: ${cpRes.stderr.trim()}`,
+        };
+      }
+
+      const readRes = await readRemoteTempFile({
+        runner,
+        target,
+        sessionId: mainSessionId,
+        remoteRel,
+        nodeBin,
+        hasJsRuntime,
+        apiRevision: whoami.apiRevision,
+        timings: effectiveTimings,
+      });
+      const matched = readRes.exitCode === 0 && readRes.output.includes(payload);
+
+      const rmRes = await removeRemoteTempFile({
+        runner,
+        target,
+        sessionId: mainSessionId,
+        entry: { path: remoteRel, os: target.os, relToHome: true },
+        nodeBin,
+        hasJsRuntime,
+        apiRevision: whoami.apiRevision,
+        timings: effectiveTimings,
+      });
+      const removed = rmRes.exitCode === 0 && rmRes.output.includes("REMOVED");
+      if (removed) {
+        tracker.removeTrackedRemoteTempPath(remoteRel);
+      }
+
+      const ok = matched && removed;
+      return {
+        status: ok ? "pass" : "fail",
+        ok,
+        command: formatCmd(target.rexHost, ["cp", "-s", "<session>", "<local>", ":<remote>"]),
+        durationMs: Math.round(performance.now() - started),
+        detail: `copied=${cpRes.code === 0}, matched=${matched}, cleaned=${removed}`,
+      };
+    }, formatCmd(target.rexHost, ["cp", "-s", "<session>", "<local>", ":<remote>"]));
+
+    operations.open = await runOpSafe(async (started) => {
+      const variants = {};
+      const createdWindows = [];
+      const createdSessions = [];
+
+      const inspectActiveWindow = async () => {
+        const res = await runner.run(rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        if (res.code !== 0) return { ok: false, json: null, activeWindowId: null };
+        const json = tryParseJson(res.stdout);
+        return { ok: Boolean(json), json, activeWindowId: json?.active_window_id ?? null };
+      };
+
+      try {
+        const w1Label = tracker.name("win-1");
+        const w1Res = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, w1Label, "--focus=true", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const w1Json = tryParseJson(w1Res.stdout);
+        const w1Id = w1Json?.window_id ?? w1Json?.id ?? null;
+        if (w1Id) createdWindows.push(w1Id);
+
+        const insp1 = await inspectActiveWindow();
+        variants.windowOnePaneFocus = Boolean(w1Res.code === 0 && w1Id && insp1.ok && insp1.activeWindowId === w1Id);
+
+        const wBgLabel = tracker.name("win-bg");
+        const wBgRes = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, wBgLabel, "--focus=false", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const wBgJson = tryParseJson(wBgRes.stdout);
+        const wBgId = wBgJson?.window_id ?? wBgJson?.id ?? null;
+        if (wBgId) createdWindows.push(wBgId);
+
+        const inspBg = await inspectActiveWindow();
+        variants.windowOnePaneBg = Boolean(
+          wBgRes.code === 0 &&
+            wBgId &&
+            w1Id &&
+            inspBg.ok &&
+            inspBg.activeWindowId === w1Id &&
+            inspBg.activeWindowId !== wBgId,
+        );
+
+        const twoPaneLayout = {
+          split: {
+            direction: "horizontal",
+            ratio: 0.5,
+            before: { block: { flavor: "com.superlogical.terminal.shell" } },
+            after: { block: { flavor: "com.superlogical.terminal.shell" } },
+          },
+        };
+
+        const w2FocusLabel = tracker.name("win-2p-fg");
+        const w2FocusRes = await runner.run(
+          rexArgs(target.rexHost, [
+            "api",
+            "call",
+            "-s",
+            mainSessionId,
+            "session.new_window",
+            JSON.stringify({ window_label: w2FocusLabel, focus: true, layout: twoPaneLayout }),
+          ]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const w2FocusJson = tryParseJson(w2FocusRes.stdout);
+        const w2FocusId = w2FocusJson?.window_id ?? w2FocusJson?.window?.window_id ?? null;
+        if (w2FocusId) createdWindows.push(w2FocusId);
+        const insp2Focus = await inspectActiveWindow();
+        let w2FocusBlocks = extractBlockIdsFromWindow(w2FocusJson?.window ?? w2FocusJson);
+        if (w2FocusBlocks.length === 0 && w2FocusId && insp2Focus.ok) {
+          const foundWin = extractWindowsList(insp2Focus.json).find((w) => (w?.window_id ?? w?.id) === w2FocusId);
+          w2FocusBlocks = extractBlockIdsFromWindow(foundWin);
+        }
+        variants.windowTwoPanesFocus = Boolean(
+          w2FocusRes.code === 0 &&
+            w2FocusId &&
+            w2FocusBlocks.length === 2 &&
+            insp2Focus.ok &&
+            insp2Focus.activeWindowId === w2FocusId,
+        );
+
+        const w2BgLabel = tracker.name("win-2p-bg");
+        const w2BgRes = await runner.run(
+          rexArgs(target.rexHost, [
+            "api",
+            "call",
+            "-s",
+            mainSessionId,
+            "session.new_window",
+            JSON.stringify({ window_label: w2BgLabel, focus: false, layout: twoPaneLayout }),
+          ]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const w2BgJson = tryParseJson(w2BgRes.stdout);
+        const w2BgId = w2BgJson?.window_id ?? w2BgJson?.window?.window_id ?? null;
+        if (w2BgId) createdWindows.push(w2BgId);
+        const insp2Bg = await inspectActiveWindow();
+        let w2BgBlocks = extractBlockIdsFromWindow(w2BgJson?.window ?? w2BgJson);
+        if (w2BgBlocks.length === 0 && w2BgId && insp2Bg.ok) {
+          const foundWin = extractWindowsList(insp2Bg.json).find((w) => (w?.window_id ?? w?.id) === w2BgId);
+          w2BgBlocks = extractBlockIdsFromWindow(foundWin);
+        }
+        variants.windowTwoPanesBg = Boolean(
+          w2BgRes.code === 0 &&
+            w2BgId &&
+            w2FocusId &&
+            w2BgBlocks.length === 2 &&
+            insp2Bg.ok &&
+            insp2Bg.activeWindowId === w2FocusId &&
+            insp2Bg.activeWindowId !== w2BgId,
+        );
+
+        const prevActiveBeforeSessions = insp2Bg.ok ? insp2Bg.activeWindowId : null;
+
+        const verifySessionStayedBackground = async (createdSessionId) => {
+          const [afterWhoamiRes, afterInsp] = await Promise.all([
+            runner.run(rexArgs(target.rexHost, ["whoami", "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            }),
+            inspectActiveWindow(),
+          ]);
+          const afterWhoamiJson = afterWhoamiRes.code === 0 ? tryParseJson(afterWhoamiRes.stdout) : null;
+          if (!afterWhoamiJson || !afterInsp.ok) return false;
+          const afterWhoami = extractWhoamiFields(afterWhoamiJson);
+          const callerUnchanged =
+            afterWhoami.sessionId === whoami.sessionId && afterWhoami.sessionId !== createdSessionId;
+          const activeWinUnchanged =
+            prevActiveBeforeSessions === null || afterInsp.activeWindowId === prevActiveBeforeSessions;
+          return callerUnchanged && activeWinUnchanged;
+        };
+
+        const s1Label = tracker.name("sess-1");
+        const s1WinLabel = tracker.name("w1");
+        const s1Res = await runner.run(
+          rexArgs(target.rexHost, ["new", s1Label, "--window", s1WinLabel, "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const s1Json = tryParseJson(s1Res.stdout);
+        const s1Id = s1Json?.session_id ?? s1Json?.id ?? null;
+        if (s1Id) {
+          tracker.trackSession(s1Id, s1Label);
+          createdSessions.push(s1Id);
+        }
+        const s1BgOk = s1Res.code === 0 && s1Id ? await verifySessionStayedBackground(s1Id) : false;
+        variants.sessionOnePaneBg = Boolean(s1BgOk);
+
+        const s2Label = tracker.name("sess-2p");
+        const s2WinLabel = tracker.name("w2p");
+        const s2Res = await runner.run(
+          rexArgs(target.rexHost, [
+            "api",
+            "call",
+            "session.create",
+            JSON.stringify({
+              label: s2Label,
+              initial_windows: [{ window_label: s2WinLabel, layout: twoPaneLayout }],
+            }),
+          ]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const s2Json = tryParseJson(s2Res.stdout);
+        const s2Id = s2Json?.session_id ?? s2Json?.id ?? null;
+        if (s2Id) {
+          tracker.trackSession(s2Id, s2Label);
+          createdSessions.push(s2Id);
+        }
+        const s2FirstWin = extractWindowsList(s2Json)[0];
+        let s2Blocks = extractBlockIdsFromWindow(s2FirstWin);
+        if (s2Blocks.length === 0 && s2Id) {
+          const inspS2Res = await runner.run(rexArgs(target.rexHost, ["session", "inspect", s2Id, "--json"]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const inspS2 = inspS2Res.code === 0 ? tryParseJson(inspS2Res.stdout) : null;
+          s2Blocks = extractBlockIdsFromWindow(extractWindowsList(inspS2)[0]);
+        }
+        const s2BgOk =
+          s2Res.code === 0 && s2Id && s2Blocks.length === 2
+            ? await verifySessionStayedBackground(s2Id)
+            : false;
+        variants.sessionTwoPanesBg = Boolean(s2BgOk);
+      } finally {
+        for (const wid of createdWindows) {
+          await runner.run(rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, wid]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+        }
+        for (const sid of createdSessions) {
+          const k = await runner.run(rexArgs(target.rexHost, ["kill", sid]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          if (k.code === 0) tracker.untrackSession(sid);
+        }
+      }
+
+      const allOk = Object.values(variants).every(Boolean);
+      const summary =
+        Object.entries(variants)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(", ") + ", sessionFront=requires-client(session.select)";
+      return {
+        status: allOk ? "pass" : "fail",
+        ok: allOk,
+        command: formatCmd(target.rexHost, ["window", "new", "..."]),
+        durationMs: Math.round(performance.now() - started),
+        detail: summary,
+        data: { ...variants, sessionFrontRequiresClient: true },
+      };
+    }, formatCmd(target.rexHost, ["window", "new", "..."]));
+
+    operations.send = await runOpSafe(async (started) => {
+      const echoScript =
+        "const rl=require('readline').createInterface({input:process.stdin});" +
+        "setTimeout(()=>process.exit(0),15000);" +
+        "console.log('READY_SEND');" +
+        "rl.on('line',l=>{console.log('ECHO:'+l);if(l.includes('PROBE_SEND_DONE'))process.exit(0);});";
+      const createRes = await runner.run(
+        rexArgs(target.rexHost, [
+          "api",
+          "call",
+          "-s",
+          mainSessionId,
+          "session.new_block",
+          JSON.stringify({
+            flavor: "com.superlogical.terminal.shell",
+            options: buildTerminalOptions({
+              argv: [nodeBin, "-e", echoScript],
+              shell: "none",
+              keepOpen: true,
+              apiRevision: whoami.apiRevision,
+              os: target.os,
+            }),
+          }),
+        ]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const blockId = tryParseJson(createRes.stdout)?.block_id ?? null;
+      if (!blockId) {
+        return {
+          status: "fail",
+          ok: false,
+          command: formatCmd(target.rexHost, ["send", "-s", "<session>", "-b", "<block>", "--", "<text>"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: "failed to start send probe block",
+        };
+      }
+
+      try {
+        await pollCaptureForMarker({
+          runner,
+          rexHost: target.rexHost,
+          sessionId: mainSessionId,
+          blockId,
+          marker: "READY_SEND",
+          timings: effectiveTimings,
+          signal,
+        });
+
+        await runner.run(
+          rexArgs(target.rexHost, ["send", "-s", mainSessionId, "-b", blockId, "--", "PROBE_TYPE_53"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        await runner.run(
+          rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("Enter")]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+
+        const pasteEvent = {
+          block_id: blockId,
+          event: { type: "paste", payload: { text: "PROBE_PASTE_53" } },
+        };
+        const pasteRes = await runner.run(
+          rexArgs(target.rexHost, ["api", "call", "-s", mainSessionId, "block.event", JSON.stringify(pasteEvent)]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        await runner.run(
+          rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("Enter")]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+
+        await runner.run(
+          rexArgs(target.rexHost, ["send", "-s", mainSessionId, "-b", blockId, "--", "PROBE_SEND_DONE"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        await runner.run(
+          rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("Enter")]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+
+        const cap = await pollCaptureForMarker({
+          runner,
+          rexHost: target.rexHost,
+          sessionId: mainSessionId,
+          blockId,
+          marker: "ECHO:PROBE_SEND_DONE",
+          timings: effectiveTimings,
+          signal,
+        });
+        const typeOk = cap.output.includes("ECHO:PROBE_TYPE_53");
+        const pasteOk = pasteRes.code === 0 && cap.output.includes("ECHO:PROBE_PASTE_53");
+        const ok = typeOk && pasteOk;
+
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: formatCmd(target.rexHost, ["send", "-s", "<session>", "-b", "<block>", "--", "<text>"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: `type=${typeOk}, paste=${pasteOk}`,
+          data: { type: typeOk, paste: pasteOk },
+        };
+      } finally {
+        await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, blockId]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+      }
+    }, formatCmd(target.rexHost, ["send", "-s", "<session>", "-b", "<block>", "--", "<text>"]));
+
+    operations.keys = await runOpSafe(async (started) => {
+      const sigScript =
+        "process.on('SIGINT',()=>{console.log('GOT_SIGINT');process.exit(0);});" +
+        "console.log('READY_KEYS');" +
+        "setInterval(()=>{},1000);" +
+        "setTimeout(()=>process.exit(2),15000);";
+      const createRes = await runner.run(
+        rexArgs(target.rexHost, [
+          "api",
+          "call",
+          "-s",
+          mainSessionId,
+          "session.new_block",
+          JSON.stringify({
+            flavor: "com.superlogical.terminal.shell",
+            options: buildTerminalOptions({
+              argv: [nodeBin, "-e", sigScript],
+              shell: "none",
+              keepOpen: true,
+              apiRevision: whoami.apiRevision,
+              os: target.os,
+            }),
+          }),
+        ]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const blockId = tryParseJson(createRes.stdout)?.block_id ?? null;
+      if (!blockId) {
+        return {
+          status: "fail",
+          ok: false,
+          command: formatCmd(target.rexHost, ["send-key", "-s", "<session>", "-b", "<block>", "ctrl+c"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: "failed to start keys probe block",
+        };
+      }
+
+      try {
+        await pollCaptureForMarker({
+          runner,
+          rexHost: target.rexHost,
+          sessionId: mainSessionId,
+          blockId,
+          marker: "READY_KEYS",
+          timings: effectiveTimings,
+          signal,
+        });
+
+        const syntaxRes = await runner.run(
+          rexArgs(target.rexHost, [
+            "send-key",
+            "-s",
+            mainSessionId,
+            "-b",
+            blockId,
+            translateKey("Enter"),
+            translateKey("Escape"),
+            translateKey("BSpace"),
+          ]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const syntaxOk = syntaxRes.code === 0;
+
+        const ctrlCRes = await runner.run(
+          rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("C-c")]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+
+        const waitRes = await runner.run(
+          rexArgs(target.rexHost, ["wait", "-s", mainSessionId, blockId, "--for", "10s", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const capRes = await runner.run(
+          rexArgs(target.rexHost, ["capture", "-s", mainSessionId, "-b", blockId, "--trim", "--unwrap"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const capText = stripAnsi(capRes.stdout);
+        const waitJson = tryParseJson(waitRes.stdout);
+        const exitCode = waitJson?.exit_code ?? waitJson?.payload?.exit_code ?? null;
+        const isWinCtrlC = target.os === "windows" && (exitCode === 3221225786 || exitCode === -1073741510);
+        const sigintOk =
+          ctrlCRes.code === 0 && (capText.includes("GOT_SIGINT") || exitCode === 0 || exitCode === 130 || isWinCtrlC);
+        const ok = syntaxOk && sigintOk;
+
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: formatCmd(target.rexHost, ["send-key", "-s", "<session>", "-b", "<block>", "ctrl+c"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: `ctrl+c=${sigintOk} (exit=${exitCode}), syntax(Enter/Escape/BSpace)=${syntaxOk}`,
+          data: { ctrlC: sigintOk, syntax: syntaxOk, exitCode },
+        };
+      } finally {
+        await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, blockId]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+      }
+    }, formatCmd(target.rexHost, ["send-key", "-s", "<session>", "-b", "<block>", "ctrl+c"]));
+
+    operations.capture = await runOpSafe(async (started) => {
+      const linesScript =
+        "for(let i=1;i<=5;i++)console.log('PROBE_LINE_'+i);";
+      const createRes = await runner.run(
+        rexArgs(target.rexHost, [
+          "api",
+          "call",
+          "-s",
+          mainSessionId,
+          "session.new_block",
+          JSON.stringify({
+            flavor: "com.superlogical.terminal.shell",
+            options: buildTerminalOptions({
+              argv: [nodeBin, "-e", linesScript],
+              shell: "none",
+              keepOpen: true,
+              apiRevision: whoami.apiRevision,
+              os: target.os,
+            }),
+          }),
+        ]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const blockId = tryParseJson(createRes.stdout)?.block_id ?? null;
+      if (!blockId) {
+        return {
+          status: "fail",
+          ok: false,
+          command: formatCmd(target.rexHost, ["capture", "-s", "<session>", "-b", "<block>", "--trim", "--unwrap"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: "failed to start capture probe block",
+        };
+      }
+
+      try {
+        await runner.run(
+          rexArgs(target.rexHost, ["wait", "-s", mainSessionId, blockId, "--for", "10s", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const cliCap = await runner.run(
+          rexArgs(target.rexHost, ["capture", "-s", mainSessionId, "-b", blockId, "--trim", "--unwrap"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const cliText = stripAnsi(cliCap.stdout);
+
+        const methodCap = await callBlockMethod(
+          runner,
+          target.rexHost,
+          mainSessionId,
+          blockId,
+          "format",
+          { format: "text", trim: true, unwrap: true },
+          effectiveTimings,
+        );
+        const methodText = stripAnsi(
+          typeof methodCap.parsed === "string"
+            ? methodCap.parsed
+            : methodCap.parsed?.text ?? methodCap.parsed?.content ?? methodCap.stdout,
+        );
+
+        const expected = ["PROBE_LINE_1", "PROBE_LINE_2", "PROBE_LINE_3", "PROBE_LINE_4", "PROBE_LINE_5"];
+        const cliOk = cliCap.code === 0 && expected.every((line) => cliText.includes(line));
+        const methodOk = methodCap.code === 0 && expected.every((line) => methodText.includes(line));
+        const ok = cliOk && methodOk;
+
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: formatCmd(target.rexHost, ["capture", "-s", "<session>", "-b", "<block>", "--trim", "--unwrap"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: `cliCapture=${cliOk}, blockFormat=${methodOk}`,
+          data: { cliCapture: cliOk, blockFormat: methodOk },
+        };
+      } finally {
+        await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, blockId]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+      }
+    }, formatCmd(target.rexHost, ["capture", "-s", "<session>", "-b", "<block>", "--trim", "--unwrap"]));
+
+    operations.status = await runOpSafe(async (started) => {
+      const statusScript =
+        "const rl=require('readline').createInterface({input:process.stdin});" +
+        "setTimeout(()=>process.exit(0),90000);" +
+        "process.stdout.write('\\x1b]0;probe-53-title\\x07');" +
+        "process.stdout.write('\\x1b]7501;state=working:app=probe53\\x07');" +
+        "console.log('STAGE_WORKING_1');" +
+        "rl.on('line',l=>{" +
+        "if(l.includes('REPEAT')){process.stdout.write('\\x1b]7501;state=working:app=probe53\\x07');console.log('STAGE_WORKING_2');}" +
+        "else if(l.includes('BLOCKED')){process.stdout.write('\\x1b]7501;state=blocked:kind=question:app=probe53\\x07');console.log('STAGE_BLOCKED');}" +
+        "else if(l.includes('DONE')){process.stdout.write('\\x1b]7501;state=done:app=probe53\\x07');console.log('STAGE_DONE');}" +
+        "else if(l.includes('EXIT')){process.exit(0);}" +
+        "});";
+
+      const createRes = await runner.run(
+        rexArgs(target.rexHost, [
+          "api",
+          "call",
+          "-s",
+          mainSessionId,
+          "session.new_block",
+          JSON.stringify({
+            flavor: "com.superlogical.terminal.shell",
+            options: buildTerminalOptions({
+              argv: [nodeBin, "-e", statusScript],
+              shell: "none",
+              keepOpen: true,
+              apiRevision: whoami.apiRevision,
+              os: target.os,
+            }),
+          }),
+        ]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const blockId = tryParseJson(createRes.stdout)?.block_id ?? null;
+      if (!blockId) {
+        return {
+          status: "fail",
+          ok: false,
+          command: formatCmd(target.rexHost, ["block", "call", "-s", "<session>", "-b", "<block>", "com.superlogical.terminal.program_status"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: "failed to start status probe block",
+        };
+      }
+
+      try {
+        await pollCaptureForMarker({
+          runner,
+          rexHost: target.rexHost,
+          sessionId: mainSessionId,
+          blockId,
+          marker: "STAGE_WORKING_1",
+          timings: effectiveTimings,
+          signal,
+        });
+
+        const readObs = async () => {
+          const [psRes, procRes, titleRes] = await Promise.all([
+            callBlockMethod(runner, target.rexHost, mainSessionId, blockId, "com.superlogical.terminal.program_status", undefined, effectiveTimings),
+            callBlockMethod(runner, target.rexHost, mainSessionId, blockId, "com.superlogical.terminal.process", undefined, effectiveTimings),
+            callBlockMethod(runner, target.rexHost, mainSessionId, blockId, "com.superlogical.terminal.title", undefined, effectiveTimings),
+          ]);
+          const records = Array.isArray(psRes.parsed)
+            ? psRes.parsed
+            : Array.isArray(psRes.parsed?.records)
+              ? psRes.parsed.records
+              : Array.isArray(psRes.parsed?.statuses)
+                ? psRes.parsed.statuses
+                : [];
+          const fg = procRes.parsed?.foreground ?? null;
+          const selected = selectProgramStatus(records, fg);
+          const title =
+            typeof titleRes.parsed === "string"
+              ? titleRes.parsed
+              : titleRes.parsed?.title ?? titleRes.parsed?.effective ?? null;
+          return { selected, fg, proc: procRes.parsed, title, psRaw: psRes.parsed };
+        };
+
+        const obs1 = await readObs();
+        const working1Ok = obs1.selected?.state === "working";
+        const titleOk = typeof obs1.title === "string" && obs1.title.includes("probe-53-title");
+        const appName = obs1.fg?.name ?? obs1.fg?.argv0 ?? obs1.fg?.script ?? null;
+        const appOk = Boolean(appName);
+
+        await sleep(effectiveTimings.repeatStatusDelayMs, signal);
+        await runner.run(rexArgs(target.rexHost, ["send", "-s", mainSessionId, "-b", blockId, "--", "REPEAT"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await runner.run(rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("Enter")]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await pollCaptureForMarker({
+          runner,
+          rexHost: target.rexHost,
+          sessionId: mainSessionId,
+          blockId,
+          marker: "STAGE_WORKING_2",
+          timings: effectiveTimings,
+          signal,
+        });
+        const obs2 = await readObs();
+        const hasRepeatTimestamps = Boolean(obs1.selected?.updatedAt && obs2.selected?.updatedAt);
+        const repeatMovesUpdatedAt = hasRepeatTimestamps
+          ? obs1.selected.updatedAt !== obs2.selected.updatedAt
+          : null;
+
+        await sleep(effectiveTimings.typeStatusDelayMs, signal);
+        await runner.run(rexArgs(target.rexHost, ["send", "-s", mainSessionId, "-b", blockId, "--", "x"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await sleep(effectiveTimings.afterTypeSettleMs, signal);
+        const obsAfterType = await readObs();
+        const hasTypeTimestamps = Boolean(obs2.selected?.updatedAt && obsAfterType.selected?.updatedAt);
+        const typingMovesUpdatedAt = hasTypeTimestamps
+          ? obs2.selected.updatedAt !== obsAfterType.selected.updatedAt
+          : null;
+
+        await runner.run(rexArgs(target.rexHost, ["send", "-s", mainSessionId, "-b", blockId, "--", "BLOCKED"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await runner.run(rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("Enter")]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await pollCaptureForMarker({
+          runner,
+          rexHost: target.rexHost,
+          sessionId: mainSessionId,
+          blockId,
+          marker: "STAGE_BLOCKED",
+          timings: effectiveTimings,
+          signal,
+        });
+        const obsBlocked = await readObs();
+        const blockedOk = obsBlocked.selected?.state === "blocked";
+
+        await runner.run(rexArgs(target.rexHost, ["send", "-s", mainSessionId, "-b", blockId, "--", "DONE"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await runner.run(rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("Enter")]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await pollCaptureForMarker({
+          runner,
+          rexHost: target.rexHost,
+          sessionId: mainSessionId,
+          blockId,
+          marker: "STAGE_DONE",
+          timings: effectiveTimings,
+          signal,
+        });
+        const obsDone = await readObs();
+        const doneOk = obsDone.selected?.state === "done";
+
+        await runner.run(rexArgs(target.rexHost, ["send", "-s", mainSessionId, "-b", blockId, "--", "EXIT"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await runner.run(rexArgs(target.rexHost, ["send-key", "-s", mainSessionId, "-b", blockId, translateKey("Enter")]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        await runner.run(rexArgs(target.rexHost, ["wait", "-s", mainSessionId, blockId, "--for", "10s", "--json"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        const afterExitProc = await callBlockMethod(
+          runner,
+          target.rexHost,
+          mainSessionId,
+          blockId,
+          "com.superlogical.terminal.process",
+          undefined,
+          effectiveTimings,
+        );
+        const postExitSeen = Boolean(
+          afterExitProc.parsed?.last_exit !== undefined || afterExitProc.parsed?.foreground === null,
+        );
+
+        const srvStatusRes = await runner.run(
+          rexArgs(target.rexHost, ["api", "call", "server.status", "{}"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const srvStatusJson = tryParseJson(srvStatusRes.stdout);
+        const serverClockField =
+          obs1.psRaw?.now ?? obs1.psRaw?.server_time ?? srvStatusJson?.now ?? srvStatusJson?.server_time ?? null;
+
+        const statesOk = working1Ok && blockedOk && doneOk;
+        const timestampsPresent = hasRepeatTimestamps && hasTypeTimestamps;
+        const ok = statesOk && titleOk && appOk && timestampsPresent;
+
+        return {
+          status: ok ? "pass" : statesOk ? "partial" : "fail",
+          ok,
+          command: formatCmd(target.rexHost, [
+            "block",
+            "call",
+            "-s",
+            "<session>",
+            "-b",
+            "<block>",
+            "com.superlogical.terminal.program_status",
+          ]),
+          durationMs: Math.round(performance.now() - started),
+          detail:
+            `states(working=${working1Ok},blocked=${blockedOk},done=${doneOk}), ` +
+            `title=${titleOk}, app=${appOk}(${appName ?? "none"}), ` +
+            `timestamps=${timestampsPresent}, ` +
+            `repeatMovesUpdatedAt=${repeatMovesUpdatedAt ?? "missing"}, typingMovesUpdatedAt=${typingMovesUpdatedAt ?? "missing"}, ` +
+            `serverNow=${serverClockField ? "present" : "absent"}, postExit=${postExitSeen}`,
+          data: {
+            state: { working: working1Ok, blocked: blockedOk, done: doneOk },
+            timestampsPresent,
+            changedAtVsActiveAt: {
+              repeatMovesUpdatedAt,
+              typingMovesUpdatedAt,
+              updatedAt1: obs1.selected?.updatedAt ?? null,
+              updatedAt2: obs2.selected?.updatedAt ?? null,
+              updatedAtAfterType: obsAfterType.selected?.updatedAt ?? null,
+            },
+            now: { serverClockField: Boolean(serverClockField) },
+            title: { ok: titleOk, observed: obs1.title },
+            app: { ok: appOk, observed: appName, postExitSeen },
+          },
+        };
+      } finally {
+        await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, blockId]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+      }
+    }, formatCmd(target.rexHost, ["block", "call", "-s", "<session>", "-b", "<block>", "com.superlogical.terminal.program_status"]));
+
+    operations.watch = await runOpSafe(async (started) => {
+      const streamArgs = rexArgs(target.rexHost, ["events", "-s", mainSessionId, "--json"]);
+      const stream = runner.spawnStreaming(streamArgs, { env });
+      const seenStates = [];
+      let firstLatencyMs = null;
+      let emitStart = null;
+      let watchBlockId = null;
+
+      let resolveDone;
+      const donePromise = new Promise((r) => {
+        resolveDone = r;
+      });
+
+      stream.onLine((line) => {
+        const evt = tryParseJson(line);
+        if (!evt) return;
+        const states = extractProgramStatusStatesFromEvent(evt);
+        if (states.length > 0) {
+          if (firstLatencyMs === null && emitStart !== null) {
+            firstLatencyMs = Math.max(0, Math.round(performance.now() - emitStart));
+          }
+          for (const st of states) {
+            seenStates.push(st);
+          }
+          if (seenStates.includes("working") && seenStates.includes("done")) {
+            resolveDone(true);
+          }
+        }
+      });
+
+      try {
+        const watchScript =
+          "process.stdout.write('\\x1b]7501;state=working:app=probe53\\x07');" +
+          "setTimeout(()=>{process.stdout.write('\\x1b]7501;state=done:app=probe53\\x07');setTimeout(()=>process.exit(0),150);},150);";
+        emitStart = performance.now();
+        const createRes = await runner.run(
+          rexArgs(target.rexHost, [
+            "api",
+            "call",
+            "-s",
+            mainSessionId,
+            "session.new_block",
+            JSON.stringify({
+              flavor: "com.superlogical.terminal.shell",
+              options: buildTerminalOptions({
+                argv: [nodeBin, "-e", watchScript],
+                shell: "none",
+                keepOpen: false,
+                apiRevision: whoami.apiRevision,
+                os: target.os,
+              }),
+            }),
+          ]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        watchBlockId = tryParseJson(createRes.stdout)?.block_id ?? null;
+
+        await Promise.race([
+          donePromise,
+          sleep(effectiveTimings.watchTimeoutMs, signal),
+        ]);
+      } finally {
+        stream.kill();
+        if (watchBlockId) {
+          await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, watchBlockId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+        }
+      }
+
+      const ok = seenStates.includes("working") && seenStates.includes("done");
+      return {
+        status: ok ? "pass" : seenStates.length > 0 ? "partial" : "fail",
+        ok,
+        command: formatCmd(target.rexHost, ["events", "-s", "<session>", "--json"]),
+        durationMs: Math.round(performance.now() - started),
+        detail: `events=${seenStates.join("->") || "none"}, latency=${firstLatencyMs ?? "n/a"}ms`,
+        data: { seenStates, latencyMs: firstLatencyMs },
+      };
+    }, formatCmd(target.rexHost, ["events", "-s", "<session>", "--json"]));
+
+    operations.alive = await runOpSafe(async (started) => {
+      const createRes = await runner.run(
+        rexArgs(target.rexHost, [
+          "api",
+          "call",
+          "-s",
+          mainSessionId,
+          "session.new_block",
+          JSON.stringify({
+            flavor: "com.superlogical.terminal.shell",
+            options: buildTerminalOptions({
+              argv: [nodeBin, "-e", "process.exit(0)"],
+              shell: "none",
+              keepOpen: true,
+              apiRevision: whoami.apiRevision,
+              os: target.os,
+            }),
+          }),
+        ]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const blockId = tryParseJson(createRes.stdout)?.block_id ?? null;
+      if (!blockId) {
+        return {
+          status: "fail",
+          ok: false,
+          command: formatCmd(target.rexHost, ["block", "inspect", "-s", "<session>", "<block>", "--json"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: "failed to create block for alive check",
+        };
+      }
+
+      const beforeRes = await runner.run(
+        rexArgs(target.rexHost, ["block", "inspect", "-s", mainSessionId, blockId, "--json"]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      await runner.run(
+        rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, blockId]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const afterRes = await runner.run(
+        rexArgs(target.rexHost, ["block", "inspect", "-s", mainSessionId, blockId, "--json"]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+
+      const aliveBefore = beforeRes.code === 0;
+      const aliveAfter = afterRes.code === 0;
+      const ok = aliveBefore && !aliveAfter;
+
+      return {
+        status: ok ? "pass" : "fail",
+        ok,
+        command: formatCmd(target.rexHost, ["block", "inspect", "-s", "<session>", "<block>", "--json"]),
+        durationMs: Math.round(performance.now() - started),
+        detail: `beforeClose=${aliveBefore}, afterClose=${aliveAfter}`,
+      };
+    }, formatCmd(target.rexHost, ["block", "inspect", "-s", "<session>", "<block>", "--json"]));
+
+    operations.rename = await runOpSafe(async (started) => {
+      let winId = null;
+      let sessId = null;
+      try {
+        const wOld = tracker.name("ren-w1");
+        const wNew = tracker.name("ren-w2");
+        const wRes = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, wOld, "--focus=false", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        winId = tryParseJson(wRes.stdout)?.window_id ?? null;
+        if (winId) {
+          await runner.run(
+            rexArgs(target.rexHost, ["window", "rename", "-s", mainSessionId, winId, wNew]),
+            { timeoutMs: effectiveTimings.commandTimeoutMs },
+          );
+        }
+        const sInsp = tryParseJson(
+          (
+            await runner.run(rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            })
+          ).stdout,
+        );
+        const winRenamed = extractWindowsList(sInsp).some(
+          (w) => (w?.window_id ?? w?.id) === winId && (w?.label ?? w?.name) === wNew,
+        );
+
+        const sOld = tracker.name("ren-s1");
+        const sNew = tracker.name("ren-s2");
+        const sRes = await runner.run(rexArgs(target.rexHost, ["new", sOld, "--json"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        sessId = tryParseJson(sRes.stdout)?.session_id ?? null;
+        if (sessId) {
+          tracker.trackSession(sessId, sOld);
+          await runner.run(rexArgs(target.rexHost, ["session", "rename", sessId, sNew]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          tracker.sessionLabels.set(sessId, sNew);
+        }
+        const lsList = extractSessionsList(
+          tryParseJson(
+            (await runner.run(rexArgs(target.rexHost, ["ls", "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            })).stdout,
+          ),
+        ) ?? [];
+        const sessRenamed = lsList.some(
+          (s) => (s?.session_id ?? s?.id) === sessId && (s?.label ?? s?.name) === sNew,
+        );
+
+        const ok = winRenamed && sessRenamed;
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: formatCmd(target.rexHost, ["window", "rename", "..."]),
+          durationMs: Math.round(performance.now() - started),
+          detail: `windowRename=${winRenamed}, sessionRename=${sessRenamed}`,
+        };
+      } finally {
+        if (winId) {
+          await runner.run(rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, winId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+        }
+        if (sessId) {
+          const k = await runner.run(rexArgs(target.rexHost, ["kill", sessId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          if (k.code === 0) tracker.untrackSession(sessId);
+        }
+      }
+    }, formatCmd(target.rexHost, ["window", "rename", "..."]));
+
+    operations.focus = await runOpSafe(async (started) => {
+      let winA = null;
+      let winB = null;
+      try {
+        const resA = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, tracker.name("foc-a"), "--focus=true", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        winA = tryParseJson(resA.stdout)?.window_id ?? null;
+
+        const resB = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, tracker.name("foc-b"), "--focus=false", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        winB = tryParseJson(resB.stdout)?.window_id ?? null;
+
+        const focusRes = await runner.run(
+          rexArgs(target.rexHost, ["focus", "-s", mainSessionId, winB]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const insp = tryParseJson(
+          (
+            await runner.run(rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            })
+          ).stdout,
+        );
+        const ok = Boolean(winA && winB && focusRes.code === 0 && insp?.active_window_id === winB);
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: formatCmd(target.rexHost, ["focus", "-s", "<session>", "<window>"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: ok ? "active_window_id switched to target window" : "active_window_id did not switch",
+        };
+      } finally {
+        for (const wid of [winB, winA].filter(Boolean)) {
+          await runner.run(rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, wid]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+        }
+      }
+    }, formatCmd(target.rexHost, ["focus", "-s", "<session>", "<window>"]));
+
+    operations.close = await runOpSafe(async (started) => {
+      let winId = null;
+      let sessId = null;
+      try {
+        const wRes = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, tracker.name("cls-w"), "--focus=false", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const wJson = tryParseJson(wRes.stdout);
+        winId = wJson?.window_id ?? null;
+        const origBlock = extractBlockIdsFromWindow(wJson)[0] ?? null;
+
+        let paneCloseOk = false;
+        if (winId && origBlock) {
+          const spRes = await runner.run(
+            rexArgs(target.rexHost, [
+              "split",
+              "-s",
+              mainSessionId,
+              "-b",
+              origBlock,
+              "--split=right",
+              "--ratio",
+              "40",
+              "--focus=false",
+              "--json",
+            ]),
+            { timeoutMs: effectiveTimings.commandTimeoutMs },
+          );
+          const spJson = tryParseJson(spRes.stdout);
+          const splitBlock = spJson?.block_ids?.[0] ?? spJson?.block_id ?? null;
+          if (splitBlock) {
+            const bcRes = await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, splitBlock]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            });
+            const origInspectRes = await runner.run(
+              rexArgs(target.rexHost, ["block", "inspect", "-s", mainSessionId, origBlock, "--json"]),
+              { timeoutMs: effectiveTimings.commandTimeoutMs },
+            );
+            const origAlive = origInspectRes.code === 0 && Boolean(tryParseJson(origInspectRes.stdout));
+            const winInspectRes = await runner.run(
+              rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]),
+              { timeoutMs: effectiveTimings.commandTimeoutMs },
+            );
+            const winInspectJson = winInspectRes.code === 0 ? tryParseJson(winInspectRes.stdout) : null;
+            const targetWin = winInspectJson
+              ? extractWindowsList(winInspectJson).find((w) => (w?.window_id ?? w?.id) === winId)
+              : null;
+            const winBlocks = targetWin ? extractBlockIdsFromWindow(targetWin) : null;
+            const splitGone =
+              winInspectRes.code === 0 &&
+              Array.isArray(winBlocks) &&
+              !winBlocks.includes(splitBlock) &&
+              winBlocks.includes(origBlock);
+            paneCloseOk = bcRes.code === 0 && splitGone && origAlive;
+          }
+        }
+
+        let windowCloseOk = false;
+        if (winId) {
+          const wc = await runner.run(
+            rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, winId]),
+            { timeoutMs: effectiveTimings.commandTimeoutMs },
+          );
+          const inspRes = await runner.run(rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const insp = inspRes.code === 0 ? tryParseJson(inspRes.stdout) : null;
+          windowCloseOk =
+            wc.code === 0 &&
+            inspRes.code === 0 &&
+            insp !== null &&
+            !extractWindowsList(insp).some((w) => (w?.window_id ?? w?.id) === winId);
+          if (windowCloseOk) {
+            winId = null;
+          }
+        }
+
+        const sLabel = tracker.name("cls-s");
+        const sRes = await runner.run(rexArgs(target.rexHost, ["new", sLabel, "--json"]), {
+          timeoutMs: effectiveTimings.commandTimeoutMs,
+        });
+        sessId = tryParseJson(sRes.stdout)?.session_id ?? null;
+        let sessionCloseOk = false;
+        if (sessId) {
+          tracker.trackSession(sessId, sLabel);
+          const killRes = await runner.run(rexArgs(target.rexHost, ["kill", sessId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const lsRes = await runner.run(rexArgs(target.rexHost, ["ls", "--json"]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const lsList = lsRes.code === 0 ? extractSessionsList(tryParseJson(lsRes.stdout)) : null;
+          sessionCloseOk =
+            killRes.code === 0 &&
+            lsRes.code === 0 &&
+            Array.isArray(lsList) &&
+            !lsList.some((s) => (s?.session_id ?? s?.id) === sessId);
+          if (sessionCloseOk) {
+            tracker.untrackSession(sessId);
+            sessId = null;
+          }
+        }
+
+        const closeCmdLabel = target.rexHost
+          ? "rex -S <host> block close / window close / kill"
+          : "rex block close / window close / kill";
+        const ok = paneCloseOk && windowCloseOk && sessionCloseOk;
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: closeCmdLabel,
+          durationMs: Math.round(performance.now() - started),
+          detail: `pane=${paneCloseOk}, window=${windowCloseOk}, session=${sessionCloseOk}`,
+          data: { pane: paneCloseOk, window: windowCloseOk, session: sessionCloseOk },
+        };
+      } finally {
+        if (winId) {
+          await runner.run(rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, winId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+        }
+        if (sessId) {
+          const k = await runner.run(rexArgs(target.rexHost, ["kill", sessId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          if (k.code === 0) tracker.untrackSession(sessId);
+        }
+      }
+    }, target.rexHost ? "rex -S <host> block close / window close / kill" : "rex block close / window close / kill");
+
+    operations.isCurrent = await runOpSafe(async (started) => {
+      const envBlock = target.rexHost === null && typeof env?.REX_BLOCK === "string" && env.REX_BLOCK.trim()
+        ? env.REX_BLOCK.trim()
+        : null;
+      const callerBlock = whoami.blockId ?? null;
+      const callerSession = whoami.sessionId ?? null;
+      const probeIsCurrent = callerSession !== null && callerSession === mainSessionId;
+
+      if (target.rexHost !== null) {
+        const ok = callerBlock === null && !probeIsCurrent;
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: whoamiCmd,
+          durationMs: Math.round(performance.now() - started),
+          detail: `remote whoami has no caller block_id (probeSession=${probeIsCurrent})`,
+          data: {
+            insideRex: false,
+            envRexBlockSet: false,
+            ownIsCurrent: false,
+            liveBlockVerified: false,
+            probeIsCurrent,
+          },
+        };
+      }
+
+      if (envBlock) {
+        let liveBlockVerified = false;
+        if (callerSession && callerBlock) {
+          const inspRes = await runner.run(
+            rexArgs(null, ["block", "inspect", "-s", callerSession, callerBlock, "--json"]),
+            { timeoutMs: effectiveTimings.commandTimeoutMs },
+          );
+          liveBlockVerified = inspRes.code === 0 && Boolean(tryParseJson(inspRes.stdout));
+        }
+        const envMatches = callerBlock !== null && callerBlock === envBlock;
+        const ownIsCurrent = Boolean(callerSession && envMatches && liveBlockVerified);
+        const ok = ownIsCurrent && !probeIsCurrent;
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: whoamiCmd,
+          durationMs: Math.round(performance.now() - started),
+          detail:
+            `REX_BLOCK set: ownSession=${ownIsCurrent} (whoamiMatch=${envMatches}, liveBlock=${liveBlockVerified}), ` +
+            `probeSession=${probeIsCurrent}`,
+          data: {
+            insideRex: true,
+            envRexBlockSet: true,
+            ownIsCurrent,
+            liveBlockVerified,
+            probeIsCurrent,
+          },
+        };
+      }
+
+      let liveBlockVerified = false;
+      if (callerSession && callerBlock) {
+        const inspRes = await runner.run(
+          rexArgs(null, ["block", "inspect", "-s", callerSession, callerBlock, "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        liveBlockVerified = inspRes.code === 0 && Boolean(tryParseJson(inspRes.stdout));
+      }
+      const ownIsCurrent = Boolean(callerSession && callerBlock && liveBlockVerified);
+      const ok = !probeIsCurrent && (callerBlock === null || liveBlockVerified);
+      return {
+        status: ok ? "pass" : "fail",
+        ok,
+        command: whoamiCmd,
+        durationMs: Math.round(performance.now() - started),
+        detail: callerSession
+          ? `inside Rex (REX_BLOCK unset): ownSession=${ownIsCurrent}, probeSession=${probeIsCurrent}`
+          : `outside Rex (REX_BLOCK unset): probeSession=${probeIsCurrent}`,
+        data: {
+          insideRex: Boolean(callerSession || callerBlock),
+          envRexBlockSet: false,
+          ownIsCurrent,
+          liveBlockVerified,
+          probeIsCurrent,
+        },
+      };
+    }, whoamiCmd);
+
+    operations.split = await runOpSafe(async (started) => {
+      let winId = null;
+      try {
+        const wRes = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, tracker.name("spl-w"), "--focus=false", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const wJson = tryParseJson(wRes.stdout);
+        winId = wJson?.window_id ?? null;
+        const origBlock = extractBlockIdsFromWindow(wJson)[0] ?? null;
+
+        const spRes = await runner.run(
+          rexArgs(target.rexHost, [
+            "split",
+            "-s",
+            mainSessionId,
+            "-b",
+            origBlock,
+            "--split=right",
+            "--ratio",
+            "40",
+            "--focus=false",
+            "--json",
+          ]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const spJson = tryParseJson(spRes.stdout);
+        const splitBlock = spJson?.block_ids?.[0] ?? spJson?.block_id ?? null;
+
+        const insp = tryParseJson(
+          (
+            await runner.run(rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            })
+          ).stdout,
+        );
+        const targetWin = extractWindowsList(insp).find((w) => (w?.window_id ?? w?.id) === winId);
+        const twoBlocks = extractBlockIdsFromWindow(targetWin).length === 2;
+
+        let closeSplitOk = false;
+        if (splitBlock) {
+          await runner.run(rexArgs(target.rexHost, ["block", "close", "-s", mainSessionId, splitBlock]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const origStillAlive =
+            (
+              await runner.run(rexArgs(target.rexHost, ["block", "inspect", "-s", mainSessionId, origBlock, "--json"]), {
+                timeoutMs: effectiveTimings.commandTimeoutMs,
+              })
+            ).code === 0;
+          const splitGone =
+            (
+              await runner.run(rexArgs(target.rexHost, ["block", "inspect", "-s", mainSessionId, splitBlock, "--json"]), {
+                timeoutMs: effectiveTimings.commandTimeoutMs,
+              })
+            ).code !== 0;
+          closeSplitOk = origStillAlive && splitGone;
+        }
+
+        const ok = Boolean(spRes.code === 0 && splitBlock && twoBlocks && closeSplitOk);
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: formatCmd(target.rexHost, ["split", "-s", "<session>", "-b", "<block>", "--split=right", "--ratio", "40", "--focus=false", "--json"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: `splitCreated=${Boolean(splitBlock)}, twoBlocks=${twoBlocks}, singlePaneClose=${closeSplitOk}`,
+        };
+      } finally {
+        if (winId) {
+          await runner.run(rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, winId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+        }
+      }
+    }, formatCmd(target.rexHost, ["split", "-s", "<session>", "-b", "<block>", "--split=right", "--ratio", "40", "--focus=false", "--json"]));
+
+    operations.adopt = await runOpSafe(async (started) => {
+      if (!preExistingSession) {
+        return {
+          status: "not_possible",
+          ok: false,
+          command: formatCmd(target.rexHost, ["ls", "--json"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: "no pre-existing non-probe session on host",
+          data: { preExistingFound: false },
+        };
+      }
+      const existingId = preExistingSession.session_id ?? preExistingSession.id;
+      const inspRes = await runner.run(
+        rexArgs(target.rexHost, ["session", "inspect", existingId, "--json"]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const inspJson = tryParseJson(inspRes.stdout);
+      const firstWin = extractWindowsList(inspJson)[0];
+      const existingWinId = firstWin?.window_id ?? firstWin?.id ?? null;
+      const existingBlockId = extractBlockIdsFromWindow(firstWin)[0] ?? null;
+
+      if (!existingBlockId && !existingWinId) {
+        return {
+          status: "partial",
+          ok: false,
+          command: formatCmd(target.rexHost, ["session", "inspect", "<existing>", "--json"]),
+          durationMs: Math.round(performance.now() - started),
+          detail: "pre-existing session had no windows/blocks to resolve",
+        };
+      }
+
+      const targetNative = existingBlockId ?? existingWinId;
+      const targetKind = existingBlockId ? "block" : "window";
+      let resolved = false;
+      let methodUsed = "target.resolve";
+      const resolveRes = await runner.run(
+        rexArgs(target.rexHost, [
+          "api",
+          "call",
+          "target.resolve",
+          JSON.stringify({
+            kinds: [targetKind],
+            queries: [targetNative],
+            scope: { session: existingId },
+          }),
+        ]),
+        { timeoutMs: effectiveTimings.commandTimeoutMs },
+      );
+      const resolveHit = extractTargetResolveHit(tryParseJson(resolveRes.stdout));
+      if (resolveRes.code === 0 && resolveHit && (resolveHit.block_id || resolveHit.window_id || resolveHit.id)) {
+        resolved = true;
+      } else if (existingBlockId) {
+        methodUsed = "block inspect";
+        const bi = await runner.run(
+          rexArgs(target.rexHost, ["block", "inspect", "-s", existingId, existingBlockId, "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        resolved = bi.code === 0 && Boolean(tryParseJson(bi.stdout));
+      }
+
+      const adoptCommand =
+        methodUsed === "target.resolve"
+          ? formatCmd(target.rexHost, ["api", "call", "target.resolve", "..."])
+          : formatCmd(target.rexHost, ["block", "inspect", "-s", "<session>", "<block>", "--json"]);
+
+      return {
+        status: resolved ? "pass" : "fail",
+        ok: resolved,
+        command: adoptCommand,
+        durationMs: Math.round(performance.now() - started),
+        detail: `preExistingResolved=${resolved} via ${methodUsed} (read-only)`,
+        data: { preExistingFound: true, resolved, methodUsed },
+      };
+    }, formatCmd(target.rexHost, ["api", "call", "target.resolve", "..."]));
+
+    operations.find = await runOpSafe(async (started) => {
+      let ownWinId = null;
+      try {
+        const ownWinLabel = tracker.name("find-w");
+        const wRes = await runner.run(
+          rexArgs(target.rexHost, ["window", "new", "-s", mainSessionId, ownWinLabel, "--focus=false", "--json"]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        ownWinId = tryParseJson(wRes.stdout)?.window_id ?? null;
+
+        let ownSessionOk = false;
+        let ownSessionUsedTR = false;
+        const trSess = await runner.run(
+          rexArgs(target.rexHost, [
+            "api",
+            "call",
+            "target.resolve",
+            JSON.stringify({ kinds: ["session"], queries: [mainLabel] }),
+          ]),
+          { timeoutMs: effectiveTimings.commandTimeoutMs },
+        );
+        const trSessHit = extractTargetResolveHit(tryParseJson(trSess.stdout));
+        if (trSess.code === 0 && (trSessHit?.session_id === mainSessionId || trSessHit?.id === mainSessionId)) {
+          ownSessionOk = true;
+          ownSessionUsedTR = true;
+        } else {
+          const lsRes = await runner.run(rexArgs(target.rexHost, ["ls", "--json"]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const lsList = lsRes.code === 0 ? extractSessionsList(tryParseJson(lsRes.stdout)) : null;
+          ownSessionOk =
+            Array.isArray(lsList) &&
+            lsList.some((s) => (s?.label ?? s?.name) === mainLabel && (s?.session_id ?? s?.id) === mainSessionId);
+        }
+
+        let ownWindowOk = false;
+        let ownWindowUsedTR = false;
+        if (ownWinId) {
+          const trWin = await runner.run(
+            rexArgs(target.rexHost, [
+              "api",
+              "call",
+              "target.resolve",
+              JSON.stringify({ kinds: ["window"], queries: [ownWinLabel], scope: { session: mainSessionId } }),
+            ]),
+            { timeoutMs: effectiveTimings.commandTimeoutMs },
+          );
+          const trWinHit = extractTargetResolveHit(tryParseJson(trWin.stdout));
+          if (trWin.code === 0 && (trWinHit?.window_id === ownWinId || trWinHit?.id === ownWinId)) {
+            ownWindowOk = true;
+            ownWindowUsedTR = true;
+          } else {
+            const inspRes = await runner.run(rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            });
+            const insp = inspRes.code === 0 ? tryParseJson(inspRes.stdout) : null;
+            ownWindowOk =
+              insp !== null &&
+              extractWindowsList(insp).some(
+                (w) => (w?.label ?? w?.name) === ownWinLabel && (w?.window_id ?? w?.id) === ownWinId,
+              );
+          }
+        }
+
+        let preExistingSessionChecked = false;
+        let preExistingSessionOk = false;
+        let preExistingSessionUsedTR = false;
+        const preLabel = preExistingSession?.label ?? preExistingSession?.name ?? "";
+        const preId = preExistingSession?.session_id ?? preExistingSession?.id ?? null;
+        if (preLabel && preId) {
+          preExistingSessionChecked = true;
+          const trPre = await runner.run(
+            rexArgs(target.rexHost, [
+              "api",
+              "call",
+              "target.resolve",
+              JSON.stringify({ kinds: ["session"], queries: [preLabel] }),
+            ]),
+            { timeoutMs: effectiveTimings.commandTimeoutMs },
+          );
+          const trPreHit = extractTargetResolveHit(tryParseJson(trPre.stdout));
+          if (trPre.code === 0 && (trPreHit?.session_id === preId || trPreHit?.id === preId)) {
+            preExistingSessionOk = true;
+            preExistingSessionUsedTR = true;
+          } else {
+            const lsRes = await runner.run(rexArgs(target.rexHost, ["ls", "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            });
+            const lsList = lsRes.code === 0 ? extractSessionsList(tryParseJson(lsRes.stdout)) : null;
+            preExistingSessionOk =
+              Array.isArray(lsList) &&
+              lsList.some((s) => (s?.label ?? s?.name) === preLabel && (s?.session_id ?? s?.id) === preId);
+          }
+        }
+
+        let preExistingWindowChecked = false;
+        let preExistingWindowOk = false;
+        let preExistingWindowUsedTR = false;
+        let foreignWin = null;
+        for (const sess of initialSessions) {
+          const sid = sess?.session_id ?? sess?.id ?? null;
+          const slabel = sess?.label ?? sess?.name ?? "";
+          if (!sid || slabel.startsWith(tracker.issuePrefix)) continue;
+          const inspRes = await runner.run(rexArgs(target.rexHost, ["session", "inspect", sid, "--json"]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const insp = inspRes.code === 0 ? tryParseJson(inspRes.stdout) : null;
+          const wins = extractWindowsList(insp);
+          const labelCounts = new Map();
+          for (const w of wins) {
+            const wl = (w?.label ?? w?.name ?? "").trim();
+            if (wl) labelCounts.set(wl.toLowerCase(), (labelCounts.get(wl.toLowerCase()) ?? 0) + 1);
+          }
+          const candidate = wins.find((w) => {
+            const wl = (w?.label ?? w?.name ?? "").trim();
+            return wl && (w?.window_id ?? w?.id) && labelCounts.get(wl.toLowerCase()) === 1;
+          });
+          if (candidate) {
+            foreignWin = {
+              sessionId: sid,
+              windowId: candidate.window_id ?? candidate.id,
+              label: (candidate.label ?? candidate.name).trim(),
+            };
+            break;
+          }
+        }
+
+        if (foreignWin) {
+          preExistingWindowChecked = true;
+          sanitizer.add({
+            extraTokens: [{ token: foreignWin.label, replacement: "<existing-window>", boundary: true }],
+          });
+          const trPreWin = await runner.run(
+            rexArgs(target.rexHost, [
+              "api",
+              "call",
+              "target.resolve",
+              JSON.stringify({
+                kinds: ["window"],
+                queries: [foreignWin.label],
+                scope: { session: foreignWin.sessionId },
+              }),
+            ]),
+            { timeoutMs: effectiveTimings.commandTimeoutMs },
+          );
+          const trPreWinHit = extractTargetResolveHit(tryParseJson(trPreWin.stdout));
+          if (
+            trPreWin.code === 0 &&
+            (trPreWinHit?.window_id === foreignWin.windowId || trPreWinHit?.id === foreignWin.windowId)
+          ) {
+            preExistingWindowOk = true;
+            preExistingWindowUsedTR = true;
+          } else {
+            const inspRes = await runner.run(
+              rexArgs(target.rexHost, ["session", "inspect", foreignWin.sessionId, "--json"]),
+              { timeoutMs: effectiveTimings.commandTimeoutMs },
+            );
+            const insp = inspRes.code === 0 ? tryParseJson(inspRes.stdout) : null;
+            preExistingWindowOk =
+              insp !== null &&
+              extractWindowsList(insp).some(
+                (w) =>
+                  (w?.label ?? w?.name)?.trim() === foreignWin.label &&
+                  (w?.window_id ?? w?.id) === foreignWin.windowId,
+              );
+          }
+        }
+
+        const usedTargetResolve =
+          ownSessionUsedTR &&
+          ownWindowUsedTR &&
+          (!preExistingSessionChecked || preExistingSessionUsedTR) &&
+          (!preExistingWindowChecked || preExistingWindowUsedTR);
+        const findCommand = usedTargetResolve
+          ? formatCmd(target.rexHost, ["api", "call", "target.resolve", "..."])
+          : target.rexHost
+            ? "rex -S <host> ls --json / session inspect --json"
+            : "rex ls --json / session inspect --json";
+
+        const ok =
+          ownSessionOk &&
+          ownWindowOk &&
+          (!preExistingSessionChecked || preExistingSessionOk) &&
+          (!preExistingWindowChecked || preExistingWindowOk);
+        return {
+          status: ok ? "pass" : "fail",
+          ok,
+          command: findCommand,
+          durationMs: Math.round(performance.now() - started),
+          detail:
+            `ownSession=${ownSessionOk}, ownWindow=${ownWindowOk}, ` +
+            `preExistingSession=${preExistingSessionChecked ? preExistingSessionOk : "none"}, ` +
+            `preExistingWindow=${preExistingWindowChecked ? preExistingWindowOk : "none"} ` +
+            `(${usedTargetResolve ? "target.resolve" : "ls/inspect fallback"})`,
+          data: {
+            ownSessionOk,
+            ownWindowOk,
+            preExistingChecked: preExistingSessionChecked,
+            preExistingOk: preExistingSessionOk,
+            preExistingWindowChecked,
+            preExistingWindowOk,
+            usedTargetResolve,
+          },
+        };
+      } finally {
+        if (ownWinId) {
+          await runner.run(rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, ownWinId]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+        }
+      }
+    }, formatCmd(target.rexHost, ["api", "call", "target.resolve", "..."]));
+  } catch (err) {
+    for (const op of OPERATIONS) {
+      if (!operations[op]) {
+        operations[op] = {
+          status: "fail",
+          ok: false,
+          command: "-",
+          durationMs: 0,
+          detail: `aborted: ${err?.message ?? String(err)}`,
+        };
+      }
+    }
+  } finally {
+    cleanup = await cleanupHost({
+      runner: rawRunner,
+      target,
+      tracker,
+      mainSessionId,
+      nodeBin,
+      hasJsRuntime,
+      apiRevision: whoami.apiRevision,
+      timings: effectiveTimings,
+      fsOps,
+    });
+  }
+
+  return {
+    role: target.role,
+    os: target.os,
+    rexVersion: whoami.rexVersion,
+    apiRevision: whoami.apiRevision,
+    available: true,
+    toolingPath,
+    windowsGithub,
+    operations,
+    cleanup,
+  };
+}
+
+export async function runProbe({
+  config,
+  targets = null,
+  hostFilter = null,
+  runner = createDefaultRunner(),
+  issueNumber = 53,
+  runId = randomBytes(3).toString("hex"),
+  env = process.env,
+  platform = process.platform,
+  localHome = homedir(),
+  localUser = null,
+  timings = DEFAULT_TIMINGS,
+  now = () => new Date().toISOString(),
+  fsOps = { mkdtempSync, writeFileSync, rmSync },
+  signal = null,
+  handleSignals = true,
+} = {}) {
+  const localOs = normalizePlatform(platform);
+  const allTargets = targets ?? assignHostRoles(config?.hosts ?? {}, localOs);
+  const selectedTargets = hostFilter
+    ? allTargets.filter(
+        (t) =>
+          t.role.toLowerCase() === hostFilter.toLowerCase() ||
+          t.key.toLowerCase() === hostFilter.toLowerCase() ||
+          t.os.toLowerCase() === hostFilter.toLowerCase(),
+      )
+    : allTargets;
+
+  let detectedUser = localUser;
+  if (!detectedUser) {
+    try {
+      detectedUser = userInfo().username;
+    } catch {
+      detectedUser = env?.USER ?? env?.USERNAME ?? null;
+    }
+  }
+
+  const sanitizer = createSanitizer({
+    hostKeys: Object.keys(config?.hosts ?? {}),
+    rexHosts: Object.values(config?.hosts ?? {})
+      .map((h) => h.rex)
+      .filter(Boolean),
+    projects: Object.values(config?.hosts ?? {})
+      .map((h) => h.projects)
+      .filter(Boolean),
+    accounts: [
+      detectedUser,
+      env?.USER,
+      env?.USERNAME,
+      config?.github?.author,
+      config?.github?.reviewer,
+    ].filter(Boolean),
+    homes: [localHome, env?.HOME, env?.USERPROFILE].filter(Boolean),
+    parityRepo: config?.parity?.repo ?? null,
+  });
+
+  const controller = new AbortController();
+  let receivedSignal = null;
+  const onExternalAbort = () => controller.abort(signal?.reason ?? "aborted");
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason ?? "aborted");
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const onSigTerm = () => {
+    receivedSignal = "SIGTERM";
+    controller.abort("received SIGTERM");
+  };
+  const onSigInt = () => {
+    receivedSignal = "SIGINT";
+    controller.abort("received SIGINT");
+  };
+  if (handleSignals) {
+    process.on("SIGTERM", onSigTerm);
+    process.on("SIGINT", onSigInt);
+  }
+
+  const hostReports = [];
+  try {
+    for (const target of selectedTargets) {
+      if (controller.signal.aborted) break;
+      const hostReport = await probeHost({
+        target,
+        runner,
+        sanitizer,
+        parityRepo: config?.parity?.repo ?? null,
+        issueNumber,
+        runId,
+        env,
+        timings,
+        fsOps,
+        signal: controller.signal,
+      });
+      hostReports.push(hostReport);
+      if (controller.signal.aborted) break;
+    }
+  } finally {
+    if (handleSignals) {
+      process.removeListener("SIGTERM", onSigTerm);
+      process.removeListener("SIGINT", onSigInt);
+    }
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  if (receivedSignal) {
+    process.exitCode = receivedSignal === "SIGINT" ? 130 : 143;
+  }
+
+  const rawReport = {
+    tool: "tools/lane-probe/rex.mjs",
+    issue: issueNumber,
+    generatedAt: now(),
+    aborted: Boolean(receivedSignal || controller.signal.aborted),
+    operations: [...OPERATIONS],
+    hosts: hostReports,
+  };
+
+  return sanitizeReport(rawReport, sanitizer);
+}
+
+function sanitizeToolingMode(modeObj, sanitizer) {
+  if (!isPlainObject(modeObj)) return modeObj;
+  const out = {};
+  for (const [tool, entry] of Object.entries(modeObj)) {
+    out[tool] = isPlainObject(entry)
+      ? {
+          ...entry,
+          version: typeof entry.version === "string" ? sanitizer.sanitizeString(entry.version) : entry.version,
+          error: typeof entry.error === "string" ? sanitizer.sanitizeString(entry.error) : entry.error,
+        }
+      : entry;
+  }
+  return out;
+}
+
+function sanitizeOperationResult(opName, opResult, sanitizer) {
+  if (!isPlainObject(opResult)) return opResult;
+  const sanitized = {
+    ...opResult,
+    detail: typeof opResult.detail === "string" ? sanitizer.sanitizeString(opResult.detail) : opResult.detail,
+  };
+  if (opName === "status" && isPlainObject(opResult.data)) {
+    const data = { ...opResult.data };
+    if (isPlainObject(data.title) && typeof data.title.observed === "string") {
+      data.title = { ...data.title, observed: sanitizer.sanitizeString(data.title.observed) };
+    }
+    if (isPlainObject(data.app) && typeof data.app.observed === "string") {
+      data.app = { ...data.app, observed: sanitizer.sanitizeString(data.app.observed) };
+    }
+    sanitized.data = data;
+  }
+  return sanitized;
+}
+
+function sanitizeReport(report, sanitizer) {
+  return {
+    ...report,
+    hosts: report.hosts.map((host) => {
+      const operations = {};
+      for (const [opName, opVal] of Object.entries(host.operations ?? {})) {
+        operations[opName] = sanitizeOperationResult(opName, opVal, sanitizer);
+      }
+      const toolingPath = isPlainObject(host.toolingPath)
+        ? {
+            ...host.toolingPath,
+            nodeBin:
+              typeof host.toolingPath.nodeBin === "string"
+                ? sanitizer.sanitizeString(host.toolingPath.nodeBin)
+                : host.toolingPath.nodeBin,
+            loginShell: sanitizeToolingMode(host.toolingPath.loginShell, sanitizer),
+            directNoShell: sanitizeToolingMode(host.toolingPath.directNoShell, sanitizer),
+          }
+        : host.toolingPath;
+      const windowsGithub = isPlainObject(host.windowsGithub)
+        ? {
+            ghAuth: isPlainObject(host.windowsGithub.ghAuth)
+              ? {
+                  ...host.windowsGithub.ghAuth,
+                  detail: sanitizer.sanitizeString(host.windowsGithub.ghAuth.detail ?? ""),
+                }
+              : host.windowsGithub.ghAuth,
+            gitLsRemote: isPlainObject(host.windowsGithub.gitLsRemote)
+              ? {
+                  ...host.windowsGithub.gitLsRemote,
+                  detail: sanitizer.sanitizeString(host.windowsGithub.gitLsRemote.detail ?? ""),
+                }
+              : host.windowsGithub.gitLsRemote,
+          }
+        : host.windowsGithub;
+      const cleanup = isPlainObject(host.cleanup)
+        ? {
+            ...host.cleanup,
+            remainingSessions: (host.cleanup.remainingSessions ?? []).map((s) => sanitizer.sanitizeString(s)),
+            remainingFiles: (host.cleanup.remainingFiles ?? []).map((f) => sanitizer.sanitizeString(f)),
+            errors: (host.cleanup.errors ?? []).map((e) => sanitizer.sanitizeString(e)),
+          }
+        : host.cleanup;
+      return {
+        ...host,
+        toolingPath,
+        windowsGithub,
+        operations,
+        cleanup,
+      };
+    }),
+  };
+}
+
+function escapeMdCell(value) {
+  return String(value ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ");
+}
+
+export function formatMarkdownReport(report) {
+  const lines = [];
+  lines.push(`# Rex LaneDriver Probe Matrix (Issue #${report.issue})`);
+  lines.push("");
+  lines.push(`Generated: ${report.generatedAt}`);
+  lines.push("");
+
+  lines.push("## Hosts");
+  lines.push("");
+  lines.push("| Host | OS | Available | Rex Version | API Rev | Cleanup Verified |");
+  lines.push("| --- | --- | --- | --- | --- | --- |");
+  for (const host of report.hosts) {
+    lines.push(
+      `| ${escapeMdCell(host.role)} | ${escapeMdCell(host.os)} | ${host.available ? "yes" : "no"} | ${escapeMdCell(host.rexVersion ?? "-")} | ${escapeMdCell(host.apiRevision ?? "-")} | ${host.cleanup?.verified ? "yes" : "no"} |`,
+    );
+  }
+  lines.push("");
+
+  lines.push("## Operations Matrix");
+  lines.push("");
+  const headers = ["Operation", ...report.hosts.map((h) => escapeMdCell(h.role))];
+  lines.push(`| ${headers.join(" | ")} |`);
+  lines.push(`| ${headers.map(() => "---").join(" | ")} |`);
+
+  for (const op of report.operations ?? OPERATIONS) {
+    const cells = [op];
+    for (const host of report.hosts) {
+      const entry = host.operations?.[op];
+      if (!entry) {
+        cells.push("-");
+      } else if (entry.status === "not_possible") {
+        cells.push(`not possible (${escapeMdCell(entry.detail)})`);
+      } else {
+        cells.push(
+          `${entry.status} (\`${escapeMdCell(entry.command)}\`, ${entry.durationMs} ms)`,
+        );
+      }
+    }
+    lines.push(`| ${cells.join(" | ")} |`);
+  }
+  lines.push("");
+
+  lines.push("## Tooling PATH Check");
+  lines.push("");
+  lines.push("| Host | Shell Mode | git | gh | node |");
+  lines.push("| --- | --- | --- | --- | --- |");
+  for (const host of report.hosts) {
+    if (!host.toolingPath) {
+      lines.push(`| ${escapeMdCell(host.role)} | - | - | - | - |`);
+      continue;
+    }
+    for (const [label, key] of [
+      ["login shell", "loginShell"],
+      ["--shell=none", "directNoShell"],
+    ]) {
+      const row = host.toolingPath[key] ?? {};
+      const fmt = (t) => {
+        if (t?.found) return escapeMdCell(t.version);
+        if (t?.error && /dyld|abort|signal/i.test(t.error)) return `broken (${escapeMdCell(t.error)})`;
+        return "missing";
+      };
+      lines.push(
+        `| ${escapeMdCell(host.role)} | ${label} | ${fmt(row.git)} | ${fmt(row.gh)} | ${fmt(row.node)} |`,
+      );
+    }
+  }
+  lines.push("");
+
+  const winHosts = report.hosts.filter((h) => h.windowsGithub);
+  if (winHosts.length > 0) {
+    lines.push("## Windows GitHub Check");
+    lines.push("");
+    lines.push("| Host | gh auth status | git ls-remote |");
+    lines.push("| --- | --- | --- |");
+    for (const host of winHosts) {
+      const wg = host.windowsGithub;
+      const ghStr = `${wg.ghAuth.ok ? "pass" : "fail"} (exit ${wg.ghAuth.code})`;
+      const gitStr = `${wg.gitLsRemote.ok ? "pass" : "fail"} (exit ${wg.gitLsRemote.code})`;
+      lines.push(`| ${escapeMdCell(host.role)} | ${ghStr} | ${gitStr} |`);
+    }
+    lines.push("");
+  }
+
+  lines.push("## Operation Details & Cleanup");
+  lines.push("");
+  for (const host of report.hosts) {
+    lines.push(`### ${host.role} (${host.os})`);
+    lines.push("");
+    for (const op of report.operations ?? OPERATIONS) {
+      const entry = host.operations?.[op];
+      if (!entry) continue;
+      lines.push(`- **${op}**: ${entry.status} — ${entry.detail}`);
+    }
+    const c = host.cleanup ?? { verified: false, remainingSessions: [], remainingFiles: [], errors: [] };
+    lines.push(
+      `- **cleanup**: verified=${c.verified}, remainingSessions=${c.remainingSessions.length}, remainingFiles=${c.remainingFiles.length}, errors=${c.errors.length}`,
+    );
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+export function parseCliArgs(argv) {
+  const opts = {
+    config: null,
+    host: null,
+    format: "both",
+    jsonOut: null,
+    mdOut: null,
+    issue: 53,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      opts.help = true;
+    } else if (arg === "--config" && i + 1 < argv.length) {
+      opts.config = argv[++i];
+    } else if (arg === "--host" && i + 1 < argv.length) {
+      opts.host = argv[++i];
+    } else if (arg === "--format" && i + 1 < argv.length) {
+      opts.format = argv[++i];
+    } else if (arg === "--json-out" && i + 1 < argv.length) {
+      opts.jsonOut = argv[++i];
+    } else if (arg === "--md-out" && i + 1 < argv.length) {
+      opts.mdOut = argv[++i];
+    } else if (arg === "--issue" && i + 1 < argv.length) {
+      const parsed = Number.parseInt(argv[++i], 10);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error("--issue must be a positive integer");
+      }
+      opts.issue = parsed;
+    } else {
+      throw new Error(`unknown or incomplete argument: ${arg}`);
+    }
+  }
+
+  if (!["both", "json", "markdown"].includes(opts.format)) {
+    throw new Error(`--format must be one of: both, json, markdown (got '${opts.format}')`);
+  }
+
+  return opts;
+}
+
+export function usageText() {
+  return [
+    "Usage: bun tools/lane-probe/rex.mjs [options]",
+    "",
+    "Probe every LaneDriver operation against Rex on the controller and hosts in lane config.",
+    "",
+    "Options:",
+    "  --config <path>          Path to lane config.yaml (default: $XDG_CONFIG_HOME/lane/config.yaml or ~/.config/lane/config.yaml)",
+    "  --host <role-or-key>     Probe only one host by config key, role, or OS",
+    "  --format <mode>          Output format: both | json | markdown (default: both)",
+    "  --json-out <file>        Write sanitized JSON report to file",
+    "  --md-out <file>          Write sanitized Markdown matrix to file",
+    "  --issue <num>            Issue number for probe-<num>- resource prefix (default: 53)",
+    "  -h, --help               Show this help message",
+  ].join("\n");
+}
+
+async function main(argv = process.argv.slice(2)) {
+  let opts;
+  try {
+    opts = parseCliArgs(argv);
+  } catch (err) {
+    console.error(`error: ${err.message}\n\n${usageText()}`);
+    process.exit(2);
+  }
+
+  if (opts.help) {
+    console.log(usageText());
+    return;
+  }
+
+  const configPath = resolveConfigPath({ cliConfig: opts.config });
+  const config = loadConfigFromDisk(configPath);
+  const report = await runProbe({
+    config,
+    hostFilter: opts.host,
+    issueNumber: opts.issue,
+  });
+
+  if (opts.host && report.hosts.length === 0) {
+    throw new Error(`no host matched --host '${opts.host}'`);
+  }
+
+  const jsonText = `${JSON.stringify(report, null, 2)}\n`;
+  const mdText = `${formatMarkdownReport(report)}\n`;
+
+  if (opts.jsonOut) {
+    writeFileSync(resolve(opts.jsonOut), jsonText, "utf8");
+  }
+  if (opts.mdOut) {
+    writeFileSync(resolve(opts.mdOut), mdText, "utf8");
+  }
+
+  if (opts.format === "json") {
+    if (!opts.jsonOut) process.stdout.write(jsonText);
+  } else if (opts.format === "markdown") {
+    if (!opts.mdOut) process.stdout.write(mdText);
+  } else {
+    if (!opts.jsonOut) {
+      process.stdout.write("=== JSON REPORT ===\n");
+      process.stdout.write(jsonText);
+    }
+    if (!opts.mdOut) {
+      process.stdout.write("=== MARKDOWN MATRIX ===\n");
+      process.stdout.write(mdText);
+    }
+  }
+
+  const anyUnverifiedCleanup = report.hosts.some((h) => !h.cleanup?.verified);
+  if (anyUnverifiedCleanup) {
+    process.exitCode = 1;
+  }
+}
+
+if (isMain(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`fatal: ${err?.message ?? String(err)}`);
+    process.exit(1);
+  });
+}

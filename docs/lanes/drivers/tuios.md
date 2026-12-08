@@ -1,0 +1,159 @@
+# tuios driver capabilities
+
+Reference for the `tuios` `LaneDriver` implementation (unit 13). All four machines run `tuios` `0.13.3` (control protocol version 1). The operation matrix (including the staged `put` move via `exec`), tool `PATH` checks, and default-daemon `exec` GitHub checks below were measured by running `bun tools/lane-probe/tuios.mjs` against all four hosts. The SSH-started and Rex-pane-started Windows GitHub checks plus the default-daemon Windows pane check in question 4, and the first-start agent CLI trust checks in question 5, were measured by standalone targeted runs and are labelled as such below.
+
+To regenerate the probe matrix on your machine:
+
+```sh
+bun tools/lane-probe/tuios.mjs
+```
+
+To run the offline unit self-test:
+
+```sh
+bun tools/lane-probe/tuios.mjs --self-test
+```
+
+## Releases and host setup
+
+All four machines run `tuios` `0.13.3` (`[pure-Go backend]`, control protocol version 1). No running `tuios` daemon held active sessions before installation or upgrade, so no host was skipped.
+
+| Host | Version before | Version after | Install and daemon notes |
+| --- | --- | --- | --- |
+| the controller | `0.10.1` | `0.13.3` | Upgraded with `brew upgrade tuios`. Daemon started with `tuios start-server`. |
+| the Linux host | absent | `0.13.3` | Installed official `v0.13.3` Linux x86_64 release binary (SHA-256 verified) to `~/.local/bin/tuios`. Registered with `tuios hosts add` and started with `tuios hosts test <host> --start`. |
+| the macOS host | absent | `0.13.3` | Installed official `v0.13.3` Darwin arm64 release binary (SHA-256 verified) to `~/.local/bin/tuios`. Registered with `tuios hosts add` and started with `tuios hosts test <host> --start`. |
+| the Windows host | `0.13.3` | `0.13.3` | Already installed. Registered with `tuios hosts add <host> <ssh-alias> --command tuios`. Runs under the Task Scheduler interactive user service installed with `tuios daemon install-service` so the daemon persists across SSH disconnects and accesses Windows Credential Manager. |
+
+Each remote host is registered in `~/.config/lane/config.yaml` under its `tuios:` key and answers `tuios hosts --json` with `"status": "up"` and `"daemon_version": "0.13.3"`.
+
+## Transport choice (socket protocol vs CLI)
+
+The `tuios` CLI does not route every subcommand across `-s HOST:SESSION`:
+
+- `tuios new --host <host> --cwd <dir>` fails because `--cwd` is refused with `--host`.
+- `tuios new-window`, `split-window`, `set-window`, `rename-session`, `focus-window`, `close-window`, and `explain-agent-detect` ignore the `HOST:` prefix in `-s HOST:SESSION` and hit the local daemon.
+
+The `tuios` control socket (`$TUIOS_SOCKET`, or `daemon.socket` from `tuios whoami --json`) speaks newline-delimited JSON (protocol version 1) and supports the `open-host-connection` verb. After sending `{"id":1,"verb":"open-host-connection","params":{"host":"<host>"}}`, every subsequent verb on that socket runs directly on the remote host's daemon with no SSH process opened by `lane`. The matrix below uses protocol v1 verbs directly over the socket (via `open-host-connection` for remote hosts), plus `tuios hosts`, `tuios run --host`, `tuios cp`, `tuios whoami`, and `tuios subscribe --hosts` where the CLI adds host-link or file-transfer behavior.
+
+## Operation matrix
+
+Each cell records the command or socket verb that works and its measured duration from the probe run, or `not possible` and why.
+
+| Operation | the controller | the Linux host | the macOS host | the Windows host |
+| --- | --- | --- | --- | --- |
+| `available` | `hello` verb (116 ms) | `tuios hosts --json` + `open-host-connection` + `hello` (18 ms) | `tuios hosts --json` + `open-host-connection` + `hello` (19 ms) | `tuios hosts --json` + `open-host-connection` + `hello` (21 ms) |
+| `exec` | `exec` verb with POSIX `env K='V' ...` quoting (283 ms) | `exec` verb + `tuios run --host` with POSIX quoting (348 ms) | `exec` verb + `tuios run --host` with POSIX quoting (89 ms) | `exec` verb + `tuios run --host` with `powershell -NoProfile -NonInteractive -EncodedCommand` (967 ms) |
+| `put` | `tuios cp --json --conflict replace <src> <dst>` (164 ms) | Partial: direct write to `<projects>` refused (exit 4, `files_roots` defaults to `~/Downloads/tuios`). Copy to `<host>:` + `mv` via `exec` + readback + cleanup succeeds (406 ms) | Partial: direct write to `<projects>` refused (exit 4, `files_roots`). Copy to `<host>:` + `mv` via `exec` + readback + cleanup succeeds (461 ms) | Partial: direct write to `<projects>` refused (exit 4, `files_roots`). Copy to `<host>:` + `Move-Item` via `exec` + readback + cleanup succeeds (2636 ms) |
+| `open` | `new-session`, `split-window`, `new-window` (1 and 2 panes, session and window mode, `focus: true` and `focus: false`, `command` argv, `env` allowed) (67 ms) | Partial: session, window, 2 panes, focus, background, and `command` argv all work; `env` param refused with `forbidden` (71 ms) | Partial: session, window, 2 panes, focus, background, and `command` argv all work; `env` param refused with `forbidden` (104 ms) | Partial: session, window, 2 panes, focus, background, and `command` argv all work; `env` param refused with `forbidden` (251 ms) |
+| `send` | `send-text` (`paste: false`, `paste: true`, `submit: true`) verified via evaluated `printf` output (933 ms) | `send-text` (`paste: false`, `paste: true`, `submit: true`) verified via evaluated `printf` output (1171 ms) | `send-text` (`paste: false`, `paste: true`, `submit: true`) verified via evaluated `printf` output (585 ms) | `send-text` (`paste: false`, `paste: true`, `submit: true`) verified via evaluated `Write-Output` expression (1370 ms) |
+| `keys` | `send-keys` accepts tmux key names `C-c`, `Escape`, `Up`, `Enter` directly (292 ms) | `send-keys` accepts `C-c`, `Escape`, `Up`, `Enter` directly (344 ms) | `send-keys` accepts `C-c`, `Escape`, `Up`, `Enter` directly (404 ms) | `send-keys` accepts `C-c`, `Escape`, `Up`, `Enter` directly (377 ms) |
+| `capture` | `capture-pane` (`source: "visible"` and `"recent"`, `lines`, `trim: true`) (1 ms) | `capture-pane` (`visible` and `recent`, `lines`, `trim: true`) (12 ms) | `capture-pane` (`visible` and `recent`, `lines`, `trim: true`) (17 ms) | `capture-pane` (`visible` and `recent`, `lines`, `trim: true`) (10 ms) |
+| `status` | Partial: `get-agent-state` + `get-window` (custom title and default `Terminal <id>` title) + `explain-agent-detect` (`app: zsh`); `agent_state_at` advances on repeated same state, not on typing (1645 ms incl. 1.1 s repeat-state check) | Partial: `get-agent-state` + `get-window` (custom title and default `Terminal <id>` title) + `explain-agent-detect` (`app: bash`); `agent_state_at` advances on repeated same state, not on typing (1686 ms) | Partial: `get-agent-state` + `get-window` (custom title and default `Terminal <id>` title) + `explain-agent-detect` (`app: zsh`); `agent_state_at` advances on repeated same state, not on typing (1709 ms) | Partial: `get-agent-state` + `get-window` (custom title and default `powershell.exe` title); `agent_state_at` advances on repeated same state, not on typing; foreground `app` is `not possible` (ConPTY cannot expose foreground process) (1777 ms) |
+| `watch` | `subscribe` (`types: ["agent-state"]`) + `tuios subscribe --hosts` (314 ms) | `subscribe` (`types: ["agent-state"]`) over `open-host-connection` (16 ms) | `subscribe` (`types: ["agent-state"]`) over `open-host-connection` (15 ms) | `subscribe` (`types: ["agent-state"]`) over `open-host-connection` (14 ms) |
+| `alive` | `get-window` + `list-windows` before and after `close-window` (12 ms) | `get-window` + `list-windows` before and after `close-window` (37 ms) | `get-window` + `list-windows` before and after `close-window` (57 ms) | `get-window` + `list-windows` before and after `close-window` (70 ms) |
+| `rename` | `set-window` (`name`) and `rename-session` (9 ms) | `set-window` (`name`) and `rename-session` (47 ms) | `set-window` (`name`) and `rename-session` (53 ms) | `set-window` (`name`) and `rename-session` (344 ms) |
+| `focus` | `focus-window` works detached (9 ms). `switch-session` returns `needs_client` when no TUI client is attached | `focus-window` works detached (51 ms). `switch-session` returns `needs_client` with no attached client | `focus-window` works detached (67 ms). `switch-session` returns `needs_client` with no attached client | `focus-window` works detached (89 ms). `switch-session` returns `needs_client` with no attached client |
+| `close` | `close-window` closes one pane while keeping the session; `kill-session` closes the session and all panes (14 ms) | `close-window` and `kill-session` (36 ms) | `close-window` and `kill-session` (58 ms) | `close-window` and `kill-session` (119 ms) |
+| `isCurrent` | `TUIOS_ENV=1`, `TUIOS_PANE_ID`, `TUIOS_SESSION` inside panes; `tuios whoami --json` returns `in_pane: false` outside and `in_pane: true` with `window_id` inside (168 ms) | `TUIOS_*` env vars and inside `whoami --json` match `window_id` (39 ms). Note: `whoami` run via `exec` returns `in_pane: true` with `window_id: "unknown"` because the daemon is an ancestor process | `TUIOS_*` env vars and inside `whoami --json` match `window_id` (58 ms). Same `exec` ancestor quirk as the Linux host | `TUIOS_*` env vars and inside `whoami --json` match `window_id`; outside `exec` returns `in_pane: false` (559 ms) |
+| `split` | `split-window` (`side: "right"` and `"down"`, `focus: false`) returns distinct `window_id` addressable by `send-text`, `capture-pane`, `close-window` (93 ms) | `split-window` (`right` and `down`) + send/capture/close (143 ms) | `split-window` (`right` and `down`) + send/capture/close (190 ms) | `split-window` (`right` and `down`) + send/capture/close (1115 ms) |
+| `adopt` | `list-windows` native `window_id` works with `get-window`, `capture-pane`, `get-agent-state` (6 ms) | `list-windows` native `window_id` works with `get-window`, `capture-pane`, `get-agent-state` (46 ms) | `list-windows` native `window_id` works with `get-window`, `capture-pane`, `get-agent-state` (47 ms) | `list-windows` native `window_id` works with `get-window`, `capture-pane`, `get-agent-state` (73 ms) |
+| `find` | `list-sessions` + `list-windows` resolves main and separate sessions/windows by full name; absent names return null (6 ms) | `list-sessions` + `list-windows` resolves main and separate names (26 ms) | `list-sessions` + `list-windows` resolves main and separate names (40 ms) | `list-sessions` + `list-windows` resolves main and separate names (58 ms) |
+| `epoch` | `hello.instance` (UUID) and `subscribe` ack `boot_id` (64-bit hex), both stable across reads (5 ms) | `hello.instance`, `subscribe.boot_id`, and `hosts[].instance` all present and stable (23 ms) | `hello.instance`, `subscribe.boot_id`, and `hosts[].instance` all present and stable (32 ms) | `hello.instance`, `subscribe.boot_id`, and `hosts[].instance` all present and stable (22 ms) |
+
+### Key driver notes from the matrix
+
+- **`put` and `files_roots`.** By default, a remote `tuios` daemon rejects `tuios cp` writes outside `~/Downloads/tuios` with exit code 4 (`forbidden`). The probe measures the full workaround: copy to `<host>:` (`~/Downloads/tuios`), move to `<projects>` via `exec` (`mv -f` on POSIX, `Move-Item` on Windows), read back to verify bytes, and remove. Alternatively, the host owner can add `<projects>` to `files_roots` in `[hosts.<controller>]` in the remote `tuios` `config.toml`.
+- **Remote `open` and `env`.** Remote daemons refuse the `env` parameter on `new-session`, `new-window`, and `split-window` with `forbidden`. On POSIX remotes, `Pane.run` already passes environment variables in the shell text, or `command` can wrap `["env", "K=V", ...argv]`. On the Windows host (`Pane.argv`), a non-empty `Pane.env` must wrap the launch command (for example via PowerShell `-EncodedCommand`).
+- **`status` and Audit A3 (`changedAt` vs `activeAt`).** `get-agent-state` returns `agent_state_at` (Unix nanoseconds on the host clock) and `evidence_age_ms` (milliseconds since the last report). Repeating `set-agent-state working` advances `agent_state_at` on all four hosts, while typing into the pane with `send-text` does not move it. Therefore `agent_state_at` behaves as `activeAt`, not `changedAt`. To satisfy Audit A3, the `tuios` driver must preserve `changedAt` across repeated identical states (by tracking the last observed state transition or reading `agent-state` stream events). Host `now` is derivable on the host's own clock as `agent_state_at + evidence_age_ms * 1e6` when `agent_state_at > 0`, or from `exec` when no state has been reported yet. For pane titles, unnamed windows default to `Terminal <short-id>` on POSIX and `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` on Windows, while named windows return the custom `name`.
+- **`adopt` and `find` (Audit S9).** Because the probe must not touch unrelated user sessions, `adopt` and `find` open a separate `probe-54-<runId>-*` session independent of the main probe session and resolve it by native `window_id` and by full session/window name via `list-sessions` and `list-windows`. The daemon exposes all sessions and windows uniformly through those verbs regardless of which client opened them, so `merge` and `remove` can focus a target branch's window before closing the lane.
+- **`epoch` (Audit S11).** Both `hello.instance` and `subscribe.boot_id` identify the daemon lifecycle without restarting any server. Note that `tuios daemon upgrade` preserves `boot_id` across a live upgrade while a full restart generates a new `boot_id` and `instance`.
+
+## Tools on the `exec` PATH
+
+`lane` relies on `git`, `gh`, and `node` being reachable on the `PATH` that `driver.exec` sees. Measured by `bun tools/lane-probe/tuios.mjs` against each host's running default `tuios` daemon:
+
+| Host | `git` | `gh` | `node` | `gh auth status` | `git ls-remote` (`<parity-repo>`) | What to change |
+| --- | --- | --- | --- | --- | --- | --- |
+| the controller | ok (10 ms) | ok (10 ms) | ok (9 ms) | ok (711 ms) | ok (758 ms) | Nothing. Daemon inherits interactive `PATH`. |
+| the Linux host | ok (8 ms) | ok (8 ms) | missing (exit 127) | ok (879 ms) | ok (1202 ms) | `node` lives in `~/.local/share/mise/shims` (and `~/.nvm`), which is omitted from the non-interactive SSH daemon `PATH`. Add `~/.local/share/mise/shims` to the daemon's `PATH` (for example via a symlink in `/usr/local/bin` or a systemd user environment drop-in) or restart the daemon with that directory on `PATH`. |
+| the macOS host | ok (16 ms) | missing (exit 1) | missing (exit 1) | fail (exit 127, `gh` not on `PATH`) | fail (exit 128, `gh` credential helper not on `PATH`) | `gh` and `node` live in `~/.local/bin`, and `claude`/`codex`/`agy` live in `/opt/homebrew/bin`. The non-interactive SSH daemon `PATH` contains only `~/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin`. Add `~/.local/bin` and `/opt/homebrew/bin` to the daemon's `PATH` before starting `tuios`. |
+| the Windows host | ok (379 ms) | ok (458 ms) | ok (446 ms) | ok (1143 ms) | ok (1730 ms) | Nothing when running under the Task Scheduler `InteractiveToken` service (see question 4 for SSH-started vs Rex-pane-started vs service behavior). |
+
+## Answers to required driver questions
+
+### 1. Running a command to completion on another host
+
+Yes. The protocol v1 `exec` verb over `open-host-connection` (and the CLI wrapper `tuios run --host <host> [--cwd <dir>] [--timeout <ms>] -- <line>`) runs a command to completion without opening a pane. It returns the exit code (124 on timeout, 128 plus signal number on signal), `duration_ms`, and base64-encoded `stdout` and `stderr` (up to 1 MiB per stream).
+
+There is one contract gap and workaround:
+
+- The `exec` verb takes a single shell `line` string and no `env` object, whereas `LaneDriver.exec` takes an `argv` array and an `env` map.
+- On POSIX hosts, `tuios` runs `sh -c <line>`. Prefixing with `env KEY='VALUE' ...` and single-quoting every argument is cheap (89 to 348 ms in the probe, including multiple check commands).
+- On the Windows host, `tuios` calls Go's `exec.Command("cmd", "/c", line)`, which escapes every `"` into `\"` before `cmd.exe` parses the line. That breaks `set "K=V"` and double-quoted arguments. Wrapping `env` assignments and `& 'cmd' 'arg'...; exit $LASTEXITCODE` into `powershell -NoProfile -NonInteractive -EncodedCommand <utf16le-base64>` avoids all quotes and `cmd.exe` metacharacters, passes arbitrary arguments and environment variables verbatim, preserves separate stdout/stderr streams, and returns the exact exit code. Its cost is PowerShell startup latency: roughly 380 to 970 ms per call (versus ~140 ms for a quote-free `cmd /c` call).
+
+### 2. Event stream vs polling for status
+
+`tuios` provides a live event stream via the `subscribe` verb (and `tuios subscribe --types agent-state [--hosts]`). It does not require polling for state changes.
+
+- Connecting sends an ack with `boot_id` and `seq`.
+- State transitions arrive as `agent-state` JSON events in 14 to 16 ms on remote hosts.
+- Passing `hosts: true` (`--hosts`) on the local daemon relays `agent-state`, `session-created`, and `session-closed` events from every linked host with `host` populated.
+- Reconnecting with `after_seq` and `boot_id` replays retained events and emits an explicit `gap` event if the daemon restarted or events aged out.
+- The driver still reads `get-agent-state` once at subscription start (and after a `gap`), and calls `explain-agent-detect` on POSIX hosts to detect when an agent exited back to a shell prompt (`at_shell`).
+
+### 3. Reported status values and supported agent CLIs
+
+`tuios` reports eight raw `state` values:
+
+| tuios `state` | Meaning | `DriverState` mapping |
+| --- | --- | --- |
+| `working` | Agent is actively running a turn | `working` |
+| `needs_input` | Blocked on user (`blocked_by`: `approval`, `question`, or `auth`) | `blocked` |
+| `done` | Turn finished | `done` |
+| `errored` | Agent reported an error | `error` |
+| `idle` | At rest at prompt | `idle` |
+| `none` | No state reported | `unknown` (no status) |
+| `unknown` | Lost track or silent past `[agents] silent_after` (10 min default, `reason: silent`) | `unknown` |
+| `limit_reached` | Stopped on usage or rate limit | `unknown` |
+
+State sources rank from highest to lowest priority: `report` (installed hooks or `set-agent-state`), `program` (OSC 7501 via `tuios status` or herdr protocol), `transcript`, `osc` (OSC 9;4 progress), `screen`, `detect`, `stall`.
+
+`tuios` `0.13.3` ships 25 detection manifests (`aider`, `amp`, `antigravity`, `claude-code`, `cline`, `codex`, `copilot`, `crush`, `cursor-agent`, `devin`, `droid`, `gemini-cli`, `goose`, `grok`, `hermes`, `kilo`, `kimi`, `kiro`, `letta`, `maki`, `omp`, `opencode`, `pi`, `qoder`, `qwen`). Of those, `tuios integration install` wires 19 harnesses:
+
+- **12 harnesses report full pane state via hooks:** `amp`, `claude-code`, `codex`, `copilot`, `cursor-agent`, `gemini-cli`, `kilo`, `kimi`, `omp`, `opencode`, `pi`, `qwen`.
+- **7 harnesses report conversation ID only (state comes from screen or program rules):** `antigravity`, `crush`, `devin`, `droid`, `grok`, `hermes`, `qoder`.
+
+Current hook state observed across the four hosts: the controller has older hook versions installed for `claude-code`, `codex`, `gemini-cli`, `opencode`, `antigravity`, `grok`, and `pi` (plus current `hermes`); the Linux, macOS, and Windows hosts have no `tuios` integrations installed yet. On the Windows host, ConPTY cannot report foreground processes (`explain-agent-detect` returns no `process`), so reliable status there depends on installed hooks or OSC 7501 / screen rules.
+
+### 4. Reaching the Windows host from the controller
+
+Yes. The controller reaches the Windows host directly through `tuios` (~4 to 7 ms RTT, protocol v1). As shown in the matrix above, **15 of 18 `LaneDriver` operations pass in full and 3 are partial** (`put` requires `<host>:` + `Move-Item` via `exec` unless `files_roots` allows `<projects>`, `open` refuses remote `env` with `forbidden`, and `status` advances `agent_state_at` on repeated identical states and cannot read foreground `app` under ConPTY).
+
+Reaching the Windows host and running GitHub commands there depends on two Windows-specific setup facts:
+
+1. **Explicit `--command tuios` when adding the host.** Without `--command`, `tuios hosts add` probes the remote machine over SSH with `sh`, which fails on Windows OpenSSH because the default shell is PowerShell where `sh` does not exist. Adding the host with `--command tuios` skips the `sh` probe and connects directly.
+2. **Windows daemon logon context controls Credential Manager access (`gh` and `git`).** Always pass `GIT_TERMINAL_PROMPT=0` on every `git` call on the Windows host so a credential failure exits immediately rather than hanging. Three daemon launch modes were measured (the first two in standalone targeted runs using isolated named `--server` daemons that were stopped and deleted afterward; on the third, `exec` was measured by `bun tools/lane-probe/tuios.mjs` while the pane check and keyring confirmation came from a standalone targeted run inside a `probe-54-*` pane that was removed afterward):
+
+| How the Windows `tuios` daemon was started | `gh auth status` | `GIT_TERMINAL_PROMPT=0 git ls-remote <parity-repo> HEAD` | Persistence and notes |
+| --- | --- | --- | --- |
+| Over SSH (network logon, isolated named server; standalone run) | Fail, exit 1 (530 ms via `exec`, same in pane): `The token in default is invalid.` (cannot read Windows Credential Manager keyring) | Fail, exit 128 (764 ms via `exec`, same in pane): `Unable to persist credentials with the 'wincredman' credential store`, `terminal prompts disabled` | Also terminated by Windows OpenSSH when the SSH session closes. |
+| Inside a Rex session pane on the Windows host (interactive logon, isolated named server; standalone run, both sessions removed afterward) | Pass, exit 0 (943 ms via `exec`, exit 0 in pane, keyring active) | Pass, exit 0 (1334 ms via `exec`, exit 0 in pane) | Works because the Rex server already runs in an interactive user logon, but requires keeping a Rex session/pane alive to host it. |
+| Task Scheduler user service (`tuios daemon install-service`, `<LogonType>InteractiveToken</LogonType>` via `conhost.exe --headless`) | Pass, exit 0 (1143 ms via `exec` in probe; standalone pane run confirmed exit 0 and keyring active) | Pass, exit 0 (1730 ms via `exec` in probe; standalone pane run confirmed exit 0) | Already installed on the Windows host. Needed by anyone running `tuios` as a persistent, standalone daemon on Windows reachable from the controller without relying on Rex. |
+
+### 5. Agent CLI first-start behavior in a new worktree
+
+Measured in a standalone targeted run (not part of `tools/lane-probe/tuios.mjs`) on the controller by creating a fresh temporary git repository and linked worktree, starting each installed agent CLI inside a `tuios` pane (`new-window --cwd <worktree> -- <cli>`), waiting 6 s without sending input, and capturing the screen, `get-agent-state`, and `explain-agent-detect`. Every temporary session and worktree was removed afterward.
+
+| Agent CLI | Trust prompt on first start? | Prompt details and default choice | `tuios get-agent-state` | `explain-agent-detect` |
+| --- | --- | --- | --- | --- |
+| `claude` | Yes | Workspace safety check naming both the worktree and the main repository root. Default cursor sits on `No, exit` (second option is `Yes, I trust this folder and its repository`). | `needs_input` (`source: program`, `blocked_by: approval`, `message: "trust this folder"`) | Matched `claude-code` |
+| `codex` | Yes | Folder access dialog noting the worktree is inside a git repo and trusting applies to the repo root. Default cursor sits on `1. Trust and continue`. | `needs_input` (`source: program`, `blocked_by: approval`) | Matched `codex` |
+| `agy` | Yes | Workspace trust dialog asking `Do you trust the contents of this project?`. Default cursor sits on `Yes, I trust this folder`. | `needs_input` (`source: program`, `blocked_by: approval`, `message: "Trust this folder?"`) | Matched `antigravity` |
+| `gemini` | Yes | Folder trust dialog with `1. Trust folder`, `2. Trust parent folder`, `3. Don't trust`. Default cursor sits on `1. Trust folder`. | `idle` (`source: osc`, `message: "Waits at its prompt."`), misclassified as idle while blocked on trust | Matched `gemini-cli` |
+| `opencode` | No | Starts directly at its interactive input prompt (`Ask anything...`). | `idle` (`source: program`) | Matched `opencode` |
+| `pi` | No | Starts directly at its interactive input prompt. | `idle` (`source: report`, `harness_id: pi`) | Matched `pi` |
+| `omp` | No | Starts directly at its interactive input prompt. | `idle` (`source: program`) | Matched `omp` |
+| `grok` | No folder trust prompt | When signed out, blocks on a browser sign-in code prompt (`Approve in your browser to finish signing in.`). | `needs_input` (`source: program`, `blocked_by: auth`, `message: "Sign in to Grok"`) | Matched `grok` |
+
+Implications for `trust.mjs` (unit 10) and `drivers/tuios.mjs` (unit 13): `claude`, `codex`, `agy`, and `gemini` all block on a folder trust dialog on first start in a new worktree unless pre-approved, and `gemini` is not reported as `needs_input` by `tuios` while blocked on that dialog.

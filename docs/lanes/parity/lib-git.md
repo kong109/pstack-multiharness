@@ -93,12 +93,13 @@ From `src/workflow/context.rs:68-91` and `src/util.rs:113-218`. Verdict: `carry`
 
 ### Handle rule (`deriveHandle`)
 
-From `src/naming.rs:15-73` and `src/config.rs:1582-1590`. Verdict: `carry`.
+From `src/naming.rs:15-73` and `src/config.rs:1582-1590`. Verdict: `carry` (with expected difference for non-Latin scripts).
 
 - If an explicit `name` is provided (`--name`), it bypasses both `worktree_naming` and `worktree_prefix` and is slugified directly.
 - Otherwise, `worktree_naming` selects the input: `"full"` (default) keeps the full branch string, and `"basename"` trims trailing `/` characters and takes the last `/`-delimited segment.
 - If `worktree_prefix` is set, it is prepended before slugification so prefix punctuation and case are slugified too.
-- Slugification transliterates Unicode accents (NFKD combining mark removal), lowercases ASCII, replaces non-alphanumeric runs with `-`, and trims leading and trailing `-`.
+- Slugification maps Latin diacritics (NFKD combining mark removal) and common Latin ligatures (`ß`, `æ`, `œ`, `ø`, `ł`, `đ`, `ð`, `þ`), lowercases ASCII, replaces non-alphanumeric runs with `-`, and trims leading and trailing `-`.
+- Expected difference: Workrex uses the Rust `slug` and `deunicode` crates, which embed a full Unicode-to-ASCII transliteration table (`日本` becomes `ri-ben`, `Привет` becomes `privet`, `€` becomes `eu`, `™` becomes `tm`). Because `lane` runs under Node with no install step and vendors only a YAML parser, it does not ship a `deunicode` table. Non-Latin scripts and non-ASCII symbols are stripped instead of transliterated, so a branch name with no ASCII or Latin characters throws `Handle cannot be empty` unless `--name` supplies an ASCII handle.
 - The resulting handle is rejected if it is empty, contains `..`, starts with `/`, or contains whitespace.
 
 ### Branch naming (`branchName`, `isValidBranchName`, `parseForkBranchSpec`, `parseRemoteBranchSpec`)
@@ -155,24 +156,26 @@ From `src/git/worktree.rs:306-360`, `src/command/mod.rs:88-131`, `src/remote/cac
   3. Other projects' pointers (read through `context.ioFor(pointer.host, pointer.mux)`).
 - Precedence within a scope: direct session reference match first, then handle match, then branch match. A handle match beats a branch match across local and remote lanes in the same project (`find_worktree_in` and `find_here`).
 - Results are deduplicated by `(host, normalized worktree)` so a local lane that also has a local pointer never triggers false ambiguity.
-- Zero matches throw `LaneError("notFound", ...)`. More than one match throws `LaneError("ambiguous", ...)`.
-- `allLanes(context, { project, pulled })` joins local lanes of the current project with every non-forgotten pointer, reading each pointer through its own `Io`. It skips foreign records, skips `pulled` records unless `pulled: true`, drops stale pointers on reachable hosts, and records unreachable hosts in `unreachable` without treating their lanes as gone.
+- Zero matches throw `LaneError("notFound", ...)`. More than one match throws `LaneError("ambiguous", ...)`. When a matching live pointer sits on an unreachable host, `findLane` and `findTarget` throw `LaneError("error", ...)` naming the host rather than `notFound`, so `remove` can report the unreachable host or run `--force` forget (Audit C L6).
+- `findLane` and `findTarget` resolve `project:handle` using the loaded lane's `project` and its repository directory name from anywhere on the machine, and ignore stale pointers whose indexed project no longer matches `lane.json`.
+- A pointer is deleted as stale only when its host answers and confirms the worktree directory is missing on disk. A transient git error on an existing directory leaves the pointer intact.
+- `allLanes(context, { project, pulled })` joins local lanes of the current project with every non-forgotten pointer, reading each pointer through its own `Io`. It skips foreign records, skips `pulled` records unless `pulled: true`, drops stale pointers whose worktree is missing on reachable hosts, isolates failures per `(host, mux)` driver endpoint, and records unreachable hosts in `unreachable` without treating their lanes as gone.
 - `knownHandles(context)` returns sorted unique handles from local lanes of the current repository and non-forgotten local pointers without calling `ioFor` on any remote host.
-- `assertFree(context, { project, handle, branch })` reads `allLanes(context, { project })` (and also checks non-forgotten pointers of any unreachable host in that project for `handle`) and throws `LaneError("error", ...)` if `handle` or optional `branch` is already claimed. `branch` is optional because `rename` keeps the branch unless `-b` is passed (Audit C W1).
+- `assertFree(context, { project, handle, branch })` reads `allLanes(context, { project })` and also checks non-forgotten pointers of any unreachable host in that project for both `handle` and `branch`, throwing `LaneError("error", ...)` if either is already claimed or cannot be verified while the host is unreachable. `branch` is optional because `rename` keeps the branch unless `-b` is passed (Audit C W1).
 
 ### GitHub-only remote transport (`ensurePushed`, `cloneIfMissing`, `bringHome`, `dropRemoteBranch`)
 
 From Decision 0002, `src/remote/homecoming.rs:576-675`, `src/remote/lifecycle.rs:1003-1034`, and Audit C S5, S10.
 
 - Expected difference (Decision 0002): Workrex pushes commits directly over SSH to a private node repository with no `origin`, and brings work home by exporting worktree and index snapshots over SSH (`export` and `hydrate` in `src/remote/homecoming.rs`). `lane` uses GitHub (`origin`) as the only code path between hosts.
-- `ensurePushed(io, repo, ref)` runs only for remote lanes. It checks that `origin` exists and that `origin` already has `ref` (with no unpushed local commits ahead of `origin`), throwing a `LaneError` naming the ref to push otherwise. Local lanes need no `origin` and accept any local ref.
-- `cloneIfMissing(io, { path, project })` checks whether `path` already holds the same repository (idempotent no-op), refuses a directory holding another repository or non-repo files, and otherwise clones from `https://github.com/<project>.git` (or an explicit `url` override for tests).
+- `ensurePushed(io, repo, ref)` runs only for remote lanes. It checks that `origin` exists and that `origin` already contains `ref` with no unpushed local commits ahead of `origin`. When `origin` has unfetched commits ahead of the local branch, it verifies ancestry against an ephemeral ref without rejecting the base. Explicit `refs/tags/<name>` checks tags on `origin` only. Commit SHAs and commit-ish refs such as `HEAD~1` pass when an existing `origin` branch contains the commit. Local lanes need no `origin` and accept any local ref.
+- `cloneIfMissing(io, { path, project })` checks whether `path` already holds the same repository on the expected host (`github.com` by default, or the explicit `url` host), refuses a directory holding another repository or another forge or non-repo files, and otherwise clones from `https://github.com/<project>.git` (or an explicit `url` override for tests).
 - `bringHome(hostIo, local, { hostWorktree, localRepo, branch })`:
-  1. Checks `isClean(hostIo, hostWorktree)` and refuses any modified or untracked files, listing every dirty path. Also refuses in-progress merge, rebase, cherry-pick, or revert states on the host.
-  2. Reads host `HEAD` and checks `ls-remote --heads origin refs/heads/<branch>` to record `created` (whether the branch was absent on `origin`).
-  3. Pushes `HEAD:refs/heads/<branch>` from the host to `origin` when `origin` does not already point at `head` (convergent on rerun, never force-pushes).
-  4. Fetches `refs/heads/<branch>` into `localRepo` and verifies `FETCH_HEAD` equals `head`.
-  5. Updates `refs/heads/<branch>` in `localRepo`: creates it atomically if absent (`createdLocal: true`), no-ops if already at `head` (unless checked out in `hydrate` mode), fast-forwards if local is an ancestor of `head` and not checked out in any worktree, and refuses diverged or checked-out local branches with the exact `hydrate` or `keepBranch` messages above.
+  1. Checks `isClean(hostIo, hostWorktree)` and refuses any modified or untracked files, listing every dirty path. Also refuses in-progress merge, rebase, cherry-pick, or revert states on the host, and refuses if the host worktree is not currently on `branch`.
+  2. Resolves `head` from `refs/heads/<branch>` on the host and checks local diverged and checked-out conditions (including paused rebases) before pushing anything to `origin`.
+  3. Checks `ls-remote --heads origin refs/heads/<branch>` to record `created` (whether the branch was absent on `origin`) and pushes `refs/heads/<branch>:refs/heads/<branch>` when `origin` does not already point at `head` (never force-pushes).
+  4. Fetches `refs/heads/<branch>` into a unique per-call ref in `localRepo` (avoiding `FETCH_HEAD` races across concurrent calls) and verifies the fetched commit equals `head`. If fetch or any post-push step fails after creating a new branch on `origin`, it deletes that newly created branch from `origin` before rethrowing.
+  5. Updates `refs/heads/<branch>` in `localRepo`: creates it atomically if absent (`createdLocal: true`), no-ops if already at `head` (unless checked out in `hydrate` mode), fast-forwards if local is an ancestor of `head` and not checked out or paused in a rebase in any worktree, and refuses diverged or checked-out local branches with the exact `hydrate` or `keepBranch` messages above.
   6. Returns `{ created, head, createdLocal }`.
 - `dropRemoteBranch(io, repo, branch)` deletes `branch` from `origin` (`git push origin --delete <branch>`), succeeding idempotently if the branch is already absent on `origin`.
 
@@ -201,8 +204,8 @@ Every Workrex item cited in issue #57 under `src/` is accounted for below with e
 
 | Workrex item | Location | `lane` export or verdict | Notes |
 |---|---|---|---|
-| `derive_handle` | `src/naming.rs:15-38` | `lanes.mjs`: `deriveHandle` | Explicit name bypasses strategy and prefix; otherwise strategy, prefix, slugify, validate. |
-| `derive_target_name` | `src/naming.rs:40-44` | `lanes.mjs`: `deriveHandle` | Calling `deriveHandle("", { name })` performs slugification and validation. |
+| `derive_handle` | `src/naming.rs:15-38` | `lanes.mjs`: `deriveHandle` | Explicit name bypasses strategy and prefix; otherwise strategy, prefix, slugify, validate. Expected difference: non-Latin scripts are stripped rather than transliterated via `deunicode`. |
+| `derive_target_name` | `src/naming.rs:40-44` | `lanes.mjs`: `deriveHandle` | Calling `deriveHandle("", { name })` performs slugification and validation (same non-Latin expected difference). |
 | `validate_parent_session` | `src/naming.rs:46-55` | `lanes.mjs`: `validateParentSession` | Rejects blank strings and control characters without slugifying. |
 
 ### `src/util.rs`

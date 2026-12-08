@@ -1,0 +1,12 @@
+Query agent status for worktrees
+
+Usage: workrex-0.1.284-rex.2 status [OPTIONS] [WORKTREES]...
+
+Arguments:
+  [WORKTREES]...  Worktree names (supports cross-project with project:handle syntax)
+
+Options:
+      --json  Output as JSON
+      --all   Report tracked agents across all repositories
+      --git   Include git info (staged/unstaged changes, unmerged commits)
+  -h, --help  Print help

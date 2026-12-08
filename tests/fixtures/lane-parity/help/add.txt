@@ -1,0 +1,84 @@
+Create a new worktree and Rex window
+
+Usage: workrex-0.1.284-rex.2 add [OPTIONS] [BRANCH_NAME]
+
+Arguments:
+  [BRANCH_NAME]  Name of the branch (creates if it doesn't exist) or remote ref (e.g., origin/feature). When used with --pr, this becomes the custom local branch name
+
+Options:
+      --pr <NUMBER|URL>
+          Pull/merge request number or full GitHub/GitLab URL to checkout
+      --forge <FORGE>
+          Forge for numeric --pr references (auto-detects gitlab.com; otherwise GitHub) [possible values: github, gitlab]
+  -A, --auto-name
+          Generate branch name from prompt using LLM
+      --base <BASE>
+          Base branch/commit/tag to branch from (overrides config base_branch; config may use "auto"; defaults to current branch)
+      --name <NAME>
+          Explicit name for the worktree directory and Rex window (overrides worktree_naming strategy and worktree_prefix)
+      --target-name <TARGET_NAME>
+          Explicit name for the workrex-managed Rex target
+      --parent-session <PARENT_SESSION>
+          Parent Rex session for window-mode targets
+  -p, --prompt <PROMPT>
+          Inline prompt text to store in the new worktree
+  -P, --prompt-file <PROMPT_FILE>
+          Path to a file whose contents should be used as the prompt
+  -e, --prompt-editor
+          Open $EDITOR to write the prompt
+      --prompt-file-only
+          Write the prompt file without injecting it into agent commands. The prompt is written to .workrex/PROMPT-<branch>.md in the worktree, but no agent pane is required. Useful when your editor has an embedded agent that reads the prompt file directly
+  -H, --no-hooks
+          Skip running post-create hooks
+  -F, --no-file-ops
+          Skip file copy/symlink operations
+  -C, --no-pane-cmds
+          Skip executing pane commands (panes open with plain shells)
+  -b, --background
+          Create Rex window in the background (do not switch to it)
+  -o, --open-if-exists
+          Open existing worktree if it exists instead of failing (reuse its existing Rex target)
+  -S, --sandbox
+          Enable sandbox mode even when disabled in config
+  -w, --with-changes
+          Move uncommitted changes from the current worktree to the new worktree
+      --patch
+          Interactively select which changes to move (only applies with --with-changes). `git stash --patch` cannot move untracked files, so it conflicts with -u
+  -u, --include-untracked
+          Also move untracked files (only applies with --with-changes)
+  -a, --agent <AGENT>
+          The agent(s) to use. Creates one worktree per agent if -n is not specified
+  -n, --count <COUNT>
+          Number of worktree instances to create. Can be used with zero or one --agent. Incompatible with --foreach
+      --foreach <FOREACH>
+          Generate multiple worktrees from a variable matrix. Format: "var1:valA,valB;var2:valX,valY". Lists must have equal length. Incompatible with --agent and --count
+      --branch-template <BRANCH_TEMPLATE>
+          Template for branch names in multi-worktree modes. Variables: {{ base_name }}, {{ agent }}, {{ num }}, {{ foreach_vars }} [default: "{{ base_name }}{% if agent %}-{{ agent | slugify }}{% endif %}{% for key in foreach_vars %}-{{ foreach_vars[key] | slugify }}{% endfor %}{% if num %}-{{ num }}{% endif %}"]
+      --max-concurrent <MAX_CONCURRENT>
+          Maximum number of worktrees to run concurrently. When set, waits for a slot to open before creating new worktrees
+      --remote [<REMOTE>]
+          Create the agent on a configured remote, or on this machine with `--remote local` (default: the `placement` remote, or the only configured remote)
+      --local
+          Create the agent locally, overriding a remote `placement`
+  -l, --layout <LAYOUT>
+          Use a named pane layout from config instead of default panes
+  -c, --continue
+          Resume the agent's most recent conversation at the destination worktree path
+      --fork[=<FORK>]
+          Fork the last conversation from the current worktree into the new one. Specify a session ID to fork a specific conversation, or omit for most recent
+  -W, --wait
+          Block until the created Rex window is closed
+      --mode <MODE>
+          Override the multiplexer mode for this command only [possible values: window, session]
+  -s, --session
+          Create the window in its own Rex session (useful for session-per-project workflows)
+      --dry-run
+          Show what would be created without making persistent changes
+      --headless
+          Create and provision the worktree without a multiplexer target
+      --json
+          Emit a machine-readable headless provisioning receipt
+      --config <CONFIG>
+          Use an alternate config file for this invocation (still merges with global config)
+  -h, --help
+          Print help

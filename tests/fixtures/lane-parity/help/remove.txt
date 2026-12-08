@@ -1,0 +1,13 @@
+Remove a worktree, Rex window, and branch without merging
+
+Usage: workrex-0.1.284-rex.2 remove [OPTIONS] [NAMES]...
+
+Arguments:
+  [NAMES]...  Worktree names (defaults to current directory name if empty)
+
+Options:
+      --gone         Remove worktrees whose upstream remote branch has been deleted (e.g., after PR merge)
+      --all          Remove all worktrees (except the main worktree)
+  -f, --force        Skip confirmation and ignore uncommitted changes
+  -k, --keep-branch  Keep the local branch (only remove worktree and Rex window)
+  -h, --help         Print help

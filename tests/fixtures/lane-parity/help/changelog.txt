@@ -1,0 +1,6 @@
+Show the changelog (what's new in each version)
+
+Usage: workrex-0.1.284-rex.2 changelog
+
+Options:
+  -h, --help  Print help

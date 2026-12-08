@@ -1,0 +1,38 @@
+Open a Rex window for an existing worktree
+
+Usage: workrex-0.1.284-rex.2 open [OPTIONS] [NAMES]...
+
+Arguments:
+  [NAMES]...  Worktree name(s) (directory name, visible in Rex window). Optional with --new
+
+Options:
+  -b, --background
+          Open without switching to the window or session
+      --run-hooks
+          Re-run post-create hooks (e.g., pnpm install)
+      --force-files
+          Re-apply file operations (copy/symlink)
+  -n, --new
+          Force opening in a new window (creates suffix like -2, -3) instead of switching to existing
+      --mode <MODE>
+          Override the multiplexer mode for this command only [possible values: window, session]
+  -s, --session
+          Open in session mode (overrides stored mode for this worktree)
+      --target-name <TARGET_NAME>
+          Explicit name for the workrex-managed Rex target
+      --parent-session <PARENT_SESSION>
+          Parent Rex session for window-mode targets
+  -c, --continue
+          Resume the agent's most recent conversation in this worktree
+  -p, --prompt <PROMPT>
+          Inline prompt text to store in the new worktree
+  -P, --prompt-file <PROMPT_FILE>
+          Path to a file whose contents should be used as the prompt
+  -e, --prompt-editor
+          Open $EDITOR to write the prompt
+      --prompt-file-only
+          Write the prompt file without injecting it into agent commands. The prompt is written to .workrex/PROMPT-<branch>.md in the worktree, but no agent pane is required. Useful when your editor has an embedded agent that reads the prompt file directly
+      --config <CONFIG>
+          Use an alternate config file for this invocation (still merges with global config)
+  -h, --help
+          Print help

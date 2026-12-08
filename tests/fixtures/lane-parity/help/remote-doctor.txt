@@ -1,0 +1,9 @@
+Check that a remote can run agents
+
+Usage: workrex-0.1.284-rex.2 remote doctor <NAME>
+
+Arguments:
+  <NAME>  Remote name from `remotes:` in the global config
+
+Options:
+  -h, --help  Print help

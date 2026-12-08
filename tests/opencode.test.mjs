@@ -1,28 +1,61 @@
 import { describe, test, expect } from "bun:test";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import plugin from "../plugins/pstack/opencode/index.js";
 import { fileURLToPath } from "node:url";
 import { loadModels } from "../tools/generate.mjs";
 import { openCodeModelNamesSection, roleSkills, RUNTIMES, validateOpenCodePackage } from "../tools/runtimes.mjs";
-import { mappingCoverage } from "./mapping-coverage.mjs";
-import { sheetCases, writeSheet } from "./session-hook-sheets.mjs";
+import { sheetCasesFor, writeSheet } from "./session-hook-sheets.mjs";
 
-async function setup(skills = new Map()) {
+// OpenCode 2.3.2's agent editor: update creates a missing agent as primary, with
+// allow-all permissions, then applies the change. opencode.json applies after
+// plugins, so the editor a plugin sees holds only built-in and earlier plugins' agents.
+function agentEditor(agents) {
+  return {
+    get: (id) => agents.get(id),
+    update: (id, change) => {
+      const agent = agents.get(id) ?? { id, name: id, mode: "primary", hidden: false, permissions: [{ action: "*", resource: "*", effect: "allow" }] };
+      change(agent);
+      agents.set(id, agent);
+    },
+  };
+}
+
+async function setup(skills = new Map(), agents = new Map()) {
   let context;
   await plugin.setup({
     skill: {
       transform: async (apply) => apply({ get: (id) => skills.get(id), add: (skill) => skills.set(skill.id, skill) }),
       list: async () => ({ data: [...skills.values()] }),
     },
+    agent: { transform: async (apply) => apply(agentEditor(agents)) },
     session: {
       hook: async (_name, callback) => { context = callback; },
       get: async ({ sessionID }) => sessionID === "child" ? { parentID: "root" } : {},
     },
   });
-  return { skills, context };
+  return { skills, agents, context };
 }
+
+test("registers each bundled agent as a subagent under its Claude Code name", async () => {
+  const { agents } = await setup();
+  const agentFiles = readdirSync(new URL("../plugins/pstack/agents/", import.meta.url)).filter((name) => name.endsWith(".md"));
+  expect([...agents.keys()].sort()).toEqual(agentFiles.map((name) => `pstack:${name.slice(0, -3)}`).sort());
+  const agent = agents.get("pstack:poteto-agent");
+  expect(agent.mode).toBe("subagent");
+  expect(agent.description).toContain("Delegate subagent");
+  expect(agent.system).toContain("# Poteto subagent");
+  expect(agent.system).not.toMatch(/^---/);
+  expect(agent.permissions.at(-1)).toEqual({ action: "question", resource: "*", effect: "deny" });
+});
+
+test("keeps an agent another plugin registered under a bundled agent's ID", async () => {
+  const mine = { id: "pstack:poteto-agent", mode: "primary", system: "mine" };
+  const { agents } = await setup(new Map(), new Map([[mine.id, mine]]));
+  expect(agents.get("pstack:poteto-agent")).toEqual({ id: "pstack:poteto-agent", mode: "primary", system: "mine" });
+  expect(agents.get("pstack:comment-sicko").mode).toBe("subagent");
+});
 
 test("Git package exposes its OpenCode server", async () => {
   expect((await import("pstack/server")).default).toBe(plugin);
@@ -78,7 +111,7 @@ test("preserves a preexisting conflicting skill and suppresses routing", async (
   expect(root.system).toEqual([]);
 });
 
-for (const { name, sheet, off } of sheetCases) {
+for (const { name, sheet, off } of sheetCasesFor("OpenCode 2", "plugins/pstack/opencode/index.js", "tests/opencode.test.mjs")) {
   test(`matches the shared hook switch for ${name}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "pstack-opencode-sheet-"));
     const oldConfig = process.env.XDG_CONFIG_HOME;
@@ -103,25 +136,6 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const runtime = RUNTIMES.find((row) => row.name === "OpenCode 2");
 const mapping = readFileSync(join(root, runtime.tools), "utf8");
 const models = loadModels();
-
-mappingCoverage(runtime, [
-  ["AskUserQuestion", "`AskUserQuestion`"],
-  ["subagent_type", "`subagent_type`"],
-  ["run_in_background", "`run_in_background: true`"],
-  ["TodoWrite", "`TodoWrite`"],
-  ["TaskCreate", "`TaskCreate`"],
-  ["readonly", "`readonly: true`"],
-  ["the `Skill` tool", "the `Skill` tool"],
-  ["the `Agent` tool", "the `Agent` tool"],
-  ["plugin-dev", "`plugin-dev:skill-development`"],
-  ["CLAUDE.md", "`CLAUDE.md`"],
-  ["pstack:poteto-agent", "`pstack:poteto-agent`"],
-  ["general-purpose", "`general-purpose`"],
-  ["isolation: \"worktree\"", "`isolation: \"worktree\"`"],
-  [".claude/skills", "`.claude/skills/`"],
-  ["${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects", "`${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/`"],
-  ["`loop`", "`loop` skill"],
-]);
 
 describe("OpenCode package", () => {
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));

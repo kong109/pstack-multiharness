@@ -176,6 +176,11 @@
         "enabledDefault": true
       },
       {
+        "id": "no-prose",
+        "path": "skills/no-prose/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "poteto-help",
         "path": "skills/poteto-help/SKILL.md",
         "enabledDefault": true
@@ -328,6 +333,11 @@
       {
         "id": "reflect",
         "path": "skills/reflect/SKILL.md",
+        "enabledDefault": true
+      },
+      {
+        "id": "reframe",
+        "path": "skills/reframe/SKILL.md",
         "enabledDefault": true
       },
       {

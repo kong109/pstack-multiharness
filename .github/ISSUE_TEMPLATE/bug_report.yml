@@ -42,6 +42,8 @@ body:
         - Grok Build
         - DeepSeek Harness
         - OpenCode 2
+        - Vibe
+        - Freehand
         - Another harness
         - More than one, or not specific to a runtime
     validations:

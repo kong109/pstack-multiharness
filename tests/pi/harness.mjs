@@ -49,8 +49,8 @@ export function fakePi() {
     registerTool: (tool) => tools.set(tool.name, tool),
     registerCommand: (name, options) => commands.set(name, options),
     getCommands: () => [...commands.keys()].map((name) => ({ name, source: "extension" })).concat(slashCommands),
-    on(event, handler) {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+    on(event, handler, options) {
+      handlers.set(event, [...(handlers.get(event) ?? []), { handler, options }]);
       return () => {};
     },
     sendMessage: (message, options) => messages.push({ message, options }),
@@ -67,9 +67,14 @@ export function fakePi() {
     userMessages,
     slashCommands,
     entries,
+    // A preview, which omo sends to compose the next turn's system prompt, reaches
+    // only the handlers registered with { previewSafe: true }, as in omo.
     async emit(event, payload, ctx) {
       const results = [];
-      for (const h of handlers.get(event) ?? []) results.push(await h({ type: event, ...payload }, ctx));
+      for (const { handler, options } of handlers.get(event) ?? []) {
+        if (payload.preview === true && options?.previewSafe !== true) continue;
+        results.push(await handler({ type: event, ...payload }, ctx));
+      }
       return results;
     },
     call(name, params, ctx, signal) {
@@ -78,7 +83,7 @@ export function fakePi() {
   };
 }
 
-export function fakeCtx({ cwd, entries = [], model = { provider: "anthropic", id: "parent-model" }, mode = "tui", hasUI = false, ui = { notify() {} }, idle = true, pending = () => false, auth = "configured" } = {}) {
+export function fakeCtx({ cwd, entries = [], model = { provider: "anthropic", id: "parent-model" }, mode = "tui", hasUI = false, ui = { notify() {} }, idle = true, pending = () => false, auth = "configured", asyncEntries = false } = {}) {
   return {
     cwd,
     mode,
@@ -91,7 +96,8 @@ export function fakeCtx({ cwd, entries = [], model = { provider: "anthropic", id
     },
     isIdle: () => (typeof idle === "function" ? idle() : idle),
     hasPendingMessages: pending,
-    sessionManager: { getSessionId: () => "parent-session", getEntries: () => entries },
+    // asyncEntries: omo's SessionManager returns the entries as a Promise.
+    sessionManager: { getSessionId: () => "parent-session", getEntries: () => (asyncEntries ? Promise.resolve(entries) : entries) },
   };
 }
 
@@ -228,5 +234,22 @@ export function alive(pid) {
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Runs fn with env's variables set, and an undefined one unset, then puts back what was there.
+export async function withEnv(env, fn) {
+  const saved = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const put = (vars) => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  put(env);
+  try {
+    return await fn();
+  } finally {
+    put(saved);
+  }
+}
 
 export const readEntries = (file) => readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));

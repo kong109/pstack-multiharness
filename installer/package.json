@@ -1,0 +1,34 @@
+{
+  "name": "open-pstack",
+  "version": "0.9.159",
+  "description": "Install pstack into the agent harnesses on this machine: Claude Code, Codex, Pi, Copilot, Muse, OMP, Kimi, Grok, MiniMax, OpenCode, Antigravity, Vibe, and the shared skills directory.",
+  "type": "module",
+  "bin": {
+    "open-pstack": "bin/open-pstack.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "plugin",
+    "LICENSE",
+    "LICENSE-cursor-team-kit",
+    "LICENSE-thermos",
+    "LICENSE-brooks-lint",
+    "LICENSE-claude-code-skills",
+    "NOTICE.md",
+    "NOTICE-skills.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/kong109/pstack-multiharness#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kong109/pstack-multiharness.git",
+    "directory": "installer"
+  },
+  "scripts": {
+    "prepack": "node scripts/stage.mjs"
+  }
+}

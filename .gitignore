@@ -11,7 +11,15 @@
 *.code-workspace
 .claude/settings.local.json
 
-# bun deps for the vendored poteto-mode scripts (bootstrap.ts installs them on first run)
+# staged by installer/scripts/stage.mjs on prepack
+installer/plugin/
+installer/LICENSE
+installer/LICENSE-cursor-team-kit
+installer/LICENSE-thermos
+installer/NOTICE.md
+installer/NOTICE-skills.md
+
+# Local test dependencies for the vendored poteto-mode scripts
 plugins/pstack/skills/poteto-mode/scripts/node_modules/
 
 # bun installs fast-check for the statechart tests

@@ -574,7 +574,7 @@ describe("waitFor", () => {
       launch: null,
       now,
       pollIntervalMs: 10,
-      timeoutMs: 5_000,
+      timeoutMs: 100,
     });
 
     setTimeout(() => {
@@ -2418,7 +2418,7 @@ describe("waitForMany", () => {
     const stalledObs = obs({ state: "unknown", changedAt: null, now: isoAt(60_000) });
     const workingObs = obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(60_000) });
 
-    const wfDone = makeDelayedStatus(doneObs);
+    const wfDone = makeDelayedStatus(doneObs, 300);
     expect(
       await waitFor(wfDone.driver, "s-done", {
         until: ["done"],
@@ -2455,7 +2455,7 @@ describe("waitForMany", () => {
     expect(wfWorking.getReads()).toBe(1);
 
     for (const makeDriver of [makeDelayedStatus, makeDelayedBatch]) {
-      const manyDone = makeDriver(doneObs);
+      const manyDone = makeDriver(doneObs, 300);
       const doneRes = await waitForMany(
         [{ key: "k", driver: manyDone.driver, session: "s-done", fence: null, launch: launchStalled }],
         { until: ["done"], mode: "wait", timeoutMs: 0 },
@@ -2723,5 +2723,135 @@ describe("waitForMany", () => {
     expect(sendResult.outcome).toBe("reached");
     expect(sendResult.results.get("a")).toEqual({ outcome: "reached", status: "done" });
     expect(sendResult.results.get("b")).toEqual({ outcome: "reached", status: "done" });
+  });
+});
+
+describe("wait-loop edge cases", () => {
+  const until = [/** @type {const} */ ("done")];
+
+  /** @param {string} session @param {LaneDriver} driver */
+  function target(session, driver) {
+    return { key: session, session, driver, fence: null, launch: null };
+  }
+
+  for (const many of [false, true]) {
+    const name = many ? "waitForMany" : "waitFor";
+    /** @param {LaneDriver} driver @param {Pick<Parameters<typeof waitFor>[2], "pollIntervalMs" | "timeoutMs" | "signal">} options */
+    const wait = (driver, options) => many
+      ? waitForMany([target("lane", driver)], { until, ...options })
+      : waitFor(driver, "lane", { mode: "wait", fence: null, launch: null, until, ...options });
+
+    test(name + " keeps polling and times out across a backward clock step", async () => {
+      const realNow = Date.now;
+      const guard = AbortSignal.timeout(1_000);
+      let offset = 0;
+      let reads = 0;
+      const driver = stubDriver({
+        async status() {
+          reads++;
+          return obs({ state: "working" });
+        },
+      });
+      Date.now = () => realNow() + offset;
+      const step = setTimeout(() => { offset = -60_000; }, 0);
+      try {
+        const result = await wait(driver, { pollIntervalMs: 10, timeoutMs: 100, signal: guard });
+        expect(result.outcome).toBe("timeout");
+        expect(guard.aborted).toBe(false);
+        expect(reads).toBeGreaterThan(1);
+        expect(offset).toBe(-60_000);
+      } finally {
+        clearTimeout(step);
+        Date.now = realNow;
+      }
+    });
+
+    test(name + " bounds a hung read with zero timeout", async () => {
+      const guard = AbortSignal.timeout(2_500);
+      let reads = 0;
+      const driver = stubDriver({
+        status() {
+          reads++;
+          return new Promise(() => {});
+        },
+      });
+      const result = await wait(driver, { timeoutMs: 0, signal: guard });
+      expect(result.outcome).toBe("timeout");
+      expect(guard.aborted).toBe(false);
+      expect(reads).toBe(1);
+    });
+
+    test(name + " rejects sub-millisecond timeout and poll intervals", async () => {
+      const driver = stubDriver({ async status() { return obs({ state: "done" }); } });
+      await expectAsyncLaneError(() => wait(driver, { timeoutMs: 0.00001 }));
+      await expectAsyncLaneError(() => wait(driver, { pollIntervalMs: 0.00001 }));
+    });
+
+    test(name + " accepts a newer read after a watch event in the same round", async () => {
+      /** @type {((seen: AgentObservation) => void) | undefined} */
+      let emit;
+      const driver = stubDriver({
+        async watch(_session, onChange) { emit = onChange; },
+        async status() {
+          emit?.(obs({ state: "working", now: isoAt(0) }));
+          return obs({ state: "done", now: isoAt(1) });
+        },
+      });
+      const result = await wait(driver, { pollIntervalMs: 1_000, timeoutMs: 100 });
+      expect(result.outcome).toBe("reached");
+    });
+  }
+
+  for (const any of [false, true]) {
+    for (const terminal of ["gone", "stalled"]) {
+      test(`waitForMany returns watched ${terminal} with a hung first round (any=${any})`, async () => {
+        const watched = stubDriver({
+          async watch(_session, onChange) {
+            onChange(terminal === "gone" ? null : obs());
+          },
+          status() { return new Promise(() => {}); },
+        });
+        const hung = stubDriver({ status() { return new Promise(() => {}); } });
+        const lane = {
+          ...target("watched", watched),
+          launch: { at: isoAt(0), prompted: true },
+        };
+        const result = await waitForMany([lane, target("hung", hung)], {
+          mode: terminal === "gone" ? "send" : "wait",
+          until,
+          any,
+          now: () => dateAt(FIRST_HOOK_GRACE_MS),
+          timeoutMs: terminal === "gone" ? undefined : 30,
+          signal: AbortSignal.timeout(1_000),
+        });
+        expect(result.outcome).toBe(terminal);
+        expect(result.key).toBe("watched");
+        expect(result.results.get("watched")).toEqual({ outcome: terminal });
+      });
+    }
+  }
+
+  test("waitForMany prefers a same-round reached over watch gone in a later round", async () => {
+    let reads = 0;
+    /** @type {((seen: null) => void) | undefined} */
+    let emit;
+    const driver = stubDriver({
+      async watch(session, onChange) {
+        if (session === "vanishing") emit = onChange;
+      },
+      async statusMany() {
+        if (++reads === 2) emit?.(null);
+        return {
+          vanishing: obs({ state: "working" }),
+          sibling: obs({ state: reads === 2 ? "done" : "working" }),
+        };
+      },
+    });
+    const result = await waitForMany([target("vanishing", driver), target("sibling", driver)], {
+      until, any: true, pollIntervalMs: 10, timeoutMs: 500,
+    });
+    expect(result.outcome).toBe("reached");
+    expect(result.key).toBe("sibling");
+    expect(reads).toBe(2);
   });
 });

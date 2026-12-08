@@ -71,7 +71,7 @@ function ModelSheet([string[]] $lines) {
         $usable = $true
         foreach ($raw in $value[$name].Split(',')) {
             $entry = $raw.Trim([char[]]" `t")
-            if ($entry -cmatch '[ \t]+@([a-z]+)$' -and (HasOrdinal $efforts $Matches[1])) {
+            if ($entry -cmatch '@([a-z]+)$' -and (HasOrdinal $efforts $Matches[1])) {
                 $entry = $entry.Substring(0, $entry.Length - $Matches[0].Length)
             }
             if ($entry.Length -eq 0) {

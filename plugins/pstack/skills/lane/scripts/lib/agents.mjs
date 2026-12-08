@@ -428,7 +428,7 @@ export function parseAgentCommand(command) {
     while (i < tokens.length) {
       const tok = tokens[i];
 
-      if (inFlags && tok === "--") {
+      if (inFlags && postEnvAssignments.length === 0 && tok === "--") {
         sawDoubleDash = true;
         inFlags = false;
         i++;
@@ -443,7 +443,10 @@ export function parseAgentCommand(command) {
           continue;
         }
         if (tok.startsWith("--")) {
-          if (tok === "--ignore-environment") {
+          if (
+            tok.length >= "--ignore-e".length &&
+            "--ignore-environment".startsWith(tok)
+          ) {
             envIgnores = true;
           }
           const eq = tok.indexOf("=");

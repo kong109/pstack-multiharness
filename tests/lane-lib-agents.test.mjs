@@ -411,6 +411,22 @@ describe("resolveAgent and built-in profiles", () => {
       "gemini",
       "--yolo",
     ]);
+
+    const gnuIgnoreAbbrev = resolveAgent({}, "env --ignore-env CODEX_HOME=/tmp/x codex");
+    expect(gnuIgnoreAbbrev.kind).toBe("codex");
+    expect(gnuIgnoreAbbrev.env).toEqual({ CODEX_HOME: "/tmp/x" });
+    expect(gnuIgnoreAbbrev.argv).toEqual([
+      "env",
+      "--ignore-env",
+      "CODEX_HOME=/tmp/x",
+      "codex",
+      "--no-daemon",
+    ]);
+
+    const assignBeforeDoubleDash = resolveAgent({}, "env FOO=1 -- codex");
+    expect(assignBeforeDoubleDash.kind).toBeNull();
+    expect(assignBeforeDoubleDash.env).toEqual({ FOO: "1" });
+    expect(assignBeforeDoubleDash.argv).toEqual(["--", "codex"]);
   });
 
   test("executable stem wins over entry.type; entry.type applies to unknown wrappers", () => {
@@ -1559,14 +1575,14 @@ describe("preapprove and forgetTrust", () => {
       }
     `;
 
-    for (let round = 0; round < 5; round++) {
+    for (let round = 0; round < 6; round++) {
       const home = await makeTempDir(`lane-trust-race-${round}-`);
       const repo = join(home, "repo");
-      const wt1 = join(home, "wt1");
-      const wt2 = join(home, "wt2");
+      const worktrees = [0, 1, 2, 3].map((idx) => join(home, `wt${idx}`));
       await mkdir(repo, { recursive: true });
-      await mkdir(wt1, { recursive: true });
-      await mkdir(wt2, { recursive: true });
+      for (const wt of worktrees) {
+        await mkdir(wt, { recursive: true });
+      }
 
       const runChild = (wt) =>
         new Promise((resolve, reject) => {
@@ -1581,14 +1597,265 @@ describe("preapprove and forgetTrust", () => {
           proc.on("close", (code) => resolve({ code, stderr }));
         });
 
-      const [r1, r2] = await Promise.all([runChild(wt1), runChild(wt2)]);
-      expect(r1.code).toBe(0);
-      expect(r2.code).toBe(0);
+      const results = await Promise.all(worktrees.map((wt) => runChild(wt)));
+      for (const res of results) {
+        expect(res.code).toBe(0);
+      }
 
       const settingsPath = join(home, ".gemini", "antigravity-cli", "settings.json");
       const parsed = JSON.parse(await readFile(settingsPath, "utf8"));
-      expect(parsed.trustedWorkspaces).toContain(wt1);
+      for (const wt of worktrees) {
+        expect(parsed.trustedWorkspaces).toContain(wt);
+      }
+    }
+  });
+
+  test("recovers immediately after SIGINT or SIGKILL interrupts a lock holder and allows forgetTrust", async () => {
+    const trustUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/trust.mjs",
+      import.meta.url,
+    ).href;
+    const contextUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/context.mjs",
+      import.meta.url,
+    ).href;
+    const holderCode = `
+      import { defaultContext } from ${JSON.stringify(contextUrl)};
+      import { preapprove } from ${JSON.stringify(trustUrl)};
+      const [home, wt] = process.argv.slice(1);
+      const env = { HOME: home, PATH: process.env.PATH ?? "" };
+      const real = defaultContext({ cwd: wt, env, home }).local;
+      const io = {
+        ...real,
+        async read(p) {
+          process.stdout.write("IN_LOCK\\n");
+          await new Promise((r) => setTimeout(r, 5000));
+          return real.read(p);
+        },
+      };
+      await preapprove(io, { kind: "agy", repo: wt, worktree: wt, workingDir: wt, env });
+    `;
+
+    for (const sig of ["SIGINT", "SIGKILL"]) {
+      const home = await makeTempDir(`lane-trust-kill-${sig}-`);
+      const wt1 = join(home, "wt1");
+      const wt2 = join(home, "wt2");
+      await mkdir(wt1, { recursive: true });
+      await mkdir(wt2, { recursive: true });
+
+      const holder = spawn(
+        process.execPath,
+        ["--input-type=module", "-e", holderCode, "--", home, wt1],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      await new Promise((resolve, reject) => {
+        let out = "";
+        holder.stdout.on("data", (d) => {
+          out += d.toString();
+          if (out.includes("IN_LOCK")) resolve();
+        });
+        holder.on("error", reject);
+        holder.on("close", () => resolve());
+      });
+      holder.kill(sig);
+      await new Promise((resolve) => holder.on("close", resolve));
+
+      const t0 = Date.now();
+      const tracked = createTrackedLocalIo(home);
+      const warnings = await preapprove(tracked.io, {
+        kind: "agy",
+        repo: wt2,
+        worktree: wt2,
+        workingDir: wt2,
+        env: tracked.env,
+      });
+      const elapsedMs = Date.now() - t0;
+      expect(warnings).toEqual([]);
+      expect(elapsedMs).toBeLessThan(3000);
+
+      const settingsPath = join(home, ".gemini", "antigravity-cli", "settings.json");
+      const parsed = JSON.parse(await readFile(settingsPath, "utf8"));
       expect(parsed.trustedWorkspaces).toContain(wt2);
+    }
+
+    const forgetHome = await makeTempDir("lane-trust-forget-dead-lock-");
+    const wt = join(forgetHome, "wt-gone");
+    await mkdir(wt, { recursive: true });
+    const trackedForget = createTrackedLocalIo(forgetHome);
+    for (const kind of ["muse", "agy"]) {
+      expect(
+        await preapprove(trackedForget.io, {
+          kind,
+          repo: wt,
+          worktree: wt,
+          workingDir: wt,
+          env: trackedForget.env,
+        }),
+      ).toEqual([]);
+    }
+    const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+    const deadPid = deadChild.pid ?? 999999;
+    await new Promise((resolve) => deadChild.on("close", resolve));
+
+    const deadLock = JSON.stringify({
+      token: `${deadPid}-deadbeef`,
+      pid: deadPid,
+      at: Date.now() - 1000,
+    });
+    await writeFile(join(forgetHome, ".config", "muse", ".lane-trust.lock"), deadLock, "utf8");
+    await writeFile(
+      join(forgetHome, ".gemini", "antigravity-cli", ".lane-trust.lock"),
+      deadLock,
+      "utf8",
+    );
+
+    const tForget = Date.now();
+    await forgetTrust(trackedForget.io, { worktree: wt, env: trackedForget.env });
+    expect(Date.now() - tForget).toBeLessThan(3000);
+    expect(
+      Object.keys(
+        JSON.parse(await readFile(join(forgetHome, ".config", "muse", "trust.json"), "utf8"))
+          .projects,
+      ),
+    ).toEqual([]);
+    expect(
+      JSON.parse(
+        await readFile(join(forgetHome, ".gemini", "antigravity-cli", "settings.json"), "utf8"),
+      ).trustedWorkspaces,
+    ).toEqual([]);
+  });
+
+  test("stale-lock recovery grants the lock to at most one concurrent waiter at a time", async () => {
+    const trustUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/trust.mjs",
+      import.meta.url,
+    ).href;
+    const contextUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/context.mjs",
+      import.meta.url,
+    ).href;
+    const overlapChild = `
+      import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { defaultContext } from ${JSON.stringify(contextUrl)};
+      import { preapprove } from ${JSON.stringify(trustUrl)};
+      const [home, wt, startAtStr] = process.argv.slice(1);
+      const env = { HOME: home, PATH: process.env.PATH ?? "" };
+      const real = defaultContext({ cwd: wt, env, home }).local;
+      const activeMarker = join(home, ".active-holder");
+      let overlap = false;
+      const io = {
+        ...real,
+        async read(p) {
+          if (existsSync(activeMarker)) overlap = true;
+          writeFileSync(activeMarker, String(process.pid), "utf8");
+          await new Promise((r) => setTimeout(r, 30));
+          const data = await real.read(p);
+          try { unlinkSync(activeMarker); } catch {}
+          return data;
+        },
+      };
+      const startAt = Number(startAtStr);
+      while (Date.now() < startAt) await new Promise((r) => setTimeout(r, 2));
+      const warnings = await preapprove(io, { kind: "agy", repo: wt, worktree: wt, workingDir: wt, env });
+      if (overlap) process.exit(3);
+      if (warnings.length > 0) {
+        console.error(JSON.stringify(warnings));
+        process.exit(2);
+      }
+    `;
+
+    for (let round = 0; round < 5; round++) {
+      const home = await makeTempDir(`lane-trust-stale-race-${round}-`);
+      const agyDir = join(home, ".gemini", "antigravity-cli");
+      await mkdir(agyDir, { recursive: true });
+      await writeFile(
+        join(agyDir, ".lane-trust.lock"),
+        JSON.stringify({ token: "stale-token", pid: 1, at: Date.now() - 60000 }),
+        "utf8",
+      );
+      const worktrees = [0, 1, 2, 3, 4, 5].map((idx) => join(home, `wt${idx}`));
+      for (const wt of worktrees) {
+        await mkdir(wt, { recursive: true });
+      }
+      const startAt = String(Date.now() + 200);
+      const runChild = (wt) =>
+        new Promise((resolve, reject) => {
+          const proc = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", overlapChild, "--", home, wt, startAt],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let stderr = "";
+          proc.stderr.on("data", (d) => (stderr += d.toString()));
+          proc.on("error", reject);
+          proc.on("close", (code) => resolve({ code, stderr }));
+        });
+
+      const results = await Promise.all(worktrees.map((wt) => runChild(wt)));
+      for (const res of results) {
+        expect(res.code).toBe(0);
+      }
+      const parsed = JSON.parse(await readFile(join(agyDir, "settings.json"), "utf8"));
+      for (const wt of worktrees) {
+        expect(parsed.trustedWorkspaces).toContain(wt);
+      }
+    }
+  }, 20000);
+
+  test("serializes concurrent preapprove calls even when PATH omits node", async () => {
+    const trustUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/trust.mjs",
+      import.meta.url,
+    ).href;
+    const contextUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/context.mjs",
+      import.meta.url,
+    ).href;
+    const minimalPathChild = `
+      import { defaultContext } from ${JSON.stringify(contextUrl)};
+      import { preapprove } from ${JSON.stringify(trustUrl)};
+      const [home, wt, startAtStr] = process.argv.slice(1);
+      const env = { HOME: home, PATH: "/usr/bin:/bin" };
+      const ctx = defaultContext({ cwd: wt, env, home });
+      const startAt = Number(startAtStr);
+      while (Date.now() < startAt) await new Promise((r) => setTimeout(r, 2));
+      const warnings = await preapprove(ctx.local, { kind: "agy", repo: wt, worktree: wt, workingDir: wt, env });
+      if (warnings.length > 0) {
+        console.error(JSON.stringify(warnings));
+        process.exit(2);
+      }
+    `;
+
+    for (let round = 0; round < 4; round++) {
+      const home = await makeTempDir(`lane-trust-minpath-${round}-`);
+      const worktrees = [0, 1, 2, 3].map((idx) => join(home, `wt${idx}`));
+      for (const wt of worktrees) {
+        await mkdir(wt, { recursive: true });
+      }
+      const startAt = String(Date.now() + 200);
+      const runChild = (wt) =>
+        new Promise((resolve, reject) => {
+          const proc = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", minimalPathChild, "--", home, wt, startAt],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let stderr = "";
+          proc.stderr.on("data", (d) => (stderr += d.toString()));
+          proc.on("error", reject);
+          proc.on("close", (code) => resolve({ code, stderr }));
+        });
+      const results = await Promise.all(worktrees.map((wt) => runChild(wt)));
+      for (const res of results) {
+        expect(res.code).toBe(0);
+      }
+      const parsed = JSON.parse(
+        await readFile(join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8"),
+      );
+      for (const wt of worktrees) {
+        expect(parsed.trustedWorkspaces).toContain(wt);
+      }
     }
   });
 
@@ -1652,6 +1919,7 @@ describe("preapprove and forgetTrust", () => {
               schema_version: 1,
               projects: {
                 "C:/Users/dev/wt/feat": { decision: "trusted" },
+                "C:/Users/dev\\wt/feat/sub": { decision: "trusted" },
                 "C:/Users/dev/wt/feat-2": { decision: "trusted" },
               },
             },
@@ -1662,7 +1930,13 @@ describe("preapprove and forgetTrust", () => {
         [
           winAgyPath,
           JSON.stringify(
-            { trustedWorkspaces: ["C:/Users/dev/wt/feat", "C:/Users/dev/wt/feat-2"] },
+            {
+              trustedWorkspaces: [
+                "C:/Users/dev/wt/feat",
+                "C:/Users/dev\\wt/feat/sub",
+                "C:/Users/dev/wt/feat-2",
+              ],
+            },
             null,
             2,
           ) + "\n",
@@ -1679,6 +1953,43 @@ describe("preapprove and forgetTrust", () => {
     ]);
     expect(JSON.parse(fake.files.get(winAgyPath) ?? "{}").trustedWorkspaces).toEqual([
       "C:/Users/dev/wt/feat-2",
+    ]);
+
+    const fakeMixedOnly = createFakeWindowsIo(
+      new Map([
+        [
+          winMusePath,
+          JSON.stringify(
+            {
+              schema_version: 1,
+              projects: {
+                "C:/Users/dev\\wt/mixed": { decision: "trusted" },
+                "C:/Users/dev/wt/keep": { decision: "trusted" },
+              },
+            },
+            null,
+            2,
+          ) + "\n",
+        ],
+        [
+          winAgyPath,
+          JSON.stringify(
+            { trustedWorkspaces: ["C:/Users/dev\\wt/mixed", "C:/Users/dev/wt/keep"] },
+            null,
+            2,
+          ) + "\n",
+        ],
+      ]),
+    );
+    await forgetTrust(fakeMixedOnly.io, {
+      worktree: "C:\\Users\\dev\\wt\\mixed",
+      env: { USERPROFILE: winHome },
+    });
+    expect(Object.keys(JSON.parse(fakeMixedOnly.files.get(winMusePath) ?? "{}").projects)).toEqual([
+      "C:/Users/dev/wt/keep",
+    ]);
+    expect(JSON.parse(fakeMixedOnly.files.get(winAgyPath) ?? "{}").trustedWorkspaces).toEqual([
+      "C:/Users/dev/wt/keep",
     ]);
   });
 

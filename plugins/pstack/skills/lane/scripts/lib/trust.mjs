@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { readFileSync, unlinkSync } from "node:fs";
 import { chmod, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { KNOWN_AGENT_KINDS } from "./agents.mjs";
 
@@ -97,12 +98,123 @@ try {
 
 const ACQUIRE_LOCK_SCRIPT = `
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const dir = process.argv[1];
 const token = process.argv[2];
 const createDir = process.argv[3] === "1";
+const callerPid = Number(process.argv[4]);
+const callerHost = process.argv[5] || "";
+const storePath = process.argv[6] || "";
+const currentHost = os.hostname();
+const sameHostCaller =
+  Number.isInteger(callerPid) && callerPid > 0 && (!callerHost || callerHost === currentHost);
 const lockPath = path.join(dir, ".lane-trust.lock");
+const evictPath = path.join(dir, ".lane-trust.evict");
 const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+const STALE_MS = 30000;
+const EVICT_STALE_MS = 10000;
+const CORRUPT_GRACE_MS = 2000;
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return Boolean(e && e.code === "EPERM");
+  }
+}
+
+function readLockFile(p) {
+  const st = fs.statSync(p);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch {}
+  return { st, parsed };
+}
+
+function isStale(info, now, maxAgeMs) {
+  const { st, parsed } = info;
+  if (parsed && typeof parsed === "object") {
+    const at = typeof parsed.at === "number" ? parsed.at : st.mtimeMs;
+    if (now - at > maxAgeMs) return true;
+    const sameHost = parsed.host === undefined || parsed.host === currentHost;
+    if (sameHost && typeof parsed.pid === "number" && parsed.pid > 0 && !isPidAlive(parsed.pid)) {
+      return true;
+    }
+    return false;
+  }
+  return now - st.mtimeMs > CORRUPT_GRACE_MS;
+}
+
+function createLockAtomic(target, payload, tag) {
+  const tmp = path.join(dir, ".lane-trust.tmp." + tag);
+  fs.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+  try {
+    try {
+      fs.linkSync(tmp, target);
+      return true;
+    } catch (e) {
+      if (e && e.code === "EEXIST") return false;
+      try {
+        const fd = fs.openSync(target, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, payload, "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        return true;
+      } catch (e2) {
+        if (e2 && e2.code === "EEXIST") return false;
+        throw e2;
+      }
+    }
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+function inspectStore(p) {
+  if (!p) return null;
+  try {
+    const lst = fs.lstatSync(p);
+    if (lst.isSymbolicLink()) {
+      try {
+        const real = fs.realpathSync(p);
+        const st = fs.statSync(real);
+        return { status: "symlink", target: real, mode: st.mode & 0o777 };
+      } catch {
+        return { status: "broken_symlink" };
+      }
+    }
+    if (lst.isDirectory()) return { status: "directory" };
+    return { status: "file", target: p, mode: lst.mode & 0o777 };
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      return { status: "missing", target: p, mode: 0o600 };
+    }
+    return { status: "error", message: String((e && e.message) || e) };
+  }
+}
+
+function makePayload() {
+  return JSON.stringify({
+    token,
+    pid: sameHostCaller ? callerPid : null,
+    host: callerHost || currentHost,
+    at: Date.now(),
+  });
+}
+
+function finishAcquired() {
+  const out = { status: "acquired", sameHost: sameHostCaller };
+  if (storePath) out.store = inspectStore(storePath);
+  process.stdout.write(JSON.stringify(out));
+  process.exit(0);
+}
+
 try {
   if (createDir) {
     fs.mkdirSync(dir, { recursive: true });
@@ -110,35 +222,65 @@ try {
     process.stdout.write(JSON.stringify({ status: "missing_dir" }));
     process.exit(0);
   }
-  const STALE_MS = 30000;
-  for (let attempt = 0; attempt < 80; attempt++) {
-    try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      process.stdout.write(JSON.stringify({ status: "acquired" }));
-      process.exit(0);
-    } catch (e) {
-      if (!e || e.code !== "EEXIST") {
-        throw e;
-      }
-      try {
-        const st = fs.statSync(lockPath);
-        let at = st.mtimeMs;
-        try {
-          const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-          if (parsed && typeof parsed.at === "number") at = parsed.at;
-        } catch {}
-        if (Date.now() - at > STALE_MS) {
-          try { fs.unlinkSync(lockPath); } catch {}
-          continue;
-        }
-      } catch {}
-      Atomics.wait(sleepBuf, 0, 0, 50);
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (createLockAtomic(lockPath, makePayload(), token + "-" + attempt)) {
+      finishAcquired();
     }
+    let stale = false;
+    try {
+      stale = isStale(readLockFile(lockPath), Date.now(), STALE_MS);
+    } catch (e) {
+      if (e && e.code === "ENOENT") continue;
+    }
+    if (stale) {
+      const evictToken = "evict-" + token + "-" + attempt;
+      const evictPayload = JSON.stringify({
+        token: evictToken,
+        pid: process.pid,
+        host: currentHost,
+        at: Date.now(),
+      });
+      if (createLockAtomic(evictPath, evictPayload, evictToken)) {
+        let acquired = false;
+        try {
+          let stillStale = false;
+          let missing = false;
+          try {
+            stillStale = isStale(readLockFile(lockPath), Date.now(), STALE_MS);
+          } catch (e) {
+            if (e && e.code === "ENOENT") missing = true;
+          }
+          if (stillStale) {
+            try { fs.unlinkSync(lockPath); } catch {}
+            missing = true;
+          }
+          if (missing && createLockAtomic(lockPath, makePayload(), token + "-take-" + attempt)) {
+            acquired = true;
+          }
+        } finally {
+          try {
+            const ev = JSON.parse(fs.readFileSync(evictPath, "utf8"));
+            if (ev && ev.token === evictToken) fs.unlinkSync(evictPath);
+          } catch {}
+        }
+        if (acquired) {
+          finishAcquired();
+        }
+        continue;
+      } else {
+        try {
+          if (isStale(readLockFile(evictPath), Date.now(), EVICT_STALE_MS)) {
+            const deadEvict = path.join(dir, ".lane-trust.evict.dead." + token + "-" + attempt);
+            try {
+              fs.renameSync(evictPath, deadEvict);
+              try { fs.unlinkSync(deadEvict); } catch {}
+            } catch {}
+            continue;
+          }
+        } catch {}
+      }
+    }
+    Atomics.wait(sleepBuf, 0, 0, 50);
   }
   process.stdout.write(JSON.stringify({ status: "busy" }));
 } catch (e) {
@@ -162,6 +304,77 @@ try {
 
 /** @type {Map<string, Promise<void>>} */
 const IN_PROCESS_LOCKS = new Map();
+
+/** @type {Set<() => void>} */
+const ACTIVE_SIGNAL_CLEANUPS = new Set();
+
+/**
+ * @param {NodeJS.Signals} sig
+ */
+function handleLockSignal(sig) {
+  process.removeListener(sig, handleLockSignal);
+  if (process.listenerCount(sig) === 0) {
+    for (const cleanup of [...ACTIVE_SIGNAL_CLEANUPS]) {
+      cleanup();
+    }
+    ACTIVE_SIGNAL_CLEANUPS.clear();
+    process.kill(process.pid, sig);
+  }
+}
+
+/**
+ * @param {() => void} cleanup
+ * @returns {() => void}
+ */
+function registerSignalCleanup(cleanup) {
+  if (ACTIVE_SIGNAL_CLEANUPS.size === 0) {
+    process.on("SIGINT", handleLockSignal);
+    process.on("SIGTERM", handleLockSignal);
+  }
+  ACTIVE_SIGNAL_CLEANUPS.add(cleanup);
+  return () => {
+    ACTIVE_SIGNAL_CLEANUPS.delete(cleanup);
+    if (ACTIVE_SIGNAL_CLEANUPS.size === 0) {
+      process.removeListener("SIGINT", handleLockSignal);
+      process.removeListener("SIGTERM", handleLockSignal);
+    }
+  };
+}
+
+/**
+ * Run a small Node/JS helper script via `io.exec`, falling back to `process.execPath`
+ * when `node` is not on the local `PATH`.
+ *
+ * @param {Io} io
+ * @param {string} script
+ * @param {string[]} [args]
+ * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
+ */
+async function execJs(io, script, args = []) {
+  const tail = args.length > 0 ? ["-e", script, "--", ...args] : ["-e", script];
+  try {
+    const res = await io.exec(["node", ...tail], {});
+    if (res.code === 0) return res;
+    if (process.execPath && process.execPath !== "node") {
+      try {
+        const fallback = await io.exec([process.execPath, ...tail], {});
+        if (fallback.code === 0) return fallback;
+      } catch {
+        // Ignore fallback failure and return the primary result.
+      }
+    }
+    return res;
+  } catch (err) {
+    if (process.execPath && process.execPath !== "node") {
+      try {
+        return await io.exec([process.execPath, ...tail], {});
+      } catch {
+        // Rethrow primary error below.
+      }
+    }
+    throw err;
+  }
+}
 
 /**
  * @param {Io} io
@@ -202,7 +415,7 @@ async function resolveHome(io, env) {
     }
   }
 
-  const res = await io.exec(["node", "-e", HOMEDIR_SCRIPT], {});
+  const res = await execJs(io, HOMEDIR_SCRIPT);
   if (res.code === 0) {
     const home = res.stdout.replace(/[\r\n]+$/, "");
     if (home.length > 0) return home;
@@ -279,7 +492,7 @@ async function expandCanonicalDirs(io, rawDirs) {
   /** @type {Array<string | null>} */
   let resolved = [];
   try {
-    const res = await io.exec(["node", "-e", CANONICALIZE_SCRIPT, "--", ...uniqueRaw], {});
+    const res = await execJs(io, CANONICALIZE_SCRIPT, uniqueRaw);
     if (res.code === 0 && res.stdout.trim().length > 0) {
       const parsed = JSON.parse(res.stdout);
       if (Array.isArray(parsed) && parsed.length === uniqueRaw.length) {
@@ -303,21 +516,11 @@ async function expandCanonicalDirs(io, rawDirs) {
 }
 
 /**
- * @param {Io} io
  * @param {string} storePath
- * @returns {Promise<{ targetPath: string, missing: boolean, mode: number }>}
+ * @param {Record<string, unknown> | null | undefined} info
+ * @returns {{ targetPath: string, missing: boolean, mode: number }}
  */
-async function inspectStorePath(io, storePath) {
-  let info;
-  try {
-    const res = await io.exec(["node", "-e", INSPECT_PATH_SCRIPT, "--", storePath], {});
-    if (res.code !== 0 || res.stdout.trim().length === 0) {
-      return { targetPath: storePath, missing: false, mode: 0o600 };
-    }
-    info = JSON.parse(res.stdout);
-  } catch {
-    return { targetPath: storePath, missing: false, mode: 0o600 };
-  }
+function interpretInspectInfo(storePath, info) {
   if (!info || typeof info.status !== "string") {
     return { targetPath: storePath, missing: false, mode: 0o600 };
   }
@@ -341,14 +544,34 @@ async function inspectStorePath(io, storePath) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} storePath
+ * @returns {Promise<{ targetPath: string, missing: boolean, mode: number }>}
+ */
+async function inspectStorePath(io, storePath) {
+  let info;
+  try {
+    const res = await execJs(io, INSPECT_PATH_SCRIPT, [storePath]);
+    if (res.code !== 0 || res.stdout.trim().length === 0) {
+      return { targetPath: storePath, missing: false, mode: 0o600 };
+    }
+    info = JSON.parse(res.stdout);
+  } catch {
+    return { targetPath: storePath, missing: false, mode: 0o600 };
+  }
+  return interpretInspectInfo(storePath, info);
+}
+
+/**
  * @template T
  * @param {Io} io
  * @param {string} dir
  * @param {boolean} createDir
- * @param {() => Promise<T>} fn
+ * @param {string} storePath
+ * @param {(lockedInspect: { targetPath: string, missing: boolean, mode: number } | null) => Promise<T>} fn
  * @returns {Promise<T | undefined>}
  */
-async function withDirLock(io, dir, createDir, fn) {
+async function withDirLock(io, dir, createDir, storePath, fn) {
   const prev = IN_PROCESS_LOCKS.get(dir) ?? Promise.resolve();
   /** @type {() => void} */
   let releaseInProc = () => {};
@@ -360,14 +583,30 @@ async function withDirLock(io, dir, createDir, fn) {
   await prev;
 
   const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+  const callerHost = hostname();
+  const localLockPath = path.join(dir, ".lane-trust.lock");
+  const unregisterSignal = registerSignalCleanup(() => {
+    try {
+      const parsed = JSON.parse(readFileSync(localLockPath, "utf8"));
+      if (parsed && parsed.token === token) {
+        unlinkSync(localLockPath);
+      }
+    } catch {
+      // Remote lock or already released.
+    }
+  });
   let acquiredHostLock = false;
   try {
     let lockInfo = null;
     try {
-      const res = await io.exec(
-        ["node", "-e", ACQUIRE_LOCK_SCRIPT, "--", dir, token, createDir ? "1" : "0"],
-        {},
-      );
+      const res = await execJs(io, ACQUIRE_LOCK_SCRIPT, [
+        dir,
+        token,
+        createDir ? "1" : "0",
+        String(process.pid),
+        callerHost,
+        storePath,
+      ]);
       if (res.code === 0 && res.stdout.trim().length > 0) {
         lockInfo = JSON.parse(res.stdout);
       }
@@ -375,6 +614,8 @@ async function withDirLock(io, dir, createDir, fn) {
       lockInfo = null;
     }
 
+    /** @type {{ targetPath: string, missing: boolean, mode: number } | null} */
+    let lockedInspect = null;
     if (lockInfo && typeof lockInfo.status === "string") {
       if (lockInfo.status === "missing_dir") {
         return undefined;
@@ -387,13 +628,17 @@ async function withDirLock(io, dir, createDir, fn) {
       }
       if (lockInfo.status === "acquired") {
         acquiredHostLock = true;
+        if (lockInfo.store && typeof lockInfo.store === "object") {
+          lockedInspect = interpretInspectInfo(storePath, lockInfo.store);
+        }
       }
     }
 
-    return await fn();
+    return await fn(lockedInspect);
   } finally {
+    unregisterSignal();
     if (acquiredHostLock) {
-      await io.exec(["node", "-e", RELEASE_LOCK_SCRIPT, "--", dir, token], {}).catch(() => {});
+      await execJs(io, RELEASE_LOCK_SCRIPT, [dir, token]).catch(() => {});
     }
     releaseInProc();
     if (IN_PROCESS_LOCKS.get(dir) === chained) {
@@ -481,17 +726,22 @@ function matchesAnyTarget(candidate, targets, isWin) {
  * @returns {boolean}
  */
 function textMentionsAnyTarget(text, targets, isWin) {
-  const haystack = isWin ? text.toLowerCase() : text;
-  for (const target of targets) {
-    const stripped = stripTrailingSeps(target, isWin);
-    if (!stripped) continue;
-    const forms = isWin ? [stripped, stripped.replaceAll("\\", "/")] : [stripped];
-    for (const form of forms) {
-      const needle = isWin ? form.toLowerCase() : form;
-      if (haystack.includes(needle)) return true;
-      const jsonEscaped = JSON.stringify(needle).slice(1, -1);
-      if (jsonEscaped !== needle && haystack.includes(jsonEscaped)) return true;
+  if (isWin) {
+    const normalizedHaystack = text.toLowerCase().replace(/\\+/g, "/").replace(/\/+/g, "/");
+    for (const target of targets) {
+      const stripped = stripTrailingSeps(target, true);
+      if (!stripped) continue;
+      const needle = stripped.replace(/[\\/]+/g, "/").toLowerCase();
+      if (normalizedHaystack.includes(needle)) return true;
     }
+    return false;
+  }
+  for (const target of targets) {
+    const stripped = stripTrailingSeps(target, false);
+    if (!stripped) continue;
+    if (text.includes(stripped)) return true;
+    const jsonEscaped = JSON.stringify(stripped).slice(1, -1);
+    if (jsonEscaped !== stripped && text.includes(jsonEscaped)) return true;
   }
   return false;
 }
@@ -1666,8 +1916,8 @@ export async function preapprove(io, opts) {
     const initialInspect = await inspectStorePath(io, storePath);
     const lockDir = pathLibFor(io).dirname(initialInspect.targetPath);
 
-    await withDirLock(io, lockDir, true, async () => {
-      const { targetPath, mode } = await inspectStorePath(io, storePath);
+    await withDirLock(io, lockDir, true, storePath, async (lockedInspect) => {
+      const { targetPath, mode } = lockedInspect ?? (await inspectStorePath(io, storePath));
       const existing = await io.read(targetPath);
 
       /** @type {{ changed: boolean, content: string }} */
@@ -1756,8 +2006,9 @@ export async function forgetTrust(io, opts) {
       if (preRead === null || !textMentionsAnyTarget(preRead, targets, isWin)) continue;
 
       const lockDir = pathLibFor(io).dirname(initialInspect.targetPath);
-      await withDirLock(io, lockDir, false, async () => {
-        const { targetPath, missing, mode } = await inspectStorePath(io, storePath);
+      await withDirLock(io, lockDir, false, storePath, async (lockedInspect) => {
+        const { targetPath, missing, mode } =
+          lockedInspect ?? (await inspectStorePath(io, storePath));
         if (missing) return;
         const existing = await io.read(targetPath);
         if (existing === null) return;

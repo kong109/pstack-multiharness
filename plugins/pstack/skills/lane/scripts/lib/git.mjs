@@ -1,149 +1,1713 @@
+import { randomBytes } from "node:crypto";
 import { LaneError } from "./errors.mjs";
 
 /**
- * Resolve the repository root for a path via git.
+ * @typedef {import("./types.mjs").Io} Io
+ */
+
+/**
+ * @typedef {object} WorktreeEntry
+ * @property {string} path
+ * @property {string | null} head
+ * @property {string | null} branch
+ * @property {boolean} detached
+ * @property {boolean} bare
+ * @property {boolean} locked
+ * @property {boolean} prunable
+ * @property {boolean} isMain
+ */
+
+const GIT_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: "0" });
+
+const PATH_INSPECT_SCRIPT =
+  'const fs=require("node:fs");try{const s=fs.lstatSync(process.argv[1]);if(!s.isDirectory()){process.stdout.write("file");process.exit(0);}process.stdout.write(fs.readdirSync(process.argv[1]).length===0?"empty":"nonempty");}catch(e){if(e&&e.code==="ENOENT"){process.stdout.write("missing");process.exit(0);}process.stderr.write(String(e&&e.message||e));process.exit(1);}';
+
+const MKDIR_PARENT_SCRIPT =
+  'const fs=require("node:fs"),path=require("node:path");fs.mkdirSync(path.dirname(process.argv[1]),{recursive:true});';
+
+const IN_PROGRESS_OP_SCRIPT =
+  'const fs=require("node:fs"),path=require("node:path");const d=process.argv[1];const checks=[["MERGE_HEAD","merge"],["rebase-merge","rebase"],["rebase-apply","rebase"],["CHERRY_PICK_HEAD","cherry-pick"],["REVERT_HEAD","revert"]];for(const[f,op]of checks){if(fs.existsSync(path.join(d,f))){process.stdout.write(op);process.exit(0);}}';
+
+/**
+ * Normalize a filesystem path reported by or passed to git:
+ * convert backslashes to forward slashes and strip trailing slashes
+ * while preserving `/` and Windows drive roots like `C:/`.
  *
+ * @param {string} p
+ * @returns {string}
+ */
+export function normalizeGitPath(p) {
+  if (typeof p !== "string" || p.length === 0) return "";
+  let s = p.replaceAll("\\", "/");
+  while (s.length > 1 && s.endsWith("/")) {
+    if (/^[A-Za-z]:\/$/.test(s)) break;
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+/**
+ * @param {string} p
+ * @returns {boolean}
+ */
+function isAbsolutePathAnyOs(p) {
+  return p.startsWith("/") || /^[A-Za-z]:\//.test(p);
+}
+
+/**
+ * Resolve a possibly-relative git path against a base directory using forward slashes.
+ *
+ * @param {string} base
+ * @param {string} rel
+ * @returns {string}
+ */
+export function resolveGitRelative(base, rel) {
+  const normRel = normalizeGitPath(rel);
+  if (isAbsolutePathAnyOs(normRel)) return normRel;
+
+  const normBase = normalizeGitPath(base);
+  const driveMatch = /^([A-Za-z]:)(\/.*)?$/.exec(normBase);
+  let root = "";
+  let rest = normBase;
+  if (driveMatch) {
+    root = `${driveMatch[1]}/`;
+    rest = (driveMatch[2] ?? "").replace(/^\/+/, "");
+  } else if (normBase.startsWith("/")) {
+    root = "/";
+    rest = normBase.replace(/^\/+/, "");
+  }
+
+  /** @type {string[]} */
+  const parts = [];
+  for (const seg of [...rest.split("/"), ...normRel.split("/")]) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (!root) {
+        parts.push("..");
+      }
+    } else {
+      parts.push(seg);
+    }
+  }
+  return normalizeGitPath(`${root}${parts.join("/")}`);
+}
+
+/**
+ * Never passes `opts.cwd` so missing directories return git exit code 128 on reachable hosts.
+ *
+ * @param {Io} io
+ * @param {string | null} repo
+ * @param {string[]} args
+ * @param {{ readOnly?: boolean, timeoutMs?: number }} [opts]
+ * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
+ */
+function runGit(io, repo, args, opts = {}) {
+  /** @type {string[]} */
+  const argv = ["git"];
+  if (opts.readOnly) {
+    argv.push("--no-optional-locks");
+  }
+  if (repo !== null && repo !== undefined) {
+    argv.push("-C", repo);
+  }
+  argv.push(...args);
+  /** @type {{ env: Record<string, string>, timeoutMs?: number }} */
+  const execOpts = { env: GIT_ENV };
+  if (opts.timeoutMs !== undefined) {
+    execOpts.timeoutMs = opts.timeoutMs;
+  }
+  return io.exec(argv, execOpts);
+}
+
+/**
+ * @param {string} action
+ * @param {{ code: number, stdout: string, stderr: string }} res
+ * @returns {string}
+ */
+function gitDetail(action, res) {
+  const text = res.stderr.trim() || res.stdout.trim();
+  return text ? `${action}: ${text}` : `${action} failed (exit ${res.code})`;
+}
+
+export async function inspectPath(io, targetPath) {
+  const inspect = await io.exec(["node", "-e", PATH_INSPECT_SCRIPT, "--", targetPath]);
+  if (inspect.code !== 0) {
+    throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, inspect));
+  }
+  return /** @type {"missing" | "file" | "empty" | "nonempty"} */ (inspect.stdout.trim());
+}
+
+/**
+ * Probe the git directory for `worktree`. Returns `null` when git exits non-zero
+ * (e.g. directory missing or not a git worktree), while propagating transport errors thrown by `io.exec`.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @returns {Promise<string | null>}
+ */
+export async function probeGitDir(io, worktree) {
+  const res = await runGit(io, worktree, ["rev-parse", "--git-dir"], { readOnly: true });
+  if (res.code !== 0) return null;
+  const raw = res.stdout.trim();
+  if (!raw) return null;
+  return resolveGitRelative(worktree, raw);
+}
+
+/**
+ * Resolve the worktree's own git admin directory.
+ *
+ * @param {Io} io
+ * @param {string} worktree
  * @returns {Promise<string>}
  */
-export async function repoRoot() {
-  throw new LaneError("error", "not implemented");
+export async function gitDir(io, worktree) {
+  const res = await runGit(io, worktree, ["rev-parse", "--git-dir"], { readOnly: true });
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git rev-parse --git-dir in '${worktree}'`, res));
+  }
+  const raw = res.stdout.trim();
+  if (!raw) {
+    throw new LaneError("error", `Could not resolve git directory for '${worktree}'`);
+  }
+  return resolveGitRelative(worktree, raw);
 }
 
 /**
- * Determine the default branch of a repository.
+ * Resolve the repository's shared common git directory.
  *
+ * @param {Io} io
+ * @param {string} repo
  * @returns {Promise<string>}
  */
-export async function defaultBranch() {
-  throw new LaneError("error", "not implemented");
+export async function gitCommonDir(io, repo) {
+  const res = await runGit(io, repo, ["rev-parse", "--git-common-dir"], { readOnly: true });
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git rev-parse --git-common-dir in '${repo}'`, res));
+  }
+  const raw = res.stdout.trim();
+  if (!raw) {
+    throw new LaneError("error", `Could not resolve git common directory for '${repo}'`);
+  }
+  return resolveGitRelative(repo, raw);
 }
 
 /**
- * Resolve the base ref for a new lane branch.
+ * Resolve the repository worktree root for `cwd` via git.
  *
+ * @param {Io} io
+ * @param {string} cwd
  * @returns {Promise<string>}
  */
-export async function resolveBase() {
-  throw new LaneError("error", "not implemented");
+export async function repoRoot(io, cwd) {
+  const res = await runGit(io, cwd, ["rev-parse", "--show-toplevel"], { readOnly: true });
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git rev-parse --show-toplevel in '${cwd}'`, res));
+  }
+  const raw = res.stdout.trim();
+  if (!raw) {
+    throw new LaneError("error", `Could not determine repository root for '${cwd}'`);
+  }
+  return normalizeGitPath(raw);
 }
 
 /**
- * List git worktrees for a repository.
+ * Resolve the main worktree root (or bare repository root) from porcelain worktree output.
  *
- * @returns {Promise<unknown[]>}
+ * @param {Io} io
+ * @param {string} cwd
+ * @returns {Promise<string>}
  */
-export async function worktreeList() {
-  throw new LaneError("error", "not implemented");
+export async function mainWorktreeRoot(io, cwd) {
+  const list = await worktreeList(io, cwd);
+  if (list.length > 0) {
+    return list[0].path;
+  }
+  return repoRoot(io, cwd);
 }
 
 /**
- * Create a new git worktree.
+ * Return the currently checked-out branch in `worktree`, or `null` when HEAD is detached.
  *
+ * @param {Io} io
+ * @param {string} worktree
+ * @returns {Promise<string | null>}
+ */
+export async function currentBranch(io, worktree) {
+  const res = await runGit(io, worktree, ["branch", "--show-current"], { readOnly: true });
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git branch --show-current in '${worktree}'`, res));
+  }
+  const name = res.stdout.trim();
+  return name.length > 0 ? name : null;
+}
+
+/**
+ * Check whether any git ref resolves in `repo`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} ref
+ * @returns {Promise<boolean>}
+ */
+export async function branchExists(io, repo, ref) {
+  if (!ref) return false;
+  const res = await runGit(io, repo, ["rev-parse", "--verify", "--quiet", ref], { readOnly: true });
+  return res.code === 0;
+}
+
+/**
+ * Check whether a local branch `refs/heads/<branch>` exists in `repo`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} branch
+ * @returns {Promise<boolean>}
+ */
+export async function localBranchExists(io, repo, branch) {
+  if (!branch) return false;
+  const res = await runGit(
+    io,
+    repo,
+    ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+    { readOnly: true },
+  );
+  return res.code === 0;
+}
+
+/**
+ * Check whether `name` is a valid git branch name via `git check-ref-format --branch`.
+ * Accepts either `(io, name)` or `(io, repo, name)`.
+ *
+ * @param {Io} io
+ * @param {string} repoOrName
+ * @param {string} [maybeName]
+ * @returns {Promise<boolean>}
+ */
+export async function isValidBranchName(io, repoOrName, maybeName) {
+  const hasRepo = typeof maybeName === "string";
+  const repo = hasRepo ? repoOrName : null;
+  const name = hasRepo ? maybeName : repoOrName;
+  if (typeof name !== "string" || name.length === 0 || name.startsWith("-")) {
+    return false;
+  }
+  const res = await runGit(io, repo, ["check-ref-format", "--branch", name], { readOnly: true });
+  return res.code === 0;
+}
+
+/**
+ * Determine the default branch of a repository:
+ * checks `refs/remotes/origin/HEAD`, then `main`, then `master`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @returns {Promise<string>}
+ */
+export async function defaultBranch(io, repo) {
+  const sym = await runGit(
+    io,
+    repo,
+    ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    { readOnly: true },
+  );
+  if (sym.code === 0) {
+    const raw = sym.stdout.trim();
+    const prefix = "refs/remotes/origin/";
+    const branch = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+    if (branch.length > 0) return branch;
+  }
+
+  if (await localBranchExists(io, repo, "main")) return "main";
+  if (await localBranchExists(io, repo, "master")) return "master";
+  if (await branchExists(io, repo, "refs/remotes/origin/main")) return "main";
+  if (await branchExists(io, repo, "refs/remotes/origin/master")) return "master";
+
+  const hasCommits = await branchExists(io, repo, "HEAD");
+  if (!hasCommits) {
+    throw new LaneError(
+      "error",
+      "The repository has no commits yet. Make an initial commit first, or set 'main_branch' in .lane.yaml.",
+    );
+  }
+  throw new LaneError(
+    "error",
+    "Could not determine the default branch (e.g., 'main' or 'master'). Set 'main_branch' in .lane.yaml.",
+  );
+}
+
+/**
+ * Resolve the base ref for a new lane branch in order:
+ * `prBase`, explicit `base`, configured `configBase`, then the current branch.
+ * `"auto"` resolves to `mainBranch` if set, else `defaultBranch`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {{ prBase?: string | null, base?: string | null, configBase?: string | null, mainBranch?: string | null }} [opts]
+ * @returns {Promise<string>}
+ */
+export async function resolveBase(io, repo, opts = {}) {
+  const prBase = opts?.prBase?.trim() || null;
+  if (prBase) return prBase;
+
+  const explicitOrConfig = opts?.base?.trim() || opts?.configBase?.trim() || null;
+  if (explicitOrConfig) {
+    if (explicitOrConfig === "auto") {
+      const main = opts?.mainBranch?.trim() || null;
+      return main || defaultBranch(io, repo);
+    }
+    return explicitOrConfig;
+  }
+
+  const cur = await currentBranch(io, repo);
+  if (cur) return cur;
+
+  throw new LaneError(
+    "error",
+    "Cannot determine current branch (detached HEAD). Use --base to explicitly specify the starting point.",
+  );
+}
+
+/**
+ * List git worktrees for a repository from `git worktree list --porcelain`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @returns {Promise<WorktreeEntry[]>}
+ */
+export async function worktreeList(io, repo) {
+  const res = await runGit(io, repo, ["worktree", "list", "--porcelain"], { readOnly: true });
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git worktree list in '${repo}'`, res));
+  }
+
+  /** @type {WorktreeEntry[]} */
+  const entries = [];
+  const lines = res.stdout.replaceAll("\r\n", "\n").split("\n");
+  /** @type {WorktreeEntry | null} */
+  let current = null;
+
+  const flush = () => {
+    if (current) {
+      entries.push(current);
+      current = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (line.length === 0) {
+      flush();
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      flush();
+      current = {
+        path: normalizeGitPath(line.slice("worktree ".length)),
+        head: null,
+        branch: null,
+        detached: false,
+        bare: false,
+        locked: false,
+        prunable: false,
+        isMain: entries.length === 0,
+      };
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith("HEAD ")) {
+      current.head = line.slice("HEAD ".length).trim();
+    } else if (line.startsWith("branch ")) {
+      const ref = line.slice("branch ".length).trim();
+      current.branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+    } else if (line === "detached") {
+      current.detached = true;
+    } else if (line === "bare") {
+      current.bare = true;
+    } else if (line === "locked" || line.startsWith("locked ")) {
+      current.locked = true;
+    } else if (line === "prunable" || line.startsWith("prunable ")) {
+      current.prunable = true;
+    }
+  }
+  flush();
+
+  return entries;
+}
+
+/**
+ * Create a new git worktree. Unsets auto-configured upstream tracking when creating
+ * a new branch unless `opts.trackUpstream` is true.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {{ path: string, branch?: string | null, base?: string | null, createBranch?: boolean, trackUpstream?: boolean }} opts
  * @returns {Promise<void>}
  */
-export async function worktreeAdd() {
-  throw new LaneError("error", "not implemented");
+export async function worktreeAdd(io, repo, opts) {
+  const { path: targetPath, branch, base, trackUpstream = false } = opts;
+  if (!targetPath) {
+    throw new LaneError("error", "worktreeAdd requires a target path");
+  }
+
+  let createBranch = opts.createBranch;
+  if (createBranch === undefined) {
+    if (branch) {
+      createBranch = Boolean(base) || !(await localBranchExists(io, repo, branch));
+    } else {
+      createBranch = false;
+    }
+  }
+
+  /** @type {string[]} */
+  const args = ["worktree", "add"];
+  if (createBranch) {
+    if (!branch) {
+      throw new LaneError("error", "worktreeAdd with createBranch requires a branch name");
+    }
+    args.push("-b", branch, targetPath);
+    if (base) {
+      args.push(base);
+    }
+  } else {
+    if (!branch && base) {
+      args.push("--detach", targetPath, base);
+    } else {
+      args.push(targetPath);
+      if (branch) {
+        args.push(branch);
+      }
+    }
+  }
+
+  const res = await runGit(io, repo, args);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git worktree add '${targetPath}'`, res));
+  }
+
+  if (createBranch && !trackUpstream && branch) {
+    let hasUpstream = false;
+    for (const key of [`branch.${branch}.merge`, `branch.${branch}.remote`]) {
+      const check = await runGit(io, repo, ["config", "--local", "--get", key], { readOnly: true });
+      if (check.code === 0) {
+        hasUpstream = true;
+        break;
+      }
+    }
+    if (hasUpstream) {
+      await runGit(io, repo, ["branch", "--unset-upstream", branch]);
+    }
+  }
 }
 
 /**
- * List branches in a repository.
+ * List local branches in a repository.
  *
+ * @param {Io} io
+ * @param {string} repo
  * @returns {Promise<string[]>}
  */
-export async function branchList() {
-  throw new LaneError("error", "not implemented");
+export async function branchList(io, repo) {
+  const res = await runGit(
+    io,
+    repo,
+    ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    { readOnly: true },
+  );
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git for-each-ref in '${repo}'`, res));
+  }
+  return res.stdout
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .filter((line) => line.length > 0);
 }
 
 /**
  * Remove a git worktree without `--force` unless `opts.force` is true.
  *
- * @param {import("./types.mjs").Io} _io
- * @param {string} _repo
- * @param {{ path: string, force: boolean }} _opts
+ * @param {Io} io
+ * @param {string} repo
+ * @param {{ path: string, force: boolean }} opts
  * @returns {Promise<void>}
  */
-export async function worktreeRemove(_io, _repo, _opts) {
-  throw new LaneError("error", "not implemented");
+export async function worktreeRemove(io, repo, opts) {
+  /** @type {string[]} */
+  const args = ["worktree", "remove"];
+  if (opts.force === true) {
+    args.push("--force");
+  }
+  args.push(opts.path);
+  const res = await runGit(io, repo, args);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git worktree remove '${opts.path}'`, res));
+  }
+}
+
+/**
+ * Move a registered git worktree to a new path.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} from
+ * @param {string} to
+ * @returns {Promise<void>}
+ */
+export async function worktreeMove(io, repo, from, to) {
+  const res = await runGit(io, repo, ["worktree", "move", from, to]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git worktree move '${from}' to '${to}'`, res));
+  }
+}
+
+/**
+ * Prune stale worktree administrative entries.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @returns {Promise<void>}
+ */
+export async function pruneWorktrees(io, repo) {
+  const res = await runGit(io, repo, ["worktree", "prune"]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git worktree prune in '${repo}'`, res));
+  }
 }
 
 /**
  * Delete a local git branch (`-d`, or `-D` when `opts.force` is true).
  *
- * @param {import("./types.mjs").Io} _io
- * @param {string} _repo
- * @param {{ branch: string, force: boolean }} _opts
+ * @param {Io} io
+ * @param {string} repo
+ * @param {{ branch: string, force: boolean }} opts
  * @returns {Promise<void>}
  */
-export async function branchDelete(_io, _repo, _opts) {
-  throw new LaneError("error", "not implemented");
+export async function branchDelete(io, repo, opts) {
+  const flag = opts.force === true ? "-D" : "-d";
+  const res = await runGit(io, repo, ["branch", flag, opts.branch]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git branch ${flag} '${opts.branch}'`, res));
+  }
 }
 
 /**
- * Check whether `opts.branch` is merged into `opts.into`.
+ * Rename a local git branch.
  *
- * @param {import("./types.mjs").Io} _io
- * @param {string} _repo
- * @param {{ branch: string, into: string }} _opts
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} oldName
+ * @param {string} newName
+ * @returns {Promise<void>}
+ */
+export async function branchRename(io, repo, oldName, newName) {
+  const res = await runGit(io, repo, ["branch", "-m", oldName, newName]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git branch -m '${oldName}' '${newName}'`, res));
+  }
+}
+
+/**
+ * Check whether `opts.branch` is merged into `opts.into` (resolving local ref first, else `origin/<into>`).
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {{ branch: string, into: string }} opts
  * @returns {Promise<boolean>}
  */
-export async function isMerged(_io, _repo, _opts) {
-  throw new LaneError("error", "not implemented");
+export async function isMerged(io, repo, opts) {
+  const { branch, into } = opts;
+  const branchRef = (await localBranchExists(io, repo, branch))
+    ? `refs/heads/${branch}`
+    : branch;
+
+  let targetRef = null;
+  if (await branchExists(io, repo, `refs/heads/${into}`)) {
+    targetRef = `refs/heads/${into}`;
+  } else if (await branchExists(io, repo, into)) {
+    targetRef = into;
+  } else if (await branchExists(io, repo, `refs/remotes/origin/${into}`)) {
+    targetRef = `refs/remotes/origin/${into}`;
+  } else {
+    throw new LaneError("error", `Target ref '${into}' does not exist`);
+  }
+
+  const res = await runGit(
+    io,
+    repo,
+    ["merge-base", "--is-ancestor", branchRef, targetRef],
+    { readOnly: true },
+  );
+  if (res.code === 0) return true;
+  if (res.code === 1) return false;
+  throw new LaneError("error", gitDetail(`git merge-base --is-ancestor '${branchRef}' '${targetRef}'`, res));
 }
 
 /**
  * Inspect staged, unstaged, and untracked files in a worktree.
+ * Uses NUL-delimited porcelain output and skips rename/copy source entries.
  *
- * @param {import("./types.mjs").Io} _io
- * @param {string} _worktree
+ * @param {Io} io
+ * @param {string} worktree
  * @returns {Promise<{ staged: string[], unstaged: string[], untracked: string[] }>}
  */
-export async function isClean(_io, _worktree) {
-  throw new LaneError("error", "not implemented");
+export async function isClean(io, worktree) {
+  const res = await runGit(
+    io,
+    worktree,
+    ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    { readOnly: true },
+  );
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git status in '${worktree}'`, res));
+  }
+
+  /** @type {string[]} */
+  const staged = [];
+  /** @type {string[]} */
+  const unstaged = [];
+  /** @type {string[]} */
+  const untracked = [];
+
+  const records = res.stdout.split("\0");
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (rec.length < 4) continue;
+    const x = rec[0];
+    const y = rec[1];
+    const filePath = rec.slice(3);
+
+    if (x === "?" && y === "?") {
+      untracked.push(filePath);
+    } else if (x === "!" && y === "!") {
+      continue;
+    } else {
+      if (x !== " ") staged.push(filePath);
+      if (y !== " ") unstaged.push(filePath);
+      if (x === "R" || x === "C" || y === "R" || y === "C") {
+        i++;
+      }
+    }
+  }
+
+  return { staged, unstaged, untracked };
 }
 
 /**
- * Verify that `ref` is pushed to origin, or throw a `LaneError` naming the ref.
+ * Read a remote's configured URL, or `null` if the remote is not configured.
  *
- * @param {import("./types.mjs").Io} _io
- * @param {string} _repo
- * @param {string} _ref
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} [remote]
+ * @returns {Promise<string | null>}
+ */
+export async function remoteUrl(io, repo, remote = "origin") {
+  const res = await runGit(
+    io,
+    repo,
+    ["config", "--get", `remote.${remote}.url`],
+    { readOnly: true },
+  );
+  if (res.code === 0) {
+    const url = res.stdout.trim();
+    return url.length > 0 ? url : null;
+  }
+  if (res.code === 1) return null;
+  throw new LaneError("error", gitDetail(`git config --get remote.${remote}.url`, res));
+}
+
+/**
+ * List configured git remotes.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @returns {Promise<string[]>}
+ */
+export async function listRemotes(io, repo) {
+  const res = await runGit(io, repo, ["remote"], { readOnly: true });
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git remote in '${repo}'`, res));
+  }
+  return res.stdout
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/**
+ * Fetch from a remote, with optional `--prune` and explicit `refspec`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} [remote]
+ * @param {{ prune?: boolean, refspec?: string }} [opts]
  * @returns {Promise<void>}
  */
-export async function ensurePushed(_io, _repo, _ref) {
-  throw new LaneError("error", "not implemented");
+export async function fetchRemote(io, repo, remote = "origin", opts = {}) {
+  /** @type {string[]} */
+  const args = ["fetch"];
+  if (opts?.prune) args.push("--prune");
+  args.push(remote);
+  if (opts?.refspec) args.push(opts.refspec);
+  const res = await runGit(io, repo, args);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git fetch ${remote}`, res));
+  }
 }
 
 /**
- * Clone `opts.project` into `opts.path` if it does not already exist.
+ * List local branches whose upstream tracking branch is gone (`[gone]`).
  *
- * @param {import("./types.mjs").Io} _io
- * @param {{ path: string, project: string }} _opts
+ * @param {Io} io
+ * @param {string} repo
+ * @returns {Promise<string[]>}
+ */
+export async function goneBranches(io, repo) {
+  const res = await runGit(
+    io,
+    repo,
+    ["for-each-ref", "--format=%(refname:short)\t%(upstream:track)", "refs/heads"],
+    { readOnly: true },
+  );
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git for-each-ref in '${repo}'`, res));
+  }
+  /** @type {string[]} */
+  const gone = [];
+  for (const line of res.stdout.replaceAll("\r\n", "\n").split("\n")) {
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    if (tab === -1) continue;
+    const branch = line.slice(0, tab);
+    const track = line.slice(tab + 1).trim();
+    if (track === "[gone]") {
+      gone.push(branch);
+    }
+  }
+  return gone;
+}
+
+/**
+ * Check whether `filePath` is ignored by git in `repo`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} filePath
+ * @returns {Promise<boolean>}
+ */
+export async function isPathIgnored(io, repo, filePath) {
+  const res = await runGit(io, repo, ["check-ignore", "-q", "--", filePath], { readOnly: true });
+  if (res.code === 0) return true;
+  if (res.code === 1) return false;
+  throw new LaneError("error", gitDetail(`git check-ignore '${filePath}'`, res));
+}
+
+/**
+ * Parse a fork branch specification `owner:branch` while rejecting URLs and `git@`.
+ *
+ * @param {string} spec
+ * @returns {{ owner: string, branch: string } | null}
+ */
+export function parseForkBranchSpec(spec) {
+  if (typeof spec !== "string" || spec.length === 0) return null;
+  if (spec.includes("://") || spec.startsWith("git@")) return null;
+  const idx = spec.indexOf(":");
+  if (idx <= 0 || idx === spec.length - 1) return null;
+  const owner = spec.slice(0, idx);
+  const branch = spec.slice(idx + 1);
+  if (owner.includes("/") || owner.includes("\\") || /\s/.test(owner) || /\s/.test(branch)) {
+    return null;
+  }
+  return { owner, branch };
+}
+
+/**
+ * Parse a remote branch specification `<remote>/<branch>` by splitting on the first `/`.
+ *
+ * @param {string} spec
+ * @returns {{ remote: string, branch: string } | null}
+ */
+export function parseRemoteBranchSpec(spec) {
+  if (typeof spec !== "string" || spec.length === 0) return null;
+  if (spec.includes("://") || spec.startsWith("/")) return null;
+  const idx = spec.indexOf("/");
+  if (idx <= 0 || idx === spec.length - 1) return null;
+  return {
+    remote: spec.slice(0, idx),
+    branch: spec.slice(idx + 1),
+  };
+}
+
+/**
+ * Parse `{ owner, name }` from a remote git URL (`https://`, `http://`, `ssh://`, `git://`, or SCP `git@host:owner/name`).
+ * Returns `null` for local paths or `file://` URLs.
+ *
+ * @param {string} url
+ * @returns {{ owner: string, name: string } | null}
+ */
+export function parseRemoteProject(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith("file://")) return null;
+
+  let repoPath = null;
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      repoPath = parsed.pathname;
+    } catch {
+      return null;
+    }
+  } else {
+    if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+      return null;
+    }
+    const scp = /^(?:[^@/\s]+@)?([A-Za-z0-9._-]+):(.+)$/.exec(trimmed);
+    if (!scp) return null;
+    const host = scp[1];
+    if (host.length === 1 && !trimmed.includes("@")) return null;
+    repoPath = scp[2];
+  }
+
+  let cleaned = repoPath.replaceAll("\\", "/").replace(/^\/+/, "").replace(/\/+$/, "");
+  if (cleaned.endsWith(".git")) {
+    cleaned = cleaned.slice(0, -4);
+  }
+  const segments = cleaned.split("/").filter((s) => s.length > 0);
+  if (segments.length < 2) return null;
+  const name = segments[segments.length - 1];
+  const owner = segments.slice(0, -1).join("/");
+  return { owner, name };
+}
+
+/**
+ * @param {string} originUrl
+ * @param {string} owner
+ * @param {string} repoName
+ * @returns {string}
+ */
+function buildForkUrl(originUrl, owner, repoName) {
+  const trimmed = originUrl.trim();
+  const suffix = trimmed.endsWith(".git") ? ".git" : "";
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    const parsed = new URL(trimmed);
+    parsed.pathname = `/${owner}/${repoName}${suffix}`;
+    return parsed.toString();
+  }
+  const scp = /^((?:[^@/\s]+@)?[A-Za-z0-9._-]+):/.exec(trimmed);
+  if (scp) {
+    return `${scp[1]}:${owner}/${repoName}${suffix}`;
+  }
+  return `https://github.com/${owner}/${repoName}.git`;
+}
+
+/**
+ * Resolve the remote name for a fork `owner` without mutating git config:
+ * returns `"origin"`, an existing remote matching `owner`, or `"fork-<owner>"`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} owner
+ * @returns {Promise<string>}
+ */
+export async function resolveForkRemoteName(io, repo, owner) {
+  const needle = owner.toLowerCase();
+  const origin = await remoteUrl(io, repo, "origin");
+  if (origin) {
+    const parsed = parseRemoteProject(origin);
+    if (parsed && parsed.owner.toLowerCase() === needle) {
+      return "origin";
+    }
+  }
+
+  const remotes = await listRemotes(io, repo);
+  for (const name of remotes) {
+    if (name === "origin") continue;
+    const u = await remoteUrl(io, repo, name);
+    if (!u) continue;
+    const parsed = parseRemoteProject(u);
+    if (parsed && parsed.owner.toLowerCase() === needle) {
+      return name;
+    }
+  }
+
+  return `fork-${owner}`;
+}
+
+/**
+ * Ensure a remote for `owner` exists matching the `origin` URL scheme, adding or updating `fork-<owner>`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} owner
+ * @returns {Promise<string>}
+ */
+export async function ensureForkRemote(io, repo, owner) {
+  const origin = await remoteUrl(io, repo, "origin");
+  if (!origin) {
+    throw new LaneError("error", "Cannot configure fork remote without an 'origin' remote");
+  }
+  const originProj = parseRemoteProject(origin);
+  if (!originProj) {
+    throw new LaneError("error", `Cannot parse repository from origin URL '${origin}'`);
+  }
+
+  const resolved = await resolveForkRemoteName(io, repo, owner);
+  if (resolved === "origin") return "origin";
+
+  const remotes = await listRemotes(io, repo);
+  if (remotes.includes(resolved) && resolved !== `fork-${owner}`) {
+    return resolved;
+  }
+
+  const forkUrl = buildForkUrl(origin, owner, originProj.name);
+  const remoteName = `fork-${owner}`;
+  const args = remotes.includes(remoteName)
+    ? ["remote", "set-url", remoteName, forkUrl]
+    : ["remote", "add", remoteName, forkUrl];
+  const res = await runGit(io, repo, args);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git ${args.join(" ")}`, res));
+  }
+  return remoteName;
+}
+
+/**
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} localSha
+ * @param {string} remoteSha
+ * @param {string} remoteFullRef
+ * @returns {Promise<boolean>}
+ */
+async function isAncestorOfOriginRef(io, repo, localSha, remoteSha, remoteFullRef) {
+  if (localSha === remoteSha) return true;
+  const anc = await runGit(
+    io,
+    repo,
+    ["merge-base", "--is-ancestor", localSha, remoteSha],
+    { readOnly: true },
+  );
+  if (anc.code === 0) return true;
+  if (anc.code === 1) return false;
+
+  const tmpRef = `refs/lane-tmp/ensure-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    const fetched = await runGit(io, repo, [
+      "fetch",
+      "--no-tags",
+      "--quiet",
+      "origin",
+      `+${remoteFullRef}:${tmpRef}`,
+    ]);
+    if (fetched.code !== 0) return false;
+    const check = await runGit(
+      io,
+      repo,
+      ["merge-base", "--is-ancestor", localSha, tmpRef],
+      { readOnly: true },
+    );
+    return check.code === 0;
+  } finally {
+    await runGit(io, repo, ["update-ref", "-d", tmpRef]).catch(() => {});
+  }
+}
+
+/**
+ * Verify that `ref` is pushed to `origin` with no unpushed local commits ahead of `origin`.
+ * Throws a `LaneError` naming `ref` to push otherwise.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} ref
  * @returns {Promise<void>}
  */
-export async function cloneIfMissing(_io, _opts) {
-  throw new LaneError("error", "not implemented");
+export async function ensurePushed(io, repo, ref) {
+  const origin = await remoteUrl(io, repo, "origin");
+  if (!origin) {
+    throw new LaneError(
+      "error",
+      `Cannot verify '${ref}' on origin: remote 'origin' is not configured`,
+    );
+  }
+
+  /** @type {string[]} */
+  let lsQueries;
+  /** @type {"head" | "tag" | "any"} */
+  let queryKind = "any";
+  /** @type {string} */
+  let remoteName = ref;
+
+  if (ref.startsWith("refs/tags/")) {
+    remoteName = ref.slice("refs/tags/".length);
+    queryKind = "tag";
+    lsQueries = [`refs/tags/${remoteName}`, `refs/tags/${remoteName}^{}`];
+  } else if (ref.startsWith("refs/remotes/origin/")) {
+    remoteName = ref.slice("refs/remotes/origin/".length);
+    queryKind = "head";
+    lsQueries = [`refs/heads/${remoteName}`];
+  } else if (ref.startsWith("origin/")) {
+    remoteName = ref.slice("origin/".length);
+    queryKind = "head";
+    lsQueries = [`refs/heads/${remoteName}`];
+  } else if (ref.startsWith("refs/heads/")) {
+    remoteName = ref.slice("refs/heads/".length);
+    queryKind = "head";
+    lsQueries = [`refs/heads/${remoteName}`];
+  } else {
+    lsQueries = [`refs/heads/${remoteName}`, `refs/tags/${remoteName}`, `refs/tags/${remoteName}^{}`];
+  }
+
+  const ls = await runGit(io, repo, ["ls-remote", "origin", ...lsQueries], { readOnly: true });
+  if (ls.code !== 0) {
+    throw new LaneError("error", gitDetail(`git ls-remote origin '${ref}'`, ls));
+  }
+
+  /** @type {string | null} */
+  let remoteSha = null;
+  /** @type {string | null} */
+  let matchedRef = null;
+  /** @type {string | null} */
+  let tagSha = null;
+  /** @type {string | null} */
+  let peeledTagSha = null;
+
+  for (const line of ls.stdout.replaceAll("\r\n", "\n").split("\n")) {
+    if (!line.trim()) continue;
+    const [sha, fullRef] = line.split("\t");
+    if (!sha || !fullRef) continue;
+    if (queryKind !== "tag" && fullRef === `refs/heads/${remoteName}`) {
+      remoteSha = sha.trim();
+      matchedRef = fullRef;
+      break;
+    }
+    if (queryKind !== "head" && fullRef === `refs/tags/${remoteName}^{}`) {
+      peeledTagSha = sha.trim();
+    } else if (queryKind !== "head" && fullRef === `refs/tags/${remoteName}`) {
+      tagSha = sha.trim();
+    }
+  }
+  if (!remoteSha && (peeledTagSha || tagSha)) {
+    remoteSha = peeledTagSha ?? tagSha;
+    matchedRef = `refs/tags/${remoteName}`;
+  }
+
+  const localRes = await runGit(
+    io,
+    repo,
+    ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+    { readOnly: true },
+  );
+  const localSha = localRes.code === 0 ? localRes.stdout.trim() : null;
+
+  if (remoteSha && matchedRef) {
+    if (!localSha) return;
+    if (await isAncestorOfOriginRef(io, repo, localSha, remoteSha, matchedRef)) {
+      return;
+    }
+    throw new LaneError(
+      "error",
+      `Ref '${ref}' has local commits not pushed to origin; push '${ref}' first`,
+    );
+  }
+
+  if (queryKind === "any" && localSha) {
+    const isLocalNamedRef =
+      (await localBranchExists(io, repo, ref)) ||
+      (await branchExists(io, repo, `refs/tags/${ref}`));
+    if (!isLocalNamedRef) {
+      const containing = await runGit(
+        io,
+        repo,
+        ["for-each-ref", "--format=%(refname)", `--contains=${localSha}`, "refs/remotes/origin"],
+        { readOnly: true },
+      );
+      if (containing.code === 0) {
+        const originRefs = containing.stdout
+          .replaceAll("\r\n", "\n")
+          .split("\n")
+          .map((s) => s.trim())
+          .filter((s) => s.startsWith("refs/remotes/origin/") && s !== "refs/remotes/origin/HEAD");
+        for (const trackingRef of originRefs) {
+          const branchNameOnOrigin = trackingRef.slice("refs/remotes/origin/".length);
+          const checkLs = await runGit(
+            io,
+            repo,
+            ["ls-remote", "--heads", "origin", `refs/heads/${branchNameOnOrigin}`],
+            { readOnly: true },
+          );
+          if (checkLs.code !== 0) continue;
+          const firstLine = checkLs.stdout.replaceAll("\r\n", "\n").split("\n").find((l) => l.trim().length > 0);
+          if (!firstLine) continue;
+          const [headSha, fullRef] = firstLine.split("\t");
+          if (
+            headSha &&
+            fullRef === `refs/heads/${branchNameOnOrigin}` &&
+            (await isAncestorOfOriginRef(io, repo, localSha, headSha.trim(), fullRef))
+          ) {
+            return;
+          }
+        }
+      }
+      throw new LaneError(
+        "error",
+        `Commit '${ref}' is not pushed to origin; push a branch containing '${ref}' first`,
+      );
+    }
+  }
+
+  throw new LaneError("error", `Ref '${ref}' is not pushed to origin; push '${ref}' first`);
 }
 
 /**
- * Push a remote host's lane branch to origin and fetch it into the local repository.
+ * @param {string} raw
+ * @returns {string}
+ */
+function normalizeUrlKey(raw) {
+  let s = normalizeGitPath(raw.trim());
+  if (s.endsWith(".git")) s = s.slice(0, -4);
+  return s;
+}
+
+/**
+ * Clone `opts.project` into `opts.path` if missing. Idempotent when `opts.path`
+ * already holds the same repository; refuses another repository or non-empty non-repo directory.
  *
- * @param {import("./types.mjs").Io} _hostIo
- * @param {import("./types.mjs").Io} _local
- * @param {{ hostWorktree: string, localRepo: string, branch: string }} _opts
+ * @param {Io} io
+ * @param {{ path: string, project: string, url?: string }} opts
+ * @returns {Promise<void>}
+ */
+export async function cloneIfMissing(io, opts) {
+  const { path: targetPath, project, url } = opts;
+  const state = await inspectPath(io, targetPath);
+
+  if (state === "file") {
+    throw new LaneError("error", `Clone path '${targetPath}' exists and is not a directory`);
+  }
+
+  if (state === "nonempty") {
+    const dir = await probeGitDir(io, targetPath);
+    if (!dir) {
+      throw new LaneError(
+        "error",
+        `Directory '${targetPath}' already exists and is not a git repository`,
+      );
+    }
+
+    const prefix = await runGit(io, targetPath, ["rev-parse", "--show-prefix"], { readOnly: true });
+    const bare = await runGit(io, targetPath, ["rev-parse", "--is-bare-repository"], { readOnly: true });
+    const isTopLevel =
+      (prefix.code === 0 && prefix.stdout.trim() === "") ||
+      (bare.code === 0 && bare.stdout.trim() === "true");
+    if (!isTopLevel) {
+      throw new LaneError(
+        "error",
+        `Directory '${targetPath}' is inside another git repository, not a clone of '${project}'`,
+      );
+    }
+
+    const actualOrigin = await remoteUrl(io, targetPath, "origin");
+    const parsedActual = actualOrigin ? parseRemoteProject(actualOrigin) : null;
+    const parsedExpectedUrl = url ? parseRemoteProject(url) : null;
+
+    let matches = false;
+    if (url && actualOrigin) {
+      if (normalizeUrlKey(actualOrigin) === normalizeUrlKey(url)) {
+        matches = true;
+      } else if (
+        parsedActual &&
+        parsedExpectedUrl &&
+        `${parsedActual.owner}/${parsedActual.name}`.toLowerCase() ===
+          `${parsedExpectedUrl.owner}/${parsedExpectedUrl.name}`.toLowerCase()
+      ) {
+        matches = true;
+      }
+    } else if (parsedActual) {
+      matches = `${parsedActual.owner}/${parsedActual.name}`.toLowerCase() === project.toLowerCase();
+    }
+
+    if (!matches) {
+      throw new LaneError(
+        "error",
+        `Directory '${targetPath}' holds a different repository (${actualOrigin ?? "no origin"}), expected '${project}'`,
+      );
+    }
+    return;
+  }
+
+  const mkdirRes = await io.exec(["node", "-e", MKDIR_PARENT_SCRIPT, "--", targetPath]);
+  if (mkdirRes.code !== 0) {
+    throw new LaneError("error", gitDetail(`create parent directory for '${targetPath}'`, mkdirRes));
+  }
+
+  let cloneUrl = url;
+  if (!cloneUrl) {
+    if (!/^[^/\s]+\/[^/\s]+$/.test(project) || project.includes("..")) {
+      throw new LaneError(
+        "error",
+        `Cannot clone '${project}' from GitHub: expected 'owner/name' format`,
+      );
+    }
+    cloneUrl = `https://github.com/${project}.git`;
+  }
+  const cloneRes = await runGit(io, null, ["clone", cloneUrl, targetPath]);
+  if (cloneRes.code !== 0) {
+    throw new LaneError("error", gitDetail(`git clone '${cloneUrl}' into '${targetPath}'`, cloneRes));
+  }
+}
+
+/**
+ * @param {Io} local
+ * @param {string} localRepo
+ * @param {string} branch
+ * @returns {Promise<boolean>}
+ */
+async function isBranchCheckedOutLocally(local, localRepo, branch) {
+  const worktrees = await worktreeList(local, localRepo);
+  const fullRef = `refs/heads/${branch}`;
+  for (const wt of worktrees) {
+    if (wt.bare) continue;
+    if (wt.branch === branch) return true;
+    if (wt.detached) {
+      const wtGitDir = await probeGitDir(local, wt.path);
+      if (!wtGitDir) continue;
+      for (const rel of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
+        const headName = await local.read(`${wtGitDir}/${rel}`);
+        if (headName && headName.trim() === fullRef) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * @param {string} branch
+ * @param {"hydrate" | "keepBranch"} mode
+ * @param {string} handle
+ * @param {string} host
+ * @returns {never}
+ */
+function throwDivergedBranch(branch, mode, handle, host) {
+  if (mode === "keepBranch") {
+    throw new LaneError(
+      "error",
+      `Local branch '${branch}' has diverged from '${handle}' on '${host}'; nothing was removed. Rename it, or pass --force to keep only the remote branch`,
+    );
+  }
+  throw new LaneError(
+    "error",
+    `Local branch '${branch}' has commits that '${handle}' on '${host}' lacks; rename or delete it, then try again`,
+  );
+}
+
+/**
+ * @param {string} branch
+ * @param {"hydrate" | "keepBranch"} mode
+ * @param {string} handle
+ * @param {string} host
+ * @returns {never}
+ */
+function throwCheckedOutBranch(branch, mode, handle, host) {
+  if (mode === "keepBranch") {
+    throw new LaneError(
+      "error",
+      `Branch '${branch}' is checked out locally and behind '${handle}' on '${host}'; nothing was removed`,
+    );
+  }
+  throw new LaneError(
+    "error",
+    `Branch '${branch}' is checked out in a local worktree; remove that worktree first`,
+  );
+}
+
+/**
+ * Push a remote host's lane branch to `origin`, fetch it into `localRepo`, and update
+ * the local branch ref safely (refusing dirty host worktrees, in-progress operations,
+ * wrong checked-out branch, diverged local branches, or checked-out branches per `mode`).
+ *
+ * @param {Io} hostIo
+ * @param {Io} local
+ * @param {{ hostWorktree: string, localRepo: string, branch: string, mode?: "hydrate" | "keepBranch", handle?: string, host?: string }} opts
  * @returns {Promise<{ created: boolean, head: string, createdLocal: boolean }>}
  */
-export async function bringHome(_hostIo, _local, _opts) {
-  throw new LaneError("error", "not implemented");
+export async function bringHome(hostIo, local, opts) {
+  const {
+    hostWorktree,
+    localRepo,
+    branch,
+    mode = "hydrate",
+    handle = branch,
+    host = "remote",
+  } = opts;
+
+  const status = await isClean(hostIo, hostWorktree);
+  const dirty = [...new Set([...status.staged, ...status.unstaged, ...status.untracked])];
+  if (dirty.length > 0) {
+    throw new LaneError(
+      "error",
+      `Remote worktree '${hostWorktree}' has uncommitted or untracked changes:\n${dirty.join("\n")}`,
+    );
+  }
+
+  const hostGitDir = await gitDir(hostIo, hostWorktree);
+  const opCheck = await hostIo.exec(["node", "-e", IN_PROGRESS_OP_SCRIPT, "--", hostGitDir]);
+  if (opCheck.code !== 0) {
+    throw new LaneError("error", gitDetail(`inspect git state in '${hostWorktree}'`, opCheck));
+  }
+  const inProgress = opCheck.stdout.trim();
+  if (inProgress) {
+    throw new LaneError(
+      "error",
+      `Remote worktree '${hostWorktree}' has an in-progress ${inProgress}; finish or abort it first`,
+    );
+  }
+
+  const hostBranch = await currentBranch(hostIo, hostWorktree);
+  if (hostBranch !== branch) {
+    throw new LaneError(
+      "error",
+      `Remote worktree '${hostWorktree}' is on '${hostBranch ?? "(detached HEAD)"}', not requested branch '${branch}'`,
+    );
+  }
+
+  const headRes = await runGit(
+    hostIo,
+    hostWorktree,
+    ["rev-parse", "--verify", `refs/heads/${branch}`],
+    { readOnly: true },
+  );
+  if (headRes.code !== 0) {
+    throw new LaneError("error", gitDetail(`git rev-parse refs/heads/${branch} in '${hostWorktree}'`, headRes));
+  }
+  const head = headRes.stdout.trim();
+
+  const localTipRes = await runGit(
+    local,
+    localRepo,
+    ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+    { readOnly: true },
+  );
+  const localTip = localTipRes.code === 0 ? localTipRes.stdout.trim() : null;
+  const checkedOut = await isBranchCheckedOutLocally(local, localRepo, branch);
+
+  if (mode === "hydrate" && checkedOut) {
+    throwCheckedOutBranch(branch, mode, handle, host);
+  }
+
+  if (localTip !== null && localTip !== head) {
+    const shallowRes = await runGit(
+      hostIo,
+      hostWorktree,
+      ["rev-parse", "--is-shallow-repository"],
+      { readOnly: true },
+    );
+    const isShallow = shallowRes.code === 0 && shallowRes.stdout.trim() === "true";
+    if (!isShallow) {
+      const hostAnc = await runGit(
+        hostIo,
+        hostWorktree,
+        ["merge-base", "--is-ancestor", localTip, head],
+        { readOnly: true },
+      );
+      if (hostAnc.code !== 0) {
+        throwDivergedBranch(branch, mode, handle, host);
+      }
+      if (checkedOut) {
+        throwCheckedOutBranch(branch, mode, handle, host);
+      }
+    }
+  }
+
+  const lsRes = await runGit(
+    hostIo,
+    hostWorktree,
+    ["ls-remote", "--heads", "origin", `refs/heads/${branch}`],
+    { readOnly: true },
+  );
+  if (lsRes.code !== 0) {
+    throw new LaneError("error", gitDetail(`git ls-remote origin '${branch}'`, lsRes));
+  }
+  /** @type {string | null} */
+  let remoteBefore = null;
+  for (const line of lsRes.stdout.replaceAll("\r\n", "\n").split("\n")) {
+    if (!line.trim()) continue;
+    const [sha, fullRef] = line.split("\t");
+    if (sha && fullRef === `refs/heads/${branch}`) {
+      remoteBefore = sha.trim();
+      break;
+    }
+  }
+  const created = remoteBefore === null;
+  let pushedNew = false;
+
+  if (remoteBefore !== head) {
+    const pushRes = await runGit(hostIo, hostWorktree, [
+      "push",
+      "origin",
+      `refs/heads/${branch}:refs/heads/${branch}`,
+    ]);
+    if (pushRes.code !== 0) {
+      throw new LaneError("error", gitDetail(`git push origin refs/heads/${branch}`, pushRes));
+    }
+    if (created) {
+      pushedNew = true;
+    }
+  }
+
+  const tmpFetchRef = `refs/lane-tmp/bring-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    const fetchRes = await runGit(local, localRepo, [
+      "fetch",
+      "--no-tags",
+      "origin",
+      `+refs/heads/${branch}:${tmpFetchRef}`,
+    ]);
+    if (fetchRes.code !== 0) {
+      throw new LaneError("error", gitDetail(`git fetch origin refs/heads/${branch}`, fetchRes));
+    }
+    const fetchHeadRes = await runGit(local, localRepo, ["rev-parse", tmpFetchRef], { readOnly: true });
+    if (fetchHeadRes.code !== 0) {
+      throw new LaneError("error", gitDetail(`git rev-parse ${tmpFetchRef}`, fetchHeadRes));
+    }
+    const fetchedHead = fetchHeadRes.stdout.trim();
+    if (fetchedHead !== head) {
+      throw new LaneError(
+        "error",
+        `Fetched commit '${fetchedHead}' for '${branch}' does not match host HEAD '${head}'`,
+      );
+    }
+
+    const freshLocalTipRes = await runGit(
+      local,
+      localRepo,
+      ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+      { readOnly: true },
+    );
+    const currentLocalTip = freshLocalTipRes.code === 0 ? freshLocalTipRes.stdout.trim() : null;
+    const currentCheckedOut = await isBranchCheckedOutLocally(local, localRepo, branch);
+    if (currentLocalTip === null) {
+      if (mode === "hydrate" && currentCheckedOut) {
+        throwCheckedOutBranch(branch, mode, handle, host);
+      }
+      const createRef = await runGit(local, localRepo, [
+        "update-ref",
+        `refs/heads/${branch}`,
+        head,
+        "",
+      ]);
+      if (createRef.code !== 0) {
+        throw new LaneError("error", gitDetail(`git update-ref refs/heads/${branch}`, createRef));
+      }
+      return { created, head, createdLocal: true };
+    }
+
+    if (currentLocalTip === head) {
+      if (mode === "hydrate" && currentCheckedOut) {
+        throwCheckedOutBranch(branch, mode, handle, host);
+      }
+      return { created, head, createdLocal: false };
+    }
+
+    const ancRes = await runGit(
+      local,
+      localRepo,
+      ["merge-base", "--is-ancestor", currentLocalTip, head],
+      { readOnly: true },
+    );
+    if (ancRes.code === 1) {
+      throwDivergedBranch(branch, mode, handle, host);
+    }
+    if (ancRes.code !== 0) {
+      throw new LaneError(
+        "error",
+        gitDetail(`git merge-base --is-ancestor '${currentLocalTip}' '${head}'`, ancRes),
+      );
+    }
+
+    if (currentCheckedOut) {
+      throwCheckedOutBranch(branch, mode, handle, host);
+    }
+
+    const updateRes = await runGit(local, localRepo, [
+      "update-ref",
+      `refs/heads/${branch}`,
+      head,
+      currentLocalTip,
+    ]);
+    if (updateRes.code !== 0) {
+      throw new LaneError("error", gitDetail(`git update-ref refs/heads/${branch}`, updateRes));
+    }
+    return { created, head, createdLocal: false };
+  } catch (err) {
+    if (pushedNew) {
+      await runGit(hostIo, hostWorktree, [
+        "push",
+        "origin",
+        `--force-with-lease=refs/heads/${branch}:${head}`,
+        `:refs/heads/${branch}`,
+      ]).catch(() => {});
+    }
+    throw err;
+  } finally {
+    await runGit(local, localRepo, ["update-ref", "-d", tmpFetchRef]).catch(() => {});
+  }
 }
 
 /**
- * Delete a branch on origin.
+ * Idempotently delete a branch on `origin`.
  *
- * @param {import("./types.mjs").Io} _io
- * @param {string} _repo
- * @param {string} _branch
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} branch
  * @returns {Promise<void>}
  */
-export async function dropRemoteBranch(_io, _repo, _branch) {
-  throw new LaneError("error", "not implemented");
+export async function dropRemoteBranch(io, repo, branch) {
+  const lsRes = await runGit(
+    io,
+    repo,
+    ["ls-remote", "--heads", "origin", `refs/heads/${branch}`],
+    { readOnly: true },
+  );
+  if (lsRes.code === 0 && lsRes.stdout.trim().length === 0) {
+    return;
+  }
+
+  const delRes = await runGit(io, repo, ["push", "origin", "--delete", branch]);
+  if (delRes.code === 0) return;
+  if (/remote ref does not exist/i.test(delRes.stderr)) return;
+  throw new LaneError("error", gitDetail(`git push origin --delete '${branch}'`, delRes));
+}
+
+/**
+ * Merge `branch` into the current branch of `worktree`.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {string} branch
+ * @param {{ squash?: boolean, noEdit?: boolean, ffOnly?: boolean }} [opts]
+ * @returns {Promise<void>}
+ */
+export async function mergeInWorktree(io, worktree, branch, opts = {}) {
+  /** @type {string[]} */
+  const args = ["merge"];
+  if (opts?.squash) args.push("--squash");
+  if (opts?.noEdit) args.push("--no-edit");
+  if (opts?.ffOnly) args.push("--ff-only");
+  args.push(branch);
+  const res = await runGit(io, worktree, args);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git merge '${branch}'`, res));
+  }
+}
+
+/**
+ * Abort an in-progress merge in `worktree`.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @returns {Promise<void>}
+ */
+export async function abortMerge(io, worktree) {
+  const res = await runGit(io, worktree, ["merge", "--abort"]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail("git merge --abort", res));
+  }
+}
+
+/**
+ * Rebase the current branch of `worktree` onto `base`.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {string} base
+ * @returns {Promise<void>}
+ */
+export async function rebaseOnto(io, worktree, base) {
+  const res = await runGit(io, worktree, ["rebase", base]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git rebase '${base}'`, res));
+  }
+}
+
+/**
+ * Switch the checked-out branch in `worktree`.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {string} branch
+ * @returns {Promise<void>}
+ */
+export async function switchBranch(io, worktree, branch) {
+  const res = await runGit(io, worktree, ["switch", branch]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git switch '${branch}'`, res));
+  }
+}
+
+/**
+ * Reset `worktree` hard to `ref`.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {string} ref
+ * @returns {Promise<void>}
+ */
+export async function resetHard(io, worktree, ref) {
+  const res = await runGit(io, worktree, ["reset", "--hard", ref]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git reset --hard '${ref}'`, res));
+  }
+}
+
+/**
+ * Create a stash in `worktree` and return its commit SHA, or `null` if nothing was stashed.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {{ includeUntracked?: boolean, message?: string }} [opts]
+ * @returns {Promise<string | null>}
+ */
+export async function stashPush(io, worktree, opts = {}) {
+  const beforeRes = await runGit(
+    io,
+    worktree,
+    ["rev-parse", "--verify", "--quiet", "refs/stash"],
+    { readOnly: true },
+  );
+  const before = beforeRes.code === 0 ? beforeRes.stdout.trim() : null;
+
+  /** @type {string[]} */
+  const args = ["stash", "push"];
+  if (opts?.includeUntracked) args.push("--include-untracked");
+  if (opts?.message) args.push("-m", opts.message);
+  const pushRes = await runGit(io, worktree, args);
+  if (pushRes.code !== 0) {
+    throw new LaneError("error", gitDetail("git stash push", pushRes));
+  }
+
+  const afterRes = await runGit(
+    io,
+    worktree,
+    ["rev-parse", "--verify", "--quiet", "refs/stash"],
+    { readOnly: true },
+  );
+  const after = afterRes.code === 0 ? afterRes.stdout.trim() : null;
+  if (!after || after === before) return null;
+  return after;
+}
+
+/**
+ * Apply a stash entry with `--index`.
+ *
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {string} ref
+ * @returns {Promise<void>}
+ */
+export async function stashApply(io, worktree, ref) {
+  const res = await runGit(io, worktree, ["stash", "apply", "--index", ref]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git stash apply --index '${ref}'`, res));
+  }
 }

@@ -1,0 +1,1531 @@
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+
+import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
+import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
+import {
+  buildWindowLayout,
+  createDriver,
+  decodeRef,
+  encodeRef,
+  formatRexRemotePath,
+  groupedSessionLabel,
+  REPORTED_AGENT_KINDS,
+  rexArgs,
+  selectProgramStatus,
+  translateKey,
+  wrapForNonPosixShell,
+} from "../plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs";
+import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
+
+const EXEC_START = "__LANE_EXEC_START__";
+const EXEC_END = "__LANE_EXEC_END__";
+
+/**
+ * @param {{ code?: number | null, stdout?: string, stderr?: string, timedOut?: boolean, spawnError?: string | null }} payload
+ * @param {{ wrapWidth?: number, banner?: string }} [opts]
+ * @returns {string}
+ */
+function frameExecOutput(payload, opts = {}) {
+  const encoded = Buffer.from(
+    JSON.stringify({
+      code: payload.code ?? 0,
+      signal: null,
+      stdout: Buffer.from(payload.stdout ?? "", "utf8").toString("base64"),
+      stderr: Buffer.from(payload.stderr ?? "", "utf8").toString("base64"),
+      timedOut: Boolean(payload.timedOut),
+      spawnError: payload.spawnError ?? null,
+    }),
+    "utf8",
+  ).toString("base64");
+
+  let body = encoded;
+  if (opts.wrapWidth && opts.wrapWidth > 0) {
+    const chunks = [];
+    for (let i = 0; i < encoded.length; i += opts.wrapWidth) {
+      chunks.push(encoded.slice(i, i + opts.wrapWidth));
+    }
+    body = chunks.join("\n");
+  }
+  const prefix = opts.banner ? `${opts.banner}\n` : "";
+  return `${prefix}${EXEC_START}${body}${EXEC_END}\n`;
+}
+
+/**
+ * @param {(args: string[], opts: any) => any} handler
+ */
+function createFakeTransport(handler) {
+  /** @type {Array<{ args: string[], opts: any }>} */
+  const calls = [];
+  /** @type {Array<{ args: string[], opts: any, emitLine: (line: string) => void, emitClose: (code?: number, stderr?: string) => void, killed: boolean }>} */
+  const streams = [];
+
+  const transport = {
+    async run(args, opts = {}) {
+      calls.push({ args: [...args], opts });
+      const res = await handler(args, opts);
+      return {
+        code: res?.code ?? 0,
+        stdout: res?.stdout ?? "",
+        stderr: res?.stderr ?? "",
+        timedOut: Boolean(res?.timedOut),
+        ...(res?.spawnError ? { spawnError: res.spawnError } : {}),
+      };
+    },
+    spawnStream(args, opts = {}) {
+      /** @type {Array<(line: string) => void>} */
+      const lineListeners = [];
+      /** @type {Array<(code: number, stderr: string) => void>} */
+      const closeListeners = [];
+      const record = {
+        args: [...args],
+        opts,
+        killed: false,
+        emitLine(line) {
+          for (const fn of [...lineListeners]) fn(line);
+        },
+        emitClose(code = 0, stderr = "") {
+          for (const fn of [...closeListeners]) fn(code, stderr);
+        },
+      };
+      streams.push(record);
+      return {
+        onLine(fn) {
+          lineListeners.push(fn);
+        },
+        onClose(fn) {
+          closeListeners.push(fn);
+        },
+        kill() {
+          record.killed = true;
+        },
+      };
+    },
+  };
+
+  return { transport, calls, streams };
+}
+
+/**
+ * @param {string[]} args
+ */
+function stripHostPrefix(args) {
+  let idx = 0;
+  if (args[idx] === "--autostart=false") idx += 1;
+  if (args[idx] === "-S") idx += 2;
+  return args.slice(idx);
+}
+
+describe("Rex driver pure helpers & contract shape", () => {
+  test("createDriver() and loadDriver('rex') satisfy assertDriver", async () => {
+    const direct = createDriver();
+    assertDriver(direct);
+    expect(direct.id).toBe("rex");
+
+    const loaded = await loadDriver("rex");
+    assertDriver(loaded);
+    expect(loaded.id).toBe("rex");
+  });
+
+  test("encodeRef and decodeRef roundtrip and reject malformed refs", () => {
+    const ref = {
+      v: 1,
+      kind: "window",
+      host: "linux-box",
+      sessionId: "session:aaa",
+      windowId: "window:bbb",
+      blockId: "block:ccc",
+    };
+    const encoded = encodeRef(ref);
+    expect(encoded.startsWith("rex:1:")).toBe(true);
+    expect(decodeRef(encoded)).toEqual(ref);
+
+    const localRef = {
+      v: 1,
+      kind: "session",
+      host: null,
+      sessionId: "session:111",
+      windowId: null,
+      blockId: null,
+    };
+    expect(decodeRef(encodeRef(localRef))).toEqual(localRef);
+
+    for (const bad of [
+      "",
+      null,
+      undefined,
+      123,
+      "tmux:1:abc",
+      "rex:1:",
+      "rex:1:!!!not-base64!!!",
+      `rex:1:${Buffer.from("not-json").toString("base64url")}`,
+      `rex:1:${Buffer.from(JSON.stringify({ v: 2, kind: "window", host: null, sessionId: "s", windowId: null, blockId: null })).toString("base64url")}`,
+      `rex:1:${Buffer.from(JSON.stringify({ v: 1, kind: "bad", host: null, sessionId: "s", windowId: null, blockId: null })).toString("base64url")}`,
+      `rex:1:${Buffer.from(JSON.stringify({ v: 1, kind: "pane", host: null, sessionId: "", windowId: null, blockId: "b" })).toString("base64url")}`,
+    ]) {
+      expect(() => decodeRef(bad)).toThrow(LaneError);
+    }
+  });
+
+  test("every session-accepting method rejects malformed session references with LaneError", async () => {
+    const { transport } = createFakeTransport(() => ({ code: 0, stdout: "{}" }));
+    const driver = createDriver({ transport, env: {} });
+    const bad = "not-a-rex-ref";
+
+    await expect(driver.send(bad, "hi", { submit: true, paste: false })).rejects.toThrow(LaneError);
+    await expect(driver.keys(bad, ["Enter"])).rejects.toThrow(LaneError);
+    await expect(driver.capture(bad, {})).rejects.toThrow(LaneError);
+    await expect(driver.status(bad)).rejects.toThrow(LaneError);
+    await expect(driver.watch(bad, () => {}, new AbortController().signal)).rejects.toThrow(LaneError);
+    await expect(driver.alive(bad)).rejects.toThrow(LaneError);
+    await expect(driver.rename(bad, "next")).rejects.toThrow(LaneError);
+    await expect(driver.focus(bad)).rejects.toThrow(LaneError);
+    await expect(driver.close(bad)).rejects.toThrow(LaneError);
+    await expect(driver.isCurrent(bad)).rejects.toThrow(LaneError);
+    await expect(driver.split(bad, { cwd: "/tmp", split: "horizontal" })).rejects.toThrow(LaneError);
+  });
+
+  test("rexArgs prepends --autostart=false and -S host for remote targets", () => {
+    expect(rexArgs(null, ["whoami", "--json"])).toEqual(["--autostart=false", "whoami", "--json"]);
+    expect(rexArgs("linux-box", ["whoami", "--json"])).toEqual([
+      "--autostart=false",
+      "-S",
+      "linux-box",
+      "whoami",
+      "--json",
+    ]);
+  });
+
+  test("translateKey converts tmux key names and stacked modifiers", () => {
+    const cases = [
+      ["Enter", "enter"],
+      ["Escape", "escape"],
+      ["Tab", "tab"],
+      ["BTab", "shift+tab"],
+      ["S-Tab", "shift+tab"],
+      ["Space", "space"],
+      ["BSpace", "backspace"],
+      ["DC", "delete"],
+      ["IC", "insert"],
+      ["Up", "up"],
+      ["Down", "down"],
+      ["Left", "left"],
+      ["Right", "right"],
+      ["Home", "home"],
+      ["End", "end"],
+      ["PPage", "pageup"],
+      ["NPage", "pagedown"],
+      ["F1", "f1"],
+      ["F12", "f12"],
+      ["C-c", "ctrl+c"],
+      ["C-d", "ctrl+d"],
+      ["C-C", "ctrl+c"],
+      ["M-x", "alt+x"],
+      ["C-S-a", "ctrl+shift+a"],
+      ["C-S-A", "ctrl+shift+a"],
+      ["M-Left", "alt+left"],
+      ["C-M-End", "ctrl+alt+end"],
+      ["q", "q"],
+    ];
+    for (const [tmuxKey, rexKey] of cases) {
+      expect(translateKey(tmuxKey)).toBe(rexKey);
+    }
+    expect(() => translateKey("")).toThrow(LaneError);
+  });
+
+  test("groupedSessionLabel implements source_tab naming and local collision suffix", () => {
+    expect(
+      groupedSessionLabel({ callerTabLabel: "", callerSessionLabel: "main", project: "alpha", isLocal: true }),
+    ).toBe("alpha");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "Window 89abcdef",
+        callerSessionLabel: "main",
+        project: "alpha",
+        isLocal: true,
+      }),
+    ).toBe("alpha");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "feature-tab",
+        callerSessionLabel: "main",
+        project: "alpha",
+        isLocal: true,
+      }),
+    ).toBe("feature-tab");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "alpha",
+        callerSessionLabel: "alpha",
+        project: "alpha",
+        isLocal: true,
+      }),
+    ).toBe("alpha (worktrees)");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "alpha",
+        callerSessionLabel: "alpha",
+        project: "alpha",
+        isLocal: false,
+      }),
+    ).toBe("alpha");
+  });
+
+  test("wrapForNonPosixShell leaves POSIX/Windows shells untouched and wraps non-POSIX Unix shells", () => {
+    const cmd = "FOO='bar' echo hi";
+    for (const posix of ["sh", "bash", "zsh", "-zsh", "/bin/bash", "dash", "ksh", "pwsh", "powershell", "cmd"]) {
+      expect(wrapForNonPosixShell(cmd, posix)).toBe(cmd);
+    }
+    expect(wrapForNonPosixShell(cmd, null)).toBe(cmd);
+
+    expect(wrapForNonPosixShell(cmd, "fish")).toBe("sh -c 'FOO=\\'bar\\' echo hi'");
+    expect(wrapForNonPosixShell("echo a\\b 'c'", "fish")).toBe("sh -c 'echo a\\\\b \\'c\\''");
+    expect(wrapForNonPosixShell(cmd, "/usr/bin/csh")).toBe("sh -c 'FOO='\\''bar'\\'' echo hi'");
+    expect(wrapForNonPosixShell(cmd, "tcsh")).toBe("sh -c 'FOO='\\''bar'\\'' echo hi'");
+    expect(wrapForNonPosixShell('echo "hi"', "nu")).toBe('sh -c "echo \\"hi\\""');
+  });
+
+  test("formatRexRemotePath formats POSIX, relative, and Windows drive paths", () => {
+    expect(formatRexRemotePath("/var/tmp/file.txt")).toBe(":/var/tmp/file.txt");
+    expect(formatRexRemotePath("rel/file.txt")).toBe(":rel/file.txt");
+    expect(formatRexRemotePath("C:\\Users\\demo\\file.txt")).toBe(":/C:/Users/demo/file.txt");
+    expect(formatRexRemotePath("D:/work/file.txt")).toBe(":/D:/work/file.txt");
+  });
+
+  test("selectProgramStatus enforces foreground ownership, urgency order, and tie-breaking", () => {
+    const fg = { pid: 42, name: "claude" };
+    const records = [
+      { state: "blocked", updated_at: "2026-01-01T00:00:10Z", owner: { pid: 99, name: "subagent" } },
+      { state: "done", updated_at: "2026-01-01T00:00:05Z", owner: { pid: 42, name: "claude" } },
+      { state: "working", updated_at: "2026-01-01T00:00:02Z", owner: { pid: 42, name: "claude" } },
+      { state: "error", updated_at: "2026-01-01T00:00:08Z", owner: { pid: 42, name: "claude" } },
+    ];
+    expect(selectProgramStatus(records, fg)?.state).toBe("working");
+
+    const blockedAndWorking = [
+      { state: "working", updated_at: "2026-01-01T00:00:09Z", owner: { pid: 42, name: "claude" } },
+      { state: "blocked", updated_at: "2026-01-01T00:00:01Z", owner: { pid: 42, name: "claude" } },
+    ];
+    expect(selectProgramStatus(blockedAndWorking, fg)?.state).toBe("blocked");
+
+    const tied = [
+      { state: "working", updated_at: "2026-01-01T00:00:01Z", owner: { pid: 42, name: "claude" } },
+      { state: "working", updated_at: "2026-01-01T00:00:07Z", owner: { pid: 42, name: "claude" } },
+    ];
+    expect(selectProgramStatus(tied, fg)?.updatedAt).toBe("2026-01-01T00:00:07Z");
+
+    const wrongOwnerOnly = [
+      { state: "working", updated_at: "2026-01-01T00:00:01Z", owner: { pid: 999, name: "other" } },
+    ];
+    expect(selectProgramStatus(wrongOwnerOnly, fg)).toBeNull();
+  });
+
+  test("buildWindowLayout builds nested splits with target, percentage, skipped panes, and API rev env rules", () => {
+    const { layout, layoutOrder } = buildWindowLayout(
+      [
+        { name: "main", run: "echo 0" },
+        { name: "right", run: "echo 1", split: "horizontal", percentage: 30 },
+        { name: "skipped-no-split", run: "echo skip" },
+        { name: "bottom-left", argv: ["/usr/bin/node", "-e", "1"], split: "vertical", target: 0, percentage: 25, env: { P: "1" } },
+      ],
+      { cwd: "/work", env: { BASE: "x" }, apiRevision: 31 },
+    );
+
+    expect(layoutOrder).toEqual([0, 3, 1]);
+    expect(layout).toEqual({
+      split: {
+        direction: "horizontal",
+        ratio: 0.7,
+        before: {
+          split: {
+            direction: "vertical",
+            ratio: 0.75,
+            before: {
+              block: {
+                flavor: "com.superlogical.terminal.shell",
+                label: "main",
+                options: {
+                  cwd: "/work",
+                  env: { BASE: "x" },
+                  exit: { on_completion: false },
+                },
+              },
+            },
+            after: {
+              block: {
+                flavor: "com.superlogical.terminal.shell",
+                label: "bottom-left",
+                options: {
+                  cwd: "/work",
+                  shell: "none",
+                  login: false,
+                  command: ["/usr/bin/node", "-e", "1"],
+                  env: { BASE: "x", P: "1" },
+                  exit: { on_completion: true },
+                },
+              },
+            },
+          },
+        },
+        after: {
+          block: {
+            flavor: "com.superlogical.terminal.shell",
+            label: "right",
+            options: {
+              cwd: "/work",
+              env: { BASE: "x" },
+              exit: { on_completion: false },
+            },
+          },
+        },
+      },
+    });
+
+    const legacy = buildWindowLayout(
+      [{ argv: ["node", "-v"], env: { FOO: "bar" } }],
+      { cwd: "/work", apiRevision: 24 },
+    );
+    expect(legacy.layout).toEqual({
+      block: {
+        flavor: "com.superlogical.terminal.shell",
+        options: {
+          cwd: "/work",
+          command: ["env", "FOO=bar", "node", "-v"],
+          exit: { on_completion: true },
+        },
+      },
+    });
+  });
+
+  test("reportsState returns true only for confirmed native OSC 7501 CLIs", () => {
+    const driver = createDriver();
+    for (const kind of ["claude", "agy", "codex", "pi"]) {
+      expect(REPORTED_AGENT_KINDS.has(kind)).toBe(true);
+      expect(driver.reportsState(kind)).toBe(true);
+    }
+    for (const kind of ["gemini", "grok", "muse", "opencode", "copilot", "omp", "unknown", ""]) {
+      expect(driver.reportsState(kind)).toBe(false);
+    }
+  });
+});
+
+describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)", () => {
+  for (const host of [null, "linux-box"]) {
+    const label = host === null ? "local (host=null)" : `remote (host=${host})`;
+    const expectPrefix = (args) => {
+      if (host === null) {
+        expect(args[0]).toBe("--autostart=false");
+        expect(args[1]).not.toBe("-S");
+      } else {
+        expect(args.slice(0, 3)).toEqual(["--autostart=false", "-S", host]);
+      }
+    };
+
+    test(`${label}: available, epoch (whoami + fallback + unreachable)`, async () => {
+      let mode = "ok";
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "whoami") {
+          if (mode === "ok") {
+            return { stdout: JSON.stringify({ instance_id: "inst-42", api_revision: 31 }) };
+          }
+          if (mode === "no-id") {
+            return { stdout: JSON.stringify({ api_revision: 31 }) };
+          }
+          return { code: 4, stderr: "connecting to Rex server: no such host" };
+        }
+        if (sub[0] === "api" && sub[2] === "server.status") {
+          return { stdout: JSON.stringify({ boot_id: "boot-99" }) };
+        }
+        return { code: 1, stderr: "unexpected" };
+      });
+
+      const driver = createDriver({ transport, env: {} });
+      expect(await driver.available(host)).toBe(true);
+      expect(await driver.epoch(host)).toBe("inst-42");
+
+      mode = "no-id";
+      expect(await driver.epoch(host)).toBe("boot-99");
+
+      mode = "down";
+      expect(await driver.available(host)).toBe(false);
+      await expect(driver.epoch(host)).rejects.toThrow(LaneError);
+
+      for (const call of calls) expectPrefix(call.args);
+      expect(stripHostPrefix(calls[0].args)).toEqual(["whoami", "--json"]);
+      expect(stripHostPrefix(calls[3].args)).toEqual(["api", "call", "server.status", "{}"]);
+    });
+
+    test(`${label}: exec separates stdout/stderr, handles timeout & spawnError, always closes block`, async () => {
+      let execMode = "ok";
+      let closedBlock = false;
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "ls") {
+          return { stdout: JSON.stringify([{ session_id: "session:s1", label: "main" }]) };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_block") {
+          return { stdout: JSON.stringify({ block_id: "block:exec1" }) };
+        }
+        if (sub[0] === "wait") {
+          return { stdout: JSON.stringify({ exit_code: 0 }) };
+        }
+        if (sub[0] === "capture") {
+          if (execMode === "ok") {
+            return {
+              stdout: frameExecOutput(
+                { code: 7, stdout: "hello\nworld", stderr: "err-text" },
+                { wrapWidth: 20, banner: "Last login: Mon Jan 1" },
+              ),
+            };
+          }
+          if (execMode === "timeout") {
+            return {
+              stdout: frameExecOutput({ code: null, stdout: "partial", stderr: "", timedOut: true }),
+            };
+          }
+          return {
+            stdout: frameExecOutput({ code: null, spawnError: "spawn nonexistent ENOENT" }),
+          };
+        }
+        if (sub[0] === "block" && sub[1] === "close") {
+          closedBlock = true;
+          return { stdout: "" };
+        }
+        return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+      });
+
+      const driver = createDriver({ transport, env: {}, execNodeBin: host === null ? "/usr/local/bin/node" : undefined });
+      const res = await driver.exec(host, ["git", "status"], { cwd: "/repo", env: { A: "1" }, timeoutMs: 5000 });
+      expect(res).toEqual({ code: 7, stdout: "hello\nworld", stderr: "err-text" });
+      expect(closedBlock).toBe(true);
+
+      const newBlockCall = calls.find((c) => stripHostPrefix(c.args)[4] === "session.new_block");
+      expect(newBlockCall).toBeDefined();
+      const createPayload = JSON.parse(stripHostPrefix(newBlockCall.args)[5]);
+      expect(createPayload.flavor).toBe("com.superlogical.terminal.shell");
+      expect(createPayload.options.exit).toEqual({ on_completion: false });
+      if (host === null) {
+        expect(createPayload.options.shell).toBe("none");
+        expect(createPayload.options.login).toBe(false);
+        expect(createPayload.options.command[0]).toBe("/usr/local/bin/node");
+      } else {
+        expect(createPayload.options.shell).toBeUndefined();
+        expect(createPayload.options.command[0]).toBe("node");
+      }
+
+      execMode = "timeout";
+      const timed = await driver.exec(host, ["sleep", "60"], { timeoutMs: 100 });
+      expect(Number.isInteger(timed.code)).toBe(true);
+      expect(timed.code).not.toBe(0);
+      expect(timed.code).not.toBe(124);
+      expect(timed.stdout).toBe("partial");
+
+      execMode = "spawn-error";
+      closedBlock = false;
+      await expect(driver.exec(host, ["nonexistent"], {})).rejects.toThrow(LaneError);
+      expect(closedBlock).toBe(true);
+
+      await expect(driver.exec(host, [], {})).rejects.toThrow(LaneError);
+      await expect(driver.exec(host, ["bad\0arg"], {})).rejects.toThrow(LaneError);
+      for (const call of calls) expectPrefix(call.args);
+    });
+
+    test(`${label}: put copies via rex cp and creates missing parent directory on retry`, async () => {
+      let cpAttempts = 0;
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "cp") {
+          cpAttempts += 1;
+          if (cpAttempts === 1) {
+            return { code: 1, stderr: "open /missing/dir/file.txt: no such file or directory" };
+          }
+          return { code: 0, stdout: "" };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_block") {
+          return { stdout: JSON.stringify({ block_id: "block:mk" }) };
+        }
+        if (sub[0] === "wait") return { stdout: JSON.stringify({ exit_code: 0 }) };
+        if (sub[0] === "capture") return { stdout: frameExecOutput({ code: 0 }) };
+        if (sub[0] === "block" && sub[1] === "close") return { code: 0 };
+        return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+      });
+
+      const driver = createDriver({ transport, env: {}, defaultSession: "session:s1" });
+      await driver.put(host, "/local/src.txt", host === null ? "/missing/dir/file.txt" : "C:\\missing\\dir\\file.txt");
+      expect(cpAttempts).toBe(2);
+
+      const cpCalls = calls.filter((c) => stripHostPrefix(c.args)[0] === "cp");
+      expect(cpCalls.length).toBe(2);
+      expect(stripHostPrefix(cpCalls[0].args)).toEqual([
+        "cp",
+        "-s",
+        "session:s1",
+        "/local/src.txt",
+        host === null ? ":/missing/dir/file.txt" : ":/C:/missing/dir/file.txt",
+      ]);
+      for (const call of calls) expectPrefix(call.args);
+    });
+
+    test(`${label}: send (type & paste), keys, capture (full & lines), rename, focus, alive, close`, async () => {
+      const ref = encodeRef({
+        v: 1,
+        kind: "window",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:w1",
+        blockId: "block:b1",
+      });
+      const sessRef = encodeRef({
+        v: 1,
+        kind: "session",
+        host,
+        sessionId: "session:s2",
+        windowId: "window:w2",
+        blockId: "block:b2",
+      });
+      const paneRef = encodeRef({
+        v: 1,
+        kind: "pane",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:w1",
+        blockId: "block:b3",
+      });
+
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "capture") {
+          return { stdout: "line1\nline2\nline3\n" };
+        }
+        if (sub[0] === "block" && sub[1] === "inspect") {
+          if (sub[4] === "block:b3") return { code: 3, stderr: "block target not found" };
+          return { stdout: JSON.stringify({ block_id: sub[4] }) };
+        }
+        if (sub[0] === "do") {
+          return { code: 1, stderr: "no client attached" };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({ transport, env: {} });
+
+      await driver.send(ref, "hello", { submit: true, paste: false });
+      await driver.send(ref, "a\nb", { submit: true, paste: true });
+      await driver.keys(ref, ["C-c", "BTab", "Enter"]);
+      expect(await driver.capture(ref, {})).toBe("line1\nline2\nline3\n");
+      expect(await driver.capture(ref, { lines: 2 })).toBe("line2\nline3");
+      expect(await driver.capture(ref, { lines: 0 })).toBe("");
+      expect(await driver.alive(ref)).toBe(true);
+      expect(await driver.alive(paneRef)).toBe(false);
+      await driver.rename(ref, "renamed-win");
+      await driver.rename(sessRef, "renamed-sess");
+      await driver.focus(ref);
+      await driver.focus(sessRef);
+      await driver.close(paneRef);
+      await driver.close(ref);
+      await driver.close(sessRef);
+
+      const stripped = calls.map((c) => stripHostPrefix(c.args));
+      expect(stripped).toContainEqual(["send", "-s", "session:s1", "-b", "block:b1", "--", "hello"]);
+      expect(stripped).toContainEqual(["send-key", "-s", "session:s1", "-b", "block:b1", "enter"]);
+      expect(stripped).toContainEqual([
+        "api",
+        "call",
+        "-s",
+        "session:s1",
+        "block.event",
+        JSON.stringify({ block_id: "block:b1", event: { type: "paste", payload: { text: "a\nb" } } }),
+      ]);
+      expect(stripped).toContainEqual(["send-key", "-s", "session:s1", "-b", "block:b1", "ctrl+c", "shift+tab", "enter"]);
+      expect(stripped).toContainEqual(["capture", "-s", "session:s1", "-b", "block:b1", "--trim", "--unwrap"]);
+      expect(stripped).toContainEqual(["block", "inspect", "-s", "session:s1", "block:b1", "--json"]);
+      expect(stripped).toContainEqual(["window", "rename", "-s", "session:s1", "window:w1", "renamed-win"]);
+      expect(stripped).toContainEqual(["session", "rename", "session:s2", "renamed-sess"]);
+      expect(stripped).toContainEqual(["block", "focus", "-s", "session:s1", "block:b1"]);
+      expect(stripped).toContainEqual(["block", "focus", "-s", "session:s2", "block:b2"]);
+      expect(stripped).toContainEqual(["block", "close", "-s", "session:s1", "block:b3"]);
+      expect(stripped).toContainEqual(["window", "close", "-s", "session:s1", "window:w1"]);
+      expect(stripped).toContainEqual(["kill", "session:s2"]);
+      for (const call of calls) expectPrefix(call.args);
+    });
+
+    test(`${label}: open (window + session + focus:false vs true + zoom + split + find + adopt)`, async () => {
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "whoami") {
+          return { stdout: JSON.stringify({ api_revision: 31, session_id: "session:caller", window_id: "window:caller" }) };
+        }
+        if (sub[0] === "ls") {
+          return {
+            stdout: JSON.stringify([
+              { session_id: "session:s1", label: "main-sess" },
+              { session_id: "session:s2", label: "other-sess" },
+            ]),
+          };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_window") {
+          return { stdout: JSON.stringify({ window_id: "window:wnew", block_ids: ["block:p0", "block:p1"] }) };
+        }
+        if (sub[0] === "api" && sub[2] === "session.create") {
+          return {
+            stdout: JSON.stringify({
+              session_id: "session:snew",
+              initial_windows: [
+                { window_id: "window:sw0", block_ids: ["block:sw0p0"] },
+                { window_id: "window:sw1", block_ids: ["block:sw1p0"] },
+              ],
+            }),
+          };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_split") {
+          return { stdout: JSON.stringify({ anchor_id: "block:p1", block_ids: ["block:psplit"], split_ids: ["split:1"] }) };
+        }
+        if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+          return { stdout: JSON.stringify({ foreground: { pid: 10, name: "fish" }, child: { pid: 10, name: "fish" } }) };
+        }
+        if (sub[0] === "session" && sub[1] === "inspect") {
+          if (sub[2] === "session:s1") {
+            return {
+              stdout: JSON.stringify({
+                session_id: "session:s1",
+                label: "main-sess",
+                active_window_id: "window:wnew",
+                windows: [
+                  {
+                    window_id: "window:wnew",
+                    label: "exact-win",
+                    focused_block_id: "block:p1",
+                    layers: [{ blocks: [{ block_id: "block:p0" }, { block_id: "block:p1" }] }],
+                  },
+                ],
+              }),
+            };
+          }
+          return { stdout: JSON.stringify({ session_id: sub[2], windows: [] }) };
+        }
+        if (sub[0] === "api" && sub[2] === "target.resolve") {
+          const req = JSON.parse(sub[3]);
+          const q = req.queries[0];
+          if (req.scope.session === "session:s1" && q === "block:p1") {
+            return {
+              stdout: JSON.stringify({
+                results: [{ status: "resolved", target: { kind: "block", block_id: "block:p1", window_id: "window:wnew" } }],
+              }),
+            };
+          }
+          if (req.scope.session === "session:s1" && q === "window:wnew") {
+            return {
+              stdout: JSON.stringify({
+                results: [{ status: "resolved", target: { kind: "window", window_id: "window:wnew" } }],
+              }),
+            };
+          }
+          return { stdout: JSON.stringify({ results: [{ status: "not_found" }] }) };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({ transport, env: {}, defaultSession: "session:s1" });
+
+      const winRef = await driver.open(host, {
+        name: "exact-win",
+        cwd: "/work",
+        mode: "window",
+        focus: false,
+        windows: [
+          {
+            panes: [
+              { run: "echo zero" },
+              { run: "echo agent", agent: true, split: "horizontal", zoom: true },
+            ],
+          },
+        ],
+      });
+      expect(decodeRef(winRef)).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:wnew",
+        blockId: "block:p1",
+      });
+      const focusCallsAfterBgOpen = calls.filter((c) => {
+        const sub = stripHostPrefix(c.args);
+        return (sub[0] === "block" || sub[0] === "window") && sub[1] === "focus";
+      });
+      expect(focusCallsAfterBgOpen).toEqual([]);
+      expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+        "send",
+        "-s",
+        "session:s1",
+        "-b",
+        "block:p1",
+        "--",
+        "sh -c 'echo agent'",
+      ]);
+      expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+        "block",
+        "zoom",
+        "-s",
+        "session:s1",
+        "-b",
+        "block:p1",
+        "--on",
+      ]);
+
+      const sessRef = await driver.open(host, {
+        name: "multi-sess",
+        cwd: "/work",
+        mode: "session",
+        focus: true,
+        windows: [
+          { name: "shell", panes: [{ argv: ["/bin/sh"] }] },
+          { name: "agent", panes: [{ argv: ["/bin/sh"], agent: true, focus: true }] },
+        ],
+      });
+      expect(decodeRef(sessRef)).toEqual({
+        v: 1,
+        kind: "session",
+        host,
+        sessionId: "session:snew",
+        windowId: "window:sw1",
+        blockId: "block:sw1p0",
+      });
+      expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+        "block",
+        "focus",
+        "-s",
+        "session:snew",
+        "block:sw1p0",
+      ]);
+      expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+        "do",
+        "session.select",
+        "--args",
+        JSON.stringify({ session_id: "session:snew" }),
+      ]);
+
+      const splitRef = await driver.split(winRef, {
+        cwd: "/work",
+        split: "vertical",
+        percentage: 40,
+        argv: ["/usr/bin/node", "-v"],
+      });
+      expect(decodeRef(splitRef)).toEqual({
+        v: 1,
+        kind: "pane",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:wnew",
+        blockId: "block:psplit",
+      });
+
+      expect(await driver.find(host, "exact")).toBeNull();
+      expect(await driver.find(host, "EXACT-WIN")).toBeNull();
+      expect(decodeRef(await driver.find(host, "exact-win"))).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:wnew",
+        blockId: "block:p1",
+      });
+      expect(decodeRef(await driver.find(host, "main-sess"))).toEqual({
+        v: 1,
+        kind: "session",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:wnew",
+        blockId: "block:p1",
+      });
+
+      expect(decodeRef(await driver.adopt(host, "session:s1"))).toEqual({
+        v: 1,
+        kind: "session",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:wnew",
+        blockId: "block:p1",
+      });
+      expect(decodeRef(await driver.adopt(host, "block:p1"))).toEqual({
+        v: 1,
+        kind: "pane",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:wnew",
+        blockId: "block:p1",
+      });
+      expect(decodeRef(await driver.adopt(host, "window:wnew"))).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        sessionId: "session:s1",
+        windowId: "window:wnew",
+        blockId: "block:p1",
+      });
+      expect(await driver.adopt(host, "block:missing")).toBeNull();
+
+      for (const call of calls) expectPrefix(call.args);
+    });
+  }
+
+  test("open supports after:'current' and group:{project} (reuse and create)", async () => {
+    let existingGroup = false;
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") {
+        return {
+          stdout: JSON.stringify({
+            api_revision: 31,
+            session_id: "session:caller",
+            window_id: "window:caller",
+            block_id: "block:caller",
+          }),
+        };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect") {
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:caller",
+            label: "demo",
+            windows: [{ window_id: "window:caller", label: "demo" }],
+          }),
+        };
+      }
+      if (sub[0] === "ls") {
+        return {
+          stdout: JSON.stringify(
+            existingGroup
+              ? [{ session_id: "session:grp", label: "demo (worktrees)" }]
+              : [{ session_id: "session:caller", label: "demo" }],
+          ),
+        };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:grp-new",
+            initial_windows: [{ window_id: "window:gw", block_ids: ["block:gb"] }],
+          }),
+        };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: "window:w2", block_ids: ["block:b2"] }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: { REX_BLOCK: "block:caller" } });
+
+    const groupedCreated = await driver.open(null, {
+      name: "lane-1",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      group: { project: "demo" },
+      windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+    });
+    expect(decodeRef(groupedCreated).sessionId).toBe("session:grp-new");
+    const createCall = calls.find((c) => stripHostPrefix(c.args)[2] === "session.create");
+    expect(JSON.parse(stripHostPrefix(createCall.args)[3]).label).toBe("demo (worktrees)");
+
+    existingGroup = true;
+    const groupedReused = await driver.open(null, {
+      name: "lane-2",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      group: { project: "demo" },
+      windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+    });
+    expect(decodeRef(groupedReused).sessionId).toBe("session:grp");
+
+    await driver.open(null, {
+      name: "lane-3",
+      cwd: "/work",
+      mode: "window",
+      after: "current",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+    });
+    expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+      "window",
+      "move",
+      "-s",
+      "session:caller",
+      "window:w2",
+      "--after",
+      "window:caller",
+    ]);
+  });
+
+  test("status preserves changedAt across repeat reads, advances activeAt, truncates to whole seconds, and handles null/unreachable", async () => {
+    let clockMs = Date.parse("2026-06-01T12:00:05.789Z");
+    let phase = "working-1";
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] !== "block" || sub[1] !== "call") return { code: 0, stdout: "{}" };
+      const method = sub[6];
+      if (phase === "unreachable") {
+        return { code: 4, stderr: "connecting to Rex server: no such host" };
+      }
+      if (phase === "gone") {
+        return { code: 3, stderr: "block target not found" };
+      }
+      if (method === "com.superlogical.terminal.title") {
+        return { stdout: JSON.stringify({ title: "Agent Pane" }) };
+      }
+      if (method === "com.superlogical.terminal.process") {
+        if (phase === "shell") {
+          return { stdout: JSON.stringify({ foreground: { pid: 10, name: "zsh" }, child: { pid: 10, name: "zsh" } }) };
+        }
+        if (phase === "exited") {
+          return { stdout: JSON.stringify({ foreground: null, last_exit: { exit_code: 0 } }) };
+        }
+        return { stdout: JSON.stringify({ foreground: { pid: 42, name: "claude" }, child: { pid: 10, name: "zsh" } }) };
+      }
+      if (method === "com.superlogical.terminal.program_status") {
+        if (phase === "working-1") {
+          return {
+            stdout: JSON.stringify({
+              records: [
+                { state: "working", updated_at: "2026-06-01T12:00:05.456Z", owner: { pid: 42, name: "claude" } },
+                { state: "blocked", updated_at: "2026-06-01T12:00:05.900Z", owner: { pid: 99, name: "sub" } },
+              ],
+            }),
+          };
+        }
+        if (phase === "working-2") {
+          return {
+            stdout: JSON.stringify({
+              records: [{ state: "working", updated_at: "2026-06-01T12:00:12.999Z", owner: { pid: 42, name: "claude" } }],
+            }),
+          };
+        }
+        if (phase === "done") {
+          return {
+            stdout: JSON.stringify({
+              records: [{ state: "done", updated_at: "2026-06-01T12:00:20.321Z", owner: { pid: 42, name: "claude" } }],
+            }),
+          };
+        }
+        return { stdout: JSON.stringify({ records: [] }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {}, now: () => new Date(clockMs) });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    const obs1 = await driver.status(ref);
+    expect(obs1).toEqual({
+      state: "working",
+      changedAt: "2026-06-01T12:00:05.000Z",
+      activeAt: "2026-06-01T12:00:05.000Z",
+      now: "2026-06-01T12:00:05.000Z",
+      title: "Agent Pane",
+      app: "claude",
+    });
+
+    phase = "working-2";
+    clockMs = Date.parse("2026-06-01T12:00:10.000Z");
+    const obs2 = await driver.status(ref);
+    expect(obs2?.state).toBe("working");
+    expect(obs2?.changedAt).toBe("2026-06-01T12:00:05.000Z");
+    expect(obs2?.activeAt).toBe("2026-06-01T12:00:12.000Z");
+    expect(obs2?.now).toBe("2026-06-01T12:00:12.000Z");
+
+    phase = "done";
+    clockMs = Date.parse("2026-06-01T12:00:25.100Z");
+    const obs3 = await driver.status(ref);
+    expect(obs3?.state).toBe("done");
+    expect(obs3?.changedAt).toBe("2026-06-01T12:00:20.000Z");
+    expect(obs3?.activeAt).toBe("2026-06-01T12:00:20.000Z");
+
+    phase = "unreported";
+    const obs4 = await driver.status(ref);
+    expect(obs4).toEqual({
+      state: "unknown",
+      changedAt: null,
+      activeAt: null,
+      now: "2026-06-01T12:00:25.000Z",
+      title: "Agent Pane",
+      app: "claude",
+    });
+
+    phase = "shell";
+    expect(await driver.status(ref)).toBeNull();
+    phase = "exited";
+    expect(await driver.status(ref)).toBeNull();
+    phase = "gone";
+    expect(await driver.status(ref)).toBeNull();
+
+    phase = "unreachable";
+    await expect(driver.status(ref)).rejects.toThrow(LaneError);
+  });
+
+  test("watch streams events, emits observations, emits null once on close, and kills stream on abort", async () => {
+    let state = "unknown";
+    const { transport, streams } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method === "com.superlogical.terminal.process") {
+          if (state === "gone") return { code: 3, stderr: "block target not found" };
+          return { stdout: JSON.stringify({ foreground: { pid: 50, name: "claude" } }) };
+        }
+        if (method === "com.superlogical.terminal.program_status") {
+          if (state === "working") {
+            return {
+              stdout: JSON.stringify({
+                records: [{ state: "working", updated_at: "2026-06-01T12:00:01Z", owner: { pid: 50, name: "claude" } }],
+              }),
+            };
+          }
+          return { stdout: JSON.stringify({ records: [] }) };
+        }
+        return { stdout: JSON.stringify({ title: "" }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: "linux-box",
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    const seen = [];
+    const ac = new AbortController();
+    const watchPromise = driver.watch(ref, (obs) => seen.push(obs), ac.signal);
+
+    expect(streams.length).toBe(1);
+    expect(streams[0].args).toEqual(["--autostart=false", "-S", "linux-box", "events", "-s", "session:s1", "--json"]);
+
+    state = "working";
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: {
+          session_id: "session:s1",
+          event: {
+            type: "block_event",
+            payload: { block_id: "block:b1", name: "program_status_changed", payload: {} },
+          },
+        },
+      }),
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seen.some((o) => o?.state === "working")).toBe(true);
+
+    state = "gone";
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: { session_id: "session:s1", event: { type: "block_closed", payload: { block_id: "block:b1" } } },
+      }),
+    );
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: { session_id: "session:s1", event: { type: "window_closed", payload: { window_id: "window:w1" } } },
+      }),
+    );
+    await watchPromise;
+    expect(seen.at(-1)).toBeNull();
+    expect(seen.filter((o) => o === null).length).toBe(1);
+    expect(streams[0].killed).toBe(true);
+
+    state = "working";
+    const seen2 = [];
+    const ac2 = new AbortController();
+    const p2 = driver.watch(ref, (obs) => seen2.push(obs), ac2.signal);
+    ac2.abort();
+    await p2;
+    expect(streams[1].killed).toBe(true);
+    expect(seen2).toEqual([]);
+  });
+
+  test("isCurrent checks remote host, REX_BLOCK presence, and session/window/pane scope", async () => {
+    const { transport, calls } = createFakeTransport(() => ({
+      stdout: JSON.stringify({
+        session_id: "session:me",
+        window_id: "window:me",
+        block_id: "block:me",
+      }),
+    }));
+
+    const remoteRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: "linux-box",
+      sessionId: "session:me",
+      windowId: "window:me",
+      blockId: "block:me",
+    });
+    const localSessRef = encodeRef({
+      v: 1,
+      kind: "session",
+      host: null,
+      sessionId: "session:me",
+      windowId: "window:other",
+      blockId: "block:other",
+    });
+    const localWinRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:me",
+      windowId: "window:me",
+      blockId: "block:other",
+    });
+    const localOtherWinRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:me",
+      windowId: "window:other",
+      blockId: "block:other",
+    });
+    const localPaneRef = encodeRef({
+      v: 1,
+      kind: "pane",
+      host: null,
+      sessionId: "session:me",
+      windowId: "window:me",
+      blockId: "block:me",
+    });
+    const localOtherPaneRef = encodeRef({
+      v: 1,
+      kind: "pane",
+      host: null,
+      sessionId: "session:me",
+      windowId: "window:me",
+      blockId: "block:other",
+    });
+
+    const outsideDriver = createDriver({ transport, env: {} });
+    expect(await outsideDriver.isCurrent(remoteRef)).toBe(false);
+    expect(await outsideDriver.isCurrent(localPaneRef)).toBe(false);
+    expect(calls.length).toBe(0);
+
+    const insideDriver = createDriver({ transport, env: { REX_BLOCK: "block:me" } });
+    expect(await insideDriver.isCurrent(remoteRef)).toBe(false);
+    expect(await insideDriver.isCurrent(localSessRef)).toBe(true);
+    expect(await insideDriver.isCurrent(localWinRef)).toBe(true);
+    expect(await insideDriver.isCurrent(localOtherWinRef)).toBe(false);
+    expect(await insideDriver.isCurrent(localPaneRef)).toBe(true);
+    expect(await insideDriver.isCurrent(localOtherPaneRef)).toBe(false);
+  });
+
+  test("block method calls fall back from qualified to short names and cache per host", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method.startsWith("com.superlogical.terminal.")) {
+          return { code: 1, stderr: `Error: block b1 has no method "${method}"` };
+        }
+        if (method === "program_status") {
+          return {
+            stdout: JSON.stringify({
+              records: [{ state: "working", updated_at: "2026-06-01T12:00:05Z", owner: { pid: 42, name: "claude" } }],
+            }),
+          };
+        }
+        if (method === "process") {
+          return { stdout: JSON.stringify({ foreground: { pid: 42, name: "claude" } }) };
+        }
+        if (method === "title") {
+          return { stdout: JSON.stringify({ title: "Short Method Title" }) };
+        }
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    const obs1 = await driver.status(ref);
+    expect(obs1?.state).toBe("working");
+    expect(obs1?.title).toBe("Short Method Title");
+
+    const countAfterFirst = calls.length;
+    const obs2 = await driver.status(ref);
+    expect(obs2?.state).toBe("working");
+    expect(calls.length - countAfterFirst).toBe(3);
+    expect(calls.slice(countAfterFirst).map((c) => stripHostPrefix(c.args)[6])).toEqual([
+      "program_status",
+      "process",
+      "title",
+    ]);
+  });
+
+  test("available returns false cleanly when REX_BIN_DIR points to a missing binary", async () => {
+    const driver = createDriver({ env: { REX_BIN_DIR: "/nonexistent-rex-bin-dir-61" } });
+    expect(await driver.available(null)).toBe(false);
+  });
+
+  test("find and adopt resolve label-form defaultSession to canonical session IDs", async () => {
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        return { stdout: JSON.stringify([{ session_id: "session:canon", label: "my-default" }]) };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect" && sub[2] === "session:canon") {
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:canon",
+            windows: [{ window_id: "window:w1", label: "lane-win", focused_block_id: "block:b1" }],
+          }),
+        };
+      }
+      if (sub[0] === "api" && sub[2] === "target.resolve") {
+        const req = JSON.parse(sub[3]);
+        if (req.scope.session === "session:canon" && req.queries[0] === "block:b1") {
+          return {
+            stdout: JSON.stringify({
+              results: [{ status: "resolved", target: { kind: "block", block_id: "block:b1", window_id: "window:w1" } }],
+            }),
+          };
+        }
+        return { stdout: JSON.stringify({ results: [{ status: "not_found" }] }) };
+      }
+      return { code: 3, stderr: "not found" };
+    });
+
+    const driver = createDriver({ transport, env: {}, defaultSession: "my-default" });
+    const found = await driver.find(null, "lane-win");
+    expect(decodeRef(found).sessionId).toBe("session:canon");
+    const adopted = await driver.adopt(null, "block:b1");
+    expect(decodeRef(adopted).sessionId).toBe("session:canon");
+  });
+
+  test("alive and close throw LaneError on unreachable host instead of treating connection errors as not-found", async () => {
+    const { transport } = createFakeTransport(() => ({
+      code: 4,
+      stderr: "connecting to Rex server: no such host",
+    }));
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: "linux-box",
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    await expect(driver.alive(ref)).rejects.toThrow(LaneError);
+    await expect(driver.close(ref)).rejects.toThrow(LaneError);
+  });
+
+  test("exec creates and kills a temporary session when host has zero sessions", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") return { stdout: "[]" };
+      if (sub[0] === "api" && sub[2] === "session.create") return { stdout: JSON.stringify({ session_id: "session:tmp" }) };
+      if (sub[0] === "api" && sub[4] === "session.new_block") return { stdout: JSON.stringify({ block_id: "block:tmp" }) };
+      if (sub[0] === "wait") return { stdout: JSON.stringify({ exit_code: 0 }) };
+      if (sub[0] === "capture") return { stdout: frameExecOutput({ code: 0, stdout: "ok" }) };
+      return { code: 0, stdout: "" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const res = await driver.exec(null, ["echo", "ok"], {});
+    expect(res).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped).toContainEqual(["api", "call", "session.create", "{}"]);
+    expect(stripped).toContainEqual(["block", "close", "-s", "session:tmp", "block:tmp"]);
+    expect(stripped).toContainEqual(["kill", "session:tmp"]);
+  });
+});
+
+function probeLocalRex() {
+  const rexBin = process.env.REX_BIN_DIR ? join(process.env.REX_BIN_DIR, "rex") : "rex";
+  const res = spawnSync(rexBin, ["--autostart=false", "whoami", "--json"], {
+    encoding: "utf8",
+    timeout: 5000,
+    shell: false,
+  });
+  if (res.error) {
+    return { available: false, rexBin, reason: `rex binary unavailable: ${res.error.message}` };
+  }
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || "").trim() || `exit ${res.status}`;
+    return { available: false, rexBin, reason: `no local Rex server answered: ${detail}` };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout);
+    if (parsed && typeof parsed === "object") {
+      return { available: true, rexBin, reason: null };
+    }
+    return { available: false, rexBin, reason: "rex whoami returned non-object JSON" };
+  } catch {
+    return { available: false, rexBin, reason: "rex whoami returned invalid JSON" };
+  }
+}
+
+const localRex = probeLocalRex();
+
+describe("Rex driver real-Rex conformance on controller", () => {
+  const conformanceTitle = localRex.available
+    ? "passes full LaneDriver conformance() inside an isolated probe session with zero leftovers"
+    : `passes full LaneDriver conformance() [skipped: ${localRex.reason}]`;
+
+  test.skipIf(!localRex.available)(
+    conformanceTitle,
+    async () => {
+      const runId = randomBytes(3).toString("hex");
+      const prefix = `probe-61-${runId}-`;
+      const mainLabel = `${prefix}main`;
+
+      const runRawRex = (args) =>
+        spawnSync(localRex.rexBin, ["--autostart=false", ...args], {
+          encoding: "utf8",
+          timeout: 15_000,
+          shell: false,
+        });
+
+      const created = runRawRex(["new", mainLabel, "--json"]);
+      expect(created.status).toBe(0);
+      const createdJson = JSON.parse(created.stdout);
+      const mainSessionId = createdJson.session_id ?? createdJson.id;
+      expect(typeof mainSessionId).toBe("string");
+
+      const isolatedEnv = { ...process.env };
+      delete isolatedEnv.REX_BLOCK;
+      delete isolatedEnv.REX_SESSION;
+      delete isolatedEnv.REX_WINDOW;
+      delete isolatedEnv.REX_CLIENT;
+
+      try {
+        const inspectMain = runRawRex(["session", "inspect", mainSessionId, "--json"]);
+        expect(inspectMain.status).toBe(0);
+        const mainInspJson = JSON.parse(inspectMain.stdout);
+        const firstWin = (mainInspJson.windows ?? [])[0];
+        const adoptWindowId = firstWin?.window_id ?? firstWin?.id ?? null;
+        const adoptBlockId =
+          firstWin?.focused_block_id ?? firstWin?.layers?.[0]?.blocks?.[0]?.block_id ?? null;
+        expect(typeof adoptBlockId).toBe("string");
+
+        const scriptedAdoptRef = encodeRef({
+          v: 1,
+          kind: "pane",
+          host: null,
+          sessionId: mainSessionId,
+          windowId: adoptWindowId,
+          blockId: adoptBlockId,
+        });
+
+        const unreachableSession = encodeRef({
+          v: 1,
+          kind: "window",
+          host: "probe-61-unreachable.invalid",
+          sessionId: "session:00000000-0000-0000-0000-000000000000",
+          windowId: "window:00000000-0000-0000-0000-000000000000",
+          blockId: "block:00000000-0000-0000-0000-000000000000",
+        });
+
+        const prefixName = (name) => (name.startsWith(prefix) ? name : `${prefix}${name}`);
+
+        const makeIsolatedDriver = () => {
+          const base = createDriver({
+            defaultSession: mainSessionId,
+            env: isolatedEnv,
+            execNodeBin: process.execPath,
+          });
+          return {
+            ...base,
+            open(host, opts) {
+              return base.open(host, { ...opts, name: prefixName(opts.name) });
+            },
+            find(host, name) {
+              return base.find(host, prefixName(name));
+            },
+            rename(session, name) {
+              return base.rename(session, prefixName(name));
+            },
+          };
+        };
+
+        const stayAliveCode =
+          'const rl=require("node:readline").createInterface({input:process.stdin});' +
+          "setTimeout(()=>process.exit(0),60000);" +
+          'rl.on("line",l=>{const m=/__LANE_TRIGGER__:([a-z]+)/.exec(l);' +
+          'if(m)process.stdout.write("\\x1b]7501;state="+m[1]+":app=probe61\\x07");' +
+          "else console.log(l);});";
+        const quote = (arg) => "'" + arg.replaceAll("'", `'"'"'`) + "'";
+        const stayAliveRun = `${quote(process.execPath)} -e ${quote(stayAliveCode)}`;
+
+        const summary = await conformance(makeIsolatedDriver, {
+          host: null,
+          timeoutMs: 10_000,
+          nodeBin: process.execPath,
+          stayAliveRun,
+          agentKind: "claude",
+          unreachableSession,
+          scriptedAdoptId: adoptBlockId,
+          scriptedAdoptRef,
+          readFocus() {
+            const res = runRawRex(["session", "inspect", mainSessionId, "--json"]);
+            if (res.status !== 0) return null;
+            const parsed = JSON.parse(res.stdout);
+            return parsed.active_window_id ?? null;
+          },
+          async triggerState(driver, ref, state) {
+            await driver.send(ref, `__LANE_TRIGGER__:${state}`, { submit: true, paste: false });
+          },
+        });
+
+        expect(summary.failed).toBe(0);
+        expect(summary.passed).toBe(22);
+        expect(summary.skipped).toEqual([]);
+      } finally {
+        runRawRex(["kill", mainSessionId]);
+        const lsRes = runRawRex(["ls", "--json"]);
+        if (lsRes.status === 0) {
+          const parsed = JSON.parse(lsRes.stdout);
+          const list = Array.isArray(parsed) ? parsed : parsed?.sessions ?? [];
+          for (const s of list) {
+            const sid = s?.session_id ?? s?.id;
+            const label = s?.label ?? s?.name ?? "";
+            if (typeof sid === "string" && label.startsWith(prefix)) {
+              runRawRex(["kill", sid]);
+            }
+          }
+        }
+        const verifyLs = runRawRex(["ls", "--json"]);
+        expect(verifyLs.status).toBe(0);
+        const verifyParsed = JSON.parse(verifyLs.stdout);
+        const remaining = (Array.isArray(verifyParsed) ? verifyParsed : verifyParsed?.sessions ?? []).filter((s) =>
+          String(s?.label ?? s?.name ?? "").startsWith(prefix),
+        );
+        expect(remaining).toEqual([]);
+      }
+    },
+    120_000,
+  );
+});

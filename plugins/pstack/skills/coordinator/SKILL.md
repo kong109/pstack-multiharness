@@ -39,7 +39,7 @@ Follow these rules when you write a brief file:
 - Use relative paths only, because each worktree has its own root.
 - Include earlier conversation context verbatim when the task depends on it.
 - Re-read any referenced plan or specification file before writing the brief so you capture the latest version.
-- When the user explicitly asks to delegate a skill (for example, `/auto`), tell the agent to use that skill instead of rewriting its implementation steps.
+- When the user explicitly asks to delegate a skill (for example, `/poteto-mode`), tell the agent to use that skill instead of rewriting its implementation steps.
 - Do not delegate a skill to a lane unless the user explicitly instructed you to do so.
 
 Write all brief files first, then spawn all lanes in parallel.
@@ -211,7 +211,7 @@ The command runs in a new split pane, and `lane run` propagates its exit code (e
 
 ### Merge and cleanup
 
-Tell the lane agent to run its merge skill. In Codex the invocation is `$merge`. Other agents use `/merge`. When the agent type is unknown, send a plain-text instruction asking it to commit, rebase, and merge the branch. End every run with `lane worktrees --prune --lanes` to prune merged and clean lane worktrees.
+Tell the lane agent to run its merge skill. In Codex the invocation is `$merge`. Other agents use their installed merge slash command. When the agent type is unknown, send a plain-text instruction asking it to commit, rebase, and merge the branch. End every run with `lane worktrees --prune --lanes` to prune merged and clean lane worktrees.
 
 ```bash
 # Tell the agent to commit, rebase, and merge

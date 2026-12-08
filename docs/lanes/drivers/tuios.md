@@ -157,3 +157,49 @@ Measured in a standalone targeted run (not part of `tools/lane-probe/tuios.mjs`)
 | `grok` | No folder trust prompt | When signed out, blocks on a browser sign-in code prompt (`Approve in your browser to finish signing in.`). | `needs_input` (`source: program`, `blocked_by: auth`, `message: "Sign in to Grok"`) | Matched `grok` |
 
 Implications for `trust.mjs` (unit 10) and `drivers/tuios.mjs` (unit 13): `claude`, `codex`, `agy`, and `gemini` all block on a folder trust dialog on first start in a new worktree unless pre-approved, and `gemini` is not reported as `needs_input` by `tuios` while blocked on that dialog.
+
+## Driver implementation notes (unit 13)
+
+`plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs` implements all 19 required `LaneDriver` methods over the `tuios` protocol version 1 Unix socket (`$TUIOS_SOCKET`, or `daemon.socket` from `tuios whoami --json`) with `open-host-connection` for remote hosts. The driver invokes the `tuios` binary directly with `shell: false` only for `whoami --json` and `cp --json --conflict replace`.
+
+### `OpenOpts` approximations and platform workarounds
+
+- **`Pane.size`.** `tuios` `split-window` accepts `ratio` as an integer percentage from 1 to 99 and does not accept fixed column or row cell counts. When a pane specifies `percentage`, the driver passes `ratio` clamped to 1 through 99. When a pane specifies only `size`, the driver uses an even split and never fails the lane.
+- **Workspace cap of 9 per session.** Each `tuios` session holds workspaces 1 through 9. In `session` mode, windows above index 9 share workspace 9. In `window` mode, the driver picks an empty workspace (honoring `after: "current"` or `"last"`), names that workspace with `set-workspace-name`, and tracks every pane ID in the opaque reference so `close` removes only that lane's panes. When all 9 workspaces are occupied, the driver creates the panes on the current workspace and still tracks every created pane ID.
+- **`OpenOpts.focus: false` with `Pane.focus` or `Pane.zoom`.** `focus-window` switches the session's active workspace, and `zoom-window` focuses the zoomed pane. When `OpenOpts.focus` is `false` on an existing session, the driver skips `focus-window`, `zoom-window`, and `switch-session` so the caller's view does not move. When `open` creates a new session with `OpenOpts.focus: false`, the driver applies an explicit `Pane.focus` or `Pane.zoom` inside the new session without calling `switch-session`.
+- **`switch-session` without an attached client.** `switch-session` returns `needs_client` when no TUI client is attached. Both `open` (with `focus: true`) and `focus` tolerate `needs_client` so headless lanes never fail.
+- **Remote `open` and `split` environment variables.** Remote `tuios` daemons reject the `env` parameter on `new-window` and `split-window` with `forbidden`, and every daemon rejects `TUIOS_*`, `TMUX`, and `TMUX_PANE`. The driver strips those reserved keys on all hosts. On remote hosts, `Pane.argv` wraps POSIX commands with `["env", "K=V", ...argv]` and Windows commands with `powershell -NoProfile -NonInteractive -EncodedCommand`; `Pane.run` and default-shell panes prefix shell environment assignments before running the command.
+- **Non-POSIX shells on `Pane.run`.** The driver reads the session's `shell` from `list-windows`, waits until the pane reaches `at_prompt` or finishes initial output settle, wraps commands for non-POSIX Unix shells (`fish`, `nu`, `csh`, `tcsh`) in `sh -c`, and submits them without bracketed paste.
+- **`send` with `paste: false, submit: true`.** The `tuios` `send-text` verb with `submit: true` always wraps the payload in bracketed paste delimiters even when `paste` is `false`. For `paste: false`, the driver sends `send-text` with `paste: false, submit: false` and follows with `send-keys` `"Enter"` when `submit` is `true`.
+- **`put` missing parents and remote `files_roots`.** `tuios cp --json --conflict replace` writes a part file and renames atomically, but fails with `no_file` when the parent directory does not exist. The driver creates missing parent directories and retries once. When a remote daemon rejects a direct destination with `forbidden` (exit 4), the driver stages the file to `<host>:` (`~/Downloads/tuios/`), copies it to a sibling temporary file beside `hostPath` via `exec`, atomically replaces `hostPath`, and deletes the staged file.
+- **`exec` timeouts.** The `tuios` `exec` verb sets `timed_out: true` and returns exit code 124 on timeout. The driver throws `LaneError("error", ...)` on timeout so an `exec` timeout never surfaces as `LaneError("timeout")` or exit code 124.
+
+### `epoch` and `resurrect`
+
+`epoch(host)` calls `hello` and returns `hello.instance` (a daemon UUID), falling back to the `subscribe` ack `boot_id` if `hello.instance` is absent. Both values stay stable while the daemon runs and change after a full daemon restart, while live `tuios daemon upgrade` preserves the daemon lifecycle. `resurrect` therefore reopens a lane only after a full daemon restart.
+
+### `status`, `watch`, and time resolution
+
+- **Whole-second timestamps on the host clock.**
+	- `activeAt` comes from `get-agent-state.agent_state_at` (Unix nanoseconds on the host clock) truncated to whole seconds, or `null` when the pane has reported no state (`state: "none"` or `agent_state_at === 0`).
+	- `changedAt` initializes from `activeAt` on a state transition and stays fixed in a per-window tracker across repeat reads of the same state and across typed input (because `tuios` advances `agent_state_at` on repeated identical reports). A fresh process starts tracking `changedAt` from the current `agent_state_at`.
+	- `now` is derived on the host clock as `floor(agent_state_at / 1e6) + evidence_age_ms` whenever `agent_state_at > 0` and `evidence_age_ms` is present (also updating a cached host clock offset). When no state has been reported yet, local reads use the local clock and remote reads use the cached offset or a one-shot clock probe via `exec`. The driver floors `now` at `max(now, activeAt, changedAt)` and truncates to whole seconds.
+- **Foreground detection and `null` status.** On POSIX hosts, `explain-agent-detect` reports the foreground process (`process.comm`, `process.argv0`, `process.exe`); when the foreground process is a shell, `status` returns `null`, and otherwise sets `app` from the process name. On Windows (ConPTY), `explain-agent-detect` returns no foreground process, so `app` is omitted and `status` returns `null` when `get-window.at_prompt` is `true` or the detector verdict reports the shell prompt.
+- **`statusMany` omitted.** `tuios` exposes `get-agent-state`, `get-window`, and `explain-agent-detect` per window with no multi-session targeted status RPC that avoids listing every session on the daemon. `drivers/tuios.mjs` omits optional `statusMany` so callers call `status` per session.
+- **`watch` event stream.** `watch` subscribes over the protocol v1 socket to `agent-state`, `window-closed`, `window-exit`, `session-closed`, `command-finished`, `prompt`, and `gap` events for the session (never using a tight poll loop). It runs one initial `status` read, coalesces serialized refreshes on matching events, emits `null` once when the window or session closes or returns to shell, aborts immediately on `AbortSignal`, and rejects with `LaneError` if the stream drops unexpectedly while the agent is still alive.
+
+### `reportsState(kind)`
+
+`reportsState(kind)` returns `true` for the `AgentLaunch.kind` values whose state `tuios` `0.13.3` reports in the probe:
+
+- **Full hook-backed harnesses (12):** `claude`, `codex`, `copilot`, `gemini`, `omp`, `opencode`, `pi`, `amp`, `cursor-agent`, `kilo`, `kimi`, `qwen`.
+- **Program or screen-rule harnesses verified in the probe (2):** `agy`, `grok`.
+
+All other kinds (`vibe`, `muse`, `kiro-cli`, and unknown strings) return `false`.
+
+### Controller conformance result
+
+Verified on the controller against `tuios` `0.13.3` via `bun test tests/lane-driver-tuios.test.mjs`:
+
+- Fake-transport and mock-socket unit tests: 25 passed, 0 failed.
+- Real-tuios `conformance()` suite inside an isolated `probe-62-*` session (with `readFocus`, live `set-agent-state` `triggerState`, `unreachableSession`, and `scriptedAdoptId`): 22 passed, 0 failed, 0 skipped, with 0 leftover `probe-62-*` sessions verified afterward.

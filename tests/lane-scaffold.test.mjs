@@ -1993,6 +1993,7 @@ describe("7. Driver contract & test driver", () => {
       },
       {
         unreachableSession: UNREACHABLE_REF,
+        readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
         triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerState: async (d, ref, state) =>
@@ -2018,6 +2019,7 @@ describe("7. Driver contract & test driver", () => {
         },
         {
           unreachableSession: UNREACHABLE_REF,
+          readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
           triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
           triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
           triggerState: async (d, ref, state) =>
@@ -2049,6 +2051,7 @@ describe("7. Driver contract & test driver", () => {
       },
       {
         unreachableHost: "never-pass-host-to-status",
+        readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
         triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerState: async (d, ref, state) =>
@@ -2088,6 +2091,7 @@ describe("7. Driver contract & test driver", () => {
         return proxy;
       },
       {
+        readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
         triggerState: async (d, ref, state) =>
           rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
       },
@@ -2113,6 +2117,7 @@ describe("7. Driver contract & test driver", () => {
         return proxy;
       },
       {
+        readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
         triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
       },
@@ -2207,6 +2212,8 @@ describe("7. Driver contract & test driver", () => {
             return proxy;
           },
           {
+            timeoutMs: 1000,
+            readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
             triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerState: async (d, ref, state) =>
@@ -2253,6 +2260,7 @@ describe("7. Driver contract & test driver", () => {
         return proxy;
       },
       {
+        readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
         triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerState: async (d, ref, state) =>
@@ -2310,6 +2318,7 @@ describe("7. Driver contract & test driver", () => {
         return proxy;
       },
       {
+        readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
         triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
         triggerState: async (d, ref, state) =>
@@ -2355,6 +2364,8 @@ describe("7. Driver contract & test driver", () => {
             return proxy;
           },
           {
+            timeoutMs: 1000,
+            readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
             triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerState: async (d, ref, state) =>
@@ -2396,6 +2407,8 @@ describe("7. Driver contract & test driver", () => {
             return proxy;
           },
           {
+            timeoutMs: 1000,
+            readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
             triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerState: async (d, ref, state) =>
@@ -2449,6 +2462,8 @@ describe("7. Driver contract & test driver", () => {
             return proxy;
           },
           {
+            timeoutMs: 1000,
+            readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
             triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerState: async (d, ref, state) =>
@@ -2508,6 +2523,8 @@ describe("7. Driver contract & test driver", () => {
             return proxy;
           },
           {
+            timeoutMs: 1000,
+            readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
             triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
             triggerState: async (d, ref, state) =>
@@ -2556,7 +2573,7 @@ describe("7. Driver contract & test driver", () => {
     expect(posixSummary.passed).toBe(22);
     expect(posixNodeRuns.length).toBeGreaterThan(0);
     for (const cmd of posixNodeRuns) {
-      expect(cmd.startsWith(`"${posixNodeBin}" -e `)).toBe(true);
+      expect(cmd.startsWith(`'${posixNodeBin}' -e `)).toBe(true);
     }
 
     const winNodeBin = "C:\\Program Files\\nodejs\\node.exe";
@@ -2589,7 +2606,7 @@ describe("7. Driver contract & test driver", () => {
     expect(winSummary.passed).toBe(22);
     expect(winNodeRuns.length).toBeGreaterThan(0);
     for (const cmd of winNodeRuns) {
-      expect(cmd.startsWith(`& "${winNodeBin}" -e `)).toBe(true);
+      expect(cmd.startsWith(`& '${winNodeBin}' -e `)).toBe(true);
     }
 
     if (process.platform !== "win32") {
@@ -2629,7 +2646,7 @@ describe("7. Driver contract & test driver", () => {
       expect(realExecBins.length).toBeGreaterThan(0);
       expect(realExecBins.every((bin) => bin === spacedLink)).toBe(true);
       expect(realNodeRuns.length).toBeGreaterThan(0);
-      expect(realNodeRuns.every((cmd) => cmd.startsWith(`"${spacedLink}" -e `))).toBe(true);
+      expect(realNodeRuns.every((cmd) => cmd.startsWith(`'${spacedLink}' -e `))).toBe(true);
     }
   });
 
@@ -2703,6 +2720,7 @@ describe("7. Driver contract & test driver", () => {
           return proxy;
         },
         {
+          readPaneMarker: (d, host, path) => rawByProxy.get(d).readPaneMarker(path),
           triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
           triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
           triggerState: async (d, ref, state) =>
@@ -2719,7 +2737,7 @@ describe("7. Driver contract & test driver", () => {
     expect(errorMsg).toContain("isCurrent returns boolean");
 
     const withSetUnreachable = await conformance(() => createTestDriver());
-    expect(withSetUnreachable.skipped).toEqual([]);
+    expect(withSetUnreachable.skipped.some((s) => s.includes("unreachable"))).toBe(false);
 
     const UNREACHABLE_REF = "contract-unreachable-skip-check";
     const rawMap = new WeakMap();
@@ -2739,13 +2757,14 @@ describe("7. Driver contract & test driver", () => {
       },
       {
         unreachableSession: UNREACHABLE_REF,
+        readPaneMarker: (d, host, path) => rawMap.get(d).readPaneMarker(path),
         triggerShellExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
         triggerArgvExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
         triggerState: async (d, ref, state) =>
           rawMap.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
       },
     );
-    expect(withUnreachableOpt.skipped).toEqual([]);
+    expect(withUnreachableOpt.skipped.some((s) => s.includes("unreachable"))).toBe(false);
 
     const withoutUnreachableOpt = await conformance(
       () => {
@@ -2755,6 +2774,7 @@ describe("7. Driver contract & test driver", () => {
         return proxy;
       },
       {
+        readPaneMarker: (d, host, path) => rawMap.get(d).readPaneMarker(path),
         triggerShellExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
         triggerArgvExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
         triggerState: async (d, ref, state) =>

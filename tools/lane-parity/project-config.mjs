@@ -5,8 +5,11 @@ import {
   ALLOWED_STUB_AGENTS,
   PROJECT_CONFIG_NAMES,
   ParityRefusalError,
+  parseYamlStrict,
   validateProjectConfigObject,
 } from "./policy.mjs";
+
+export { parseYamlStrict };
 
 function canonicalPath(filePath) {
   const abs = resolve(filePath);
@@ -32,28 +35,6 @@ function canonicalPathWithParent(filePath) {
 
 function isInsideOrEqual(child, parent) {
   return child === parent || child.startsWith(`${parent}${sep}`);
-}
-
-export function parseYamlStrict(text, filePath = "<yaml>") {
-  const parser = globalThis.Bun?.YAML?.parse;
-  if (typeof parser !== "function") {
-    throw new ParityRefusalError(
-      "yaml-parser-unavailable",
-      `cannot validate ${filePath}: Bun.YAML.parse is unavailable`,
-    );
-  }
-  if (typeof text !== "string") {
-    throw new ParityRefusalError("invalid-project-config", `${filePath}: YAML content must be a string`);
-  }
-  if (text.trim().length === 0) return null;
-  try {
-    return parser(text);
-  } catch (err) {
-    throw new ParityRefusalError(
-      "invalid-project-config",
-      `${filePath}: failed to parse YAML: ${err?.message ?? String(err)}`,
-    );
-  }
 }
 
 function canonicalPathNearestAncestor(filePath) {

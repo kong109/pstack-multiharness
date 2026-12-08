@@ -46,10 +46,12 @@ import {
   validateAgentConfigs,
   validateCase,
   validateProjectConfigObject,
+  validatePromptFrontmatter,
   validateSetupStep,
 } from "../tools/lane-parity/policy.mjs";
-import { assertProjectConfigsSafe } from "../tools/lane-parity/project-config.mjs";
+import { assertProjectConfigsSafe, parseYamlStrict } from "../tools/lane-parity/project-config.mjs";
 import {
+  MIN_READY_POLL_INTERVAL_MS,
   assertPaneIsolationReport,
   createRexAdapter,
   createShortSocketDir,
@@ -91,6 +93,20 @@ function writeWrapperScript(filePath, body) {
   writeFileSync(filePath, body, "utf8");
   chmodSync(filePath, 0o755);
   return filePath;
+}
+
+function expectRefusal(fn, expectedCode) {
+  let caught = null;
+  try {
+    fn();
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(ParityRefusalError);
+  if (expectedCode !== undefined) {
+    expect(caught.code).toBe(expectedCode);
+  }
+  return caught;
 }
 
 function createFakeRex() {
@@ -214,7 +230,10 @@ describe("policy classification and case validation", () => {
     expect(classifyInvocation(["remote", "gc", "--force", "host-a"]).kind).toBe("lane-only");
 
     expect(classifyInvocation(["reap-agents"]).kind).toBe("both");
-    expect(classifyInvocation(["reap-agents", "--dry-run"]).kind).toBe("both");
+    expect(classifyInvocation(["reap-agents", "--dry-run"])).toMatchObject({
+      kind: "refuse",
+      code: "disallowed-option",
+    });
     expect(classifyInvocation(["reap-agents", "--hours", "24"]).kind).toBe("both");
     expect(classifyInvocation(["remote", "gc", "--dry-run", "host-a"]).kind).toBe("both");
     expect(classifyInvocation(["remote", "gc", "--help"]).kind).toBe("refuse");
@@ -750,6 +769,8 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       state: join(dir, "state"),
       cache: join(dir, "cache"),
       claude: join(dir, "claude"),
+      codex: join(dir, "codex"),
+      pi: join(dir, "pi"),
       tmp: join(dir, "tmp"),
     };
     const env = buildRexServerEnv({
@@ -781,6 +802,8 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
     expect(env.XDG_STATE_HOME).toBe(serverDirs.state);
     expect(env.XDG_CACHE_HOME).toBe(serverDirs.cache);
     expect(env.CLAUDE_CONFIG_DIR).toBe(serverDirs.claude);
+    expect(env.CODEX_HOME).toBe(serverDirs.codex);
+    expect(env.PI_CODING_AGENT_DIR).toBe(serverDirs.pi);
     expect(env.TMPDIR).toBe(serverDirs.tmp);
     expect(env.REX_SERVER).toBe("unix:///tmp/rx123456/s.sock");
     expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
@@ -811,6 +834,8 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       state: join(dir, "s"),
       cache: join(dir, "k"),
       claude: join(dir, "cl"),
+      codex: join(dir, "cx"),
+      pi: join(dir, "pi"),
       tmp: join(dir, "t"),
     };
     const pollutedSource = readSourceEnv({
@@ -820,6 +845,8 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       WORKREX_NODE_ROOT: "/opt/node-root",
       WORKREX_STATUS_FILE: "/tmp/real-status",
       WORKREX_FROZEN_CONFIG: "/tmp/real-frozen",
+      CODEX_THREAD_ID: "thread-from-operator",
+      PI_CODING_AGENT_SESSION_DIR: "/home/tester/.pi/sessions",
       SECRET_TOKEN: "must-not-leak",
       REX_SESSION: "session:caller",
       REX_BLOCK: "block:caller",
@@ -838,12 +865,16 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       expect(key.startsWith("WORKREX_")).toBe(false);
     }
     expect(toolEnv.SECRET_TOKEN).toBeUndefined();
+    expect(toolEnv.CODEX_THREAD_ID).toBeUndefined();
+    expect(toolEnv.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
     expect(toolEnv.PATH).toBe("/usr/bin");
     expect(toolEnv.GH_CONFIG_DIR).toBe("/home/tester/.config/gh");
     expect(toolEnv.REX_SERVER).toBe("tcp://127.0.0.1:9999");
     expect(toolEnv.REX_SESSION).toBe("session:parity");
     expect(toolEnv.REX_BLOCK).toBe("block:parity");
     expect(toolEnv.CLAUDE_CONFIG_DIR).toBe(runDirs.claude);
+    expect(toolEnv.CODEX_HOME).toBe(runDirs.codex);
+    expect(toolEnv.PI_CODING_AGENT_DIR).toBe(runDirs.pi);
   });
 
   test("buildRunGitConfig writes run git identity and copies only credential helpers", () => {
@@ -911,6 +942,8 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       state: join(runRoot, "s"),
       cache: join(runRoot, "k"),
       claude: join(runRoot, "cl"),
+      codex: join(runRoot, "cx"),
+      pi: join(runRoot, "pi"),
       tmp: join(runRoot, "t"),
     };
     const repoDir = join(runRoot, "r");
@@ -2151,6 +2184,8 @@ describe("runParity end-to-end orchestration with fakes", () => {
       state: join(cfgDir, "s"),
       cache: join(cfgDir, "k"),
       claude: join(cfgDir, "cl"),
+      codex: join(cfgDir, "cx"),
+      pi: join(cfgDir, "pi"),
       tmp: join(cfgDir, "t"),
     };
     const repoDir = join(cfgDir, "r");
@@ -2253,6 +2288,8 @@ process.exit(1);
       state: join(dir, tag, "state"),
       cache: join(dir, tag, "cache"),
       claude: join(dir, tag, "claude"),
+      codex: join(dir, tag, "codex"),
+      pi: join(dir, tag, "pi"),
       tmp: join(dir, tag, "tmp"),
     });
 
@@ -2358,6 +2395,8 @@ process.exit(1);
         state: join(root, "state"),
         cache: join(root, "cache"),
         claude: join(root, "claude"),
+        codex: join(root, "codex"),
+        pi: join(root, "pi"),
         tmp: join(root, "tmp"),
       };
 
@@ -2595,6 +2634,10 @@ process.stdout.write("ok\\n");
     expect(report.env.XDG_STATE_HOME).toBeTruthy();
     expect(report.env.XDG_CACHE_HOME).toBeTruthy();
     expect(report.env.CLAUDE_CONFIG_DIR).toBeTruthy();
+    expect(report.env.CODEX_HOME).toBeTruthy();
+    expect(report.env.PI_CODING_AGENT_DIR).toBeTruthy();
+    expect(report.env.CODEX_THREAD_ID).toBeUndefined();
+    expect(report.env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
     expect(report.env.TMPDIR).toBeTruthy();
     expect(report.env.GIT_CONFIG_NOSYSTEM).toBe("1");
     expect(report.env.GIT_CONFIG_GLOBAL).toBe(join(report.env.XDG_CONFIG_HOME, "gitconfig"));
@@ -2675,5 +2718,489 @@ setTimeout(() => {}, 10_000);
 
     const observedRunRoot = readFileSync(runRootFile, "utf8").trim();
     expect(existsSync(observedRunRoot)).toBe(false);
+  });
+});
+
+describe("round 3 fixes: B1 foreach/frontmatter, B2 forkers, B3 empty/comment configs, and readiness rate", () => {
+  test("B1: refuses disallowed --foreach agent values in all spellings with disallowed-agent code", () => {
+    for (const argv of [
+      ["add", "lp-x-a", "--foreach", "agent:sh", "-p", "pwn"],
+      ["add", "lp-x-a", "--foreach=agent:python3"],
+      ["add", "lp-x-a", "--foreach", "agent:agy"],
+      ["add", "lp-x-a", "--foreach", "env:dev,prod;agent:claude,sh"],
+      ["add", "lp-x-a", "--foreach=env:dev,prod; agent : /bin/sh , claude"],
+      ["add", "lp-x-a", "--foreach", "agent:claude,,sh"],
+      ["add", "lp-x-a", "--foreach", ";agent:gemini"],
+    ]) {
+      expect(classifyInvocation(argv)).toMatchObject({
+        kind: "refuse",
+        code: "disallowed-agent",
+      });
+    }
+
+    expect(classifyInvocation(["add", "lp-x-a", "--foreach", "agent:claude,"])).toMatchObject({
+      kind: "refuse",
+      code: "invalid-name",
+    });
+    expect(classifyInvocation(["add", "lp-x-a", "--foreach", "agent:"])).toMatchObject({
+      kind: "refuse",
+      code: "invalid-name",
+    });
+
+    expect(classifyInvocation(["add", "lp-x-a", "--foreach", "agent:claude,codex"]).kind).toBe("both");
+    expect(classifyInvocation(["add", "lp-x-a", "--foreach=env:dev,prod;agent:claude,stub"]).kind).toBe("both");
+  });
+
+  test("B1: refuses disallowed frontmatter foreach.agent in prompt files (validateCase and assertLaunchGuard) and inline prompts", () => {
+    // Direct frontmatter validation with refusal codes
+    expectRefusal(
+      () => validatePromptFrontmatter("---\nforeach:\n  agent: [sh]\n---\npwn\n"),
+      "disallowed-agent",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter("---\r\nforeach:\r\n  agent:\r\n    - claude\r\n    - agy\r\n...\r\npwn\r\n"),
+      "disallowed-agent",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter('---\nforeach:\n  " agent ": [python3]\n---\npwn\n'),
+      "disallowed-agent",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter("---\nforeach:\n  agent: [123]\n---\npwn\n"),
+      "disallowed-agent",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter("---\nforeach:\n  agent: sh\n---\npwn\n"),
+      "invalid-prompt-frontmatter",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter("---\nforeach: [sh]\n---\npwn\n"),
+      "invalid-prompt-frontmatter",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter("---\n: invalid: yaml: [\n---\npwn\n"),
+      "invalid-prompt-frontmatter",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter("---\nforeach:\n  platform: [-bad]\n---\npwn\n"),
+      "invalid-name",
+    );
+
+    expect(
+      validatePromptFrontmatter("---\nforeach:\n  agent: [claude, codex]\n  platform: [ios, android]\n---\nwork\n"),
+    ).toEqual({ foreachAgents: ["claude", "codex"] });
+    expect(validatePromptFrontmatter("---\n# comment only\n---\nwork\n")).toEqual({ foreachAgents: [] });
+    expect(validatePromptFrontmatter("plain prompt body\n")).toEqual({ foreachAgents: [] });
+
+    // Inline -p / --prompt with frontmatter foreach.agent
+    expect(
+      classifyInvocation(["add", "{prefix}-a", "-p", "---\nforeach:\n  agent: [sh]\n---\npwn\n"]),
+    ).toMatchObject({ kind: "refuse", code: "disallowed-agent" });
+    expect(
+      classifyInvocation(["add", "{prefix}-a", "--prompt=---\nforeach:\n  agent: [agy]\n---\npwn\n"]),
+    ).toMatchObject({ kind: "refuse", code: "disallowed-agent" });
+
+    // Static validateCase catches setup-written prompt files across -P, --prompt-file, --prompt-file=, and setup {tool}
+    for (const argv of [
+      ["add", "{prefix}-a", "-P", "prompt.md"],
+      ["add", "{prefix}-a", "-P./prompt.md"],
+      ["add", "{prefix}-a", "--prompt-file", "prompt.md"],
+      ["add", "{prefix}-a", "--prompt-file=prompt.md"],
+    ]) {
+      expectRefusal(
+        () =>
+          validateCase({
+            name: "fm-bad",
+            command: "add",
+            setup: [
+              ["write", "prompt.md", "---\nforeach:\n  agent: [sh]\n---\npwn\n"],
+              ["commit", "x"],
+            ],
+            argv,
+            compare: ["exit"],
+          }),
+        "disallowed-agent",
+      );
+    }
+
+    expectRefusal(
+      () =>
+        validateCase({
+          name: "fm-in-setup-tool",
+          command: "status",
+          setup: [
+            ["write", "{prefix}-prompt.md", "---\nforeach:\n  agent: [python3]\n---\npwn\n"],
+            ["{tool}", "add", "{prefix}-a", "-P", "{prefix}-prompt.md"],
+          ],
+          argv: ["status"],
+          compare: ["exit"],
+        }),
+      "disallowed-agent",
+    );
+
+    expectRefusal(
+      () =>
+        validateCase({
+          name: "fm-placeholder-agent",
+          command: "add",
+          setup: [["write", "prompt.md", "---\nforeach:\n  agent: [{prefix}]\n---\npwn\n"]],
+          argv: ["add", "{prefix}-a", "-P", "prompt.md"],
+          compare: ["exit"],
+        }),
+      "disallowed-agent",
+    );
+
+    expect(
+      validateCase({
+        name: "fm-good",
+        command: "add",
+        setup: [["write", "prompt.md", "---\nforeach:\n  agent: [claude, codex]\n---\nok\n"]],
+        argv: ["add", "{prefix}-a", "-P", "prompt.md"],
+        compare: ["exit"],
+      }).mode,
+    ).toBe("both");
+
+    // Runtime assertLaunchGuard inspects prompt files on disk (including in-run symlinks)
+    const runRoot = makeTempDir("lp-b1-guard-");
+    const runDirs = {
+      config: join(runRoot, "c"),
+      state: join(runRoot, "s"),
+      cache: join(runRoot, "k"),
+      claude: join(runRoot, "cl"),
+      codex: join(runRoot, "cx"),
+      pi: join(runRoot, "pi"),
+      tmp: join(runRoot, "t"),
+    };
+    const repoDir = join(runRoot, "r");
+    const worktreeDir = join(runRoot, "w");
+    const sockDir = join(runRoot, "sock");
+    for (const d of [...Object.values(runDirs), repoDir, worktreeDir, sockDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    const rexServer = `unix://${join(sockDir, "s.sock")}`;
+    const realWorkrex = writeFakeNativeBinary(join(runRoot, "workrex-bin"));
+    buildToolConfigs({
+      xdgConfigHome: runDirs.config,
+      stubPath: STUB_PATH,
+      nodePath: process.execPath,
+      worktreeDir,
+    });
+    const env = buildToolEnv({
+      runDirs,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      rexServer,
+      rexSession: "session:run",
+      rexBlock: "block:case-1",
+    });
+    const runCtx = {
+      runRoot,
+      repoDir,
+      worktreeDir,
+      ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+      rexServer,
+      socketDir: sockDir,
+      isRexServerRunning: () => true,
+      activeRexSession: "session:run",
+      activeRexBlock: "block:case-1",
+      allowedAgents: ALLOWED_STUB_AGENTS,
+    };
+
+    writeFileSync(join(repoDir, "bad-prompt.md"), "---\nforeach:\n  agent: [sh]\n---\npwn\n", "utf8");
+    symlinkSync("bad-prompt.md", join(repoDir, "alias-prompt.md"));
+    writeFileSync(join(repoDir, "good-prompt.md"), "---\nforeach:\n  agent: [claude, codex]\n---\nok\n", "utf8");
+
+    expectRefusal(
+      () =>
+        assertLaunchGuard({
+          tool: "workrex",
+          binaryPath: realWorkrex,
+          argv: ["add", "lp-1-a", "-P", "bad-prompt.md"],
+          cwd: repoDir,
+          env,
+          runCtx,
+        }),
+      "disallowed-agent",
+    );
+    expectRefusal(
+      () =>
+        assertLaunchGuard({
+          tool: "workrex",
+          binaryPath: realWorkrex,
+          argv: ["add", "lp-1-a", "--prompt-file=alias-prompt.md"],
+          cwd: repoDir,
+          env,
+          runCtx,
+        }),
+      "disallowed-agent",
+    );
+    expect(() =>
+      assertLaunchGuard({
+        tool: "workrex",
+        binaryPath: realWorkrex,
+        argv: ["add", "lp-1-a", "-P", "good-prompt.md"],
+        cwd: repoDir,
+        env,
+        runCtx,
+      }),
+    ).not.toThrow();
+
+    // Pane placeholder and bare-agent refusal codes
+    const baseCfgOpts = {
+      allowedAgents: ALLOWED_STUB_AGENTS,
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+      worktreeDir,
+    };
+    expectRefusal(
+      () => validateProjectConfigObject({ panes: [{ command: "<agent:sh>" }] }, baseCfgOpts),
+      "disallowed-agent",
+    );
+    expectRefusal(
+      () => validateProjectConfigObject({ panes: [{ command: "<agent> --extra" }] }, baseCfgOpts),
+      "disallowed-project-command",
+    );
+    expectRefusal(
+      () => validateProjectConfigObject({ panes: [{ command: "<agent:claude> --extra" }] }, baseCfgOpts),
+      "disallowed-project-command",
+    );
+    expectRefusal(
+      () => validateProjectConfigObject({ panes: [{ command: "claude" }] }, baseCfgOpts),
+      "disallowed-project-command",
+    );
+  });
+
+  test("B2: isolates all Workrex conversation forkers (claude, codex, pi) in allowlist, env, and launch guard", () => {
+    expect(TOOL_ENV_ALLOWLIST.has("CLAUDE_CONFIG_DIR")).toBe(true);
+    expect(TOOL_ENV_ALLOWLIST.has("CODEX_HOME")).toBe(true);
+    expect(TOOL_ENV_ALLOWLIST.has("PI_CODING_AGENT_DIR")).toBe(true);
+    expect(TOOL_ENV_ALLOWLIST.has("CODEX_THREAD_ID")).toBe(false);
+    expect(TOOL_ENV_ALLOWLIST.has("PI_CODING_AGENT_SESSION_DIR")).toBe(false);
+    expect(REX_SERVER_ENV_ALLOWLIST.has("CLAUDE_CONFIG_DIR")).toBe(true);
+    expect(REX_SERVER_ENV_ALLOWLIST.has("CODEX_HOME")).toBe(true);
+    expect(REX_SERVER_ENV_ALLOWLIST.has("PI_CODING_AGENT_DIR")).toBe(true);
+
+    const runRoot = makeTempDir("lp-b2-forker-");
+    const outsideDir = makeTempDir("lp-b2-out-");
+    const runDirs = {
+      config: join(runRoot, "c"),
+      state: join(runRoot, "s"),
+      cache: join(runRoot, "k"),
+      claude: join(runRoot, "cl"),
+      codex: join(runRoot, "cx"),
+      pi: join(runRoot, "pi"),
+      tmp: join(runRoot, "t"),
+    };
+    const repoDir = join(runRoot, "r");
+    const worktreeDir = join(runRoot, "w");
+    const sockDir = join(runRoot, "sock");
+    for (const d of [...Object.values(runDirs), repoDir, worktreeDir, sockDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    const rexServer = `unix://${join(sockDir, "s.sock")}`;
+    const realWorkrex = writeFakeNativeBinary(join(runRoot, "workrex-bin"));
+    buildToolConfigs({
+      xdgConfigHome: runDirs.config,
+      stubPath: STUB_PATH,
+      nodePath: process.execPath,
+      worktreeDir,
+    });
+    const env = buildToolEnv({
+      runDirs,
+      sourceEnv: {
+        HOME: "/home/tester",
+        PATH: "/usr/bin",
+        CODEX_HOME: outsideDir,
+        CODEX_THREAD_ID: "operator-thread",
+        PI_CODING_AGENT_DIR: outsideDir,
+        PI_CODING_AGENT_SESSION_DIR: outsideDir,
+      },
+      rexServer,
+      rexSession: "session:run",
+      rexBlock: "block:case-1",
+    });
+
+    expect(env.CLAUDE_CONFIG_DIR).toBe(runDirs.claude);
+    expect(env.CODEX_HOME).toBe(runDirs.codex);
+    expect(env.PI_CODING_AGENT_DIR).toBe(runDirs.pi);
+    expect(env.CODEX_THREAD_ID).toBeUndefined();
+    expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
+
+    const runCtx = {
+      runRoot,
+      repoDir,
+      worktreeDir,
+      ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+      rexServer,
+      socketDir: sockDir,
+      isRexServerRunning: () => true,
+      activeRexSession: "session:run",
+      activeRexBlock: "block:case-1",
+      allowedAgents: ALLOWED_STUB_AGENTS,
+    };
+
+    const baseCall = {
+      tool: "workrex",
+      binaryPath: realWorkrex,
+      argv: ["add", "lp-1-a", "--agent", "codex", "--fork"],
+      cwd: repoDir,
+      env,
+      runCtx,
+    };
+
+    expect(() => assertLaunchGuard(baseCall)).not.toThrow();
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, argv: ["add", "lp-1-a", "--agent", "claude", "--fork"] }),
+    ).not.toThrow();
+    expectRefusal(
+      () => assertLaunchGuard({ ...baseCall, argv: ["add", "lp-1-a", "--agent", "pi", "--fork"] }),
+      "disallowed-agent",
+    );
+
+    // Missing or non-run-owned forker directories are refused with unowned-dir
+    for (const key of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"]) {
+      const missingEnv = { ...env };
+      delete missingEnv[key];
+      expectRefusal(() => assertLaunchGuard({ ...baseCall, env: missingEnv }), "unowned-dir");
+      expectRefusal(
+        () => assertLaunchGuard({ ...baseCall, env: { ...env, [key]: outsideDir } }),
+        "unowned-dir",
+      );
+    }
+
+    // Unallowlisted forker session overrides are refused with unallowlisted-env-key
+    expectRefusal(
+      () => assertLaunchGuard({ ...baseCall, env: { ...env, CODEX_THREAD_ID: "tid-1" } }),
+      "unallowlisted-env-key",
+    );
+    expectRefusal(
+      () => assertLaunchGuard({ ...baseCall, env: { ...env, PI_CODING_AGENT_SESSION_DIR: runDirs.pi } }),
+      "unallowlisted-env-key",
+    );
+  });
+
+  test("B3: accepts empty and comment-only project config files and {tool} init writing comment-only example config", async () => {
+    const emptyRes = validateProjectConfigObject(parseYamlStrict("", ".workrex.yaml"), {
+      filePath: ".workrex.yaml",
+    });
+    expect(emptyRes).toEqual({ layouts: new Set(), worktreeDir: null });
+
+    const exampleCommentConfig = [
+      "# workrex project configuration",
+      "# For global settings, edit ~/.config/workrex/config.yaml",
+      "# All options below are commented out - uncomment to override defaults.",
+      "",
+      "#-------------------------------------------------------------------------------",
+      "# Git",
+      "#-------------------------------------------------------------------------------",
+      "# main_branch: main",
+      "# base_branch: auto",
+      "# worktree_dir: .worktrees",
+      "# agent: claude",
+      "# post_create:",
+      "#   - echo hello",
+      "",
+    ].join("\n");
+
+    const commentRes = validateProjectConfigObject(parseYamlStrict(exampleCommentConfig, ".workrex.yaml"), {
+      filePath: ".workrex.yaml",
+    });
+    expect(commentRes).toEqual({ layouts: new Set(), worktreeDir: null });
+
+    const dir = makeTempDir("lp-b3-init-");
+    const repoDir = join(dir, "r");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, ".workrex.yaml"), "", "utf8");
+    writeFileSync(join(repoDir, ".lane.yaml"), exampleCommentConfig, "utf8");
+    expect(() => assertProjectConfigsSafe({ repoDir })).not.toThrow();
+
+    // End-to-end runParity with setup ["{tool}", "init"] writing Workrex's comment-only example config
+    const workrexBin = writeFakeNativeBinary(join(dir, "workrex"));
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n", "utf8");
+    const rex = createFakeRex();
+    const seen = [];
+
+    const res = await runParity({
+      cases: [
+        {
+          name: "init-then-list",
+          command: "list",
+          setup: [["{tool}", "init"]],
+          argv: ["list"],
+          compare: ["exit", "stdout"],
+        },
+      ],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: rex.adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      execTool: ({ tool, argv, cwd }) => {
+        seen.push({ tool, argv });
+        if (argv[0] === "init") {
+          const cfgName = tool === "workrex" ? ".workrex.yaml" : ".lane.yaml";
+          writeFileSync(join(cwd, cfgName), exampleCommentConfig, "utf8");
+          return { code: 0, stdout: "created\n", stderr: "" };
+        }
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.lines).toEqual(["same init-then-list"]);
+    expect(seen).toEqual([
+      { tool: "lane", argv: ["init"] },
+      { tool: "lane", argv: ["list"] },
+      { tool: "workrex", argv: ["init"] },
+      { tool: "workrex", argv: ["list"] },
+    ]);
+  });
+
+  test("Note: startRexServer readiness check sleeps at least 1s between rex calls even if a smaller interval is passed", async () => {
+    expect(MIN_READY_POLL_INTERVAL_MS).toBe(1_000);
+    const dir = makeTempDir("lp-ready-rate-");
+    const fakeRexPath = join(dir, "fake-rex");
+    writeWrapperScript(
+      fakeRexPath,
+      `#!${process.execPath}
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const serverDirs = {
+      home: join(dir, "home"),
+      config: join(dir, "config"),
+      state: join(dir, "state"),
+      cache: join(dir, "cache"),
+      claude: join(dir, "claude"),
+      codex: join(dir, "codex"),
+      pi: join(dir, "pi"),
+      tmp: join(dir, "tmp"),
+    };
+
+    const probeTimestamps = [];
+    const handle = await startRexServer({
+      rexBin: fakeRexPath,
+      serverDirs,
+      sourceEnv: { SHELL: "/bin/sh" },
+      readyTimeoutMs: 5_000,
+      readyPollIntervalMs: 10,
+      exec: () => {
+        probeTimestamps.push(Date.now());
+        if (probeTimestamps.length < 3) {
+          return { code: 1, stdout: "", stderr: "not ready yet" };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      },
+    });
+    tempDirs.push(handle.socketDir);
+
+    try {
+      expect(probeTimestamps).toHaveLength(3);
+      expect(probeTimestamps[1] - probeTimestamps[0]).toBeGreaterThanOrEqual(950);
+      expect(probeTimestamps[2] - probeTimestamps[1]).toBeGreaterThanOrEqual(950);
+    } finally {
+      await handle.stop();
+    }
   });
 });

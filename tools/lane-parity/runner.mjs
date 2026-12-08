@@ -140,6 +140,8 @@ function buildCleanHelperEnv(sourceEnv, runDirs, nodeRoots) {
     XDG_STATE_HOME: runDirs.state,
     XDG_CACHE_HOME: runDirs.cache,
     CLAUDE_CONFIG_DIR: runDirs.claude,
+    CODEX_HOME: runDirs.codex,
+    PI_CODING_AGENT_DIR: runDirs.pi,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
   };
@@ -517,6 +519,8 @@ export async function runParity(options = {}) {
             state: join(runRoot, "_rex", "s"),
             cache: join(runRoot, "_rex", "k"),
             claude: join(runRoot, "_rex", "cl"),
+            codex: join(runRoot, "_rex", "cx"),
+            pi: join(runRoot, "_rex", "pi"),
             tmp: join(runRoot, "_rex", "t"),
           };
           rexServerHandle = await options.startRexServer({
@@ -550,6 +554,8 @@ export async function runParity(options = {}) {
           state: join(runRoot, "_rex", "s"),
           cache: join(runRoot, "_rex", "k"),
           claude: join(runRoot, "_rex", "cl"),
+          codex: join(runRoot, "_rex", "cx"),
+          pi: join(runRoot, "_rex", "pi"),
           tmp: join(runRoot, "_rex", "t"),
         };
         const starter = options.startRexServer ?? startRexServer;
@@ -616,6 +622,8 @@ export async function runParity(options = {}) {
         state: join(slotRoot, "s"),
         cache: join(slotRoot, "k"),
         claude: join(slotRoot, "cl"),
+        codex: join(slotRoot, "cx"),
+        pi: join(slotRoot, "pi"),
         tmp: join(slotRoot, "t"),
         helperHome: join(slotRoot, "h"),
         rexBin: join(slotRoot, "rb"),

@@ -23,6 +23,7 @@ import {
   ParityRefusalError,
   classifyInvocation,
   validateAgentConfigs,
+  validatePromptFrontmatter,
 } from "./policy.mjs";
 import { assertProjectConfigsSafe } from "./project-config.mjs";
 
@@ -49,6 +50,8 @@ export const TOOL_ENV_ALLOWLIST = new Set([
   "XDG_STATE_HOME",
   "XDG_CACHE_HOME",
   "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "PI_CODING_AGENT_DIR",
 ]);
 
 export const REX_SERVER_ENV_ALLOWLIST = new Set([
@@ -57,6 +60,8 @@ export const REX_SERVER_ENV_ALLOWLIST = new Set([
   "XDG_STATE_HOME",
   "XDG_CACHE_HOME",
   "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "PI_CODING_AGENT_DIR",
   "TMPDIR",
   "REX_SERVER",
   "PATH",
@@ -73,6 +78,8 @@ const OWNED_ENV_DIRS = [
   "XDG_STATE_HOME",
   "XDG_CACHE_HOME",
   "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "PI_CODING_AGENT_DIR",
   "TMPDIR",
 ];
 
@@ -575,7 +582,7 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
 }
 
 export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
-  const required = ["home", "config", "state", "cache", "claude", "tmp"];
+  const required = ["home", "config", "state", "cache", "claude", "codex", "pi", "tmp"];
   for (const key of required) {
     if (!serverDirs || typeof serverDirs[key] !== "string" || !isAbsolute(serverDirs[key])) {
       throw new ParityRefusalError(
@@ -605,6 +612,8 @@ export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
     XDG_STATE_HOME: serverDirs.state,
     XDG_CACHE_HOME: serverDirs.cache,
     CLAUDE_CONFIG_DIR: serverDirs.claude,
+    CODEX_HOME: serverDirs.codex,
+    PI_CODING_AGENT_DIR: serverDirs.pi,
     TMPDIR: serverDirs.tmp,
     REX_SERVER: rexServer,
     PATH: systemPathDirs.join(PATH_DELIMITER),
@@ -709,6 +718,8 @@ export function buildToolEnv({
   env.XDG_STATE_HOME = runDirs.state;
   env.XDG_CACHE_HOME = runDirs.cache;
   env.CLAUDE_CONFIG_DIR = runDirs.claude;
+  env.CODEX_HOME = runDirs.codex;
+  env.PI_CODING_AGENT_DIR = runDirs.pi;
   env.TMPDIR = runDirs.tmp;
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = join(runDirs.config, "gitconfig");
@@ -950,6 +961,21 @@ export function assertLaunchGuard({
         "unsafe-option-path",
         `option "${pathOpt.flag}" path "${rawVal}" resolves outside allowed run directory`,
       );
+    }
+    if (pathOpt.kind === "prompt-file") {
+      let isRegularFile = false;
+      try {
+        isRegularFile = statSync(realTarget).isFile();
+      } catch {
+        isRegularFile = false;
+      }
+      if (isRegularFile) {
+        const promptContent = readFileSync(realTarget, "utf8");
+        validatePromptFrontmatter(promptContent, {
+          allowedAgents: runCtx.allowedAgents ?? ALLOWED_STUB_AGENTS,
+          filePath: rawVal,
+        });
+      }
     }
   }
 

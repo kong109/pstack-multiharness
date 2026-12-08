@@ -293,7 +293,7 @@ export const COMMAND_OPTION_SPECS = Object.freeze({
     valueShort: new Set(),
   },
   "reap-agents": {
-    boolLong: new Set(["--force", "--dry-run"]),
+    boolLong: new Set(["--force"]),
     valueLong: new Set(["--hours"]),
     optValueLong: new Set(),
     boolShort: new Set(["f"]),
@@ -374,6 +374,105 @@ export class ParityRefusalError extends Error {
     this.name = "ParityRefusalError";
     this.code = code;
   }
+}
+
+export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-project-config") {
+  const parser = globalThis.Bun?.YAML?.parse;
+  if (typeof parser !== "function") {
+    throw new ParityRefusalError(
+      "yaml-parser-unavailable",
+      `cannot validate ${filePath}: Bun.YAML.parse is unavailable`,
+    );
+  }
+  if (typeof text !== "string") {
+    throw new ParityRefusalError(errorCode, `${filePath}: YAML content must be a string`);
+  }
+  if (text.trim().length === 0) return null;
+  try {
+    return parser(text);
+  } catch (err) {
+    throw new ParityRefusalError(
+      errorCode,
+      `${filePath}: failed to parse YAML: ${err?.message ?? String(err)}`,
+    );
+  }
+}
+
+export function splitPromptFrontmatter(content) {
+  if (typeof content !== "string") return null;
+  const lines = content.split(/\r?\n/);
+  if (lines.length === 0 || lines[0].trim() !== "---") {
+    return null;
+  }
+  for (let i = 1; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed === "---" || trimmed === "...") {
+      return lines.slice(1, i).join("\n");
+    }
+  }
+  return null;
+}
+
+export function validatePromptFrontmatter(
+  content,
+  { allowedAgents = ALLOWED_STUB_AGENTS, filePath = "<prompt-file>" } = {},
+) {
+  const yamlText = splitPromptFrontmatter(content);
+  if (yamlText === null) return { foreachAgents: [] };
+
+  const parsed = parseYamlStrict(yamlText, filePath, "invalid-prompt-frontmatter");
+  if (parsed === null || parsed === undefined) return { foreachAgents: [] };
+  if (!isPlainObject(parsed)) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt frontmatter must be a YAML mapping`,
+    );
+  }
+
+  const foreachAgents = [];
+  if (parsed.foreach !== undefined && parsed.foreach !== null) {
+    if (!isPlainObject(parsed.foreach) || Object.keys(parsed.foreach).length === 0) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: prompt frontmatter foreach must be a non-empty mapping`,
+      );
+    }
+    const allowedSet = new Set(allowedAgents);
+    for (const [rawKey, rawValues] of Object.entries(parsed.foreach)) {
+      const key = rawKey.trim();
+      if (!Array.isArray(rawValues) || rawValues.length === 0) {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: prompt frontmatter foreach.${rawKey} must be a non-empty list`,
+        );
+      }
+      for (const rawVal of rawValues) {
+        if (typeof rawVal !== "string" || rawVal.length === 0) {
+          throw new ParityRefusalError(
+            key === "agent" ? "disallowed-agent" : "invalid-prompt-frontmatter",
+            `${filePath}: prompt frontmatter foreach.${rawKey} values must be non-empty strings`,
+          );
+        }
+        if (key === "agent") {
+          if (!allowedSet.has(rawVal)) {
+            throw new ParityRefusalError(
+              "disallowed-agent",
+              `${filePath}: prompt frontmatter foreach.agent "${rawVal}" is not in allowed stub agents`,
+            );
+          }
+          foreachAgents.push(rawVal);
+        }
+        if (!isSafeName(rawKey) || !isSafeName(rawVal)) {
+          throw new ParityRefusalError(
+            "invalid-name",
+            `${filePath}: prompt frontmatter foreach "${rawKey}": "${rawVal}" must start with a letter or digit`,
+          );
+        }
+      }
+    }
+  }
+
+  return { foreachAgents };
 }
 
 export function isSafeName(value) {
@@ -564,6 +663,7 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
   const positionals = [];
   const configPaths = [];
   const pathOptions = [];
+  const promptFiles = [];
   const layoutNames = [];
   const seenLong = new Set();
   const seenShort = new Set();
@@ -717,7 +817,10 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
           }
         }
         if (cmd === "add" && flag === "--foreach") {
-          const pairs = val.split(";").filter(Boolean);
+          const pairs = val
+            .split(";")
+            .map((segment) => segment.trim())
+            .filter(Boolean);
           if (pairs.length === 0) {
             return {
               kind: "refuse",
@@ -734,9 +837,30 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
                 reason: `option "${flag}" entry "${pair}" must have the form key:val1,val2`,
               };
             }
-            const k = pair.slice(0, colonIdx);
-            const items = pair.slice(colonIdx + 1).split(",");
-            if (!isSafeName(k) || items.length === 0 || !items.every((item) => isSafeName(item))) {
+            const k = pair.slice(0, colonIdx).trim();
+            const items = pair
+              .slice(colonIdx + 1)
+              .split(",")
+              .map((item) => item.trim());
+            if (k === "agent") {
+              for (const item of items) {
+                if (item.length > 0 && !allowedSet.has(item)) {
+                  return {
+                    kind: "refuse",
+                    code: "disallowed-agent",
+                    reason: `foreach agent "${item}" is not in allowed stub agents`,
+                  };
+                }
+              }
+            }
+            if (items.length === 0 || items.some((item) => item.length === 0)) {
+              return {
+                kind: "refuse",
+                code: "invalid-name",
+                reason: `option "${flag}" entry "${pair}" must not contain empty values`,
+              };
+            }
+            if (!isSafeName(k) || !items.every((item) => isSafeName(item))) {
               return {
                 kind: "refuse",
                 code: "invalid-name",
@@ -772,6 +896,16 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
           configPaths.push(val);
           pathOptions.push({ flag, value: val, scope: "repo" });
         }
+        if (cmd === "add" && flag === "--prompt") {
+          try {
+            validatePromptFrontmatter(val, { allowedAgents: allowedSet, filePath: "--prompt" });
+          } catch (err) {
+            if (err instanceof ParityRefusalError) {
+              return { kind: "refuse", code: err.code, reason: err.message };
+            }
+            throw err;
+          }
+        }
         if ((cmd === "add" || cmd === "open") && flag === "--prompt-file") {
           if (val.startsWith("~") || val.includes("\0")) {
             return {
@@ -780,7 +914,8 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
               reason: `option "${flag}" path "${val}" leaves the run's directories`,
             };
           }
-          pathOptions.push({ flag, value: val, scope: "run" });
+          promptFiles.push(val);
+          pathOptions.push({ flag, value: val, scope: "run", kind: "prompt-file" });
         }
         if (cmd === "send" && flag === "--file") {
           if (val.startsWith("~") || val.includes("\0")) {
@@ -890,6 +1025,16 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
             }
             layoutNames.push(val);
           }
+          if (cmd === "add" && ch === "p") {
+            try {
+              validatePromptFrontmatter(val, { allowedAgents: allowedSet, filePath: "-p" });
+            } catch (err) {
+              if (err instanceof ParityRefusalError) {
+                return { kind: "refuse", code: err.code, reason: err.message };
+              }
+              throw err;
+            }
+          }
           if ((cmd === "add" || cmd === "open") && ch === "P") {
             if (val.startsWith("~") || val.includes("\0")) {
               return {
@@ -898,7 +1043,8 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
                 reason: `option "-P" path "${val}" leaves the run's directories`,
               };
             }
-            pathOptions.push({ flag: "-P", value: val, scope: "run" });
+            promptFiles.push(val);
+            pathOptions.push({ flag: "-P", value: val, scope: "run", kind: "prompt-file" });
           }
           if (cmd === "send" && ch === "f") {
             if (val.startsWith("~") || val.includes("\0")) {
@@ -931,6 +1077,7 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
     positionals,
     configPaths,
     pathOptions,
+    promptFiles,
     layoutNames,
     seenLong,
     seenShort,
@@ -1192,6 +1339,7 @@ export function classifyInvocation(argv, opts = {}) {
     kind: "both",
     configPaths: parsed.configPaths,
     pathOptions: parsed.pathOptions,
+    promptFiles: parsed.promptFiles,
     layoutNames: parsed.layoutNames,
   };
 }
@@ -1316,9 +1464,29 @@ export function validateCase(parityCase, opts = {}) {
 
   let mode = "both";
   let laneOnlyReason = null;
+  const writtenFiles = new Map();
+  const allowedAgents = opts.allowedAgents ?? ALLOWED_STUB_AGENTS;
+
+  const checkWrittenPromptFiles = (promptFiles) => {
+    for (const pf of promptFiles ?? []) {
+      if (typeof pf !== "string" || pf.length === 0) continue;
+      const normPf = posix.normalize(pf.replace(/\\/g, "/"));
+      if (writtenFiles.has(normPf)) {
+        validatePromptFrontmatter(writtenFiles.get(normPf), {
+          allowedAgents,
+          filePath: pf,
+        });
+      }
+    }
+  };
 
   for (const step of parityCase.setup) {
     const stepClass = validateSetupStep(step, opts);
+    if (stepClass.kind === "write") {
+      writtenFiles.set(posix.normalize(step[1].replace(/\\/g, "/")), step[2]);
+    } else if (step[0] === "{tool}") {
+      checkWrittenPromptFiles(stepClass.promptFiles);
+    }
     if (stepClass.kind === "lane-only") {
       mode = "lane-only";
       laneOnlyReason = laneOnlyReason ?? stepClass.reason;
@@ -1332,6 +1500,7 @@ export function validateCase(parityCase, opts = {}) {
       `case "${parityCase.name}" refused: ${argvClass.reason}`,
     );
   }
+  checkWrittenPromptFiles(argvClass.promptFiles);
   if (argvClass.kind === "lane-only") {
     mode = "lane-only";
     laneOnlyReason = laneOnlyReason ?? argvClass.reason;
@@ -1568,7 +1737,7 @@ export function validateProjectConfigObject(
 ) {
   const layouts = new Set();
   if (parsed === null || parsed === undefined) {
-    return { layouts, worktreeDir: parsed.worktree_dir ?? null };
+    return { layouts, worktreeDir: null };
   }
   if (!isPlainObject(parsed)) {
     throw new ParityRefusalError(

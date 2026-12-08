@@ -20,6 +20,7 @@ import { buildRexServerEnv, buildServerGitConfig, canonicalPathWithParent } from
 import { ParityRefusalError } from "./policy.mjs";
 
 const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
+export const MIN_READY_POLL_INTERVAL_MS = 1_000;
 
 function isExecutableFile(filePath) {
   try {
@@ -238,6 +239,7 @@ export async function startRexServer({
   serverDirs,
   sourceEnv = {},
   readyTimeoutMs = 15_000,
+  readyPollIntervalMs = MIN_READY_POLL_INTERVAL_MS,
   socketInfo = null,
   exec = defaultExec,
 } = {}) {
@@ -246,6 +248,10 @@ export async function startRexServer({
     throw new ParityRefusalError("rex-not-found", "rex binary not found on PATH or standard install location");
   }
 
+  const pollIntervalMs = Math.max(
+    MIN_READY_POLL_INTERVAL_MS,
+    Number.isFinite(readyPollIntervalMs) ? readyPollIntervalMs : MIN_READY_POLL_INTERVAL_MS,
+  );
   const createdSocketDir = !socketInfo;
   const sock = socketInfo ?? createShortSocketDir();
 
@@ -256,6 +262,8 @@ export async function startRexServer({
     serverDirs.state,
     serverDirs.cache,
     serverDirs.claude,
+    serverDirs.codex,
+    serverDirs.pi,
     serverDirs.tmp,
   ]) {
     mkdirSync(dir, { recursive: true });
@@ -368,7 +376,7 @@ export async function startRexServer({
         lastErr = err?.message ?? String(err);
       }
 
-      await sleep(100);
+      await sleep(pollIntervalMs);
     }
 
     const logTail = readLogTail();

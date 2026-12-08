@@ -2235,3 +2235,781 @@ describe("Round 3 verification regressions", () => {
     }
   });
 });
+
+describe("Issue #107 failure-path scrubbing and open check regressions", () => {
+  test("open reports truthful session creation flags, callerLocationChecked, and no hardcoded sessionFrontRequiresClient", async () => {
+    const cfg = parseLaneConfig(
+      "hosts:\n  box-lnx: { os: linux, projects: /srv/work, rex: box-lnx }\n",
+    );
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          callerLocation: {
+            session_id: "sess-caller",
+            window_id: "win-caller",
+            block_id: "blk-caller",
+          },
+          preExistingSession: {
+            sessionId: "sess-caller",
+            label: "caller-sess",
+            windowId: "win-caller",
+            windowLabel: "caller-tab",
+            blockId: "blk-caller",
+          },
+        },
+        "box-lnx": {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-lnx",
+          account: "remuser",
+          homeDir: "/home/remuser",
+          callerLocation: null,
+          preExistingSession: {
+            sessionId: "sess-rem",
+            label: "rem-sess",
+            windowId: "win-rem",
+            windowLabel: "rem-tab",
+            blockId: "blk-rem",
+          },
+        },
+      },
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "opn107",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: { REX_BLOCK: "blk-caller" },
+      timings: FAST_TIMINGS,
+    });
+
+    const ctrlOpen = report.hosts[0].operations.open;
+    const remOpen = report.hosts[1].operations.open;
+
+    expect(ctrlOpen.ok).toBe(true);
+    expect(ctrlOpen.data.sessionOnePaneCreated).toBe(true);
+    expect(ctrlOpen.data.sessionTwoPanesCreated).toBe(true);
+    expect(ctrlOpen.data.callerLocationChecked).toBe(true);
+    expect(ctrlOpen.data.sessionOnePaneBg).toBeUndefined();
+    expect(ctrlOpen.data.sessionTwoPanesBg).toBeUndefined();
+    expect(ctrlOpen.data.sessionFrontRequiresClient).toBeUndefined();
+    expect(ctrlOpen.detail).not.toContain("sessionFront=requires-client");
+
+    expect(remOpen.ok).toBe(true);
+    expect(remOpen.data.sessionOnePaneCreated).toBe(true);
+    expect(remOpen.data.sessionTwoPanesCreated).toBe(true);
+    expect(remOpen.data.callerLocationChecked).toBe(false);
+    expect(remOpen.data.sessionFrontRequiresClient).toBeUndefined();
+  });
+
+  test("scrubs unlearned home paths with spaces, non-ASCII names, and /c/Users or /mnt/c/Users forms on early failure", async () => {
+    const cfg = parseLaneConfig(
+      [
+        "hosts:",
+        "  box-win: { os: windows, projects: D:/work, rex: box-win }",
+        "  box-lnx: { os: linux, projects: /srv/work, rex: box-lnx }",
+      ].join("\n"),
+    );
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+        "box-win": {
+          unreachable: true,
+          unreachableStderr:
+            'user Jane Doe failed reading C:\\Users\\Jane Doe\\AppData\\Local\\rex, "C:\\Users\\Jane Doe", ' +
+            "C:/Users/Jörg Müller/.config/rex, /c/Users/msysuser/.ssh/id_ed25519, " +
+            "/c/Users/Jane Doe/.ssh/config, /mnt/c/Users/wsluser/work, " +
+            "and C:\\Users\\Alice failed reading /tmp/foo",
+        },
+        "box-lnx": {
+          unreachable: true,
+          unreachableStderr:
+            "failed for jörg at /home/jörg/.local/state/rex and /Users/naïve/Library/rex",
+        },
+      },
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "unspc1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const winDetail = report.hosts[1].operations.available.detail;
+    const lnxDetail = report.hosts[2].operations.available.detail;
+    expect(winDetail).toContain("<home>\\AppData\\Local\\rex");
+    expect(winDetail).toContain('"<home>"');
+    expect(winDetail).toContain("<home>/.config/rex");
+    expect(winDetail).toContain("<home>/.ssh/id_ed25519");
+    expect(winDetail).toContain("<home>/.ssh/config");
+    expect(winDetail).toContain("<home>/work");
+    expect(winDetail).toContain("<home> failed reading /tmp/foo");
+    expect(lnxDetail).toContain("<home>/.local/state/rex");
+    expect(lnxDetail).toContain("<home>/Library/rex");
+
+    const combined = JSON.stringify(report) + "\n" + formatMarkdownReport(report);
+    for (const secret of ["Jane Doe", "Doe", "Jörg", "Müller", "msysuser", "wsluser", "Alice", "jörg", "naïve"]) {
+      expect(combined.toLowerCase()).not.toContain(secret.toLowerCase());
+    }
+  });
+
+  test("pre-existing window labels equal to detail or filename words do not corrupt probe details or leftover filenames", async () => {
+    const cfg = parseLaneConfig(
+      [
+        "hosts:",
+        "  box-out: { os: linux, projects: /srv/work, rex: box-out }",
+        "  box-api: { os: linux, projects: /srv/work, rex: box-api }",
+        "  box-dead: { os: linux, projects: /srv/work, rex: box-dead }",
+      ].join("\n"),
+    );
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-put",
+            label: "existing-put",
+            windowId: "win-put",
+            windowLabel: "put",
+            blockId: "blk-put",
+          },
+        },
+        "box-out": {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-out",
+          account: "remuser",
+          homeDir: "/home/remuser",
+          preExistingSession: {
+            sessionId: "sess-out",
+            label: "existing-out",
+            windowId: "win-out",
+            windowLabel: "output",
+            blockId: "blk-out",
+          },
+        },
+        "box-api": {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-api",
+          account: "remuser",
+          homeDir: "/home/remuser",
+          preExistingSession: {
+            sessionId: "sess-api",
+            label: "existing-api",
+            windowId: "win-api",
+            windowLabel: "api",
+            blockId: "blk-api",
+          },
+        },
+        "box-dead": {
+          unreachable: true,
+          unreachableStderr: "cannot inspect window output or api or put on box-dead",
+        },
+      },
+      onRun: async ({ hostKey, rest, next }) => {
+        if (hostKey === "local" && rest[0] === "api" && rest[4] === "session.new_block" && String(rest[5] ?? "").includes("rmSync")) {
+          return { code: 1, stdout: "", stderr: "rm blocked", durationMs: 2, timedOut: false };
+        }
+        return next();
+      },
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "lbl107",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const ctrl = report.hosts[0];
+    expect(ctrl.cleanup.verified).toBe(false);
+    expect(ctrl.cleanup.remainingFiles).toEqual(["probe-107-lbl107-put.txt"]);
+    expect(ctrl.cleanup.errors.some((e) => e.includes("probe-107-lbl107-put.txt"))).toBe(true);
+    expect(ctrl.cleanup.errors.join("\n")).not.toContain("<existing-window>");
+
+    const outHost = report.hosts[1];
+    expect(outHost.operations.exec.detail).toContain("output=true");
+    expect(outHost.operations.exec.detail).not.toContain("<existing-window>");
+
+    const apiHost = report.hosts[2];
+    expect(apiHost.operations.available.detail).toContain("api rev 31");
+    expect(apiHost.operations.available.detail).not.toContain("<existing-window>");
+
+    const deadHost = report.hosts[3];
+    expect(deadHost.operations.available.detail).not.toContain("box-dead");
+    expect(deadHost.operations.available.detail).toContain("<existing-window>");
+  });
+
+  test("open marks dependent background and session flags false when baseline inspect times out or caller changes tabs", async () => {
+    const runWithInspectFailure = async (failOnInspectIndex) => {
+      let inspectCountInOpen = 0;
+      let inOpen = false;
+      const fake = createFakeRexCluster({
+        hosts: {
+          local: {
+            rexVersion: "1.0.1",
+            apiRevision: 31,
+            instanceId: "inst-ctrl",
+            account: "localuser",
+            homeDir: "/Users/localuser",
+          },
+        },
+        onRun: async ({ rest, next }) => {
+          if (rest[0] === "window" && rest[1] === "new" && rest[4]?.includes("-win-1")) {
+            inOpen = true;
+          }
+          if (inOpen && rest[0] === "session" && rest[1] === "inspect") {
+            inspectCountInOpen += 1;
+            if (inspectCountInOpen === failOnInspectIndex) {
+              return { code: 124, stdout: "", stderr: "timed out", durationMs: 5, timedOut: true };
+            }
+          }
+          if (inOpen && rest[0] === "send") {
+            inOpen = false;
+          }
+          return next();
+        },
+      });
+      const report = await runProbe({
+        config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+        runner: fake.runner,
+        issueNumber: 107,
+        runId: `opnb${failOnInspectIndex}`,
+        platform: "darwin",
+        localHome: "/Users/localuser",
+        localUser: "localuser",
+        env: {},
+        timings: FAST_TIMINGS,
+      });
+      return report.hosts[0].operations.open;
+    };
+
+    const failInsp1 = await runWithInspectFailure(1);
+    expect(failInsp1.ok).toBe(false);
+    expect(failInsp1.data.windowOnePaneFocus).toBe(false);
+    expect(failInsp1.data.windowOnePaneBg).toBe(false);
+
+    const failInsp2Focus = await runWithInspectFailure(3);
+    expect(failInsp2Focus.ok).toBe(false);
+    expect(failInsp2Focus.data.windowTwoPanesFocus).toBe(false);
+    expect(failInsp2Focus.data.windowTwoPanesBg).toBe(false);
+
+    const failInsp2Bg = await runWithInspectFailure(4);
+    expect(failInsp2Bg.ok).toBe(false);
+    expect(failInsp2Bg.data.windowTwoPanesBg).toBe(false);
+    expect(failInsp2Bg.data.sessionOnePaneCreated).toBe(false);
+    expect(failInsp2Bg.data.sessionTwoPanesCreated).toBe(false);
+
+    const tabChangeFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-caller",
+            label: "caller-sess",
+            windowId: "win-caller",
+            windowLabel: "caller-tab",
+            blockId: "blk-caller",
+          },
+          callerLocation: {
+            session_id: "sess-caller",
+            window_id: "win-caller",
+            block_id: "blk-caller",
+          },
+        },
+      },
+      onRun: async ({ rest, srv, next }) => {
+        const res = await next();
+        if (rest[0] === "new" && rest[1]?.includes("-sess-1")) {
+          srv.spec.callerLocation = {
+            session_id: "sess-caller",
+            window_id: "win-other-tab",
+            block_id: "blk-caller",
+          };
+        }
+        return res;
+      },
+    });
+    const tabChangeReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: tabChangeFake.runner,
+      issueNumber: 107,
+      runId: "opntab",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: { REX_BLOCK: "blk-caller" },
+      timings: FAST_TIMINGS,
+    });
+    expect(tabChangeReport.hosts[0].operations.open.ok).toBe(false);
+    expect(tabChangeReport.hosts[0].operations.open.data.sessionOnePaneCreated).toBe(false);
+    expect(tabChangeReport.hosts[0].operations.open.data.sessionTwoPanesCreated).toBe(false);
+  });
+
+  test("find fails on missing pre-existing window or discovery timeout, and names both methods when mixed", async () => {
+    const noPreFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+    });
+    const noPreReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: noPreFake.runner,
+      issueNumber: 107,
+      runId: "fndno1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+    expect(noPreReport.hosts[0].operations.find.ok).toBe(false);
+    expect(noPreReport.hosts[0].operations.find.status).toBe("partial");
+
+    let timedOutInspect = false;
+    const timeoutFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-pre",
+            label: "existing-sess",
+            windowId: "win-pre",
+            windowLabel: "unique-pre-tab",
+            blockId: "blk-pre",
+          },
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        if (rest[0] === "session" && rest[1] === "inspect" && rest[2] === "sess-pre") {
+          if (timedOutInspect) {
+            return { code: 124, stdout: "", stderr: "discovery timed out", durationMs: 5, timedOut: true };
+          }
+          timedOutInspect = true;
+        }
+        return next();
+      },
+    });
+    const timeoutReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: timeoutFake.runner,
+      issueNumber: 107,
+      runId: "fndto1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+    expect(timeoutReport.hosts[0].operations.find.ok).toBe(false);
+    expect(timeoutReport.hosts[0].operations.find.status).toBe("fail");
+
+    const mixedFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-pre",
+            label: "existing-sess",
+            windowId: "win-pre",
+            windowLabel: "unique-pre-tab",
+            blockId: "blk-pre",
+          },
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        if (rest[0] === "api" && rest[1] === "call" && rest[2] === "target.resolve") {
+          const payload = JSON.parse(rest[3] ?? "{}");
+          if (Array.isArray(payload.kinds) && payload.kinds.includes("window")) {
+            return { code: 1, stdout: "", stderr: "window resolve unsupported", durationMs: 1, timedOut: false };
+          }
+        }
+        return next();
+      },
+    });
+    const mixedReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: mixedFake.runner,
+      issueNumber: 107,
+      runId: "fndmx1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+    const mixedFind = mixedReport.hosts[0].operations.find;
+    expect(mixedFind.ok).toBe(true);
+    expect(mixedFind.command).toContain("target.resolve");
+    expect(mixedFind.command).toContain("session inspect --json");
+    expect(mixedFind.command).not.toContain("ls --json");
+  });
+
+  test("isCurrent fails when REX_BLOCK is unset and whoami has a session_id without block_id", async () => {
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          callerLocation: {
+            session_id: "sess-caller",
+            window_id: "win-caller",
+            block_id: null,
+          },
+        },
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "cur107",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(report.hosts[0].operations.isCurrent.ok).toBe(false);
+    expect(report.hosts[0].operations.isCurrent.status).toBe("fail");
+  });
+
+  test("close fails when post-close session inspect omits the windows list", async () => {
+    let sawCloseWindow = false;
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+      onRun: async ({ rest, srv, next }) => {
+        if (rest[0] === "window" && rest[1] === "close") {
+          const wid = rest[4];
+          if (srv.windows.get(wid)?.label?.includes("-cls-w")) {
+            sawCloseWindow = true;
+          }
+        }
+        if (sawCloseWindow && rest[0] === "session" && rest[1] === "inspect") {
+          sawCloseWindow = false;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ session_id: rest[2], label: "probe-107-clsomi-main", active_window_id: null }),
+            stderr: "",
+            durationMs: 2,
+            timedOut: false,
+          };
+        }
+        return next();
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "clsomi",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(report.hosts[0].operations.close.ok).toBe(false);
+    expect(report.hosts[0].operations.close.data.window).toBe(false);
+  });
+
+  test("one-pane open variants reject windows and sessions created with zero panes", async () => {
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+      onRun: async ({ rest, srv, next }) => {
+        const res = await next();
+        if (rest[0] === "window" && rest[1] === "new" && (rest[4]?.includes("-win-1") || rest[4]?.includes("-win-bg"))) {
+          const parsed = JSON.parse(res.stdout);
+          const win = srv.windows.get(parsed.window_id);
+          if (win) win.blockIds = [];
+          parsed.block_ids = [];
+          return { ...res, stdout: JSON.stringify(parsed) };
+        }
+        if (rest[0] === "new" && rest[1]?.includes("-sess-1")) {
+          const parsed = JSON.parse(res.stdout);
+          const wid = parsed.initial_windows?.[0]?.window_id;
+          const win = srv.windows.get(wid);
+          if (win) win.blockIds = [];
+          if (parsed.initial_windows?.[0]) parsed.initial_windows[0].block_ids = [];
+          return { ...res, stdout: JSON.stringify(parsed) };
+        }
+        return res;
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "zpane1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const openOp = report.hosts[0].operations.open;
+    expect(openOp.ok).toBe(false);
+    expect(openOp.data.windowOnePaneFocus).toBe(false);
+    expect(openOp.data.windowOnePaneBg).toBe(false);
+    expect(openOp.data.sessionOnePaneCreated).toBe(false);
+    expect(openOp.data.windowTwoPanesFocus).toBe(true);
+    expect(openOp.data.windowTwoPanesBg).toBe(true);
+    expect(openOp.data.sessionTwoPanesCreated).toBe(true);
+  });
+
+  test("cleanup sweep retries a transient kill failure and still verifies zero leftovers", async () => {
+    let droppedCreate = false;
+    let failedSweepKillOnce = false;
+    let orphanId = null;
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        if (!droppedCreate && rest[0] === "new" && rest[1]?.includes("-sess-1")) {
+          droppedCreate = true;
+          const created = await next();
+          orphanId = JSON.parse(created.stdout).session_id;
+          return { code: 1, stdout: "", stderr: "reply lost after create", durationMs: 4, timedOut: true };
+        }
+        if (rest[0] === "kill" && orphanId && rest[1] === orphanId && !failedSweepKillOnce) {
+          failedSweepKillOnce = true;
+          return { code: 1, stdout: "", stderr: "transient transport error", durationMs: 3, timedOut: false };
+        }
+        return next();
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "swprty",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(failedSweepKillOnce).toBe(true);
+    expect(report.hosts[0].cleanup.verified).toBe(true);
+    expect(report.hosts[0].cleanup.errors).toEqual([]);
+    expect(fake.servers.get("local").sessions.size).toBe(0);
+  });
+
+  test("abort with a session create still in flight settles and sweeps it or reports unverified cleanup", async () => {
+    const settledAbort = new AbortController();
+    const settledFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        if (rest[0] === "new" && rest[1]?.includes("-sess-1")) {
+          settledAbort.abort("mid-create abort");
+          await new Promise((r) => setTimeout(r, 35));
+          return next();
+        }
+        return next();
+      },
+    });
+
+    const settledReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: settledFake.runner,
+      issueNumber: 107,
+      runId: "abset1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: { ...FAST_TIMINGS, abortSettleTimeoutMs: 250 },
+      signal: settledAbort.signal,
+      handleSignals: false,
+    });
+
+    expect(settledReport.aborted).toBe(true);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(settledFake.servers.get("local").sessions.size).toBe(0);
+    expect(settledReport.hosts[0].cleanup.verified).toBe(true);
+
+    const stuckAbort = new AbortController();
+    let releaseStuck;
+    const stuckFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        if (rest[0] === "new" && rest[1]?.includes("-sess-1")) {
+          stuckAbort.abort("stuck-create abort");
+          await new Promise((r) => {
+            releaseStuck = r;
+          });
+          return next();
+        }
+        return next();
+      },
+    });
+
+    const stuckReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: stuckFake.runner,
+      issueNumber: 107,
+      runId: "abstk1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: { ...FAST_TIMINGS, abortSettleTimeoutMs: 40 },
+      signal: stuckAbort.signal,
+      handleSignals: false,
+    });
+    if (releaseStuck) releaseStuck();
+
+    expect(stuckReport.aborted).toBe(true);
+    expect(stuckReport.hosts[0].cleanup.verified).toBe(false);
+    expect(stuckReport.hosts[0].cleanup.errors.some((e) => /in flight/i.test(e))).toBe(true);
+  });
+
+  test("scrubs a common-word host key such as main without corrupting probe session names or placeholders", async () => {
+    const cfg = parseLaneConfig(
+      "hosts:\n  main: { os: linux, projects: /srv/work, rex: main }\n  home: { os: macos, projects: /srv/work, rex: home }\n",
+    );
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+        main: {
+          unreachable: true,
+          unreachableStderr: "failed to connect to server main at /home/secretdev/.rex: connection refused",
+        },
+        home: {
+          unreachable: true,
+          unreachableStderr: "failed to connect to server home at /Users/macdev/.rex: connection refused",
+        },
+      },
+      leakSessionAfterKill: true,
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "hst107",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const ctrl = report.hosts[0];
+    expect(ctrl.cleanup.verified).toBe(false);
+    expect(ctrl.cleanup.remainingSessions).toContain("probe-107-hst107-main");
+
+    const mainHost = report.hosts[1];
+    expect(mainHost.operations.available.detail).toBe("failed to connect to server <host> at <home>/.rex: connection refused");
+    expect(mainHost.operations.available.detail).not.toContain("main");
+
+    const homeHost = report.hosts[2];
+    expect(homeHost.operations.available.detail).toBe("failed to connect to server <host> at <home>/.rex: connection refused");
+    expect(homeHost.operations.available.detail).not.toContain("<<host>>");
+  });
+});

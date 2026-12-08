@@ -343,18 +343,45 @@ async function resolveRepoBaseForWorktree(io, worktree) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} path
+ * @returns {Promise<boolean>}
+ */
+async function directoryGone(io, path) {
+  const probe = await io.exec(["node", "-e", `
+    try {
+      const stat = require("node:fs").statSync(process.argv[1]);
+      process.stdout.write(stat.isDirectory() ? "directory" : "gone");
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "ELOOP"].includes(error.code)) throw error;
+      process.stdout.write("gone");
+    }
+  `, "--", path]);
+  if (probe.code !== 0) throw new LaneError("error", probe.stderr);
+  return probe.stdout.trim() === "gone";
+}
+
+/**
  * @param {Context} context
  * @param {string} worktree
  * @param {string} project
+ * @param {string} [recordedDir]
  * @returns {Promise<ControllerCheckout | null>}
  */
-async function controllerCheckout(context, worktree, project) {
+async function controllerCheckout(context, worktree, project, recordedDir) {
   try {
-    if ((await projectOf(context.local, worktree)) === project) {
-      const [main] = await worktreeList(context.local, worktree);
-      if (main) return { repoDir: projectDirName(main.path, main.bare), controllerRoot: main.path };
+    const entries = await worktreeList(context.local, worktree);
+    const recordedRoot = recordedDir && canonOrSelf(worktree);
+    if (!recordedRoot || entries.some((entry) => entry.path === recordedRoot)) {
+      const main = entries[0];
+      if (!main || (await projectOf(context.local, worktree)) !== project) return null;
+      return { repoDir: projectDirName(main.path, main.bare), controllerRoot: main.path };
     }
   } catch {}
+  if (recordedDir) {
+    const gone = await directoryGone(context.local, worktree).catch(() => false);
+    if (!gone) return { repoDir: recordedDir, controllerRoot: worktree };
+  }
   return null;
 }
 
@@ -372,7 +399,7 @@ async function controllerAliasForLane(context, lane) {
     p.project === lane.project && p.host === lane.host && p.handle === lane.handle
   );
   if (typeof previous?.controllerRoot === "string") {
-    const checkout = await controllerCheckout(context, previous.controllerRoot, lane.project);
+    const checkout = await controllerCheckout(context, previous.controllerRoot, lane.project, previous.repoDir);
     if (checkout?.controllerRoot === previous.controllerRoot) return checkout;
   } else if (previous?.repoDir && previous.repoDir !== containerRepoNameFromPath(previous.worktree)) {
     return { repoDir: previous.repoDir };
@@ -380,9 +407,13 @@ async function controllerAliasForLane(context, lane) {
 
   const checkouts = new Map();
   for (const p of pointers) {
-    if (p.host !== "local" || p.forgotten || p.project !== lane.project) continue;
-    const checkout = await controllerCheckout(context, p.worktree, lane.project);
-    if (checkout) checkouts.set(checkout.controllerRoot, checkout);
+    if (p.forgotten || p.project !== lane.project) continue;
+    const root = p.host === "local" ? p.worktree : p.controllerRoot;
+    if (!root) continue;
+    const checkout = await controllerCheckout(context, root, lane.project);
+    if (checkout && (p.host === "local" || checkout.controllerRoot === root)) {
+      checkouts.set(checkout.controllerRoot, checkout);
+    }
   }
   if (checkouts.size === 1) return [...checkouts.values()][0];
   return null;
@@ -654,14 +685,13 @@ function projectMatches(laneProject, projectPart, repoAliases) {
 }
 
 /**
- * @param {Candidate & { repoBase?: string | null, pointerRepoDir?: string | null }} candidate
+ * @param {Candidate & { repoBase?: string | null }} candidate
  * @param {LocalRepoState} localRepo
  * @returns {Array<string | null>}
  */
 function candidateProjectAliases(candidate, localRepo) {
   /** @type {Array<string | null>} */
   const aliases = [candidate.repoBase ?? null];
-  if (candidate.host !== "local") aliases.push(candidate.pointerRepoDir ?? null);
   if (
     candidate.lane &&
     candidate.lane.host !== "local" &&
@@ -671,15 +701,6 @@ function candidateProjectAliases(candidate, localRepo) {
     aliases.push(localRepo.repoBase);
   }
   return aliases;
-}
-
-/**
- * @param {Pointer} pointer
- * @param {string} name
- * @returns {boolean}
- */
-function unreachableMatchesUnqualified(pointer, name) {
-  return pointer.handle === name || pointer.branch === name;
 }
 
 /**
@@ -694,7 +715,8 @@ function unreachableMatchesQualified(pointer, projectPart, handlePart, localRepo
     return false;
   }
   /** @type {Array<string | null>} */
-  const aliases = [pointer.repoDir ?? null, containerRepoNameFromPath(pointer.worktree)];
+  const aliases = [pointer.repoDir ?? null];
+  if (pointer.host === "local") aliases.push(containerRepoNameFromPath(pointer.worktree));
   if (pointer.host !== "local" && localRepo.project && pointer.project === localRepo.project) {
     aliases.push(localRepo.repoBase);
   }
@@ -758,7 +780,7 @@ async function inspectLocalRepo(context) {
  * @param {Context} context
  * @param {Pointer} pointer
  * @param {{ includePulled?: boolean, resolveRepoBase?: boolean }} [opts]
- * @returns {Promise<{ status: "ok", lane: Lane, repoBase: string | null, pointerRepoDir: string | null } | { status: "skip" } | { status: "unreachable" }>}
+ * @returns {Promise<{ status: "ok", lane: Lane, repoBase: string | null } | { status: "skip" } | { status: "unreachable" }>}
  */
 async function resolvePointer(context, pointer, opts = {}) {
   /** @type {Io} */
@@ -770,13 +792,7 @@ async function resolvePointer(context, pointer, opts = {}) {
     io = await context.ioFor(pointer.host, pointer.mux);
     lane = await readLane(io, pointer.worktree);
     if (lane === null) {
-      const probe = await io.exec([
-        "node", "-e",
-        'const stat = require("node:fs").statSync(process.argv[1], { throwIfNoEntry: false }); process.stdout.write(stat?.isDirectory() ? "directory" : "gone");',
-        "--", pointer.worktree,
-      ]);
-      if (probe.code !== 0) return { status: "unreachable" };
-      gone = probe.stdout.trim() === "gone";
+      gone = await directoryGone(io, pointer.worktree);
     }
   } catch {
     return { status: "unreachable" };
@@ -796,10 +812,10 @@ async function resolvePointer(context, pointer, opts = {}) {
       ? pointer.repoDir
       : null;
   let repoBase = pointerRepoDir;
-  if (opts.resolveRepoBase) {
+  if (opts.resolveRepoBase && lane.host === "local") {
     repoBase = (await resolveRepoBaseForWorktree(io, lane.worktree)) ?? pointerRepoDir;
   }
-  return { status: "ok", lane, repoBase, pointerRepoDir };
+  return { status: "ok", lane, repoBase };
 }
 
 /**
@@ -858,6 +874,32 @@ function matchBySession(candidates, ref) {
 }
 
 /**
+ * @param {Candidate[]} candidates
+ * @param {{ raw: string, handle: string }} selector
+ * @param {boolean} allowUntracked
+ * @param {Pointer[]} unreachable
+ * @returns {Candidate | null}
+ */
+function matchHandle(candidates, selector, allowUntracked, unreachable) {
+  let byHandle = candidates.filter((c) => {
+    if (c.lane) return c.lane.handle === selector.handle;
+    if (!allowUntracked) return false;
+    return pathBaseName(c.worktree) === selector.handle;
+  });
+  if (byHandle.length > 1 && allowUntracked) {
+    const linked = byHandle.filter((c) => !c.isMain);
+    if (linked.length > 0) {
+      byHandle = linked;
+    }
+  }
+  const offlineHandles = unreachable.filter((p) =>
+    p.handle === selector.handle && !byHandle.some((c) => c.lane?.project === p.project),
+  );
+  if (offlineHandles.length) throwUnreachableLookup(offlineHandles, selector.raw);
+  return byHandle.length ? pickSingle(byHandle, selector.raw) : null;
+}
+
+/**
  * @param {Candidate[]} rawCandidates
  * @param {{ raw: string, handle: string, qualified: boolean }} selector
  * @param {boolean} allowUntracked
@@ -872,23 +914,8 @@ function matchCandidates(rawCandidates, selector, allowUntracked, unreachable = 
     if (bySession) return bySession;
   }
 
-  const offlineHandles = unreachable.filter((p) => p.handle === selector.handle);
-  if (offlineHandles.length) throwUnreachableLookup(offlineHandles, selector.raw);
-
-  let byHandle = candidates.filter((c) => {
-    if (c.lane) return c.lane.handle === selector.handle;
-    if (!allowUntracked) return false;
-    return pathBaseName(c.worktree) === selector.handle;
-  });
-  if (byHandle.length > 1 && allowUntracked) {
-    const linked = byHandle.filter((c) => !c.isMain);
-    if (linked.length > 0) {
-      byHandle = linked;
-    }
-  }
-  if (byHandle.length > 0) {
-    return pickSingle(byHandle, selector.raw);
-  }
+  const byHandle = matchHandle(candidates, selector, allowUntracked, unreachable);
+  if (byHandle) return byHandle;
 
   const offlineBranches = unreachable.filter((p) => p.branch === selector.handle);
   if (offlineBranches.length) throwUnreachableLookup(offlineBranches, selector.raw);
@@ -909,10 +936,10 @@ function matchCandidates(rawCandidates, selector, allowUntracked, unreachable = 
  * @param {Array<Pointer>} pointers
  * @param {Set<string>} seenKeys
  * @param {string} [projectPart]
- * @returns {Promise<{ candidates: Array<Candidate & { repoBase?: string | null, pointerRepoDir?: string | null }>, unreachable: Array<Pointer> }>}
+ * @returns {Promise<{ candidates: Array<Candidate & { repoBase?: string | null }>, unreachable: Array<Pointer> }>}
  */
 async function loadPointerCandidates(context, pointers, seenKeys, projectPart) {
-  /** @type {Array<Candidate & { repoBase?: string | null, pointerRepoDir?: string | null }>} */
+  /** @type {Array<Candidate & { repoBase?: string | null }>} */
   const candidates = [];
   /** @type {Array<Pointer>} */
   const unreachable = [];
@@ -923,7 +950,9 @@ async function loadPointerCandidates(context, pointers, seenKeys, projectPart) {
       projectPart && pointer.repoDir === projectPart && typeof pointer.controllerRoot === "string" &&
       !projectMatches(pointer.project, projectPart, [])
     ) {
-      const checkout = await controllerCheckout(context, pointer.controllerRoot, pointer.project);
+      const checkout = await controllerCheckout(
+        context, pointer.controllerRoot, pointer.project, pointer.repoDir,
+      );
       if (checkout?.controllerRoot !== pointer.controllerRoot) {
         pointer = { ...pointer, repoDir: undefined };
       }
@@ -938,7 +967,6 @@ async function loadPointerCandidates(context, pointers, seenKeys, projectPart) {
         host: res.lane.host,
         isMain: false,
         repoBase: res.repoBase,
-        pointerRepoDir: res.pointerRepoDir,
       });
     } else if (res.status === "unreachable") {
       unreachable.push(pointer);
@@ -1061,7 +1089,7 @@ async function resolveTargetInternal(context, name, allowUntracked) {
       (p) =>
         projectMatches(p.project, projectPart, [
           p.repoDir ?? null,
-          containerRepoNameFromPath(p.worktree),
+          p.host === "local" ? containerRepoNameFromPath(p.worktree) : null,
         ]) ||
         p.handle === handlePart ||
         p.branch === handlePart,
@@ -1115,23 +1143,10 @@ async function resolveTargetInternal(context, name, allowUntracked) {
     ...resCurrentHandle.candidates,
   ]);
 
-  let currentByHandle = currentHandleScope.filter((c) => {
-    if (c.lane) return c.lane.handle === name;
-    if (!allowUntracked) return false;
-    return pathBaseName(c.worktree) === name;
-  });
-  if (currentByHandle.length > 1 && allowUntracked) {
-    const linked = currentByHandle.filter((c) => !c.isMain);
-    if (linked.length > 0) {
-      currentByHandle = linked;
-    }
-  }
-  if (currentByHandle.length > 0) {
-    return pickSingle(currentByHandle, name);
-  }
-  if (resCurrentHandle.unreachable.length > 0) {
-    throwUnreachableLookup(resCurrentHandle.unreachable, name);
-  }
+  const currentByHandle = matchHandle(
+    currentHandleScope, selector, allowUntracked, resCurrentHandle.unreachable,
+  );
+  if (currentByHandle) return currentByHandle;
 
   const localByBranch = deduplicateCandidates(localCandidates).filter((c) => {
     const branch = c.lane ? c.lane.branch : c.branch;
@@ -1151,14 +1166,9 @@ async function resolveTargetInternal(context, name, allowUntracked) {
     [...resCurrentHandle.candidates, ...resCurrentRest.candidates],
     selector,
     false,
+    resCurrentRest.unreachable,
   );
   if (currentRestMatch) return currentRestMatch;
-  const offlineCurrentBranch = resCurrentRest.unreachable.filter((p) =>
-    unreachableMatchesUnqualified(p, name),
-  );
-  if (offlineCurrentBranch.length > 0) {
-    throwUnreachableLookup(offlineCurrentBranch, name);
-  }
 
   const otherSeenKeys = new Set();
   const otherHandlePointers = otherPointers.filter((p) => p.handle === name);

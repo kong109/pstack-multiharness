@@ -13,6 +13,7 @@ import {
   sameSecond,
   sleepToNextSecond,
   waitFor,
+  waitForMany,
 } from "../plugins/pstack/skills/lane/scripts/lib/status.mjs";
 
 const T0_MS = Date.parse("2026-06-01T12:00:00.000Z");
@@ -48,11 +49,17 @@ function obs(overrides = {}) {
 }
 
 /**
- * @param {{ status?: import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").LaneDriver["status"], watch?: import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").LaneDriver["watch"] }} overrides
- * @returns {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").LaneDriver}
+ * @typedef {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").AgentObservation} AgentObservation
+ * @typedef {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").LaneDriver} LaneDriver
+ * @typedef {(sessions: string[]) => Promise<Map<string, AgentObservation | null> | Record<string, AgentObservation | null>>} StatusManyFn
+ */
+
+/**
+ * @param {{ status?: LaneDriver["status"], watch?: LaneDriver["watch"], statusMany?: StatusManyFn }} overrides
+ * @returns {LaneDriver & { statusMany?: StatusManyFn }}
  */
 function stubDriver(overrides) {
-  return /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").LaneDriver} */ (
+  return /** @type {LaneDriver & { statusMany?: StatusManyFn }} */ (
     /** @type {unknown} */ (overrides)
   );
 }
@@ -1153,6 +1160,699 @@ describe("waitFor", () => {
         launch: null,
         timeoutMs: Number.POSITIVE_INFINITY,
       }),
+    );
+  });
+});
+
+/**
+ * @param {ReturnType<typeof createTestDriver>} inner
+ * @param {{ withBatch: boolean }} opts
+ */
+function createCountingDriver(inner, { withBatch }) {
+  const counts = {
+    status: 0,
+    statusMany: 0,
+    watch: 0,
+    find: 0,
+    alive: 0,
+    capture: 0,
+    exec: 0,
+    open: 0,
+    send: 0,
+    keys: 0,
+    rename: 0,
+    focus: 0,
+    close: 0,
+    split: 0,
+    adopt: 0,
+    available: 0,
+    epoch: 0,
+    put: 0,
+    isCurrent: 0,
+  };
+  /** @type {Array<{ session: string, ts: number }>} */
+  const statusCalls = [];
+  /** @type {Array<{ sessions: string[], ts: number }>} */
+  const statusManyCalls = [];
+  /** @type {string[]} */
+  const watchSessions = [];
+
+  /** @type {Record<string, unknown>} */
+  const extra = {};
+  if (withBatch) {
+    /** @type {StatusManyFn} */
+    extra.statusMany = async (sessions) => {
+      counts.statusMany++;
+      statusManyCalls.push({ sessions: [...sessions], ts: Date.now() });
+      /** @type {Map<string, AgentObservation | null>} */
+      const batch = new Map();
+      for (const session of sessions) {
+        batch.set(session, await inner.status(session));
+      }
+      return batch;
+    };
+  }
+
+  /** @type {LaneDriver & { statusMany?: StatusManyFn }} */
+  const proxy = /** @type {LaneDriver & { statusMany?: StatusManyFn }} */ (
+    new Proxy(inner, {
+      get(target, prop, receiver) {
+        if (prop === "statusMany") {
+          return withBatch ? extra.statusMany : undefined;
+        }
+        if (prop === "status") {
+          /** @type {LaneDriver["status"]} */
+          return async (session) => {
+            counts.status++;
+            statusCalls.push({ session, ts: Date.now() });
+            return target.status(session);
+          };
+        }
+        if (prop === "watch") {
+          /** @type {LaneDriver["watch"]} */
+          return (session, onChange, signal) => {
+            counts.watch++;
+            watchSessions.push(session);
+            return target.watch(session, onChange, signal);
+          };
+        }
+        if (typeof prop === "string" && Object.hasOwn(counts, prop)) {
+          const fn = Reflect.get(target, prop, receiver);
+          if (typeof fn === "function") {
+            return (/** @type {unknown[]} */ ...args) => {
+              counts[/** @type {keyof typeof counts} */ (prop)]++;
+              return fn.apply(target, args);
+            };
+          }
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    })
+  );
+
+  return { driver: proxy, counts, statusCalls, statusManyCalls, watchSessions };
+}
+
+describe("waitForMany", () => {
+  test(
+    "paces 15-lane waits at >=2s over 10s with zero bystander queries (per-lane and batch)",
+    async () => {
+      const setupGroup = async (/** @type {boolean} */ withBatch) => {
+        const inner = createTestDriver({ now: () => dateAt(0) });
+        /** @type {string[]} */
+        const targetSessions = [];
+        for (let i = 0; i < 15; i++) {
+          const session = await openAgentSession(inner);
+          inner.setStatus(session, { state: "working", changedAt: isoAt(0), now: isoAt(0) });
+          targetSessions.push(session);
+        }
+        /** @type {Set<string>} */
+        const bystanderSessions = new Set();
+        for (let i = 0; i < 5; i++) {
+          const session = await openAgentSession(inner);
+          inner.setStatus(session, { state: "working", changedAt: isoAt(0), now: isoAt(0) });
+          bystanderSessions.add(session);
+        }
+
+        const counting = createCountingDriver(inner, { withBatch });
+        const targets = targetSessions.map((session, i) => ({
+          key: `lane-${i}`,
+          driver: counting.driver,
+          session,
+          fence: null,
+          launch: null,
+        }));
+
+        return { counting, targets, targetSet: new Set(targetSessions), bystanderSessions };
+      };
+
+      const [perLane, batch] = await Promise.all([setupGroup(false), setupGroup(true)]);
+
+      const [perLaneResult, batchResult] = await Promise.all([
+        waitForMany(perLane.targets, {
+          until: ["waiting"],
+          any: true,
+          timeoutMs: 10_000,
+        }),
+        waitForMany(batch.targets, {
+          until: ["waiting"],
+          any: true,
+          timeoutMs: 10_000,
+        }),
+      ]);
+
+      expect(perLaneResult.outcome).toBe("timeout");
+      expect(perLaneResult.results.size).toBe(15);
+      for (const target of perLane.targets) {
+        expect(perLaneResult.results.get(target.key)).toEqual({ outcome: "timeout" });
+      }
+      expect(perLane.counting.counts.status).toBeGreaterThanOrEqual(60);
+      expect(perLane.counting.counts.status).toBeLessThanOrEqual(90);
+      expect(perLane.counting.counts.status % 15).toBe(0);
+      expect(perLane.counting.counts.watch).toBe(15);
+      expect(perLane.counting.counts.find).toBe(0);
+      expect(perLane.counting.counts.alive).toBe(0);
+      expect(perLane.counting.counts.capture).toBe(0);
+      expect(perLane.counting.counts.exec).toBe(0);
+      for (const call of perLane.counting.statusCalls) {
+        expect(perLane.targetSet.has(call.session)).toBe(true);
+        expect(perLane.bystanderSessions.has(call.session)).toBe(false);
+      }
+      for (const session of perLane.counting.watchSessions) {
+        expect(perLane.targetSet.has(session)).toBe(true);
+        expect(perLane.bystanderSessions.has(session)).toBe(false);
+      }
+      const perLaneRoundCount = perLane.counting.statusCalls.length / 15;
+      expect(perLaneRoundCount).toBeGreaterThanOrEqual(4);
+      expect(perLaneRoundCount).toBeLessThanOrEqual(6);
+      for (let r = 1; r < perLaneRoundCount; r++) {
+        const prevRoundEnd = perLane.counting.statusCalls[r * 15 - 1].ts;
+        const currRoundStart = perLane.counting.statusCalls[r * 15].ts;
+        expect(currRoundStart - prevRoundEnd).toBeGreaterThanOrEqual(1950);
+      }
+
+      expect(batchResult.outcome).toBe("timeout");
+      expect(batchResult.results.size).toBe(15);
+      for (const target of batch.targets) {
+        expect(batchResult.results.get(target.key)).toEqual({ outcome: "timeout" });
+      }
+      expect(batch.counting.counts.statusMany).toBeGreaterThanOrEqual(4);
+      expect(batch.counting.counts.statusMany).toBeLessThanOrEqual(6);
+      expect(batch.counting.counts.status).toBe(0);
+      expect(batch.counting.counts.watch).toBe(15);
+      expect(batch.counting.counts.find).toBe(0);
+      expect(batch.counting.counts.alive).toBe(0);
+      expect(batch.counting.counts.capture).toBe(0);
+      expect(batch.counting.counts.exec).toBe(0);
+      for (const call of batch.counting.statusManyCalls) {
+        expect(call.sessions.length).toBe(15);
+        expect(new Set(call.sessions)).toEqual(batch.targetSet);
+        for (const session of call.sessions) {
+          expect(batch.bystanderSessions.has(session)).toBe(false);
+        }
+      }
+      for (const session of batch.counting.watchSessions) {
+        expect(batch.targetSet.has(session)).toBe(true);
+        expect(batch.bystanderSessions.has(session)).toBe(false);
+      }
+      for (let r = 1; r < batch.counting.statusManyCalls.length; r++) {
+        const gap = batch.counting.statusManyCalls[r].ts - batch.counting.statusManyCalls[r - 1].ts;
+        expect(gap).toBeGreaterThanOrEqual(1950);
+      }
+    },
+    20_000,
+  );
+
+  test("returns immediately on first reached target under any: true and aborts sibling watches", async () => {
+    /** @type {Map<string, boolean>} */
+    const watchAborted = new Map();
+    /** @type {Map<string, (seen: AgentObservation | null) => void>} */
+    const emitters = new Map();
+
+    const driver = stubDriver({
+      async status() {
+        return obs({ state: "working", changedAt: isoAt(0), now: isoAt(0) });
+      },
+      watch(session, onChange, signal) {
+        watchAborted.set(session, false);
+        emitters.set(session, onChange);
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            watchAborted.set(session, true);
+            resolve();
+          });
+        });
+      },
+    });
+
+    /** @type {Array<{ key: string, outcome: unknown }>} */
+    const reported = [];
+    const waitPromise = waitForMany(
+      [
+        { key: "alpha", driver, session: "s-alpha", fence: null, launch: null },
+        { key: "beta", driver, session: "s-beta", fence: null, launch: null },
+        { key: "gamma", driver, session: "s-gamma", fence: null, launch: null },
+      ],
+      {
+        until: ["waiting"],
+        any: true,
+        pollIntervalMs: 500,
+        timeoutMs: 2_000,
+        onTargetOutcome(key, outcome) {
+          reported.push({ key, outcome });
+        },
+      },
+    );
+
+    setTimeout(() => {
+      emitters.get("s-beta")?.(obs({ state: "blocked", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+    }, 20);
+
+    const result = await waitPromise;
+    expect(result.outcome).toBe("reached");
+    expect(result.key).toBe("beta");
+    expect(result.results.get("beta")).toEqual({ outcome: "reached", status: "waiting" });
+    expect(reported).toEqual([{ key: "beta", outcome: { outcome: "reached", status: "waiting" } }]);
+    expect(watchAborted.get("s-alpha")).toBe(true);
+    expect(watchAborted.get("s-beta")).toBe(true);
+    expect(watchAborted.get("s-gamma")).toBe(true);
+  });
+
+  test("waits for all lanes under any: false and drops reached lanes from subsequent statusMany rounds", async () => {
+    /** @type {string[][]} */
+    const queriedRounds = [];
+    /** @type {Map<string, boolean>} */
+    const watchAborted = new Map();
+    let round = 0;
+
+    const driver = stubDriver({
+      async statusMany(sessions) {
+        round++;
+        queriedRounds.push([...sessions]);
+        /** @type {Map<string, AgentObservation | null>} */
+        const out = new Map();
+        for (const session of sessions) {
+          if (session === "s-1" && round >= 1) {
+            out.set(session, obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+          } else if (session === "s-2" && round >= 2) {
+            out.set(session, obs({ state: "blocked", changedAt: isoAt(2_000), now: isoAt(2_000) }));
+          } else if (session === "s-3" && round >= 3) {
+            out.set(session, obs({ state: "error", changedAt: isoAt(3_000), now: isoAt(3_000) }));
+          } else {
+            out.set(session, obs({ state: "working", changedAt: isoAt(0), now: isoAt(0) }));
+          }
+        }
+        return out;
+      },
+      watch(session, _onChange, signal) {
+        watchAborted.set(session, false);
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            watchAborted.set(session, true);
+            resolve();
+          });
+        });
+      },
+    });
+
+    /** @type {string[]} */
+    const reachedOrder = [];
+    /** @type {Record<string, boolean>} */
+    const abortedAtReach = {};
+
+    const result = await waitForMany(
+      [
+        { key: "k1", driver, session: "s-1", fence: null, launch: null },
+        { key: "k2", driver, session: "s-2", fence: null, launch: null },
+        { key: "k3", driver, session: "s-3", fence: null, launch: null },
+      ],
+      {
+        until: ["done", "waiting"],
+        any: false,
+        pollIntervalMs: 10,
+        timeoutMs: 1_000,
+        onTargetOutcome(key) {
+          reachedOrder.push(key);
+          abortedAtReach[key] = Boolean(watchAborted.get(`s-${key.slice(1)}`));
+        },
+      },
+    );
+
+    expect(result.outcome).toBe("reached");
+    expect(result.key).toBeUndefined();
+    expect(result.results.get("k1")).toEqual({ outcome: "reached", status: "done" });
+    expect(result.results.get("k2")).toEqual({ outcome: "reached", status: "waiting" });
+    expect(result.results.get("k3")).toEqual({ outcome: "reached", status: "done" });
+    expect(queriedRounds).toEqual([["s-1", "s-2", "s-3"], ["s-2", "s-3"], ["s-3"]]);
+    expect(reachedOrder).toEqual(["k1", "k2", "k3"]);
+    expect(abortedAtReach).toEqual({ k1: true, k2: true, k3: true });
+  });
+
+  test("prefers reached over stalled in the same pass under any: true and returns stalled when none reached", async () => {
+    const launch = { at: isoAt(0), prompted: true };
+    const now = () => dateAt(35_000);
+
+    const mixedDriver = stubDriver({
+      async statusMany() {
+        return {
+          "s-stalled": obs({ state: "unknown", changedAt: null, now: isoAt(35_000) }),
+          "s-done": obs({ state: "done", changedAt: isoAt(10_000), now: isoAt(35_000) }),
+        };
+      },
+    });
+
+    const reachedWins = await waitForMany(
+      [
+        { key: "first-stalled", driver: mixedDriver, session: "s-stalled", fence: null, launch },
+        { key: "second-done", driver: mixedDriver, session: "s-done", fence: null, launch },
+      ],
+      {
+        until: ["done"],
+        any: true,
+        now,
+        pollIntervalMs: 10,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(reachedWins.outcome).toBe("reached");
+    expect(reachedWins.key).toBe("second-done");
+    expect(reachedWins.results.get("second-done")).toEqual({ outcome: "reached", status: "done" });
+
+    const allStalledOrWorkingDriver = stubDriver({
+      async statusMany() {
+        return {
+          "s-working": obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(35_000) }),
+          "s-stalled": obs({ state: "unknown", changedAt: null, now: isoAt(35_000) }),
+        };
+      },
+    });
+
+    const stalledResult = await waitForMany(
+      [
+        { key: "working-lane", driver: allStalledOrWorkingDriver, session: "s-working", fence: null, launch },
+        { key: "stalled-lane", driver: allStalledOrWorkingDriver, session: "s-stalled", fence: null, launch },
+      ],
+      {
+        until: ["done"],
+        any: true,
+        now,
+        pollIntervalMs: 10,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(stalledResult.outcome).toBe("stalled");
+    expect(stalledResult.key).toBe("stalled-lane");
+    expect(stalledResult.results.get("stalled-lane")).toEqual({ outcome: "stalled" });
+  });
+
+  test("aborts watch synchronously on null, never re-subscribes watch, and returns gone only after seen in wait mode", async () => {
+    /** @type {Record<string, number>} */
+    const watchCounts = { "s-absent": 0, "s-alive": 0 };
+    /** @type {Record<string, boolean>} */
+    const abortedSync = { "s-absent": false, "s-alive": false };
+    let pollCount = 0;
+
+    const waitModeDriver = stubDriver({
+      async statusMany(sessions) {
+        pollCount++;
+        /** @type {Record<string, AgentObservation | null>} */
+        const out = {};
+        for (const session of sessions) {
+          if (session === "s-absent") {
+            out[session] =
+              pollCount < 3
+                ? null
+                : obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) });
+          } else {
+            out[session] = obs({ state: "working", changedAt: isoAt(0), now: isoAt(0) });
+          }
+        }
+        return out;
+      },
+      async watch(session, onChange, signal) {
+        watchCounts[session] = (watchCounts[session] ?? 0) + 1;
+        if (session === "s-absent") {
+          onChange(null);
+          abortedSync[session] = signal.aborted;
+        }
+      },
+    });
+
+    const waitRecovered = await waitForMany(
+      [
+        { key: "absent-first", driver: waitModeDriver, session: "s-absent", fence: null, launch: null },
+        { key: "still-working", driver: waitModeDriver, session: "s-alive", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        any: true,
+        mode: "wait",
+        pollIntervalMs: 10,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(waitRecovered.outcome).toBe("reached");
+    expect(waitRecovered.key).toBe("absent-first");
+    expect(abortedSync["s-absent"]).toBe(true);
+    expect(watchCounts["s-absent"]).toBe(1);
+    expect(watchCounts["s-alive"]).toBe(1);
+
+    let goneWatchCalls = 0;
+    let goneAbortedSync = false;
+    const goneAfterSeenDriver = stubDriver({
+      async status() {
+        return obs({ state: "working", changedAt: isoAt(0), now: isoAt(0) });
+      },
+      watch(session, onChange, signal) {
+        if (session === "s-exit") {
+          goneWatchCalls++;
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              onChange(null);
+              goneAbortedSync = signal.aborted;
+              resolve();
+            }, 20);
+          });
+        }
+        return new Promise(() => {});
+      },
+    });
+
+    const goneResult = await waitForMany(
+      [
+        { key: "exiting", driver: goneAfterSeenDriver, session: "s-exit", fence: null, launch: null },
+        { key: "steady", driver: goneAfterSeenDriver, session: "s-steady", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        any: true,
+        mode: "wait",
+        pollIntervalMs: 200,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(goneResult.outcome).toBe("gone");
+    expect(goneResult.key).toBe("exiting");
+    expect(goneResult.results.get("exiting")).toEqual({ outcome: "gone" });
+    expect(goneAbortedSync).toBe(true);
+    expect(goneWatchCalls).toBe(1);
+  });
+
+  test("handles Map and plain-object statusMany results, missing keys as null, and statusMany throws without gone", async () => {
+    let calls = 0;
+    const flakyBatchDriver = stubDriver({
+      async statusMany() {
+        calls++;
+        if (calls === 1) {
+          throw new LaneError("error", "temporary rpc failure");
+        }
+        if (calls === 2) {
+          return /** @type {Record<string, AgentObservation | null>} */ (/** @type {unknown} */ (null));
+        }
+        if (calls === 3) {
+          return { "s-a": obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }) };
+        }
+        return new Map([
+          ["s-a", obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(2_000) })],
+          ["s-b", obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) })],
+        ]);
+      },
+    });
+
+    const result = await waitForMany(
+      [
+        { key: "a", driver: flakyBatchDriver, session: "s-a", fence: null, launch: null },
+        { key: "b", driver: flakyBatchDriver, session: "s-b", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        any: true,
+        mode: "wait",
+        pollIntervalMs: 10,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(result.outcome).toBe("reached");
+    expect(result.key).toBe("b");
+    expect(calls).toBe(4);
+
+    let sendCalls = 0;
+    const sendFlakyDriver = stubDriver({
+      async statusMany() {
+        sendCalls++;
+        if (sendCalls === 1) {
+          throw new LaneError("error", "host unreachable");
+        }
+        return {
+          "s-send": obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) }),
+        };
+      },
+    });
+
+    const sendResult = await waitForMany(
+      [{ key: "only", driver: sendFlakyDriver, session: "s-send", fence: null, launch: null }],
+      {
+        until: ["done"],
+        mode: "send",
+        pollIntervalMs: 10,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(sendResult.outcome).toBe("reached");
+    expect(sendCalls).toBe(2);
+  });
+
+  test("does not trigger extra polls when non-terminal watch events arrive before pollIntervalMs", async () => {
+    let statusManyCalls = 0;
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitWatch = null;
+
+    const driver = stubDriver({
+      async statusMany() {
+        statusManyCalls++;
+        return { "s-1": obs({ state: "working", changedAt: isoAt(0), now: isoAt(0) }) };
+      },
+      watch(_session, onChange, signal) {
+        emitWatch = onChange;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+    });
+
+    const waitPromise = waitForMany(
+      [{ key: "k1", driver, session: "s-1", fence: null, launch: null }],
+      {
+        until: ["done"],
+        pollIntervalMs: 400,
+        timeoutMs: 220,
+      },
+    );
+
+    for (const delay of [20, 40, 60, 80, 100]) {
+      setTimeout(() => {
+        emitWatch?.(obs({ state: "working", changedAt: isoAt(0), now: isoAt(delay) }));
+      }, delay);
+    }
+
+    const result = await waitPromise;
+    expect(result.outcome).toBe("timeout");
+    expect(statusManyCalls).toBe(1);
+  });
+
+  test("handles external AbortSignal before entry and mid-wait", async () => {
+    let preCalls = 0;
+    const preAc = new AbortController();
+    preAc.abort();
+
+    const preDriver = stubDriver({
+      async status() {
+        preCalls++;
+        return null;
+      },
+      async statusMany() {
+        preCalls++;
+        return {};
+      },
+      async watch() {
+        preCalls++;
+      },
+    });
+
+    const preResult = await waitForMany(
+      [
+        { key: "k1", driver: preDriver, session: "s-1", fence: null, launch: null },
+        { key: "k2", driver: preDriver, session: "s-2", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        signal: preAc.signal,
+      },
+    );
+    expect(preResult.outcome).toBe("timeout");
+    expect(preResult.results.get("k1")).toEqual({ outcome: "timeout" });
+    expect(preResult.results.get("k2")).toEqual({ outcome: "timeout" });
+    expect(preCalls).toBe(0);
+
+    /** @type {Map<string, boolean>} */
+    const aborted = new Map();
+    const midAc = new AbortController();
+    const midDriver = stubDriver({
+      async statusMany() {
+        return {
+          "s-1": obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) }),
+          "s-2": obs({ state: "working", changedAt: isoAt(0), now: isoAt(1_000) }),
+        };
+      },
+      watch(session, _onChange, signal) {
+        aborted.set(session, false);
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            aborted.set(session, true);
+            resolve();
+          });
+        });
+      },
+    });
+
+    const waitPromise = waitForMany(
+      [
+        { key: "k1", driver: midDriver, session: "s-1", fence: null, launch: null },
+        { key: "k2", driver: midDriver, session: "s-2", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        any: false,
+        pollIntervalMs: 500,
+        signal: midAc.signal,
+      },
+    );
+
+    setTimeout(() => midAc.abort(), 25);
+    const midResult = await waitPromise;
+    expect(midResult.outcome).toBe("timeout");
+    expect(midResult.results.get("k1")).toEqual({ outcome: "reached", status: "done" });
+    expect(midResult.results.get("k2")).toEqual({ outcome: "timeout" });
+    expect(aborted.get("s-1")).toBe(true);
+    expect(aborted.get("s-2")).toBe(true);
+  });
+
+  test("validates targets and options at the boundary", async () => {
+    const driver = createTestDriver();
+    const session = await openAgentSession(driver);
+    const validTarget = { key: "k1", driver, session, fence: null, launch: null };
+
+    await expectAsyncLaneError(() => waitForMany([], { until: ["done"] }));
+    await expectAsyncLaneError(() => waitForMany(/** @type {any} */ (null), { until: ["done"] }));
+    await expectAsyncLaneError(() =>
+      waitForMany([validTarget, { ...validTarget }], { until: ["done"] }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([{ ...validTarget, key: "" }], { until: ["done"] }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([{ ...validTarget, session: "" }], { until: ["done"] }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([{ ...validTarget, driver: /** @type {any} */ (null) }], { until: ["done"] }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([validTarget], { until: ["done"], mode: /** @type {any} */ ("poll") }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([validTarget], { until: [] }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([validTarget], { until: /** @type {any} */ (["stalled"]) }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([validTarget], { until: ["done"], timeoutMs: -1 }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([validTarget], { until: ["done"], any: /** @type {any} */ ("yes") }),
+    );
+    await expectAsyncLaneError(() =>
+      waitForMany([validTarget], { until: ["done"], onTargetOutcome: /** @type {any} */ ("cb") }),
     );
   });
 });

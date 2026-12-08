@@ -10,6 +10,31 @@ import { LaneError } from "./errors.mjs";
  * @typedef {"working" | "waiting" | "done" | "stalled" | null} LaneStatus
  * @typedef {{ outcome: "reached", status: TargetStatus } | { outcome: "timeout" | "gone" | "stalled" }} WaitOutcome
  * @typedef {{ pollIntervalMs: number, fenceLapses: boolean, goneBeforeSeen: boolean, stallKind: "activity" | "launch" }} ModePolicy
+ * @typedef {LaneDriver & {
+ *   statusMany?: (sessions: string[]) => Promise<Map<string, AgentObservation | null> | Record<string, AgentObservation | null>>
+ * }} BatchCapableLaneDriver
+ * @typedef {{
+ *   key: string,
+ *   driver: BatchCapableLaneDriver,
+ *   session: string,
+ *   fence: SentTurn | null,
+ *   launch: Lane["launch"],
+ * }} WaitManyTarget
+ * @typedef {{
+ *   until: TargetStatus[],
+ *   mode?: "wait" | "send",
+ *   any?: boolean,
+ *   timeoutMs?: number,
+ *   signal?: AbortSignal,
+ *   now?: () => Date,
+ *   pollIntervalMs?: number,
+ *   onTargetOutcome?: (key: string, outcome: WaitOutcome) => void,
+ * }} WaitManyOptions
+ * @typedef {{
+ *   outcome: "reached" | "timeout" | "gone" | "stalled",
+ *   key?: string,
+ *   results: Map<string, WaitOutcome>,
+ * }} WaitManyOutcome
  */
 
 export const FIRST_HOOK_GRACE_MS = 30_000;
@@ -231,22 +256,23 @@ export function sleepToNextSecond(opts = {}) {
  *   now?: () => Date,
  *   pollIntervalMs?: number,
  * }} opts
+ * @param {string} [fnName]
  */
-function parseWaitOptions(opts) {
+function parseWaitOptions(opts, fnName = "waitFor") {
   if (opts == null || typeof opts !== "object") {
-    throw new LaneError("error", "waitFor requires an options object");
+    throw new LaneError("error", `${fnName} requires an options object`);
   }
   if (opts.mode !== "send" && opts.mode !== "wait") {
-    throw new LaneError("error", `invalid waitFor mode: ${String(opts.mode)}`);
+    throw new LaneError("error", `invalid ${fnName} mode: ${String(opts.mode)}`);
   }
   if (!Array.isArray(opts.until) || opts.until.length === 0) {
-    throw new LaneError("error", "waitFor requires a non-empty until array");
+    throw new LaneError("error", `${fnName} requires a non-empty until array`);
   }
   /** @type {Set<TargetStatus>} */
   const untilSet = new Set();
   for (const status of opts.until) {
     if (!TARGET_STATUSES.has(status)) {
-      throw new LaneError("error", `invalid waitFor target status: ${String(status)}`);
+      throw new LaneError("error", `invalid ${fnName} target status: ${String(status)}`);
     }
     untilSet.add(status);
   }
@@ -254,16 +280,16 @@ function parseWaitOptions(opts) {
     opts.timeoutMs !== undefined &&
     (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)
   ) {
-    throw new LaneError("error", "waitFor timeoutMs must be a finite number >= 0");
+    throw new LaneError("error", `${fnName} timeoutMs must be a finite number >= 0`);
   }
   if (
     opts.pollIntervalMs !== undefined &&
     (typeof opts.pollIntervalMs !== "number" || !Number.isFinite(opts.pollIntervalMs) || opts.pollIntervalMs <= 0)
   ) {
-    throw new LaneError("error", "waitFor pollIntervalMs must be a finite number > 0");
+    throw new LaneError("error", `${fnName} pollIntervalMs must be a finite number > 0`);
   }
   if (opts.now !== undefined && typeof opts.now !== "function") {
-    throw new LaneError("error", "waitFor now must be a function");
+    throw new LaneError("error", `${fnName} now must be a function`);
   }
 
   const policy = MODE_POLICY[opts.mode];
@@ -583,6 +609,494 @@ export async function waitFor(driver, session, opts) {
 
     runLoop().catch(() => {
       settle({ outcome: "timeout" });
+    });
+  });
+}
+
+/**
+ * @param {WaitManyTarget[]} targets
+ * @param {WaitManyOptions} opts
+ */
+function parseWaitManyInputs(targets, opts) {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    throw new LaneError("error", "waitForMany requires a non-empty targets array");
+  }
+
+  /** @type {Set<string>} */
+  const seenKeys = new Set();
+  /** @type {WaitManyTarget[]} */
+  const validatedTargets = [];
+  for (const target of targets) {
+    if (target == null || typeof target !== "object") {
+      throw new LaneError("error", "waitForMany target must be an object");
+    }
+    if (typeof target.key !== "string" || target.key.length === 0) {
+      throw new LaneError("error", "waitForMany target key must be a non-empty string");
+    }
+    if (seenKeys.has(target.key)) {
+      throw new LaneError("error", `duplicate waitForMany target key: ${target.key}`);
+    }
+    seenKeys.add(target.key);
+    if (target.driver == null || typeof target.driver !== "object") {
+      throw new LaneError("error", `waitForMany target "${target.key}" requires a driver object`);
+    }
+    if (typeof target.session !== "string" || target.session.length === 0) {
+      throw new LaneError("error", `waitForMany target "${target.key}" requires a non-empty session`);
+    }
+    validatedTargets.push({
+      key: target.key,
+      driver: target.driver,
+      session: target.session,
+      fence: target.fence ?? null,
+      launch: target.launch ?? null,
+    });
+  }
+
+  if (opts == null || typeof opts !== "object") {
+    throw new LaneError("error", "waitForMany requires an options object");
+  }
+  if (opts.any !== undefined && typeof opts.any !== "boolean") {
+    throw new LaneError("error", "waitForMany any must be a boolean");
+  }
+  if (opts.onTargetOutcome !== undefined && typeof opts.onTargetOutcome !== "function") {
+    throw new LaneError("error", "waitForMany onTargetOutcome must be a function");
+  }
+
+  const parsed = parseWaitOptions(
+    {
+      until: opts.until,
+      mode: opts.mode === undefined ? "wait" : opts.mode,
+      fence: null,
+      launch: null,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+      now: opts.now,
+      pollIntervalMs: opts.pollIntervalMs,
+    },
+    "waitForMany",
+  );
+
+  return {
+    targets: validatedTargets,
+    parsed,
+    any: opts.any ?? false,
+    onTargetOutcome: opts.onTargetOutcome,
+  };
+}
+
+/**
+ * @param {Map<string, AgentObservation | null> | Record<string, AgentObservation | null>} batchResult
+ * @param {string} session
+ * @returns {AgentObservation | null}
+ */
+function readBatchObservation(batchResult, session) {
+  if (batchResult instanceof Map) {
+    return batchResult.has(session) ? (batchResult.get(session) ?? null) : null;
+  }
+  return Object.hasOwn(batchResult, session) ? (batchResult[session] ?? null) : null;
+}
+
+/**
+ * Wait for one or all named sessions to reach `opts.until`, pacing poll rounds and preferring `driver.statusMany`.
+ *
+ * @param {WaitManyTarget[]} targets
+ * @param {WaitManyOptions} opts
+ * @returns {Promise<WaitManyOutcome>}
+ */
+export async function waitForMany(targets, opts) {
+  const { targets: validatedTargets, parsed, any, onTargetOutcome } = parseWaitManyInputs(targets, opts);
+
+  /** @type {Map<string, WaitOutcome>} */
+  const results = new Map();
+  if (parsed.signal?.aborted) {
+    for (const target of validatedTargets) {
+      results.set(target.key, { outcome: "timeout" });
+    }
+    return { outcome: "timeout", results };
+  }
+
+  const { now, pollIntervalMs, signal, policy, untilSet, timeoutMs } = parsed;
+  const startMs = now().getTime();
+  const deadlineMs = timeoutMs !== undefined ? startMs + timeoutMs : null;
+
+  /**
+   * @typedef {{
+   *   key: string,
+   *   driver: BatchCapableLaneDriver,
+   *   session: string,
+   *   watchAc: AbortController,
+   *   machine: ReturnType<typeof createWaitMachine>,
+   *   pending: boolean,
+   * }} WaitManyEntry
+   */
+
+  /** @type {WaitManyEntry[]} */
+  const entries = validatedTargets.map((target) => ({
+    key: target.key,
+    driver: target.driver,
+    session: target.session,
+    watchAc: new AbortController(),
+    machine: createWaitMachine({
+      policy,
+      untilSet,
+      fence: target.fence,
+      launch: target.launch,
+      startMs,
+      timeoutMs: undefined,
+    }),
+    pending: true,
+  }));
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let firstPollDone = false;
+    let pendingCount = entries.length;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let sleepTimer = null;
+    /** @type {(() => void) | null} */
+    let wakeSleep = null;
+
+    const clearSleep = () => {
+      if (sleepTimer !== null) {
+        clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
+      if (wakeSleep !== null) {
+        const wake = wakeSleep;
+        wakeSleep = null;
+        wake();
+      }
+    };
+
+    /** @param {WaitManyOutcome} outcome */
+    const settle = (outcome) => {
+      if (settled) return;
+      settled = true;
+      for (const entry of entries) {
+        entry.watchAc.abort();
+      }
+      signal?.removeEventListener("abort", onExternalAbort);
+      clearSleep();
+      resolve(outcome);
+    };
+
+    const settlePendingTimeout = () => {
+      if (settled) return;
+      for (const entry of entries) {
+        if (entry.pending) {
+          entry.pending = false;
+          pendingCount--;
+          results.set(entry.key, { outcome: "timeout" });
+        }
+      }
+      settle({ outcome: "timeout", results });
+    };
+
+    const onExternalAbort = () => settlePendingTimeout();
+
+    /** @param {number} delayMs */
+    const sleepFor = (delayMs) =>
+      new Promise((wake) => {
+        if (settled) {
+          wake(undefined);
+          return;
+        }
+        wakeSleep = () => wake(undefined);
+        sleepTimer = setTimeout(() => {
+          sleepTimer = null;
+          const finish = wakeSleep;
+          wakeSleep = null;
+          finish?.();
+        }, delayMs);
+      });
+
+    /**
+     * @param {Date} evalNow
+     * @returns {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>}
+     */
+    const collectTickOutcomes = (evalNow) => {
+      /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
+      const passOutcomes = [];
+      for (const entry of entries) {
+        if (!entry.pending) continue;
+        const outcome = entry.machine.onTick(evalNow);
+        if (outcome !== null) {
+          passOutcomes.push({ entry, outcome });
+        }
+      }
+      return passOutcomes;
+    };
+
+    /**
+     * @param {WaitManyEntry} entry
+     * @param {WaitOutcome} outcome
+     */
+    const recordTargetOutcome = (entry, outcome) => {
+      entry.pending = false;
+      pendingCount--;
+      entry.watchAc.abort();
+      results.set(entry.key, outcome);
+      onTargetOutcome?.(entry.key, outcome);
+    };
+
+    /**
+     * @param {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} passOutcomes
+     * @param {Date} evalNow
+     * @param {boolean} checkTimeout
+     * @returns {boolean}
+     */
+    const applyPassOutcomes = (passOutcomes, evalNow, checkTimeout) => {
+      /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
+      const reached = [];
+      /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
+      const gone = [];
+      /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
+      const stalled = [];
+
+      for (const item of passOutcomes) {
+        if (!item.entry.pending) continue;
+        if (item.outcome.outcome === "reached") {
+          reached.push(item);
+        } else if (item.outcome.outcome === "gone") {
+          gone.push(item);
+        } else if (item.outcome.outcome === "stalled") {
+          stalled.push(item);
+        }
+      }
+
+      for (const { entry, outcome } of reached) {
+        recordTargetOutcome(entry, outcome);
+        if (settled) return true;
+      }
+
+      if (reached.length > 0) {
+        if (any) {
+          settle({ outcome: "reached", key: reached[0].entry.key, results });
+          return true;
+        }
+        if (pendingCount === 0) {
+          settle({ outcome: "reached", results });
+          return true;
+        }
+      }
+
+      if (gone.length > 0) {
+        for (const { entry, outcome } of gone) {
+          recordTargetOutcome(entry, outcome);
+          if (settled) return true;
+        }
+        settle({ outcome: "gone", key: gone[0].entry.key, results });
+        return true;
+      }
+
+      if (stalled.length > 0) {
+        for (const { entry, outcome } of stalled) {
+          recordTargetOutcome(entry, outcome);
+          if (settled) return true;
+        }
+        settle({ outcome: "stalled", key: stalled[0].entry.key, results });
+        return true;
+      }
+
+      if (checkTimeout && deadlineMs !== null && evalNow.getTime() >= deadlineMs) {
+        settlePendingTimeout();
+        return true;
+      }
+
+      return false;
+    };
+
+    /**
+     * @param {WaitManyEntry[]} pending
+     * @returns {Promise<Map<string, { unobserved: true } | { unobserved: false, seen: AgentObservation | null }>>}
+     */
+    const pollPendingTargets = async (pending) => {
+      /** @type {Map<BatchCapableLaneDriver, WaitManyEntry[]>} */
+      const byDriver = new Map();
+      for (const entry of pending) {
+        let group = byDriver.get(entry.driver);
+        if (group === undefined) {
+          group = [];
+          byDriver.set(entry.driver, group);
+        }
+        group.push(entry);
+      }
+
+      /** @type {Map<string, { unobserved: true } | { unobserved: false, seen: AgentObservation | null }>} */
+      const out = new Map();
+
+      await Promise.all(
+        Array.from(byDriver.entries(), async ([driver, group]) => {
+          if (typeof driver.statusMany === "function") {
+            try {
+              const batch = await driver.statusMany(group.map((e) => e.session));
+              if (batch == null || typeof batch !== "object" || Array.isArray(batch)) {
+                for (const entry of group) {
+                  out.set(entry.key, { unobserved: true });
+                }
+                return;
+              }
+              for (const entry of group) {
+                out.set(entry.key, {
+                  unobserved: false,
+                  seen: readBatchObservation(batch, entry.session),
+                });
+              }
+            } catch {
+              for (const entry of group) {
+                out.set(entry.key, { unobserved: true });
+              }
+            }
+            return;
+          }
+
+          await Promise.all(
+            group.map(async (entry) => {
+              try {
+                const seen = await driver.status(entry.session);
+                out.set(entry.key, { unobserved: false, seen });
+              } catch {
+                out.set(entry.key, { unobserved: true });
+              }
+            }),
+          );
+        }),
+      );
+
+      return out;
+    };
+
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    for (const entry of entries) {
+      if (settled) break;
+      if (typeof entry.driver.watch !== "function") continue;
+
+      /** @param {AgentObservation | null} seen */
+      const onWatchChange = (seen) => {
+        if (settled || !entry.pending || entry.watchAc.signal.aborted) return;
+        if (seen === null) {
+          entry.watchAc.abort();
+        }
+        const evalNow = now();
+        const outcome = entry.machine.onObservation(seen, evalNow, false);
+        if (outcome === null) {
+          clearSleep();
+          return;
+        }
+        if (outcome.outcome === "reached") {
+          recordTargetOutcome(entry, outcome);
+          if (settled) return;
+          if (any) {
+            settle({ outcome: "reached", key: entry.key, results });
+          } else if (pendingCount === 0) {
+            settle({ outcome: "reached", results });
+          } else {
+            clearSleep();
+          }
+          return;
+        }
+        if (outcome.outcome === "gone") {
+          recordTargetOutcome(entry, outcome);
+          if (settled) return;
+          settle({ outcome: "gone", key: entry.key, results });
+          return;
+        }
+        if (outcome.outcome === "stalled") {
+          if (!firstPollDone) {
+            clearSleep();
+            return;
+          }
+          const tickOutcomes = collectTickOutcomes(evalNow);
+          applyPassOutcomes(tickOutcomes, evalNow, false);
+        }
+      };
+
+      try {
+        const watchPromise = entry.driver.watch(entry.session, onWatchChange, entry.watchAc.signal);
+        if (watchPromise && typeof watchPromise.catch === "function") {
+          watchPromise.catch(() => {});
+        }
+      } catch {}
+    }
+
+    if (settled) return;
+
+    const runLoop = async () => {
+      let lastRoundWallMs = 0;
+      let shouldPoll = true;
+
+      while (!settled) {
+        /** @type {Date} */
+        let evalNow;
+        if (shouldPoll) {
+          const pending = entries.filter((e) => e.pending);
+          if (pending.length === 0) {
+            settle({ outcome: "reached", results });
+            return;
+          }
+
+          const observations = await pollPendingTargets(pending);
+          if (settled) return;
+
+          lastRoundWallMs = Date.now();
+          firstPollDone = true;
+          evalNow = now();
+
+          /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
+          const passOutcomes = [];
+          for (const entry of pending) {
+            if (!entry.pending) continue;
+            const obsResult = observations.get(entry.key);
+            const outcome =
+              obsResult === undefined || obsResult.unobserved
+                ? entry.machine.onUnobserved(evalNow)
+                : entry.machine.onObservation(obsResult.seen, evalNow, false);
+            if (outcome !== null) {
+              passOutcomes.push({ entry, outcome });
+            }
+          }
+
+          if (applyPassOutcomes(passOutcomes, evalNow, true)) {
+            return;
+          }
+          shouldPoll = false;
+        } else {
+          evalNow = now();
+          const tickOutcomes = collectTickOutcomes(evalNow);
+          if (applyPassOutcomes(tickOutcomes, evalNow, true)) {
+            return;
+          }
+        }
+
+        const evalMs = evalNow.getTime();
+        let deadlineDelay = deadlineMs !== null ? Math.max(0, deadlineMs - evalMs) : Infinity;
+        for (const entry of entries) {
+          if (entry.pending) {
+            deadlineDelay = Math.min(deadlineDelay, entry.machine.nextDeadlineDelayMs(evalMs));
+          }
+        }
+
+        const pollElapsed = Date.now() - lastRoundWallMs;
+        const pollDelay = Math.max(0, pollIntervalMs - pollElapsed);
+
+        if (pollDelay === 0) {
+          shouldPoll = true;
+          continue;
+        }
+
+        const sleepMs = Math.max(1, Math.ceil(Math.min(pollDelay, deadlineDelay)));
+        await sleepFor(sleepMs);
+        if (settled) return;
+
+        if (Date.now() - lastRoundWallMs >= pollIntervalMs) {
+          shouldPoll = true;
+        }
+      }
+    };
+
+    runLoop().catch(() => {
+      settlePendingTimeout();
     });
   });
 }

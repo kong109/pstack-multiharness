@@ -47,9 +47,20 @@ afterEach(async () => {
   }
 });
 
-function makeLocalIo(cwd) {
-  const ctx = defaultContext({ cwd });
+function makeLocalIo(cwd, env) {
+  const ctx = defaultContext(env ? { cwd, env } : { cwd });
   return ctx.local;
+}
+
+function cleanHookBaseEnv() {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string" && !k.startsWith("WORKREX_") && !k.startsWith("LANE_")) {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function makeSpyHostIo(os = "linux") {
@@ -165,6 +176,31 @@ describe("runHooks", () => {
     expect(err.message).toContain("boom details");
   });
 
+  test("includes stdout from a failing hook when stderr is empty", async () => {
+    const dir = await makeTempDir();
+    const io = makeLocalIo(dir);
+
+    const err = await expectLaneError(() =>
+      runHooks(io, {
+        hooks: ["printf '%s%s\\n' 'STDOUT_' 'DYNAMIC_REASON'; exit 1"],
+        vars: {
+          kind: "pre_merge",
+          handle: "stdout-fail",
+          branchName: "feat/stdout",
+          targetBranch: "main",
+          worktreePath: dir,
+          projectRoot: dir,
+        },
+        cwd: dir,
+        shell: null,
+        remote: false,
+      }),
+    );
+
+    expect(err.message).toContain("STDOUT_DYNAMIC_REASON");
+    expect(err.message).toContain("exit code 1");
+  });
+
   test("sets exact LANE_* env vars for post_create, pre_merge, and pre_remove without WORKREX_*", async () => {
     const base = await makeTempDir();
     const realRoot = join(base, "real-root");
@@ -177,7 +213,7 @@ describe("runHooks", () => {
     await symlink(realRoot, linkRoot);
     await symlink(realWt, linkWt);
 
-    const io = makeLocalIo(base);
+    const io = makeLocalIo(base, cleanHookBaseEnv());
     const dumpScript =
       'node -e \'const out={}; for (const [k,v] of Object.entries(process.env)) { if (k.startsWith("LANE_") || k.startsWith("WORKREX_")) out[k]=v; } require("node:fs").writeFileSync(process.argv[1], JSON.stringify(out));\'';
 
@@ -685,7 +721,100 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
     expect(await readFile(join(to, "top.cfg"), "utf8")).toBe("top");
   });
 
-  test("rejects traversal patterns, invalid globs, and escaping intermediate symlinks with LaneError", async () => {
+  test("matches Workrex glob 0.3 semantics for [^a] literal caret and trailing sub/** directories only", async () => {
+    const base = await makeTempDir();
+    const from = join(base, "from");
+    const to = join(base, "to");
+    await mkdir(join(from, "sub", "nested"), { recursive: true });
+    await writeFile(join(from, "f^.txt"), "caret");
+    await writeFile(join(from, "fa.txt"), "a");
+    await writeFile(join(from, "fb.txt"), "b");
+    await writeFile(join(from, "sub", "direct.txt"), "direct");
+    await writeFile(join(from, "sub", "nested", "deep.txt"), "deep");
+
+    const io = makeLocalIo(base);
+    const caretOps = await resolveFileOperations(io, {
+      from,
+      to,
+      copy: ["f[^a].txt"],
+      symlink: [],
+    });
+    expect(caretOps.map((o) => relative(from, o.source))).toEqual(["f^.txt", "fa.txt"]);
+
+    const globstarOps = await resolveFileOperations(io, {
+      from,
+      to,
+      copy: ["sub/**"],
+      symlink: [],
+    });
+    expect(globstarOps.map((o) => relative(from, o.source))).toEqual(["sub", "sub/nested"]);
+
+    const globstarFilesOps = await resolveFileOperations(io, {
+      from,
+      to,
+      copy: ["sub/**/*"],
+      symlink: [],
+    });
+    expect(globstarFilesOps.map((o) => relative(from, o.source))).toEqual([
+      "sub/direct.txt",
+      "sub/nested",
+      "sub/nested/deep.txt",
+    ]);
+  });
+
+  test("fails with LaneError and preserves existing directory when copying a top-level file onto it", async () => {
+    const base = await makeTempDir();
+    const from = join(base, "from");
+    const to = join(base, "to");
+    await mkdir(from, { recursive: true });
+    await mkdir(join(to, "local-cfg"), { recursive: true });
+    await writeFile(join(from, "local-cfg"), "file-content");
+    await writeFile(join(to, "local-cfg", "notes.txt"), "keep-my-notes");
+
+    const io = makeLocalIo(base);
+    const err = await expectLaneError(() =>
+      syncFiles(io, { from, to, copy: ["local-cfg"], symlink: [] }),
+    );
+    expect(err.message).toContain("Is a directory");
+    expect((await lstat(join(to, "local-cfg"))).isDirectory()).toBe(true);
+    expect(await readFile(join(to, "local-cfg", "notes.txt"), "utf8")).toBe("keep-my-notes");
+  });
+
+  test("follows out-of-tree symlinked directories during ** walk without aborting", async () => {
+    const base = await makeTempDir();
+    const packages = join(base, "packages", "dep");
+    const appFrom = join(base, "apps", "web");
+    const appTo = join(base, "wt", "apps", "web");
+    const remoteTo = join(base, "remote-wt", "apps", "web");
+    const seedDir = join(base, "remote-seeds");
+    await mkdir(packages, { recursive: true });
+    await mkdir(join(appFrom, "node_modules"), { recursive: true });
+    await mkdir(join(appFrom, "sub"), { recursive: true });
+    await writeFile(join(packages, "index.js"), "export const x = 1;\n");
+    await symlink(packages, join(appFrom, "node_modules", "dep"));
+    await writeFile(join(appFrom, "sub", ".env.local"), "SECRET=ok\n");
+
+    const localIo = makeLocalIo(base);
+    await syncFiles(localIo, {
+      from: appFrom,
+      to: appTo,
+      copy: ["**/.env.local"],
+      symlink: [],
+    });
+    expect(await readFile(join(appTo, "sub", ".env.local"), "utf8")).toBe("SECRET=ok\n");
+
+    const { io: hostIo } = makeSpyHostIo("linux");
+    await sendFiles(localIo, hostIo, {
+      from: appFrom,
+      to: remoteTo,
+      seedDir,
+      copy: ["**/.env.local"],
+      symlink: [],
+    });
+    expect(await readFile(join(remoteTo, "sub", ".env.local"), "utf8")).toBe("SECRET=ok\n");
+  });
+
+  test("rejects traversal patterns, invalid globs, and escaping destination symlinks with LaneError", async () => {
     const base = await makeTempDir();
     const from = join(base, "from");
     const to = join(base, "to");
@@ -693,8 +822,6 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
     await mkdir(from, { recursive: true });
     await mkdir(to, { recursive: true });
     await mkdir(outside, { recursive: true });
-    await writeFile(join(outside, "secret.txt"), "nope");
-    await symlink(outside, join(from, "escape"));
     await symlink(outside, join(to, "dest-escape"));
     await mkdir(join(from, "dest-escape"), { recursive: true });
     await writeFile(join(from, "dest-escape", "payload.txt"), "hi");
@@ -720,29 +847,36 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
       syncFiles(io, { from, to, copy: ["[unclosed"], symlink: [] }),
     );
     await expectLaneError(() =>
-      syncFiles(io, { from, to, copy: ["escape/secret.txt"], symlink: [] }),
-    );
-    await expectLaneError(() =>
       syncFiles(io, { from, to, copy: ["dest-escape/payload.txt"], symlink: [] }),
     );
   });
 
-  test("self-sync guard keeps source files intact when from and to are the same path", async () => {
-    const dir = await makeTempDir();
-    await writeFile(join(dir, "same.txt"), "original");
-    const io = makeLocalIo(dir);
+  test("self-sync guard keeps source files intact when from and to are the same path or symlink aliases", async () => {
+    const base = await makeTempDir();
+    const realDir = join(base, "real");
+    const aliasDir = join(base, "alias");
+    await mkdir(realDir, { recursive: true });
+    await symlink(realDir, aliasDir);
+    await writeFile(join(realDir, "same.txt"), "original");
+    const io = makeLocalIo(base);
 
     await syncFiles(io, {
-      from: dir,
-      to: dir,
+      from: realDir,
+      to: realDir,
+      copy: ["same.txt"],
+      symlink: ["same.txt"],
+    });
+    await syncFiles(io, {
+      from: realDir,
+      to: aliasDir,
       copy: ["same.txt"],
       symlink: ["same.txt"],
     });
 
-    const meta = await lstat(join(dir, "same.txt"));
+    const meta = await lstat(join(realDir, "same.txt"));
     expect(meta.isFile()).toBe(true);
     expect(meta.isSymbolicLink()).toBe(false);
-    expect(await readFile(join(dir, "same.txt"), "utf8")).toBe("original");
+    expect(await readFile(join(realDir, "same.txt"), "utf8")).toBe("original");
   });
 
   test("auto-links CLAUDE.local.md only when git-ignored and absent at destination", async () => {
@@ -1067,4 +1201,41 @@ describe("sendFiles", () => {
     expect((await lstat(join(remoteTo, "deps"))).isSymbolicLink()).toBe(true);
     expect(await readFile(join(remoteTo, "deps", "sibling.txt"), "utf8")).toBe("sibling");
   });
+
+  test("transfers a tree of 3,000 small files without spawn E2BIG for copy and symlink seed", async () => {
+    const base = await makeTempDir();
+    const localFrom = join(base, "local");
+    const copyTree = join(localFrom, "many-copy");
+    const seedTree = join(localFrom, "many-seed");
+    const remoteTo = join(base, "remote-to");
+    const seedDir = join(base, "seeds");
+    await mkdir(copyTree, { recursive: true });
+    await mkdir(seedTree, { recursive: true });
+
+    const count = 3000;
+    const writes = [];
+    for (let i = 0; i < count; i++) {
+      const name = `f-${String(i).padStart(4, "0")}.txt`;
+      writes.push(writeFile(join(copyTree, name), "0123456789"));
+      writes.push(writeFile(join(seedTree, name), "abcdefghij"));
+    }
+    await Promise.all(writes);
+
+    const localIo = makeLocalIo(base);
+    const { io: hostIo } = makeSpyHostIo("linux");
+
+    await sendFiles(localIo, hostIo, {
+      from: localFrom,
+      to: remoteTo,
+      seedDir,
+      copy: ["many-copy"],
+      symlink: ["many-seed"],
+    });
+
+    expect((await readdir(join(remoteTo, "many-copy"))).length).toBe(count);
+    expect(await readFile(join(remoteTo, "many-copy", "f-2999.txt"), "utf8")).toBe("0123456789");
+    expect((await lstat(join(remoteTo, "many-seed"))).isSymbolicLink()).toBe(true);
+    expect((await readdir(join(seedDir, "many-seed"))).length).toBe(count);
+    expect(await readFile(join(remoteTo, "many-seed", "f-2999.txt"), "utf8")).toBe("abcdefghij");
+  }, 30000);
 });

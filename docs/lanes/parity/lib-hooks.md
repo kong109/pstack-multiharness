@@ -18,15 +18,16 @@ Library functions refuse by throwing `LaneError` from `errors.mjs`. They do not 
 |---|---|---|---|---|
 | 1 | `error` | A lifecycle hook exits with any non-zero status. `lane` does not pass through the hook's own exit code. The error message names the exit code, the shell executable, and the hook text. | `src/cmd.rs:202-209`, `src/workflow/setup.rs:101`, `src/workflow/merge.rs:259`, `src/workflow/cleanup.rs:65` | carry |
 | 1 | `error` | The configured `hook_shell` is empty, has a blank executable, or fails to spawn. | `src/cmd.rs:166-171, 195-200`, `src/config.rs:2697-2706` | carry |
-| 1 | `error` | A file pattern is invalid, is absolute, contains `..`, matches a path outside `from`, or traverses an intermediate symlink outside `from`, `to`, or `seedDir`. | `src/workflow/file_ops.rs:223-249`, `src/remote/node/provision.rs:501-520, 568-581, 614-627` | carry |
-| 1 | `error` | A copy, symlink, seed, or `hostIo.put` operation fails on disk or on the target host. | `src/workflow/file_ops.rs:85-178`, `src/remote/node/provision.rs:526-612` | carry |
+| 1 | `error` | A file pattern is invalid, is absolute, contains `..`, or lexically resolves outside `from`. | `src/workflow/file_ops.rs:223-249` | carry |
+| 1 | `error` | A remote write or seed lookup traverses an intermediate symlink that escapes `to` or `seedDir`. (`syncFiles` also refuses destination ancestors that escape `to`.) | `src/remote/node/provision.rs:501-520, 568-581, 614-627` | carry |
+| 1 | `error` | A top-level file copy targets an existing directory (leaves the directory intact), or another copy, symlink, seed, or `hostIo.put` operation fails on disk or on the target host. | `src/workflow/file_ops.rs:85-178`, `src/remote/node/provision.rs:526-612` | carry |
 
 ## Output
 
 Neither `hooks.mjs` nor `files.mjs` writes to standard output or standard error.
 
 - Workrex's `shell_command_with_env_mode` supports `Inherit`, `Silent`, and `RedirectToStderr` (`src/cmd.rs:124-189`), and `collect_files` prints a skip notice to standard error when a `remote_files` entry exceeds the transfer cap (`src/remote/lifecycle.rs:521-530`).
-- In `lane`, `runHooks` runs hooks through `io.exec`, which captures `{ code, stdout, stderr }`, and throws `LaneError("error", ...)` on failure. Verdict: `carry` (error behavior; output capture follows the `Io` contract in `plan.md`).
+- In `lane`, `runHooks` runs hooks through `io.exec`, which captures `{ code, stdout, stderr }`, and throws `LaneError("error", ...)` on failure including both trimmed `stderr` and trimmed `stdout` when non-empty. Verdict: `carry` (error behavior; output capture follows the `Io` contract in `plan.md`).
 - In `lane`, `sendFiles` skips entries that exceed the remaining transfer budget without printing directly and invokes an optional `onSkip` callback if the caller wants to report skipped entries. Verdict: `carry`.
 - Neither module defines a `--json` output shape.
 
@@ -44,7 +45,7 @@ Neither `hooks.mjs` nor `files.mjs` writes to standard output or standard error.
 - Operates on one machine through `io`. Patterns in `copy` and `symlink` are globs resolved relative to `from` (the config directory). Verdict: `carry` (`src/workflow/file_ops.rs:57-189`, `src/workflow/setup.rs:41`).
 - Runs `copy` patterns first, then `symlink` patterns, then auto-links `CLAUDE.local.md`. Verdict: `carry` (`src/workflow/setup.rs:43-46`).
 - For each matched `copy` entry:
-  - A regular file (or top-level symlink pointing to a regular file) creates parent directories at `to`, replaces any existing entry at the destination, copies bytes, and preserves file permissions. Verdict: `carry`.
+  - A regular file (or top-level symlink pointing to a regular file) creates parent directories at `to`, overwrites an existing file (unlinking an existing symlink before copying), copies bytes, and preserves file permissions. If the destination is an existing directory, `syncFiles` throws `LaneError("error", ...)` and leaves the directory untouched. Verdict: `carry` (`src/workflow/file_ops.rs:93-103`).
   - A directory (or top-level symlink pointing to a directory) copies recursively into `to`, merging into an existing destination directory while keeping unrelated files that already exist there. If the destination has a non-directory where a directory is copied, or a directory where a file or symlink is copied, the existing destination entry is replaced. Verdict: `carry` (`src/workflow/file_ops.rs:254-283`).
   - Inside a copied directory, symlinks are preserved as symlinks rather than followed, preventing symlink loops. Special files such as sockets and FIFOs are skipped. Verdict: `carry` (`src/workflow/file_ops.rs:273-280`).
 - For each matched `symlink` entry:
@@ -108,9 +109,10 @@ Notes on hook variables:
 - **Remote login environment.** Workrex's remote node binary runs `$SHELL -l -c 'env -0'` to synthesize a login environment for remote hooks (`src/remote/node/mod.rs:458-524`). Verdict: `drop` (serves Workrex's remote node binary; `lane` runs no binary on the host and relies on `driver.exec` for the host's execution environment).
 - **Remote file recipe and gzip framing.** Workrex packs `remote_files` into a gzipped stream (`src/remote/transfer.rs`) with an 8 MiB metadata cap and persists a `FileRecipe` on the node for spawned child workspaces (`src/remote/node/provision.rs:259-300`). Verdict: `drop` (serves Workrex's remote node binary and custom SSH wire protocol; `lane` transfers files through `hostIo.put` while keeping the 64 MiB `TRANSFER_LIMIT`).
 - **Remote symlink refusal on agent-spawned worktrees.** Workrex's `refuse_symlinks` (`src/remote/node/provision.rs:306-346`) guards spawned remote workspaces against symlinks committed by an agent. `lane` enforces ancestor containment on every copy, seed, and symlink write inside `to` and `seedDir`. Verdict: `carry` (confinement rule kept without Workrex's node-spawn concept).
-- **Glob matching semantics.** Patterns match relative to `from` using `*`, `?`, `[...]` / `[!...]`, and `**`. Leading dots match wildcards (matching Rust `glob::glob` default `MatchOptions`), non-matching patterns produce zero operations rather than errors, and matches are processed in deterministic sorted order. Verdict: `carry`.
+- **Glob matching semantics.** Patterns match relative to `from` using `*`, `?`, `[...]` / `[!...]` (negation uses `!` only, treating `^` as a literal character), `**` (matches the current directory and arbitrary subdirectories; use `**/*` for files inside subdirectories), and trailing `/` to require a directory, matching Rust `glob` 0.3. Leading dots match wildcards, the walk follows symlinked directories with cycle detection without rejecting out-of-tree links, non-matching patterns produce zero operations rather than errors, and matches are processed in deterministic sorted order. Verdict: `carry` (`src/workflow/file_ops.rs:21-54, 223-249`).
 - **Top-level vs nested symlink handling on copy.** Matching Workrex (`src/workflow/file_ops.rs:85, 260, 273`, `src/remote/lifecycle.rs:567-579`), a top-level matched symlink is followed to decide whether to copy a file or a directory tree, while symlinks inside a copied directory are preserved as symlinks. Verdict: `carry`.
-- **Self-sync guard.** If `from` and `to` resolve to the same path for an entry, `syncFiles` skips deleting or replacing the entry so it never destroys the source file.
+- **Large remote trees.** `sendFiles` has no entry-count cap. Worker payloads above 4 KiB transfer through a temporary file via `io.put` and are cleaned up on completion, so trees with thousands of small files within the 64 MiB byte cap do not hit OS command-line limits. Verdict: `carry`.
+- **Self-sync guard.** If `from` and `to` resolve to the same canonical directory entry (including through a symlink), `syncFiles` skips deleting or replacing the entry so it never destroys the source file.
 
 ## Workrex code
 

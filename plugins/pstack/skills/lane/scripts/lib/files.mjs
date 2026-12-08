@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LaneError } from "./errors.mjs";
 
 /**
@@ -18,6 +21,11 @@ export const FILE_OPERATION_KIND = Object.freeze({
  * Maximum combined uncompressed transfer size (64 MiB) for one `sendFiles` call.
  */
 export const TRANSFER_LIMIT = 64 * 1024 * 1024;
+
+const INLINE_PAYLOAD_LIMIT = 4096;
+
+const MKTEMP_SCRIPT =
+  'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");process.stdout.write(fs.mkdtempSync(path.join(os.tmpdir(),"lane-worker-")));';
 
 const WORKER_SCRIPT = `"use strict";
 const crypto = require("node:crypto");
@@ -68,6 +76,16 @@ function removeEntry(p) {
   }
 }
 
+function isSameEntry(a, b) {
+  if (path.resolve(a) === path.resolve(b)) return true;
+  if (path.basename(a) !== path.basename(b)) return false;
+  try {
+    return fs.realpathSync(path.dirname(a)) === fs.realpathSync(path.dirname(b));
+  } catch {
+    return false;
+  }
+}
+
 function winLinkType(sourcePath) {
   if (process.platform !== "win32") return undefined;
   try {
@@ -96,7 +114,7 @@ function compileSegment(seg, pattern) {
     } else if (ch === "[") {
       let j = i + 1;
       let negated = false;
-      if (j < seg.length && (seg[j] === "!" || seg[j] === "^")) {
+      if (j < seg.length && seg[j] === "!") {
         negated = true;
         j++;
       }
@@ -168,13 +186,15 @@ function parsePattern(pattern, op) {
   if (segs.length === 0) {
     throw new Error("Invalid " + op + " pattern '" + pattern + "': pattern must name a relative path");
   }
-  return segs.map((seg) => {
+  const requireDir = pattern.endsWith("/") || pattern.endsWith("\\\\");
+  const tokens = segs.map((seg) => {
     if (seg === "**") return { kind: "globstar" };
     if (!seg.includes("*") && !seg.includes("?") && !seg.includes("[")) {
       return { kind: "literal", value: seg };
     }
     return { kind: "glob", match: compileSegment(seg, pattern) };
   });
+  return { tokens, requireDir };
 }
 
 function validateRelParts(relPath) {
@@ -193,22 +213,6 @@ function validateRelParts(relPath) {
   return parts;
 }
 
-function ensureIntermediateWithin(canonicalRoot, childPath, op, pattern) {
-  const realChild = resolveMaybeBroken(childPath);
-  if (!isWithin(canonicalRoot, realChild)) {
-    throw new Error(
-      "Path traversal detected for " +
-        op +
-        " pattern '" +
-        pattern +
-        "': '" +
-        childPath +
-        "' escapes source directory"
-    );
-  }
-  return realChild;
-}
-
 function readSortedDir(dirPath) {
   try {
     return fs.readdirSync(dirPath).sort(cmpStr);
@@ -218,23 +222,33 @@ function readSortedDir(dirPath) {
   }
 }
 
-function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
+function resolvePattern(fromDir, canonicalFrom, parsed) {
   const seen = new Map();
+  const tokens = parsed.tokens;
+  const requireDir = parsed.requireDir;
 
   function recordMatch(relParts, fullPath) {
+    if (requireDir) {
+      try {
+        if (!fs.statSync(fullPath).isDirectory()) return;
+      } catch {
+        return;
+      }
+    }
     const relPath = relParts.join("/");
+    validateRelParts(relPath);
     if (!seen.has(relPath)) {
       seen.set(relPath, { relPath, parts: relParts.slice(), fullPath });
     }
   }
 
   function walk(curDir, relParts, segIdx, visited) {
-    if (segIdx >= parsed.length) {
+    if (segIdx >= tokens.length) {
       if (relParts.length > 0) recordMatch(relParts, curDir);
       return;
     }
-    const token = parsed[segIdx];
-    const isLast = segIdx === parsed.length - 1;
+    const token = tokens[segIdx];
+    const isLast = segIdx === tokens.length - 1;
 
     if (token.kind === "globstar") {
       walk(curDir, relParts, segIdx + 1, visited);
@@ -244,14 +258,15 @@ function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
         const childParts = relParts.concat(name);
         const lmeta = lstatOrNull(childPath);
         if (!lmeta) continue;
-        if (isLast) {
-          recordMatch(childParts, childPath);
-        }
         let isDir = false;
         let realChild = null;
         if (lmeta.isDirectory()) {
           isDir = true;
-          realChild = fs.realpathSync(childPath);
+          try {
+            realChild = fs.realpathSync(childPath);
+          } catch {
+            isDir = false;
+          }
         } else if (lmeta.isSymbolicLink()) {
           let smeta = null;
           try {
@@ -260,8 +275,12 @@ function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
             smeta = null;
           }
           if (smeta && smeta.isDirectory()) {
-            realChild = ensureIntermediateWithin(canonicalFrom, childPath, op, pattern);
-            isDir = true;
+            try {
+              realChild = fs.realpathSync(childPath);
+              isDir = true;
+            } catch {
+              isDir = false;
+            }
           }
         }
         if (isDir && realChild && !visited.has(realChild)) {
@@ -282,9 +301,6 @@ function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
         recordMatch(childParts, childPath);
         return;
       }
-      if (lmeta.isSymbolicLink()) {
-        ensureIntermediateWithin(canonicalFrom, childPath, op, pattern);
-      }
       let smeta = null;
       try {
         smeta = fs.statSync(childPath);
@@ -292,7 +308,6 @@ function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
         return;
       }
       if (smeta.isDirectory()) {
-        ensureIntermediateWithin(canonicalFrom, childPath, op, pattern);
         walk(childPath, childParts, segIdx + 1, visited);
       }
       return;
@@ -307,11 +322,6 @@ function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
         recordMatch(childParts, childPath);
         continue;
       }
-      const lmeta = lstatOrNull(childPath);
-      if (!lmeta) continue;
-      if (lmeta.isSymbolicLink()) {
-        ensureIntermediateWithin(canonicalFrom, childPath, op, pattern);
-      }
       let smeta = null;
       try {
         smeta = fs.statSync(childPath);
@@ -319,7 +329,6 @@ function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
         continue;
       }
       if (smeta.isDirectory()) {
-        ensureIntermediateWithin(canonicalFrom, childPath, op, pattern);
         walk(childPath, childParts, segIdx + 1, visited);
       }
     }
@@ -330,11 +339,8 @@ function resolvePattern(fromDir, canonicalFrom, pattern, parsed, op) {
 }
 
 function resolveAllPatterns(fromDir, copyPatterns, symlinkPatterns) {
-  const parsedCopy = copyPatterns.map((p) => ({ pattern: p, parsed: parsePattern(p, "copy") }));
-  const parsedSymlink = symlinkPatterns.map((p) => ({
-    pattern: p,
-    parsed: parsePattern(p, "symlink"),
-  }));
+  const parsedCopy = copyPatterns.map((p) => parsePattern(p, "copy"));
+  const parsedSymlink = symlinkPatterns.map((p) => parsePattern(p, "symlink"));
 
   let canonicalFrom = null;
   try {
@@ -347,14 +353,14 @@ function resolveAllPatterns(fromDir, copyPatterns, symlinkPatterns) {
   }
 
   const copyMatches = [];
-  for (const item of parsedCopy) {
-    const hits = resolvePattern(fromDir, canonicalFrom, item.pattern, item.parsed, "copy");
+  for (const parsed of parsedCopy) {
+    const hits = resolvePattern(fromDir, canonicalFrom, parsed);
     for (const hit of hits) copyMatches.push(hit);
   }
 
   const symlinkMatches = [];
-  for (const item of parsedSymlink) {
-    const hits = resolvePattern(fromDir, canonicalFrom, item.pattern, item.parsed, "symlink");
+  for (const parsed of parsedSymlink) {
+    const hits = resolvePattern(fromDir, canonicalFrom, parsed);
     for (const hit of hits) symlinkMatches.push(hit);
   }
 
@@ -424,7 +430,7 @@ function copyDirRecursive(srcDir, dstDir) {
   for (const name of names) {
     const src = path.join(srcDir, name);
     const dst = path.join(dstDir, name);
-    if (path.resolve(src) === path.resolve(dst)) continue;
+    if (isSameEntry(src, dst)) continue;
     const sMeta = fs.lstatSync(src);
     const dMeta = lstatOrNull(dst);
 
@@ -544,7 +550,7 @@ function handle(req) {
       for (const m of copyMatches) {
         const srcPath = m.fullPath;
         const destPath = path.join(req.to, ...m.parts);
-        if (path.resolve(srcPath) === path.resolve(destPath)) continue;
+        if (isSameEntry(srcPath, destPath)) continue;
         ensureParentWithin(req.to, canonicalTo, m.relPath);
         const sMeta = fs.statSync(srcPath);
         const dMeta = lstatOrNull(destPath);
@@ -553,7 +559,14 @@ function handle(req) {
           copyDirRecursive(srcPath, destPath);
           copied++;
         } else if (sMeta.isFile()) {
-          if (dMeta) removeEntry(destPath);
+          if (dMeta && dMeta.isDirectory()) {
+            throw new Error(
+              "Failed to copy file '" + srcPath + "' to '" + destPath + "': Is a directory"
+            );
+          }
+          if (dMeta && dMeta.isSymbolicLink()) {
+            fs.unlinkSync(destPath);
+          }
           fs.copyFileSync(srcPath, destPath);
           try {
             fs.chmodSync(destPath, sMeta.mode & 0o777);
@@ -565,7 +578,7 @@ function handle(req) {
       for (const m of symlinkMatches) {
         const srcPath = m.fullPath;
         const destPath = path.join(req.to, ...m.parts);
-        if (path.resolve(srcPath) === path.resolve(destPath)) continue;
+        if (isSameEntry(srcPath, destPath)) continue;
         ensureParentWithin(req.to, canonicalTo, m.relPath);
         const relTarget = path.relative(path.dirname(path.resolve(destPath)), path.resolve(srcPath));
         const dMeta = lstatOrNull(destPath);
@@ -585,7 +598,7 @@ function handle(req) {
       const srcPath = path.join(req.from, "CLAUDE.local.md");
       if (!fs.existsSync(srcPath)) return { linked: false };
       const destPath = path.join(req.to, "CLAUDE.local.md");
-      if (path.resolve(srcPath) === path.resolve(destPath)) return { linked: false };
+      if (isSameEntry(srcPath, destPath)) return { linked: false };
       if (lstatOrNull(destPath) !== null) return { linked: false };
       fs.mkdirSync(req.to, { recursive: true });
       const relTarget = path.relative(path.resolve(req.to), path.resolve(srcPath));
@@ -721,13 +734,30 @@ function handle(req) {
   }
 }
 
+let cleanupPayloadDir = null;
 try {
-  const payload = JSON.parse(process.argv[1]);
+  let raw;
+  if (process.argv[1] === "--file") {
+    const payloadFile = process.argv[2];
+    cleanupPayloadDir = path.dirname(payloadFile);
+    raw = fs.readFileSync(payloadFile, "utf8");
+  } else if (process.argv[1] === "--json") {
+    raw = process.argv[2];
+  } else {
+    raw = process.argv[1];
+  }
+  const payload = JSON.parse(raw);
   const result = handle(payload);
   process.stdout.write(JSON.stringify(result));
 } catch (err) {
   process.stderr.write(err && err.message ? err.message : String(err));
   process.exit(1);
+} finally {
+  if (cleanupPayloadDir) {
+    try {
+      fs.rmSync(cleanupPayloadDir, { recursive: true, force: true });
+    } catch {}
+  }
 }
 `;
 
@@ -743,12 +773,53 @@ try {
  * @returns {Promise<unknown>}
  */
 async function runWorker(io, payload) {
+  const serialized = JSON.stringify(payload);
   let res;
-  try {
-    res = await io.exec(["node", "-e", WORKER_SCRIPT, "--", JSON.stringify(payload)], {});
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new LaneError("error", `file operation failed (${payload.action}): ${reason}`);
+  if (serialized.length <= INLINE_PAYLOAD_LIMIT) {
+    try {
+      res = await io.exec(["node", "-e", WORKER_SCRIPT, "--", "--json", serialized], {});
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new LaneError("error", `file operation failed (${payload.action}): ${reason}`);
+    }
+  } else {
+    let localDir = null;
+    let hostDir = null;
+    let workerCompleted = false;
+    try {
+      localDir = await mkdtemp(join(tmpdir(), "lane-worker-local-"));
+      const localPayload = join(localDir, "payload.json");
+      await writeFile(localPayload, serialized, "utf8");
+
+      const mkRes = await io.exec(["node", "-e", MKTEMP_SCRIPT], {});
+      if (mkRes.code !== 0 || !mkRes.stdout.trim()) {
+        const detail = mkRes.stderr.trim() || `exit code ${mkRes.code}`;
+        throw new LaneError("error", `failed to create worker temp directory: ${detail}`);
+      }
+      hostDir = mkRes.stdout.trim();
+      const hostPayload = `${hostDir.replace(/[\\/]+$/, "")}/payload.json`;
+      await putFile(io, localPayload, hostPayload);
+      res = await io.exec(["node", "-e", WORKER_SCRIPT, "--", "--file", hostPayload], {});
+      workerCompleted = true;
+    } catch (err) {
+      if (err instanceof LaneError) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new LaneError("error", `file operation failed (${payload.action}): ${reason}`);
+    } finally {
+      if (localDir) {
+        try {
+          await rm(localDir, { recursive: true, force: true });
+        } catch {}
+      }
+      if (hostDir && !workerCompleted) {
+        try {
+          await io.exec(
+            ["node", "-e", 'require("node:fs").rmSync(process.argv[1],{recursive:true,force:true})', "--", hostDir],
+            {},
+          );
+        } catch {}
+      }
+    }
   }
   if (res.code !== 0) {
     const detail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.code}`;

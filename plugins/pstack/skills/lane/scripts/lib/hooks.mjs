@@ -179,8 +179,12 @@ export async function runHooks(io, opts) {
     }
 
     if (res.code !== 0) {
-      const detail = typeof res.stderr === "string" ? res.stderr.trim() : "";
-      const suffix = detail.length > 0 ? `\n${detail}` : "";
+      const outputParts = [];
+      const stderrText = typeof res.stderr === "string" ? res.stderr.trim() : "";
+      const stdoutText = typeof res.stdout === "string" ? res.stdout.trim() : "";
+      if (stderrText.length > 0) outputParts.push(stderrText);
+      if (stdoutText.length > 0) outputParts.push(stdoutText);
+      const suffix = outputParts.length > 0 ? `\n${outputParts.join("\n")}` : "";
       throw new LaneError(
         "error",
         `Failed to run ${label} hook (exit code ${res.code}) using '${exe}': ${text}${suffix}`,

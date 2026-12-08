@@ -13,7 +13,6 @@ import { LaneError } from "../errors.mjs";
  */
 
 /**
- * Copy string-valued process environment entries without forwarding the live env object.
  * @returns {Record<string, string>}
  */
 function snapshotEnv() {
@@ -27,7 +26,6 @@ function snapshotEnv() {
 }
 
 /**
- * Run a real command locally via `spawn` with `shell: false`.
  * @param {string[]} argv
  * @param {{ cwd?: string, env?: Record<string, string>, timeoutMs?: number }} opts
  * @param {Record<string, string>} baseEnv
@@ -100,7 +98,6 @@ function runLocalExec(argv, opts, baseEnv) {
 }
 
 /**
- * Copy a local file atomically via a temp file in the destination directory.
  * @param {string} localPath
  * @param {string} hostPath
  * @returns {Promise<void>}
@@ -126,9 +123,7 @@ async function runLocalPut(localPath, hostPath) {
     if (wroteTmp) {
       try {
         await unlink(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
+      } catch {}
     }
     throw new LaneError(
       "error",
@@ -268,7 +263,6 @@ export function createTestDriver(options = {}) {
   }
 
   /**
-   * Build the next observation for `pane`, preserving `changedAt` when `state` is unchanged.
    * @param {PaneRecord} pane
    * @param {Partial<AgentObservation> & { state: DriverState }} input
    * @returns {AgentObservation}

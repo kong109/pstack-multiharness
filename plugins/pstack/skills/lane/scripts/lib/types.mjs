@@ -1,8 +1,4 @@
 /**
- * Shared JSDoc data shapes for the lane tool, matching `docs/lanes/plan.md#data-shapes`.
- */
-
-/**
  * How a library or a command refuses. `kind` says why.
  * @typedef {"error" | "waiting" | "ambiguous" | "notFound" | "stalled" | "gone" | "unknownStatus" | "timeout"} ErrorKind
  */

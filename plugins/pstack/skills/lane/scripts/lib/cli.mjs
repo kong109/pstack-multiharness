@@ -25,7 +25,6 @@ export class UsageError extends Error {
 }
 
 /**
- * Strip leading dashes from a long flag definition.
  * @param {string} raw
  * @returns {string}
  */
@@ -34,7 +33,6 @@ function normalizeLong(raw) {
 }
 
 /**
- * Strip leading dash from a short flag definition.
  * @param {string | undefined} raw
  * @returns {string | null}
  */
@@ -45,7 +43,6 @@ function normalizeShort(raw) {
 }
 
 /**
- * Validate a single command object loaded from disk.
  * @param {unknown} candidate
  * @param {string} source
  * @returns {Command}
@@ -323,7 +320,6 @@ export function parseArgs(command, argv) {
 }
 
 /**
- * Read the lane tool version from the plugin manifest or repository VERSION file.
  * @returns {string}
  */
 function readVersion() {
@@ -333,23 +329,18 @@ function readVersion() {
     if (typeof parsed?.version === "string" && parsed.version.trim().length > 0) {
       return parsed.version.trim();
     }
-  } catch {
-    // fall through to repo VERSION file
-  }
+  } catch {}
 
   const versionFileUrl = new URL("../../../../../../VERSION", import.meta.url);
   try {
     const text = readFileSync(versionFileUrl, "utf8").trim();
     if (text.length > 0) return text;
-  } catch {
-    // fall through to dev default
-  }
+  } catch {}
 
   return "0.0.0-dev";
 }
 
 /**
- * Render aligned two-column rows for help output.
  * @param {Array<[string, string]>} rows
  * @returns {string[]}
  */
@@ -359,7 +350,6 @@ function formatRows(rows) {
 }
 
 /**
- * Format top-level CLI help text listing only non-hidden commands.
  * @param {Command[]} commands
  * @returns {string}
  */
@@ -388,7 +378,6 @@ function formatTopHelp(commands) {
 }
 
 /**
- * Format help text for a single command or subcommand.
  * @param {Command} cmd
  * @param {string[]} pathTokens
  * @returns {string}
@@ -446,7 +435,6 @@ function formatCommandHelp(cmd, pathTokens) {
 }
 
 /**
- * Find a command matching `token` by name or alias (including hidden commands).
  * @param {Command[]} commands
  * @param {string} token
  * @returns {Command | null}
@@ -459,12 +447,6 @@ function findCommand(commands, token) {
 }
 
 /**
- * Dispatch a resolved command (and any nested subcommands).
- *
- * Commands receive `args` containing both structured properties
- * (`args.flags`, `args.positionals`, `args._`) and top-level flag/positional fields
- * for ergonomic access.
- *
  * @param {Command} cmd
  * @param {string[]} argv
  * @param {Context} context
@@ -512,8 +494,6 @@ async function dispatchCommand(cmd, argv, context, pathTokens) {
 }
 
 /**
- * Main CLI entry point.
- *
  * @param {string[]} argv
  * @param {Context} context
  * @param {{ commandsDir?: string }} [opts]

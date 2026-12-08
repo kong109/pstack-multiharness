@@ -58,7 +58,6 @@ function captureStreams() {
 }
 
 /**
- * Recursively collect every `.mjs` file under `dir`.
  * @param {string} dir
  * @returns {Promise<string[]>}
  */
@@ -78,9 +77,6 @@ async function collectMjsFiles(dir) {
 }
 
 /**
- * Strip JS line and block comments while preserving string/template literals.
- * Single/double-quoted string scanning resets on unescaped newlines so quotes
- * inside regex literals cannot swallow subsequent lines.
  * @param {string} source
  * @returns {string}
  */
@@ -146,8 +142,6 @@ function stripJsComments(source) {
 }
 
 /**
- * Inspect stripped JS source for forbidden shell execution patterns.
- * Returns a list of violation descriptions.
  * @param {string} source
  * @returns {string[]}
  */
@@ -204,8 +198,6 @@ function findShellExecViolations(source) {
 }
 
 /**
- * Extract all JSDoc `@typedef { ... } Name` identifiers from a source string,
- * handling arbitrarily nested braces inside the type expression.
  * @param {string} source
  * @returns {Set<string>}
  */
@@ -314,7 +306,6 @@ describe("1. Command scan & shape", () => {
 describe("2. Library & driver exports", () => {
   /** @type {Array<[string, string[]]>} */
   const REQUIRED_EXPORTS = [
-    // 18 stub files
     ["config.mjs", ["loadConfig", "hostFor"]],
     [
       "git.mjs",
@@ -376,7 +367,6 @@ describe("2. Library & driver exports", () => {
     ["drivers/tuios.mjs", ["createDriver"]],
     ["drivers/herdr.mjs", ["createDriver"]],
     ["drivers/tmux.mjs", ["createDriver"]],
-    // 7 full files
     ["cli.mjs", ["main", "loadCommands", "parseArgs"]],
     ["context.mjs", ["defaultContext"]],
     ["errors.mjs", ["LaneError", "EXIT", "NAME"]],
@@ -1210,13 +1200,11 @@ describe("7. Driver contract & test driver", () => {
     expect(driver.calls.keys).toEqual([{ session: ref, keys: ["C-c"] }]);
     expect(driver.calls.rename).toEqual([{ session: ref, name: "demo-renamed" }]);
 
-    // Scripted isCurrent
     expect(await driver.isCurrent(ref)).toBe(false);
     driver.setCurrent(ref);
     expect(await driver.isCurrent(ref)).toBe(true);
     expect(await driver.isCurrent(splitRef)).toBe(false);
 
-    // Scripted adopt & find & epoch
     expect(await driver.adopt(null, "native-1")).toBe("adopted-ref-1");
     expect(await driver.adopt(null, "missing-native")).toBeNull();
     expect(await driver.find(null, "scripted-name")).toBe("scripted-ref");
@@ -1225,13 +1213,11 @@ describe("7. Driver contract & test driver", () => {
     driver.setEpoch(null);
     expect(await driver.epoch(null)).toBeNull();
 
-    // Scripted status including null and queued transitions
     driver.enqueueStatus(ref, [{ state: "working" }, { state: "idle" }, null]);
     expect((await driver.status(ref))?.state).toBe("working");
     expect((await driver.status(ref))?.state).toBe("idle");
     expect(await driver.status(ref)).toBeNull();
 
-    // Unreachable host throws rather than returning null
     const remoteRef = await driver.open("remote-box", {
       name: "remote-lane",
       cwd: tmpdir(),

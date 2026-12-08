@@ -19,7 +19,6 @@ const REMOTE_READ_SCRIPT =
   'const fs=require("node:fs");try{process.stdout.write(fs.readFileSync(process.argv[1],"utf8"))}catch(e){if(e&&e.code==="ENOENT")process.exit(44);process.stderr.write(String(e&&e.message||e));process.exit(1)}';
 
 /**
- * Copy string-valued process environment entries without forwarding the live env object.
  * @returns {Record<string, string>}
  */
 function snapshotEnv() {
@@ -33,7 +32,6 @@ function snapshotEnv() {
 }
 
 /**
- * Return true when `val` is a non-empty POSIX or Windows absolute path.
  * @param {unknown} val
  * @returns {val is string}
  */
@@ -86,7 +84,6 @@ export function shellArgvFor(os, text) {
 }
 
 /**
- * Run a command directly with `spawn` and no shell.
  * @param {string[]} argv
  * @param {{ cwd?: string, env?: Record<string, string>, timeoutMs?: number }} opts
  * @param {Record<string, string>} baseEnv
@@ -161,7 +158,6 @@ function execLocal(argv, opts, baseEnv, defaultCwd) {
 }
 
 /**
- * Copy a local file to `hostPath` atomically via a temp file in the destination directory.
  * @param {string} localPath
  * @param {string} hostPath
  * @returns {Promise<void>}
@@ -188,9 +184,7 @@ async function putLocal(localPath, hostPath) {
     if (wroteTmp) {
       try {
         await unlink(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
+      } catch {}
     }
     throw new LaneError(
       "error",
@@ -200,7 +194,6 @@ async function putLocal(localPath, hostPath) {
 }
 
 /**
- * Read a UTF-8 file on this machine, returning `null` when it does not exist.
  * @param {string} hostPath
  * @returns {Promise<string | null>}
  */

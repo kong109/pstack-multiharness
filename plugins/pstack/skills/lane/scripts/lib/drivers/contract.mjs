@@ -68,7 +68,6 @@ export function assertDriver(driver) {
 }
 
 /**
- * Poll `predicate` until it returns true or `timeoutMs` elapses.
  * @param {() => Promise<boolean>} predicate
  * @param {number} [timeoutMs]
  * @returns {Promise<boolean>}
@@ -83,7 +82,6 @@ async function waitUntil(predicate, timeoutMs = 2000) {
 }
 
 /**
- * Assert `obs` is a well-formed `AgentObservation`.
  * @param {AgentObservation | null} obs
  */
 function assertObservation(obs) {
@@ -154,9 +152,7 @@ export async function conformance(makeDriver, options = {}) {
       for (const ref of opened.reverse()) {
         try {
           await driver.close(ref);
-        } catch {
-          // ignore cleanup failure if already closed
-        }
+        } catch {}
       }
     }
   }
@@ -355,7 +351,6 @@ export async function conformance(makeDriver, options = {}) {
     });
 
     await runCase("status handles gone, exited to shell, unreported agent, and unreachable host", async (driver, track) => {
-      // 1. Gone pane -> null
       assert.equal(await driver.status("lane-nonexistent-session-ref"), null);
       const goneRef = track(
         await driver.open(host, {
@@ -369,7 +364,6 @@ export async function conformance(makeDriver, options = {}) {
       await driver.close(goneRef);
       assert.equal(await driver.status(goneRef), null);
 
-      // 2. Unreported agent -> AgentObservation with changedAt === null
       const liveRef = track(
         await driver.open(host, {
           name: uniqueName("status-unreported"),
@@ -383,7 +377,6 @@ export async function conformance(makeDriver, options = {}) {
       assertObservation(unreported);
       assert.equal(unreported.changedAt, null);
 
-      // 3. Exited to shell -> null
       if (options.triggerShellExit) {
         await options.triggerShellExit(driver, liveRef);
       } else if (typeof driver.exitProgram === "function") {
@@ -392,7 +385,6 @@ export async function conformance(makeDriver, options = {}) {
       const afterExit = await waitUntil(async () => (await driver.status(liveRef)) === null);
       assert.equal(afterExit, true, "expected status to be null when exited to shell");
 
-      // 4. Unreachable host -> throws (never returns null)
       if (typeof driver.setUnreachable === "function") {
         const remoteRef = track(
           await driver.open(unreachableHost, {

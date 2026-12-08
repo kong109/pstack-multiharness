@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { chmodSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -344,7 +345,61 @@ describe("resolveAgent and built-in profiles", () => {
     const ignoreEnv = resolveAgent({}, "env -i PATH=/usr/bin FOO=1 claude");
     expect(ignoreEnv.kind).toBe("claude");
     expect(ignoreEnv.argv).toEqual(["env", "-i", "PATH=/usr/bin", "FOO=1", "claude"]);
-    expect(ignoreEnv.env).toEqual({});
+    expect(ignoreEnv.env).toEqual({ PATH: "/usr/bin", FOO: "1" });
+
+    const envFlagWithAssign = resolveAgent(
+      {
+        cx: {
+          command: "env -u UNRELATED CODEX_HOME=/tmp/inline-home codex",
+          type: null,
+          args: [],
+          env: {},
+        },
+      },
+      "cx",
+    );
+    expect(envFlagWithAssign.kind).toBe("codex");
+    expect(envFlagWithAssign.env).toEqual({ CODEX_HOME: "/tmp/inline-home" });
+    expect(envFlagWithAssign.argv).toEqual(["env", "-u", "UNRELATED", "codex", "--no-daemon"]);
+
+    const envFlagEntryOverride = resolveAgent(
+      {
+        cx: {
+          command: "env -u UNRELATED CODEX_HOME=/tmp/inline-home codex",
+          type: null,
+          args: [],
+          env: { CODEX_HOME: "/tmp/entry-home" },
+        },
+      },
+      "cx",
+    );
+    expect(envFlagEntryOverride.env).toEqual({ CODEX_HOME: "/tmp/entry-home" });
+    expect(envFlagEntryOverride.argv).toEqual(["env", "-u", "UNRELATED", "codex", "--no-daemon"]);
+
+    const envIgnoreEntry = resolveAgent(
+      {
+        cx: {
+          command: "env -i codex",
+          type: null,
+          args: [],
+          env: { CODEX_HOME: "/tmp/entry-home" },
+        },
+      },
+      "cx",
+    );
+    expect(envIgnoreEntry.env).toEqual({ CODEX_HOME: "/tmp/entry-home" });
+    expect(envIgnoreEntry.argv).toEqual([
+      "env",
+      "-i",
+      "CODEX_HOME=/tmp/entry-home",
+      "codex",
+      "--no-daemon",
+    ]);
+
+    const envDoubleDash = resolveAgent({}, "env -- CODEX_HOME=/tmp/after-dd codex");
+    expect(envDoubleDash.kind).toBe("codex");
+    expect(envDoubleDash.env).toEqual({ CODEX_HOME: "/tmp/after-dd" });
+    expect(envDoubleDash.argv).toEqual(["codex", "--no-daemon"]);
 
     const longUnset = resolveAgent({}, "/usr/bin/env --unset=FOO -P /opt/bin gemini --yolo");
     expect(longUnset.kind).toBe("gemini");
@@ -451,8 +506,19 @@ describe("resolveAgent and built-in profiles", () => {
     ).toEqual(["codex", "--no-daemon", "--model", "o3", "fork", "-C", "/work/tree", "uuid-1"]);
 
     expect(
-      resolveAgent({}, "codex", { fork: { session: "uuid-1" } }).argv,
-    ).toEqual(["codex", "--no-daemon", "fork", "uuid-1"]);
+      resolveAgent({}, "codex", {
+        fork: { session: "uuid-1", worktree: "/work/tree", cwd: "/work/tree/pkg" },
+      }).argv,
+    ).toEqual(["codex", "--no-daemon", "fork", "-C", "/work/tree/pkg", "uuid-1"]);
+
+    let codexNoDirErr = null;
+    try {
+      resolveAgent({}, "codex", { fork: { session: "uuid-1" } });
+    } catch (err) {
+      codexNoDirErr = err;
+    }
+    expect(codexNoDirErr).toBeInstanceOf(LaneError);
+    expect(codexNoDirErr?.kind).toBe("error");
 
     expect(
       resolveAgent({}, "gemini", { fork: { session: "sess-1" } }).argv,
@@ -489,10 +555,13 @@ describe("resolveAgent and built-in profiles", () => {
     expect(isKnownAgent("C:\\bin\\kiro-cli.cmd")).toBe(true);
     expect(isKnownAgent("FOO=1 env -u BAR pi")).toBe(true);
     expect(isKnownAgent("custom-cli")).toBe(false);
+    expect(isKnownAgent("Codex --yolo")).toBe(false);
     expect(isKnownAgent("")).toBe(false);
     expect(isKnownAgent('claude "unclosed')).toBe(false);
 
     expect(resolveProfileKind("/opt/wrapper", "gemini")).toBe("gemini");
+    expect(resolveProfileKind("/opt/wrapper", "Codex")).toBeNull();
+    expect(resolveProfileKind("Claude", null)).toBeNull();
     expect(resolveProfileKind("claude", "gemini")).toBe("claude");
     expect(resolveProfileKind("/opt/wrapper", "unknown")).toBeNull();
     expect(resolveProfileKind("", "claude")).toBe("claude");
@@ -598,12 +667,14 @@ describe("prepareFork", () => {
     const id2 = "11111111-bbbb-4000-8000-000000000002";
     const idExec = "22222222-cccc-4000-8000-000000000003";
     const idSub = "33333333-dddd-4000-8000-000000000004";
+    const idNullSrc = "33333333-eeee-4000-8000-000000000099";
     const idOther = "44444444-eeee-4000-8000-000000000005";
 
     const f1 = join(sessionsDir, `rollout-2026-05-01T10-00-00-${id1}.jsonl`);
     const f2 = join(sessionsDir, `rollout-2026-05-02T10-00-00-${id2}.jsonl`);
     const fExec = join(sessionsDir, `rollout-2026-05-03T10-00-00-${idExec}.jsonl`);
     const fSub = join(sessionsDir, `rollout-2026-05-04T10-00-00-${idSub}.jsonl`);
+    const fNullSrc = join(sessionsDir, `rollout-2026-05-04T12-00-00-${idNullSrc}.jsonl`);
     const fOther = join(sessionsDir, `rollout-2026-05-05T10-00-00-${idOther}.jsonl`);
 
     await writeFile(
@@ -630,6 +701,14 @@ describe("prepareFork", () => {
       "utf8",
     );
     await writeFile(
+      fNullSrc,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: idNullSrc, cwd: sourceRepo, source: null },
+      }) + "\n",
+      "utf8",
+    );
+    await writeFile(
       fOther,
       JSON.stringify({ type: "session_meta", payload: { id: idOther, cwd: otherRepo } }) + "\n",
       "utf8",
@@ -642,6 +721,7 @@ describe("prepareFork", () => {
     await utimes(f2, t2, t2);
     await utimes(fExec, t3, t3);
     await utimes(fSub, t3, t3);
+    await utimes(fNullSrc, t3, t3);
     await utimes(fOther, t3, t3);
 
     const { io } = createTrackedLocalIo(home, { CODEX_HOME: codexHome });
@@ -1455,5 +1535,212 @@ describe("preapprove and forgetTrust", () => {
     });
     expect(warnings.length).toBe(1);
     expect(warnings[0]).toContain("disk full");
+  });
+
+  test("concurrent preapprove processes serialize so no worktree entry is lost", async () => {
+    const trustUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/trust.mjs",
+      import.meta.url,
+    ).href;
+    const contextUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/context.mjs",
+      import.meta.url,
+    ).href;
+    const childCode = `
+      import { defaultContext } from ${JSON.stringify(contextUrl)};
+      import { preapprove } from ${JSON.stringify(trustUrl)};
+      const [home, repo, wt] = process.argv.slice(1);
+      const env = { HOME: home, PATH: process.env.PATH ?? "" };
+      const ctx = defaultContext({ cwd: home, env, home });
+      const warnings = await preapprove(ctx.local, { kind: "agy", repo, worktree: wt, workingDir: wt, env });
+      if (warnings.length > 0) {
+        console.error(JSON.stringify(warnings));
+        process.exit(2);
+      }
+    `;
+
+    for (let round = 0; round < 5; round++) {
+      const home = await makeTempDir(`lane-trust-race-${round}-`);
+      const repo = join(home, "repo");
+      const wt1 = join(home, "wt1");
+      const wt2 = join(home, "wt2");
+      await mkdir(repo, { recursive: true });
+      await mkdir(wt1, { recursive: true });
+      await mkdir(wt2, { recursive: true });
+
+      const runChild = (wt) =>
+        new Promise((resolve, reject) => {
+          const proc = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", childCode, "--", home, repo, wt],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let stderr = "";
+          proc.stderr.on("data", (d) => (stderr += d.toString()));
+          proc.on("error", reject);
+          proc.on("close", (code) => resolve({ code, stderr }));
+        });
+
+      const [r1, r2] = await Promise.all([runChild(wt1), runChild(wt2)]);
+      expect(r1.code).toBe(0);
+      expect(r2.code).toBe(0);
+
+      const settingsPath = join(home, ".gemini", "antigravity-cli", "settings.json");
+      const parsed = JSON.parse(await readFile(settingsPath, "utf8"));
+      expect(parsed.trustedWorkspaces).toContain(wt1);
+      expect(parsed.trustedWorkspaces).toContain(wt2);
+    }
+  });
+
+  test("forgetTrust handles trailing slashes on POSIX and forward/backslash mismatches on Windows", async () => {
+    const home = await makeTempDir("lane-trust-forget-norm-");
+    const wt = join(home, "removed-wt");
+    await mkdir(wt, { recursive: true });
+    const tracked = createTrackedLocalIo(home);
+
+    for (const kind of ["muse", "agy"]) {
+      expect(
+        await preapprove(tracked.io, {
+          kind,
+          repo: "/repos/app",
+          worktree: wt,
+          workingDir: wt,
+          env: tracked.env,
+        }),
+      ).toEqual([]);
+    }
+
+    await forgetTrust(tracked.io, { worktree: `${wt}/`, env: tracked.env });
+
+    const museAfter = JSON.parse(await readFile(join(home, ".config", "muse", "trust.json"), "utf8"));
+    const agyAfter = JSON.parse(
+      await readFile(join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8"),
+    );
+    expect(Object.keys(museAfter.projects)).toEqual([]);
+    expect(agyAfter.trustedWorkspaces).toEqual([]);
+
+    const goneWt = join(home, "already-deleted-wt");
+    for (const kind of ["muse", "agy"]) {
+      expect(
+        await preapprove(tracked.io, {
+          kind,
+          repo: "/repos/app",
+          worktree: goneWt,
+          workingDir: goneWt,
+          env: tracked.env,
+        }),
+      ).toEqual([]);
+    }
+    await forgetTrust(tracked.io, { worktree: `${goneWt}/`, env: tracked.env });
+    expect(
+      Object.keys(JSON.parse(await readFile(join(home, ".config", "muse", "trust.json"), "utf8")).projects),
+    ).toEqual([]);
+    expect(
+      JSON.parse(await readFile(join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8"))
+        .trustedWorkspaces,
+    ).toEqual([]);
+
+    const winHome = "C:\\Users\\dev";
+    const winMusePath = "C:\\Users\\dev\\.config\\muse\\trust.json";
+    const winAgyPath = "C:\\Users\\dev\\.gemini\\antigravity-cli\\settings.json";
+    const fake = createFakeWindowsIo(
+      new Map([
+        [
+          winMusePath,
+          JSON.stringify(
+            {
+              schema_version: 1,
+              projects: {
+                "C:/Users/dev/wt/feat": { decision: "trusted" },
+                "C:/Users/dev/wt/feat-2": { decision: "trusted" },
+              },
+            },
+            null,
+            2,
+          ) + "\n",
+        ],
+        [
+          winAgyPath,
+          JSON.stringify(
+            { trustedWorkspaces: ["C:/Users/dev/wt/feat", "C:/Users/dev/wt/feat-2"] },
+            null,
+            2,
+          ) + "\n",
+        ],
+      ]),
+    );
+
+    await forgetTrust(fake.io, {
+      worktree: "C:\\Users\\dev\\wt\\feat",
+      env: { USERPROFILE: winHome },
+    });
+    expect(Object.keys(JSON.parse(fake.files.get(winMusePath) ?? "{}").projects)).toEqual([
+      "C:/Users/dev/wt/feat-2",
+    ]);
+    expect(JSON.parse(fake.files.get(winAgyPath) ?? "{}").trustedWorkspaces).toEqual([
+      "C:/Users/dev/wt/feat-2",
+    ]);
+  });
+
+  test("preapprove supports TOML 1.1, UTF-8 BOM, dotted inline keys, rejects invalid dates, and preserves file mode", async () => {
+    const home = await makeTempDir("lane-trust-toml11-");
+    const repo = "/repos/app";
+    const tracked = createTrackedLocalIo(home);
+
+    const codexDir = join(home, ".codex");
+    const codexPath = join(codexDir, "config.toml");
+    await mkdir(codexDir, { recursive: true });
+
+    const validCases = [
+      '\uFEFFmodel = "gpt-5"\n',
+      'model = "gpt-5"\n\n[mcp_servers.docs]\nenv = {\n  API_KEY = "x",\n  REGION = "eu",\n}\n',
+      '[shell_environment_policy]\nset = { PATH = "/usr/bin", }\n',
+      "[schedule]\nat = 07:32\n",
+      'prompt = "\\e[1m\\x41"\n',
+      `projects = { "${repo}".other = 1 }\n`,
+    ];
+
+    for (const content of validCases) {
+      await writeFile(codexPath, content, "utf8");
+      chmodSync(codexPath, 0o644);
+      const warnings = await preapprove(tracked.io, {
+        kind: "codex",
+        repo,
+        worktree: "/work/wt",
+        workingDir: "/work/wt",
+        env: tracked.env,
+      });
+      expect(warnings).toEqual([]);
+      expect(await readFile(codexPath, "utf8")).toContain('trust_level = "trusted"');
+      expect(statSync(codexPath).mode & 0o777).toBe(0o644);
+    }
+
+    const badDate = "date = 2026-13-01\n";
+    await writeFile(codexPath, badDate, "utf8");
+    const dateWarnings = await preapprove(tracked.io, {
+      kind: "codex",
+      repo,
+      worktree: "/work/wt",
+      workingDir: "/work/wt",
+      env: tracked.env,
+    });
+    expect(dateWarnings.length).toBe(1);
+    expect(await readFile(codexPath, "utf8")).toBe(badDate);
+
+    const agyDir = join(home, ".gemini", "antigravity-cli");
+    const agyPath = join(agyDir, "settings.json");
+    await mkdir(agyDir, { recursive: true });
+    await writeFile(agyPath, '{"theme":"dark"}\n', "utf8");
+    chmodSync(agyPath, 0o644);
+    expect(
+      await preapprove(tracked.io, {
+        kind: "agy",
+        repo,
+        worktree: "/work/wt",
+        workingDir: "/work/wt",
+        env: tracked.env,
+      }),
+    ).toEqual([]);
+    expect(statSync(agyPath).mode & 0o777).toBe(0o644);
   });
 });

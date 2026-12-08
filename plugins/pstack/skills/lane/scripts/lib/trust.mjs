@@ -76,23 +76,92 @@ try {
   if (lst.isSymbolicLink()) {
     try {
       const real = fs.realpathSync(p);
-      process.stdout.write(JSON.stringify({ status: "symlink", target: real }));
+      const st = fs.statSync(real);
+      process.stdout.write(JSON.stringify({ status: "symlink", target: real, mode: st.mode & 0o777 }));
     } catch {
       process.stdout.write(JSON.stringify({ status: "broken_symlink" }));
     }
   } else if (lst.isDirectory()) {
     process.stdout.write(JSON.stringify({ status: "directory" }));
   } else {
-    process.stdout.write(JSON.stringify({ status: "file", target: p }));
+    process.stdout.write(JSON.stringify({ status: "file", target: p, mode: lst.mode & 0o777 }));
   }
 } catch (e) {
   if (e && e.code === "ENOENT") {
-    process.stdout.write(JSON.stringify({ status: "missing", target: p }));
+    process.stdout.write(JSON.stringify({ status: "missing", target: p, mode: 0o600 }));
   } else {
     process.stdout.write(JSON.stringify({ status: "error", message: String((e && e.message) || e) }));
   }
 }
 `;
+
+const ACQUIRE_LOCK_SCRIPT = `
+const fs = require("node:fs");
+const path = require("node:path");
+const dir = process.argv[1];
+const token = process.argv[2];
+const createDir = process.argv[3] === "1";
+const lockPath = path.join(dir, ".lane-trust.lock");
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+try {
+  if (createDir) {
+    fs.mkdirSync(dir, { recursive: true });
+  } else if (!fs.existsSync(dir)) {
+    process.stdout.write(JSON.stringify({ status: "missing_dir" }));
+    process.exit(0);
+  }
+  const STALE_MS = 30000;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      process.stdout.write(JSON.stringify({ status: "acquired" }));
+      process.exit(0);
+    } catch (e) {
+      if (!e || e.code !== "EEXIST") {
+        throw e;
+      }
+      try {
+        const st = fs.statSync(lockPath);
+        let at = st.mtimeMs;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          if (parsed && typeof parsed.at === "number") at = parsed.at;
+        } catch {}
+        if (Date.now() - at > STALE_MS) {
+          try { fs.unlinkSync(lockPath); } catch {}
+          continue;
+        }
+      } catch {}
+      Atomics.wait(sleepBuf, 0, 0, 50);
+    }
+  }
+  process.stdout.write(JSON.stringify({ status: "busy" }));
+} catch (e) {
+  process.stdout.write(JSON.stringify({ status: "error", message: String((e && e.message) || e) }));
+}
+`;
+
+const RELEASE_LOCK_SCRIPT = `
+const fs = require("node:fs");
+const path = require("node:path");
+const dir = process.argv[1];
+const token = process.argv[2];
+const lockPath = path.join(dir, ".lane-trust.lock");
+try {
+  const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  if (parsed && parsed.token === token) {
+    fs.unlinkSync(lockPath);
+  }
+} catch {}
+`;
+
+/** @type {Map<string, Promise<void>>} */
+const IN_PROCESS_LOCKS = new Map();
 
 /**
  * @param {Io} io
@@ -236,21 +305,21 @@ async function expandCanonicalDirs(io, rawDirs) {
 /**
  * @param {Io} io
  * @param {string} storePath
- * @returns {Promise<{ targetPath: string, missing: boolean }>}
+ * @returns {Promise<{ targetPath: string, missing: boolean, mode: number }>}
  */
 async function inspectStorePath(io, storePath) {
   let info;
   try {
     const res = await io.exec(["node", "-e", INSPECT_PATH_SCRIPT, "--", storePath], {});
     if (res.code !== 0 || res.stdout.trim().length === 0) {
-      return { targetPath: storePath, missing: false };
+      return { targetPath: storePath, missing: false, mode: 0o600 };
     }
     info = JSON.parse(res.stdout);
   } catch {
-    return { targetPath: storePath, missing: false };
+    return { targetPath: storePath, missing: false, mode: 0o600 };
   }
   if (!info || typeof info.status !== "string") {
-    return { targetPath: storePath, missing: false };
+    return { targetPath: storePath, missing: false, mode: 0o600 };
   }
   if (info.status === "broken_symlink") {
     throw new Error(`refusing to modify broken symlink "${storePath}"`);
@@ -261,28 +330,93 @@ async function inspectStorePath(io, storePath) {
   if (info.status === "error") {
     throw new Error(`cannot inspect "${storePath}": ${info.message || "unknown error"}`);
   }
+  const mode = typeof info.mode === "number" ? info.mode & 0o777 : 0o600;
   if (info.status === "symlink" && typeof info.target === "string" && info.target.length > 0) {
-    return { targetPath: info.target, missing: false };
+    return { targetPath: info.target, missing: false, mode };
   }
   if (info.status === "missing") {
-    return { targetPath: storePath, missing: true };
+    return { targetPath: storePath, missing: true, mode: 0o600 };
   }
-  return { targetPath: storePath, missing: false };
+  return { targetPath: storePath, missing: false, mode };
+}
+
+/**
+ * @template T
+ * @param {Io} io
+ * @param {string} dir
+ * @param {boolean} createDir
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T | undefined>}
+ */
+async function withDirLock(io, dir, createDir, fn) {
+  const prev = IN_PROCESS_LOCKS.get(dir) ?? Promise.resolve();
+  /** @type {() => void} */
+  let releaseInProc = () => {};
+  const gate = new Promise((resolve) => {
+    releaseInProc = resolve;
+  });
+  const chained = prev.then(() => gate);
+  IN_PROCESS_LOCKS.set(dir, chained);
+  await prev;
+
+  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+  let acquiredHostLock = false;
+  try {
+    let lockInfo = null;
+    try {
+      const res = await io.exec(
+        ["node", "-e", ACQUIRE_LOCK_SCRIPT, "--", dir, token, createDir ? "1" : "0"],
+        {},
+      );
+      if (res.code === 0 && res.stdout.trim().length > 0) {
+        lockInfo = JSON.parse(res.stdout);
+      }
+    } catch {
+      lockInfo = null;
+    }
+
+    if (lockInfo && typeof lockInfo.status === "string") {
+      if (lockInfo.status === "missing_dir") {
+        return undefined;
+      }
+      if (lockInfo.status === "busy") {
+        throw new Error(`${dir} is locked by another writer; not waiting`);
+      }
+      if (lockInfo.status === "error") {
+        throw new Error(`failed to lock "${dir}": ${lockInfo.message || "unknown error"}`);
+      }
+      if (lockInfo.status === "acquired") {
+        acquiredHostLock = true;
+      }
+    }
+
+    return await fn();
+  } finally {
+    if (acquiredHostLock) {
+      await io.exec(["node", "-e", RELEASE_LOCK_SCRIPT, "--", dir, token], {}).catch(() => {});
+    }
+    releaseInProc();
+    if (IN_PROCESS_LOCKS.get(dir) === chained) {
+      IN_PROCESS_LOCKS.delete(dir);
+    }
+  }
 }
 
 /**
  * @param {Io} io
  * @param {string} targetPath
  * @param {string} content
+ * @param {number} [mode]
  * @returns {Promise<void>}
  */
-async function putContent(io, targetPath, content) {
+async function putContent(io, targetPath, content, mode = 0o600) {
   const tmpName = `lane-trust-${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
   const localTmp = path.join(tmpdir(), tmpName);
+  const fileMode = mode & 0o777;
   try {
-    await writeFile(localTmp, content, { encoding: "utf8", mode: 0o600 });
+    await writeFile(localTmp, content, { encoding: "utf8", mode: fileMode });
     try {
-      await chmod(localTmp, 0o600);
+      await chmod(localTmp, fileMode);
     } catch {
       // chmod may not apply on all filesystems
     }
@@ -343,15 +477,21 @@ function matchesAnyTarget(candidate, targets, isWin) {
 /**
  * @param {string} text
  * @param {string[]} targets
+ * @param {boolean} isWin
  * @returns {boolean}
  */
 function textMentionsAnyTarget(text, targets, isWin) {
   const haystack = isWin ? text.toLowerCase() : text;
   for (const target of targets) {
-    const needle = isWin ? target.toLowerCase() : target;
-    if (haystack.includes(needle)) return true;
-    const jsonEscaped = JSON.stringify(needle).slice(1, -1);
-    if (jsonEscaped !== needle && haystack.includes(jsonEscaped)) return true;
+    const stripped = stripTrailingSeps(target, isWin);
+    if (!stripped) continue;
+    const forms = isWin ? [stripped, stripped.replaceAll("\\", "/")] : [stripped];
+    for (const form of forms) {
+      const needle = isWin ? form.toLowerCase() : form;
+      if (haystack.includes(needle)) return true;
+      const jsonEscaped = JSON.stringify(needle).slice(1, -1);
+      if (jsonEscaped !== needle && haystack.includes(jsonEscaped)) return true;
+    }
   }
   return false;
 }
@@ -554,10 +694,60 @@ const TOML_BIN_RE = /^0b[01](?:_?[01])*$/;
 const TOML_INT_RE = /^[+-]?(?:0|[1-9](?:_?[0-9])*)$/;
 const TOML_FLOAT_RE =
   /^[+-]?(?:(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)|inf|nan)$/;
-const TOML_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const TOML_TIME_RE = /^\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const TOML_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const TOML_TIME_RE = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
 const TOML_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?$/;
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:[Zz]|([+-])(\d{2}):(\d{2}))?$/;
+
+/**
+ * @param {number} year
+ * @param {number} month
+ * @param {number} day
+ * @returns {boolean}
+ */
+function isValidCalendarDate(year, month, day) {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= maxDays;
+}
+
+/**
+ * @param {number} hour
+ * @param {number} minute
+ * @param {number} second
+ * @returns {boolean}
+ */
+function isValidClockTime(hour, minute, second) {
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 60;
+}
+
+/**
+ * @param {string} token
+ * @returns {boolean}
+ */
+function isValidTomlTemporal(token) {
+  const dm = TOML_DATE_RE.exec(token);
+  if (dm) {
+    return isValidCalendarDate(Number(dm[1]), Number(dm[2]), Number(dm[3]));
+  }
+  const tm = TOML_TIME_RE.exec(token);
+  if (tm) {
+    return isValidClockTime(Number(tm[1]), Number(tm[2]), tm[3] ? Number(tm[3]) : 0);
+  }
+  const dtm = TOML_DATETIME_RE.exec(token);
+  if (dtm) {
+    if (!isValidCalendarDate(Number(dtm[1]), Number(dtm[2]), Number(dtm[3]))) return false;
+    if (!isValidClockTime(Number(dtm[4]), Number(dtm[5]), dtm[6] ? Number(dtm[6]) : 0)) return false;
+    if (dtm[7]) {
+      const oh = Number(dtm[8]);
+      const om = Number(dtm[9]);
+      if (oh > 23 || om > 59) return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 /**
  * @param {string} str
@@ -608,6 +798,8 @@ function formatTomlKey(key) {
  * @property {number} openBrace
  * @property {number} closeBrace
  * @property {number} entryCount
+ * @property {number} lastValueEnd
+ * @property {number} trailingCommaOffset
  */
 
 /**
@@ -619,6 +811,7 @@ function formatTomlKey(key) {
  * @property {TomlSection} [section]
  * @property {TomlInlineNode} [inlineNode]
  * @property {{ sectionPath: string[], prefixKeys: string[], insertOffset: number }} [dottedInsert]
+ * @property {{ inlineNode: TomlInlineNode, prefixKeys: string[] }} [inlineDotted]
  */
 
 /**
@@ -626,7 +819,7 @@ function formatTomlKey(key) {
  * @returns {{ root: TomlNode }}
  */
 function parseTomlDocument(src) {
-  let pos = 0;
+  let pos = src.startsWith("\uFEFF") ? 1 : 0;
   const len = src.length;
 
   /** @param {string} msg */
@@ -691,8 +884,17 @@ function parseTomlDocument(src) {
     if (ch === "n") return "\n";
     if (ch === "f") return "\f";
     if (ch === "r") return "\r";
+    if (ch === "e") return "\x1b";
     if (ch === '"') return '"';
     if (ch === "\\") return "\\";
+    if (ch === "x") {
+      const hex = src.slice(pos, pos + 2);
+      if (hex.length !== 2 || !HEX_DIGIT_RE.test(hex)) {
+        fail(`invalid hex escape \\x${hex}`);
+      }
+      pos += 2;
+      return String.fromCodePoint(parseInt(hex, 16));
+    }
     if (ch === "u" || ch === "U") {
       const count = ch === "u" ? 4 : 8;
       const hex = src.slice(pos, pos + count);
@@ -869,8 +1071,9 @@ function parseTomlDocument(src) {
    * @param {string[]} keys
    * @param {TomlNode} valueNode
    * @param {{ sectionPath: string[], prefixKeys: string[], insertOffset: number } | null} dottedCtx
+   * @param {{ inlineNode: TomlInlineNode, prefixKeys: string[] } | null} [inlineCtx]
    */
-  function insertIntoNode(parent, keys, valueNode, dottedCtx) {
+  function insertIntoNode(parent, keys, valueNode, dottedCtx, inlineCtx = null) {
     let curr = parent;
     for (let i = 0; i < keys.length - 1; i++) {
       const seg = keys[i];
@@ -888,6 +1091,12 @@ function parseTomlDocument(src) {
             sectionPath: dottedCtx.sectionPath,
             prefixKeys: [...dottedCtx.prefixKeys, ...keys.slice(0, i + 1)],
             insertOffset: dottedCtx.insertOffset,
+          };
+        }
+        if (inlineCtx) {
+          next.inlineDotted = {
+            inlineNode: inlineCtx.inlineNode,
+            prefixKeys: [...inlineCtx.prefixKeys, ...keys.slice(0, i + 1)],
           };
         }
         curr.children.set(seg, next);
@@ -968,29 +1177,52 @@ function parseTomlDocument(src) {
       const node = {
         kind: "inline-table",
         children: new Map(),
-        inlineNode: { openBrace, closeBrace: -1, entryCount: 0 },
+        inlineNode: {
+          openBrace,
+          closeBrace: -1,
+          entryCount: 0,
+          lastValueEnd: openBrace + 1,
+          trailingCommaOffset: -1,
+        },
       };
-      skipWs();
+      skipNewlinesAndComments();
       if (pos < len && src[pos] === "}") {
         node.inlineNode.closeBrace = pos;
         pos++;
         return node;
       }
       while (true) {
-        skipWs();
-        if (pos >= len || src[pos] === "\n" || src[pos] === "\r") {
+        skipNewlinesAndComments();
+        if (pos >= len) {
           fail("unclosed inline table");
+        }
+        if (src[pos] === "}") {
+          node.inlineNode.closeBrace = pos;
+          pos++;
+          return node;
         }
         const entryKeys = parseDottedKey();
         skipWs();
         if (pos >= len || src[pos] !== "=") fail('expected "=" in inline table');
         pos++;
         const entryVal = parseValue();
-        insertIntoNode(node, entryKeys, entryVal, null);
+        node.inlineNode.lastValueEnd = pos;
+        insertIntoNode(node, entryKeys, entryVal, null, {
+          inlineNode: node.inlineNode,
+          prefixKeys: [],
+        });
         node.inlineNode.entryCount++;
-        skipWs();
+        skipNewlinesAndComments();
         if (pos < len && src[pos] === ",") {
+          const commaPos = pos;
           pos++;
+          skipNewlinesAndComments();
+          if (pos < len && src[pos] === "}") {
+            node.inlineNode.trailingCommaOffset = commaPos;
+            node.inlineNode.closeBrace = pos;
+            pos++;
+            return node;
+          }
           continue;
         }
         if (pos < len && src[pos] === "}") {
@@ -1052,9 +1284,7 @@ function parseTomlDocument(src) {
       TOML_BIN_RE.test(token) ||
       TOML_INT_RE.test(token) ||
       TOML_FLOAT_RE.test(token) ||
-      TOML_DATE_RE.test(token) ||
-      TOML_TIME_RE.test(token) ||
-      TOML_DATETIME_RE.test(token)
+      isValidTomlTemporal(token)
     ) {
       return { kind: "scalar" };
     }
@@ -1226,7 +1456,8 @@ function editTomlTrust(existing, { label, tableName, guardKey, fields, dirs }) {
     throw new Error(`${label}: existing file is empty; refusing to overwrite`);
   }
 
-  const src = existing ?? "";
+  const rawSrc = existing ?? "";
+  const src = rawSrc.startsWith("\uFEFF") ? rawSrc.slice(1) : rawSrc;
   const eol = src.includes("\r\n") ? "\r\n" : "\n";
   const { root } = parseTomlDocument(src);
 
@@ -1235,7 +1466,7 @@ function editTomlTrust(existing, { label, tableName, guardKey, fields, dirs }) {
     throw new Error(`${label}: expected "${tableName}" to be a TOML table`);
   }
 
-  /** @type {Map<number, { type: "inline", empty: boolean, parts: string[] }>} */
+  /** @type {Map<number, { inlineNode: TomlInlineNode, parts: string[] }>} */
   const inlineEdits = new Map();
   /** @type {Map<number, string[]>} */
   const lineInsertEdits = new Map();
@@ -1249,11 +1480,7 @@ function editTomlTrust(existing, { label, tableName, guardKey, fields, dirs }) {
   function queueInlineInsert(inlineNode, pairText) {
     let edit = inlineEdits.get(inlineNode.closeBrace);
     if (!edit) {
-      edit = {
-        type: "inline",
-        empty: inlineNode.entryCount === 0,
-        parts: [],
-      };
+      edit = { inlineNode, parts: [] };
       inlineEdits.set(inlineNode.closeBrace, edit);
     }
     edit.parts.push(pairText);
@@ -1293,6 +1520,11 @@ function editTomlTrust(existing, { label, tableName, guardKey, fields, dirs }) {
         for (const f of missingFields) {
           queueInlineInsert(dirNode.inlineNode, `${f.key} = ${f.value}`);
         }
+      } else if (dirNode.inlineDotted) {
+        const prefix = dirNode.inlineDotted.prefixKeys.map(formatTomlKey).join(".");
+        for (const f of missingFields) {
+          queueInlineInsert(dirNode.inlineDotted.inlineNode, `${prefix}.${f.key} = ${f.value}`);
+        }
       } else if (dirNode.section) {
         for (const f of missingFields) {
           queueLineInsert(dirNode.section.contentEnd, `${f.key} = ${f.value}`);
@@ -1328,18 +1560,31 @@ function editTomlTrust(existing, { label, tableName, guardKey, fields, dirs }) {
   /** @type {Array<{ offset: number, text: string }>} */
   const insertions = [];
 
-  for (const [offset, edit] of inlineEdits.entries()) {
-    const joined = edit.parts.join(", ");
-    if (edit.empty) {
-      const prevCh = offset > 0 ? src[offset - 1] : "";
+  for (const [, edit] of inlineEdits.entries()) {
+    const { inlineNode, parts } = edit;
+    const isMultiline = src.slice(inlineNode.openBrace, inlineNode.closeBrace).includes("\n");
+    if (inlineNode.entryCount === 0) {
+      const joined = parts.join(", ");
+      const prevCh = inlineNode.closeBrace > 0 ? src[inlineNode.closeBrace - 1] : "";
       const lead = prevCh === " " || prevCh === "\t" ? "" : " ";
-      insertions.push({ offset, text: `${lead}${joined} ` });
-    } else {
-      let insertAt = offset;
-      while (insertAt > 0 && (src[insertAt - 1] === " " || src[insertAt - 1] === "\t")) {
-        insertAt--;
+      insertions.push({ offset: inlineNode.closeBrace, text: `${lead}${joined} ` });
+    } else if (isMultiline) {
+      const lineStart = src.lastIndexOf("\n", inlineNode.lastValueEnd - 1) + 1;
+      const indentMatch = /^[ \t]*/.exec(src.slice(lineStart, inlineNode.lastValueEnd));
+      const indent = indentMatch ? indentMatch[0] : "  ";
+      if (inlineNode.trailingCommaOffset !== -1) {
+        const block = parts.map((p) => `${eol}${indent}${p},`).join("");
+        insertions.push({ offset: inlineNode.trailingCommaOffset + 1, text: block });
+      } else {
+        const block = parts.map((p) => `,${eol}${indent}${p}`).join("");
+        insertions.push({ offset: inlineNode.lastValueEnd, text: block });
       }
-      insertions.push({ offset: insertAt, text: `, ${joined}` });
+    } else if (inlineNode.trailingCommaOffset !== -1) {
+      const joined = parts.join(", ");
+      insertions.push({ offset: inlineNode.trailingCommaOffset, text: `, ${joined}` });
+    } else {
+      const joined = parts.join(", ");
+      insertions.push({ offset: inlineNode.lastValueEnd, text: `, ${joined}` });
     }
   }
 
@@ -1418,42 +1663,47 @@ export async function preapprove(io, opts) {
     const dirs = await expandCanonicalDirs(io, rawDirs);
     if (dirs.length === 0) return [];
 
-    const { targetPath } = await inspectStorePath(io, storePath);
-    const existing = await io.read(targetPath);
+    const initialInspect = await inspectStorePath(io, storePath);
+    const lockDir = pathLibFor(io).dirname(initialInspect.targetPath);
 
-    /** @type {{ changed: boolean, content: string }} */
-    let result;
-    if (store.kind === "claude") {
-      result = editClaudeJson(existing, dirs);
-    } else if (store.kind === "muse") {
-      result = editMuseJson(existing, dirs);
-    } else if (store.kind === "agy") {
-      result = editAgyJson(existing, dirs);
-    } else if (store.kind === "codex") {
-      result = editTomlTrust(existing, {
-        label: "codex trust store",
-        tableName: "projects",
-        guardKey: "trust_level",
-        fields: [{ key: "trust_level", value: '"trusted"' }],
-        dirs,
-      });
-    } else {
-      const nowSec = Math.floor(Date.now() / 1000);
-      result = editTomlTrust(existing, {
-        label: "grok trust store",
-        tableName: "folders",
-        guardKey: "trusted",
-        fields: [
-          { key: "trusted", value: "true" },
-          { key: "decided_at", value: String(nowSec) },
-        ],
-        dirs,
-      });
-    }
+    await withDirLock(io, lockDir, true, async () => {
+      const { targetPath, mode } = await inspectStorePath(io, storePath);
+      const existing = await io.read(targetPath);
 
-    if (result.changed) {
-      await putContent(io, targetPath, result.content);
-    }
+      /** @type {{ changed: boolean, content: string }} */
+      let result;
+      if (store.kind === "claude") {
+        result = editClaudeJson(existing, dirs);
+      } else if (store.kind === "muse") {
+        result = editMuseJson(existing, dirs);
+      } else if (store.kind === "agy") {
+        result = editAgyJson(existing, dirs);
+      } else if (store.kind === "codex") {
+        result = editTomlTrust(existing, {
+          label: "codex trust store",
+          tableName: "projects",
+          guardKey: "trust_level",
+          fields: [{ key: "trust_level", value: '"trusted"' }],
+          dirs,
+        });
+      } else {
+        const nowSec = Math.floor(Date.now() / 1000);
+        result = editTomlTrust(existing, {
+          label: "grok trust store",
+          tableName: "folders",
+          guardKey: "trusted",
+          fields: [
+            { key: "trusted", value: "true" },
+            { key: "decided_at", value: String(nowSec) },
+          ],
+          dirs,
+        });
+      }
+
+      if (result.changed) {
+        await putContent(io, targetPath, result.content, mode);
+      }
+    });
     return [];
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -1499,20 +1749,28 @@ export async function forgetTrust(io, opts) {
         env: opts.env,
         workingDir: worktree,
       });
-      const { targetPath, missing } = await inspectStorePath(io, storePath);
-      if (missing) continue;
+      const initialInspect = await inspectStorePath(io, storePath);
+      if (initialInspect.missing) continue;
 
-      const existing = await io.read(targetPath);
-      if (existing === null) continue;
+      const preRead = await io.read(initialInspect.targetPath);
+      if (preRead === null || !textMentionsAnyTarget(preRead, targets, isWin)) continue;
 
-      const result =
-        store.kind === "muse"
-          ? forgetMuseJson(existing, targets, isWin)
-          : forgetAgyJson(existing, targets, isWin);
+      const lockDir = pathLibFor(io).dirname(initialInspect.targetPath);
+      await withDirLock(io, lockDir, false, async () => {
+        const { targetPath, missing, mode } = await inspectStorePath(io, storePath);
+        if (missing) return;
+        const existing = await io.read(targetPath);
+        if (existing === null) return;
 
-      if (result.changed) {
-        await putContent(io, targetPath, result.content);
-      }
+        const result =
+          store.kind === "muse"
+            ? forgetMuseJson(existing, targets, isWin)
+            : forgetAgyJson(existing, targets, isWin);
+
+        if (result.changed) {
+          await putContent(io, targetPath, result.content, mode);
+        }
+      });
     } catch {
     }
   }

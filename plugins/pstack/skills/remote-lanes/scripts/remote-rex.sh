@@ -50,13 +50,26 @@ arg=$(printf '%s' "$3" | base64 -d 2>/dev/null || printf '%s' "$3" | base64 -D)
 
 resolved=$(python3 - "$handle" <<'PY'
 import json
+import re
 import subprocess
 import sys
 
 handle = sys.argv[1]
 
 
-def extract_blocks(obj):
+def label_matches(label, target):
+    if not isinstance(label, str):
+        return False
+    s = label.strip()
+    while True:
+        m = re.match(r"^(\S+)\s+(.+)$", s)
+        if not m or re.search(r"[A-Za-z0-9]", m.group(1)):
+            break
+        s = m.group(2)
+    return s == target or s == f"wr-{target}"
+
+
+def collect_blocks(obj):
     out = []
     seen = set()
 
@@ -65,11 +78,14 @@ def extract_blocks(obj):
             seen.add(bid)
             out.append(bid)
 
+    add(obj.get("focused_block_id"))
+
     layers = obj.get("layers")
     if isinstance(layers, list):
         for layer in layers:
             if not isinstance(layer, dict):
                 continue
+            add(layer.get("focused_block_id"))
             blocks = layer.get("blocks")
             if isinstance(blocks, list):
                 for b in blocks:
@@ -85,9 +101,31 @@ def extract_blocks(obj):
         for bid in block_ids:
             add(bid)
 
-    if not out:
-        add(obj.get("focused_block_id"))
     return out
+
+
+def collect_session_blocks(meta):
+    windows = meta.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return collect_blocks(meta)
+
+    dict_windows = [w for w in windows if isinstance(w, dict)]
+    focused_wid = meta.get("focused_window_id") or meta.get("active_window_id")
+    if isinstance(focused_wid, str) and focused_wid:
+        focused = [w for w in dict_windows if w.get("window_id") == focused_wid or w.get("id") == focused_wid]
+        rest = [w for w in dict_windows if w.get("window_id") != focused_wid and w.get("id") != focused_wid]
+        ordered_windows = focused + rest
+    else:
+        ordered_windows = dict_windows
+
+    out = []
+    seen = set()
+    for w in ordered_windows:
+        for bid in collect_blocks(w):
+            if bid not in seen:
+                seen.add(bid)
+                out.append(bid)
+    return out if out else collect_blocks(meta)
 
 
 ls_proc = subprocess.run(["rex", "ls", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -115,8 +153,8 @@ for item in raw_sessions:
         seen_sessions.add(sid)
         sessions.append((sid, ls_label))
 
-matches = []
-ambiguous = False
+window_matches = []
+session_matches = []
 for sid, ls_label in sessions:
     ins_proc = subprocess.run(
         ["rex", "session", "inspect", sid, "--json"],
@@ -134,34 +172,31 @@ for sid, ls_label in sessions:
         continue
 
     windows = meta.get("windows")
-    sess_label = meta.get("label") if meta.get("label") is not None else meta.get("name")
-    if sess_label is None:
-        sess_label = ls_label
-
     if isinstance(windows, list) and len(windows) > 0:
-        win_matches = [
-            w for w in windows
-            if isinstance(w, dict) and (w.get("label") == handle or w.get("name") == handle)
-        ]
-        if win_matches:
-            for w in win_matches:
-                matches.append((sid, extract_blocks(w)))
-        elif sess_label == handle:
-            if len(windows) == 1 and isinstance(windows[0], dict):
-                matches.append((sid, extract_blocks(windows[0])))
-            else:
-                ambiguous = True
-    elif sess_label == handle:
-        matches.append((sid, extract_blocks(meta)))
+        for w in windows:
+            if isinstance(w, dict) and (label_matches(w.get("label"), handle) or label_matches(w.get("name"), handle)):
+                window_matches.append((sid, collect_blocks(w)))
 
-if ambiguous or len(matches) > 1:
+    sess_labels = [meta.get("label"), meta.get("name")]
+    if not any(isinstance(x, str) and x.strip() for x in sess_labels):
+        sess_labels.append(ls_label)
+    if any(label_matches(lbl, handle) for lbl in sess_labels):
+        session_matches.append((sid, collect_session_blocks(meta)))
+
+if len(window_matches) > 1:
     sys.stderr.write(f"ambiguous match for {handle}\n")
     sys.exit(1)
-if not matches:
+if len(window_matches) == 1:
+    sess_id, candidate_blocks = window_matches[0]
+elif len(session_matches) > 1:
+    sys.stderr.write(f"ambiguous match for {handle}\n")
+    sys.exit(1)
+elif len(session_matches) == 1:
+    sess_id, candidate_blocks = session_matches[0]
+else:
     sys.stderr.write(f"no session for {handle}\n")
     sys.exit(1)
 
-sess_id, candidate_blocks = matches[0]
 print(sess_id)
 for bid in candidate_blocks:
     print(bid)

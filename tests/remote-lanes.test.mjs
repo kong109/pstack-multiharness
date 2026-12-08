@@ -635,6 +635,276 @@ exec "$@"
     ]);
   });
 
+  test("matches status-icon and wr- prefixed labels while rejecting alphanumeric prefixes", () => {
+    const matchCases = [
+      "wave-1",
+      "wr-wave-1",
+      "🤖\u2002wave-1",
+      "🤖\u2002wr-wave-1",
+      "⏳ wave-1",
+      "💬 wave-1",
+      "\uf120 wave-1",
+    ];
+    for (const label of matchCases) {
+      const sb = setupRemoteRexSandbox({
+        sessionsJson: JSON.stringify({
+          sessions: [{ session_id: "session:icon", label: "work" }],
+        }),
+        inspectBySession: {
+          "session:icon": JSON.stringify({
+            session_id: "session:icon",
+            label: "work",
+            windows: [
+              {
+                window_id: "window:other",
+                label: "🤖\u2002old-wave-1",
+                layers: [{ blocks: [{ block_id: "block:wrong" }] }],
+              },
+              {
+                window_id: "window:target",
+                label,
+                layers: [{ blocks: [{ block_id: "block:right" }] }],
+              },
+            ],
+          }),
+        },
+        captureByBlock: {
+          "block:wrong": "wrong window\nauto mode on\n",
+          "block:right": `matched ${label}\nauto mode on\n`,
+        },
+      });
+      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+        env: sb.env,
+        encoding: "utf8",
+      });
+      expect(res.status, `expected match for label ${JSON.stringify(label)}, stderr: ${res.stderr}`).toBe(0);
+      expect(res.stdout).toBe(`matched ${label}\nauto mode on\n`);
+    }
+
+    const rejectCases = [
+      "old-wave-1",
+      "🤖\u2002old-wave-1",
+      "wr-old-wave-1",
+      "project wave-1",
+      "release-wave-1",
+    ];
+    for (const label of rejectCases) {
+      const sb = setupRemoteRexSandbox({
+        sessionsJson: JSON.stringify({
+          sessions: [{ session_id: "session:rej", label: "work" }],
+        }),
+        inspectBySession: {
+          "session:rej": JSON.stringify({
+            session_id: "session:rej",
+            label: "work",
+            windows: [
+              {
+                window_id: "window:rej",
+                label,
+                layers: [{ blocks: [{ block_id: "block:rej" }] }],
+              },
+            ],
+          }),
+        },
+        captureByBlock: { "block:rej": "should not match\nauto mode on\n" },
+      });
+      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+        env: sb.env,
+        encoding: "utf8",
+      });
+      expect(res.status, `expected rejection for label ${JSON.stringify(label)}`).toBe(1);
+      expect(res.stderr).toContain("no session for wave-1");
+    }
+
+    const ambig = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:ambig", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:ambig": JSON.stringify({
+          session_id: "session:ambig",
+          label: "work",
+          windows: [
+            { window_id: "window:1", label: "wave-1", layers: [{ blocks: [{ block_id: "block:1" }] }] },
+            { window_id: "window:2", label: "🤖\u2002wr-wave-1", layers: [{ blocks: [{ block_id: "block:2" }] }] },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:1": "auto mode on\n",
+        "block:2": "auto mode on\n",
+      },
+    });
+    const ambigRes = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1"], {
+      env: ambig.env,
+      encoding: "utf8",
+    });
+    expect(ambigRes.status).toBe(1);
+    expect(ambigRes.stderr).toContain("ambiguous match for wave-1");
+  });
+
+  test("resolves single matching session with multiple windows in session mode", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:sess-mode", label: "🤖\u2002wave-1" }],
+      }),
+      inspectBySession: {
+        "session:sess-mode": JSON.stringify({
+          session_id: "session:sess-mode",
+          label: "🤖\u2002wave-1",
+          active_window_id: "window:shell",
+          windows: [
+            {
+              window_id: "window:shell",
+              label: "shell",
+              focused_block_id: "block:shell-1",
+              layers: [{ blocks: [{ block_id: "block:shell-1" }] }],
+            },
+            {
+              window_id: "window:agent",
+              label: "agent",
+              focused_block_id: "block:agent-2",
+              layers: [{ blocks: [{ block_id: "block:agent-1" }, { block_id: "block:agent-2" }] }],
+            },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:shell-1": "$ git status\nnothing to commit\n",
+        "block:agent-1": "secondary agent\nesc to interrupt\n",
+        "block:agent-2": "focused session agent\nauto mode on\n",
+      },
+    });
+
+    const cap = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(cap.status).toBe(0);
+    expect(cap.stdout).toBe("focused session agent\nauto mode on\n");
+
+    const sbActiveWins = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:sess-active", label: "wr-wave-1" }],
+      }),
+      inspectBySession: {
+        "session:sess-active": JSON.stringify({
+          session_id: "session:sess-active",
+          label: "wr-wave-1",
+          active_window_id: "window:second",
+          windows: [
+            {
+              window_id: "window:first",
+              label: "win-1",
+              layers: [{ blocks: [{ block_id: "block:first-agent" }] }],
+            },
+            {
+              window_id: "window:second",
+              label: "win-2",
+              layers: [{ blocks: [{ block_id: "block:second-agent" }] }],
+            },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:first-agent": "first window agent\nauto mode on\n",
+        "block:second-agent": "active window agent\nauto mode on\n",
+      },
+    });
+    const activeRes = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sbActiveWins.env,
+      encoding: "utf8",
+    });
+    expect(activeRes.status).toBe(0);
+    expect(activeRes.stdout).toBe("active window agent\nauto mode on\n");
+
+    const sbTwoSessions = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [
+          { session_id: "session:s1", label: "wave-1" },
+          { session_id: "session:s2", label: "wr-wave-1" },
+        ],
+      }),
+      inspectBySession: {
+        "session:s1": JSON.stringify({
+          session_id: "session:s1",
+          label: "wave-1",
+          windows: [{ window_id: "w1", label: "shell", layers: [{ blocks: [{ block_id: "b1" }] }] }],
+        }),
+        "session:s2": JSON.stringify({
+          session_id: "session:s2",
+          label: "wr-wave-1",
+          windows: [{ window_id: "w2", label: "agent", layers: [{ blocks: [{ block_id: "b2" }] }] }],
+        }),
+      },
+      captureByBlock: {
+        b1: "auto mode on\n",
+        b2: "auto mode on\n",
+      },
+    });
+    const twoSessRes = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1"], {
+      env: sbTwoSessions.env,
+      encoding: "utf8",
+    });
+    expect(twoSessRes.status).toBe(1);
+    expect(twoSessRes.stderr).toContain("ambiguous match for wave-1");
+  });
+
+  test("checks focused_block_id first in split windows with multiple agent blocks", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:split", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:split": JSON.stringify({
+          session_id: "session:split",
+          label: "work",
+          windows: [
+            {
+              window_id: "window:split-1",
+              label: "wave-1",
+              focused_block_id: "block:focused-agent",
+              layers: [
+                {
+                  blocks: [
+                    { block_id: "block:first-agent" },
+                    { block_id: "block:focused-agent" },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:first-agent": "unfocused agent\nesc to interrupt\n",
+        "block:focused-agent": "focused agent\nauto mode on\n",
+      },
+    });
+
+    const cap = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(cap.status).toBe(0);
+    expect(cap.stdout).toBe("focused agent\nauto mode on\n");
+
+    const send = spawnSync("bash", [remoteRexScript, "linux-host", "send", "wave-1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(send.status).toBe(0);
+    expect(send.stdout).toBe("sent to wave-1 (block:focused-agent)\n");
+    const sends = readFileSync(sb.sendLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(sends).toEqual([
+      { session: "session:split", block: "block:focused-agent", text: "1", sawDoubleDash: true },
+      { session: "session:split", block: "block:focused-agent", text: "\r", sawDoubleDash: true },
+    ]);
+  });
+
   test("exits 1 when handle matches ambiguously across windows or sessions", () => {
     const sb = setupRemoteRexSandbox({
       sessionsJson: JSON.stringify({
@@ -726,9 +996,10 @@ describe("wait-lateness.py behavior", () => {
     const bad = spawnSync("python3", [waitLatenessScript, "--samples", "0"], { encoding: "utf8" });
     expect(bad.status).not.toBe(0);
 
-    for (const badDelay of ["0", "-1", "nan", "inf", "-inf"]) {
+    for (const badDelay of ["0", "-1", "nan", "inf", "-inf", "9.3e9", "3601"]) {
       const resBad = spawnSync("python3", [waitLatenessScript, "--samples", "1", "--delay", badDelay], {
         encoding: "utf8",
+        timeout: 5000,
       });
       expect(resBad.status, `expected exit 2 for --delay ${badDelay}`).toBe(2);
       expect(resBad.stderr).toContain("--delay");
@@ -814,6 +1085,9 @@ describe("privacy and packaging checks", () => {
       const found = findPrivacyViolations(sample);
       expect(found.length, `expected privacy violation for ${label}: ${sample}`).toBeGreaterThan(0);
     }
+
+    const tailscaleViolations = findPrivacyViolations("connect to host.tail1234.ts.net");
+    expect(tailscaleViolations.some((v) => v.rule === "tailscale-domain")).toBe(true);
 
     const cleanSamples = [
       "mkdir -p ~/lanes",

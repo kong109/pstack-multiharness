@@ -35,8 +35,8 @@ def main():
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be at least 1")
-    if not math.isfinite(args.delay) or args.delay <= 0:
-        parser.error("--delay must be a finite positive number")
+    if not math.isfinite(args.delay) or args.delay <= 0 or args.delay > 3600:
+        parser.error("--delay must be a finite number in (0, 3600]")
 
     sleep_ms = measure(lambda: time.sleep(args.delay), args.samples, args.delay)
     event = threading.Event()

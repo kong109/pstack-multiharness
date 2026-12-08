@@ -410,7 +410,9 @@ async function controllerAliasForLane(context, lane) {
     if (p.forgotten || p.project !== lane.project) continue;
     const root = p.host === "local" ? p.worktree : p.controllerRoot;
     if (!root) continue;
-    const checkout = await controllerCheckout(context, root, lane.project);
+    const checkout = await controllerCheckout(
+      context, root, lane.project, p.host === "local" ? undefined : p.repoDir,
+    );
     if (checkout && (p.host === "local" || checkout.controllerRoot === root)) {
       checkouts.set(checkout.controllerRoot, checkout);
     }
@@ -917,7 +919,10 @@ function matchCandidates(rawCandidates, selector, allowUntracked, unreachable = 
   const byHandle = matchHandle(candidates, selector, allowUntracked, unreachable);
   if (byHandle) return byHandle;
 
-  const offlineBranches = unreachable.filter((p) => p.branch === selector.handle);
+  const offlineBranches = unreachable.filter((p) =>
+    p.branch === selector.handle &&
+    !candidates.some((c) => c.lane?.project === p.project && c.lane?.handle === p.handle),
+  );
   if (offlineBranches.length) throwUnreachableLookup(offlineBranches, selector.raw);
 
   const byBranch = candidates.filter((c) => {

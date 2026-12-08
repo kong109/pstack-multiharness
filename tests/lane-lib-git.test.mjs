@@ -1897,7 +1897,7 @@ describe("lanes.mjs", () => {
     expect((await findLane(ctx, "topic")).worktree).toBe(worktree);
   });
 
-  test("a pulled lane keeps its local handle when the old host goes offline", async () => {
+  test("a pulled lane keeps its local handle and branch when the old host goes offline", async () => {
     const tmp = await makeTempDir();
     const driver = createTestDriver();
     const localIo = defaultContext().local;
@@ -1906,12 +1906,16 @@ describe("lanes.mjs", () => {
       ioFor: async (host) => host === "local" ? localIo : ioFromTestDriver(driver, host),
     });
     const project = "example-org/sample";
-    const checkout = await initRepo(ctx.local, join(tmp, "checkout"));
-    await git(ctx.local, checkout, ["remote", "add", "origin", `https://github.com/${project}.git`]);
-    const local = makeLane({ project, handle: "topic", branch: "main", worktree: checkout });
+    const branch = "feat/foo";
+    const checkout = await initRepo(ctx.local, join(tmp, "checkout"), { branch });
+    const second = await initRepo(ctx.local, join(tmp, "second"));
+    for (const repo of [checkout, second]) {
+      await git(ctx.local, repo, ["remote", "add", "origin", `https://github.com/${project}.git`]);
+    }
+    const local = makeLane({ project, handle: "feat-foo", branch, worktree: checkout });
     const hostIo = ioFromTestDriver(driver, "linux-host");
     const pulled = {
-      ...local, host: "linux-host", worktree: await initRepo(hostIo, join(tmp, "host-checkout")),
+      ...local, host: "linux-host", worktree: await initRepo(hostIo, join(tmp, "host-checkout"), { branch }),
       homecoming: { stage: "pulled", head: "abc", local: checkout, createdBranch: true, createdOnOrigin: false },
     };
     await writeLane(ctx.local, local);
@@ -1919,8 +1923,9 @@ describe("lanes.mjs", () => {
     await writePointer(ctx, local);
     await writePointer(ctx, pulled);
     driver.setUnreachable(pulled.host, true);
-    for (const cwd of [checkout, tmp]) {
-      for (const name of ["topic", "sample:topic", `${project}:topic`]) {
+    const selectors = [local.handle, branch].flatMap((name) => [name, `sample:${name}`, `${project}:${name}`]);
+    for (const cwd of [checkout, tmp, second]) {
+      for (const name of selectors) {
         for (const lookup of [findLane, findTarget]) {
           expect((await lookup({ ...ctx, cwd }, name)).worktree).toBe(checkout);
         }
@@ -1973,6 +1978,26 @@ describe("lanes.mjs", () => {
     for (const lookup of lookups) await expectLaneError(() => lookup(ctx, selector), "ambiguous");
     driver.setUnreachable("linux-host", true);
     for (const lookup of lookups) await expectLaneError(() => lookup(ctx, selector), "error", /Cannot reach.*linux-host/);
+  });
+
+  test("an outside pointer stays unbound while one of two recorded checkouts has a Git failure", async () => {
+    const tmp = await makeTempDir();
+    const ctx = defaultContext({ cwd: tmp, dirs: { state: join(tmp, "state"), config: join(tmp, "cfg") } });
+    const project = "example-org/sample";
+    const lane = (handle) => makeLane({
+      handle, project, branch: handle, host: "linux-host", worktree: join(tmp, "remote", handle),
+    });
+    for (const name of ["alpha", "beta"]) {
+      const cwd = await initRepo(ctx.local, join(tmp, name));
+      await git(ctx.local, cwd, ["remote", "add", "origin", `https://github.com/${project}.git`]);
+      await writePointer({ ...ctx, cwd }, lane(name));
+    }
+    await rename(join(tmp, "beta", ".git"), join(tmp, "saved-git"));
+    await writePointer(ctx, lane("third"));
+    const pointer = (await listPointers(ctx)).find((p) => p.handle === "third");
+    expect(pointer).toBeDefined();
+    expect(pointer.repoDir).toBeUndefined();
+    expect(pointer.controllerRoot).toBeUndefined();
   });
 
   test.each(["standalone", "nested"])("a transient controller Git failure preserves the %s checkout alias across outside updates", async (layout) => {

@@ -1,43 +1,588 @@
 import { LaneError } from "./errors.mjs";
 
 /**
- * Map a driver's agent observation and launch metadata to a lane status.
- *
- * @param {import("./types.mjs").AgentObservation} _seen
- * @param {import("./types.mjs").Lane["launch"]} _launch
- * @param {Date} _now
- * @returns {"working" | "waiting" | "done" | "stalled" | null}
+ * @typedef {import("./types.mjs").AgentObservation} AgentObservation
+ * @typedef {import("./types.mjs").DriverState} DriverState
+ * @typedef {import("./types.mjs").Lane} Lane
+ * @typedef {import("./types.mjs").LaneDriver} LaneDriver
+ * @typedef {import("./types.mjs").SentTurn} SentTurn
+ * @typedef {"working" | "waiting" | "done"} TargetStatus
+ * @typedef {"working" | "waiting" | "done" | "stalled" | null} LaneStatus
+ * @typedef {{ outcome: "reached", status: TargetStatus } | { outcome: "timeout" | "gone" | "stalled" }} WaitOutcome
+ * @typedef {{ pollIntervalMs: number, fenceLapses: boolean, goneBeforeSeen: boolean, stallKind: "activity" | "launch" }} ModePolicy
  */
-export function laneStatus(_seen, _launch, _now) {
-  throw new LaneError("error", "not implemented");
+
+export const FIRST_HOOK_GRACE_MS = 30_000;
+export const SEND_STALL_MS = 5_000;
+export const FENCE_LAPSE_MS = 120_000;
+
+/** @type {Readonly<{ send: 250, wait: 2000 }>} */
+export const POLL_INTERVAL_MS = Object.freeze({
+  send: 250,
+  wait: 2000,
+});
+
+/** @type {Readonly<Record<string, TargetStatus>>} */
+const DRIVER_STATE_TO_STATUS = Object.freeze(
+  Object.assign(Object.create(null), {
+    working: "working",
+    blocked: "waiting",
+    done: "done",
+    error: "done",
+  }),
+);
+
+/** @type {Readonly<Record<"send" | "wait", Readonly<ModePolicy>>>} */
+const MODE_POLICY = Object.freeze({
+  send: Object.freeze({
+    pollIntervalMs: POLL_INTERVAL_MS.send,
+    fenceLapses: false,
+    goneBeforeSeen: true,
+    stallKind: "activity",
+  }),
+  wait: Object.freeze({
+    pollIntervalMs: POLL_INTERVAL_MS.wait,
+    fenceLapses: true,
+    goneBeforeSeen: false,
+    stallKind: "launch",
+  }),
+});
+
+/** @type {ReadonlySet<TargetStatus>} */
+const TARGET_STATUSES = new Set(["working", "waiting", "done"]);
+
+/** @returns {Date} */
+function defaultNow() {
+  return new Date();
 }
 
 /**
- * Wait for a single session to reach one of `opts.until` or terminate.
- *
- * @param {import("./types.mjs").LaneDriver} _driver
- * @param {string} _session
- * @param {{
- *   until: Array<"working" | "waiting" | "done">,
- *   fence: import("./types.mjs").SentTurn | null,
- *   mode: "send" | "wait",
- *   launch: import("./types.mjs").Lane["launch"],
- *   timeoutMs?: number,
- *   signal?: AbortSignal,
- * }} _opts
- * @returns {Promise<{ outcome: "reached", status: "working" | "waiting" | "done" } | { outcome: "timeout" | "gone" | "stalled" }>}
+ * @param {string | null | undefined} state
+ * @returns {TargetStatus | null}
  */
-export async function waitFor(_driver, _session, _opts) {
-  throw new LaneError("error", "not implemented");
+function mapDriverState(state) {
+  if (typeof state !== "string") return null;
+  return DRIVER_STATE_TO_STATUS[state] ?? null;
+}
+
+/**
+ * @param {string | null | undefined} iso
+ * @returns {number | null}
+ */
+function parseTimestampMs(iso) {
+  if (typeof iso !== "string") return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * @param {string | null | undefined} iso
+ * @returns {number | null}
+ */
+function wholeSecs(iso) {
+  const ms = parseTimestampMs(iso);
+  return ms === null ? null : Math.floor(ms / 1000);
+}
+
+/**
+ * Map a driver's agent observation and launch metadata to a lane status.
+ *
+ * @param {AgentObservation} seen
+ * @param {Lane["launch"]} launch
+ * @param {Date} now
+ * @returns {LaneStatus}
+ */
+export function laneStatus(seen, launch, now) {
+  const mapped = mapDriverState(seen?.state);
+  if (mapped !== null) return mapped;
+  if (seen == null || seen.changedAt !== null) return null;
+  if (launch == null || launch.prompted !== true) return null;
+  const launchMs = parseTimestampMs(launch.at);
+  if (launchMs === null) return null;
+  return now.getTime() - launchMs >= FIRST_HOOK_GRACE_MS ? "stalled" : null;
+}
+
+/**
+ * Decide whether an observation clears a recorded turn fence.
+ *
+ * @param {SentTurn | null | undefined} fence
+ * @param {AgentObservation | null | undefined} seen
+ * @returns {boolean}
+ */
+export function fenceAdmits(fence, seen) {
+  const mapped = mapDriverState(seen?.state);
+  if (mapped === null) return false;
+  if (fence == null || fence.changedAt == null) return true;
+
+  const baselineSec = wholeSecs(fence.changedAt);
+  const seenSec = wholeSecs(seen?.changedAt);
+  if (baselineSec === null || seenSec === null) return false;
+
+  return fence.state === "working" ? seenSec >= baselineSec : seenSec > baselineSec;
+}
+
+/**
+ * Decide whether a recorded turn fence has lapsed on the controller clock.
+ *
+ * @param {SentTurn | null | undefined} fence
+ * @param {Date} now
+ * @returns {boolean}
+ */
+export function fenceLapsed(fence, now) {
+  if (fence == null) return false;
+  const atMs = parseTimestampMs(fence.at);
+  if (atMs === null) return false;
+  return now.getTime() - atMs >= FENCE_LAPSE_MS;
+}
+
+/**
+ * Check whether an observation's done/waiting transition happened in the current host second.
+ *
+ * @param {AgentObservation | null | undefined} seen
+ * @returns {boolean}
+ */
+export function sameSecond(seen) {
+  if (seen == null) return false;
+  const mapped = mapDriverState(seen.state);
+  if (mapped !== "done" && mapped !== "waiting") return false;
+
+  const changedSec = wholeSecs(seen.changedAt);
+  const nowSec = wholeSecs(seen.now);
+  if (changedSec === null || nowSec === null) return false;
+  return changedSec >= nowSec;
 }
 
 /**
  * Format an elapsed millisecond duration in `"coarse"` or `"precise"` style.
  *
- * @param {number} _ms
- * @param {"coarse" | "precise"} _style
+ * @param {number} ms
+ * @param {"coarse" | "precise"} style
  * @returns {string}
  */
-export function formatElapsed(_ms, _style) {
-  throw new LaneError("error", "not implemented");
+export function formatElapsed(ms, style) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) {
+    throw new LaneError("error", "formatElapsed requires a finite number of milliseconds");
+  }
+  if (style !== "coarse" && style !== "precise") {
+    throw new LaneError("error", `invalid elapsed format style: ${String(style)}`);
+  }
+
+  const secs = Math.floor(Math.max(0, ms) / 1000);
+  if (secs < 60) return `${secs}s`;
+
+  if (secs < 3600) {
+    const mins = Math.floor(secs / 60);
+    if (style === "coarse") return `${mins}m`;
+    const remSecs = secs % 60;
+    return `${mins}m ${String(remSecs).padStart(2, "0")}s`;
+  }
+
+  const hours = Math.floor(secs / 3600);
+  const remMins = Math.floor((secs % 3600) / 60);
+  if (style === "coarse") {
+    return remMins === 0 ? `${hours}h` : `${hours}h ${remMins}m`;
+  }
+  return `${hours}h ${String(remMins).padStart(2, "0")}m`;
+}
+
+/**
+ * Sleep until the next whole second boundary, resolving early if `signal` aborts.
+ *
+ * @param {{ signal?: AbortSignal, now?: () => Date }} [opts]
+ * @returns {Promise<void>}
+ */
+export function sleepToNextSecond(opts = {}) {
+  const signal = opts?.signal;
+  if (signal?.aborted) return Promise.resolve();
+
+  const now = opts?.now ?? defaultNow;
+  const nowMs = now().getTime();
+  const waitMs = 1000 - (((nowMs % 1000) + 1000) % 1000);
+
+  return new Promise((resolve) => {
+    let done = false;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let timer = null;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+
+    signal?.addEventListener("abort", finish, { once: true });
+    timer = setTimeout(finish, waitMs);
+  });
+}
+
+/**
+ * @param {{
+ *   until: TargetStatus[],
+ *   fence: SentTurn | null,
+ *   mode: "send" | "wait",
+ *   launch: Lane["launch"],
+ *   timeoutMs?: number,
+ *   signal?: AbortSignal,
+ *   now?: () => Date,
+ *   pollIntervalMs?: number,
+ * }} opts
+ */
+function parseWaitOptions(opts) {
+  if (opts == null || typeof opts !== "object") {
+    throw new LaneError("error", "waitFor requires an options object");
+  }
+  if (opts.mode !== "send" && opts.mode !== "wait") {
+    throw new LaneError("error", `invalid waitFor mode: ${String(opts.mode)}`);
+  }
+  if (!Array.isArray(opts.until) || opts.until.length === 0) {
+    throw new LaneError("error", "waitFor requires a non-empty until array");
+  }
+  /** @type {Set<TargetStatus>} */
+  const untilSet = new Set();
+  for (const status of opts.until) {
+    if (!TARGET_STATUSES.has(status)) {
+      throw new LaneError("error", `invalid waitFor target status: ${String(status)}`);
+    }
+    untilSet.add(status);
+  }
+  if (
+    opts.timeoutMs !== undefined &&
+    (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)
+  ) {
+    throw new LaneError("error", "waitFor timeoutMs must be a finite number >= 0");
+  }
+  if (
+    opts.pollIntervalMs !== undefined &&
+    (typeof opts.pollIntervalMs !== "number" || !Number.isFinite(opts.pollIntervalMs) || opts.pollIntervalMs <= 0)
+  ) {
+    throw new LaneError("error", "waitFor pollIntervalMs must be a finite number > 0");
+  }
+  if (opts.now !== undefined && typeof opts.now !== "function") {
+    throw new LaneError("error", "waitFor now must be a function");
+  }
+
+  const policy = MODE_POLICY[opts.mode];
+  return {
+    policy,
+    untilSet,
+    fence: opts.fence ?? null,
+    launch: opts.launch ?? null,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+    now: opts.now ?? defaultNow,
+    pollIntervalMs: opts.pollIntervalMs ?? policy.pollIntervalMs,
+  };
+}
+
+/**
+ * @param {{
+ *   policy: Readonly<ModePolicy>,
+ *   untilSet: ReadonlySet<TargetStatus>,
+ *   fence: SentTurn | null,
+ *   launch: Lane["launch"],
+ *   startMs: number,
+ *   timeoutMs: number | undefined,
+ * }} config
+ */
+function createWaitMachine(config) {
+  const { policy, untilSet, fence, launch, startMs, timeoutMs } = config;
+  const deadlineMs = timeoutMs !== undefined ? startMs + timeoutMs : null;
+  const launchGraceAtMs =
+    policy.stallKind === "launch" && launch != null && launch.prompted === true
+      ? parseTimestampMs(launch.at)
+      : null;
+  const fenceLapseAtMs =
+    policy.fenceLapses && fence != null && fence.changedAt !== null
+      ? parseTimestampMs(fence.at)
+      : null;
+
+  let seenAgent = false;
+  let active = fence?.state === "working";
+  /** @type {number | null} */
+  let seenSinceMs = null;
+  /** @type {AgentObservation | null} */
+  let lastSeen = null;
+
+  /**
+   * @param {Date} nowDate
+   * @param {boolean} checkTimeout
+   * @returns {WaitOutcome | null}
+   */
+  function evaluate(nowDate, checkTimeout) {
+    const nowMs = nowDate.getTime();
+
+    if (lastSeen !== null) {
+      const effectiveFence = fence !== null && policy.fenceLapses && fenceLapsed(fence, nowDate) ? null : fence;
+      const mapped = mapDriverState(lastSeen.state);
+      if (mapped !== null && fenceAdmits(effectiveFence, lastSeen)) {
+        active = true;
+        if (untilSet.has(mapped)) {
+          return { outcome: "reached", status: mapped };
+        }
+      }
+
+      if (policy.stallKind === "launch" && laneStatus(lastSeen, launch, nowDate) === "stalled") {
+        return { outcome: "stalled" };
+      }
+    }
+
+    if (policy.stallKind === "activity" && !active && seenSinceMs !== null && nowMs - seenSinceMs >= SEND_STALL_MS) {
+      return { outcome: "stalled" };
+    }
+
+    if (checkTimeout && deadlineMs !== null && nowMs >= deadlineMs) {
+      return { outcome: "timeout" };
+    }
+
+    return null;
+  }
+
+  return {
+    /**
+     * @param {AgentObservation | null} seen
+     * @param {Date} nowDate
+     * @param {boolean} checkTimeout
+     * @returns {WaitOutcome | null}
+     */
+    onObservation(seen, nowDate, checkTimeout) {
+      if (seen === null) {
+        lastSeen = null;
+        if (policy.goneBeforeSeen || seenAgent) {
+          return { outcome: "gone" };
+        }
+        return evaluate(nowDate, checkTimeout);
+      }
+
+      seenAgent = true;
+      if (seenSinceMs === null) {
+        seenSinceMs = nowDate.getTime();
+      }
+      lastSeen = seen;
+      return evaluate(nowDate, checkTimeout);
+    },
+
+    /**
+     * @param {Date} nowDate
+     * @returns {WaitOutcome | null}
+     */
+    onUnobserved(nowDate) {
+      lastSeen = null;
+      return evaluate(nowDate, true);
+    },
+
+    /**
+     * @param {Date} nowDate
+     * @returns {WaitOutcome | null}
+     */
+    onTick(nowDate) {
+      return evaluate(nowDate, true);
+    },
+
+    /**
+     * @param {number} nowMs
+     * @returns {number}
+     */
+    nextDeadlineDelayMs(nowMs) {
+      let soonest = Infinity;
+
+      if (deadlineMs !== null) {
+        soonest = Math.min(soonest, Math.max(0, deadlineMs - nowMs));
+      }
+
+      if (policy.stallKind === "activity" && !active && seenSinceMs !== null) {
+        soonest = Math.min(soonest, Math.max(0, seenSinceMs + SEND_STALL_MS - nowMs));
+      }
+
+      if (
+        launchGraceAtMs !== null &&
+        lastSeen !== null &&
+        mapDriverState(lastSeen.state) === null &&
+        lastSeen.changedAt === null
+      ) {
+        soonest = Math.min(soonest, Math.max(0, launchGraceAtMs + FIRST_HOOK_GRACE_MS - nowMs));
+      }
+
+      if (fenceLapseAtMs !== null) {
+        const lapseDeadline = fenceLapseAtMs + FENCE_LAPSE_MS;
+        if (nowMs < lapseDeadline) {
+          soonest = Math.min(soonest, lapseDeadline - nowMs);
+        }
+      }
+
+      return soonest;
+    },
+  };
+}
+
+/**
+ * Wait for a single session to reach one of `opts.until` or terminate.
+ *
+ * @param {LaneDriver} driver
+ * @param {string} session
+ * @param {{
+ *   until: TargetStatus[],
+ *   fence: SentTurn | null,
+ *   mode: "send" | "wait",
+ *   launch: Lane["launch"],
+ *   timeoutMs?: number,
+ *   signal?: AbortSignal,
+ *   now?: () => Date,
+ *   pollIntervalMs?: number,
+ * }} opts
+ * @returns {Promise<WaitOutcome>}
+ */
+export async function waitFor(driver, session, opts) {
+  const parsed = parseWaitOptions(opts);
+  if (parsed.signal?.aborted) {
+    return { outcome: "timeout" };
+  }
+
+  const { now, pollIntervalMs, signal } = parsed;
+  const machine = createWaitMachine({
+    policy: parsed.policy,
+    untilSet: parsed.untilSet,
+    fence: parsed.fence,
+    launch: parsed.launch,
+    startMs: now().getTime(),
+    timeoutMs: parsed.timeoutMs,
+  });
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const watchAc = new AbortController();
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let sleepTimer = null;
+    /** @type {(() => void) | null} */
+    let wakeSleep = null;
+
+    const clearSleep = () => {
+      if (sleepTimer !== null) {
+        clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
+      if (wakeSleep !== null) {
+        const wake = wakeSleep;
+        wakeSleep = null;
+        wake();
+      }
+    };
+
+    /** @param {WaitOutcome} outcome */
+    const settle = (outcome) => {
+      if (settled) return;
+      settled = true;
+      watchAc.abort();
+      signal?.removeEventListener("abort", onExternalAbort);
+      clearSleep();
+      resolve(outcome);
+    };
+
+    const onExternalAbort = () => settle({ outcome: "timeout" });
+
+    /** @param {number} delayMs */
+    const sleepFor = (delayMs) =>
+      new Promise((wake) => {
+        if (settled) {
+          wake(undefined);
+          return;
+        }
+        wakeSleep = () => wake(undefined);
+        sleepTimer = setTimeout(() => {
+          sleepTimer = null;
+          const finish = wakeSleep;
+          wakeSleep = null;
+          finish?.();
+        }, delayMs);
+      });
+
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    /** @param {AgentObservation | null} seen */
+    const onWatchChange = (seen) => {
+      if (settled || watchAc.signal.aborted) return;
+      if (seen === null) {
+        watchAc.abort();
+      }
+      const outcome = machine.onObservation(seen, now(), false);
+      if (outcome !== null) {
+        settle(outcome);
+      } else {
+        clearSleep();
+      }
+    };
+
+    if (typeof driver.watch === "function") {
+      try {
+        const watchPromise = driver.watch(session, onWatchChange, watchAc.signal);
+        if (watchPromise && typeof watchPromise.catch === "function") {
+          watchPromise.catch(() => {});
+        }
+      } catch {}
+    }
+
+    if (settled) return;
+
+    const runLoop = async () => {
+      let lastPollWallMs = 0;
+      let shouldPoll = true;
+
+      while (!settled) {
+        /** @type {Date} */
+        let evalNow;
+        if (shouldPoll) {
+          /** @type {WaitOutcome | null} */
+          let outcome;
+          try {
+            const seen = await driver.status(session);
+            if (settled) return;
+            evalNow = now();
+            outcome = machine.onObservation(seen, evalNow, true);
+          } catch {
+            if (settled) return;
+            evalNow = now();
+            outcome = machine.onUnobserved(evalNow);
+          }
+          lastPollWallMs = Date.now();
+          if (outcome !== null) {
+            settle(outcome);
+            return;
+          }
+          shouldPoll = false;
+        } else {
+          evalNow = now();
+          const tickOutcome = machine.onTick(evalNow);
+          if (tickOutcome !== null) {
+            settle(tickOutcome);
+            return;
+          }
+        }
+
+        const deadlineDelay = machine.nextDeadlineDelayMs(evalNow.getTime());
+        const pollElapsed = Date.now() - lastPollWallMs;
+        const pollDelay = Math.max(0, pollIntervalMs - pollElapsed);
+
+        if (pollDelay === 0) {
+          shouldPoll = true;
+          continue;
+        }
+
+        const sleepMs = Math.max(1, Math.ceil(Math.min(pollDelay, deadlineDelay)));
+        await sleepFor(sleepMs);
+        if (settled) return;
+
+        if (Date.now() - lastPollWallMs >= pollIntervalMs) {
+          shouldPoll = true;
+        }
+      }
+    };
+
+    runLoop().catch(() => {
+      settle({ outcome: "timeout" });
+    });
+  });
 }

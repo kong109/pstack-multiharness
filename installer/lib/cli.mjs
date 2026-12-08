@@ -87,6 +87,7 @@ async function chooseInteractively(detected, rl) {
 }
 
 export function laneLauncherDest(ctx) {
+  if (!ctx?.home) return null;
   const platform = ctx.platform ?? process.platform;
   return join(launcherBinDir(ctx), platform === "win32" ? "lane.cmd" : "lane");
 }
@@ -98,7 +99,8 @@ export function formatPlan(selected, ctx, { dryRun = false, source = null } = {}
     lines.push(`\n${h.id} (${h.name})`);
     for (const step of h.steps(ctx)) lines.push(`  ${describeStep(step)}`);
   }
-  lines.push(`\nwrite the lane launcher: ${laneLauncherDest(ctx)}`);
+  const dest = laneLauncherDest(ctx);
+  if (dest) lines.push(`\nwrite the lane launcher: ${dest}`);
   return lines;
 }
 
@@ -217,7 +219,7 @@ export async function main(argv) {
     results.push([h, installHarness(h, ctx, detected)]);
   }
 
-  if (results.some(([, r]) => r.status !== "failed")) {
+  if (laneLauncherDest(ctx) && results.some(([, r]) => r.status !== "failed")) {
     console.log("\n== lane launcher ==");
     ensureLaneLauncher(ctx);
   }

@@ -1,7 +1,16 @@
 #!/usr/bin/env bun
 
 import { execFile as nodeExecFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createConnection } from "node:net";
 import { homedir, hostname, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -243,7 +252,7 @@ function stripYamlValue(raw) {
     let out = "";
     for (let i = 1; i < trimmed.length; i += 1) {
       const ch = trimmed[i];
-      if (quote === '"' && ch === "\\" && i + 1 < trimmed.length) {
+      if (quote === '"' && ch === "\\" && (trimmed[i + 1] === '"' || trimmed[i + 1] === "\\")) {
         out += trimmed[i + 1];
         i += 1;
         continue;
@@ -272,7 +281,7 @@ function parseFlowMapping(raw) {
   for (let i = 1; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
     if (quote) {
-      if (quote === '"' && ch === "\\" && i + 1 < trimmed.length) {
+      if (quote === '"' && ch === "\\" && (trimmed[i + 1] === '"' || trimmed[i + 1] === "\\")) {
         i += 1;
         continue;
       }
@@ -299,7 +308,7 @@ function parseFlowMapping(raw) {
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
     if (quote) {
-      if (quote === '"' && ch === "\\" && i + 1 < inner.length) {
+      if (quote === '"' && ch === "\\" && (inner[i + 1] === '"' || inner[i + 1] === "\\")) {
         i += 1;
         continue;
       }
@@ -345,11 +354,16 @@ function tryParseHostsWithBunYaml(yamlText) {
   const entries = [];
   for (const [hostKey, value] of Object.entries(hostsObj)) {
     const obj = value && typeof value === "object" ? value : {};
+    for (const field of ["os", "projects", "herdr"]) {
+      if (obj[field] != null && typeof obj[field] !== "string") {
+        return null;
+      }
+    }
     entries.push({
       hostKey: String(hostKey),
-      os: obj.os ? normalizePlatform(String(obj.os).toLowerCase()) : null,
-      projects: obj.projects ? String(obj.projects) : null,
-      herdr: obj.herdr ? String(obj.herdr) : null,
+      os: obj.os ? normalizePlatform(obj.os.toLowerCase()) : null,
+      projects: obj.projects || null,
+      herdr: obj.herdr || null,
     });
   }
   return entries;
@@ -717,7 +731,11 @@ export function createHerdrRunner({
   };
 }
 
-function callHerdrSocket(socketPath, requestObj, { timeoutMs = 3000, waitForLines = 1, onAfterFirstLine = null } = {}) {
+function callHerdrSocket(
+  socketPath,
+  requestObj,
+  { timeoutMs = 3000, waitForLines = 1, onAfterFirstLine = null, stopWhen = null } = {},
+) {
   return new Promise((resolvePromise) => {
     const start = performance.now();
     const responses = [];
@@ -753,11 +771,22 @@ function callHerdrSocket(socketPath, requestObj, { timeoutMs = 3000, waitForLine
         buffer = buffer.slice(idx + 1);
         if (line) {
           responses.push(tryParseJson(line) ?? { raw: line });
+          if (responses.length === 1 && responses[0]?.error) {
+            finish({
+              ok: false,
+              responses,
+              timedOut: false,
+              error: responses[0].error.message ?? "socket error response",
+            });
+            return;
+          }
           if (responses.length === 1 && typeof onAfterFirstLine === "function" && !hookTriggered) {
             hookTriggered = true;
             Promise.resolve(onAfterFirstLine()).catch(() => {});
           }
-          if (responses.length >= waitForLines) {
+          const done =
+            typeof stopWhen === "function" ? Boolean(stopWhen(responses)) : responses.length >= waitForLines;
+          if (done) {
             finish({ ok: true, responses, timedOut: false, error: null });
             return;
           }
@@ -776,6 +805,59 @@ function callHerdrSocket(socketPath, requestObj, { timeoutMs = 3000, waitForLine
       }
     });
   });
+}
+
+function findActiveEndpointProfile(endpointsPath, activeMachine) {
+  if (!endpointsPath || !activeMachine || !existsSync(endpointsPath)) return null;
+  const parsed = tryParseJson(readFileSync(endpointsPath, "utf8"));
+  const sshEntries = Array.isArray(parsed?.ssh) ? parsed.ssh : [];
+  const entry = sshEntries.find(
+    (item) => item && typeof item === "object" && item.label === activeMachine && item.enabled !== false,
+  );
+  if (!entry || typeof entry.id !== "string" || typeof entry.session !== "string") return null;
+  return { id: entry.id, session: entry.session };
+}
+
+function findLeftoverSshMetadataFiles({
+  sshMetadataDir = null,
+  endpointsPath = null,
+  activeMachine = null,
+  prefix = DEFAULT_PREFIX,
+} = {}) {
+  if (!sshMetadataDir || !existsSync(sshMetadataDir)) {
+    return { leaked: [], errors: [] };
+  }
+  const leaked = [];
+  const errors = [];
+  let activeProfile = null;
+  try {
+    activeProfile = findActiveEndpointProfile(endpointsPath, activeMachine);
+  } catch (err) {
+    errors.push(`endpoints read: ${err?.message ?? String(err)}`);
+  }
+  let entries;
+  try {
+    entries = readdirSync(sshMetadataDir);
+  } catch (err) {
+    errors.push(`ssh-metadata list: ${err?.message ?? String(err)}`);
+    return { leaked, errors };
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(join(sshMetadataDir, name), "utf8"));
+    } catch {
+      continue;
+    }
+    const session = typeof parsed?.session === "string" ? parsed.session : null;
+    if (!session || !session.startsWith(prefix)) continue;
+    if (activeProfile && name === `${activeProfile.id}.json` && session === activeProfile.session) {
+      continue;
+    }
+    leaked.push({ file: name, session });
+  }
+  return { leaked, errors };
 }
 
 class SessionTracker {
@@ -833,7 +915,16 @@ class SessionTracker {
     this.openTempFiles.delete(name);
   }
 
-  async cleanupAndVerify(runner, hostOs, { waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS } = {}) {
+  async cleanupAndVerify(
+    runner,
+    hostOs,
+    {
+      waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+      sshMetadataDir = null,
+      endpointsPath = null,
+      activeMachine = null,
+    } = {},
+  ) {
     const closed = { panes: 0, tabs: 0, workspaces: 0, tempFiles: 0 };
     const closeErrors = [];
 
@@ -961,7 +1052,20 @@ class SessionTracker {
     }
 
     const listErrors = [];
-    const leaked = { workspaces: [], tabs: [], panes: [], tempFiles: [...this.openTempFiles] };
+    const sshMetaCheck = findLeftoverSshMetadataFiles({
+      sshMetadataDir,
+      endpointsPath,
+      activeMachine,
+      prefix: this.basePrefix,
+    });
+    listErrors.push(...sshMetaCheck.errors);
+    const leaked = {
+      workspaces: [],
+      tabs: [],
+      panes: [],
+      tempFiles: [...this.openTempFiles],
+      sshMetadataFiles: sshMetaCheck.leaked,
+    };
 
     const wsListRes = await runner.run(["workspace", "list"]);
     if (!wsListRes.ok) {
@@ -1004,7 +1108,8 @@ class SessionTracker {
       leaked.workspaces.length > 0 ||
       leaked.tabs.length > 0 ||
       leaked.panes.length > 0 ||
-      leaked.tempFiles.length > 0;
+      leaked.tempFiles.length > 0 ||
+      leaked.sshMetadataFiles.length > 0;
 
     return {
       ok: !hasLeaks && listErrors.length === 0,
@@ -1149,13 +1254,17 @@ async function splitPaneWithCwdFallback(ctx, paneId, { direction = "right", rati
 
 async function restorePriorFocus(ctx) {
   const prior = ctx.priorFocus;
-  if (!prior) return;
+  if (!prior) return true;
+  let ok = true;
   if (prior.workspaceId) {
-    await ctx.runner.run(["workspace", "focus", prior.workspaceId]);
+    const res = await ctx.runner.run(["workspace", "focus", prior.workspaceId]);
+    if (!res.ok) ok = false;
   }
   if (prior.tabId) {
-    await ctx.runner.run(["tab", "focus", prior.tabId]);
+    const res = await ctx.runner.run(["tab", "focus", prior.tabId]);
+    if (!res.ok) ok = false;
   }
+  return ok;
 }
 
 function getSchemaMethods(schema) {
@@ -1825,7 +1934,10 @@ async function probeKeys(ctx) {
     };
   }
 
+  const SLEEP_DURATION_MS = 30000;
+  const INTERRUPT_EARLY_MARGIN_MS = 6000;
   const tok = makeToken(ctx, "key");
+  const sleepSentAt = performance.now();
   const sleepRun = await ctx.runner.run(["pane", "run", ctx.basePaneId, ctx.dialect.sleep(tok)]);
   const waitSleep = await ctx.runner.run(
     [
@@ -1864,10 +1976,19 @@ async function probeKeys(ctx) {
     ],
     { timeoutMs: ctx.waitTimeoutMs + 5000 },
   );
-  const interruptElapsedMs = Math.round((performance.now() - intStart) * 10) / 10;
+  const afterSeenAt = performance.now();
+  const interruptElapsedMs = Math.round((afterSeenAt - intStart) * 10) / 10;
+  const sleepTotalElapsedMs = Math.round((afterSeenAt - sleepSentAt) * 10) / 10;
+  const maxInterruptedTotalMs = SLEEP_DURATION_MS - INTERRUPT_EARLY_MARGIN_MS;
 
   const allKeysOk = Object.values(keyChecks).every((k) => k.ok);
-  const interruptOk = sleepRun.ok && waitSleep.ok && ctrlCRes.ok && afterRun.ok && waitAfter.ok && interruptElapsedMs < 24000;
+  const interruptOk =
+    sleepRun.ok &&
+    waitSleep.ok &&
+    ctrlCRes.ok &&
+    afterRun.ok &&
+    waitAfter.ok &&
+    sleepTotalElapsedMs < maxInterruptedTotalMs;
   const ok = allKeysOk && interruptOk;
 
   return opResult("keys", {
@@ -1875,12 +1996,15 @@ async function probeKeys(ctx) {
     native: true,
     durationMs: performance.now() - start,
     summary: ok
-      ? `Translated keys accepted (Enter/Escape/C-c/C-d/BSpace/Up); ctrl+c interrupted 30s sleep in ${interruptElapsedMs}ms`
+      ? `Translated keys accepted (Enter/Escape/C-c/C-d/BSpace/Up); ctrl+c interrupted 30s sleep in ${interruptElapsedMs}ms (${sleepTotalElapsedMs}ms from sleep send)`
       : `Key probe failed (allKeysOk=${allKeysOk}, interruptOk=${interruptOk})`,
     details: {
       translations: keyChecks,
       interruptOk,
       interruptElapsedMs,
+      sleepTotalElapsedMs,
+      sleepDurationMs: SLEEP_DURATION_MS,
+      maxInterruptedTotalMs,
     },
     error: ok ? null : ctrlCRes.errorMessage ?? waitAfter.errorMessage ?? "interrupt check failed",
   });
@@ -2096,6 +2220,35 @@ async function probeStatus(ctx) {
   });
 }
 
+function extractWatchEvent(frame) {
+  if (!frame || typeof frame !== "object" || frame.error) return null;
+  let eventType = null;
+  let data = null;
+  if (typeof frame.event === "string") {
+    eventType = frame.event;
+    data = frame.data && typeof frame.data === "object" ? frame.data : null;
+  } else if (frame.event && typeof frame.event === "object" && typeof frame.event.type === "string") {
+    eventType = frame.event.type;
+    data = frame.event;
+  } else if (frame.data && typeof frame.data === "object" && typeof frame.data.type === "string") {
+    eventType = frame.data.type;
+    data = frame.data;
+  }
+  if (!eventType) return null;
+  return { eventType, data };
+}
+
+function findMatchingWatchEvent(frames, { expectedType, tabId = null, label = null }) {
+  for (const frame of frames) {
+    const ev = extractWatchEvent(frame);
+    if (!ev || ev.eventType !== expectedType) continue;
+    if (tabId && ev.data?.tab_id != null && ev.data.tab_id !== tabId) continue;
+    if (label && ev.data?.label != null && ev.data.label !== label) continue;
+    return ev;
+  }
+  return null;
+}
+
 async function probeWatch(ctx) {
   const start = performance.now();
   const hasEventsSubscribe = ctx.schemaMethods.includes("events.subscribe");
@@ -2113,6 +2266,10 @@ async function probeWatch(ctx) {
     }
 
     const triggerLabel = ctx.tracker.label("watch-ev");
+    const expectedEventType = "tab_renamed";
+    let triggerRenameAttempted = false;
+    let triggerRenameOk = false;
+    let triggerRenamePromise = null;
     const socketResult = await ctx.socketProbe(
       ctx.socketPath,
       {
@@ -2130,14 +2287,45 @@ async function probeWatch(ctx) {
         timeoutMs: 2500,
         waitForLines: 2,
         onAfterFirstLine: ctx.baseTabId
-          ? () => ctx.runner.run(["tab", "rename", ctx.baseTabId, triggerLabel])
+          ? () => {
+              triggerRenameAttempted = true;
+              triggerRenamePromise = ctx.runner
+                .run(["tab", "rename", ctx.baseTabId, triggerLabel])
+                .then((res) => {
+                  triggerRenameOk = Boolean(res?.ok);
+                  return res;
+                });
+              return triggerRenamePromise;
+            }
           : null,
+        stopWhen: (responses) =>
+          responses.length >= 2 &&
+          Boolean(
+            findMatchingWatchEvent(responses.slice(1), {
+              expectedType: expectedEventType,
+              tabId: ctx.baseTabId,
+              label: triggerLabel,
+            }),
+          ),
       },
     );
+    if (triggerRenamePromise) {
+      await triggerRenamePromise;
+    }
 
     const firstType = socketResult.responses?.[0]?.result?.type ?? null;
     const subscribed = firstType === "subscription_started";
-    const liveEventReceived = (socketResult.responses?.length ?? 0) >= 2;
+    const followUpFrames = (socketResult.responses ?? []).slice(1);
+    const observedEventTypes = followUpFrames
+      .map((frame) => extractWatchEvent(frame)?.eventType ?? null)
+      .filter(Boolean);
+    const matchedEvent = findMatchingWatchEvent(followUpFrames, {
+      expectedType: expectedEventType,
+      tabId: ctx.baseTabId,
+      label: triggerLabel,
+    });
+    const liveEventType = matchedEvent?.eventType ?? null;
+    const liveEventReceived = Boolean(subscribed && triggerRenameAttempted && triggerRenameOk && matchedEvent);
     const ok = subscribed && liveEventReceived;
 
     return opResult("watch", {
@@ -2145,9 +2333,9 @@ async function probeWatch(ctx) {
       native: true,
       durationMs: performance.now() - start,
       summary: ok
-        ? "Local Unix socket events.subscribe works (subscription_started and live event delivered)"
+        ? `Local Unix socket events.subscribe works (subscription_started and live ${liveEventType} event delivered)`
         : subscribed
-          ? "Local Unix socket events.subscribe acknowledged subscription_started, but no live event was received"
+          ? `Local Unix socket events.subscribe acknowledged subscription_started, but no matching ${expectedEventType} event was received (observed=${observedEventTypes.join(",") || "none"}, triggerAttempted=${triggerRenameAttempted})`
           : `Local socket events.subscribe failed: ${socketResult.error ?? firstType}`,
       details: {
         hasEventsSubscribe,
@@ -2155,6 +2343,11 @@ async function probeWatch(ctx) {
         socketTested: true,
         subscribed,
         firstResponseType: firstType,
+        triggerRenameAttempted,
+        triggerRenameOk,
+        expectedEventType,
+        liveEventType,
+        observedEventTypes,
         liveEventReceived,
       },
       error: ok
@@ -2162,7 +2355,7 @@ async function probeWatch(ctx) {
         : subscribed
           ? socketResult.timedOut
             ? "timed out waiting for live event"
-            : "no live event received"
+            : `no matching ${expectedEventType} event received`
           : socketResult.error ?? "subscription did not start",
     });
   }
@@ -2332,6 +2525,7 @@ async function probeFocus(ctx) {
   let cliPaneFocusByIdAccepted = false;
   let cliPaneFocusError = null;
   let agentFocusRes = null;
+  let priorFocusRestored = false;
 
   try {
     const wsFocusRes = await ctx.runner.run(["workspace", "focus", ctx.baseWorkspaceId]);
@@ -2349,7 +2543,7 @@ async function probeFocus(ctx) {
 
     agentFocusRes = await ctx.runner.run(["agent", "focus", ctx.basePaneId]);
   } finally {
-    await restorePriorFocus(ctx);
+    priorFocusRestored = await restorePriorFocus(ctx);
   }
 
   const rpcHasPaneFocus = ctx.schemaMethods.includes("pane.focus");
@@ -2363,7 +2557,7 @@ async function probeFocus(ctx) {
     native: true,
     durationMs: performance.now() - start,
     summary: ok
-      ? `workspace/tab focus works (prior focus restored); CLI pane focus rejects bare pane ID (directional-only); agent focus <pane> -> ${agentFocusRes?.errorCode ?? (agentFocusRes?.ok ? "ok" : "error")}; pane.focus RPC=${rpcHasPaneFocus}`
+      ? `workspace/tab focus works${priorFocusRestored ? " (prior focus restored)" : " (prior focus restore failed)"}; CLI pane focus rejects bare pane ID (directional-only); agent focus <pane> -> ${agentFocusRes?.errorCode ?? (agentFocusRes?.ok ? "ok" : "error")}; pane.focus RPC=${rpcHasPaneFocus}`
       : `Focus failed (ws=${wsFocusOk}, tab=${tabFocusOk})`,
     details: {
       workspaceFocusOk: wsFocusOk,
@@ -2377,7 +2571,7 @@ async function probeFocus(ctx) {
         acceptedPaneIdSyntax: agentFocusAcceptsPaneId,
       },
       rpcPaneFocusInSchema: rpcHasPaneFocus,
-      priorFocusRestored: true,
+      priorFocusRestored,
     },
     error: ok ? null : "workspace or tab focus verification failed",
   });
@@ -2946,13 +3140,26 @@ export async function probeHost(target, opts = {}) {
     socketProbe: opts.socketProbe ?? callHerdrSocket,
   };
 
+  const sshMetadataDir =
+    opts.sshMetadataDir !== undefined
+      ? opts.sshMetadataDir
+      : !opts.execFile
+        ? join(homedir(), ".local", "state", "herdr", "client", "ssh-metadata")
+        : null;
+  const endpointsPath =
+    opts.endpointsPath !== undefined
+      ? opts.endpointsPath
+      : !opts.execFile
+        ? join(homedir(), ".local", "state", "herdr", "client", "endpoints.json")
+        : null;
+
   const resultsByOp = new Map();
   let toolchain = unknownToolchain("host not probed");
   let cleanup = {
     ok: true,
     prefix: tracker.runPrefix,
     closed: { panes: 0, tabs: 0, workspaces: 0, tempFiles: 0 },
-    leaked: { workspaces: [], tabs: [], panes: [], tempFiles: [] },
+    leaked: { workspaces: [], tabs: [], panes: [], tempFiles: [], sshMetadataFiles: [] },
     closeErrors: [],
     listErrors: [],
   };
@@ -2978,7 +3185,7 @@ export async function probeHost(target, opts = {}) {
             status: "skipped",
             native: opId !== "exec" && opId !== "put" && opId !== "epoch",
             durationMs: 0,
-            summary: "Skipped: Windows default session has active workspaces; pass --machine-override windows=<isolated-label>",
+            summary: "Skipped: Windows default session requires isolation; pass --machine-override windows=<isolated-label>",
           }),
         );
         continue;
@@ -2986,14 +3193,9 @@ export async function probeHost(target, opts = {}) {
       try {
         const res = await PROBE_HANDLERS[opId](ctx);
         resultsByOp.set(opId, res);
-        if (
-          opId === "available" &&
-          ctx.reachable &&
-          opts.requireIsolatedIfActive &&
-          (ctx.initialSnapshot?.workspaces?.length ?? 0) > 0
-        ) {
+        if (opId === "available" && ctx.reachable && opts.requireIsolatedIfActive) {
           ctx.isolatedGuardTriggered = true;
-          toolchain = unknownToolchain("skipped active Windows default session");
+          toolchain = unknownToolchain("skipped unisolated Windows default session");
         }
       } catch (err) {
         resultsByOp.set(
@@ -3019,7 +3221,20 @@ export async function probeHost(target, opts = {}) {
       await restorePriorFocus(ctx).catch(() => {});
       cleanup = await tracker.cleanupAndVerify(runner, target.os, {
         waitTimeoutMs: ctx.waitTimeoutMs,
+        sshMetadataDir,
+        endpointsPath,
+        activeMachine: target.machine,
       });
+    } else if (sshMetadataDir) {
+      const sshMetaCheck = findLeftoverSshMetadataFiles({
+        sshMetadataDir,
+        endpointsPath,
+        activeMachine: target.machine,
+        prefix: tracker.basePrefix,
+      });
+      cleanup.leaked.sshMetadataFiles = sshMetaCheck.leaked;
+      cleanup.listErrors.push(...sshMetaCheck.errors);
+      cleanup.ok = sshMetaCheck.leaked.length === 0 && sshMetaCheck.errors.length === 0;
     }
   }
 
@@ -3131,7 +3346,7 @@ export function formatMarkdown(report) {
     });
     lines.push(`- Toolchain: ${tcLines.join(" | ")}`);
     lines.push(
-      `- Cleanup: ${h.cleanup?.ok ? "PASS" : "FAIL"} (prefix \`${mdCell(h.cleanup?.prefix ?? report.prefix)}\`, leaked ws=${h.cleanup?.leaked?.workspaces?.length ?? 0}, tab=${h.cleanup?.leaked?.tabs?.length ?? 0}, pane=${h.cleanup?.leaked?.panes?.length ?? 0}, tmp=${h.cleanup?.leaked?.tempFiles?.length ?? 0})`,
+      `- Cleanup: ${h.cleanup?.ok ? "PASS" : "FAIL"} (prefix \`${mdCell(h.cleanup?.prefix ?? report.prefix)}\`, leaked ws=${h.cleanup?.leaked?.workspaces?.length ?? 0}, tab=${h.cleanup?.leaked?.tabs?.length ?? 0}, pane=${h.cleanup?.leaked?.panes?.length ?? 0}, tmp=${h.cleanup?.leaked?.tempFiles?.length ?? 0}, sshMeta=${h.cleanup?.leaked?.sshMetadataFiles?.length ?? 0})`,
     );
     lines.push("");
   }
@@ -3154,6 +3369,9 @@ function createMockHerdrHarness({
   emptySession = false,
   ignoreNoFocus = false,
   ackOnlyWatch = false,
+  watchSecondFrame = null,
+  skipWatchTrigger = false,
+  failRestoreFocus = false,
   failRemoteWait = false,
   toolchainTimeout = false,
   rejectSplitCwd = false,
@@ -3165,6 +3383,7 @@ function createMockHerdrHarness({
 } = {}) {
   let idSeq = 10;
   let wsCreateCalls = 0;
+  let lastRenamedTab = null;
   const mockTempFiles = new Set();
   const workspaces = new Map(
     emptySession
@@ -3465,6 +3684,9 @@ function createMockHerdrHarness({
         return okJson({ type: "workspace_info", workspace: ws });
       }
       if (sub === "focus") {
+        if (failRestoreFocus && args[2] === "w1") {
+          return errJson("focus_failed", "mock focus failure");
+        }
         const ws = workspaces.get(args[2]);
         if (!ws) return errJson("workspace_not_found", `workspace ${args[2]} not found`);
         focusedWorkspaceId = ws.workspace_id;
@@ -3532,9 +3754,13 @@ function createMockHerdrHarness({
         const tab = tabs.get(args[2]);
         if (!tab) return errJson("tab_not_found", `tab ${args[2]} not found`);
         tab.label = args[3];
+        lastRenamedTab = { tab_id: tab.tab_id, workspace_id: tab.workspace_id, label: tab.label };
         return okJson({ type: "tab_info", tab });
       }
       if (sub === "focus") {
+        if (failRestoreFocus && args[2] === "w1:t1") {
+          return errJson("focus_failed", "mock focus failure");
+        }
         const tab = tabs.get(args[2]);
         if (!tab) return errJson("tab_not_found", `tab ${args[2]} not found`);
         focusedWorkspaceId = tab.workspace_id;
@@ -3684,7 +3910,8 @@ function createMockHerdrHarness({
       };
     }
     if (reqObj.method === "events.subscribe") {
-      if (typeof opts.onAfterFirstLine === "function") {
+      lastRenamedTab = null;
+      if (!skipWatchTrigger && typeof opts.onAfterFirstLine === "function") {
         await opts.onAfterFirstLine();
       }
       if (ackOnlyWatch) {
@@ -3696,13 +3923,24 @@ function createMockHerdrHarness({
           durationMs: 2500,
         };
       }
+      if (watchSecondFrame) {
+        return {
+          ok: true,
+          responses: [{ id: reqObj.id, result: { type: "subscription_started" } }, watchSecondFrame],
+          timedOut: false,
+          error: null,
+          durationMs: 2,
+        };
+      }
+      const eventFrame = lastRenamedTab
+        ? { event: "tab_renamed", data: { type: "tab_renamed", ...lastRenamedTab } }
+        : null;
       return {
         ok: true,
-        responses: [
-          { id: reqObj.id, result: { type: "subscription_started" } },
-          { event: { type: "tab_renamed" } },
-        ],
-        timedOut: false,
+        responses: eventFrame
+          ? [{ id: reqObj.id, result: { type: "subscription_started" } }, eventFrame]
+          : [{ id: reqObj.id, result: { type: "subscription_started" } }],
+        timedOut: !eventFrame,
         durationMs: 2,
       };
     }
@@ -4140,6 +4378,252 @@ export async function runSelfTest() {
       agentFocus: ctrlReport.operations.focus.details.agentFocusOnShellPane,
       agentPrompt: ctrlReport.operations.send.details.agentPromptOnShellPane,
       title: ctrlReport.operations.status.details.fields.title,
+    }),
+  );
+
+  const errWatchHarness = createMockHerdrHarness({
+    osName: "macos",
+    watchSecondFrame: { id: "probe-55-sub", error: { code: "internal_error", message: "subscription dropped" } },
+  });
+  const errWatchReport = await probeHost(targets[0], {
+    execFile: errWatchHarness.execFile,
+    socketProbe: errWatchHarness.socketProbe,
+    runSuffix: "t14",
+    settleMs: 0,
+    secrets,
+  });
+  const foreignWatchHarness = createMockHerdrHarness({
+    osName: "macos",
+    skipWatchTrigger: true,
+    watchSecondFrame: { event: "pane_updated", data: { type: "pane_updated", pane_id: "w1:p1" } },
+  });
+  const foreignWatchReport = await probeHost(targets[0], {
+    execFile: foreignWatchHarness.execFile,
+    socketProbe: foreignWatchHarness.socketProbe,
+    runSuffix: "t15",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "watch rejects error frames and unrelated events, and records liveEventType on tab_renamed",
+    errWatchReport.operations.watch.status === "error" &&
+      errWatchReport.operations.watch.details.liveEventReceived === false &&
+      errWatchReport.operations.watch.details.liveEventType === null &&
+      foreignWatchReport.operations.watch.status === "error" &&
+      foreignWatchReport.operations.watch.details.liveEventReceived === false &&
+      foreignWatchReport.operations.watch.details.observedEventTypes.includes("pane_updated") &&
+      ctrlReport.operations.watch.status === "works" &&
+      ctrlReport.operations.watch.details.liveEventType === "tab_renamed",
+    JSON.stringify({
+      errWatch: errWatchReport.operations.watch.details,
+      foreignWatch: foreignWatchReport.operations.watch.details,
+      ctrlWatch: ctrlReport.operations.watch.details,
+    }),
+  );
+
+  async function runTimedKeysCase(stepOffsets) {
+    const timedHarness = createMockHerdrHarness({ osName: "windows" });
+    const origNowDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    let fakeNow = 0;
+    let sleepMarked = false;
+    const wrappedExec = async (bin, rawArgs, opts) => {
+      const args = rawArgs[0] === "--machine" ? rawArgs.slice(2) : rawArgs;
+      if (args[0] === "pane") {
+        const sub = args[1];
+        const matchFlagIdx = args.indexOf("--match");
+        const matchVal = matchFlagIdx >= 0 ? args[matchFlagIdx + 1] : "";
+        if (sub === "wait-output" && matchVal.startsWith("P55SLP_")) {
+          fakeNow += stepOffsets.toSleepMarkerMs;
+          sleepMarked = true;
+        } else if (sub === "send-keys" && args[3] === "ctrl+c" && sleepMarked) {
+          fakeNow += stepOffsets.ctrlCMs;
+        } else if (sub === "run" && String(args[3] ?? "").includes("P55INT_")) {
+          fakeNow += stepOffsets.afterRunMs;
+        } else if (sub === "wait-output" && matchVal.startsWith("P55INT_")) {
+          fakeNow += stepOffsets.waitAfterMs;
+        }
+      }
+      return timedHarness.execFile(bin, rawArgs, opts);
+    };
+    Object.defineProperty(performance, "now", { configurable: true, value: () => fakeNow });
+    try {
+      return await probeHost(targets[3], {
+        execFile: wrappedExec,
+        socketProbe: timedHarness.socketProbe,
+        runSuffix: stepOffsets.suffix,
+        settleMs: 0,
+        secrets,
+      });
+    } finally {
+      if (origNowDesc) Object.defineProperty(performance, "now", origNowDesc);
+      else delete performance.now;
+    }
+  }
+  const naturalSleepReport = await runTimedKeysCase({
+    suffix: "t16",
+    toSleepMarkerMs: 10000,
+    ctrlCMs: 5500,
+    afterRunMs: 5500,
+    waitAfterMs: 9000,
+  });
+  const winFastInterruptReport = await runTimedKeysCase({
+    suffix: "t17",
+    toSleepMarkerMs: 4000,
+    ctrlCMs: 2000,
+    afterRunMs: 2000,
+    waitAfterMs: 2500,
+  });
+  assert(
+    "keys rejects natural 30s sleep completion and accepts ~6.5s Windows interrupt",
+    naturalSleepReport.operations.keys.status === "error" &&
+      naturalSleepReport.operations.keys.details.interruptOk === false &&
+      naturalSleepReport.operations.keys.details.sleepTotalElapsedMs === 30000 &&
+      winFastInterruptReport.operations.keys.status === "works" &&
+      winFastInterruptReport.operations.keys.details.interruptOk === true &&
+      winFastInterruptReport.operations.keys.details.interruptElapsedMs === 6500 &&
+      winFastInterruptReport.operations.keys.details.sleepTotalElapsedMs === 10500,
+    JSON.stringify({
+      natural: naturalSleepReport.operations.keys.details,
+      winFast: winFastInterruptReport.operations.keys.details,
+    }),
+  );
+
+  const sshMetaTmpDir = mkdtempSync(join(tmpdir(), "probe-55-sshmeta-test-"));
+  try {
+    const metaDir = join(sshMetaTmpDir, "ssh-metadata");
+    mkdirSync(metaDir, { recursive: true });
+    const epPath = join(sshMetaTmpDir, "endpoints.json");
+    writeFileSync(
+      epPath,
+      JSON.stringify({
+        version: 1,
+        ssh: [
+          { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", label: "probe-55-win-iso", session: "probe-55-iso", enabled: true },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(metaDir, "00000000000000000000000000000001.json"),
+      JSON.stringify({ version: 1, session: "default" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(metaDir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"),
+      JSON.stringify({ version: 1, session: "probe-55-iso" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(metaDir, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"),
+      JSON.stringify({ version: 1, session: "probe-55-stale" }),
+      "utf8",
+    );
+    const metaLeakHarness = createMockHerdrHarness({ osName: "macos" });
+    const metaLeakReport = await probeHost(targets[0], {
+      execFile: metaLeakHarness.execFile,
+      socketProbe: metaLeakHarness.socketProbe,
+      sshMetadataDir: metaDir,
+      endpointsPath: epPath,
+      runSuffix: "t18",
+      settleMs: 0,
+      secrets,
+    });
+    const activeOnlyMetaDir = join(sshMetaTmpDir, "ssh-metadata-active");
+    mkdirSync(activeOnlyMetaDir, { recursive: true });
+    writeFileSync(
+      join(activeOnlyMetaDir, "00000000000000000000000000000001.json"),
+      JSON.stringify({ version: 1, session: "default" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(activeOnlyMetaDir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"),
+      JSON.stringify({ version: 1, session: "probe-55-iso" }),
+      "utf8",
+    );
+    const activeIsoHarness = createMockHerdrHarness({ osName: "windows" });
+    const activeIsoReport = await probeHost(
+      { ...targets[3], machine: "probe-55-win-iso", machineOverridden: true },
+      {
+        execFile: activeIsoHarness.execFile,
+        socketProbe: activeIsoHarness.socketProbe,
+        sshMetadataDir: activeOnlyMetaDir,
+        endpointsPath: epPath,
+        runSuffix: "t19",
+        settleMs: 0,
+        secrets,
+      },
+    );
+    assert(
+      "cleanup reports leftover probe-55-* ssh-metadata files while ignoring active overridden profile",
+      metaLeakReport.cleanup.ok === false &&
+        metaLeakReport.cleanup.leaked.sshMetadataFiles.length === 2 &&
+        activeIsoReport.cleanup.ok === true &&
+        activeIsoReport.cleanup.leaked.sshMetadataFiles.length === 0,
+      JSON.stringify({
+        ctrlLeak: metaLeakReport.cleanup.leaked.sshMetadataFiles,
+        activeIsoLeak: activeIsoReport.cleanup.leaked.sshMetadataFiles,
+      }),
+    );
+  } finally {
+    rmSync(sshMetaTmpDir, { recursive: true, force: true });
+  }
+
+  const failRestoreHarness = createMockHerdrHarness({ osName: "macos", failRestoreFocus: true });
+  const failRestoreReport = await probeHost(targets[0], {
+    execFile: failRestoreHarness.execFile,
+    socketProbe: failRestoreHarness.socketProbe,
+    runSuffix: "t20",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "focus reports priorFocusRestored=false when restore calls fail",
+    failRestoreReport.operations.focus.details.priorFocusRestored === false &&
+      !failRestoreReport.operations.focus.summary.includes("prior focus restored"),
+    JSON.stringify(failRestoreReport.operations.focus),
+  );
+
+  const edgeYaml = [
+    "hosts:",
+    "  win-dq:",
+    "    os: windows",
+    '    projects: "C:\\Users\\dev\\code"',
+    "    herdr: win",
+    "  num-padded:",
+    "    os: linux",
+    "    herdr: 00042",
+    "  num-zero:",
+    "    os: macos",
+    "    herdr: 0",
+  ].join("\n");
+  const edgeTargets = parseHostsConfig(edgeYaml, "darwin");
+  assert(
+    "parseHostsConfig preserves double-quoted Windows single backslashes and numeric labels 00042 and 0",
+    edgeTargets.length === 4 &&
+      edgeTargets[1].projects === "C:\\Users\\dev\\code" &&
+      edgeTargets[2].machine === "00042" &&
+      edgeTargets[3].machine === "0",
+    JSON.stringify(edgeTargets),
+  );
+
+  const emptyGuardedWinHarness = createMockHerdrHarness({ osName: "windows", emptySession: true });
+  const emptyGuardedWinReport = await probeHost(targets[3], {
+    execFile: emptyGuardedWinHarness.execFile,
+    socketProbe: emptyGuardedWinHarness.socketProbe,
+    requireIsolatedIfActive: true,
+    runSuffix: "t21",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "Windows default guard skips mutating ops even when default session has zero workspaces",
+    emptyGuardedWinReport.operations.available.status === "works" &&
+      emptyGuardedWinReport.operations.open.status === "skipped" &&
+      emptyGuardedWinHarness.workspaces.size === 0 &&
+      emptyGuardedWinReport.cleanup.ok === true,
+    JSON.stringify({
+      open: emptyGuardedWinReport.operations.open,
+      wsCount: emptyGuardedWinHarness.workspaces.size,
     }),
   );
 

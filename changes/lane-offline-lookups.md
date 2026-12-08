@@ -1,0 +1,1 @@
+Lane lookups report the unreachable host when a qualified handle would otherwise select a branch or when two projects share a handle or branch. Directory selectors use the controller checkout name when available. A transient Git error on a symlinked worktree preserves its pointer.

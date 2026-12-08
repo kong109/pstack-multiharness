@@ -21,13 +21,13 @@ Workrex is a separate Rust binary with its own releases. Every change needs a re
 | 5 | Delivery | Issues in waves. Each pull request gets an independent review. No merge waits on the owner. The overseer checks each wave on real machines before the next wave starts. |
 | 6 | Servers | tuios and herdr servers are installed on every **Host**, at one release each. |
 | 7 | Driver choice | A lane opens in the multiplexer the **Coordinator** sits in. `--mux` overrides. If that multiplexer has no server on the target host, the command refuses and lists the ones that do. |
-| 8 | Windows | Native Windows is a v1 host, tested through all three drivers. |
-| 9 | Lane skills | The `tackle`, `coordinator`, and `remote-lanes` skills move into this repo. They name no machine and no account. |
+| 8 | Windows | Native Windows is a v1 host, tested through all three drivers. A driver that cannot work there is reported with the reason, never skipped quietly. |
+| 9 | Lane skills | The `tackle`, `coordinator`, and `remote-lanes` skills move into this repo. They name no machine and no account. The `lane` skill replaces the `workrex` skill. Copies of these skills outside the repo are removed at the switch. |
 | 10 | Scope | 21 commands carry over. pstack's own setup and update cover 5. The sidebar, dashboard, and sandbox are not rebuilt. |
 | 11 | Install | A launcher on `PATH` runs the copy inside the newest pstack install on the machine. The tool has no release of its own. |
-| 12 | Old config | `lane migrate` converts Workrex config and adopts local worktrees, once per machine. |
-| 13 | Bar for the switch | A parity run against Workrex on every host, then one real overnight run through the new tool. |
-| 14 | Stale worktrees | `lane worktrees` lists them across hosts. Merged-and-clean ones are removed without confirmation. |
+| 12 | Old config | `lane migrate` runs once per machine. It converts the user config and each project's `.workrex.yaml`, renames the `WORKREX_*` variables that hooks use, and adopts local worktrees. It refuses a lane that is mid-run and lists it instead. |
+| 13 | Bar for the switch | A parity run against Workrex on every host, then one real overnight run through the new tool. The owner gets one message with the evidence. |
+| 14 | Stale worktrees | `lane worktrees` lists them across hosts and removes nothing. `lane worktrees --prune` and the end-of-run pass remove merged-and-clean ones without confirmation. |
 | 15 | Clean-up trigger | The lane skills end every run with a clean-up pass. No background job is installed. |
 
 ## Commands
@@ -38,7 +38,7 @@ Carried over, with the same flags and exit codes:
 - Agents: `status`, `send`, `capture`, `wait`, `run`, `reap-agents`
 - Setup: `init`, `config`, `remote`, `completions`
 
-New: `worktrees` (the cross-host report and clean-up pass) and `migrate`.
+New: `worktrees` (the cross-host report; `--prune` runs the clean-up pass) and `migrate`.
 
 Not carried over: `dashboard`, `sidebar`, `sandbox`. Covered by pstack: `setup`, `update`, `docs`, `changelog`, `claude`.
 
@@ -108,6 +108,7 @@ interface LaneDriver {
   /** Calls onChange on every status change. A driver with an event stream subscribes; one without polls. */
   watch(session: string, onChange: (state: DriverState) => void, signal: AbortSignal): Promise<void>;
   alive(session: string): Promise<boolean>;
+  rename(session: string, name: string): Promise<void>;
   close(session: string): Promise<void>;
 }
 ```
@@ -118,7 +119,8 @@ Rules that follow from the shapes:
 - A brief reaches a host through `driver.put`, as a file. It is never a command-line argument.
 - No command builds a shell string. Windows paths and PowerShell make that unsafe.
 - Lane state lives with the lane. There is no global registry to lock or to drift.
-- `status.mjs` maps `DriverState` to a lane status in one place. `idle` after `working` counts as `done`, because some agents never report `done`.
+- A session reference is opaque to callers and carries its host. That is why the methods after `open` take no host.
+- `status.mjs` maps `DriverState` to a lane status in one place: `working` is `working`, `blocked` is `waiting`, and `done` is `done`. `idle` after `working` counts as `done`, because some agents never report `done`. `working` with no change past the stall threshold is `stalled`. A missing or `unknown` state is the unknown-status error (`send` exit 8). `docs/lanes/parity.md` settles `error` and `idle` before any work from what Workrex does.
 
 ## Layout
 
@@ -149,7 +151,7 @@ docs/lanes/                     this plan, parity.md, drivers.md
 - This repo is public. Issues, pull requests, commits, docs, tests, and fixtures name no machine, no account, no home directory, and no private project. Write "the Linux host" or "the Windows host". Real names live only in the local hosts table.
 - Test behavior a caller can observe: exit code, output, and what is on disk. Fake the driver, not the command.
 - A unit that needs a real host uses one host at a time and removes every session, worktree, and branch it created there.
-- Until the switch in wave 7, nothing existing calls `lane`. Workrex stays installed and keeps running the lanes that build this.
+- Until the switch in wave 7, no existing caller moves to `lane`. The skills that wave 5 adds to this repo call `lane`; the copies outside the repo keep calling Workrex. Workrex stays installed and keeps running the lanes that build this.
 
 ## Waves
 
@@ -159,9 +161,9 @@ Each wave ends in a check that the overseer runs on real hosts. The next wave's 
 2. **Core on Rex, local.** Command table, config, hosts table, and launcher. The driver contract, a conformance suite, and the Rex driver. Lane records. Then the worktree commands and the agent commands.
 3. **Other hosts on Rex.** Lanes on another host with GitHub as the only code path. Native Windows. `remote`, `config`, and `completions`.
 4. **tuios and herdr.** Both drivers pass the conformance suite on every host. Driver choice and `--mux`. `pane-agent.mjs` moves onto the drivers. **Gate 1** closes this wave: the parity run passes on every host.
-5. **Lane skills.** `tackle`, `coordinator`, and `remote-lanes` arrive in this repo, call `lane`, read hosts from config, and end each run with the clean-up pass.
-6. **Overnight run.** **Gate 2.** A real unattended run on other hosts, through the new tool, builds `lane worktrees` and `lane migrate`.
-7. **Switch.** Every caller in this repo and every pinned test moves from `workrex` to `lane`. `lane migrate` runs on each host. A search of each host for the old name comes back empty. The migrate command is then deleted.
+5. **Lane skills and the worktree report.** `lane worktrees` and its `--prune` pass. `tackle`, `coordinator`, and `remote-lanes` arrive in this repo, call `lane`, read hosts from config, and end each run with the clean-up pass.
+6. **Overnight run.** **Gate 2.** A real unattended run on other hosts, through the new tool, builds `lane migrate` and fixes the differences that gate 1 listed.
+7. **Switch.** Every caller in this repo and every pinned test moves from `workrex` to `lane`. `lane migrate` runs on each host. Copies of the lane skills outside the repo are removed. A search of each host for the old name comes back empty. The migrate command is then deleted, and the owner gets one message with the evidence from both gates.
 
 ## Gates
 
@@ -172,7 +174,9 @@ Callers switch only after both gates pass.
 
 ## Clean-up pass
 
-The pass removes a worktree only when all of these hold:
+`lane worktrees --prune` runs the pass on demand over every worktree of each project on each host it can reach. The pass that the lane skills run at the end of a run is narrower: it covers every worktree that has a Lane record, from any run, and leaves worktrees that something else created to the on-demand command.
+
+Either way, the pass removes a worktree only when all of these hold:
 
 - its branch is merged into the default branch, or its pull request is merged at that same commit;
 - it has no modified and no untracked files;
@@ -180,7 +184,7 @@ The pass removes a worktree only when all of these hold:
 - its last commit is at least one day old (a config value);
 - it is not marked to keep.
 
-It uses `git worktree remove` without `--force` and `git branch -d`, so git refuses anything the checks missed. It logs each removal with the branch and commit. It takes a lock per host, skips a host it cannot reach, and never treats an unreachable host's worktrees as gone.
+It uses `git worktree remove` without `--force`, so git refuses a tree the checks missed. It deletes the branch with `git branch -d`. A squash merge leaves the branch outside the default branch's history, so `-d` refuses it; in that case alone, after confirming the pull request is merged at the branch's head commit, it uses `git branch -D`. It logs each removal with the branch and commit. It takes a lock per host, skips a host it cannot reach, and never treats an unreachable host's worktrees as gone.
 
 ## Roles
 

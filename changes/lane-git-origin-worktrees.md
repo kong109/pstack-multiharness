@@ -1,0 +1,1 @@
+Remote lanes accept bases relative to published tags and reject tracking refs from other remotes. Bringing a branch home preserves ownership if origin rejects rollback. Existing clones must match the requested forge and project, including through SSH host aliases. Worktree paths retain embedded newlines and UNC share roots.

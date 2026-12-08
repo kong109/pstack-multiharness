@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -1458,6 +1458,264 @@ export const command = {
     expect(res.stdout).toMatch(/^lane \S+ \(.+\)\n$/);
     expect(res.stdout).toContain(laneEntry);
   });
+
+  test("loadCommands rejects stub commands that declare flags, positionals, or subcommands", async () => {
+    const badCases = [
+      {
+        label: "flags",
+        source: `export const command = {
+  name: "bad-stub",
+  aliases: [],
+  summary: "Invalid stub with flags.",
+  stub: true,
+  flags: [{ long: "force", summary: "Force" }],
+  positionals: [],
+  async run() { return 70; },
+};`,
+      },
+      {
+        label: "positionals",
+        source: `export const command = {
+  name: "bad-stub",
+  aliases: [],
+  summary: "Invalid stub with positionals.",
+  stub: true,
+  flags: [],
+  positionals: [{ name: "target" }],
+  async run() { return 70; },
+};`,
+      },
+      {
+        label: "subcommands",
+        source: `export const command = {
+  name: "bad-stub",
+  aliases: [],
+  summary: "Invalid stub with subcommands.",
+  stub: true,
+  flags: [],
+  positionals: [],
+  subcommands: [
+    {
+      name: "child",
+      aliases: [],
+      summary: "Child subcommand.",
+      flags: [],
+      positionals: [],
+      async run() { return 0; },
+    },
+  ],
+  async run() { return 70; },
+};`,
+      },
+    ];
+
+    for (const item of badCases) {
+      const dir = await makeTempDir(`lane-cli-bad-stub-${item.label}-`);
+      await writeFile(join(dir, "bad-stub.mjs"), item.source, "utf8");
+      try {
+        await loadCommands(dir);
+        throw new Error(`expected loadCommands to reject stub with ${item.label}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(LaneError);
+        expect(/** @type {LaneError} */ (err).kind).toBe("error");
+      }
+    }
+  });
+
+  test("stub command serves --help after arbitrary arguments while non-help invocation exits 70", async () => {
+    const dir = await makeTempDir("lane-cli-stub-help-");
+    await writeFixtureCommands(dir);
+
+    const helpAfterArgIo = captureStreams();
+    const helpAfterArgCode = await main(
+      ["stubby", "my-feature", "--help"],
+      defaultContext({ stdout: helpAfterArgIo.stdout, stderr: helpAfterArgIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(helpAfterArgCode).toBe(0);
+    expect(helpAfterArgIo.out()).toContain("Usage: lane stubby");
+    expect(helpAfterArgIo.err()).toBe("");
+
+    const shortHelpIo = captureStreams();
+    const shortHelpCode = await main(
+      ["stubby", "my-feature", "-h"],
+      defaultContext({ stdout: shortHelpIo.stdout, stderr: shortHelpIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(shortHelpCode).toBe(0);
+    expect(shortHelpIo.out()).toContain("Usage: lane stubby");
+    expect(shortHelpIo.err()).toBe("");
+
+    const stubRunIo = captureStreams();
+    const stubRunCode = await main(
+      ["stubby", "my-feature"],
+      defaultContext({ stdout: stubRunIo.stdout, stderr: stubRunIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(stubRunCode).toBe(70);
+    expect(stubRunCode).toBe(EXIT.notImplemented);
+    expect(stubRunIo.out()).toContain("not implemented");
+    expect(stubRunIo.err()).toBe("");
+
+    const afterDdHelpIo = captureStreams();
+    const afterDdHelpCode = await main(
+      ["stubby", "--", "--help"],
+      defaultContext({ stdout: afterDdHelpIo.stdout, stderr: afterDdHelpIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(afterDdHelpCode).toBe(70);
+    expect(afterDdHelpIo.out()).toContain("not implemented");
+    expect(afterDdHelpIo.err()).toBe("");
+  });
+
+  test("optionalValue flags parse inline value or bare boolean and render [=VAL] in help", async () => {
+    const forkSpec = {
+      name: "forkcmd",
+      aliases: [],
+      summary: "Fork a session.",
+      flags: [{ long: "fork", short: "F", value: "ID", optionalValue: true, summary: "Fork from session" }],
+      positionals: [{ name: "name", required: true }],
+      async run() {
+        return 0;
+      },
+    };
+
+    const withValue = parseArgs(forkSpec, ["--fork=abc", "target"]);
+    expect(withValue.flags.fork).toBe("abc");
+    expect(withValue.positionals.name).toBe("target");
+
+    const bareFlag = parseArgs(forkSpec, ["--fork", "target"]);
+    expect(bareFlag.flags.fork).toBe(true);
+    expect(bareFlag.positionals.name).toBe("target");
+
+    const shortWithValue = parseArgs(forkSpec, ["-F=xyz", "target"]);
+    expect(shortWithValue.flags.fork).toBe("xyz");
+    expect(shortWithValue.positionals.name).toBe("target");
+
+    const shortBare = parseArgs(forkSpec, ["-F", "target"]);
+    expect(shortBare.flags.fork).toBe(true);
+    expect(shortBare.positionals.name).toBe("target");
+
+    const omitted = parseArgs(forkSpec, ["target"]);
+    expect(omitted.flags.fork).toBeUndefined();
+    expect(omitted.positionals.name).toBe("target");
+
+    const dir = await makeTempDir("lane-cli-optval-");
+    await writeFile(
+      join(dir, "forkcmd.mjs"),
+      `export const command = {
+  name: "forkcmd",
+  aliases: [],
+  summary: "Fork a session.",
+  flags: [{ long: "fork", short: "F", value: "ID", optionalValue: true, summary: "Fork from session" }],
+  positionals: [{ name: "name", required: true }],
+  async run(context, args) {
+    context.stdout.write(JSON.stringify({ fork: args.flags.fork, name: args.positionals.name }) + "\\n");
+    return 0;
+  },
+};`,
+      "utf8",
+    );
+
+    const helpIo = captureStreams();
+    expect(
+      await main(["forkcmd", "--help"], defaultContext({ stdout: helpIo.stdout, stderr: helpIo.stderr }), {
+        commandsDir: dir,
+      }),
+    ).toBe(0);
+    expect(helpIo.out()).toContain("--fork[=<ID>]");
+    expect(helpIo.err()).toBe("");
+
+    const valIo = captureStreams();
+    expect(
+      await main(["forkcmd", "--fork=abc", "target"], defaultContext({ stdout: valIo.stdout, stderr: valIo.stderr }), {
+        commandsDir: dir,
+      }),
+    ).toBe(0);
+    expect(JSON.parse(valIo.out())).toEqual({ fork: "abc", name: "target" });
+
+    const bareIo = captureStreams();
+    expect(
+      await main(["forkcmd", "--fork", "target"], defaultContext({ stdout: bareIo.stdout, stderr: bareIo.stderr }), {
+        commandsDir: dir,
+      }),
+    ).toBe(0);
+    expect(JSON.parse(bareIo.out())).toEqual({ fork: true, name: "target" });
+  });
+
+  test("parseArgs and main runArgs expose afterDoubleDash with only post-separator tokens", async () => {
+    const dashSpec = {
+      name: "dashcmd",
+      aliases: [],
+      summary: "Forward trailing args.",
+      flags: [{ long: "quiet", short: "q", summary: "Quiet mode" }],
+      positionals: [
+        { name: "name", required: true },
+        { name: "rest", variadic: true },
+      ],
+      async run() {
+        return 0;
+      },
+    };
+
+    const withDd = parseArgs(dashSpec, ["-q", "alpha", "--", "--not-a-flag", "beta"]);
+    expect(withDd.flags.quiet).toBe(true);
+    expect(withDd.positionals).toEqual({ name: "alpha", rest: ["--not-a-flag", "beta"] });
+    expect(withDd._).toEqual(["alpha", "--not-a-flag", "beta"]);
+    expect(withDd.afterDoubleDash).toEqual(["--not-a-flag", "beta"]);
+
+    const withoutDd = parseArgs(dashSpec, ["-q", "alpha", "beta"]);
+    expect(withoutDd._).toEqual(["alpha", "beta"]);
+    expect(withoutDd.afterDoubleDash).toEqual([]);
+
+    const dir = await makeTempDir("lane-cli-doubledash-");
+    await writeFile(
+      join(dir, "dashcmd.mjs"),
+      `export const command = {
+  name: "dashcmd",
+  aliases: [],
+  summary: "Forward trailing args.",
+  flags: [{ long: "quiet", short: "q", summary: "Quiet mode" }],
+  positionals: [
+    { name: "name", required: true },
+    { name: "rest", variadic: true },
+  ],
+  async run(context, args) {
+    context.stdout.write(JSON.stringify({ _: args._, afterDoubleDash: args.afterDoubleDash, name: args.name }) + "\\n");
+    return 0;
+  },
+};`,
+      "utf8",
+    );
+
+    const runWithDdIo = captureStreams();
+    expect(
+      await main(
+        ["dashcmd", "-q", "alpha", "--", "--not-a-flag", "beta"],
+        defaultContext({ stdout: runWithDdIo.stdout, stderr: runWithDdIo.stderr }),
+        { commandsDir: dir },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(runWithDdIo.out())).toEqual({
+      _: ["alpha", "--not-a-flag", "beta"],
+      afterDoubleDash: ["--not-a-flag", "beta"],
+      name: "alpha",
+    });
+
+    const runWithoutDdIo = captureStreams();
+    expect(
+      await main(
+        ["dashcmd", "-q", "alpha", "beta"],
+        defaultContext({ stdout: runWithoutDdIo.stdout, stderr: runWithoutDdIo.stderr }),
+        { commandsDir: dir },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(runWithoutDdIo.out())).toEqual({
+      _: ["alpha", "beta"],
+      afterDoubleDash: [],
+      name: "alpha",
+    });
+  });
 });
 
 describe("5. Context & Io (context.mjs)", () => {
@@ -1963,6 +2221,548 @@ describe("7. Driver contract & test driver", () => {
       expect(errorMsg).toContain("open selects first agent:true pane and falls back to windows[0].panes[0]");
       expect(errorMsg).toContain("open two windows in session mode returns agent pane ref and close closes all");
       expect(errorMsg).toContain("keys delivers C-c");
+    },
+    15000,
+  );
+
+  test("conformance passes 22/22 on a contract-only driver whose status returns null for ~80ms after open", async () => {
+    const rawByProxy = new WeakMap();
+    let delayedNullHits = 0;
+
+    const summary = await conformance(
+      () => {
+        const raw = createTestDriver();
+        /** @type {Map<string, number>} */
+        const openedAt = new Map();
+        const proxy = toContractOnlyDriver(raw, {
+          async open(host, opts) {
+            const ref = await raw.open(host, opts);
+            openedAt.set(ref, Date.now());
+            return ref;
+          },
+          async status(session) {
+            const start = openedAt.get(session);
+            if (start !== undefined && Date.now() - start < 80) {
+              delayedNullHits++;
+              return null;
+            }
+            return raw.status(session);
+          },
+        });
+        rawByProxy.set(proxy, raw);
+        return proxy;
+      },
+      {
+        triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerState: async (d, ref, state) =>
+          rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+      },
+    );
+
+    expect(summary.failed).toBe(0);
+    expect(summary.passed).toBe(22);
+    expect(summary.results.length).toBe(22);
+    expect(delayedNullHits).toBeGreaterThan(0);
+  });
+
+  test("conformance passes 22/22 on a contract-only state-reporting driver whose watch polls status every 25ms", async () => {
+    const rawByProxy = new WeakMap();
+    /** @type {Array<string | null>} */
+    const observedWatchEvents = [];
+
+    const summary = await conformance(
+      () => {
+        const raw = createTestDriver();
+        const proxy = toContractOnlyDriver(raw, {
+          async watch(session, onChange, signal) {
+            if (signal?.aborted) return;
+            let lastKey = "";
+            while (!signal?.aborted) {
+              await new Promise((resolve) => {
+                const onAbort = () => {
+                  clearTimeout(timer);
+                  resolve(undefined);
+                };
+                const timer = setTimeout(() => {
+                  signal?.removeEventListener("abort", onAbort);
+                  resolve(undefined);
+                }, 25);
+                signal?.addEventListener("abort", onAbort, { once: true });
+              });
+              if (signal?.aborted) return;
+              const obs = await raw.status(session);
+              if (obs === null) {
+                observedWatchEvents.push(null);
+                onChange(null);
+                return;
+              }
+              const key = `${obs.state}|${obs.changedAt ?? ""}`;
+              if (key !== lastKey) {
+                lastKey = key;
+                observedWatchEvents.push(obs.state);
+                onChange(obs);
+              }
+            }
+          },
+        });
+        rawByProxy.set(proxy, raw);
+        return proxy;
+      },
+      {
+        triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerState: async (d, ref, state) =>
+          rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+      },
+    );
+
+    expect(summary.failed).toBe(0);
+    expect(summary.passed).toBe(22);
+    expect(summary.results.length).toBe(22);
+    const workingIdx = observedWatchEvents.indexOf("working");
+    const nullIdx = observedWatchEvents.indexOf(null);
+    expect(workingIdx).toBeGreaterThanOrEqual(0);
+    expect(nullIdx).toBeGreaterThan(workingIdx);
+  });
+
+  test(
+    "conformance catches dropAllOtherPanes driver that only creates the returned pane",
+    async () => {
+      const rawByProxy = new WeakMap();
+      let errorMsg = "";
+      try {
+        await conformance(
+          () => {
+            const raw = createTestDriver();
+            const proxy = toContractOnlyDriver(raw, {
+              async open(host, opts) {
+                let chosen = opts.windows[0].panes[0];
+                for (const win of opts.windows) {
+                  const found = win.panes.find((p) => p.agent === true);
+                  if (found) {
+                    chosen = found;
+                    break;
+                  }
+                }
+                return raw.open(host, {
+                  ...opts,
+                  windows: [{ panes: [chosen] }],
+                });
+              },
+            });
+            rawByProxy.set(proxy, raw);
+            return proxy;
+          },
+          {
+            triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerState: async (d, ref, state) =>
+              rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+          },
+        );
+        throw new Error("expected conformance to fail on dropAllOtherPanes");
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+
+      expect(errorMsg).toContain("open selects first agent:true pane and falls back to windows[0].panes[0]");
+      expect(errorMsg).toContain("open two windows in session mode returns agent pane ref and close closes all");
+    },
+    15000,
+  );
+
+  test(
+    "conformance catches dropNonAgentWindow driver that drops non-agent windows in session mode",
+    async () => {
+      const rawByProxy = new WeakMap();
+      let errorMsg = "";
+      try {
+        await conformance(
+          () => {
+            const raw = createTestDriver();
+            const proxy = toContractOnlyDriver(raw, {
+              async open(host, opts) {
+                if (opts.mode === "session" && opts.windows.length > 1) {
+                  const agentWindows = opts.windows.filter((win) => win.panes.some((p) => p.agent === true));
+                  if (agentWindows.length > 0) {
+                    return raw.open(host, { ...opts, windows: agentWindows });
+                  }
+                }
+                return raw.open(host, opts);
+              },
+            });
+            rawByProxy.set(proxy, raw);
+            return proxy;
+          },
+          {
+            triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerState: async (d, ref, state) =>
+              rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+          },
+        );
+        throw new Error("expected conformance to fail on dropNonAgentWindow");
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+
+      expect(errorMsg).toContain("open two windows in session mode returns agent pane ref and close closes all");
+      expect(errorMsg).not.toContain("open selects first agent:true pane and falls back to windows[0].panes[0]");
+    },
+    15000,
+  );
+
+  test(
+    "conformance catches lastAgentPick driver that returns the last agent:true pane instead of the first",
+    async () => {
+      const rawByProxy = new WeakMap();
+      let errorMsg = "";
+      try {
+        await conformance(
+          () => {
+            const raw = createTestDriver();
+            const proxy = toContractOnlyDriver(raw, {
+              async open(host, opts) {
+                /** @type {Array<{ w: number, p: number }>} */
+                const agentCoords = [];
+                opts.windows.forEach((win, w) => {
+                  win.panes.forEach((pane, p) => {
+                    if (pane.agent === true) agentCoords.push({ w, p });
+                  });
+                });
+                if (agentCoords.length >= 2) {
+                  const last = agentCoords[agentCoords.length - 1];
+                  const rewritten = opts.windows.map((win, w) => ({
+                    ...win,
+                    panes: win.panes.map((pane, p) => ({
+                      ...pane,
+                      agent: w === last.w && p === last.p,
+                    })),
+                  }));
+                  return raw.open(host, { ...opts, windows: rewritten });
+                }
+                return raw.open(host, opts);
+              },
+            });
+            rawByProxy.set(proxy, raw);
+            return proxy;
+          },
+          {
+            triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerState: async (d, ref, state) =>
+              rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+          },
+        );
+        throw new Error("expected conformance to fail on lastAgentPick");
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+
+      expect(errorMsg).toContain("open selects first agent:true pane and falls back to windows[0].panes[0]");
+    },
+    15000,
+  );
+
+  test(
+    "conformance catches echoOnlyNoExec driver that only echoes raw spec.run text without executing it",
+    async () => {
+      const rawByProxy = new WeakMap();
+      let errorMsg = "";
+      try {
+        await conformance(
+          () => {
+            const raw = createTestDriver();
+            /** @type {Map<string, string>} */
+            const rawRunByRef = new Map();
+            const proxy = toContractOnlyDriver(raw, {
+              async open(host, opts) {
+                let chosenRun = opts.windows[0].panes[0]?.run;
+                for (const win of opts.windows) {
+                  const found = win.panes.find((p) => p.agent === true);
+                  if (found) {
+                    chosenRun = found.run;
+                    break;
+                  }
+                }
+                const sanitized = opts.windows.map((win) => ({
+                  ...win,
+                  panes: win.panes.map((pane) =>
+                    typeof pane.run === "string" ? { ...pane, run: "__echo_only__" } : pane,
+                  ),
+                }));
+                const ref = await raw.open(host, { ...opts, windows: sanitized });
+                if (typeof chosenRun === "string") {
+                  rawRunByRef.set(ref, chosenRun);
+                }
+                return ref;
+              },
+              async capture(session, opts) {
+                const text = await raw.capture(session, opts);
+                const origRun = rawRunByRef.get(session);
+                return origRun !== undefined ? text.replace("__echo_only__", origRun) : text;
+              },
+            });
+            rawByProxy.set(proxy, raw);
+            return proxy;
+          },
+          {
+            triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerState: async (d, ref, state) =>
+              rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+          },
+        );
+        throw new Error("expected conformance to fail on echoOnlyNoExec");
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+
+      expect(errorMsg).toContain("open selects first agent:true pane and falls back to windows[0].panes[0]");
+      expect(errorMsg).toContain("open two windows in session mode returns agent pane ref and close closes all");
+    },
+    15000,
+  );
+
+  test("conformance quotes spaced nodeBin for POSIX and Windows and runs with a real spaced symlink", async () => {
+    const posixNodeBin = "/tmp/node with spaces";
+    /** @type {string[]} */
+    const posixNodeRuns = [];
+    const posixSummary = await conformance(
+      () => {
+        const raw = createTestDriver();
+        return {
+          ...raw,
+          async exec(host, argv, opts) {
+            const mapped = argv[0] === posixNodeBin ? [process.execPath, ...argv.slice(1)] : argv;
+            return raw.exec(host, mapped, opts);
+          },
+          async open(host, opts) {
+            for (const win of opts.windows) {
+              for (const pane of win.panes) {
+                if (typeof pane.run === "string" && pane.run.includes(" -e ")) {
+                  posixNodeRuns.push(pane.run);
+                }
+              }
+            }
+            return raw.open(host, opts);
+          },
+        };
+      },
+      { nodeBin: posixNodeBin },
+    );
+    expect(posixSummary.failed).toBe(0);
+    expect(posixSummary.passed).toBe(22);
+    expect(posixNodeRuns.length).toBeGreaterThan(0);
+    for (const cmd of posixNodeRuns) {
+      expect(cmd.startsWith(`"${posixNodeBin}" -e `)).toBe(true);
+    }
+
+    const winNodeBin = "C:\\Program Files\\nodejs\\node.exe";
+    /** @type {string[]} */
+    const winNodeRuns = [];
+    const winSummary = await conformance(
+      () => {
+        const raw = createTestDriver();
+        return {
+          ...raw,
+          async exec(host, argv, opts) {
+            const mapped = argv[0] === winNodeBin ? [process.execPath, ...argv.slice(1)] : argv;
+            return raw.exec(host, mapped, opts);
+          },
+          async open(host, opts) {
+            for (const win of opts.windows) {
+              for (const pane of win.panes) {
+                if (typeof pane.run === "string" && pane.run.includes(" -e ")) {
+                  winNodeRuns.push(pane.run);
+                }
+              }
+            }
+            return raw.open(host, opts);
+          },
+        };
+      },
+      { nodeBin: winNodeBin, hostOs: "windows" },
+    );
+    expect(winSummary.failed).toBe(0);
+    expect(winSummary.passed).toBe(22);
+    expect(winNodeRuns.length).toBeGreaterThan(0);
+    for (const cmd of winNodeRuns) {
+      expect(cmd.startsWith(`& "${winNodeBin}" -e `)).toBe(true);
+    }
+
+    if (process.platform !== "win32") {
+      const binDir = await makeTempDir("lane-spaced-node-");
+      const spacedLink = join(binDir, "node with spaces");
+      await symlink(process.execPath, spacedLink);
+
+      /** @type {string[]} */
+      const realExecBins = [];
+      /** @type {string[]} */
+      const realNodeRuns = [];
+      const realSummary = await conformance(
+        () => {
+          const raw = createTestDriver();
+          return {
+            ...raw,
+            async exec(host, argv, opts) {
+              realExecBins.push(argv[0]);
+              return raw.exec(host, argv, opts);
+            },
+            async open(host, opts) {
+              for (const win of opts.windows) {
+                for (const pane of win.panes) {
+                  if (typeof pane.run === "string" && pane.run.includes(" -e ")) {
+                    realNodeRuns.push(pane.run);
+                  }
+                }
+              }
+              return raw.open(host, opts);
+            },
+          };
+        },
+        { nodeBin: spacedLink },
+      );
+      expect(realSummary.failed).toBe(0);
+      expect(realSummary.passed).toBe(22);
+      expect(realExecBins.length).toBeGreaterThan(0);
+      expect(realExecBins.every((bin) => bin === spacedLink)).toBe(true);
+      expect(realNodeRuns.length).toBeGreaterThan(0);
+      expect(realNodeRuns.every((cmd) => cmd.startsWith(`"${spacedLink}" -e `))).toBe(true);
+    }
+  });
+
+  test("conformance preserves caller-owned files under options.cwd including put-nested", async () => {
+    const callerCwd = await makeTempDir("lane-conf-caller-cwd-");
+    const callerNestedDir = join(callerCwd, "put-nested");
+    const callerFile = join(callerNestedDir, "caller-file.txt");
+    const expectedContent = "caller-owned-content\n";
+
+    await mkdir(callerNestedDir, { recursive: true });
+    await writeFile(callerFile, expectedContent, "utf8");
+
+    const summary = await conformance(() => createTestDriver(), { cwd: callerCwd });
+    expect(summary.failed).toBe(0);
+    expect(summary.passed).toBe(22);
+    expect(summary.results.length).toBe(22);
+    expect(existsSync(callerFile)).toBe(true);
+    expect(await readFile(callerFile, "utf8")).toBe(expectedContent);
+    expect(existsSync(join(callerNestedDir, "put-dst.txt"))).toBe(false);
+  });
+
+  test(
+    "conformance catches prefix-matching find, close closing another window, always-true isCurrent, and reports skipped",
+    async () => {
+    const rawByProxy = new WeakMap();
+    let errorMsg = "";
+    try {
+      await conformance(
+        () => {
+          const raw = createTestDriver();
+          /** @type {Map<string, string>} */
+          const openNames = new Map();
+          /** @type {Set<string>} */
+          const topLevelRefs = new Set();
+
+          const proxy = toContractOnlyDriver(raw, {
+            async open(host, opts) {
+              const ref = await raw.open(host, opts);
+              openNames.set(ref, opts.name);
+              topLevelRefs.add(ref);
+              return ref;
+            },
+            async find(host, name) {
+              const exact = await raw.find(host, name);
+              if (exact !== null) return exact;
+              for (const [ref, fullName] of openNames) {
+                if (name.length < fullName.length && fullName.startsWith(name) && (await raw.alive(ref))) {
+                  return ref;
+                }
+              }
+              return null;
+            },
+            async close(session) {
+              const info = raw.paneInfo(session);
+              await raw.close(session);
+              openNames.delete(session);
+              if (info && !info.isSplit) {
+                topLevelRefs.delete(session);
+                for (const other of [...topLevelRefs]) {
+                  await raw.close(other);
+                  openNames.delete(other);
+                  topLevelRefs.delete(other);
+                }
+              }
+            },
+            async isCurrent() {
+              return true;
+            },
+          });
+          rawByProxy.set(proxy, raw);
+          return proxy;
+        },
+        {
+          triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+          triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+          triggerState: async (d, ref, state) =>
+            rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+        },
+      );
+      throw new Error("expected conformance to fail on broken find/close/isCurrent driver");
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    }
+
+    expect(errorMsg).toContain("find returns ref by full name and null for unknown name");
+    expect(errorMsg).toContain("alive is true while open and false after close");
+    expect(errorMsg).toContain("isCurrent returns boolean");
+
+    const withSetUnreachable = await conformance(() => createTestDriver());
+    expect(withSetUnreachable.skipped).toEqual([]);
+
+    const UNREACHABLE_REF = "contract-unreachable-skip-check";
+    const rawMap = new WeakMap();
+    const withUnreachableOpt = await conformance(
+      () => {
+        const raw = createTestDriver();
+        const proxy = toContractOnlyDriver(raw, {
+          async status(session) {
+            if (session === UNREACHABLE_REF) {
+              throw new LaneError("error", "unreachable");
+            }
+            return raw.status(session);
+          },
+        });
+        rawMap.set(proxy, raw);
+        return proxy;
+      },
+      {
+        unreachableSession: UNREACHABLE_REF,
+        triggerShellExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
+        triggerArgvExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
+        triggerState: async (d, ref, state) =>
+          rawMap.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+      },
+    );
+    expect(withUnreachableOpt.skipped).toEqual([]);
+
+    const withoutUnreachableOpt = await conformance(
+      () => {
+        const raw = createTestDriver();
+        const proxy = toContractOnlyDriver(raw);
+        rawMap.set(proxy, raw);
+        return proxy;
+      },
+      {
+        triggerShellExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
+        triggerArgvExit: async (d, ref) => rawMap.get(d).exitProgram(ref),
+        triggerState: async (d, ref, state) =>
+          rawMap.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+      },
+    );
+    expect(withoutUnreachableOpt.skipped.length).toBeGreaterThan(0);
+    expect(withoutUnreachableOpt.skipped.some((entry) => entry.includes("unreachable"))).toBe(true);
     },
     15000,
   );

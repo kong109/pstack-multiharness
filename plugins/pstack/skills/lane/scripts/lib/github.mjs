@@ -28,8 +28,11 @@ const AUTH_GH_MESSAGE =
 const MISSING_GH_RE =
   /\b(?:enoent|command not found|executable not found|not recognized as (?:an internal or external command|(?:the |a )?name of a cmdlet)|cannot find the file)\b|(?:^|[:/\s])gh:\s*(?:not found|no such file or directory)/i;
 
+const UNAMBIGUOUS_MISSING_GH_RE =
+  /\b(?:command not found|executable not found|not recognized as (?:an internal or external command|(?:the |a )?name of a cmdlet)|cannot find the file)\b|(?:^|[:/\s])gh:\s*(?:not found|no such file or directory)/i;
+
 const AUTH_GH_RE =
-  /\b(?:gh auth login|not logged into any github hosts|authentication required|bad credentials|must authenticate|no oauth token|token in .* is invalid|failed to log in|http 401)\b/i;
+  /\b(?:to get started with github cli|not logged into any github hosts|to log in, run:\s*gh auth login|authentication required|bad credentials|must authenticate|no oauth token|token in .* is invalid|failed to log in|http 401)\b/i;
 
 const PR_NOT_FOUND_RE =
   /could not resolve to a pullrequest|no pull requests? found|pull request\s+#?\d*\s*not found/i;
@@ -160,6 +163,20 @@ function parsePrList(raw) {
 
 /**
  * @param {import("./types.mjs").Io} io
+ * @returns {Promise<boolean>}
+ */
+async function ghExecutableExists(io) {
+  const probeOpts = io.os === "windows" ? {} : { cwd: "/" };
+  try {
+    const probe = await io.exec(["gh", "--version"], probeOpts);
+    return probe.code !== 127 && probe.code !== 9009 && !MISSING_GH_RE.test(probe.stderr);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @param {import("./types.mjs").Io} io
  * @param {string} cwd
  * @param {string[]} args
  * @param {{ allowNotFound?: boolean }} [opts]
@@ -179,7 +196,13 @@ async function runGh(io, cwd, args, opts = {}) {
         ? /** @type {{ code?: unknown }} */ (err).code
         : undefined;
     const message = err instanceof Error ? err.message : String(err);
-    if (errCode === "ENOENT" || MISSING_GH_RE.test(message)) {
+    if (UNAMBIGUOUS_MISSING_GH_RE.test(message)) {
+      throw new LaneError("error", MISSING_GH_MESSAGE);
+    }
+    if (errCode === "ENOENT" || /\benoent\b/i.test(message)) {
+      if (await ghExecutableExists(io)) {
+        throw new LaneError("error", `working directory does not exist: ${cwd}`);
+      }
       throw new LaneError("error", MISSING_GH_MESSAGE);
     }
     if (err instanceof LaneError) {
@@ -242,7 +265,7 @@ export function parsePrRef(value) {
     throw new LaneError("error", "pull request reference must not be empty");
   }
 
-  if (/^[0-9]+$/.test(trimmed)) {
+  if (/^\+?[0-9]+$/.test(trimmed)) {
     const number = Number(trimmed);
     if (!Number.isSafeInteger(number) || number <= 0) {
       throw new LaneError("error", `invalid pull request number "${trimmed}"`);
@@ -293,7 +316,7 @@ export function parsePrRef(value) {
       segments[1] === "." ||
       segments[1] === ".." ||
       segments[2] !== "pull" ||
-      !/^[0-9]+$/.test(segments[3])
+      !/^\+?[0-9]+$/.test(segments[3])
     ) {
       throw new LaneError(
         "error",
@@ -353,7 +376,7 @@ export async function prForBranch(io, opts) {
   const prs = parsePrList(raw);
   const match = prs.find((pr) => {
     if (pr.branch !== opts.branch) return false;
-    if (wantedOwner === null) return true;
+    if (wantedOwner === null) return !pr.fork;
     return pr.headOwner !== null && asciiLower(pr.headOwner) === wantedOwner;
   });
   return match ?? null;

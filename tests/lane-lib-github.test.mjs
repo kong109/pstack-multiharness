@@ -268,16 +268,10 @@ describe("prForBranch, prByNumber, and listPrs with fake gh on PATH", () => {
     expect(await listPrs(envList.io, { cwd: envList.cwd })).toEqual([]);
   });
 
-  test("handles fork PRs and filters prForBranch by owner case-insensitively", async () => {
-    const sameRepoPr = makeRawPr({
-      number: 30,
-      headRefName: "fix/cache",
-      isCrossRepository: false,
-      headRepositoryOwner: { login: "Alice" },
-      author: { login: "Alice" },
-    });
+  test("handles fork PRs, keeps owner-less prForBranch on same-repo PRs in newest-first order, and filters by owner case-insensitively", async () => {
     const forkPr = makeRawPr({
       number: 31,
+      state: "OPEN",
       headRefName: "fix/cache",
       isCrossRepository: true,
       headRepositoryOwner: { login: "Bob" },
@@ -285,13 +279,30 @@ describe("prForBranch, prByNumber, and listPrs with fake gh on PATH", () => {
       baseRefName: "release",
       title: "Fork cache fix",
     });
+    const sameRepoPr = makeRawPr({
+      number: 30,
+      state: "MERGED",
+      headRefName: "fix/cache",
+      mergeCommit: { oid: "3030303030303030303030303030303030303030" },
+      isCrossRepository: false,
+      headRepositoryOwner: { login: "Alice" },
+      author: { login: "Alice" },
+    });
     const otherBranchPr = makeRawPr({
       number: 32,
       headRefName: "fix/other",
       headRepositoryOwner: { login: "Carol" },
     });
 
-    const env = await createFakeGhEnv({ stdout: JSON.stringify([otherBranchPr, sameRepoPr, forkPr]) });
+    const env = await createFakeGhEnv({ stdout: JSON.stringify([otherBranchPr, forkPr, sameRepoPr]) });
+
+    const ownerlessSameRepo = await prForBranch(env.io, {
+      cwd: env.cwd,
+      branch: "fix/cache",
+    });
+    expect(ownerlessSameRepo?.number).toBe(30);
+    expect(ownerlessSameRepo?.state).toBe("merged");
+    expect(ownerlessSameRepo?.fork).toBe(false);
 
     const matchedFork = await prForBranch(env.io, {
       cwd: env.cwd,
@@ -327,11 +338,14 @@ describe("prForBranch, prByNumber, and listPrs with fake gh on PATH", () => {
     });
     expect(unmatchedOwner).toBeNull();
 
-    const defaultFirstMatch = await prForBranch(env.io, {
-      cwd: env.cwd,
-      branch: "fix/cache",
-    });
-    expect(defaultFirstMatch?.number).toBe(30);
+    const forkOnlyEnv = await createFakeGhEnv({ stdout: JSON.stringify([forkPr]) });
+    expect(
+      await prForBranch(forkOnlyEnv.io, { cwd: forkOnlyEnv.cwd, branch: "fix/cache" }),
+    ).toBeNull();
+    expect(
+      (await prForBranch(forkOnlyEnv.io, { cwd: forkOnlyEnv.cwd, branch: "fix/cache", owner: "bob" }))
+        ?.number,
+    ).toBe(31);
   });
 
   test("listPrs fetches multiple PRs in one single gh pr list invocation", async () => {
@@ -508,6 +522,15 @@ describe("missing gh and unauthenticated gh error handling", () => {
     expect(errExit1.message).toContain("gh auth login");
     expect(errExit1.message).toContain("GH_TOKEN");
 
+    const envHttp401 = await createFakeGhEnv({
+      code: 1,
+      stderr: "HTTP 401: Unauthorized\n",
+    });
+    const err401 = await expectLaneError(listPrs(envHttp401.io, { cwd: envHttp401.cwd }));
+    expect(err401.kind).toBe("error");
+    expect(err401.message).toContain("gh auth login");
+    expect(err401.message).toContain("GH_TOKEN");
+
     let decorated = [];
     try {
       decorated = await listPrs(envExit4.io, { cwd: envExit4.cwd });
@@ -519,6 +542,45 @@ describe("missing gh and unauthenticated gh error handling", () => {
       }
     }
     expect(decorated).toEqual([]);
+  });
+
+  test("reports missing working directory separately from missing gh", async () => {
+    const env = await createFakeGhEnv({ stdout: "[]" });
+    const missingCwd = join(env.cwd, "does-not-exist");
+
+    const errLocal = await expectLaneError(listPrs(env.io, { cwd: missingCwd }));
+    expect(errLocal.kind).toBe("error");
+    expect(errLocal.message).toContain("working directory does not exist");
+    expect(errLocal.message).toContain(missingCwd);
+    expect(errLocal.message).not.toContain("https://cli.github.com/");
+
+    const remoteMissingCwdIo = customIo(async (argv, opts) => {
+      if (argv[1] === "--version" && opts?.cwd === "/") {
+        return { code: 0, stdout: "gh version 2.60.0\n", stderr: "" };
+      }
+      throw new LaneError("error", 'failed to run "gh": spawn gh ENOENT');
+    });
+    const errRemote = await expectLaneError(
+      prByNumber(remoteMissingCwdIo, { cwd: "/remote/missing-dir", number: 12 }),
+    );
+    expect(errRemote.kind).toBe("error");
+    expect(errRemote.message).toContain("working directory does not exist");
+    expect(errRemote.message).toContain("/remote/missing-dir");
+    expect(errRemote.message).not.toContain("https://cli.github.com/");
+  });
+
+  test("does not misclassify non-GitHub git remote error as unauthenticated gh", async () => {
+    const envNonGh = await createFakeGhEnv({
+      code: 1,
+      stderr:
+        "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`\n",
+    });
+
+    const err = await expectLaneError(listPrs(envNonGh.io, { cwd: envNonGh.cwd }));
+    expect(err.kind).toBe("error");
+    expect(err.message).toContain("gh pr list failed:");
+    expect(err.message).toContain("known GitHub host");
+    expect(err.message).not.toContain("not authenticated");
   });
 });
 
@@ -634,10 +696,15 @@ describe("prHeadRef and parsePrRef", () => {
   test("parsePrRef accepts positive numbers, decimal strings, and GitHub HTTPS URLs", () => {
     expect(parsePrRef(42)).toEqual({ number: 42, ref: "refs/pull/42/head" });
     expect(parsePrRef("42")).toEqual({ number: 42, ref: "refs/pull/42/head" });
+    expect(parsePrRef("+124")).toEqual({ number: 124, ref: "refs/pull/124/head" });
     expect(parsePrRef(" 108 ")).toEqual({ number: 108, ref: "refs/pull/108/head" });
     expect(parsePrRef("https://github.com/alice/repo/pull/42")).toEqual({
       number: 42,
       ref: "refs/pull/42/head",
+    });
+    expect(parsePrRef("https://github.com/alice/repo/pull/+124")).toEqual({
+      number: 124,
+      ref: "refs/pull/124/head",
     });
     expect(parsePrRef("https://github.com/alice/repo/pull/42/")).toEqual({
       number: 42,
@@ -677,6 +744,9 @@ describe("prHeadRef and parsePrRef", () => {
       1.5,
       Number.NaN,
       "0",
+      "+0",
+      "+",
+      "++124",
       "-5",
       "",
       "   ",

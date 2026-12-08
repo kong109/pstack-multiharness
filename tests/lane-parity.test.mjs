@@ -42,12 +42,15 @@ import { normalizeString, normalizeValue } from "../tools/lane-parity/normalize.
 import {
   AGENT_DIR_ENV,
   ALLOWED_STUB_AGENTS,
+  BRANCH_TEMPLATE_VARIABLES,
   COMMAND_SCHEMAS,
   FILE_CONTENT_MAX_BYTES,
   FREE_TEXT_MAX_LENGTH,
   GLOBAL_REFUSED_OPTIONS,
   ParityRefusalError,
   REFUSED_COMMANDS,
+  RULE4_ALPHABETS,
+  RULE4_FORBIDDEN_CHARS,
   VALUE_CLASSES,
   assertPrintableAscii,
   assertPrintableAsciiBuffer,
@@ -493,6 +496,7 @@ describe("policy classification and case validation", () => {
       { pre_merge: [`${process.execPath} ${STUB_PATH} --print ok; id`] },
       { worktree_dir: "~/wt" },
       { worktree_dir: outsideDir },
+      { worktree_dir: join(worktreeDir, "nested") },
       { worktree_dir: "../escape" },
       { files: { copy: ["../secret"] } },
       { files: { symlink: ["/etc/passwd"] } },
@@ -515,11 +519,11 @@ describe("policy classification and case validation", () => {
     const validRes = validateProjectConfigObject(
       {
         agent: "claude",
-        worktree_dir: join(worktreeDir, "nested"),
+        worktree_dir: "nested",
         placement: "local",
         auto_update_check: false,
         files: { copy: ["README.md"], symlink: ["config/app.json"] },
-        panes: [{ command: "<agent>", focus: true }, { command: `exec ${stubCmd} --agent stub` }],
+        panes: [{ command: "<agent>", focus: true }, { command: `exec ${stubCmd} --agent stub --` }],
         layouts: { safe: { panes: [{ command: "<agent:codex>" }] } },
         post_create: ["<global>", `${stubCmd} --marker hooks/created.txt`],
         pre_remove: ["<global>"],
@@ -530,7 +534,7 @@ describe("policy classification and case validation", () => {
 
     writeFileSync(
       join(repoDir, ".workrex.yaml"),
-      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "exec ${stubCmd} --agent stub"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
+      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "exec ${stubCmd} --agent stub --"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
       "utf8",
     );
     expect(() =>
@@ -560,7 +564,7 @@ describe("policy classification and case validation", () => {
     rmSync(join(repoDir, "wt-escape-link"));
     writeFileSync(
       join(repoDir, ".workrex.yaml"),
-      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "exec ${stubCmd} --agent stub"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
+      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "exec ${stubCmd} --agent stub --"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
       "utf8",
     );
 
@@ -2772,7 +2776,6 @@ describe("round 3 fixes: B1 foreach/frontmatter, B2 forkers, B3 empty/comment co
       ["add", "lp-x-a", "--foreach", "agent:sh", "-p", "pwn"],
       ["add", "lp-x-a", "--foreach=agent:python3"],
       ["add", "lp-x-a", "--foreach", "agent:agy"],
-      ["add", "lp-x-a", "--foreach", "env:dev,prod;agent:claude,sh"],
     ]) {
       expect(classifyInvocation(argv)).toMatchObject({
         kind: "refuse",
@@ -2781,6 +2784,8 @@ describe("round 3 fixes: B1 foreach/frontmatter, B2 forkers, B3 empty/comment co
     }
 
     for (const argv of [
+      ["add", "lp-x-a", "--foreach", "env:dev,prod;agent:claude,sh"],
+      ["add", "lp-x-a", "--foreach=env:dev,prod;agent:claude,stub"],
       ["add", "lp-x-a", "--foreach=env:dev,prod; agent : /bin/sh , claude"],
       ["add", "lp-x-a", "--foreach", "agent:claude,,sh"],
       ["add", "lp-x-a", "--foreach", ";agent:gemini"],
@@ -2794,7 +2799,9 @@ describe("round 3 fixes: B1 foreach/frontmatter, B2 forkers, B3 empty/comment co
     }
 
     expect(classifyInvocation(["add", "lp-x-a", "--foreach", "agent:claude,codex"]).kind).toBe("both");
-    expect(classifyInvocation(["add", "lp-x-a", "--foreach=env:dev,prod;agent:claude,stub"]).kind).toBe("both");
+    expect(
+      classifyInvocation(["add", "lp-x-a", "--foreach=env:dev,prod", "--foreach=agent:claude,stub"]).kind,
+    ).toBe("both");
   });
 
   test("B1: refuses disallowed frontmatter foreach.agent in prompt files (validateCase and assertLaunchGuard) and inline prompts", () => {
@@ -2853,7 +2860,7 @@ describe("round 3 fixes: B1 foreach/frontmatter, B2 forkers, B3 empty/comment co
     // Static validateCase catches setup-written prompt files across -P, --prompt-file, --prompt-file=, and setup {tool}
     for (const argv of [
       ["add", "{prefix}-a", "-P", "prompt.md"],
-      ["add", "{prefix}-a", "-P./prompt.md"],
+      ["add", "{prefix}-a", "-Pprompt.md"],
       ["add", "{prefix}-a", "--prompt-file", "prompt.md"],
       ["add", "{prefix}-a", "--prompt-file=prompt.md"],
     ]) {
@@ -2982,7 +2989,7 @@ describe("round 3 fixes: B1 foreach/frontmatter, B2 forkers, B3 empty/comment co
           env,
           runCtx,
         }),
-      "disallowed-agent",
+      "unsafe-option-path",
     );
     expect(() =>
       assertLaunchGuard({
@@ -3354,7 +3361,7 @@ describe("B4: fail-closed prompt character, fence, and YAML allow-list validatio
             env,
             runCtx,
           }),
-        "disallowed-character",
+        "unsafe-option-path",
       );
     }
   });
@@ -3962,8 +3969,19 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
       writeFileSync(join(repoDir, fileName), badContent, "utf8");
       symlinkSync(fileName, join(repoDir, linkName));
 
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv: ["send", "lp-1-a", "--file", fileName],
+            cwd: repoDir,
+            env,
+            runCtx,
+          }),
+        "disallowed-character",
+      );
       for (const argv of [
-        ["send", "lp-1-a", "--file", fileName],
         ["send", "lp-1-a", `--file=${linkName}`],
         ["send", "lp-1-a", "-f", linkName],
       ]) {
@@ -3977,7 +3995,7 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
               env,
               runCtx,
             }),
-          "disallowed-character",
+          "unsafe-option-path",
         );
       }
     }
@@ -4488,6 +4506,68 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
       code: "unexpected-positional",
     });
 
+    // Verify every VALUE_CLASSES entry declares a closed Rule 4 alphabet and refuses every forbidden char + leading '-'
+    const allowedAlphabetSet = new Set(RULE4_ALPHABETS);
+    const sampleInvocationForClass = (valueClass, value) => {
+      switch (valueClass) {
+        case "name":
+          return ["add", value];
+        case "target":
+          return ["status", value];
+        case "remote-name":
+          return ["add", "--remote", value, "lp-x-a"];
+        case "agent":
+          return ["add", "--agent", value, "lp-x-a"];
+        case "foreach-matrix":
+          return ["add", "--foreach", `env:${value}`, "lp-x-a"];
+        case "branch-template":
+          return ["add", "--branch-template", value, "lp-x-a"];
+        case "pr-ref":
+          return ["add", "--pr", value];
+        case "forge":
+          return ["add", "--forge", value, "lp-x-a"];
+        case "mux-mode":
+          return ["add", "--mode", value, "lp-x-a"];
+        case "wait-status":
+          return ["wait", "--status", value, "lp-x-a"];
+        case "status-list":
+          return ["send", "--until", value, "lp-x-a", "ok"];
+        case "completion-shell":
+          return ["completions", value];
+        case "positive-int":
+          return ["add", "--count", value, "lp-x-a"];
+        case "repo-config-path":
+          return ["add", "--config", value, "lp-x-a"];
+        case "prompt-file-path":
+          return ["add", "-P", value, "lp-x-a"];
+        case "send-file-path":
+          return ["send", "-f", value, "lp-x-a"];
+        case "prompt-text":
+          return ["add", "-p", value, "lp-x-a"];
+        case "send-text":
+          return ["send", "lp-x-a", value];
+        case "session-id":
+          return ["add", `--fork=${value}`, "lp-x-a"];
+        case "stub-command":
+          return ["run", "lp-x-a", "--", "{stub}", "--print", value];
+        default:
+          return null;
+      }
+    };
+
+    for (const [className, meta] of Object.entries(VALUE_CLASSES)) {
+      expect(allowedAlphabetSet.has(meta.alphabet)).toBe(true);
+      if (className === "bool") continue;
+      for (const ch of RULE4_FORBIDDEN_CHARS) {
+        const probeVal = `a${ch}b`;
+        const argv = sampleInvocationForClass(className, probeVal);
+        expect(argv).not.toBeNull();
+        expect(classifyInvocation(argv).kind).toBe("refuse");
+      }
+      const leadingDashArgv = sampleInvocationForClass(className, "-bad");
+      expect(classifyInvocation(leadingDashArgv).kind).toBe("refuse");
+    }
+
     // Inventory generator emits rows covering all schemas and refused commands
     const inventory = generateCommandInventory();
     expect(inventory.length).toBeGreaterThan(100);
@@ -4896,18 +4976,18 @@ sys.stdout.write(json.dumps(results))
       );
     }
 
-    // Valid exec + hardened agent mode in panes, windows, layouts
+    // Valid exec + hardened agent mode with trailing -- barrier in panes, windows, layouts
     expect(() =>
       validateProjectConfigObject(
         {
           panes: [
             { command: "<agent>", focus: true },
-            { command: `exec ${stubCmd}` },
-            { command: `exec ${stubCmd} --agent stub` },
-            { command: `exec ${stubCmd} --mode agent --agent claude` },
+            { command: `exec ${stubCmd} --` },
+            { command: `exec ${stubCmd} --agent stub --` },
+            { command: `exec ${stubCmd} --mode agent --agent claude --` },
           ],
-          windows: [{ name: "w1", panes: [{ command: `exec ${stubCmd} --agent codex` }] }],
-          layouts: { safe: { panes: [{ command: `exec ${stubCmd} --agent stub` }] } },
+          windows: [{ name: "w1", panes: [{ command: `exec ${stubCmd} --agent codex --` }] }],
+          layouts: { safe: { panes: [{ command: `exec ${stubCmd} --agent stub --` }] } },
           post_create: [
             "<global>",
             `${stubCmd} --mode print --print ok`,
@@ -4919,12 +4999,12 @@ sys.stdout.write(json.dumps(results))
       ),
     ).not.toThrow();
 
-    // expandCase expands exec {stub} cleanly
+    // expandCase expands exec {stub} -- cleanly
     const expanded = expandCase(
       {
         name: "pane-expand",
         command: "add",
-        setup: [["write", ".workrex.yaml", 'panes:\n  - command: "exec {stub} --agent stub"\n']],
+        setup: [["write", ".workrex.yaml", 'panes:\n  - command: "exec {stub} --agent stub --"\n']],
         argv: ["add", "{prefix}-a"],
         compare: ["exit"],
       },
@@ -5119,5 +5199,551 @@ sys.stdout.write(json.dumps(results))
     });
     expect(exitRes.error).toBeUndefined();
     expect(exitRes.status).toBe(7);
+  });
+});
+
+describe("R3 Strike 2 fixes: R3-8..R3-10 + YAML comma and PATH notes", () => {
+  const makeGuardFixture = (prefix) => {
+    const root = makeTempDir(prefix);
+    const runDirs = {
+      config: join(root, "c"),
+      state: join(root, "s"),
+      cache: join(root, "k"),
+      claude: join(root, "cl"),
+      codex: join(root, "cx"),
+      grok: join(root, "gr"),
+      pi: join(root, "pi"),
+      tmp: join(root, "t"),
+      helperHome: join(root, "h"),
+    };
+    const repoDir = join(root, "r");
+    const worktreeDir = join(root, "w");
+    const sockDir = join(root, "sock");
+    for (const d of [...Object.values(runDirs), repoDir, worktreeDir, sockDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    buildToolConfigs({
+      xdgConfigHome: runDirs.config,
+      stubPath: STUB_PATH,
+      nodePath: process.execPath,
+      worktreeDir,
+    });
+    const rexServer = `unix://${join(sockDir, "s.sock")}`;
+    const env = buildToolEnv({
+      runDirs,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin:/bin", SHELL: "/bin/sh" },
+      rexServer,
+      rexSession: "session:run",
+      rexBlock: "block:case-1",
+    });
+    const realWorkrex = join(root, "workrex-bin");
+    writeFakeNativeBinary(realWorkrex);
+    const runCtx = {
+      runRoot: root,
+      repoDir,
+      worktreeDir,
+      ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+      rexServer,
+      socketDir: sockDir,
+      isRexServerRunning: () => true,
+      nodeRoots: [],
+      callerRexSession: "session:caller",
+      callerRexBlock: "block:caller",
+      activeRexSession: "session:run",
+      activeRexBlock: "block:case-1",
+      allowedAgents: ALLOWED_STUB_AGENTS,
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+    };
+    return { root, runDirs, repoDir, worktreeDir, sockDir, realWorkrex, env, runCtx };
+  };
+
+  test("R3-8: --branch-template refuses shell metacharacters and whitespace outside {{ ... }} with invalid-name while allowing safe templates", () => {
+    const badTemplates = [
+      "a$(touch${IFS}pwned)",
+      "a`touch${IFS}pwned`",
+      "{{base_name}}$(id>pwned)",
+      "a;id",
+      "a b",
+      "a'b",
+      'a"b',
+      "a|b",
+      "a>b",
+      "a<b",
+      "a\\b",
+      "a&b",
+      "{{ base name }}",
+      "{{  base_name  }}",
+      "{{$(id)}}",
+      "{{unknown_var}}",
+      "-leading-dash",
+      "a/../b",
+      "a//b",
+      "a.lock",
+      "a@{b}",
+      "a{foo}",
+      "{{base_name}} ",
+      " {{base_name}}",
+    ];
+
+    for (const bad of badTemplates) {
+      expect(classifyInvocation(["add", "--branch-template", bad, "{prefix}-a"])).toMatchObject({
+        kind: "refuse",
+        code: "invalid-name",
+      });
+      expectRefusal(
+        () =>
+          validateCase({
+            name: "bad-branch-tpl",
+            command: "add",
+            setup: [],
+            argv: ["add", "--branch-template", bad, "{prefix}-a"],
+            compare: ["exit"],
+          }),
+        "invalid-name",
+      );
+    }
+
+    const validTemplates = [
+      "{prefix}-{{base_name}}",
+      "feat/{{ base_name }}-{{ index }}",
+      "{{base_name}}",
+      "{prefix}/{{agent}}-{{index}}",
+      "{prefix}/{{ num }}-{{ input }}",
+      "simple-branch",
+    ];
+    expect(BRANCH_TEMPLATE_VARIABLES).toEqual(["base_name", "agent", "num", "index", "input"]);
+    for (const good of validTemplates) {
+      expect(classifyInvocation(["add", "--branch-template", good, "{prefix}-a"]).kind).toBe("both");
+      const expanded = expandCase(
+        {
+          name: "good-branch-tpl",
+          command: "add",
+          setup: [],
+          argv: ["add", "--branch-template", good, "{prefix}-a"],
+          compare: ["exit"],
+        },
+        { prefix: "lp-1", nodePath: process.execPath, stubPath: STUB_PATH },
+      );
+      expect(classifyInvocation(expanded.argv).kind).toBe("both");
+    }
+
+    // Audit spot-checks: Rule 4 refuses forbidden characters and leading '-' across all classes
+    for (const [argv, code] of [
+      [["add", "--pr", "123$(id)"], "disallowed-program-option"],
+      [["add", "--foreach", "var:a$(id)", "{prefix}-a"], "invalid-name"],
+      [["add", "--foreach", "a:1;b:2", "{prefix}-a"], "invalid-name"],
+      [["add", "--fork=s$(id)", "{prefix}-a"], "invalid-name"],
+      [["add", "--remote", "r;id", "{prefix}-a"], "invalid-name"],
+      [["add", "a`id`"], "invalid-name"],
+      [["status", "a$(id)"], "invalid-name"],
+      [["add", "-p", "--mode=agent-exitable", "{prefix}-a"], "disallowed-character"],
+      [["add", "-p", "hello $(id)", "{prefix}-a"], "disallowed-character"],
+      [["send", "{prefix}-a", "--mode=agent-exitable"], "disallowed-option"],
+      [["send", "{prefix}-a", "--", "--mode=agent-exitable"], "disallowed-character"],
+      [["send", "{prefix}-a", "hello; id"], "disallowed-character"],
+      [["add", "-P", "a$(id).md", "{prefix}-a"], "unsafe-option-path"],
+      [["add", "--config", "a;b.yaml", "{prefix}-a"], "unsafe-option-path"],
+      [["run", "{prefix}-a", "--", "{stub}", "--print", "-bad"], "disallowed-run-command"],
+      [["run", "{prefix}-a", "--", "{stub}", "--exit", "-1"], "disallowed-run-command"],
+    ]) {
+      expect(classifyInvocation(argv)).toMatchObject({ kind: "refuse", code });
+    }
+    expectRefusal(() => validateSetupStep(["commit", "-leading-dash"]), "disallowed-character");
+    expectRefusal(() => validateSetupStep(["commit", "msg; id"]), "disallowed-character");
+    expectRefusal(() => validateSetupStep(["write", "a$(id).txt", "ok"]), "disallowed-write-path");
+    expectRefusal(() => validateSetupStep(["write", "-bad.txt", "ok"]), "disallowed-write-path");
+    expect(classifyInvocation(["add", "-p", "Fix bug: step 1, step 2", "{prefix}-a"]).kind).toBe("both");
+    expect(classifyInvocation(["send", "{prefix}-a", "hello: a, b"]).kind).toBe("both");
+  });
+
+  test("R3-9: project config exec {stub} panes require trailing -- barrier and resist grok/muse prompt flag injection on real PTY", () => {
+    const stubCmd = `${process.execPath} ${STUB_PATH}`;
+    const opts = {
+      allowedAgents: ALLOWED_STUB_AGENTS,
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+    };
+    const staticOpts = { allowedAgents: ALLOWED_STUB_AGENTS };
+
+    for (const badExpanded of [
+      `exec ${stubCmd}`,
+      `exec ${stubCmd} --agent stub`,
+      `exec ${stubCmd} --mode agent --agent claude`,
+      `exec ${stubCmd} -- --extra`,
+      `exec ${stubCmd} -- --agent stub`,
+      `exec ${stubCmd} -- --`,
+      `exec ${stubCmd} --agent --`,
+    ]) {
+      expectRefusal(
+        () => validateProjectConfigObject({ panes: [{ command: badExpanded }] }, opts),
+        "disallowed-project-command",
+      );
+      expectRefusal(
+        () =>
+          validateProjectConfigObject(
+            { windows: [{ name: "w1", panes: [{ command: badExpanded }] }] },
+            opts,
+          ),
+        "disallowed-project-command",
+      );
+      expectRefusal(
+        () =>
+          validateProjectConfigObject(
+            { layouts: { dev: { panes: [{ command: badExpanded }] } } },
+            opts,
+          ),
+        "disallowed-project-command",
+      );
+    }
+
+    for (const badStatic of [
+      "exec {stub}",
+      "exec {stub} --agent claude",
+      "exec {stub} -- --extra",
+      "exec {stub} -- --",
+    ]) {
+      expectRefusal(
+        () => validateProjectConfigObject({ panes: [{ command: badStatic }] }, staticOpts),
+        "disallowed-project-command",
+      );
+    }
+
+    // Valid pane commands WITH trailing -- pass static and expanded validation
+    expect(() =>
+      validateProjectConfigObject(
+        {
+          panes: [{ command: "exec {stub} --" }, { command: "exec {stub} --agent claude --" }],
+          windows: [{ name: "w1", panes: [{ command: "exec {stub} --agent codex --" }] }],
+          layouts: { safe: { panes: [{ command: "exec {stub} --agent stub --" }] } },
+        },
+        staticOpts,
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateProjectConfigObject(
+        {
+          panes: [
+            { command: `exec ${stubCmd} --` },
+            { command: `exec ${stubCmd} --agent stub --` },
+            { command: `exec ${stubCmd} --mode agent --agent claude --` },
+          ],
+          windows: [{ name: "w1", panes: [{ command: `exec ${stubCmd} --agent codex --` }] }],
+          layouts: { safe: { panes: [{ command: `exec ${stubCmd} --agent stub --` }] } },
+        },
+        opts,
+      ),
+    ).not.toThrow();
+
+    // Hooks and run -- {stub} continue to refuse trailing --
+    expectRefusal(
+      () => validateProjectConfigObject({ post_create: [`${stubCmd} --marker m.txt --`] }, opts),
+      "disallowed-project-command",
+    );
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "{stub}", "--print", "hi", "--"])).toMatchObject({
+      kind: "refuse",
+      code: "disallowed-run-command",
+    });
+
+    // expandCase expands bare "exec {stub} --" with --mode agent -- so Bun never eats a leading --
+    const expandedBare = expandCase(
+      {
+        name: "pane-expand-bare",
+        command: "add",
+        setup: [["write", ".workrex.yaml", 'panes:\n  - command: "exec {stub} --"\n']],
+        argv: ["add", "{prefix}-a"],
+        compare: ["exit"],
+      },
+      { prefix: "lp-1", nodePath: process.execPath, stubPath: STUB_PATH },
+    );
+    const parsedBare = parseYamlStrict(expandedBare.setup[0][2], ".workrex.yaml");
+    expect(() => validateProjectConfigObject(parsedBare, opts)).not.toThrow();
+
+    // Real PTY test: both expanded "exec {stub} --" (under process.execPath) and "exec node <stub> --" stay alive under flag-like prompts
+    const dir = makeTempDir("lp-r3-9-pty-");
+    const expandedBareCmd = parsedBare.panes[0].command;
+    const nodeBareCmd = `exec node "${STUB_PATH}" --`;
+    const pyScript = `
+import json, os, pty, select, signal, subprocess, sys, time
+
+cwd, cmd1, cmd2 = sys.argv[1], sys.argv[2], sys.argv[3]
+payloads = ["--mode=agent-exitable", "--marker=injected.txt", "--exit=0", "--mode"]
+results = []
+
+for base_cmd in (cmd1, cmd2):
+    for payload in payloads:
+        prompt_path = os.path.join(cwd, "PROMPT.md")
+        with open(prompt_path, "w") as f:
+            f.write(payload)
+        cmd = f'{base_cmd} "$(cat PROMPT.md)"'
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", cmd],
+            cwd=cwd,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            start_new_session=True,
+        )
+        os.close(slave_fd)
+        def drain_until(needle, timeout_s=3.0):
+            buf = b""
+            end = time.time() + timeout_s
+            while time.time() < end:
+                r, _, _ = select.select([master_fd], [], [], max(0.02, min(0.1, end - time.time())))
+                if not r:
+                    continue
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                if needle and needle in buf:
+                    break
+            return buf.decode("utf-8", "replace")
+
+        ready = drain_until(b"stub-agent ready", 4.0)
+        after_exit = ""
+        if proc.poll() is None:
+            os.write(master_fd, b"exit\\r")
+            after_exit = drain_until(b"recv: exit", 1.5)
+        alive = proc.poll() is None
+        if alive:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+        os.close(master_fd)
+        results.append({
+            "payload": payload,
+            "ready": ready,
+            "after_exit": after_exit,
+            "alive": alive,
+            "marker_exists": os.path.exists(os.path.join(cwd, "injected.txt")),
+        })
+
+print(json.dumps(results))
+`;
+    const pyRes = spawnSync("python3", ["-c", pyScript, dir, expandedBareCmd, nodeBareCmd], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(pyRes.error).toBeUndefined();
+    expect(pyRes.status).toBe(0);
+    const results = JSON.parse(pyRes.stdout);
+    expect(results.length).toBe(8);
+    for (const r of results) {
+      expect(r.alive).toBe(true);
+      expect(r.ready).toContain("stub-agent ready");
+      expect(r.after_exit).toContain("recv: exit");
+      expect(r.marker_exists).toBe(false);
+    }
+  });
+
+  test("R3-10: nested setup writes work on macOS (/var -> /private/var), missing nested --config passes, and external/dangling/loop symlinks refuse", async () => {
+    const dir = makeTempDir("lp-r3-10-runner-");
+    const workrexBin = join(dir, "workrex");
+    writeFakeNativeBinary(workrexBin);
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "console.log('ok');\n", "utf8");
+
+    // 1. Nested setup write ("src/sub/file.txt") succeeds on macOS temp dirs (/var/folders -> /private/var/folders)
+    let seenNestedContent = null;
+    const writeRes = await runParity({
+      cases: [
+        {
+          name: "nested-write",
+          command: "list",
+          setup: [["write", "src/sub/file.txt", "hi\n"]],
+          argv: ["list"],
+          compare: ["exit", "files"],
+        },
+      ],
+      only: "workrex",
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: false },
+      rex: createFakeRex().adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin:/bin", SHELL: "/bin/sh" },
+      execTool: ({ cwd }) => {
+        seenNestedContent = readFileSync(join(cwd, "src", "sub", "file.txt"), "utf8");
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(writeRes.exitCode).toBe(0);
+    expect(seenNestedContent).toBe("hi\n");
+
+    // 2. Non-existent nested --config sub/missing.yaml passes assertProjectConfigsSafe on macOS
+    let reachedMissingConfigTool = false;
+    const missingCfgRes = await runParity({
+      cases: [
+        {
+          name: "missing-nested-config",
+          command: "add",
+          setup: [],
+          argv: ["add", "--config", "sub/missing.yaml", "{prefix}-a"],
+          compare: ["exit"],
+        },
+      ],
+      only: "workrex",
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: false },
+      rex: createFakeRex().adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin:/bin", SHELL: "/bin/sh" },
+      execTool: () => {
+        reachedMissingConfigTool = true;
+        return { code: 1, stdout: "", stderr: "config not found" };
+      },
+    });
+    expect(missingCfgRes.exitCode).toBe(0);
+    expect(reachedMissingConfigTool).toBe(true);
+
+    // 3. Symlink-escape / dangling-symlink / symlink-loop refusals in project-config and assertLaunchGuard
+    const { repoDir, worktreeDir, realWorkrex, env, runCtx } = makeGuardFixture("lp-r3-10-guard-");
+    const outsideDir = makeTempDir("lp-r3-10-out-");
+    const cfgBaseOpts = {
+      allowedAgents: ALLOWED_STUB_AGENTS,
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+      repoDir,
+      worktreeDir,
+    };
+
+    symlinkSync(outsideDir, join(repoDir, "extdir"));
+    symlinkSync(join(outsideDir, "nonexistent"), join(repoDir, "dangling"));
+    symlinkSync("loopB", join(repoDir, "loopA"));
+    symlinkSync("loopA", join(repoDir, "loopB"));
+    const outsideSub = join(outsideDir, "sub");
+    mkdirSync(outsideSub, { recursive: true });
+    symlinkSync(outsideSub, join(repoDir, "extsub"));
+    writeFileSync(join(repoDir, "real-inside.md"), "ok\n", "utf8");
+    symlinkSync("real-inside.md", join(repoDir, "inside-link.md"));
+
+    // assertProjectConfigsSafe refuses external-symlink nested --config, dangling --config, loop --config, and inside symlink
+    expectRefusal(
+      () => assertProjectConfigsSafe({ ...cfgBaseOpts, configPaths: ["extdir/missingdir/cfg.yaml"] }),
+      "unsafe-project-config",
+    );
+    expectRefusal(
+      () => assertProjectConfigsSafe({ ...cfgBaseOpts, configPaths: ["dangling/sub/cfg.yaml"] }),
+      "unsafe-project-config",
+    );
+    expectRefusal(
+      () => assertProjectConfigsSafe({ ...cfgBaseOpts, configPaths: ["loopA/cfg.yaml"] }),
+      "unsafe-project-config",
+    );
+    expectRefusal(
+      () => assertProjectConfigsSafe({ ...cfgBaseOpts, configPaths: ["inside-link.md"] }),
+      "unsafe-project-config",
+    );
+
+    // assertProjectConfigsSafe refuses worktree_dir pointing through dangling symlink or loop
+    writeFileSync(join(repoDir, ".workrex.yaml"), "worktree_dir: dangling/sub\n", "utf8");
+    expectRefusal(() => assertProjectConfigsSafe(cfgBaseOpts), "unsafe-project-path");
+    writeFileSync(join(repoDir, ".workrex.yaml"), "worktree_dir: loopA/sub\n", "utf8");
+    expectRefusal(() => assertProjectConfigsSafe(cfgBaseOpts), "unsafe-project-path");
+    rmSync(join(repoDir, ".workrex.yaml"));
+
+    // assertLaunchGuard refuses ANY symlink below repoDir (dangling, loop, external, inside) and .. / . / empty segments
+    for (const argv of [
+      ["add", "lp-1-a", "-P", "dangling/prompt.md"],
+      ["add", "lp-1-a", "--config", "dangling/cfg.yaml"],
+      ["send", "lp-1-a", "-f", "dangling/msg.txt"],
+      ["add", "lp-1-a", "-P", "loopA/file.md"],
+      ["add", "lp-1-a", "--config", "extdir/missingdir/cfg.yaml"],
+      ["add", "lp-1-a", "-P", "extsub/../secret.md"],
+      ["add", "lp-1-a", "-P", "inside-link.md"],
+      ["add", "lp-1-a", "-P", "./real-inside.md"],
+      ["add", "lp-1-a", "-P", "sub//prompt.md"],
+    ]) {
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv,
+            cwd: repoDir,
+            env,
+            runCtx,
+          }),
+        "unsafe-option-path",
+      );
+    }
+  });
+
+  test("Note 1 (R3 S2): block plain YAML scalars allow commas while flow syntax still splits on commas", () => {
+    const stubCmd = `${process.execPath} ${STUB_PATH}`;
+    const yamlBlockPathComma = "files:\n  copy:\n    - dir/a,b.txt\n";
+    expect(parseYamlStrict(yamlBlockPathComma, ".workrex.yaml")).toEqual({
+      files: { copy: ["dir/a,b.txt"] },
+    });
+    // Under Rule 4, commas in file paths are still refused by validateProjectConfigObject
+    expectRefusal(
+      () =>
+        validateProjectConfigObject(parseYamlStrict(yamlBlockPathComma, ".workrex.yaml"), {
+          allowedAgents: ALLOWED_STUB_AGENTS,
+          nodePath: process.execPath,
+          stubPath: STUB_PATH,
+        }),
+      "unsafe-project-path",
+    );
+
+    const yamlWithFreeTextCommas = [
+      "post_create:",
+      `  - ${stubCmd} --print a,b`,
+      "status_icons:",
+      "  working: run,ok",
+    ].join("\n") + "\n";
+
+    const parsed = parseYamlStrict(yamlWithFreeTextCommas, ".workrex.yaml");
+    expect(parsed).toEqual({
+      post_create: [`${stubCmd} --print a,b`],
+      status_icons: { working: "run,ok" },
+    });
+    expect(() =>
+      validateProjectConfigObject(parsed, {
+        allowedAgents: ALLOWED_STUB_AGENTS,
+        nodePath: process.execPath,
+        stubPath: STUB_PATH,
+      }),
+    ).not.toThrow();
+
+    // Flow sequences and mappings still split on commas cleanly
+    expect(
+      parseYamlStrict("files: { copy: [a.txt, b.txt] }\n", ".workrex.yaml"),
+    ).toEqual({ files: { copy: ["a.txt", "b.txt"] } });
+  });
+
+  test("Note 2 (R3 S2): scrubPath drops and assertLaunchGuard refuses empty or relative PATH segments", () => {
+    const cleanDir = makeTempDir("lp-path-clean-");
+    expect(scrubPath(`.:bin:./tools::${cleanDir}:`)).toBe(cleanDir);
+
+    const { repoDir, realWorkrex, env, runCtx } = makeGuardFixture("lp-r3-path-note-");
+    for (const badPath of [
+      "",
+      ":/usr/bin",
+      "/usr/bin:",
+      "/usr/bin::/bin",
+      ".:/usr/bin",
+      "bin:/usr/bin",
+      "/usr/bin:./local",
+    ]) {
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv: ["list"],
+            cwd: repoDir,
+            env: { ...env, PATH: badPath },
+            runCtx,
+          }),
+        "forbidden-path-entry",
+      );
+    }
   });
 });

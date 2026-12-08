@@ -14,9 +14,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter as PATH_DELIMITER, isAbsolute, join, resolve, sep } from "node:path";
+import { delimiter as PATH_DELIMITER, isAbsolute, join, resolve } from "node:path";
 
-import { buildRexServerEnv, buildServerGitConfig, canonicalPathWithParent } from "./env.mjs";
+import { buildRexServerEnv, buildServerGitConfig } from "./env.mjs";
+import { assertSocketInsideDir } from "./path-guard.mjs";
 import { ParityRefusalError } from "./policy.mjs";
 
 const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
@@ -73,10 +74,6 @@ function parseJsonOutput(label, stdout) {
   }
 }
 
-function isInsideOrEqual(child, parent) {
-  return child === parent || child.startsWith(`${parent}${sep}`);
-}
-
 export function assertRunOwnedSocket(server, socketDir) {
   if (typeof server !== "string" || !server.startsWith("unix://")) {
     throw new ParityRefusalError(
@@ -97,14 +94,7 @@ export function assertRunOwnedSocket(server, socketDir) {
       `Rex socket path must be absolute: "${sockPath}"`,
     );
   }
-  const canonSock = canonicalPathWithParent(sockPath);
-  const canonDir = canonicalPathWithParent(socketDir);
-  if (canonSock === canonDir || !isInsideOrEqual(canonSock, canonDir)) {
-    throw new ParityRefusalError(
-      "invalid-rex-server",
-      `Rex socket "${sockPath}" is outside run socketDir "${socketDir}"`,
-    );
-  }
+  assertSocketInsideDir(sockPath, socketDir, "invalid-rex-server");
 }
 
 export function resolveRexBinary({ rexBin, sourceEnv = {} } = {}) {
@@ -624,7 +614,12 @@ export function createRexAdapter({
 
 function canonComparePath(p) {
   if (typeof p !== "string" || p.length === 0) return "";
-  return canonicalPathWithParent(p);
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
 }
 
 export function assertPaneIsolationReport(report, expectedEnv = {}) {

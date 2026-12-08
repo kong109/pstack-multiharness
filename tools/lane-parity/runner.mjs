@@ -24,13 +24,13 @@ import {
   assertLaunchGuard,
   buildToolConfigs,
   buildToolEnv,
-  canonicalPathWithParent,
   readSourceEnv,
   resolveLaneEntry,
   resolveWorkrexBinary,
   scrubPath,
 } from "./env.mjs";
 import { normalizeValue } from "./normalize.mjs";
+import { ensureRealDir, joinCheckedCasePath } from "./path-guard.mjs";
 import {
   ALLOWED_STUB_AGENTS,
   ParityRefusalError,
@@ -190,23 +190,11 @@ function initTempGitRepo(repoDir, helperEnv, execCommand) {
 }
 
 function writeSetupFile(repoDir, relPath, content) {
-  const repoCanon = canonDir(repoDir);
-  const target = resolve(repoDir, relPath);
-  const parentCanon = canonicalPathWithParent(dirname(target));
-  if (!(parentCanon === repoCanon || parentCanon.startsWith(`${repoCanon}${sep}`))) {
-    throw new ParityRefusalError(
-      "disallowed-write-path",
-      `write path "${relPath}" resolves outside the temp repository`,
-    );
-  }
+  const target = joinCheckedCasePath(repoDir, relPath, {
+    errorCode: "disallowed-write-path",
+    allowDotConfig: true,
+  });
   mkdirSync(dirname(target), { recursive: true });
-  const realParent = canonDir(dirname(target));
-  if (!(realParent === repoCanon || realParent.startsWith(`${repoCanon}${sep}`))) {
-    throw new ParityRefusalError(
-      "disallowed-write-path",
-      `write path "${relPath}" parent escapes the temp repository via symlink`,
-    );
-  }
   try {
     const st = lstatSync(target);
     if (st.isSymbolicLink() || st.isDirectory()) {
@@ -484,7 +472,7 @@ export async function runParity(options = {}) {
   const runPrefix = options.prefix ? `${options.prefix}-${rand}` : `lp-${rand}`;
 
   const needsAnyToolExecution = needsWorkrex || needsLane;
-  const runRoot = needsAnyToolExecution ? mkdtempSync(join(tmpdir(), "lp-")) : null;
+  const runRoot = needsAnyToolExecution ? realpathSync(mkdtempSync(join(tmpdir(), "lp-"))) : null;
 
   let rexAdapter = null;
   let rexServer = options.rexServer ?? null;
@@ -534,8 +522,7 @@ export async function runParity(options = {}) {
           rexServer = rexServer ?? rexServerHandle.address;
           rexSocketDir = rexServerHandle.socketDir;
         } else {
-          rexSocketDir = join(runRoot, "_sock");
-          mkdirSync(rexSocketDir, { recursive: true });
+          rexSocketDir = ensureRealDir(join(runRoot, "_sock"));
           const defaultSocketAddr = `unix://${join(rexSocketDir, "s.sock")}`;
           rexServer = rexServer ?? defaultSocketAddr;
           let fakeStopped = false;

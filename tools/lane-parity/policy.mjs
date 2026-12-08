@@ -1,4 +1,4 @@
-import { isAbsolute, posix, resolve, sep } from "node:path";
+import { isAbsolute, posix } from "node:path";
 
 export const CARRIED_COMMANDS = new Set([
   "add",
@@ -91,9 +91,53 @@ const COMPLETION_SHELLS = new Set(["bash", "zsh", "fish", "powershell", "elvish"
 const MUX_MODES = new Set(["window", "session"]);
 const WAIT_STATUSES = new Set(["working", "waiting", "done"]);
 const STUB_MODES = new Set(["agent", "print", "exit", "marker", "auto-name", "editor"]);
+export const BRANCH_TEMPLATE_VARIABLES = Object.freeze(["base_name", "agent", "num", "index", "input"]);
+export const RULE4_ALPHABETS = Object.freeze([
+  "none",
+  "name",
+  "rel-path",
+  "template",
+  "free-text",
+  "foreach",
+  "pr-ref",
+  "enum",
+  "enum-list",
+  "int",
+  "stub-command",
+]);
+export const RULE4_FORBIDDEN_CHARS = Object.freeze([
+  "$",
+  "`",
+  "(",
+  ")",
+  ";",
+  "|",
+  "&",
+  "<",
+  ">",
+  "\\",
+  '"',
+  "'",
+  "*",
+  "?",
+  "!",
+  "#",
+  "~",
+]);
 const SHELL_METACHAR_RE = /[;&|`$()<>\[\]{}\n\r"'\\*?~#!\0]/;
 const SAFE_NAME_RE = /^(?:\{prefix\}|[A-Za-z0-9])(?:[A-Za-z0-9._/-]|\{prefix\})*$/;
-const SAFE_AGENT_TOKEN_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_PATH_SEGMENT_RE = /^(?:\{prefix\}|[A-Za-z0-9])(?:[A-Za-z0-9._-]|\{prefix\})*$/;
+const BRANCH_TEMPLATE_VAR_ALT = BRANCH_TEMPLATE_VARIABLES.join("|");
+const SAFE_BRANCH_TEMPLATE_RE = new RegExp(
+  `^(?:\\{prefix\\}|\\{\\{ ?(?:${BRANCH_TEMPLATE_VAR_ALT}) ?\\}\\}|[A-Za-z0-9])(?:\\{prefix\\}|\\{\\{ ?(?:${BRANCH_TEMPLATE_VAR_ALT}) ?\\}\\}|[A-Za-z0-9._/-])*$`,
+);
+const SAFE_FREE_TEXT_RE = new RegExp(
+  `^(?:[A-Za-z0-9._/ ,:]|\\{prefix\\}|\\{\\{ ?(?:${BRANCH_TEMPLATE_VAR_ALT}) ?\\}\\})(?:[A-Za-z0-9._/ ,:-]|\\{prefix\\}|\\{\\{ ?(?:${BRANCH_TEMPLATE_VAR_ALT}) ?\\}\\})*$`,
+);
+const SAFE_FREE_TEXT_MULTILINE_RE = new RegExp(
+  `^(?:[A-Za-z0-9._/ ,:\\n]|\\{prefix\\}|\\{\\{ ?(?:${BRANCH_TEMPLATE_VAR_ALT}) ?\\}\\})(?:[A-Za-z0-9._/ ,:\\n-]|\\{prefix\\}|\\{\\{ ?(?:${BRANCH_TEMPLATE_VAR_ALT}) ?\\}\\})*$`,
+);
+const SAFE_AGENT_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/;
 const GITHUB_PR_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/pull\/\d+\/?$/;
 
@@ -156,67 +200,88 @@ export const REFUSED_COMMANDS = Object.freeze({
 
 export const VALUE_CLASSES = Object.freeze({
   bool: {
+    alphabet: "none",
     description: "boolean flag (takes no value)",
   },
   name: {
-    description: "safe branch, handle, or layout identifier starting with {prefix} or [A-Za-z0-9]",
+    alphabet: "name",
+    description: "Rule 4 name ([A-Za-z0-9._/-] + {prefix}, starting with [A-Za-z0-9] or {prefix})",
   },
   target: {
-    description: "safe lane target identifier (refuses raw block: targets)",
+    alphabet: "name",
+    description: "Rule 4 lane target identifier (refuses raw block: targets)",
   },
   "remote-name": {
-    description: "{host}, local, or safe identifier",
+    alphabet: "name",
+    description: "{host}, local, or Rule 4 safe identifier",
   },
   agent: {
+    alphabet: "enum",
     description: "configured stub agent name from ALLOWED_STUB_AGENTS",
   },
   "foreach-matrix": {
-    description: "semicolon-separated key:val1,val2 matrix with exact bytes and stub-only agent values",
+    alphabet: "foreach",
+    description: "single key:val1,val2 entry using Rule 4 names with stub-only agent values (no semicolons)",
   },
   "branch-template": {
-    description: `printable ASCII template (<= ${BRANCH_TEMPLATE_MAX_LENGTH} bytes) starting with {prefix}, {{, or [A-Za-z0-9]`,
+    alphabet: "template",
+    description: `Rule 4 branch template ([A-Za-z0-9._/-], {prefix}, and documented {{ ${BRANCH_TEMPLATE_VARIABLES.join("|")} }} placeholders, <= ${BRANCH_TEMPLATE_MAX_LENGTH} bytes)`,
   },
   "pr-ref": {
+    alphabet: "pr-ref",
     description: "numeric PR number or https://github.com/<owner>/<repo>/pull/<n> URL",
   },
   forge: {
+    alphabet: "enum",
     description: 'fixed list ["github"]',
   },
   "mux-mode": {
+    alphabet: "enum",
     description: 'fixed list ["window", "session"]',
   },
   "wait-status": {
+    alphabet: "enum",
     description: 'fixed list ["working", "waiting", "done"]',
   },
   "status-list": {
+    alphabet: "enum-list",
     description: 'comma-separated members of ["working", "waiting", "done"]',
   },
   "completion-shell": {
+    alphabet: "enum",
     description: 'fixed list ["bash", "zsh", "fish", "powershell", "elvish"]',
   },
   "positive-int": {
+    alphabet: "int",
     description: "positive base-10 safe integer",
   },
   "repo-config-path": {
-    description: "path inside temp repository (validated on symlink-resolved file)",
+    alphabet: "rel-path",
+    description: "Rule 4/5 relative path inside temp repository (no links, no .., no empty segments)",
   },
   "prompt-file-path": {
-    description: "path inside run directories (validated on symlink-resolved file under Rule 1 + frontmatter grammar)",
+    alphabet: "rel-path",
+    description: "Rule 4/5 relative path inside temp repository (validated under Rules 1, 4, 5 + strict frontmatter)",
   },
   "send-file-path": {
-    description: `path inside run directories (validated on symlink-resolved file under Rule 1, <= ${FILE_CONTENT_MAX_BYTES} bytes)`,
+    alphabet: "rel-path",
+    description: `Rule 4/5 relative path inside temp repository (validated under Rules 1, 4, 5, <= ${FILE_CONTENT_MAX_BYTES} bytes)`,
   },
   "prompt-text": {
-    description: `printable ASCII inline prompt text (<= ${FREE_TEXT_MAX_LENGTH} bytes)`,
+    alphabet: "free-text",
+    description: `Rule 4 inline prompt text ([A-Za-z0-9._/ ,:-], no leading -, <= ${FREE_TEXT_MAX_LENGTH} bytes)`,
   },
   "send-text": {
-    description: `printable ASCII message text (<= ${FREE_TEXT_MAX_LENGTH} bytes)`,
+    alphabet: "free-text",
+    description: `Rule 4 message text ([A-Za-z0-9._/ ,:-], no leading -, <= ${FREE_TEXT_MAX_LENGTH} bytes)`,
   },
   "session-id": {
-    description: "safe conversation session identifier for --fork=<id>",
+    alphabet: "name",
+    description: "Rule 4 conversation session identifier for --fork=<id>",
   },
   "stub-command": {
-    description: "trailing command after -- invoking only {stub} with closed test program flags",
+    alphabet: "stub-command",
+    description: "trailing command after -- invoking only {stub} with closed Rule 4 test program flags",
   },
 });
 
@@ -743,6 +808,12 @@ export function assertSafePromptText(content, filePath = "<prompt-file>") {
   }
 }
 
+export function isSafeFreeText(value, { allowNewline = false } = {}) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (value[0] === "-") return false;
+  return allowNewline ? SAFE_FREE_TEXT_MULTILINE_RE.test(value) : SAFE_FREE_TEXT_RE.test(value);
+}
+
 export function assertSafeSendContent(
   content,
   filePath = "<send-file>",
@@ -753,6 +824,12 @@ export function assertSafeSendContent(
     throw new ParityRefusalError(
       "text-too-long",
       `${filePath}: send content exceeds maximum length (${content.length} > ${maxLength} bytes)`,
+    );
+  }
+  if (content.length > 0 && !isSafeFreeText(content, { allowNewline })) {
+    throw new ParityRefusalError(
+      "disallowed-character",
+      `${filePath}: send content must use only Rule 4 free-text characters and must not start with "-"`,
     );
   }
 }
@@ -804,14 +881,14 @@ export function parseYamlStrict(input, filePath = "<yaml>", errorCode = "invalid
   return strictParsed;
 }
 
-export function splitPromptFrontmatter(content, filePath = "<prompt-file>") {
-  if (typeof content !== "string") return null;
+function splitPromptFrontmatterAndBody(content, filePath = "<prompt-file>") {
+  if (typeof content !== "string") return { yamlText: null, body: "" };
   assertPrintableAscii(content, filePath, { allowNewline: true, code: "disallowed-character" });
   const lines = content.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
   }
-  if (lines.length === 0) return null;
+  if (lines.length === 0) return { yamlText: null, body: content };
   if (lines[0] !== "---") {
     if (/^ +--- *$|^--- +$/.test(lines[0])) {
       throw new ParityRefusalError(
@@ -819,12 +896,15 @@ export function splitPromptFrontmatter(content, filePath = "<prompt-file>") {
         `${filePath}: padded frontmatter opening fence is refused`,
       );
     }
-    return null;
+    return { yamlText: null, body: content };
   }
   for (let i = 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (line === "---" || line === "...") {
-      return lines.slice(1, i).join("\n");
+      return {
+        yamlText: lines.slice(1, i).join("\n"),
+        body: lines.slice(i + 1).join("\n"),
+      };
     }
     if (/^ +(?:---|\.\.\.) *$|^(?:---|\.\.\.) +$/.test(line)) {
       throw new ParityRefusalError(
@@ -833,7 +913,11 @@ export function splitPromptFrontmatter(content, filePath = "<prompt-file>") {
       );
     }
   }
-  return null;
+  return { yamlText: null, body: content };
+}
+
+export function splitPromptFrontmatter(content, filePath = "<prompt-file>") {
+  return splitPromptFrontmatterAndBody(content, filePath).yamlText;
 }
 
 function stripStrictYamlLineComment(line, ctx) {
@@ -1029,7 +1113,7 @@ function parseStrictYamlFlowValue(str, startPos, depth, ctx, { inFlow = false } 
   if (ch === "'") return parseStrictYamlSingleQuoted(str, pos, ctx);
 
   let end = pos;
-  while (end < str.length && str[end] !== "," && str[end] !== "]" && str[end] !== "}") {
+  while (end < str.length && (!inFlow || (str[end] !== "," && str[end] !== "]" && str[end] !== "}"))) {
     end += 1;
   }
   const raw = str.slice(pos, end).replace(/ +$/g, "");
@@ -1517,7 +1601,13 @@ export function validatePromptFrontmatter(
   { allowedAgents = ALLOWED_STUB_AGENTS, filePath = "<prompt-file>" } = {},
 ) {
   assertSafePromptText(content, filePath);
-  const yamlText = splitPromptFrontmatter(content, filePath);
+  const { yamlText, body } = splitPromptFrontmatterAndBody(content, filePath);
+  if (body.length > 0 && !isSafeFreeText(body, { allowNewline: true })) {
+    throw new ParityRefusalError(
+      "disallowed-character",
+      `${filePath}: prompt body must use only Rule 4 free-text characters and must not start with "-"`,
+    );
+  }
   if (yamlText === null) return { foreachAgents: [] };
 
   const strictParsed = parsePromptFrontmatterStrict(yamlText, filePath);
@@ -1604,6 +1694,14 @@ export function isSafeName(value) {
   return true;
 }
 
+export function isSafeBranchTemplate(value) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (!SAFE_BRANCH_TEMPLATE_RE.test(value)) return false;
+  if (value.includes("..") || value.includes("//")) return false;
+  if (value.endsWith(".") || value.endsWith("/") || value.endsWith(".lock")) return false;
+  return true;
+}
+
 export function validateSafeName(value, label = "name") {
   if (!isSafeName(value)) {
     throw new ParityRefusalError(
@@ -1614,76 +1712,43 @@ export function validateSafeName(value, label = "name") {
 }
 
 export function validateWrittenRelPath(relPath) {
-  if (typeof relPath !== "string" || relPath.length === 0) {
-    throw new ParityRefusalError("disallowed-write-path", "write path must be a non-empty string");
-  }
-  if (relPath.includes("\0") || relPath.includes("\\")) {
+  if (!isRelativeSafePath(relPath, { allowDotConfig: true })) {
     throw new ParityRefusalError(
       "disallowed-write-path",
-      `write path "${relPath}" contains forbidden characters`,
+      `write path "${relPath ?? ""}" must be a Rule 4/5 relative path inside the temp repository`,
     );
-  }
-  if (
-    isAbsolute(relPath) ||
-    relPath.startsWith("/") ||
-    relPath.startsWith("~") ||
-    /^[A-Za-z]:/.test(relPath)
-  ) {
-    throw new ParityRefusalError(
-      "disallowed-write-path",
-      `write path "${relPath}" must be relative to the temp repository`,
-    );
-  }
-
-  const segments = relPath.split("/");
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    if (!seg || seg === "." || seg === "..") {
-      throw new ParityRefusalError(
-        "disallowed-write-path",
-        `write path "${relPath}" contains disallowed segment "${seg}"`,
-      );
-    }
-    if (seg.startsWith(".")) {
-      const isFinalProjectConfig = i === segments.length - 1 && PROJECT_CONFIG_NAMES.has(seg);
-      if (!isFinalProjectConfig) {
-        throw new ParityRefusalError(
-          "disallowed-write-path",
-          `write path "${relPath}" may not contain dot-prefixed segment "${seg}"`,
-        );
-      }
-    }
   }
 }
 
 function validateMarkerRelPath(relPath) {
-  if (typeof relPath !== "string" || relPath.length === 0) {
-    return "marker path must be a non-empty relative path";
-  }
-  if (
-    relPath.includes("\0") ||
-    relPath.includes("\\") ||
-    isAbsolute(relPath) ||
-    relPath.startsWith("/") ||
-    relPath.startsWith("~") ||
-    /^[A-Za-z]:/.test(relPath)
-  ) {
-    return `unsafe marker path "${relPath}"`;
-  }
-  for (const seg of relPath.split("/")) {
-    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
-      return `unsafe marker path segment "${seg}" in "${relPath}"`;
-    }
+  if (!isRelativeSafePath(relPath, { allowDotConfig: false })) {
+    return `unsafe marker path "${relPath ?? ""}"`;
   }
   return null;
 }
 
 export function validateTestProgramArgs(
   args,
-  { forShellString = false, agentModeOnly = false, allowNoDaemon = false } = {},
+  {
+    forShellString = false,
+    agentModeOnly = false,
+    allowNoDaemon = false,
+    requireTrailingSeparator = false,
+  } = {},
 ) {
   if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
     return { ok: false, reason: "test program arguments must be strings" };
+  }
+
+  let optionArgs = args;
+  if (requireTrailingSeparator) {
+    if (args.length === 0 || args[args.length - 1] !== "--") {
+      return {
+        ok: false,
+        reason: 'pane test program command must end with "--" end-of-options barrier',
+      };
+    }
+    optionArgs = args.slice(0, -1);
   }
 
   const checkShellSafe = (tok) => {
@@ -1693,8 +1758,11 @@ export function validateTestProgramArgs(
     return null;
   };
 
-  for (let i = 0; i < args.length; i += 1) {
-    const tok = args[i];
+  for (let i = 0; i < optionArgs.length; i += 1) {
+    const tok = optionArgs[i];
+    if (tok === "--") {
+      return { ok: false, reason: 'unexpected "--" in test program arguments' };
+    }
     if (tok === "--no-daemon" && allowNoDaemon) {
       continue;
     }
@@ -1708,7 +1776,7 @@ export function validateTestProgramArgs(
       flag = tok.slice(0, eqIdx);
       val = tok.slice(eqIdx + 1);
     } else if (tok.startsWith("--")) {
-      val = args[i + 1];
+      val = optionArgs[i + 1];
       if (val === undefined) {
         return { ok: false, reason: `test program flag "${flag}" requires a value` };
       }
@@ -1753,6 +1821,12 @@ export function validateTestProgramArgs(
             reason: `test program flag "${flag}" exceeds max length (${val.length} > ${FREE_TEXT_MAX_LENGTH} bytes)`,
           };
         }
+        if (!isSafeFreeText(val)) {
+          return {
+            ok: false,
+            reason: `test program flag "${flag}" value "${val}" must use Rule 4 free-text characters and must not start with "-"`,
+          };
+        }
         break;
       case "--exit":
         if (agentModeOnly) {
@@ -1761,8 +1835,8 @@ export function validateTestProgramArgs(
             reason: 'test program flag "--exit" is refused in hardened agent pane mode',
           };
         }
-        if (!/^-?\d+$/.test(val)) {
-          return { ok: false, reason: `invalid integer for --exit: "${val}"` };
+        if (!/^\d+$/.test(val)) {
+          return { ok: false, reason: `invalid non-negative integer for --exit: "${val}"` };
         }
         break;
       case "--marker": {
@@ -1848,50 +1922,47 @@ function validateValueClass(valueClass, val, { flag, allowedSet }) {
       }
       return null;
     case "foreach-matrix": {
-      const pairs = val.split(";");
-      if (pairs.length === 0 || pairs.some((segment) => segment.length === 0)) {
+      if (val.includes(";")) {
         return {
           kind: "refuse",
           code: "invalid-name",
-          reason: `option "${flag}" requires non-empty semicolon-separated key:val1,val2 entries`,
+          reason: `option "${flag}" must not contain ";"; pass repeated --foreach key:val1,val2 flags instead`,
         };
       }
-      for (const pair of pairs) {
-        const colonIdx = pair.indexOf(":");
-        if (colonIdx <= 0) {
-          return {
-            kind: "refuse",
-            code: "invalid-name",
-            reason: `option "${flag}" entry "${pair}" must have the form key:val1,val2`,
-          };
-        }
-        const k = pair.slice(0, colonIdx);
-        const items = pair.slice(colonIdx + 1).split(",");
-        if (items.length === 0 || items.some((item) => item.length === 0)) {
-          return {
-            kind: "refuse",
-            code: "invalid-name",
-            reason: `option "${flag}" entry "${pair}" must not contain empty values`,
-          };
-        }
-        if (k === "agent") {
-          for (const item of items) {
-            if (!allowedSet.has(item)) {
-              return {
-                kind: "refuse",
-                code: "disallowed-agent",
-                reason: `foreach agent "${item}" is not in allowed stub agents`,
-              };
-            }
+      const colonIdx = val.indexOf(":");
+      if (colonIdx <= 0) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `option "${flag}" entry "${val}" must have the form key:val1,val2`,
+        };
+      }
+      const k = val.slice(0, colonIdx);
+      const items = val.slice(colonIdx + 1).split(",");
+      if (items.length === 0 || items.some((item) => item.length === 0)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `option "${flag}" entry "${val}" must not contain empty values`,
+        };
+      }
+      if (k === "agent") {
+        for (const item of items) {
+          if (!allowedSet.has(item)) {
+            return {
+              kind: "refuse",
+              code: "disallowed-agent",
+              reason: `foreach agent "${item}" is not in allowed stub agents`,
+            };
           }
         }
-        if (!isSafeName(k) || !items.every((item) => isSafeName(item))) {
-          return {
-            kind: "refuse",
-            code: "invalid-name",
-            reason: `option "${flag}" names and values in "${pair}" must start with a letter or digit`,
-          };
-        }
+      }
+      if (!isSafeName(k) || !items.every((item) => isSafeName(item))) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `option "${flag}" names and values in "${val}" must start with a letter or digit`,
+        };
       }
       return null;
     }
@@ -1903,11 +1974,11 @@ function validateValueClass(valueClass, val, { flag, allowedSet }) {
           reason: `option "${flag}" exceeds max length (${BRANCH_TEMPLATE_MAX_LENGTH} bytes)`,
         };
       }
-      if (hasEdgeSpace(val) || !/^(?:\{prefix\}|\{\{|[A-Za-z0-9])/.test(val)) {
+      if (!isSafeBranchTemplate(val)) {
         return {
           kind: "refuse",
           code: "invalid-name",
-          reason: `option "${flag}" value "${val}" must start with a letter, digit, or template placeholder`,
+          reason: `option "${flag}" value "${val}" may contain only safe branch characters, {prefix}, and {{ <ident> }} placeholders`,
         };
       }
       return null;
@@ -1980,13 +2051,21 @@ function validateValueClass(valueClass, val, { flag, allowedSet }) {
       }
       return null;
     case "repo-config-path":
-    case "prompt-file-path":
-    case "send-file-path":
-      if (val.length === 0 || hasEdgeSpace(val) || val.startsWith("~")) {
+      if (!isRelativeSafePath(val, { allowDotConfig: true })) {
         return {
           kind: "refuse",
           code: "unsafe-option-path",
-          reason: `option "${flag}" path "${val}" leaves the run's directories`,
+          reason: `option "${flag}" path "${val}" must be a Rule 4/5 relative path inside the repository`,
+        };
+      }
+      return null;
+    case "prompt-file-path":
+    case "send-file-path":
+      if (!isRelativeSafePath(val, { allowDotConfig: false })) {
+        return {
+          kind: "refuse",
+          code: "unsafe-option-path",
+          reason: `option "${flag}" path "${val}" must be a Rule 4/5 relative path inside the repository`,
         };
       }
       return null;
@@ -1996,6 +2075,13 @@ function validateValueClass(valueClass, val, { flag, allowedSet }) {
           kind: "refuse",
           code: "text-too-long",
           reason: `option "${flag}" exceeds max length (${FREE_TEXT_MAX_LENGTH} bytes)`,
+        };
+      }
+      if (!isSafeFreeText(val)) {
+        return {
+          kind: "refuse",
+          code: "disallowed-character",
+          reason: `option "${flag}" must use only Rule 4 free-text characters and must not start with "-"`,
         };
       }
       try {
@@ -2013,6 +2099,13 @@ function validateValueClass(valueClass, val, { flag, allowedSet }) {
           kind: "refuse",
           code: "text-too-long",
           reason: `${flag} exceeds max length (${FREE_TEXT_MAX_LENGTH} bytes)`,
+        };
+      }
+      if (!isSafeFreeText(val)) {
+        return {
+          kind: "refuse",
+          code: "disallowed-character",
+          reason: `${flag} must use only Rule 4 free-text characters and must not start with "-"`,
         };
       }
       return null;
@@ -2590,6 +2683,12 @@ export function validateSetupStep(step, opts = {}) {
         'commit setup step must be ["commit", nonEmptyMessage]',
       );
     }
+    if (!isSafeFreeText(step[1])) {
+      throw new ParityRefusalError(
+        "disallowed-character",
+        `commit message "${step[1]}" must use only Rule 4 free-text characters and must not start with "-"`,
+      );
+    }
     return { kind: "commit" };
   }
 
@@ -2745,10 +2844,11 @@ export function validateCase(parityCase, opts = {}) {
   const checkStaticOptionPaths = (pathOptions) => {
     for (const opt of pathOptions ?? []) {
       const val = opt?.value;
-      if (typeof val !== "string" || !isRelativeSafePath(val)) {
+      const allowDotConfig = opt?.scope === "repo";
+      if (typeof val !== "string" || !isRelativeSafePath(val, { allowDotConfig })) {
         throw new ParityRefusalError(
           "unsafe-option-path",
-          `option "${opt?.flag ?? "path"}" path "${val ?? ""}" must be a relative path inside the repository without ".." segments`,
+          `option "${opt?.flag ?? "path"}" path "${val ?? ""}" must be a Rule 4/5 relative path inside the repository`,
         );
       }
     }
@@ -2790,17 +2890,25 @@ export function validateCase(parityCase, opts = {}) {
   return { mode, hasHost, reason: laneOnlyReason };
 }
 
-function isRelativeSafePath(value) {
+export function isRelativeSafePath(value, { allowDotConfig = false, allowDotPrefix = false } = {}) {
   if (typeof value !== "string" || value.length === 0 || hasEdgeSpace(value)) return false;
-  for (let i = 0; i < value.length; i += 1) {
-    const b = value.charCodeAt(i);
-    if (b < 0x20 || b > 0x7e) return false;
+  if (value.includes("\0") || value.includes("\\")) return false;
+  if (isAbsolute(value) || value.startsWith("/") || value.startsWith("~") || /^[A-Za-z]:/.test(value)) {
+    return false;
   }
-  if (isAbsolute(value)) return false;
-  if (value.startsWith("/") || value.startsWith("\\") || value.startsWith("~")) return false;
-  if (/^[A-Za-z]:/.test(value)) return false;
-  const segments = value.split(/[\\/]/);
-  return !segments.some((seg) => seg === "..");
+  const segments = value.split("/");
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.length === 0 || seg === "." || seg === "..") return false;
+    if (allowDotConfig && i === segments.length - 1 && PROJECT_CONFIG_NAMES.has(seg)) {
+      continue;
+    }
+    if (allowDotPrefix && /^\.[A-Za-z0-9._-]+$/.test(seg) && !seg.includes("..")) {
+      continue;
+    }
+    if (!SAFE_PATH_SEGMENT_RE.test(seg)) return false;
+  }
+  return true;
 }
 
 function isPlainObject(val) {
@@ -2837,7 +2945,15 @@ function shellQuoteIfNeeded(value) {
 
 function validateStubCommandString(
   rawCmd,
-  { nodePath, stubPath, filePath, label, requireExec = false, agentModeOnly = false },
+  {
+    nodePath,
+    stubPath,
+    filePath,
+    label,
+    requireExec = false,
+    agentModeOnly = false,
+    requireTrailingSeparator = false,
+  },
 ) {
   if (typeof rawCmd !== "string" || rawCmd.length === 0 || hasEdgeSpace(rawCmd)) {
     throw new ParityRefusalError(
@@ -2887,7 +3003,15 @@ function validateStubCommandString(
     );
   }
 
-  if (matchedRest.length === 0) return;
+  if (matchedRest.length === 0) {
+    if (requireTrailingSeparator) {
+      throw new ParityRefusalError(
+        "disallowed-project-command",
+        `${filePath}: ${label} command must end with "--" end-of-options barrier`,
+      );
+    }
+    return;
+  }
 
   if (hasEdgeSpace(matchedRest) || SHELL_METACHAR_RE.test(matchedRest)) {
     throw new ParityRefusalError(
@@ -2903,7 +3027,11 @@ function validateStubCommandString(
       `${filePath}: ${label} command contains repeated spaces`,
     );
   }
-  const check = validateTestProgramArgs(args, { forShellString: true, agentModeOnly });
+  const check = validateTestProgramArgs(args, {
+    forShellString: true,
+    agentModeOnly,
+    requireTrailingSeparator,
+  });
   if (!check.ok) {
     throw new ParityRefusalError(
       check.code ?? "disallowed-project-command",
@@ -2962,6 +3090,7 @@ function validatePaneObject(pane, { allowedSet, nodePath, stubPath, filePath, la
     label,
     requireExec: true,
     agentModeOnly: true,
+    requireTrailingSeparator: true,
   });
 }
 
@@ -3035,12 +3164,6 @@ function validateHookList(val, { nodePath, stubPath, filePath, keyName }) {
   }
 }
 
-function isInsideOrEqualPosix(child, parent) {
-  const normChild = posix.normalize(child.replace(/\\/g, "/")).replace(/\/+$/, "");
-  const normParent = posix.normalize(parent.replace(/\\/g, "/")).replace(/\/+$/, "");
-  return normChild === normParent || normChild.startsWith(`${normParent}/`);
-}
-
 export function validateProjectConfigObject(
   parsed,
   {
@@ -3095,43 +3218,11 @@ export function validateProjectConfigObject(
   if (parsed.worktree_dir !== undefined && parsed.worktree_dir !== null) {
     if (
       typeof parsed.worktree_dir !== "string" ||
-      parsed.worktree_dir.length === 0 ||
-      hasEdgeSpace(parsed.worktree_dir)
+      !isRelativeSafePath(parsed.worktree_dir, { allowDotConfig: false })
     ) {
       throw new ParityRefusalError(
         "unsafe-project-path",
-        `${filePath}: worktree_dir must be a non-empty string`,
-      );
-    }
-    const wtVal = parsed.worktree_dir;
-    if (wtVal.startsWith("~")) {
-      throw new ParityRefusalError(
-        "unsafe-project-path",
-        `${filePath}: worktree_dir "${wtVal}" leaves the run's directories`,
-      );
-    }
-    if (isAbsolute(wtVal) || wtVal.startsWith("/") || /^[A-Za-z]:/.test(wtVal)) {
-      if (!worktreeDir) {
-        throw new ParityRefusalError(
-          "unsafe-project-path",
-          `${filePath}: absolute worktree_dir "${wtVal}" is refused without a run worktreeDir`,
-        );
-      }
-      const resolvedWt = resolve(wtVal);
-      const resolvedBase = resolve(worktreeDir);
-      if (
-        !(resolvedWt === resolvedBase || resolvedWt.startsWith(`${resolvedBase}${sep}`)) &&
-        !isInsideOrEqualPosix(resolvedWt, resolvedBase)
-      ) {
-        throw new ParityRefusalError(
-          "unsafe-project-path",
-          `${filePath}: worktree_dir "${wtVal}" escapes the run's worktree directory`,
-        );
-      }
-    } else if (!isRelativeSafePath(wtVal)) {
-      throw new ParityRefusalError(
-        "unsafe-project-path",
-        `${filePath}: worktree_dir "${wtVal}" leaves the run's directories`,
+        `${filePath}: worktree_dir "${parsed.worktree_dir ?? ""}" must be a Rule 4/5 relative path inside the repository`,
       );
     }
   }
@@ -3404,7 +3495,7 @@ export function validateAgentConfigs(agents, { stubPath, nodePath }) {
       );
     }
     const dirVal = entry.args[1].slice(prefix.length);
-    if (!isRelativeSafePath(dirVal)) {
+    if (!isRelativeSafePath(dirVal, { allowDotPrefix: true })) {
       throw new ParityRefusalError(
         "unsafe-agent-dir",
         `agent "${name}" must set ${dirEnvKey} to a relative path inside the worktree`,

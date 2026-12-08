@@ -9,19 +9,20 @@ import {
   openSync,
   readFileSync,
   readSync,
-  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, delimiter as PATH_DELIMITER, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { delimiter as PATH_DELIMITER, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
+import { assertSocketInsideDir, joinCheckedCasePath } from "./path-guard.mjs";
 import {
   ALLOWED_STUB_AGENTS,
   ParityRefusalError,
   assertPrintableAsciiBuffer,
+  assertSafeSendContent,
   classifyInvocation,
   validateAgentConfigs,
   validatePromptFrontmatter,
@@ -156,19 +157,6 @@ function canonicalPath(filePath) {
     return realpathSync(abs);
   } catch {
     return abs;
-  }
-}
-
-export function canonicalPathWithParent(filePath) {
-  const abs = resolve(filePath);
-  try {
-    return realpathSync(abs);
-  } catch {
-    try {
-      return join(realpathSync(dirname(abs)), basename(abs));
-    } catch {
-      return abs;
-    }
   }
 }
 
@@ -308,7 +296,7 @@ export function scrubPath(rawPath, opts = {}) {
 
   const kept = [];
   for (const entry of rawPath.split(delimiter)) {
-    if (!entry) continue;
+    if (!entry || !isAbsolute(entry)) continue;
     const resolvedEntry = resolve(entry);
     const canonEntry = canonicalPath(entry);
 
@@ -407,44 +395,6 @@ function serializeYamlConfig({ worktreeDir, agents }) {
     }
   }
   return `${lines.join("\n")}\n`;
-}
-
-export function resolveRealOptionPath(startPath) {
-  let current = resolve(startPath);
-  for (let hop = 0; hop < 16; hop += 1) {
-    const parentCanon = canonicalPathNearestAncestor(current);
-    let st;
-    try {
-      st = lstatSync(current);
-    } catch {
-      return parentCanon;
-    }
-    if (!st.isSymbolicLink()) {
-      return canonicalPath(current);
-    }
-    const realParent = canonicalPath(dirname(current));
-    const linkTarget = readlinkSync(current);
-    current = resolve(realParent, linkTarget);
-  }
-  throw new ParityRefusalError("unsafe-option-path", `symlink loop resolving "${startPath}"`);
-}
-
-export function canonicalPathNearestAncestor(filePath) {
-  let current = resolve(filePath);
-  const tail = [];
-  while (true) {
-    try {
-      const real = realpathSync(current);
-      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) {
-        return tail.length > 0 ? join(current, ...tail.reverse()) : current;
-      }
-      tail.push(basename(current));
-      current = parent;
-    }
-  }
 }
 
 function escapeGitConfigString(value) {
@@ -883,17 +833,7 @@ export function assertLaunchGuard({
     );
   }
   const allowedSocketRoot = runCtx.socketDir ?? runCtx.runRoot;
-  const canonSocketPath = canonicalPathWithParent(socketPath);
-  const canonSocketRoot = canonicalPath(allowedSocketRoot);
-  if (
-    canonSocketPath === canonSocketRoot ||
-    !isInsideOrEqual(canonSocketPath, canonSocketRoot)
-  ) {
-    throw new ParityRefusalError(
-      "invalid-rex-server",
-      `REX_SERVER socket "${socketPath}" is outside the run's socket directory "${allowedSocketRoot}"`,
-    );
-  }
+  assertSocketInsideDir(socketPath, allowedSocketRoot, "invalid-rex-server");
 
   if (typeof runCtx.isRexServerRunning !== "function" || !runCtx.isRexServerRunning()) {
     throw new ParityRefusalError(
@@ -903,7 +843,20 @@ export function assertLaunchGuard({
   }
 
   const normalizedRoots = normalizeRoots(runCtx.nodeRoots ?? []);
-  for (const entry of (env.PATH ?? "").split(PATH_DELIMITER).filter(Boolean)) {
+  const rawEnvPath = env.PATH;
+  if (typeof rawEnvPath !== "string" || rawEnvPath.length === 0) {
+    throw new ParityRefusalError(
+      "forbidden-path-entry",
+      "PATH must be a non-empty list of absolute directories",
+    );
+  }
+  for (const entry of rawEnvPath.split(PATH_DELIMITER)) {
+    if (entry.length === 0 || !isAbsolute(entry)) {
+      throw new ParityRefusalError(
+        "forbidden-path-entry",
+        `PATH entry "${entry}" must be a non-empty absolute directory`,
+      );
+    }
     const resolvedEntry = resolve(entry);
     const canonEntry = canonicalPath(entry);
     if (isWorkrexNodePathEntry(resolvedEntry, canonEntry, normalizedRoots)) {
@@ -964,54 +917,30 @@ export function assertLaunchGuard({
     throw new ParityRefusalError("workrex-lane-only-refused", classification.reason);
   }
 
-  const repoCanon = canonicalPath(runCtx.repoDir);
-
   for (const pathOpt of classification.pathOptions ?? []) {
     const rawVal = pathOpt.value;
-    if (
-      typeof rawVal !== "string" ||
-      rawVal.length === 0 ||
-      rawVal[0] === " " ||
-      rawVal[rawVal.length - 1] === " " ||
-      rawVal.startsWith("~") ||
-      rawVal.includes("\0")
-    ) {
-      throw new ParityRefusalError(
-        "unsafe-option-path",
-        `option "${pathOpt.flag}" path "${rawVal ?? ""}" leaves the run's directories`,
-      );
-    }
-    const allowedRaw = pathOpt.scope === "repo" ? runCtx.repoDir : runCtx.runRoot;
-    const allowedCanon = pathOpt.scope === "repo" ? repoCanon : rootCanon;
-    const resolvedTarget = resolve(runCtx.repoDir, rawVal);
-    if (!isInsideOrEqual(resolvedTarget, resolve(allowedRaw))) {
-      throw new ParityRefusalError(
-        "unsafe-option-path",
-        `option "${pathOpt.flag}" path "${rawVal}" escapes allowed run directory`,
-      );
-    }
-    const realTarget = resolveRealOptionPath(resolvedTarget);
-    if (!isInsideOrEqual(realTarget, allowedCanon)) {
-      throw new ParityRefusalError(
-        "unsafe-option-path",
-        `option "${pathOpt.flag}" path "${rawVal}" resolves outside allowed run directory`,
-      );
-    }
+    const checkedTarget = joinCheckedCasePath(runCtx.repoDir, rawVal, {
+      errorCode: "unsafe-option-path",
+      allowDotConfig: pathOpt.scope === "repo",
+    });
     if (pathOpt.kind === "prompt-file" || pathOpt.kind === "send-file") {
       let isRegularFile = false;
       try {
-        isRegularFile = statSync(realTarget).isFile();
+        const st = lstatSync(checkedTarget);
+        isRegularFile = !st.isSymbolicLink() && st.isFile();
       } catch {
         isRegularFile = false;
       }
       if (isRegularFile) {
-        const rawBuf = readFileSync(realTarget);
+        const rawBuf = readFileSync(checkedTarget);
         assertPrintableAsciiBuffer(rawBuf, rawVal, { allowNewline: true });
         if (pathOpt.kind === "prompt-file") {
           validatePromptFrontmatter(rawBuf.toString("utf8"), {
             allowedAgents: runCtx.allowedAgents ?? ALLOWED_STUB_AGENTS,
             filePath: rawVal,
           });
+        } else if (pathOpt.kind === "send-file") {
+          assertSafeSendContent(rawBuf.toString("utf8"), rawVal, { allowNewline: true });
         }
       }
     }

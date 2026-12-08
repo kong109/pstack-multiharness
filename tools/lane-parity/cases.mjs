@@ -97,6 +97,10 @@ export function expandCase(parityCase, { prefix, host, nodePath, stubPath } = {}
       const relPath = expandText(step[1]);
       let content = expandText(step[2]);
       if (stubCommandString !== null) {
+        content = content.replace(
+          /exec \{stub\} --(?=$|["'\s])/g,
+          `exec ${stubCommandString} --mode agent --`,
+        );
         content = content.split("{stub}").join(stubCommandString);
       }
       return ["write", relPath, content];

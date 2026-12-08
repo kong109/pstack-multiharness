@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 
+import { joinCheckedCasePath } from "./path-guard.mjs";
 import {
   ALLOWED_STUB_AGENTS,
   PROJECT_CONFIG_NAMES,
@@ -18,60 +19,6 @@ function canonicalPath(filePath) {
   } catch {
     return abs;
   }
-}
-
-function canonicalPathWithParent(filePath) {
-  const abs = resolve(filePath);
-  try {
-    return realpathSync(abs);
-  } catch {
-    try {
-      return join(realpathSync(dirname(abs)), basename(abs));
-    } catch {
-      return abs;
-    }
-  }
-}
-
-function isInsideOrEqual(child, parent) {
-  return child === parent || child.startsWith(`${parent}${sep}`);
-}
-
-function canonicalPathNearestAncestor(filePath) {
-  let current = resolve(filePath);
-  const tail = [];
-  while (true) {
-    try {
-      const real = realpathSync(current);
-      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) {
-        return tail.length > 0 ? join(current, ...tail.reverse()) : current;
-      }
-      tail.push(basename(current));
-      current = parent;
-    }
-  }
-}
-
-function resolveRealConfigPath(startPath) {
-  let current = resolve(startPath);
-  for (let hop = 0; hop < 16; hop += 1) {
-    const parentCanon = canonicalPathNearestAncestor(current);
-    let st;
-    try {
-      st = lstatSync(current);
-    } catch {
-      return parentCanon;
-    }
-    if (!st.isSymbolicLink()) {
-      return canonicalPath(current);
-    }
-    const realParent = canonicalPath(dirname(current));
-    current = resolve(realParent, readlinkSync(current));
-  }
-  throw new ParityRefusalError("unsafe-project-path", `symlink loop resolving "${startPath}"`);
 }
 
 function inspectConfigFile(filePath, opts) {
@@ -93,21 +40,11 @@ function inspectConfigFile(filePath, opts) {
   const rawBuf = readFileSync(filePath);
   const parsed = parseYamlStrict(rawBuf, filePath);
   const res = validateProjectConfigObject(parsed, { ...opts, filePath });
-  if (typeof res.worktreeDir === "string" && res.worktreeDir.length > 0) {
-    const wtVal = res.worktreeDir;
-    const isAbs = isAbsolute(wtVal) || wtVal.startsWith("/") || /^[A-Za-z]:/.test(wtVal);
-    const baseDir = isAbs ? opts.worktreeDir : opts.repoDir;
-    if (baseDir) {
-      const targetPath = isAbs ? resolve(wtVal) : resolve(baseDir, wtVal);
-      const realTarget = resolveRealConfigPath(targetPath);
-      const baseCanon = canonicalPath(baseDir);
-      if (!isInsideOrEqual(realTarget, baseCanon)) {
-        throw new ParityRefusalError(
-          "unsafe-project-path",
-          `${filePath}: worktree_dir "${wtVal}" resolves outside allowed run directory`,
-        );
-      }
-    }
+  if (typeof res.worktreeDir === "string" && res.worktreeDir.length > 0 && opts.repoDir) {
+    joinCheckedCasePath(opts.repoDir, res.worktreeDir, {
+      errorCode: "unsafe-project-path",
+      allowDotConfig: false,
+    });
   }
   return res;
 }
@@ -179,56 +116,25 @@ export function assertProjectConfigsSafe({
   }
 
   for (const cfgPath of configPaths) {
-    if (
-      typeof cfgPath !== "string" ||
-      cfgPath.length === 0 ||
-      cfgPath[0] === " " ||
-      cfgPath[cfgPath.length - 1] === " " ||
-      cfgPath.includes("\0") ||
-      cfgPath.startsWith("~")
-    ) {
-      throw new ParityRefusalError(
-        "unsafe-project-config",
-        `--config path "${cfgPath ?? ""}" is invalid or escapes the temp repository`,
-      );
-    }
     if (!repoDir || !repoCanon) {
       throw new ParityRefusalError("unsafe-project-config", "--config requires a run repoDir");
     }
 
-    const resolvedCfg = resolve(repoDir, cfgPath);
-    const resolvedRepo = resolve(repoDir);
-    if (!isInsideOrEqual(resolvedCfg, resolvedRepo)) {
-      throw new ParityRefusalError(
-        "unsafe-project-config",
-        `--config path "${cfgPath}" escapes the temp repository`,
-      );
-    }
-    const canonCfgParent = canonicalPathWithParent(resolvedCfg);
-    if (!isInsideOrEqual(canonCfgParent, repoCanon)) {
-      throw new ParityRefusalError(
-        "unsafe-project-config",
-        `--config path "${cfgPath}" resolves outside the temp repository`,
-      );
-    }
+    const checkedCfg = joinCheckedCasePath(repoDir, cfgPath, {
+      errorCode: "unsafe-project-config",
+      allowDotConfig: true,
+    });
 
     let exists = false;
     try {
-      lstatSync(resolvedCfg);
+      lstatSync(checkedCfg);
       exists = true;
     } catch {
       exists = false;
     }
 
     if (exists) {
-      const { layouts } = inspectConfigFile(resolvedCfg, validateOpts);
-      const realCfg = canonicalPath(resolvedCfg);
-      if (!isInsideOrEqual(realCfg, repoCanon)) {
-        throw new ParityRefusalError(
-          "unsafe-project-config",
-          `--config path "${cfgPath}" escapes the temp repository via symlink`,
-        );
-      }
+      const { layouts } = inspectConfigFile(checkedCfg, validateOpts);
       for (const name of layouts) explicitConfigLayouts.add(name);
     }
   }

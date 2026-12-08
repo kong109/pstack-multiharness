@@ -144,6 +144,14 @@ No status (`null`) is not an error. `status` prints `"-"`, `wait` keeps waiting 
 | `timeoutMs` reached | Returns `{ outcome: "timeout" }` (checked after `stalled`) | Returns `{ outcome: "timeout" }` (checked after `reached` and `stalled`) | carry |
 | External `signal` aborted | Aborts internal watch signal, clears timers, returns `{ outcome: "timeout" }` | Aborts internal watch signal, clears timers, returns `{ outcome: "timeout" }` | carry |
 
+Both wait functions measure timeout and poll intervals on a monotonic clock. A positive interval or timeout below 1 ms raises `LaneError`. A zero timeout allows one read pass of at most 1 s. A read that finishes after that deadline cannot contribute an outcome.
+
+If a watch event arrives during a read of the same session, the read takes precedence only when its host `now` timestamp is strictly later than the watch observation's. A null observation has no timestamp.
+
+When a poll reports `gone` or `stalled`, `waitForMany` gives the other reads in the round time to finish. With `any: true`, a sibling that reaches its target wins. With `any: false`, the wait records siblings that reach their targets before returning the failure. A watch failure follows the same rule during an `any: true` round with multiple lanes. A watch failure settles the wait immediately between rounds, when the wait has only one target, or when `any: false`.
+
+The round ends when the reads finish, the caller's deadline expires, or 1 s has passed since the first pending failure. If all pending failures clear, the next failure starts a fresh 1 s window. If `onTargetOutcome` throws, `waitForMany` rejects with that error after cancelling its timers, removing the external abort listener and aborting the remaining watches.
+
 ### Absent agent rules across callers
 
 From `src/workflow/agent_resolve.rs:248-260`, `src/command/send.rs:154-190,238-243`, and `src/command/wait.rs:212-266` (`docs/lanes/audit/status.md` A8):

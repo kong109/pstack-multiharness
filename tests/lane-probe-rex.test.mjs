@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,6 +42,7 @@ function createFakeRexCluster({
   hosts = {},
   failAt = null,
   leakSessionAfterKill = false,
+  onRun = null,
 } = {}) {
   const servers = new Map();
   const createdNames = { sessions: [], windows: [], remoteFiles: [] };
@@ -55,8 +56,11 @@ function createFakeRexCluster({
     const streams = [];
     let seq = 1;
 
-    if (spec.preExistingSession) {
-      const s = spec.preExistingSession;
+    const preList = [
+      ...(spec.preExistingSession ? [spec.preExistingSession] : []),
+      ...(spec.extraPreExistingSessions ?? []),
+    ];
+    for (const s of preList) {
       sessions.set(s.sessionId, {
         session_id: s.sessionId,
         label: s.label,
@@ -139,6 +143,38 @@ function createFakeRexCluster({
     const bin = cmdArgv[0] ?? "";
     const directNoShell = options.shell === "none";
 
+    if (srv.spec.noJsRuntime && (bin === "node" || bin === "bun" || bin.endsWith("/node") || bin.endsWith("/bun"))) {
+      block.output = `exec: ${bin}: not found`;
+      block.exitCode = 127;
+      return;
+    }
+
+    if (bin === "sh" && cmdArgv[1] === "-c") {
+      if (srv.spec.noShellRuntime) {
+        block.output = "exec: sh: not found";
+        block.exitCode = 127;
+        return;
+      }
+      const script = cmdArgv[2] ?? "";
+      const rel = cmdArgv[4] ?? "";
+      if (script.includes("echo CAN_CLEAN")) {
+        block.output = "CAN_CLEAN";
+        block.exitCode = 0;
+        return;
+      }
+      if (script.includes("cat ")) {
+        block.output = (srv.files.get(rel) ?? "").trim();
+        block.exitCode = srv.files.has(rel) ? 0 : 1;
+        return;
+      }
+      if (script.includes("rm -f ")) {
+        srv.files.delete(rel);
+        block.output = srv.files.has(rel) ? "STILL_EXISTS" : "REMOVED";
+        block.exitCode = 0;
+        return;
+      }
+    }
+
     if (directNoShell && bin === "node" && srv.spec.missingDirectNode) {
       block.output = "exec: node: not found";
       block.exitCode = 127;
@@ -161,6 +197,11 @@ function createFakeRexCluster({
       return;
     }
     if (bin === "gh" && cmdArgv[1] === "auth" && cmdArgv[2] === "status") {
+      if (srv.spec.ghAuthFailedOutput) {
+        block.output = srv.spec.ghAuthFailedOutput;
+        block.exitCode = 1;
+        return;
+      }
       block.output = `Logged in to github.com account ${srv.spec.account ?? "testuser"} (keyring)`;
       block.exitCode = 0;
       return;
@@ -242,10 +283,11 @@ function createFakeRexCluster({
         block.output = "STAGE_WORKING_1\n";
         block.title = "probe-53-title";
         block.foreground = { pid: 4242, name: "node" };
+        block.omitTimestamps = Boolean(srv.spec.omitStatusTimestamps);
         block.records = [
           {
             state: "working",
-            updated_at: "2026-12-08T10:00:00Z",
+            ...(block.omitTimestamps ? {} : { updated_at: "2026-12-08T10:00:00Z" }),
             owner: { pid: 4242, name: "node" },
           },
         ];
@@ -324,7 +366,7 @@ function createFakeRexCluster({
         block.records = [
           {
             state: "working",
-            updated_at: "2026-12-08T10:00:02Z",
+            ...(block.omitTimestamps ? {} : { updated_at: "2026-12-08T10:00:02Z" }),
             owner: { pid: 4242, name: "node" },
           },
         ];
@@ -333,7 +375,7 @@ function createFakeRexCluster({
         block.records = [
           {
             state: "blocked",
-            updated_at: "2026-12-08T10:00:03Z",
+            ...(block.omitTimestamps ? {} : { updated_at: "2026-12-08T10:00:03Z" }),
             owner: { pid: 4242, name: "node" },
           },
         ];
@@ -342,7 +384,7 @@ function createFakeRexCluster({
         block.records = [
           {
             state: "done",
-            updated_at: "2026-12-08T10:00:04Z",
+            ...(block.omitTimestamps ? {} : { updated_at: "2026-12-08T10:00:04Z" }),
             owner: { pid: 4242, name: "node" },
           },
         ];
@@ -354,45 +396,43 @@ function createFakeRexCluster({
     }
   }
 
-  const runner = {
-    async run(args) {
-      commandsSeen.push(args);
-      const { hostKey, rest } = extractServer(args);
-      const srv = servers.get(hostKey);
-      if (!srv || srv.spec.unreachable) {
-        return {
-          code: 1,
-          stdout: "",
-          stderr: `failed to connect to server ${hostKey}: connection refused`,
-          durationMs: 3,
-          timedOut: false,
-        };
-      }
+  const defaultHandle = async (args) => {
+    const { hostKey, rest } = extractServer(args);
+    const srv = servers.get(hostKey);
+    if (!srv || srv.spec.unreachable) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: srv?.spec?.unreachableStderr ?? `failed to connect to server ${hostKey}: connection refused`,
+        durationMs: 3,
+        timedOut: false,
+      };
+    }
 
-      if (failAt && failAt(hostKey, rest)) {
-        throw new Error(`injected failure on ${rest.join(" ")}`);
-      }
+    if (failAt && failAt(hostKey, rest)) {
+      throw new Error(`injected failure on ${rest.join(" ")}`);
+    }
 
-      const cmd = rest[0];
+    const cmd = rest[0];
 
-      if (cmd === "whoami") {
-        return {
-          code: 0,
-          stdout: JSON.stringify({
-            rex_version: srv.spec.rexVersion ?? "1.0.1",
-            api_revision: srv.spec.apiRevision ?? 31,
-            instance_id: srv.spec.instanceId ?? `inst-${hostKey}`,
-            host_id: `host-${hostKey}`,
-            account: srv.spec.account ?? "testuser",
-            log_path: `${srv.spec.homeDir ?? "/home/testuser"}/.local/state/rex/rex.log`,
-            tailscale: srv.spec.tailscale ?? null,
-            location: srv.spec.callerLocation ?? null,
-          }),
-          stderr: "",
-          durationMs: 2,
-          timedOut: false,
-        };
-      }
+    if (cmd === "whoami") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          rex_version: srv.spec.rexVersion ?? "1.0.1",
+          api_revision: srv.spec.apiRevision ?? 31,
+          instance_id: srv.spec.omitWhoamiInstanceId ? null : (srv.spec.instanceId ?? `inst-${hostKey}`),
+          host_id: `host-${hostKey}`,
+          account: srv.spec.account ?? "testuser",
+          log_path: `${srv.spec.homeDir ?? "/home/testuser"}/.local/state/rex/rex.log`,
+          tailscale: srv.spec.tailscale ?? null,
+          location: srv.spec.callerLocation ?? null,
+        }),
+        stderr: "",
+        durationMs: 2,
+        timedOut: false,
+      };
+    }
 
       if (cmd === "ls") {
         const list = [...srv.sessions.values()].map((s) => ({
@@ -621,8 +661,12 @@ function createFakeRexCluster({
         for (const key of keys) {
           if (key === "enter") handleEnter(block);
           if (key === "ctrl+c" && block.mode === "keys-sigint") {
-            block.output += "GOT_SIGINT\n";
-            block.exitCode = 0;
+            if (srv.spec.windowsCtrlC) {
+              block.exitCode = 3221225786;
+            } else {
+              block.output += "GOT_SIGINT\n";
+              block.exitCode = 0;
+            }
           }
         }
         return { code: 0, stdout: "", stderr: "", durationMs: 2, timedOut: false };
@@ -707,10 +751,16 @@ function createFakeRexCluster({
         const payload = rawPayload ? JSON.parse(rawPayload) : {};
 
         if (method === "server.status") {
+          const seqList = srv.spec.serverStatusSequence;
+          let instId = srv.spec.instanceId ?? `inst-${hostKey}`;
+          if (Array.isArray(seqList) && seqList.length > 0) {
+            srv.statusReads = (srv.statusReads ?? 0) + 1;
+            instId = seqList[Math.min(srv.statusReads - 1, seqList.length - 1)];
+          }
           return {
             code: 0,
             stdout: JSON.stringify({
-              instance_id: srv.spec.instanceId ?? `inst-${hostKey}`,
+              instance_id: instId,
               api_revision: srv.spec.apiRevision ?? 31,
             }),
             stderr: "",
@@ -749,6 +799,9 @@ function createFakeRexCluster({
           }
           createdNames.windows.push(wLabel);
           sess.windowIds.push(wid);
+          if (payload.focus !== false || srv.spec.stealBgFocus) {
+            sess.active_window_id = wid;
+          }
           srv.windows.set(wid, { window_id: wid, session_id: sid, label: wLabel, blockIds: [b1, b2] });
           srv.blocks.set(b1, { block_id: b1, session_id: sid, window_id: wid, output: "", exitCode: null });
           srv.blocks.set(b2, { block_id: b2, session_id: sid, window_id: wid, output: "", exitCode: null });
@@ -797,6 +850,9 @@ function createFakeRexCluster({
           return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "", durationMs: 2, timedOut: false };
         }
         if (method === "target.resolve") {
+          if (srv.spec.targetResolveFails) {
+            return { code: 1, stdout: "", stderr: "method not found: target.resolve", durationMs: 1, timedOut: false };
+          }
           if (hasSessionFlag) {
             return { code: 1, stdout: "", stderr: "bad_request: unexpected session_id", durationMs: 1, timedOut: false };
           }
@@ -855,6 +911,17 @@ function createFakeRexCluster({
       }
 
       return { code: 1, stdout: "", stderr: `unhandled fake command: ${rest.join(" ")}`, durationMs: 1, timedOut: false };
+  };
+
+  const runner = {
+    async run(args, opts) {
+      commandsSeen.push(args);
+      if (onRun) {
+        const { hostKey, rest } = extractServer(args);
+        const srv = servers.get(hostKey);
+        return onRun({ hostKey, rest, srv, args, opts, next: () => defaultHandle(args) });
+      }
+      return defaultHandle(args);
     },
 
     spawnStreaming(args) {
@@ -1118,7 +1185,11 @@ describe("runProbe offline end-to-end behavior", () => {
           instanceId: "inst-ctrl",
           account: "localuser",
           homeDir: "/Users/localuser",
-          callerLocation: { session_id: "sess-caller", window_id: "win-caller", block_id: "blk-caller" },
+          callerLocation: {
+            session_id: "sess-existing-ctrl",
+            window_id: "win-existing-ctrl",
+            block_id: "blk-existing-ctrl",
+          },
           preExistingSession: {
             sessionId: "sess-existing-ctrl",
             label: "private-work-session",
@@ -1169,6 +1240,7 @@ describe("runProbe offline end-to-end behavior", () => {
       platform: "darwin",
       localHome: "/Users/localuser",
       localUser: "localuser",
+      env: { REX_BLOCK: "blk-existing-ctrl" },
       timings: FAST_TIMINGS,
       now: () => "2026-12-08T12:00:00.000Z",
     });
@@ -1258,6 +1330,7 @@ describe("runProbe offline end-to-end behavior", () => {
       platform: "darwin",
       localHome: "/Users/localuser",
       localUser: "localuser",
+      env: {},
       timings: FAST_TIMINGS,
     });
 
@@ -1291,6 +1364,7 @@ describe("runProbe offline end-to-end behavior", () => {
       platform: "darwin",
       localHome: "/Users/localuser",
       localUser: "localuser",
+      env: {},
       timings: FAST_TIMINGS,
     });
 
@@ -1329,6 +1403,7 @@ describe("runProbe offline end-to-end behavior", () => {
       platform: "darwin",
       localHome: "/Users/localuser",
       localUser: "localuser",
+      env: {},
       timings: FAST_TIMINGS,
     });
 
@@ -1367,6 +1442,550 @@ describe("runProbe offline end-to-end behavior", () => {
       });
       expect(viaLink.status).toBe(0);
       expect(viaLink.stdout).toContain("Usage: bun tools/lane-probe/rex.mjs");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Round 2 verification regressions", () => {
+  test("scrubs remote homes, usernames, ssh host specs, mixed-case hosts, and failed gh auth logins on failure paths", async () => {
+    const cfg = parseLaneConfig(
+      [
+        "hosts:",
+        "  box-win: { os: windows, projects: C:/Users/WinSecretUser/work, rex: ssh://SshRemoteUser@WinTargetBox:2222 }",
+        "  dead-lnx: { os: linux, projects: /home/LnxSecretUser/src, rex: ssh://LnxSshUser@DeadBoxHost:22 }",
+        "parity:",
+        "  repo: SecretOrg/SecretRepo",
+      ].join("\n"),
+    );
+
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "LocalSecret",
+          homeDir: "/Users/LocalSecret",
+        },
+        "ssh://SshRemoteUser@WinTargetBox:2222": {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-win",
+          account: "WinSecretUser",
+          homeDir: "C:/Users/WinSecretUser",
+          ghAuthFailedOutput:
+            "X Failed to log in to github.com account SecretGhUser (keyring)\n" +
+            "  - The token in keyring is invalid.\n" +
+            "  - To re-authenticate, run: gh auth login -h github.com -u SecretGhUser",
+        },
+        "ssh://LnxSshUser@DeadBoxHost:22": {
+          unreachable: true,
+          unreachableStderr:
+            "ssh: connect to host deadboxhost port 22 for lnxsshuser (/home/LnxSecretUser/.ssh/id_ed25519): connection refused",
+        },
+      },
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 53,
+      runId: "scrub2",
+      platform: "darwin",
+      localHome: "/Users/LocalSecret",
+      localUser: "LocalSecret",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const win = report.hosts.find((h) => h.role === "the Windows host");
+    expect(win.windowsGithub.ghAuth.ok).toBe(false);
+
+    const lnx = report.hosts.find((h) => h.role === "the Linux host");
+    expect(lnx.available).toBe(false);
+
+    const combined = JSON.stringify(report) + "\n" + formatMarkdownReport(report);
+    for (const secret of [
+      "WinSecretUser",
+      "SshRemoteUser",
+      "WinTargetBox",
+      "wintargetbox",
+      "LnxSecretUser",
+      "LnxSshUser",
+      "DeadBoxHost",
+      "deadboxhost",
+      "SecretGhUser",
+      "SecretOrg",
+      "SecretRepo",
+      "LocalSecret",
+    ]) {
+      expect(combined.toLowerCase()).not.toContain(secret.toLowerCase());
+    }
+  });
+
+  test("sweeps orphaned probe-53-<runId>- sessions after lost creation reply without touching look-alike or foreign sessions", async () => {
+    let droppedOnce = false;
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          extraPreExistingSessions: [
+            { sessionId: "s-keep-1", label: "probe-5-other", windowId: "w-k1", windowLabel: "k1", blockId: "b-k1" },
+            { sessionId: "s-keep-2", label: "probe-530-other", windowId: "w-k2", windowLabel: "k2", blockId: "b-k2" },
+            { sessionId: "s-keep-3", label: "probe-53-other-main", windowId: "w-k3", windowLabel: "k3", blockId: "b-k3" },
+            { sessionId: "s-keep-4", label: "my-probe-53-keep", windowId: "w-k4", windowLabel: "k4", blockId: "b-k4" },
+          ],
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        if (!droppedOnce && rest[0] === "new" && rest[1]?.startsWith("probe-53-sweep1-sess-1")) {
+          droppedOnce = true;
+          await next();
+          return { code: 1, stdout: "", stderr: "transport timeout after create", durationMs: 5, timedOut: true };
+        }
+        return next();
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 53,
+      runId: "sweep1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(droppedOnce).toBe(true);
+    const ctrl = report.hosts[0];
+    expect(ctrl.cleanup.verified).toBe(true);
+    expect(ctrl.cleanup.remainingSessions).toEqual([]);
+    const remainingLabels = [...fake.servers.get("local").sessions.values()].map((s) => s.label).sort();
+    expect(remainingLabels).toEqual([
+      "my-probe-53-keep",
+      "probe-5-other",
+      "probe-53-other-main",
+      "probe-530-other",
+    ]);
+  });
+
+  test("put uses shell fallback without node/bun and skips upload when no removal command exists", async () => {
+    const withShell = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          noJsRuntime: true,
+        },
+      },
+    });
+
+    const shellReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: withShell.runner,
+      issueNumber: 53,
+      runId: "shput1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(shellReport.hosts[0].operations.put.ok).toBe(true);
+    expect(shellReport.hosts[0].cleanup.verified).toBe(true);
+    expect(withShell.servers.get("local").files.size).toBe(0);
+
+    const noShell = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          noJsRuntime: true,
+          noShellRuntime: true,
+        },
+      },
+    });
+
+    const noShellReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: noShell.runner,
+      issueNumber: 53,
+      runId: "noput1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(noShellReport.hosts[0].operations.put.status).toBe("not_possible");
+    expect(noShellReport.hosts[0].operations.put.ok).toBe(false);
+    expect(noShell.servers.get("local").files.size).toBe(0);
+    expect(noShellReport.hosts[0].cleanup.verified).toBe(true);
+  });
+
+  test("close fails when post-close inspection fails and keeps still-live session tracked", async () => {
+    let closeLsFailed = false;
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+      onRun: async ({ rest, srv, next }) => {
+        if (rest[0] === "kill" && srv.sessions.get(rest[1])?.label?.includes("cls-s") && !closeLsFailed) {
+          return { code: 0, stdout: "", stderr: "", durationMs: 2, timedOut: false };
+        }
+        if (
+          rest[0] === "ls" &&
+          !closeLsFailed &&
+          [...srv.sessions.values()].some((s) => s.label?.includes("cls-s"))
+        ) {
+          closeLsFailed = true;
+          return { code: 1, stdout: "", stderr: "ls failed during close check", durationMs: 2, timedOut: false };
+        }
+        return next();
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 53,
+      runId: "clsbad",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(closeLsFailed).toBe(true);
+    expect(report.hosts[0].operations.close.ok).toBe(false);
+    expect(report.hosts[0].operations.close.data.session).toBe(false);
+    expect(report.hosts[0].cleanup.verified).toBe(true);
+    expect(fake.servers.get("local").sessions.size).toBe(0);
+  });
+
+  test("adopt and find report the fallback command when target.resolve fails", async () => {
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          targetResolveFails: true,
+          preExistingSession: {
+            sessionId: "sess-pre",
+            label: "existing-sess",
+            windowId: "win-pre",
+            windowLabel: "unique-pre-tab",
+            blockId: "blk-pre",
+          },
+        },
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 53,
+      runId: "fallbk",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const ctrl = report.hosts[0];
+    expect(ctrl.operations.adopt.ok).toBe(true);
+    expect(ctrl.operations.adopt.command).toContain("block inspect");
+    expect(ctrl.operations.adopt.command).not.toContain("target.resolve");
+    expect(ctrl.operations.find.ok).toBe(true);
+    expect(ctrl.operations.find.data.preExistingWindowChecked).toBe(true);
+    expect(ctrl.operations.find.data.preExistingWindowOk).toBe(true);
+    expect(ctrl.operations.find.command).toContain("ls --json");
+    expect(ctrl.operations.find.command).not.toContain("target.resolve");
+  });
+
+  test("isCurrent requires live block verification when REX_BLOCK is set and fails on missing or bogus location", async () => {
+    const missingLoc = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          callerLocation: null,
+        },
+      },
+    });
+    const missingRes = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: missingLoc.runner,
+      issueNumber: 53,
+      runId: "cur111",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: { REX_BLOCK: "blk-caller" },
+      timings: FAST_TIMINGS,
+    });
+    expect(missingRes.hosts[0].operations.isCurrent.ok).toBe(false);
+    expect(missingRes.hosts[0].operations.isCurrent.detail).not.toContain("REX_BLOCK unset");
+
+    const bogusLoc = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          callerLocation: { session_id: "sess-ghost", window_id: "win-ghost", block_id: "blk-ghost" },
+        },
+      },
+    });
+    const bogusRes = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: bogusLoc.runner,
+      issueNumber: 53,
+      runId: "cur222",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: { REX_BLOCK: "blk-ghost" },
+      timings: FAST_TIMINGS,
+    });
+    expect(bogusRes.hosts[0].operations.isCurrent.ok).toBe(false);
+    expect(bogusRes.hosts[0].operations.isCurrent.data.liveBlockVerified).toBe(false);
+
+    const liveLoc = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-caller",
+            label: "caller-session",
+            windowId: "win-caller",
+            windowLabel: "caller-tab",
+            blockId: "blk-caller",
+          },
+          callerLocation: {
+            session_id: "sess-caller",
+            window_id: "win-caller",
+            block_id: "blk-caller",
+          },
+        },
+      },
+    });
+    const liveRes = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: liveLoc.runner,
+      issueNumber: 53,
+      runId: "cur333",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: { REX_BLOCK: "blk-caller" },
+      timings: FAST_TIMINGS,
+    });
+    expect(liveRes.hosts[0].operations.isCurrent.ok).toBe(true);
+    expect(liveRes.hosts[0].operations.isCurrent.data.liveBlockVerified).toBe(true);
+    expect(liveRes.hosts[0].operations.isCurrent.data.ownIsCurrent).toBe(true);
+  });
+
+  test("open fails when a background window steals focus and verifies all six variants", async () => {
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          stealBgFocus: true,
+        },
+      },
+    });
+
+    const report = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: fake.runner,
+      issueNumber: 53,
+      runId: "bgstea",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const openOp = report.hosts[0].operations.open;
+    expect(openOp.ok).toBe(false);
+    expect(openOp.data.windowOnePaneFocus).toBe(true);
+    expect(openOp.data.windowOnePaneBg).toBe(true);
+    expect(openOp.data.windowTwoPanesFocus).toBe(true);
+    expect(openOp.data.windowTwoPanesBg).toBe(false);
+    expect(openOp.data.sessionOnePaneBg).toBe(true);
+    expect(openOp.data.sessionTwoPanesBg).toBe(true);
+    expect(openOp.data.sessionFrontRequiresClient).toBe(true);
+  });
+
+  test("epoch fallback reads server.status twice, status flags missing timestamps, and keys accepts Windows Ctrl-C exit code", async () => {
+    const cfg = parseLaneConfig(
+      "hosts:\n  box-win: { os: windows, projects: C:/Users/testuser/src, rex: box-win }\n",
+    );
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          omitWhoamiInstanceId: true,
+          serverStatusSequence: ["inst-1", "inst-2"],
+          omitStatusTimestamps: true,
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+        "box-win": {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-win",
+          account: "testuser",
+          homeDir: "C:/Users/testuser",
+          windowsCtrlC: true,
+        },
+      },
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 53,
+      runId: "consid",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    const ctrl = report.hosts[0];
+    expect(ctrl.operations.epoch.ok).toBe(false);
+    expect(ctrl.operations.epoch.command).toContain("server.status");
+    expect(ctrl.operations.status.ok).toBe(false);
+    expect(ctrl.operations.status.status).toBe("partial");
+    expect(ctrl.operations.status.data.timestampsPresent).toBe(false);
+    expect(ctrl.operations.status.data.changedAtVsActiveAt.repeatMovesUpdatedAt).toBeNull();
+    expect(ctrl.operations.status.data.changedAtVsActiveAt.typingMovesUpdatedAt).toBeNull();
+
+    const win = report.hosts[1];
+    expect(win.operations.keys.ok).toBe(true);
+    expect(win.operations.keys.detail).toContain("exit=3221225786");
+  });
+
+  test("SIGTERM mid-run kills created probe sessions in cleanup before exiting with 143", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "probe-53-sigterm-"));
+    try {
+      const markerPath = join(dir, "state.json");
+      const harnessPath = join(dir, "sigterm-harness.mjs");
+      writeFileSync(
+        harnessPath,
+        [
+          `import { writeFileSync } from "node:fs";`,
+          `import { runProbe } from ${JSON.stringify(probeToolPath)};`,
+          `const sessions = new Map();`,
+          `const markerPath = ${JSON.stringify(markerPath)};`,
+          `const runner = {`,
+          `  async run(args, opts = {}) {`,
+          `    const cmd = args[0];`,
+          `    if (cmd === "whoami") return { code: 0, stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31, instance_id: "i1", account: "u", log_path: "/Users/u/rex.log" }), stderr: "", durationMs: 1, timedOut: false };`,
+          `    if (cmd === "ls") return { code: 0, stdout: JSON.stringify([...sessions.entries()].map(([session_id, label]) => ({ session_id, label }))), stderr: "", durationMs: 1, timedOut: false };`,
+          `    if (cmd === "new") {`,
+          `      const sid = "sess-sig-1";`,
+          `      sessions.set(sid, args[1]);`,
+          `      writeFileSync(markerPath, JSON.stringify({ phase: "created", sessions: [...sessions.keys()] }));`,
+          `      return { code: 0, stdout: JSON.stringify({ session_id: sid, label: args[1] }), stderr: "", durationMs: 1, timedOut: false };`,
+          `    }`,
+          `    if (cmd === "kill") {`,
+          `      sessions.delete(args[1]);`,
+          `      writeFileSync(markerPath, JSON.stringify({ phase: "killed", sessions: [...sessions.keys()] }));`,
+          `      return { code: 0, stdout: "", stderr: "", durationMs: 1, timedOut: false };`,
+          `    }`,
+          `    return await new Promise((resolve, reject) => {`,
+          `      const timer = setTimeout(() => resolve({ code: 0, stdout: "{}", stderr: "", durationMs: 1, timedOut: false }), 10000);`,
+          `      if (opts.signal) {`,
+          `        opts.signal.addEventListener("abort", () => { clearTimeout(timer); const e = new Error("aborted"); e.name = "AbortError"; reject(e); }, { once: true });`,
+          `      }`,
+          `    });`,
+          `  },`,
+          `  spawnStreaming() { return { onLine() {}, onClose() {}, kill() {} }; },`,
+          `};`,
+          `try {`,
+          `  await runProbe({`,
+          `    config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },`,
+          `    runner,`,
+          `    issueNumber: 53,`,
+          `    runId: "sig123",`,
+          `    platform: "darwin",`,
+          `    localHome: "/Users/u",`,
+          `    localUser: "u",`,
+          `    env: {},`,
+          `  });`,
+          `} catch (err) {`,
+          `  if (err?.name === "AbortError") process.exit(err.exitCode ?? 143);`,
+          `  throw err;`,
+          `}`,
+        ].join("\n"),
+        "utf8",
+      );
+
+      const child = spawn("bun", [harnessPath], { stdio: ["ignore", "pipe", "pipe"] });
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        try {
+          const state = JSON.parse(readFileSync(markerPath, "utf8"));
+          if (state.phase === "created") break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      child.kill("SIGTERM");
+
+      const exitCode = await new Promise((resolveExit) => {
+        child.on("close", (code) => resolveExit(code));
+      });
+      const finalState = JSON.parse(readFileSync(markerPath, "utf8"));
+      expect(exitCode).toBe(143);
+      expect(finalState.phase).toBe("killed");
+      expect(finalState.sessions).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

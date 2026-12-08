@@ -83,6 +83,72 @@ async function waitUntil(predicate, timeoutMs = 2000) {
 }
 
 /**
+ * @param {LaneDriver} driver
+ * @param {string} ref
+ * @param {number} [timeoutMs]
+ * @returns {Promise<AgentObservation | null>}
+ */
+async function waitForStatus(driver, ref, timeoutMs = 3000) {
+  /** @type {AgentObservation | null} */
+  let latest = null;
+  await waitUntil(async () => {
+    latest = await driver.status(ref);
+    return latest !== null;
+  }, timeoutMs);
+  return latest;
+}
+
+/**
+ * Join path segments onto a host path root, preserving Windows separators when present.
+ * @param {string} root
+ * @param {...string} parts
+ * @returns {string}
+ */
+function joinHostPath(root, ...parts) {
+  const sep = root.includes("\\") && !root.includes("/") ? "\\" : "/";
+  const trimmedRoot = root.replace(/[\\/]+$/, "");
+  const cleanParts = parts.map((p) => p.replace(/^[\\/]+|[\\/]+$/g, "")).filter(Boolean);
+  if (cleanParts.length === 0) return trimmedRoot || sep;
+  return `${trimmedRoot}${sep}${cleanParts.join(sep)}`;
+}
+
+/**
+ * Format a `node -e` command line, quoting `nodeBin` when it contains spaces or shell metacharacters.
+ * @param {string} nodeBin
+ * @param {string} jsCode
+ * @param {"macos" | "linux" | "windows" | undefined} hostOs
+ * @returns {string}
+ */
+function formatNodeRun(nodeBin, jsCode, hostOs) {
+  if (/[\s"'`$&|;<>()\\]/.test(nodeBin)) {
+    const escaped = nodeBin.replaceAll('"', '\\"');
+    if (hostOs === "windows" || /^[A-Za-z]:[\\/]/.test(nodeBin)) {
+      return `& "${escaped}" -e "${jsCode}"`;
+    }
+    return `"${escaped}" -e "${jsCode}"`;
+  }
+  return `${nodeBin} -e "${jsCode}"`;
+}
+
+/**
+ * Build a `run` command that writes and prints `markerText` by concatenating two halves at runtime
+ * so the literal marker never appears in the typed command text.
+ * @param {string} nodeBin
+ * @param {string} markerPath
+ * @param {string} markerText
+ * @param {"macos" | "linux" | "windows" | undefined} hostOs
+ * @returns {string}
+ */
+function markerRun(nodeBin, markerPath, markerText, hostOs) {
+  const mid = Math.max(1, Math.floor(markerText.length / 2));
+  const h1 = markerText.slice(0, mid).replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+  const h2 = markerText.slice(mid).replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+  const normPath = markerPath.replaceAll("\\", "/").replaceAll("'", "\\'");
+  const js = `require('node:fs').writeFileSync('${normPath}','${h1}'+'${h2}');console.log('${h1}'+'${h2}');setTimeout(()=>{},60000)`;
+  return formatNodeRun(nodeBin, js, hostOs);
+}
+
+/**
  * @param {AgentObservation | null} obs
  */
 function assertObservation(obs) {
@@ -106,6 +172,7 @@ function assertObservation(obs) {
  * @param {() => LaneDriver | Promise<LaneDriver>} makeDriver
  * @param {{
  *   host?: string | null,
+ *   hostOs?: "macos" | "linux" | "windows",
  *   unreachableHost?: string,
  *   unreachableSession?: string | ((driver: LaneDriver) => string | Promise<string>),
  *   cwd?: string,
@@ -121,23 +188,26 @@ function assertObservation(obs) {
  *   scriptedAdoptId?: string,
  *   scriptedAdoptRef?: string,
  * }} [options]
- * @returns {Promise<{ passed: number, failed: number, results: Array<{ name: string, passed: boolean, error?: string }> }>}
+ * @returns {Promise<{ passed: number, failed: number, skipped: string[], results: Array<{ name: string, passed: boolean, error?: string }> }>}
  */
 export async function conformance(makeDriver, options = {}) {
   const host = options.host ?? null;
+  const hostOs = options.hostOs;
   const unreachableHost = options.unreachableHost ?? "unreachable-conformance-host";
   const nodeBin = options.nodeBin ?? "node";
-  const stayAliveRun = options.stayAliveRun ?? `${nodeBin} -e "setTimeout(() => {}, 60000)"`;
+  const stayAliveRun = options.stayAliveRun ?? formatNodeRun(nodeBin, "setTimeout(() => {}, 60000)", hostOs);
   const exitRun = options.exitRun ?? "echo done";
   const agentKind = options.agentKind ?? "claude";
   const localTempRoot = await mkdtemp(join(tmpdir(), "lane-conf-local-"));
-  let hostTempRoot = options.cwd ?? localTempRoot;
+  let hostTempRoot = localTempRoot;
   let createdHostTemp = false;
   let seq = 0;
   const uniqueName = (prefix) => `lane-conf-${prefix}-${process.pid}-${++seq}`;
 
   /** @type {Array<{ name: string, passed: boolean, error?: string }>} */
   const results = [];
+  /** @type {string[]} */
+  const skipped = [];
 
   /**
    * @param {LaneDriver} driver
@@ -162,6 +232,61 @@ export async function conformance(makeDriver, options = {}) {
     );
     assert.equal(res.code, 0, `readHostFile failed (${res.code}): ${res.stderr}`);
     return res.stdout;
+  }
+
+  /**
+   * Verify that every pane marker file created by `markerRun` exists on `targetHost` with its expected text.
+   *
+   * @param {LaneDriver} driver
+   * @param {string | null} targetHost
+   * @param {string} returnedMarkerPath
+   * @param {string} returnedMarkerText
+   * @param {Array<{ path: string, text: string }>} allMarkers
+   */
+  async function verifyOpenMarkers(driver, targetHost, returnedMarkerPath, returnedMarkerText, allMarkers) {
+    /**
+     * @param {string} hostPath
+     * @param {string} expected
+     * @returns {Promise<boolean>}
+     */
+    async function hasHostFile(hostPath, expected) {
+      try {
+        return (await readHostFile(driver, targetHost, hostPath)) === expected;
+      } catch {
+        return false;
+      }
+    }
+
+    if (targetHost !== null) {
+      let returnedPresent = await hasHostFile(returnedMarkerPath, returnedMarkerText);
+      if (!returnedPresent) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        returnedPresent = await hasHostFile(returnedMarkerPath, returnedMarkerText);
+      }
+      if (!returnedPresent) {
+        return;
+      }
+    }
+
+    /** @type {Set<string>} */
+    const verified = new Set();
+    await waitUntil(async () => {
+      for (const marker of allMarkers) {
+        if (verified.has(marker.path)) continue;
+        if (await hasHostFile(marker.path, marker.text)) {
+          verified.add(marker.path);
+        }
+      }
+      return verified.size === allMarkers.length;
+    }, 3000);
+
+    for (const marker of allMarkers) {
+      assert.equal(
+        verified.has(marker.path),
+        true,
+        `expected pane marker "${marker.text}" at "${marker.path}" to exist`,
+      );
+    }
   }
 
   /**
@@ -196,7 +321,7 @@ export async function conformance(makeDriver, options = {}) {
   }
 
   try {
-    if (host !== null && !options.cwd) {
+    if (host !== null) {
       const setupDriver = await makeDriver();
       const mkRes = await setupDriver.exec(
         host,
@@ -213,7 +338,7 @@ export async function conformance(makeDriver, options = {}) {
       createdHostTemp = true;
     }
 
-    const workCwd = hostTempRoot;
+    const workCwd = options.cwd ?? hostTempRoot;
 
     await runCase("assertDriver shape", async (driver) => {
       assertDriver(driver);
@@ -252,36 +377,19 @@ export async function conformance(makeDriver, options = {}) {
 
     await runCase("put creates a file and replaces it atomically", async (driver) => {
       const src = join(localTempRoot, "put-src.txt");
-      const hostNestedDir = `${hostTempRoot}/put-nested`;
-      const hostDst = `${hostNestedDir}/put-dst.txt`;
-      try {
-        await writeFile(src, "first-version\n", "utf8");
-        await driver.put(host, src, hostDst);
-        assert.equal(await readHostFile(driver, host, hostDst), "first-version\n");
+      const hostDst = joinHostPath(hostTempRoot, "put-nested", "put-dst.txt");
+      await writeFile(src, "first-version\n", "utf8");
+      await driver.put(host, src, hostDst);
+      assert.equal(await readHostFile(driver, host, hostDst), "first-version\n");
 
-        await writeFile(src, "second-version\n", "utf8");
-        await driver.put(host, src, hostDst);
-        assert.equal(await readHostFile(driver, host, hostDst), "second-version\n");
-      } finally {
-        if (!createdHostTemp && options.cwd) {
-          try {
-            await driver.exec(
-              host,
-              [
-                nodeBin,
-                "-e",
-                'require("node:fs").rmSync(process.argv[1],{recursive:true,force:true})',
-                "--",
-                hostNestedDir,
-              ],
-              {},
-            );
-          } catch {}
-        }
-      }
+      await writeFile(src, "second-version\n", "utf8");
+      await driver.put(host, src, hostDst);
+      assert.equal(await readHostFile(driver, host, hostDst), "second-version\n");
     });
 
     await runCase("open selects first agent:true pane and falls back to windows[0].panes[0]", async (driver, track) => {
+      const mA0 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "PANE_ZERO_MARKER" };
+      const mA1 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "PANE_ONE_AGENT_MARKER" };
       const refAgent = track(
         await driver.open(host, {
           name: uniqueName("agent-pick"),
@@ -291,9 +399,9 @@ export async function conformance(makeDriver, options = {}) {
           windows: [
             {
               panes: [
-                { run: `${nodeBin} -e "console.log('PANE_ZERO_MARKER'); setTimeout(() => {}, 60000)"` },
+                { run: markerRun(nodeBin, mA0.path, mA0.text, hostOs) },
                 {
-                  run: `${nodeBin} -e "console.log('PANE_ONE_AGENT_MARKER'); setTimeout(() => {}, 60000)"`,
+                  run: markerRun(nodeBin, mA1.path, mA1.text, hostOs),
                   agent: true,
                   split: "horizontal",
                 },
@@ -311,7 +419,49 @@ export async function conformance(makeDriver, options = {}) {
       assert.equal(agentCaptured, true, "expected agent:true pane ref to capture PANE_ONE_AGENT_MARKER");
       const agentOut = await driver.capture(refAgent, {});
       assert.ok(!agentOut.includes("PANE_ZERO_MARKER"), "expected agent:true pane ref not to capture pane 0");
+      await verifyOpenMarkers(driver, host, mA1.path, mA1.text, [mA0, mA1]);
 
+      const mB0 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "FIRST_AGENT_MARKER" };
+      const mB1 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "SECOND_AGENT_MARKER" };
+      const refFirstAgent = track(
+        await driver.open(host, {
+          name: uniqueName("first-agent-pick"),
+          cwd: workCwd,
+          mode: "window",
+          focus: false,
+          windows: [
+            {
+              panes: [
+                {
+                  run: markerRun(nodeBin, mB0.path, mB0.text, hostOs),
+                  agent: true,
+                },
+                {
+                  run: markerRun(nodeBin, mB1.path, mB1.text, hostOs),
+                  agent: true,
+                  split: "horizontal",
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      assert.equal(typeof refFirstAgent, "string");
+      assert.ok(refFirstAgent.length > 0);
+      assert.equal(await driver.alive(refFirstAgent), true);
+      const firstAgentCaptured = await waitUntil(async () =>
+        (await driver.capture(refFirstAgent, {})).includes("FIRST_AGENT_MARKER"),
+      );
+      assert.equal(firstAgentCaptured, true, "expected first agent:true pane ref to capture FIRST_AGENT_MARKER");
+      const firstAgentOut = await driver.capture(refFirstAgent, {});
+      assert.ok(
+        !firstAgentOut.includes("SECOND_AGENT_MARKER"),
+        "expected first agent:true pane ref not to capture second agent:true pane",
+      );
+      await verifyOpenMarkers(driver, host, mB0.path, mB0.text, [mB0, mB1]);
+
+      const mC0 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "FALLBACK_ZERO_MARKER" };
+      const mC1 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "FALLBACK_ONE_MARKER" };
       const refFallback = track(
         await driver.open(host, {
           name: uniqueName("fallback-pick"),
@@ -321,9 +471,9 @@ export async function conformance(makeDriver, options = {}) {
           windows: [
             {
               panes: [
-                { run: `${nodeBin} -e "console.log('FALLBACK_ZERO_MARKER'); setTimeout(() => {}, 60000)"` },
+                { run: markerRun(nodeBin, mC0.path, mC0.text, hostOs) },
                 {
-                  run: `${nodeBin} -e "console.log('FALLBACK_ONE_MARKER'); setTimeout(() => {}, 60000)"`,
+                  run: markerRun(nodeBin, mC1.path, mC1.text, hostOs),
                   split: "vertical",
                 },
               ],
@@ -340,6 +490,7 @@ export async function conformance(makeDriver, options = {}) {
       assert.equal(fallbackCaptured, true, "expected fallback pane ref to capture FALLBACK_ZERO_MARKER");
       const fallbackOut = await driver.capture(refFallback, {});
       assert.ok(!fallbackOut.includes("FALLBACK_ONE_MARKER"), "expected fallback pane ref not to capture pane 1");
+      await verifyOpenMarkers(driver, host, mC0.path, mC0.text, [mC0, mC1]);
     });
 
     await runCase("open with run pane keeps shell alive while status becomes null on exit", async (driver, track) => {
@@ -389,6 +540,9 @@ export async function conformance(makeDriver, options = {}) {
 
     await runCase("open two windows in session mode returns agent pane ref and close closes all", async (driver, track) => {
       const name = uniqueName("multi-win");
+      const mW0P0 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "WIN_ZERO_P0_MARKER" };
+      const mW0P1 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "WIN_ZERO_P1_MARKER" };
+      const mW1P0 = { path: joinHostPath(hostTempRoot, `${uniqueName("m")}.txt`), text: "WIN_ONE_AGENT_MARKER" };
       const ref = track(
         await driver.open(host, {
           name,
@@ -398,13 +552,16 @@ export async function conformance(makeDriver, options = {}) {
           windows: [
             {
               name: "shell",
-              panes: [{ run: `${nodeBin} -e "console.log('WIN_ZERO_MARKER'); setTimeout(() => {}, 60000)"` }],
+              panes: [
+                { run: markerRun(nodeBin, mW0P0.path, mW0P0.text, hostOs) },
+                { run: markerRun(nodeBin, mW0P1.path, mW0P1.text, hostOs), split: "horizontal" },
+              ],
             },
             {
               name: "agent",
               panes: [
                 {
-                  run: `${nodeBin} -e "console.log('WIN_ONE_AGENT_MARKER'); setTimeout(() => {}, 60000)"`,
+                  run: markerRun(nodeBin, mW1P0.path, mW1P0.text, hostOs),
                   agent: true,
                 },
               ],
@@ -418,7 +575,9 @@ export async function conformance(makeDriver, options = {}) {
       );
       assert.equal(winCaptured, true, "expected session ref to capture WIN_ONE_AGENT_MARKER");
       const winOut = await driver.capture(ref, {});
-      assert.ok(!winOut.includes("WIN_ZERO_MARKER"), "expected session ref not to capture window 0");
+      assert.ok(!winOut.includes("WIN_ZERO_P0_MARKER"), "expected session ref not to capture window 0 pane 0");
+      assert.ok(!winOut.includes("WIN_ZERO_P1_MARKER"), "expected session ref not to capture window 0 pane 1");
+      await verifyOpenMarkers(driver, host, mW1P0.path, mW1P0.text, [mW0P0, mW0P1, mW1P0]);
 
       await driver.close(ref);
       assert.equal(await driver.alive(ref), false);
@@ -438,6 +597,7 @@ export async function conformance(makeDriver, options = {}) {
       );
       const found = await driver.find(host, name);
       assert.equal(found, ref);
+      assert.equal(await driver.find(host, name.slice(0, -2)), null);
       assert.equal(await driver.find(host, uniqueName("missing")), null);
     });
 
@@ -471,7 +631,7 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
         }),
       );
-      const unreported = await driver.status(liveRef);
+      const unreported = await waitForStatus(driver, liveRef);
       assertObservation(unreported);
       assert.equal(unreported.changedAt, null);
 
@@ -514,6 +674,8 @@ export async function conformance(makeDriver, options = {}) {
         } finally {
           driver.setUnreachable(unreachableHost, false);
         }
+      } else {
+        skipped.push("status: unreachable host (pass options.unreachableSession to verify)");
       }
     });
 
@@ -527,6 +689,8 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
         }),
       );
+      const ready = await waitForStatus(driver, ref);
+      assert.notEqual(ready, null, "expected non-null status after opening stayAliveRun");
       const reports = driver.reportsState(agentKind);
       if (reports) {
         if (options.triggerState) {
@@ -534,7 +698,12 @@ export async function conformance(makeDriver, options = {}) {
         } else if (typeof driver.setStatus === "function") {
           driver.setStatus(ref, { state: "working", changedAt: "2026-01-01T00:00:00.000Z" });
         }
-        const obs1 = await driver.status(ref);
+        /** @type {AgentObservation | null} */
+        let obs1 = null;
+        await waitUntil(async () => {
+          obs1 = await driver.status(ref);
+          return obs1 !== null && obs1.changedAt !== null;
+        }, 3000);
         assertObservation(obs1);
         assert.notEqual(obs1.changedAt, null);
 
@@ -547,7 +716,7 @@ export async function conformance(makeDriver, options = {}) {
         assertObservation(obs3);
         assert.equal(obs3.changedAt, obs1.changedAt);
       } else {
-        const obs1 = await driver.status(ref);
+        const obs1 = await waitForStatus(driver, ref);
         assertObservation(obs1);
         assert.equal(obs1.state, "unknown");
         assert.equal(obs1.changedAt, null);
@@ -596,7 +765,8 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
         }),
       );
-      assert.notEqual(await driver.status(ref), null, "expected non-null status before sending C-c");
+      const beforeKeys = await waitForStatus(driver, ref);
+      assert.notEqual(beforeKeys, null, "expected non-null status before sending C-c");
       await driver.keys(ref, ["C-c"]);
       if (typeof options.verifyKeys === "function") {
         await options.verifyKeys(driver, ref);
@@ -617,6 +787,8 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
         }),
       );
+      const beforeWatch1 = await waitForStatus(driver, ref1);
+      assert.notEqual(beforeWatch1, null, "expected non-null status before starting watch");
       /** @type {Array<AgentObservation | null>} */
       const seen = [];
       const ac1 = new AbortController();
@@ -629,6 +801,7 @@ export async function conformance(makeDriver, options = {}) {
         } else if (typeof driver.setStatus === "function") {
           driver.setStatus(ref1, { state: "working" });
         }
+        await waitUntil(async () => seen.some((obs) => obs !== null && obs.state === "working"), 3000);
       }
       await driver.close(ref1);
       await watching;
@@ -647,6 +820,8 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
         }),
       );
+      const beforeWatch2 = await waitForStatus(driver, ref2);
+      assert.notEqual(beforeWatch2, null, "expected non-null status before starting abort watch");
       const ac2 = new AbortController();
       const abortWatch = driver.watch(ref2, () => {}, ac2.signal);
       ac2.abort();
@@ -663,9 +838,22 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
         }),
       );
+      const otherName = uniqueName("alive-other");
+      const otherRef = track(
+        await driver.open(host, {
+          name: otherName,
+          cwd: workCwd,
+          mode: "window",
+          focus: false,
+          windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
+        }),
+      );
       assert.equal(await driver.alive(ref), true);
+      assert.equal(await driver.alive(otherRef), true);
       await driver.close(ref);
       assert.equal(await driver.alive(ref), false);
+      assert.equal(await driver.alive(otherRef), true);
+      assert.equal(await driver.find(host, otherName), otherRef);
     });
 
     await runCase("reportsState returns boolean", async (driver) => {
@@ -713,7 +901,10 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
         }),
       );
-      assert.equal(typeof (await driver.isCurrent(ref)), "boolean");
+      assert.equal(await driver.isCurrent("lane-nonexistent-session-ref"), false);
+      const current = await driver.isCurrent(ref);
+      assert.equal(typeof current, "boolean");
+      assert.equal(current, false);
     });
 
     await runCase("split creates distinct pane and close(splitRef) leaves original alive", async (driver, track) => {
@@ -771,7 +962,7 @@ export async function conformance(makeDriver, options = {}) {
 
   const passed = results.filter((r) => r.passed).length;
   const failed = results.length - passed;
-  const summary = { passed, failed, results };
+  const summary = { passed, failed, skipped, results };
 
   if (failed > 0) {
     const details = results

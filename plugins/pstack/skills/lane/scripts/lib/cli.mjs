@@ -103,8 +103,16 @@ function validateCommand(candidate, source) {
   if (cmd.run === undefined && !hasSubcommands) {
     throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: run must be a function`);
   }
-  if (cmd.stub === true && typeof cmd.run !== "function") {
-    throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: stub command must provide run`);
+  if (cmd.stub === true) {
+    if (typeof cmd.run !== "function") {
+      throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: stub command must provide run`);
+    }
+    if (cmd.flags.length > 0 || cmd.positionals.length > 0 || hasSubcommands) {
+      throw new LaneError(
+        "error",
+        `invalid command "${cmd.name}" in ${source}: stub command cannot declare flags, positionals, or subcommands`,
+      );
+    }
   }
   if (Array.isArray(cmd.subcommands)) {
     const subSeen = new Set();
@@ -170,7 +178,7 @@ export async function loadCommands(dir) {
 }
 
 /**
- * @typedef {{ long: string, short: string | null, takesValue: boolean, repeat: boolean }} FlagDef
+ * @typedef {{ long: string, short: string | null, takesValue: boolean, optionalValue: boolean, repeat: boolean }} FlagDef
  * @typedef {{
  *   inheritedFlags: Command["flags"],
  *   inheritedValues: Record<string, unknown>,
@@ -212,8 +220,9 @@ function buildFlagState(ownFlags, inherited) {
     const longName = normalizeLong(rawFlag.long);
     const shortName = normalizeShort(rawFlag.short);
     const takesValue = typeof rawFlag.value === "string" && rawFlag.value.length > 0;
+    const optionalValue = takesValue && Boolean(rawFlag.optionalValue);
     const repeat = Boolean(rawFlag.repeat);
-    const def = { long: longName, short: shortName, takesValue, repeat };
+    const def = { long: longName, short: shortName, takesValue, optionalValue, repeat };
     const prev = longMap.get(longName);
     if (prev?.short && shortMap.get(prev.short) === prev) {
       shortMap.delete(prev.short);
@@ -251,11 +260,14 @@ function buildFlagState(ownFlags, inherited) {
     }
     seenFlags.add(def.long);
     if (def.takesValue) {
+      const recorded = def.optionalValue && val === null ? true : val;
       if (def.repeat) {
         if (!Array.isArray(flags[def.long])) flags[def.long] = [];
-        /** @type {string[]} */ (flags[def.long]).push(/** @type {string} */ (val));
+        /** @type {Array<string | boolean>} */ (flags[def.long]).push(
+          /** @type {string | boolean} */ (recorded),
+        );
       } else {
-        flags[def.long] = val;
+        flags[def.long] = recorded;
       }
     } else if (def.repeat) {
       flags[def.long] = (typeof flags[def.long] === "number" ? /** @type {number} */ (flags[def.long]) : 0) + 1;
@@ -296,6 +308,10 @@ function parseFlagToken(argv, index, longMap, shortMap, recordFlag) {
         recordFlag(def, inlineVal);
         return { kind: "flag", nextIndex: index };
       }
+      if (def.optionalValue) {
+        recordFlag(def, null);
+        return { kind: "flag", nextIndex: index };
+      }
       const nextVal = argv[index + 1];
       if (index + 1 >= argv.length || isFlagShaped(nextVal)) {
         throw new UsageError(`flag "--${def.long}" requires a value`);
@@ -323,6 +339,14 @@ function parseFlagToken(argv, index, longMap, shortMap, recordFlag) {
         throw new UsageError(`unknown flag "-${ch}"`);
       }
       if (def.takesValue) {
+        if (def.optionalValue) {
+          if (j + 1 < cluster.length && cluster[j + 1] === "=") {
+            recordFlag(def, cluster.slice(j + 2));
+            break;
+          }
+          recordFlag(def, null);
+          continue;
+        }
         if (j + 1 < cluster.length) {
           recordFlag(def, cluster.slice(j + 1));
           break;
@@ -383,13 +407,15 @@ function parseLeadingFlags(command, argv, inherited) {
  * @param {Command} command
  * @param {string[]} argv
  * @param {InheritedFlagState} inherited
- * @returns {{ help: boolean, flags: Record<string, unknown>, positionals: Record<string, unknown>, _: string[] }}
+ * @returns {{ help: boolean, flags: Record<string, unknown>, positionals: Record<string, unknown>, _: string[], afterDoubleDash: string[] }}
  */
 function parseArgsInternal(command, argv, inherited) {
   const { longMap, shortMap, flags, recordFlag } = buildFlagState(command.flags ?? [], inherited);
 
   /** @type {string[]} */
   const rawPositionals = [];
+  /** @type {string[]} */
+  const postDoubleDash = [];
   let afterDoubleDash = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -397,6 +423,7 @@ function parseArgsInternal(command, argv, inherited) {
 
     if (afterDoubleDash) {
       rawPositionals.push(token);
+      postDoubleDash.push(token);
       continue;
     }
     if (token === "--") {
@@ -406,7 +433,7 @@ function parseArgsInternal(command, argv, inherited) {
 
     const res = parseFlagToken(argv, i, longMap, shortMap, recordFlag);
     if (res.kind === "help") {
-      return { help: true, flags: {}, positionals: {}, _: [] };
+      return { help: true, flags: {}, positionals: {}, _: [], afterDoubleDash: [] };
     }
     if (res.kind === "flag") {
       i = res.nextIndex;
@@ -441,23 +468,24 @@ function parseArgsInternal(command, argv, inherited) {
     throw new UsageError(`unexpected argument "${rawPositionals[posIdx]}"`);
   }
 
-  return { help: false, flags, positionals, _: rawPositionals };
+  return { help: false, flags, positionals, _: rawPositionals, afterDoubleDash: postDoubleDash };
 }
 
 /**
  * Parse `argv` strictly against `command.flags` and `command.positionals`.
  *
- * Returns `{ help: true, flags: {}, positionals: {}, _: [] }` when `-h` or `--help`
- * appears before `--`. Otherwise returns `{ help: false, flags, positionals, _ }`,
+ * Returns `{ help: true, flags: {}, positionals: {}, _: [], afterDoubleDash: [] }` when `-h` or `--help`
+ * appears before `--`. Otherwise returns `{ help: false, flags, positionals, _, afterDoubleDash }`,
  * where `flags` is indexed by normalized long names without leading dashes,
- * `positionals` is indexed by positional `name`, and `_` holds the raw positional tokens.
+ * `positionals` is indexed by positional `name`, `_` holds the raw positional tokens,
+ * and `afterDoubleDash` holds only tokens that appeared after `--`.
  *
  * Throws `UsageError` (exit code 2) on unknown flags, missing flag values,
  * repeated non-repeatable flags, missing required positionals, or unexpected extra positionals.
  *
  * @param {Command} command
  * @param {string[]} argv
- * @returns {{ help: boolean, flags: Record<string, unknown>, positionals: Record<string, unknown>, _: string[] }}
+ * @returns {{ help: boolean, flags: Record<string, unknown>, positionals: Record<string, unknown>, _: string[], afterDoubleDash: string[] }}
  */
 export function parseArgs(command, argv) {
   return parseArgsInternal(command, argv, EMPTY_INHERITED);
@@ -568,7 +596,7 @@ function formatCommandHelp(cmd, pathTokens) {
   const flagRows = (cmd.flags ?? []).map((flag) => {
     const longName = normalizeLong(flag.long);
     const shortName = normalizeShort(flag.short);
-    const valuePart = flag.value ? ` <${flag.value}>` : "";
+    const valuePart = flag.value ? (flag.optionalValue ? `[=<${flag.value}>]` : ` <${flag.value}>`) : "";
     const left = shortName ? `-${shortName}, --${longName}${valuePart}` : `--${longName}${valuePart}`;
     return /** @type {[string, string]} */ ([left, flag.summary]);
   });
@@ -600,7 +628,9 @@ function findCommand(commands, token) {
  */
 async function dispatchCommand(cmd, argv, context, pathTokens, inherited = EMPTY_INHERITED) {
   if (cmd.stub === true) {
-    if (argv.length === 1 && (argv[0] === "-h" || argv[0] === "--help")) {
+    const ddIdx = argv.indexOf("--");
+    const beforeDd = ddIdx === -1 ? argv : argv.slice(0, ddIdx);
+    if (beforeDd.some((tok) => tok === "-h" || tok === "--help")) {
       context.stdout.write(formatCommandHelp(cmd, pathTokens));
       return 0;
     }
@@ -608,6 +638,7 @@ async function dispatchCommand(cmd, argv, context, pathTokens, inherited = EMPTY
       flags: {},
       positionals: {},
       _: argv,
+      afterDoubleDash: ddIdx === -1 ? [] : argv.slice(ddIdx + 1),
     });
   }
 
@@ -628,6 +659,7 @@ async function dispatchCommand(cmd, argv, context, pathTokens, inherited = EMPTY
           flags: parsed.flags,
           positionals: parsed.positionals,
           _: parsed._,
+          afterDoubleDash: parsed.afterDoubleDash,
         };
         return await cmd.run(context, runArgs);
       }
@@ -667,6 +699,7 @@ async function dispatchCommand(cmd, argv, context, pathTokens, inherited = EMPTY
         flags: parsed.flags,
         positionals: parsed.positionals,
         _: parsed._,
+        afterDoubleDash: parsed.afterDoubleDash,
       };
       return await cmd.run(context, runArgs);
     }
@@ -691,6 +724,7 @@ async function dispatchCommand(cmd, argv, context, pathTokens, inherited = EMPTY
     flags: parsed.flags,
     positionals: parsed.positionals,
     _: parsed._,
+    afterDoubleDash: parsed.afterDoubleDash,
   };
   return await /** @type {NonNullable<Command["run"]>} */ (cmd.run)(context, runArgs);
 }

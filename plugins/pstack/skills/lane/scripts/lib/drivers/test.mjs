@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { LaneError } from "../errors.mjs";
@@ -146,6 +147,59 @@ async function runLocalPut(localPath, hostPath) {
       `failed to put "${localPath}" to "${hostPath}": ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+/**
+ * Evaluate a `+`-concatenated sequence of single-quoted string literals.
+ * @param {string} expr
+ * @returns {string | null}
+ */
+function evalSingleQuotedConcat(expr) {
+  /** @type {string[]} */
+  const parts = [];
+  const tokenRe = /\s*'((?:\\.|[^'\\])*)'\s*/y;
+  let pos = 0;
+  while (pos < expr.length) {
+    tokenRe.lastIndex = pos;
+    const match = tokenRe.exec(expr);
+    if (!match) return null;
+    parts.push(match[1].replaceAll("\\'", "'").replaceAll("\\\\", "\\"));
+    pos = tokenRe.lastIndex;
+    if (pos < expr.length) {
+      if (expr[pos] !== "+") return null;
+      pos++;
+    }
+  }
+  return parts.length > 0 ? parts.join("") : null;
+}
+
+/**
+ * Simulate output (and local marker file writes) for `Pane.run` commands in the test driver.
+ * @param {string} runText
+ * @param {string | null} host
+ * @returns {string}
+ */
+function simulateRunOutput(runText, host) {
+  const writeRe = /require\(['"]node:fs['"]\)\.writeFileSync\(\s*'((?:\\.|[^'\\])*)'\s*,\s*([^)]+)\)/;
+  const writeMatch = writeRe.exec(runText);
+  if (writeMatch) {
+    const targetPath = writeMatch[1].replaceAll("\\'", "'").replaceAll("\\\\", "\\");
+    const content = evalSingleQuotedConcat(writeMatch[2].trim());
+    if (content !== null && host === null && existsSync(dirname(targetPath))) {
+      writeFileSync(targetPath, content, "utf8");
+    }
+  }
+
+  const logRe = /console\.log\(\s*([^)]+)\)/;
+  const logMatch = logRe.exec(runText);
+  if (logMatch) {
+    const logged = evalSingleQuotedConcat(logMatch[1].trim());
+    if (logged !== null) {
+      return `${logged}\n`;
+    }
+  }
+
+  return `${runText}\n`;
 }
 
 /**
@@ -367,14 +421,15 @@ export function createTestDriver(options = {}) {
 
   /**
    * @param {Pane} spec
+   * @param {string | null} host
    * @returns {{ output: string, atShell: boolean }}
    */
-  function initialPaneState(spec) {
+  function initialPaneState(spec, host) {
     if (spec.run === undefined && spec.argv === undefined) {
       return { output: "", atShell: true };
     }
     if (typeof spec.run === "string") {
-      return { output: `${spec.run}\n`, atShell: false };
+      return { output: simulateRunOutput(spec.run, host), atShell: false };
     }
     if (Array.isArray(spec.argv)) {
       return { output: `${spec.argv.join(" ")}\n`, atShell: false };
@@ -487,7 +542,7 @@ export function createTestDriver(options = {}) {
         for (let pIdx = 0; pIdx < win.panes.length; pIdx++) {
           const spec = win.panes[pIdx];
           const ref = `test-pane-${++paneSeq}`;
-          const init = initialPaneState(spec);
+          const init = initialPaneState(spec, host);
           /** @type {PaneRecord} */
           const pane = {
             ref,
@@ -716,7 +771,7 @@ export function createTestDriver(options = {}) {
       assertReachable(parentPane.host);
 
       const ref = `test-pane-${++paneSeq}`;
-      const init = initialPaneState(paneSpec);
+      const init = initialPaneState(paneSpec, parentPane.host);
       /** @type {PaneRecord} */
       const childPane = {
         ref,

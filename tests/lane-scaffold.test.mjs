@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
@@ -142,6 +142,17 @@ function stripJsComments(source) {
 }
 
 /**
+ * @param {string} clause
+ * @returns {string[]}
+ */
+function extractDestructuredNames(clause) {
+  return clause
+    .split(",")
+    .map((part) => part.trim().replace(/^\.\.\./, "").split(/[:=]/)[0].trim())
+    .filter((name) => name.length > 0);
+}
+
+/**
  * @param {string} source
  * @returns {string[]}
  */
@@ -152,6 +163,9 @@ function findShellExecViolations(source) {
 
   if (/\bshell\s*:\s*true\b/.test(code)) {
     violations.push("sets shell: true");
+  }
+  if (/\bshell\s*:\s*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)/.test(code)) {
+    violations.push("sets shell to a string path");
   }
   if (/\bexecSync\b/.test(code)) {
     violations.push("references execSync");
@@ -189,38 +203,187 @@ function findShellExecViolations(source) {
     }
   }
 
-  const dynamicCpRe = /(?:import|require)\s*\(\s*["'](?:node:)?child_process["']\s*\)\s*(?:\.\s*exec\b)/;
-  if (dynamicCpRe.test(code)) {
+  const dynamicDirectRe = /(?:\(\s*await\s+)?(?:import|require)\s*\(\s*["'](?:node:)?child_process["']\s*\)\s*\)?\s*\.\s*(?:exec|execSync)\b/;
+  if (dynamicDirectRe.test(code)) {
     violations.push("dynamically calls child_process.exec");
+  }
+
+  const dynamicDestructureRe =
+    /(?:const|let|var)\s*\{([\s\S]*?)\}\s*=\s*(?:await\s+)?(?:import|require)\s*\(\s*["'](?:node:)?child_process["']\s*\)/g;
+  for (const match of code.matchAll(dynamicDestructureRe)) {
+    const names = extractDestructuredNames(match[1]);
+    if (names.includes("exec")) {
+      violations.push("dynamically destructures exec from child_process");
+    }
+    if (names.includes("execSync")) {
+      violations.push("dynamically destructures execSync from child_process");
+    }
+  }
+
+  const dynamicThenDestructureRe =
+    /\bimport\s*\(\s*["'](?:node:)?child_process["']\s*\)\s*\.\s*then\s*\(\s*(?:async\s*)?\(\s*\{([\s\S]*?)\}/g;
+  for (const match of code.matchAll(dynamicThenDestructureRe)) {
+    const names = extractDestructuredNames(match[1]);
+    if (names.includes("exec")) {
+      violations.push("dynamically destructures exec in import().then()");
+    }
+    if (names.includes("execSync")) {
+      violations.push("dynamically destructures execSync in import().then()");
+    }
+  }
+
+  const dynamicAliasRe =
+    /(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s+)?(?:import|require)\s*\(\s*["'](?:node:)?child_process["']\s*\)/g;
+  for (const match of code.matchAll(dynamicAliasRe)) {
+    const alias = match[1];
+    if (new RegExp(`\\b${alias}\\s*\\.\\s*(?:exec|execSync)\\s*\\(`).test(code)) {
+      violations.push(`calls ${alias}.exec() on dynamically imported child_process`);
+    }
+  }
+
+  const dynamicThenAliasRe =
+    /\bimport\s*\(\s*["'](?:node:)?child_process["']\s*\)\s*\.\s*then\s*\(\s*(?:async\s*)?\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*=>/g;
+  for (const match of code.matchAll(dynamicThenAliasRe)) {
+    const alias = match[1];
+    if (new RegExp(`\\b${alias}\\s*\\.\\s*(?:exec|execSync)\\s*\\(`).test(code)) {
+      violations.push(`calls ${alias}.exec() in import().then()`);
+    }
   }
 
   return violations;
 }
 
 /**
- * @param {string} source
- * @returns {Set<string>}
+ * Extract a balanced `{...}` type expression starting at the index right after `{`.
+ * @param {string} text
+ * @param {number} startAfterOpenBrace
+ * @returns {{ expr: string, endIndex: number } | null}
  */
-function extractJsdocTypedefs(source) {
-  /** @type {Set<string>} */
-  const names = new Set();
-  const tagRe = /@typedef\s*\{/g;
-  for (const match of source.matchAll(tagRe)) {
-    let idx = (match.index ?? 0) + match[0].length;
-    let depth = 1;
-    while (idx < source.length && depth > 0) {
-      const ch = source[idx];
-      if (ch === "{") depth++;
-      else if (ch === "}") depth--;
-      idx++;
-    }
-    if (depth === 0) {
-      const tail = source.slice(idx);
+function readBalancedTypeExpr(text, startAfterOpenBrace) {
+  let idx = startAfterOpenBrace;
+  let depth = 1;
+  while (idx < text.length && depth > 0) {
+    const ch = text[idx];
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    idx++;
+  }
+  if (depth !== 0) return null;
+  const raw = text.slice(startAfterOpenBrace, idx - 1);
+  const expr = raw
+    .split("\n")
+    .map((line) => line.replace(/^\s*\*\s?/, "").trim())
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return { expr, endIndex: idx };
+}
+
+/**
+ * Parse every JSDoc `@typedef` block along with its type expression and `@property` map.
+ * @param {string} source
+ * @returns {Map<string, { typeExpr: string, properties: Map<string, { type: string, optional: boolean }> }>}
+ */
+function parseJsdocTypedefs(source) {
+  /** @type {Map<string, { typeExpr: string, properties: Map<string, { type: string, optional: boolean }> }>} */
+  const defs = new Map();
+  const blockRe = /\/\*\*[\s\S]*?\*\//g;
+
+  for (const blockMatch of source.matchAll(blockRe)) {
+    const block = blockMatch[0];
+    const typedefRe = /@typedef\s*\{/g;
+    const matches = [...block.matchAll(typedefRe)];
+    for (let m = 0; m < matches.length; m++) {
+      const match = matches[m];
+      const start = (match.index ?? 0) + match[0].length;
+      const sliceEnd = m + 1 < matches.length ? (matches[m + 1].index ?? block.length) : block.length;
+      const section = block.slice(0, sliceEnd);
+      const typeInfo = readBalancedTypeExpr(section, start);
+      if (!typeInfo) continue;
+
+      const tail = section.slice(typeInfo.endIndex);
       const nameMatch = tail.match(/^\s*([A-Za-z_$][A-Za-z0-9_$]*)/);
-      if (nameMatch) names.add(nameMatch[1]);
+      if (!nameMatch) continue;
+      const name = nameMatch[1];
+
+      /** @type {Map<string, { type: string, optional: boolean }>} */
+      const properties = new Map();
+      const propTail = tail.slice(nameMatch[0].length);
+      const propRe = /@property\s*\{/g;
+      for (const propMatch of propTail.matchAll(propRe)) {
+        const propStart = (propMatch.index ?? 0) + propMatch[0].length;
+        const propType = readBalancedTypeExpr(propTail, propStart);
+        if (!propType) continue;
+        const propAfter = propTail.slice(propType.endIndex);
+        const propNameMatch = propAfter.match(/^\s*(\[)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\])?/);
+        if (propNameMatch) {
+          properties.set(propNameMatch[2], {
+            type: propType.expr,
+            optional: Boolean(propNameMatch[1]),
+          });
+        }
+      }
+
+      defs.set(name, { typeExpr: typeInfo.expr, properties });
     }
   }
-  return names;
+  return defs;
+}
+
+/**
+ * Verify that `source` declares each expected JSDoc typedef with its structural kind and core properties/tokens.
+ * Superset-safe: extra optional or required fields added by later units are permitted.
+ *
+ * @param {string} source
+ * @param {Record<string, { kind: "object", properties: string[] } | { kind: "union" | "function", mustInclude: string[] }>} expectations
+ * @returns {string[]}
+ */
+function verifyTypedefShapes(source, expectations) {
+  const defs = parseJsdocTypedefs(source);
+  /** @type {string[]} */
+  const errors = [];
+
+  for (const [name, spec] of Object.entries(expectations)) {
+    const def = defs.get(name);
+    if (!def) {
+      errors.push(`missing @typedef ${name}`);
+      continue;
+    }
+    if (spec.kind === "object") {
+      if (def.typeExpr !== "object") {
+        errors.push(`@typedef ${name} must be {object}, got {${def.typeExpr}}`);
+        continue;
+      }
+      for (const prop of spec.properties) {
+        const found = def.properties.get(prop);
+        if (!found || found.type.length === 0) {
+          errors.push(`@typedef ${name} missing @property ${prop}`);
+        }
+      }
+    } else if (spec.kind === "union") {
+      if (!def.typeExpr.includes("|")) {
+        errors.push(`@typedef ${name} must be a union type, got {${def.typeExpr}}`);
+        continue;
+      }
+      for (const token of spec.mustInclude) {
+        if (!def.typeExpr.includes(token)) {
+          errors.push(`@typedef ${name} union missing ${token}`);
+        }
+      }
+    } else if (spec.kind === "function") {
+      if (!def.typeExpr.includes("=>")) {
+        errors.push(`@typedef ${name} must be a function type, got {${def.typeExpr}}`);
+        continue;
+      }
+      for (const token of spec.mustInclude) {
+        if (!def.typeExpr.includes(token)) {
+          errors.push(`@typedef ${name} function type missing ${token}`);
+        }
+      }
+    }
+  }
+
+  return errors;
 }
 
 function assertValidCommandShape(cmd) {
@@ -249,7 +412,10 @@ function assertValidCommandShape(cmd) {
     expect(typeof pos.name).toBe("string");
     expect(pos.name.length).toBeGreaterThan(0);
   }
-  expect(typeof cmd.run).toBe("function");
+  const hasSubcommands = Array.isArray(cmd.subcommands) && cmd.subcommands.length > 0;
+  if (cmd.run !== undefined || !hasSubcommands) {
+    expect(typeof cmd.run).toBe("function");
+  }
   if (cmd.subcommands !== undefined) {
     expect(Array.isArray(cmd.subcommands)).toBe(true);
     for (const sub of cmd.subcommands) {
@@ -442,43 +608,150 @@ describe("2. Library & driver exports", () => {
     });
   });
 
-  test("types.mjs declares JSDoc @typedef for all 25 plan data shapes", () => {
+  test("types.mjs declares JSDoc @typedef shapes and core properties for all 25 plan data shapes", () => {
     const typesPath = join(libDir, "types.mjs");
     expect(existsSync(typesPath)).toBe(true);
     const source = readFileSync(typesPath, "utf8");
-    const declared = extractJsdocTypedefs(source);
 
-    const requiredShapes = [
-      "Lane",
-      "Host",
-      "Config",
-      "PaneSpec",
-      "SessionLayout",
-      "AgentEntry",
-      "Hooks",
-      "FileLists",
-      "HookVars",
-      "DriverState",
-      "AgentObservation",
-      "SentTurn",
-      "Target",
-      "RemoveOpts",
-      "Landing",
-      "Pane",
-      "Window",
-      "OpenOpts",
-      "AgentLaunch",
-      "LaneDriver",
-      "Pointer",
-      "Io",
-      "Context",
-      "Command",
-      "ParityCase",
-    ];
+    /** @type {Record<string, { kind: "object", properties: string[] } | { kind: "union" | "function", mustInclude: string[] }>} */
+    const requiredShapes = {
+      Lane: {
+        kind: "object",
+        properties: [
+          "handle",
+          "project",
+          "host",
+          "mux",
+          "worktree",
+          "branch",
+          "base",
+          "agent",
+          "session",
+          "launch",
+          "epoch",
+          "extraWindows",
+          "mode",
+          "target",
+          "parentSession",
+          "headless",
+          "homecoming",
+          "createdAt",
+        ],
+      },
+      Host: { kind: "object", properties: ["os", "projects"] },
+      Config: {
+        kind: "object",
+        properties: [
+          "location",
+          "main_branch",
+          "base_branch",
+          "worktree_dir",
+          "worktree_naming",
+          "worktree_prefix",
+          "layout",
+          "agent",
+          "agents",
+          "hooks",
+          "files",
+          "remote_files",
+          "merge_strategy",
+          "merge_keep",
+          "confirm_unmerged_removal",
+          "auto_name",
+          "nerdfont",
+          "status_icons",
+          "placement",
+          "hosts",
+          "cleanup",
+          "github",
+          "parity",
+        ],
+      },
+      PaneSpec: {
+        kind: "object",
+        properties: ["name", "command", "focus", "zoom", "split", "size", "percentage", "target"],
+      },
+      SessionLayout: {
+        kind: "object",
+        properties: [
+          "windows",
+          "fromWindowsKey",
+          "mode",
+          "windowPlacement",
+          "sessionGrouping",
+          "windowPrefix",
+          "defaultSession",
+          "promptFileOnly",
+        ],
+      },
+      AgentEntry: { kind: "object", properties: ["command", "type", "args", "env"] },
+      Hooks: { kind: "object", properties: ["shell", "post_create", "pre_merge", "pre_remove"] },
+      FileLists: { kind: "object", properties: ["copy", "symlink"] },
+      HookVars: { kind: "union", mustInclude: ['"post_create"', '"pre_merge"', '"pre_remove"'] },
+      DriverState: {
+        kind: "union",
+        mustInclude: ['"idle"', '"working"', '"blocked"', '"done"', '"error"', '"unknown"'],
+      },
+      AgentObservation: { kind: "object", properties: ["state", "changedAt", "activeAt", "now"] },
+      SentTurn: { kind: "object", properties: ["at", "state", "changedAt"] },
+      Target: { kind: "object", properties: ["lane", "worktree", "branch", "host"] },
+      RemoveOpts: { kind: "object", properties: ["hooks", "keepBranch", "checked"] },
+      Landing: { kind: "function", mustInclude: ["Promise<", '"landed"', '"conflicted"'] },
+      Pane: { kind: "object", properties: ["run", "argv", "env", "agent", "split"] },
+      Window: { kind: "object", properties: ["name", "panes"] },
+      OpenOpts: { kind: "object", properties: ["name", "cwd", "windows", "mode", "focus"] },
+      AgentLaunch: {
+        kind: "object",
+        properties: ["agent", "kind", "argv", "env", "prompt", "input", "bangDelay", "nameCommand"],
+      },
+      LaneDriver: { kind: "object", properties: ["id", ...DRIVER_METHODS] },
+      Pointer: { kind: "object", properties: ["handle", "project", "host", "mux", "worktree"] },
+      Io: { kind: "object", properties: ["os", "exec", "put", "read", "shellArgv"] },
+      Context: {
+        kind: "object",
+        properties: [
+          "cwd",
+          "env",
+          "home",
+          "dirs",
+          "stdout",
+          "stderr",
+          "now",
+          "config",
+          "driverFor",
+          "local",
+          "ioFor",
+          "hostName",
+          "self",
+        ],
+      },
+      Command: { kind: "object", properties: ["name", "aliases", "summary", "flags", "positionals"] },
+      ParityCase: { kind: "object", properties: ["name", "command", "setup", "argv", "compare"] },
+    };
 
-    for (const shape of requiredShapes) {
-      expect(declared.has(shape)).toBe(true);
-    }
+    expect(Object.keys(requiredShapes).length).toBe(25);
+    expect(verifyTypedefShapes(source, requiredShapes)).toEqual([]);
+
+    const bogusSingle = "/** @typedef {number} Lane */";
+    expect(verifyTypedefShapes(bogusSingle, { Lane: requiredShapes.Lane }).length).toBeGreaterThan(0);
+
+    const bogusAll = Object.keys(requiredShapes)
+      .map((name) => `/** @typedef {number} ${name} */`)
+      .join("\n");
+    expect(verifyTypedefShapes(bogusAll, requiredShapes).length).toBe(25);
+
+    const missingProp = "/**\n * @typedef {object} Target\n * @property {Lane | null} lane\n */";
+    expect(verifyTypedefShapes(missingProp, { Target: requiredShapes.Target }).length).toBe(3);
+
+    const withExtraOptional = `/**
+ * @typedef {object} Target
+ * @property {Lane | null} lane
+ * @property {string} worktree
+ * @property {string | null} branch
+ * @property {string} host
+ * @property {string} [futureField]
+ */`;
+    expect(verifyTypedefShapes(withExtraOptional, { Target: requiredShapes.Target })).toEqual([]);
   });
 });
 
@@ -505,13 +778,33 @@ describe("3. No shell execution & vendor isolation", () => {
     expect(findShellExecViolations('import { execSync } from "child_process";').length).toBeGreaterThan(0);
     expect(findShellExecViolations('import * as cp from "node:child_process"; cp.exec("ls");').length).toBeGreaterThan(0);
     expect(findShellExecViolations('spawn("git", ["status"], { shell: true });').length).toBeGreaterThan(0);
+    expect(findShellExecViolations('spawn("git", ["status"], { shell: "/bin/sh" });').length).toBeGreaterThan(0);
+    expect(findShellExecViolations("spawn('git', ['status'], { shell: '/bin/bash' });").length).toBeGreaterThan(0);
+    expect(findShellExecViolations("spawn('git', ['status'], { shell: `/bin/sh` });").length).toBeGreaterThan(0);
+    expect(
+      findShellExecViolations('const { exec } = await import("node:child_process"); exec("ls");').length,
+    ).toBeGreaterThan(0);
+    expect(
+      findShellExecViolations('const { execSync } = await import("child_process");').length,
+    ).toBeGreaterThan(0);
+    expect(
+      findShellExecViolations('(await import("node:child_process")).exec("ls");').length,
+    ).toBeGreaterThan(0);
+    expect(
+      findShellExecViolations('import("child_process").then(({ exec }) => exec("ls"));').length,
+    ).toBeGreaterThan(0);
+    expect(
+      findShellExecViolations('const cp = await import("node:child_process"); cp.exec("ls");').length,
+    ).toBeGreaterThan(0);
     expect(
       findShellExecViolations(`
-        // Never use execSync or shell: true here.
+        // Never use execSync, shell: true, or shell: "/bin/sh" here.
         import { spawn } from "node:child_process";
+        const { spawn: dynSpawn } = await import("node:child_process");
         const m = /foo/.exec("foobar");
         await io.exec(["git", "status"]);
         spawn("git", ["status"], { shell: false });
+        dynSpawn("git", ["status"], { shell: false });
       `),
     ).toEqual([]);
   });
@@ -569,6 +862,7 @@ export const command = {
   name: "stubby",
   aliases: [],
   summary: "Placeholder command.",
+  stub: true,
   flags: [],
   positionals: [],
   async run(context) {
@@ -633,7 +927,35 @@ export const command = {
       },
     },
   ],
-  async run() {
+};
+`,
+      "utf8",
+    );
+
+    await writeFile(
+      join(dir, "remote-demo.mjs"),
+      `
+export const command = {
+  name: "remote-demo",
+  aliases: [],
+  summary: "Inspect and manage remote hosts.",
+  flags: [{ long: "json", summary: "Emit JSON output" }],
+  positionals: [],
+  subcommands: [
+    {
+      name: "list",
+      aliases: ["ls"],
+      summary: "List configured remotes.",
+      flags: [],
+      positionals: [],
+      async run(context, args) {
+        context.stdout.write(JSON.stringify({ sub: "list", json: Boolean(args.json) }) + "\\n");
+        return 0;
+      },
+    },
+  ],
+  async run(context, args) {
+    context.stdout.write(JSON.stringify({ parent: true, json: Boolean(args.json) }) + "\\n");
     return 0;
   },
 };
@@ -683,7 +1005,7 @@ export const command = {
 
     const loaded = await loadCommands(dir);
     const visible = loaded.filter((c) => !c.hidden);
-    expect(visible.map((c) => c.name)).toEqual(["fail", "hello", "manage", "stubby"]);
+    expect(visible.map((c) => c.name)).toEqual(["fail", "hello", "manage", "remote-demo", "stubby"]);
     expect(visible.some((c) => c.name === "_secret")).toBe(false);
     expect(loaded.some((c) => c.name === "_secret")).toBe(true);
 
@@ -706,17 +1028,39 @@ export const command = {
     expect(runIo.out()).toBe("ran-hidden\n");
   });
 
-  test("fixture stub command writes not implemented and exits 70", async () => {
+  test("fixture stub command exits 70 bare or with arbitrary args, and still serves --help", async () => {
     const dir = await makeTempDir("lane-cli-stub-");
     await writeFixtureCommands(dir);
 
-    const io = captureStreams();
-    const code = await main(["stubby"], defaultContext({ stdout: io.stdout, stderr: io.stderr }), {
+    const bareIo = captureStreams();
+    const bareCode = await main(["stubby"], defaultContext({ stdout: bareIo.stdout, stderr: bareIo.stderr }), {
       commandsDir: dir,
     });
-    expect(code).toBe(70);
-    expect(code).toBe(EXIT.notImplemented);
-    expect(io.out()).toContain("not implemented");
+    expect(bareCode).toBe(70);
+    expect(bareCode).toBe(EXIT.notImplemented);
+    expect(bareIo.out()).toContain("not implemented");
+    expect(bareIo.err()).toBe("");
+
+    const withArgsIo = captureStreams();
+    const withArgsCode = await main(
+      ["stubby", "my-feature", "--base", "main", "--json"],
+      defaultContext({ stdout: withArgsIo.stdout, stderr: withArgsIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(withArgsCode).toBe(70);
+    expect(withArgsCode).toBe(EXIT.notImplemented);
+    expect(withArgsIo.out()).toContain("not implemented");
+    expect(withArgsIo.err()).toBe("");
+
+    const helpIo = captureStreams();
+    const helpCode = await main(
+      ["stubby", "--help"],
+      defaultContext({ stdout: helpIo.stdout, stderr: helpIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(helpCode).toBe(0);
+    expect(helpIo.out()).toContain("Usage: lane stubby");
+    expect(helpIo.err()).toBe("");
   });
 
   test("subcommands dispatch on first positional, support help, and reject unknown subcommands", async () => {
@@ -766,6 +1110,195 @@ export const command = {
     });
     expect(emptySubCode).toBe(2);
     expect(emptySubIo.err()).toContain("Usage: lane manage");
+
+    const parentBareIo = captureStreams();
+    const parentBareCode = await main(
+      ["remote-demo"],
+      defaultContext({ stdout: parentBareIo.stdout, stderr: parentBareIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(parentBareCode).toBe(0);
+    expect(JSON.parse(parentBareIo.out())).toEqual({ parent: true, json: false });
+
+    const preFlagSubIo = captureStreams();
+    const preFlagSubCode = await main(
+      ["remote-demo", "--json", "list"],
+      defaultContext({ stdout: preFlagSubIo.stdout, stderr: preFlagSubIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(preFlagSubCode).toBe(0);
+    expect(JSON.parse(preFlagSubIo.out())).toEqual({ sub: "list", json: true });
+
+    const postFlagSubIo = captureStreams();
+    const postFlagSubCode = await main(
+      ["remote-demo", "list", "--json"],
+      defaultContext({ stdout: postFlagSubIo.stdout, stderr: postFlagSubIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(postFlagSubCode).toBe(0);
+    expect(JSON.parse(postFlagSubIo.out())).toEqual({ sub: "list", json: true });
+
+    const dupFlagSubIo = captureStreams();
+    const dupFlagSubCode = await main(
+      ["remote-demo", "--json", "list", "--json"],
+      defaultContext({ stdout: dupFlagSubIo.stdout, stderr: dupFlagSubIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(dupFlagSubCode).toBe(2);
+    expect(dupFlagSubIo.err()).toContain("--json");
+
+    const parentHelpIo = captureStreams();
+    const parentHelpCode = await main(
+      ["remote-demo", "--help"],
+      defaultContext({ stdout: parentHelpIo.stdout, stderr: parentHelpIo.stderr }),
+      { commandsDir: dir },
+    );
+    expect(parentHelpCode).toBe(0);
+    expect(parentHelpIo.err()).toBe("");
+    expect(parentHelpIo.out()).toContain("list");
+    expect(parentHelpIo.out()).toContain("--json");
+  });
+
+  test("lane help prints top-level, command, and subcommand help and rejects unknown commands", async () => {
+    const dir = await makeTempDir("lane-cli-help-");
+    await writeFixtureCommands(dir);
+
+    const topIo = captureStreams();
+    expect(
+      await main(["help"], defaultContext({ stdout: topIo.stdout, stderr: topIo.stderr }), { commandsDir: dir }),
+    ).toBe(0);
+    expect(topIo.err()).toBe("");
+    expect(topIo.out()).toContain("Usage: lane <command> [options]");
+    expect(topIo.out()).toContain("hello");
+    expect(topIo.out()).toContain("remote-demo");
+    expect(topIo.out()).not.toContain("_secret");
+
+    const cmdIo = captureStreams();
+    expect(
+      await main(["help", "hello"], defaultContext({ stdout: cmdIo.stdout, stderr: cmdIo.stderr }), {
+        commandsDir: dir,
+      }),
+    ).toBe(0);
+    expect(cmdIo.err()).toBe("");
+    expect(cmdIo.out()).toContain("Usage: lane hello");
+    expect(cmdIo.out()).toContain("--loud");
+
+    const subIo = captureStreams();
+    expect(
+      await main(["help", "remote-demo", "list"], defaultContext({ stdout: subIo.stdout, stderr: subIo.stderr }), {
+        commandsDir: dir,
+      }),
+    ).toBe(0);
+    expect(subIo.err()).toBe("");
+    expect(subIo.out()).toContain("Usage: lane remote-demo list");
+
+    const badIo = captureStreams();
+    expect(
+      await main(["help", "nonexistent"], defaultContext({ stdout: badIo.stdout, stderr: badIo.stderr }), {
+        commandsDir: dir,
+      }),
+    ).toBe(2);
+    expect(badIo.out()).toBe("");
+    expect(badIo.err()).toContain("nonexistent");
+  });
+
+  test("value flags reject flag-shaped next tokens, allow inline and bare '-', and reject repeated non-repeatable flags", async () => {
+    const dir = await makeTempDir("lane-cli-flag-guards-");
+    await writeFile(
+      join(dir, "wait.mjs"),
+      `
+export const command = {
+  name: "wait",
+  aliases: [],
+  summary: "Wait for a status.",
+  flags: [
+    { long: "status", short: "s", value: "STATE", summary: "Target status" },
+    { long: "force", short: "f", summary: "Force wait" },
+  ],
+  positionals: [{ name: "target", required: true }],
+  async run(context, args) {
+    context.stdout.write(JSON.stringify({ status: args.status, force: args.force, target: args.target }) + "\\n");
+    return 0;
+  },
+};
+`,
+      "utf8",
+    );
+
+    const waitSpec = {
+      name: "wait",
+      aliases: [],
+      summary: "Wait for a status.",
+      flags: [
+        { long: "status", short: "s", value: "STATE", summary: "Target status" },
+        { long: "force", short: "f", summary: "Force wait" },
+      ],
+      positionals: [{ name: "target", required: true }],
+      async run() {
+        return 0;
+      },
+    };
+
+    expect(() => parseArgs(waitSpec, ["--status", "--no-such-flag", "example"])).toThrow(UsageError);
+    expect(() => parseArgs(waitSpec, ["-s", "-x", "example"])).toThrow(UsageError);
+    expect(parseArgs(waitSpec, ["--status=-val", "example"]).flags.status).toBe("-val");
+    expect(parseArgs(waitSpec, ["--status", "-", "example"]).flags.status).toBe("-");
+    expect(parseArgs(waitSpec, ["-s", "-", "example"]).flags.status).toBe("-");
+
+    expect(() => parseArgs(waitSpec, ["--status", "done", "--status", "working", "example"])).toThrow(UsageError);
+    expect(() => parseArgs(waitSpec, ["-f", "-f", "example"])).toThrow(UsageError);
+    expect(() => parseArgs(waitSpec, ["-ff", "example"])).toThrow(UsageError);
+    expect(() => parseArgs(waitSpec, ["--force", "-f", "example"])).toThrow(UsageError);
+
+    const flagShapedIo = captureStreams();
+    expect(
+      await main(
+        ["wait", "--status", "--no-such-flag", "example"],
+        defaultContext({ stdout: flagShapedIo.stdout, stderr: flagShapedIo.stderr }),
+        { commandsDir: dir },
+      ),
+    ).toBe(2);
+    expect(flagShapedIo.err()).toContain("--status");
+
+    const inlineIo = captureStreams();
+    expect(
+      await main(
+        ["wait", "--status=-val", "example"],
+        defaultContext({ stdout: inlineIo.stdout, stderr: inlineIo.stderr }),
+        { commandsDir: dir },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(inlineIo.out())).toEqual({ status: "-val", force: false, target: "example" });
+
+    const dashIo = captureStreams();
+    expect(
+      await main(
+        ["wait", "--status", "-", "example"],
+        defaultContext({ stdout: dashIo.stdout, stderr: dashIo.stderr }),
+        { commandsDir: dir },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(dashIo.out())).toEqual({ status: "-", force: false, target: "example" });
+
+    const dupValueIo = captureStreams();
+    expect(
+      await main(
+        ["wait", "--status", "done", "--status", "working", "example"],
+        defaultContext({ stdout: dupValueIo.stdout, stderr: dupValueIo.stderr }),
+        { commandsDir: dir },
+      ),
+    ).toBe(2);
+    expect(dupValueIo.err()).toContain("--status");
+
+    const dupBoolIo = captureStreams();
+    expect(
+      await main(
+        ["wait", "-f", "-f", "example"],
+        defaultContext({ stdout: dupBoolIo.stdout, stderr: dupBoolIo.stderr }),
+        { commandsDir: dir },
+      ),
+    ).toBe(2);
+    expect(dupBoolIo.err()).toContain("--force");
   });
 
   test("unknown command, unknown flag, and empty argv exit 2", async () => {
@@ -957,6 +1490,17 @@ describe("5. Context & Io (context.mjs)", () => {
       config: join(fakeHome, ".config", "lane"),
       state: join(fakeHome, ".local", "state", "lane"),
     });
+
+    if (process.platform !== "win32") {
+      const winStyle = defaultContext({
+        home: fakeHome,
+        env: { XDG_CONFIG_HOME: "C:/copied/config", XDG_STATE_HOME: "\\\\srv\\share" },
+      });
+      expect(winStyle.dirs).toEqual({
+        config: join(fakeHome, ".config", "lane"),
+        state: join(fakeHome, ".local", "state", "lane"),
+      });
+    }
   });
 
   test("local.exec runs real argv and captures code, stdout, stderr, cwd, and env", async () => {
@@ -980,6 +1524,14 @@ describe("5. Context & Io (context.mjs)", () => {
 
     const nonZero = await ctx.local.exec(["node", "-e", "process.exit(9)"]);
     expect(nonZero.code).toBe(9);
+
+    try {
+      await ctx.local.exec(["node", "bad\0arg"]);
+      throw new Error("expected local.exec to reject NUL byte");
+    } catch (err) {
+      expect(err).toBeInstanceOf(LaneError);
+      expect(/** @type {LaneError} */ (err).kind).toBe("error");
+    }
   });
 
   test("local.put writes and atomically replaces files; local.read reads or returns null", async () => {
@@ -1137,6 +1689,20 @@ nested:
 });
 
 describe("7. Driver contract & test driver", () => {
+  /**
+   * Wrap a driver so ONLY `id` and the 19 `DRIVER_METHODS` are exposed (no test-only helpers).
+   * @param {ReturnType<typeof createTestDriver>} raw
+   * @param {Partial<Record<typeof DRIVER_METHODS[number], (...args: any[]) => any>>} [overrides]
+   */
+  function toContractOnlyDriver(raw, overrides = {}) {
+    /** @type {Record<string, unknown>} */
+    const proxy = { id: raw.id };
+    for (const method of DRIVER_METHODS) {
+      proxy[method] = overrides[method] ?? raw[method].bind(raw);
+    }
+    return /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").LaneDriver} */ (proxy);
+  }
+
   test("conformance suite passes every case on createTestDriver with 0 failures", async () => {
     const summary = await conformance(() => createTestDriver());
     expect(summary.failed).toBe(0);
@@ -1144,19 +1710,286 @@ describe("7. Driver contract & test driver", () => {
     expect(summary.passed).toBe(summary.results.length);
   });
 
-  test("assertDriver accepts valid drivers and rejects invalid id or missing methods", () => {
+  test("conformance works on a contract-only driver with and without options.unreachableSession", async () => {
+    const rawByProxy = new WeakMap();
+    const expectedKeys = ["id", ...DRIVER_METHODS].sort();
+    const UNREACHABLE_REF = "contract-unreachable-session-ref";
+
+    /** @type {string[]} */
+    const statusCallsWithOpt = [];
+    const summaryWithOpt = await conformance(
+      () => {
+        const raw = createTestDriver();
+        const proxy = toContractOnlyDriver(raw, {
+          async status(session) {
+            statusCallsWithOpt.push(session);
+            if (session === UNREACHABLE_REF) {
+              throw new LaneError("error", "remote host unreachable");
+            }
+            return raw.status(session);
+          },
+        });
+        expect(Object.keys(proxy).sort()).toEqual(expectedKeys);
+        rawByProxy.set(proxy, raw);
+        return proxy;
+      },
+      {
+        unreachableSession: UNREACHABLE_REF,
+        triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerState: async (d, ref, state) =>
+          rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+      },
+    );
+    expect(summaryWithOpt.failed).toBe(0);
+    expect(summaryWithOpt.passed).toBe(summaryWithOpt.results.length);
+    expect(statusCallsWithOpt).toContain(UNREACHABLE_REF);
+
+    await expect(
+      conformance(
+        () => {
+          const raw = createTestDriver();
+          const proxy = toContractOnlyDriver(raw, {
+            async status(session) {
+              if (session === UNREACHABLE_REF) return null;
+              return raw.status(session);
+            },
+          });
+          rawByProxy.set(proxy, raw);
+          return proxy;
+        },
+        {
+          unreachableSession: UNREACHABLE_REF,
+          triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+          triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+          triggerState: async (d, ref, state) =>
+            rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+        },
+      ),
+    ).rejects.toThrow(/status handles gone, exited to shell, unreported agent, and unreachable host/);
+
+    /** @type {Set<string>} */
+    const openedRefs = new Set();
+    /** @type {string[]} */
+    const statusCallsWithoutOpt = [];
+    const summaryWithoutOpt = await conformance(
+      () => {
+        const raw = createTestDriver();
+        const proxy = toContractOnlyDriver(raw, {
+          async open(host, opts) {
+            const ref = await raw.open(host, opts);
+            openedRefs.add(ref);
+            return ref;
+          },
+          async status(session) {
+            statusCallsWithoutOpt.push(session);
+            return raw.status(session);
+          },
+        });
+        rawByProxy.set(proxy, raw);
+        return proxy;
+      },
+      {
+        unreachableHost: "never-pass-host-to-status",
+        triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerState: async (d, ref, state) =>
+          rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+      },
+    );
+    expect(summaryWithoutOpt.failed).toBe(0);
+    expect(statusCallsWithoutOpt).not.toContain("never-pass-host-to-status");
+    expect(
+      statusCallsWithoutOpt.every((s) => s === "lane-nonexistent-session-ref" || openedRefs.has(s)),
+    ).toBe(true);
+  });
+
+  test("conformance passes 100% on a faithful-exit driver where echo and process.exit(0) exit immediately", async () => {
+    const rawByProxy = new WeakMap();
+    const summary = await conformance(
+      () => {
+        const raw = createTestDriver();
+        const proxy = toContractOnlyDriver(raw, {
+          async open(host, opts) {
+            const ref = await raw.open(host, opts);
+            const info = raw.paneInfo(ref);
+            if (info) {
+              if (typeof info.spec.run === "string" && /^\s*echo\b/.test(info.spec.run)) {
+                raw.exitProgram(ref);
+              } else if (
+                Array.isArray(info.spec.argv) &&
+                info.spec.argv.some((arg) => arg.includes("process.exit(0)"))
+              ) {
+                raw.exitProgram(ref);
+              }
+            }
+            return ref;
+          },
+        });
+        rawByProxy.set(proxy, raw);
+        return proxy;
+      },
+      {
+        triggerState: async (d, ref, state) =>
+          rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+      },
+    );
+    expect(summary.failed).toBe(0);
+    expect(summary.passed).toBe(summary.results.length);
+  });
+
+  test("conformance passes 100% on a no-state tmux driver whose status always returns unknown with null changedAt/activeAt", async () => {
+    const rawByProxy = new WeakMap();
+    const summary = await conformance(
+      () => {
+        const raw = createTestDriver({ id: "tmux", reportsState: false });
+        const proxy = toContractOnlyDriver(raw, {
+          reportsState: () => false,
+          async status(session) {
+            const obs = await raw.status(session);
+            if (obs === null) return null;
+            return { state: "unknown", changedAt: null, activeAt: null, now: obs.now };
+          },
+        });
+        rawByProxy.set(proxy, raw);
+        return proxy;
+      },
+      {
+        triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+        triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+      },
+    );
+    expect(summary.failed).toBe(0);
+    expect(summary.passed).toBe(summary.results.length);
+  });
+
+  test("conformance on a remote host uses driver.exec for put readback and runs node rather than controller execPath", async () => {
+    const remoteRoot = realpathSync(await makeTempDir("lane-conf-sim-remote-"));
+    const virtualPrefix = "/sim-remote-fs";
+    const mapToReal = (val) =>
+      val.startsWith(virtualPrefix) ? join(remoteRoot, val.slice(virtualPrefix.length)) : val;
+
+    /** @type {Array<{ host: string | null, argv: string[] }>} */
+    const execCalls = [];
+    /** @type {Array<{ host: string | null, localPath: string, hostPath: string }>} */
+    const putCalls = [];
+
+    const summary = await conformance(
+      () => {
+        const raw = createTestDriver();
+        return {
+          ...raw,
+          async exec(host, argv, opts = {}) {
+            execCalls.push({ host, argv: [...argv] });
+            const mappedArgv = argv.map((arg) => mapToReal(arg));
+            const mappedOpts = {
+              ...opts,
+              cwd: typeof opts?.cwd === "string" ? mapToReal(opts.cwd) : opts?.cwd,
+              env: {
+                ...(opts?.env ?? {}),
+                TMPDIR: remoteRoot,
+                TEMP: remoteRoot,
+                TMP: remoteRoot,
+              },
+            };
+            const res = await raw.exec(host, mappedArgv, mappedOpts);
+            return {
+              ...res,
+              stdout: res.stdout.split(remoteRoot).join(virtualPrefix),
+            };
+          },
+          async put(host, localPath, hostPath) {
+            putCalls.push({ host, localPath, hostPath });
+            expect(host).toBe("remote-host");
+            expect(hostPath.startsWith(`${virtualPrefix}/`)).toBe(true);
+            expect(existsSync(hostPath)).toBe(false);
+            return raw.put(host, localPath, mapToReal(hostPath));
+          },
+        };
+      },
+      { host: "remote-host" },
+    );
+
+    expect(summary.failed).toBe(0);
+    expect(summary.passed).toBe(summary.results.length);
+    expect(execCalls.length).toBeGreaterThan(0);
+    expect(execCalls.every((c) => c.host === "remote-host")).toBe(true);
+    expect(execCalls.every((c) => c.argv[0] === "node")).toBe(true);
+    if (process.execPath !== "node") {
+      expect(execCalls.some((c) => c.argv[0] === process.execPath)).toBe(false);
+    }
+    expect(putCalls.length).toBe(2);
+    expect(
+      execCalls.some((c) => c.argv.some((arg) => arg.startsWith(`${virtualPrefix}/`) && arg.endsWith("/put-dst.txt"))),
+    ).toBe(true);
+  });
+
+  test(
+    "conformance catches broken contract-only drivers for agent:true pick, two-window session mode, and keys C-c",
+    async () => {
+      const rawByProxy = new WeakMap();
+      let errorMsg = "";
+      try {
+        await conformance(
+          () => {
+            const raw = createTestDriver();
+            const proxy = toContractOnlyDriver(raw, {
+              async open(host, opts) {
+                const windows = opts.mode === "session" ? opts.windows.slice(0, 1) : opts.windows;
+                const stripped = windows.map((win) => ({
+                  ...win,
+                  panes: win.panes.map((pane) => ({ ...pane, agent: false })),
+                }));
+                return raw.open(host, { ...opts, windows: stripped });
+              },
+              async keys() {},
+            });
+            expect(Object.keys(proxy).sort()).toEqual(["id", ...DRIVER_METHODS].sort());
+            rawByProxy.set(proxy, raw);
+            return proxy;
+          },
+          {
+            triggerShellExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerArgvExit: async (d, ref) => rawByProxy.get(d).exitProgram(ref),
+            triggerState: async (d, ref, state) =>
+              rawByProxy.get(d).setStatus(ref, { state, changedAt: "2026-01-01T00:00:00.000Z" }),
+          },
+        );
+        throw new Error("expected conformance to fail on broken contract-only driver");
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+
+      expect(errorMsg).toContain("open selects first agent:true pane and falls back to windows[0].panes[0]");
+      expect(errorMsg).toContain("open two windows in session mode returns agent pane ref and close closes all");
+      expect(errorMsg).toContain("keys delivers C-c");
+    },
+    15000,
+  );
+
+  test("assertDriver accepts valid drivers and rejects invalid id or missing methods with LaneError(error)", () => {
     const valid = createTestDriver();
     expect(() => assertDriver(valid)).not.toThrow();
 
-    expect(() => assertDriver(null)).toThrow();
-    expect(() => assertDriver("not-an-object")).toThrow();
-    expect(() => assertDriver({ ...valid, id: "unknown" })).toThrow();
-    expect(() => assertDriver({ ...valid, id: "" })).toThrow();
+    const expectLaneError = (fn) => {
+      try {
+        fn();
+        throw new Error("expected assertDriver to throw LaneError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(LaneError);
+        expect(/** @type {LaneError} */ (err).kind).toBe("error");
+      }
+    };
+
+    expectLaneError(() => assertDriver(null));
+    expectLaneError(() => assertDriver("not-an-object"));
+    expectLaneError(() => assertDriver({ ...valid, id: "unknown" }));
+    expectLaneError(() => assertDriver({ ...valid, id: "" }));
 
     for (const method of DRIVER_METHODS) {
       const broken = { ...valid };
       delete broken[method];
-      expect(() => assertDriver(broken)).toThrow();
+      expectLaneError(() => assertDriver(broken));
     }
   });
 
@@ -1232,5 +2065,69 @@ describe("7. Driver contract & test driver", () => {
     await driver.close(ref);
     expect(driver.calls.close).toEqual([{ session: ref }]);
     expect(await driver.alive(ref)).toBe(false);
+  });
+
+  test("createTestDriver handles bare shell panes, watch notifications from enqueueStatus, argv close with split, and NUL-byte exec rejection", async () => {
+    const driver = createTestDriver();
+
+    const bareRef = await driver.open(null, {
+      name: "bare-shell-pane",
+      cwd: tmpdir(),
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{}] }],
+    });
+    expect(await driver.alive(bareRef)).toBe(true);
+    expect(await driver.status(bareRef)).toBeNull();
+
+    const watchRef = await driver.open(null, {
+      name: "watch-enqueue-pane",
+      cwd: tmpdir(),
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ run: "agent-cli", agent: true }] }],
+    });
+    /** @type {Array<string | null>} */
+    const seenStates = [];
+    const ac = new AbortController();
+    const watchDone = driver.watch(
+      watchRef,
+      (obs) => {
+        seenStates.push(obs ? obs.state : null);
+      },
+      ac.signal,
+    );
+
+    driver.enqueueStatus(watchRef, [{ state: "working" }, { state: "done" }, null]);
+    expect((await driver.status(watchRef))?.state).toBe("working");
+    expect((await driver.status(watchRef))?.state).toBe("done");
+    expect(await driver.status(watchRef)).toBeNull();
+    await watchDone;
+    expect(seenStates).toEqual(["working", "done", null]);
+
+    const argvRef = await driver.open(null, {
+      name: "argv-with-split",
+      cwd: tmpdir(),
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ argv: ["node", "-e", "process.exit(0)"], agent: true }] }],
+    });
+    const splitRef = await driver.split(argvRef, { cwd: tmpdir(), run: "tail -f /dev/null", split: "horizontal" });
+    driver.exitProgram(argvRef);
+    expect(await driver.alive(argvRef)).toBe(false);
+    expect(await driver.alive(splitRef)).toBe(true);
+    expect(await driver.find(null, "argv-with-split")).toBe(argvRef);
+
+    await driver.close(argvRef);
+    expect(await driver.alive(splitRef)).toBe(false);
+    expect(await driver.find(null, "argv-with-split")).toBeNull();
+
+    try {
+      await driver.exec(null, ["node", "bad\0arg"], {});
+      throw new Error("expected driver.exec to reject NUL byte");
+    } catch (err) {
+      expect(err).toBeInstanceOf(LaneError);
+      expect(/** @type {LaneError} */ (err).kind).toBe("error");
+    }
   });
 });

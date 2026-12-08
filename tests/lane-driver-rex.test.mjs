@@ -1784,6 +1784,364 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(stripped).toContainEqual(["block", "close", "-s", "session:tmp", "block:tmp"]);
     expect(stripped).toContainEqual(["kill", "session:tmp"]);
   });
+
+  test("epoch and adopt throw LaneError on transport timeout while exec wait timeout still returns code 1", async () => {
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") return { stdout: JSON.stringify({ api_revision: 37 }) };
+      if (sub[0] === "api" && sub[2] === "server.status") {
+        return { code: 124, timedOut: true, stderr: "timeout" };
+      }
+      if (sub[0] === "api" && sub[2] === "target.resolve") {
+        return { code: 124, timedOut: true, stderr: "timeout" };
+      }
+      if (sub[0] === "ls") return { stdout: JSON.stringify([{ session_id: "session:s1" }]) };
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        return { stdout: JSON.stringify({ block_id: "block:b1" }) };
+      }
+      if (sub[0] === "wait") {
+        return { code: 124, timedOut: true, stderr: "timeout" };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    await expect(driver.epoch("linux-box")).rejects.toThrow(LaneError);
+    await expect(driver.adopt("linux-box", "block:b1")).rejects.toThrow(LaneError);
+
+    const execRes = await driver.exec("linux-box", ["sleep", "30"], { timeoutMs: 100 });
+    expect(execRes.code).toBe(1);
+    expect(execRes.stderr).toMatch(/timed out/i);
+  });
+
+  test("watch runs client_connected attach sync even after fallback timer fires on slow connections", async () => {
+    let phase = 0;
+    const { transport, streams } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method.endsWith("process")) return { stdout: JSON.stringify({ foreground: { pid: 90, name: "claude" } }) };
+        if (method.endsWith("title")) return { stdout: JSON.stringify({ title: "Claude" }) };
+        if (method.endsWith("program_status")) {
+          if (phase === 0) return { stdout: "[]" };
+          return {
+            stdout: JSON.stringify([
+              { state: "working", updated_at: "2026-12-08T12:00:05.000Z", owner: { pid: 90, name: "claude" } },
+            ]),
+          };
+        }
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      now: () => new Date("2026-12-08T12:00:05.500Z"),
+      timings: { watchAttachSyncMs: 20 },
+    });
+    const ref = encodeRef({ host: null, kind: "window", sessionId: "session:s1", windowId: "window:w1", blockId: "block:b1" });
+
+    const seen = [];
+    const ac = new AbortController();
+    const watchPromise = driver.watch(ref, (obs) => {
+      seen.push(obs);
+      if (obs?.state === "working") ac.abort();
+    }, ac.signal);
+
+    await new Promise((r) => setTimeout(r, 45));
+    expect(seen).toEqual([]);
+
+    phase = 1;
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: {
+          session_id: "session:s1",
+          event: { type: "client_connected", payload: { connected_at: "2026-12-08T12:00:05.500Z" } },
+        },
+      }),
+    );
+
+    await watchPromise;
+    expect(seen.length).toBe(1);
+    expect(seen[0]?.state).toBe("working");
+  });
+
+  test("remote status does not cache 0 on transient clock probe failure and floors now at activeAt under asymmetric RTT", async () => {
+    let clockNowMs = Date.parse("2026-12-08T12:00:00.915Z");
+    let probeAttempt = 0;
+
+    const { transport, calls, streams } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method.endsWith("process")) return { stdout: JSON.stringify({ foreground: { pid: 77, name: "claude" } }) };
+        if (method.endsWith("title")) return { stdout: JSON.stringify({ title: "Claude" }) };
+        if (method.endsWith("program_status")) {
+          return {
+            stdout: JSON.stringify([
+              { state: "working", updated_at: "2026-12-08T12:02:01.000Z", owner: { pid: 77, name: "claude" } },
+            ]),
+          };
+        }
+      }
+      if (sub[0] === "ls") return { code: 1, stderr: "transient ls error" };
+      return { code: 0, stdout: "{}" };
+    });
+
+    let streamSpawns = 0;
+    const origSpawnStream = transport.spawnStream;
+    transport.spawnStream = (args, opts) => {
+      streamSpawns += 1;
+      probeAttempt += 1;
+      const stream = origSpawnStream(args, opts);
+      const ctrl = streams[streams.length - 1];
+      if (probeAttempt === 1) {
+        queueMicrotask(() => ctrl.emitClose(1, "transient disconnect"));
+      } else {
+        queueMicrotask(() => {
+          ctrl.emitLine(
+            JSON.stringify({
+              type: "session_event",
+              payload: {
+                session_id: "session:s1",
+                event: { type: "client_connected", payload: { connected_at: "2026-12-08T12:02:00.915Z" } },
+              },
+            }),
+          );
+        });
+      }
+      return stream;
+    };
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      now: () => new Date(clockNowMs),
+      timings: { clockProbeTimeoutMs: 50 },
+    });
+    const ref = encodeRef({ host: "linux-box", kind: "window", sessionId: "session:s1", windowId: "window:w1", blockId: "block:b1" });
+
+    const first = await driver.status(ref);
+    expect(first?.now).toBe("2026-12-08T12:02:01.000Z");
+    expect(streamSpawns).toBe(1);
+
+    const second = await driver.status(ref);
+    expect(streamSpawns).toBe(2);
+    expect(second?.activeAt).toBe("2026-12-08T12:02:01.000Z");
+    expect(second?.now).toBe("2026-12-08T12:02:01.000Z");
+
+    clockNowMs = Date.parse("2026-12-08T12:00:02.915Z");
+    const third = await driver.status(ref);
+    expect(streamSpawns).toBe(2);
+    expect(third?.now).toBe("2026-12-08T12:02:02.000Z");
+    expect(calls.some((c) => stripHostPrefix(c.args)[0] === "ls")).toBe(true);
+  });
+
+  test("cold remote watch reuses its own client_connected for clock offset and abort stops clock probe before spawning exec blocks", async () => {
+    const { transport, calls, streams } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method.endsWith("process")) return { stdout: JSON.stringify({ foreground: { pid: 55, name: "claude" } }) };
+        if (method.endsWith("title")) return { stdout: JSON.stringify({ title: "Claude" }) };
+        if (method.endsWith("program_status")) {
+          return {
+            stdout: JSON.stringify([
+              { state: "working", updated_at: "2026-12-08T12:05:00.000Z", owner: { pid: 55, name: "claude" } },
+            ]),
+          };
+        }
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driverWarm = createDriver({
+      transport,
+      env: {},
+      now: () => new Date("2026-12-08T12:00:00.000Z"),
+      timings: { watchAttachSyncMs: 250 },
+    });
+    const ref = encodeRef({ host: "linux-box", kind: "window", sessionId: "session:s1", windowId: "window:w1", blockId: "block:b1" });
+
+    const seen = [];
+    const ac1 = new AbortController();
+    const watch1 = driverWarm.watch(ref, (obs) => {
+      seen.push(obs);
+      if (obs?.state === "working") ac1.abort();
+    }, ac1.signal);
+
+    expect(streams.length).toBe(1);
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: {
+          session_id: "session:s1",
+          event: { type: "client_connected", payload: { connected_at: "2026-12-08T12:05:05.000Z" } },
+        },
+      }),
+    );
+    await watch1;
+    expect(streams.length).toBe(1);
+    expect(seen[0]?.now).toBe("2026-12-08T12:05:05.000Z");
+
+    const abortCalls = [];
+    const abortStreams = [];
+    let resolveLs = null;
+    const abortTransport = {
+      run(args, opts) {
+        abortCalls.push({ args, opts });
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "block" && sub[1] === "call") {
+          const method = sub[6];
+          if (method.endsWith("process")) return Promise.resolve({ code: 0, stdout: JSON.stringify({ foreground: { pid: 55, name: "claude" } }), stderr: "", timedOut: false, spawnError: null });
+          if (method.endsWith("title")) return Promise.resolve({ code: 0, stdout: JSON.stringify({ title: "Claude" }), stderr: "", timedOut: false, spawnError: null });
+          if (method.endsWith("program_status")) return Promise.resolve({ code: 0, stdout: JSON.stringify([{ state: "working", updated_at: "2026-12-08T12:00:00.000Z", owner: { pid: 55, name: "claude" } }]), stderr: "", timedOut: false, spawnError: null });
+        }
+        if (sub[0] === "ls") {
+          return new Promise((resolve) => {
+            resolveLs = () => resolve({ code: 0, stdout: JSON.stringify([{ session_id: "session:s1" }]), stderr: "", timedOut: false, spawnError: null });
+          });
+        }
+        return Promise.resolve({ code: 0, stdout: "{}", stderr: "", timedOut: false, spawnError: null });
+      },
+      spawnStream(args, opts) {
+        let onCloseCb = () => {};
+        const s = {
+          args,
+          opts,
+          killed: false,
+          onLine() {},
+          onClose(cb) {
+            onCloseCb = cb;
+          },
+          emitClose(code, stderr) {
+            onCloseCb(code, stderr);
+          },
+          kill() {
+            s.killed = true;
+          },
+        };
+        abortStreams.push(s);
+        return s;
+      },
+    };
+
+    const driverAbort = createDriver({
+      transport: abortTransport,
+      env: {},
+      timings: { watchAttachSyncMs: 0, clockProbeTimeoutMs: 5000 },
+    });
+    const ac2 = new AbortController();
+    const watch2 = driverAbort.watch(ref, () => {}, ac2.signal);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(abortStreams.length).toBe(2);
+    abortStreams[1].emitClose(1, "no events");
+    await new Promise((r) => setTimeout(r, 5));
+    expect(resolveLs).not.toBeNull();
+    ac2.abort();
+    resolveLs();
+    await watch2;
+    const execBlockCalls = abortCalls.filter((c) => stripHostPrefix(c.args)[4] === "session.new_block");
+    expect(execBlockCalls.length).toBe(0);
+    expect(calls.filter((c) => stripHostPrefix(c.args)[4] === "session.new_block").length).toBe(0);
+  });
+
+  test("open calls selectSessionOnClient on focus:true for remote and empty hosts and applies Pane.focus on brand-new grouped session when focus:false", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") return { stdout: JSON.stringify({ api_revision: 37 }) };
+      if (sub[0] === "ls") return { stdout: "[]" };
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:new1",
+            initial_windows: [{ window_id: "window:nw1", block_ids: ["block:nb1", "block:nb2"] }],
+          }),
+        };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: "window:rw1", block_ids: ["block:rb1"] }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+
+    await driver.open("linux-box", {
+      name: "rem",
+      mode: "window",
+      focus: true,
+      windows: [{ panes: [{ cwd: "/tmp", agent: true }] }],
+    });
+    expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+      "do",
+      "session.select",
+      "--args",
+      JSON.stringify({ session_id: "session:new1" }),
+    ]);
+
+    calls.length = 0;
+    await driver.open(null, {
+      name: "emp",
+      mode: "window",
+      focus: true,
+      windows: [{ panes: [{ cwd: "/tmp", agent: true }] }],
+    });
+    expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+      "do",
+      "session.select",
+      "--args",
+      JSON.stringify({ session_id: "session:new1" }),
+    ]);
+
+    calls.length = 0;
+    await driver.open(null, {
+      name: "grp",
+      mode: "window",
+      focus: false,
+      group: { project: "alpha" },
+      windows: [
+        {
+          panes: [
+            { cwd: "/tmp", agent: true },
+            { cwd: "/tmp", split: "horizontal", focus: true },
+          ],
+        },
+      ],
+    });
+    const grpStripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(grpStripped).toContainEqual(["block", "focus", "-s", "session:new1", "block:nb2"]);
+    expect(grpStripped.some((a) => a[0] === "do" && a[1] === "session.select")).toBe(false);
+  });
+
+  test("isShellForeground falls through empty fg.name and selectProgramStatus treats empty owner.name as omitted", async () => {
+    const picked = selectProgramStatus(
+      [{ state: "working", updated_at: "2026-12-08T12:00:00Z", owner: { pid: 50, name: "" } }],
+      { pid: 50, name: "claude" },
+    );
+    expect(picked?.state).toBe("working");
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method.endsWith("process")) {
+          return { stdout: JSON.stringify({ foreground: { pid: 42, name: "", argv0: "-zsh" } }) };
+        }
+        if (method.endsWith("title")) return { stdout: JSON.stringify({ title: "zsh" }) };
+        if (method.endsWith("program_status")) {
+          return { stdout: JSON.stringify([{ state: "working", updated_at: "2026-12-08T12:00:00Z" }]) };
+        }
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({ host: null, kind: "window", sessionId: "session:s1", windowId: "window:w1", blockId: "block:b1" });
+    expect(await driver.status(ref)).toBeNull();
+  });
 });
 
 function probeLocalRex() {

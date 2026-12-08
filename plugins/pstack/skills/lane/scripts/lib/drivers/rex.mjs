@@ -426,7 +426,7 @@ export function selectProgramStatus(records, foreground = null) {
     if (owner.pid != null && foreground.pid != null && owner.pid !== foreground.pid) {
       return false;
     }
-    if (owner.name != null && !matchesForegroundName(owner.name, foreground)) {
+    if (owner.name != null && owner.name !== "" && !matchesForegroundName(owner.name, foreground)) {
       return false;
     }
     return true;
@@ -687,7 +687,13 @@ function truncateToWholeSecond(input) {
 function isShellForeground(proc) {
   if (!proc || !isPlainObject(proc.foreground)) return false;
   const fg = proc.foreground;
-  const fgName = normalizeExeName(fg.name ?? fg.argv0 ?? fg.command ?? (Array.isArray(fg.argv) ? fg.argv[0] : ""));
+  const fgName = normalizeExeName(
+    (typeof fg.name === "string" && fg.name) ||
+      (typeof fg.argv0 === "string" && fg.argv0) ||
+      (typeof fg.command === "string" && fg.command) ||
+      (Array.isArray(fg.argv) && typeof fg.argv[0] === "string" && fg.argv[0]) ||
+      "",
+  );
   if (!fgName) return false;
   return SHELL_NAMES.has(fgName) || LOGIN_WRAPPERS.has(fgName);
 }
@@ -698,6 +704,7 @@ function isShellForeground(proc) {
  */
 function isConnectionError(res) {
   if (res.spawnError) return true;
+  if (res.timedOut) return true;
   if (res.code === 4) return true;
   if (res.code === 3) return false;
   const msg = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
@@ -1154,10 +1161,11 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string | null} host
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<ReturnType<typeof extractWhoamiFields> | null>}
    */
-  async function readWhoami(host) {
-    const res = await runRex(host, ["whoami", "--json"]);
+  async function readWhoami(host, opts = {}) {
+    const res = await runRex(host, ["whoami", "--json"], opts);
     if (res.code !== 0) return null;
     const parsed = tryParseJson(res.stdout);
     if (!parsed) return null;
@@ -1183,10 +1191,11 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string | null} host
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<Array<Record<string, any>>>}
    */
-  async function listSessions(host) {
-    const res = await runRex(host, ["ls", "--json"]);
+  async function listSessions(host, opts = {}) {
+    const res = await runRex(host, ["ls", "--json"], opts);
     if (res.code !== 0) {
       throw new LaneError("error", `rex ls failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
     }
@@ -1216,12 +1225,13 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string | null} host
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<string | null>}
    */
-  async function resolveDefaultSessionId(host) {
+  async function resolveDefaultSessionId(host, opts = {}) {
     if (!defaultSession) return null;
     if (defaultSession.startsWith("session:")) return defaultSession;
-    const sessions = await listSessions(host);
+    const sessions = await listSessions(host, opts);
     const match = sessions.find(
       (s) => (s?.session_id ?? s?.id) === defaultSession || (s?.label ?? s?.name) === defaultSession,
     );
@@ -1230,27 +1240,34 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string | null} host
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<{ sessionId: string, temporary: boolean }>}
    */
-  async function ensureWorkingSession(host) {
-    const resolvedDefault = await resolveDefaultSessionId(host);
+  async function ensureWorkingSession(host, opts = {}) {
+    if (opts.signal?.aborted) {
+      throw new LaneError("error", "exec aborted");
+    }
+    const resolvedDefault = await resolveDefaultSessionId(host, opts);
     if (resolvedDefault) {
       return { sessionId: resolvedDefault, temporary: false };
     }
     if (host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0) {
-      const who = await readWhoami(null);
+      const who = await readWhoami(null, opts);
       if (who?.sessionId) {
         return { sessionId: who.sessionId, temporary: false };
       }
     }
-    const sessions = await listSessions(host);
+    const sessions = await listSessions(host, opts);
+    if (opts.signal?.aborted) {
+      throw new LaneError("error", "exec aborted");
+    }
     for (const s of sessions) {
       const id = s?.session_id ?? s?.id;
       if (typeof id === "string" && id.length > 0) {
         return { sessionId: id, temporary: false };
       }
     }
-    const created = await runRex(host, ["api", "call", "session.create", "{}"]);
+    const created = await runRex(host, ["api", "call", "session.create", "{}"], opts);
     const createdJson = tryParseJson(created.stdout);
     const createdId = createdJson?.session_id ?? createdJson?.id ?? null;
     if (created.code !== 0 || typeof createdId !== "string" || createdId.length === 0) {
@@ -1417,7 +1434,11 @@ export function createDriver(deps = {}) {
 
     const t0 = now().getTime();
     const probeAc = new AbortController();
-    const onParentAbort = () => probeAc.abort();
+    let cancelProbe = () => {};
+    const onParentAbort = () => {
+      probeAc.abort();
+      cancelProbe();
+    };
     signal?.addEventListener("abort", onParentAbort, { once: true });
 
     let measuredOffset = null;
@@ -1434,6 +1455,7 @@ export function createDriver(deps = {}) {
           } catch {}
           resolveProbe(val);
         };
+        cancelProbe = () => done(null);
 
         const timer = setTimeout(() => done(null), timings.clockProbeTimeoutMs);
         timer.unref?.();
@@ -1475,13 +1497,14 @@ export function createDriver(deps = {}) {
       signal?.removeEventListener("abort", onParentAbort);
     }
 
-    if (measuredOffset === null && !signal?.aborted) {
+    if (measuredOffset === null && !signal?.aborted && !remoteClockOffsetCache.has(key)) {
       try {
         const execStart = now().getTime();
-        const res = await driver.exec(
+        const res = await execInternal(
           host,
           [jsBinFor(host), "-e", "process.stdout.write(String(Date.now()))"],
           { timeoutMs: timings.clockProbeTimeoutMs },
+          signal,
         );
         const execEnd = now().getTime();
         const remoteMs = Number(res.stdout.trim());
@@ -1491,11 +1514,11 @@ export function createDriver(deps = {}) {
       } catch {}
     }
 
-    const offset = measuredOffset ?? 0;
-    if (measuredOffset !== null || !signal?.aborted) {
-      remoteClockOffsetCache.set(key, offset);
+    if (measuredOffset !== null) {
+      remoteClockOffsetCache.set(key, measuredOffset);
+      return measuredOffset;
     }
-    return offset;
+    return remoteClockOffsetCache.get(key) ?? 0;
   }
 
   /**
@@ -1603,7 +1626,6 @@ export function createDriver(deps = {}) {
 
     const serverNowRaw = psRes.parsed?.now ?? psRes.parsed?.server_time ?? null;
     const hostNowMs = await resolveHostNowMs(ref.host, ref.sessionId, serverNowRaw, opts.signal);
-    const nowIso = truncateToWholeSecond(hostNowMs) ?? new Date(hostNowMs).toISOString();
 
     if (selected !== null) {
       /** @type {DriverState} */
@@ -1620,6 +1642,11 @@ export function createDriver(deps = {}) {
         changedAtTracker.set(trackerKey, { state, changedAt });
       }
 
+      const activeMs = activeAt ? Date.parse(activeAt) : 0;
+      const changedMs = changedAt ? Date.parse(changedAt) : 0;
+      const flooredNowMs = Math.max(hostNowMs, activeMs, changedMs);
+      const nowIso = truncateToWholeSecond(flooredNowMs) ?? new Date(flooredNowMs).toISOString();
+
       /** @type {AgentObservation} */
       const obs = { state, changedAt, activeAt, now: nowIso };
       if (title !== undefined) obs.title = title;
@@ -1628,6 +1655,7 @@ export function createDriver(deps = {}) {
     }
 
     changedAtTracker.delete(trackerKey);
+    const nowIso = truncateToWholeSecond(hostNowMs) ?? new Date(hostNowMs).toISOString();
     /** @type {AgentObservation} */
     const obs = {
       state: "unknown",
@@ -1638,6 +1666,194 @@ export function createDriver(deps = {}) {
     if (title !== undefined) obs.title = title;
     if (app !== undefined) obs.app = app;
     return obs;
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {string[]} argv
+   * @param {ExecOpts} [opts]
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<ExecResult>}
+   */
+  async function execInternal(host, argv, opts = {}, signal = undefined) {
+    if (!Array.isArray(argv) || argv.length === 0 || typeof argv[0] !== "string" || argv[0].length === 0) {
+      throw new LaneError("error", "exec requires a non-empty argv array");
+    }
+    for (const arg of argv) {
+      if (typeof arg !== "string" || arg.includes("\0")) {
+        throw new LaneError("error", "exec argv elements must be strings without NUL bytes");
+      }
+    }
+    if (signal?.aborted) {
+      throw new LaneError("error", "exec aborted");
+    }
+
+    const working = await ensureWorkingSession(host, { signal });
+    if (signal?.aborted) {
+      if (working.temporary) {
+        try {
+          await runRex(host, ["kill", working.sessionId]);
+        } catch {}
+      }
+      throw new LaneError("error", "exec aborted");
+    }
+
+    const jsBin = jsBinFor(host);
+    const payloadArg = JSON.stringify({
+      argv,
+      cwd: opts?.cwd,
+      env: opts?.env,
+      timeoutMs: opts?.timeoutMs,
+    });
+
+    /** @type {Record<string, unknown>} */
+    const termOptions = {
+      command: [jsBin, "-e", EXEC_HELPER_SCRIPT, "--", payloadArg],
+      exit: { on_completion: false },
+    };
+    if (isAbsolutePath(jsBin)) {
+      termOptions.shell = SHELL_NONE;
+      termOptions.login = false;
+    }
+
+    const createPayload = {
+      flavor: TERMINAL_FLAVOR,
+      options: termOptions,
+    };
+
+    let blockId = null;
+    try {
+      const created = await runRex(
+        host,
+        [
+          "api",
+          "call",
+          "-s",
+          working.sessionId,
+          "session.new_block",
+          JSON.stringify(createPayload),
+        ],
+        { signal },
+      );
+      const createdJson = tryParseJson(created.stdout);
+      blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
+      if (signal?.aborted) {
+        throw new LaneError("error", "exec aborted");
+      }
+      if (created.code !== 0 || typeof blockId !== "string" || blockId.length === 0) {
+        throw new LaneError(
+          "error",
+          `rex exec failed to create block (${created.code}): ${created.stderr.trim() || created.stdout.trim()}`,
+        );
+      }
+
+      const hasTimeout =
+        typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
+      const waitSec = hasTimeout
+        ? Math.max(5, Math.ceil(opts.timeoutMs / 1000) + 5)
+        : timings.execWaitSec;
+      const waitTimeoutMs = Math.max(timings.commandTimeoutMs, (waitSec + 5) * 1000);
+
+      const waitRes = await runRex(
+        host,
+        ["wait", "-s", working.sessionId, blockId, "--for", `${waitSec}s`, "--json"],
+        { timeoutMs: waitTimeoutMs, signal },
+      );
+      if (signal?.aborted) {
+        throw new LaneError("error", "exec aborted");
+      }
+
+      if (!waitRes.timedOut && isConnectionError(waitRes)) {
+        throw new LaneError(
+          "error",
+          `rex wait failed (${waitRes.code}): ${waitRes.stderr.trim() || waitRes.stdout.trim()}`,
+        );
+      }
+      if (waitRes.timedOut || (waitRes.code !== 0 && /timed out/i.test(waitRes.stderr))) {
+        return { code: 1, stdout: "", stderr: `command timed out: ${argv[0]}` };
+      }
+
+      const capRes = await runRex(
+        host,
+        [
+          "capture",
+          "-s",
+          working.sessionId,
+          "-b",
+          blockId,
+          "--trim",
+          "--unwrap",
+        ],
+        { signal },
+      );
+      if (signal?.aborted) {
+        throw new LaneError("error", "exec aborted");
+      }
+      if (capRes.code !== 0) {
+        throw new LaneError(
+          "error",
+          `rex capture failed (${capRes.code}): ${capRes.stderr.trim() || capRes.stdout.trim()}`,
+        );
+      }
+
+      const clean = stripVTControlCharacters(capRes.stdout);
+      const startIdx = clean.indexOf(EXEC_START);
+      const endIdx = startIdx >= 0 ? clean.indexOf(EXEC_END, startIdx + EXEC_START.length) : -1;
+      if (startIdx < 0 || endIdx < 0) {
+        throw new LaneError(
+          "error",
+          `rex exec helper produced no framed result: ${clean.trim().slice(0, 300)}`,
+        );
+      }
+
+      const b64 = clean.slice(startIdx + EXEC_START.length, endIdx).replace(/\s+/g, "");
+      let envelope;
+      try {
+        envelope = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+      } catch (err) {
+        throw new LaneError(
+          "error",
+          `rex exec failed to decode result envelope: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      if (typeof envelope.spawnError === "string" && envelope.spawnError.length > 0) {
+        throw new LaneError("error", `failed to run "${argv[0]}": ${envelope.spawnError}`);
+      }
+
+      const stdout = typeof envelope.stdout === "string"
+        ? Buffer.from(envelope.stdout, "base64").toString("utf8")
+        : "";
+      const stderr = typeof envelope.stderr === "string"
+        ? Buffer.from(envelope.stderr, "base64").toString("utf8")
+        : "";
+
+      if (envelope.timedOut) {
+        const diagnostic = `command timed out after ${opts.timeoutMs}ms: ${argv[0]}`;
+        return {
+          code: 1,
+          stdout,
+          stderr: stderr ? `${stderr}\n${diagnostic}` : diagnostic,
+        };
+      }
+
+      return {
+        code: typeof envelope.code === "number" ? envelope.code : 1,
+        stdout,
+        stderr,
+      };
+    } finally {
+      if (blockId) {
+        try {
+          await runRex(host, ["block", "close", "-s", working.sessionId, blockId]);
+        } catch {}
+      }
+      if (working.temporary) {
+        try {
+          await runRex(host, ["kill", working.sessionId]);
+        } catch {}
+      }
+    }
   }
 
   /**
@@ -1729,155 +1945,7 @@ export function createDriver(deps = {}) {
     },
 
     async exec(host, argv, opts = {}) {
-      if (!Array.isArray(argv) || argv.length === 0 || typeof argv[0] !== "string" || argv[0].length === 0) {
-        throw new LaneError("error", "exec requires a non-empty argv array");
-      }
-      for (const arg of argv) {
-        if (typeof arg !== "string" || arg.includes("\0")) {
-          throw new LaneError("error", "exec argv elements must be strings without NUL bytes");
-        }
-      }
-
-      const working = await ensureWorkingSession(host);
-      const jsBin = jsBinFor(host);
-      const payloadArg = JSON.stringify({
-        argv,
-        cwd: opts?.cwd,
-        env: opts?.env,
-        timeoutMs: opts?.timeoutMs,
-      });
-
-      /** @type {Record<string, unknown>} */
-      const termOptions = {
-        command: [jsBin, "-e", EXEC_HELPER_SCRIPT, "--", payloadArg],
-        exit: { on_completion: false },
-      };
-      if (isAbsolutePath(jsBin)) {
-        termOptions.shell = SHELL_NONE;
-        termOptions.login = false;
-      }
-
-      const createPayload = {
-        flavor: TERMINAL_FLAVOR,
-        options: termOptions,
-      };
-
-      let blockId = null;
-      try {
-        const created = await runRex(host, [
-          "api",
-          "call",
-          "-s",
-          working.sessionId,
-          "session.new_block",
-          JSON.stringify(createPayload),
-        ]);
-        const createdJson = tryParseJson(created.stdout);
-        blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
-        if (created.code !== 0 || typeof blockId !== "string" || blockId.length === 0) {
-          throw new LaneError(
-            "error",
-            `rex exec failed to create block (${created.code}): ${created.stderr.trim() || created.stdout.trim()}`,
-          );
-        }
-
-        const hasTimeout =
-          typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
-        const waitSec = hasTimeout
-          ? Math.max(5, Math.ceil(opts.timeoutMs / 1000) + 5)
-          : timings.execWaitSec;
-        const waitTimeoutMs = Math.max(timings.commandTimeoutMs, (waitSec + 5) * 1000);
-
-        const waitRes = await runRex(
-          host,
-          ["wait", "-s", working.sessionId, blockId, "--for", `${waitSec}s`, "--json"],
-          { timeoutMs: waitTimeoutMs },
-        );
-
-        if (isConnectionError(waitRes)) {
-          throw new LaneError(
-            "error",
-            `rex wait failed (${waitRes.code}): ${waitRes.stderr.trim() || waitRes.stdout.trim()}`,
-          );
-        }
-        if (waitRes.timedOut || (waitRes.code !== 0 && /timed out/i.test(waitRes.stderr))) {
-          return { code: 1, stdout: "", stderr: `command timed out: ${argv[0]}` };
-        }
-
-        const capRes = await runRex(host, [
-          "capture",
-          "-s",
-          working.sessionId,
-          "-b",
-          blockId,
-          "--trim",
-          "--unwrap",
-        ]);
-        if (capRes.code !== 0) {
-          throw new LaneError(
-            "error",
-            `rex capture failed (${capRes.code}): ${capRes.stderr.trim() || capRes.stdout.trim()}`,
-          );
-        }
-
-        const clean = stripVTControlCharacters(capRes.stdout);
-        const startIdx = clean.indexOf(EXEC_START);
-        const endIdx = startIdx >= 0 ? clean.indexOf(EXEC_END, startIdx + EXEC_START.length) : -1;
-        if (startIdx < 0 || endIdx < 0) {
-          throw new LaneError(
-            "error",
-            `rex exec helper produced no framed result: ${clean.trim().slice(0, 300)}`,
-          );
-        }
-
-        const b64 = clean.slice(startIdx + EXEC_START.length, endIdx).replace(/\s+/g, "");
-        let envelope;
-        try {
-          envelope = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
-        } catch (err) {
-          throw new LaneError(
-            "error",
-            `rex exec failed to decode result envelope: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-
-        if (typeof envelope.spawnError === "string" && envelope.spawnError.length > 0) {
-          throw new LaneError("error", `failed to run "${argv[0]}": ${envelope.spawnError}`);
-        }
-
-        const stdout = typeof envelope.stdout === "string"
-          ? Buffer.from(envelope.stdout, "base64").toString("utf8")
-          : "";
-        const stderr = typeof envelope.stderr === "string"
-          ? Buffer.from(envelope.stderr, "base64").toString("utf8")
-          : "";
-
-        if (envelope.timedOut) {
-          const diagnostic = `command timed out after ${opts.timeoutMs}ms: ${argv[0]}`;
-          return {
-            code: 1,
-            stdout,
-            stderr: stderr ? `${stderr}\n${diagnostic}` : diagnostic,
-          };
-        }
-
-        return {
-          code: typeof envelope.code === "number" ? envelope.code : 1,
-          stdout,
-          stderr,
-        };
-      } finally {
-        if (blockId) {
-          try {
-            await runRex(host, ["block", "close", "-s", working.sessionId, blockId]);
-          } catch {}
-        }
-        if (working.temporary) {
-          try {
-            await runRex(host, ["kill", working.sessionId]);
-          } catch {}
-        }
-      }
+      return execInternal(host, argv, opts);
     },
 
     async put(host, localPath, hostPath) {
@@ -2022,9 +2090,11 @@ export function createDriver(deps = {}) {
             win: bw.win,
           });
         }
+        createdNewSession = true;
         return createdSessionId;
       }
 
+      let createdNewSession = false;
       /** @type {ReturnType<typeof extractWhoamiFields> | null} */
       let callerInfo = null;
 
@@ -2034,7 +2104,6 @@ export function createDriver(deps = {}) {
         const needCaller =
           Boolean(opts.group) ||
           opts.after === "current" ||
-          Boolean(opts.focus) ||
           (!defaultSession && host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0);
         if (needCaller && host === null) {
           callerInfo = await readWhoami(null);
@@ -2187,14 +2256,8 @@ export function createDriver(deps = {}) {
         } else if (focusWindowId) {
           await runRex(host, ["window", "focus", "-s", sessionId, focusWindowId]);
         }
-        const switchesSession =
-          opts.mode === "session" ||
-          Boolean(opts.group) ||
-          (callerInfo?.sessionId !== null && callerInfo?.sessionId !== undefined && callerInfo.sessionId !== sessionId);
-        if (switchesSession) {
-          await selectSessionOnClient(host, sessionId);
-        }
-      } else if (opts.mode === "session" && hasExplicitFocus && focusBlockId) {
+        await selectSessionOnClient(host, sessionId);
+      } else if (createdNewSession && hasExplicitFocus && focusBlockId) {
         await runRex(host, ["block", "focus", "-s", sessionId, focusBlockId]);
       }
 
@@ -2382,7 +2445,7 @@ export function createDriver(deps = {}) {
 
       await new Promise((resolve, reject) => {
         let finished = false;
-        let postAttachSynced = false;
+        let attachEventSynced = false;
         /** @type {string | null} */
         let lastEmittedKey = null;
         let queue = Promise.resolve();
@@ -2452,9 +2515,9 @@ export function createDriver(deps = {}) {
           });
         };
 
-        const triggerPostAttachSync = () => {
-          if (postAttachSynced || finished || watchAc.signal.aborted) return;
-          postAttachSynced = true;
+        const triggerAttachSync = () => {
+          if (attachEventSynced || finished || watchAc.signal.aborted) return;
+          attachEventSynced = true;
           clearAttachSyncTimer();
           enqueueRefresh(false);
         };
@@ -2462,7 +2525,9 @@ export function createDriver(deps = {}) {
         if (timings.watchAttachSyncMs > 0) {
           attachSyncTimer = setTimeout(() => {
             attachSyncTimer = null;
-            triggerPostAttachSync();
+            if (!attachEventSynced && !finished && !watchAc.signal.aborted) {
+              enqueueRefresh(false);
+            }
           }, timings.watchAttachSyncMs);
           attachSyncTimer.unref?.();
         }
@@ -2482,7 +2547,7 @@ export function createDriver(deps = {}) {
 
           if (evt.type === "connected" || evt.type === "session_attached" || evt.type === "attached") {
             recordRemoteClockSample(ref.host, evt.payload?.connected_at ?? evt.connected_at);
-            triggerPostAttachSync();
+            triggerAttachSync();
             return;
           }
 
@@ -2493,7 +2558,7 @@ export function createDriver(deps = {}) {
 
           if (inner.type === "client_connected") {
             recordRemoteClockSample(ref.host, inner.payload?.connected_at);
-            triggerPostAttachSync();
+            triggerAttachSync();
             return;
           }
 
@@ -2533,7 +2598,6 @@ export function createDriver(deps = {}) {
               name === "child_exited" ||
               name === "process_changed"
             ) {
-              postAttachSynced = true;
               clearAttachSyncTimer();
               enqueueRefresh(true);
             }
@@ -2569,7 +2633,13 @@ export function createDriver(deps = {}) {
           });
         });
 
-        enqueueRefresh(false);
+        const waitForRemoteAttachClock =
+          ref.host !== null &&
+          !remoteClockOffsetCache.has(hostKey(ref.host)) &&
+          timings.watchAttachSyncMs > 0;
+        if (!waitForRemoteAttachClock) {
+          enqueueRefresh(false);
+        }
       });
     },
 

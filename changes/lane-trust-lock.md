@@ -1,1 +1,1 @@
-Folder-trust updates now hold a SQLite transaction through the store write. Process exit releases the lock, and lane leaves the caller's signal handlers alone. A caller that cannot lock the store filesystem skips the update.
+Folder-trust updates now verify and atomically replace files on the store host. Concurrent writers retry changed files, and interrupted callers leave the next writer free to proceed. Local and remote stores work on Node 20 and Bun without SQLite. In-memory stores keep their in-process lock.

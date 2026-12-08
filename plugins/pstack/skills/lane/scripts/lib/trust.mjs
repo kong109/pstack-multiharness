@@ -1,10 +1,7 @@
-import { randomBytes } from "node:crypto";
-import { renameSync } from "node:fs";
-import { chmod, unlink, writeFile } from "node:fs/promises";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { KNOWN_AGENT_KINDS } from "./agents.mjs";
 
 /**
@@ -74,68 +71,156 @@ const CANONICALIZE_SCRIPT =
 const INSPECT_PATH_SCRIPT = `
 const fs = require("node:fs");
 const p = process.argv[1];
+const path = require("node:path");
 try {
-  const lst = fs.lstatSync(p);
-  if (lst.isSymbolicLink()) {
-    try {
-      const real = fs.realpathSync(p);
-      const st = fs.statSync(real);
-      process.stdout.write(JSON.stringify({ status: "symlink", target: real, mode: st.mode & 0o777 }));
-    } catch {
-      process.stdout.write(JSON.stringify({ status: "broken_symlink" }));
-    }
-  } else if (lst.isDirectory()) {
-    process.stdout.write(JSON.stringify({ status: "directory" }));
-  } else {
-    process.stdout.write(JSON.stringify({ status: "file", target: p, mode: lst.mode & 0o777 }));
+  const lst = fs.lstatSync(p, { throwIfNoEntry: false });
+  let target = p;
+  if (lst?.isSymbolicLink()) {
+    try { target = fs.realpathSync(p); }
+    catch (err) { if (err.code === "ENOENT") throw new Error("broken symlink"); throw err; }
   }
-} catch (e) {
-  if (e && e.code === "ENOENT") {
-    process.stdout.write(JSON.stringify({ status: "missing", target: p, mode: 0o600 }));
-  } else {
-    process.stdout.write(JSON.stringify({ status: "error", message: String((e && e.message) || e) }));
+  if (lst && !(lst.isSymbolicLink() ? fs.statSync(target) : lst).isFile()) {
+    throw new Error("trust store path is a directory or special file");
   }
+  const scratch = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "lane-trust-"));
+  console.log(JSON.stringify({ target, stage: path.join(scratch, "upload") }));
+} catch (err) {
+  console.log(JSON.stringify({ error: err.message }));
 }
 `;
 
-const LOCK_WAIT_MS = 10000;
-const PREPARE_LOCK_SCRIPT = `
+const DISCARD_STAGE_SCRIPT = `
+const fs = require("node:fs");
+const stage = process.argv[1];
+fs.rmSync(stage, { force: true });
+try { fs.rmdirSync(require("node:path").dirname(stage)); }
+catch (err) { if (err.code !== "ENOENT") throw err; }
+`;
+
+const POSIX_PUBLISH = String.raw`
+use strict;
+use warnings;
+use Fcntl qw(:DEFAULT :flock);
+use File::Basename qw(dirname);
+use Cwd qw(realpath);
+use Digest::SHA;
+use Errno qw(ENOENT);
+my ($store, $target, $expected, $size, $tmp) = @ARGV;
+binmode(STDIN);
+my $content = do { local $/; <STDIN> };
+length($content) == $size or die "incomplete trust store upload";
+my $dir = dirname($target);
+sysopen(my $lock, $dir, O_RDONLY) or die "$dir: $!";
+$SIG{ALRM} = sub { die "$dir is locked by another writer" };
+alarm 10;
+flock($lock, LOCK_EX) or die "flock $dir: $!";
+alarm 0;
+my $resolved = -l $store ? realpath($store) : $store;
+if (!defined($resolved) || $resolved ne $target) { print "retry"; exit }
+my $actual = "missing";
+my $mode = 0600;
+if (sysopen(my $in, $target, O_RDONLY)) {
+  binmode($in);
+  $actual = Digest::SHA->new(256)->addfile($in)->hexdigest;
+  $mode = (stat($in))[2] & 0777;
+  close($in) or die "$target: $!";
+} elsif ($! != ENOENT) { die "$target: $!" }
+if ($actual ne $expected) { print "retry"; exit }
+$SIG{INT} = $SIG{TERM} = 'IGNORE';
+unlink($tmp) or $! == ENOENT or die "$tmp: $!";
+sysopen(my $out, $tmp, O_WRONLY | O_CREAT | O_EXCL, 0600) or die "$tmp: $!";
+eval {
+  binmode($out);
+  print {$out} $content or die "$tmp: $!";
+  chmod($mode, $tmp) or die "$tmp: $!";
+  close($out) or die "$tmp: $!";
+  rename($tmp, $target) or die "$target: $!";
+};
+if ($@) { unlink($tmp); die $@ }
+print "published";
+`;
+
+const WINDOWS_PUBLISH = String.raw`
+$ErrorActionPreference = 'Stop'
+$data = $env:LANE_TRUST_PUBLISH | ConvertFrom-Json
+$store, $target, $expected, $tmp = $data.store, $data.target, $data.expected, $data.tmp
+$content = [IO.MemoryStream]::new()
+[Console]::OpenStandardInput().CopyTo($content)
+if ($content.Length -ne $data.size) { throw "incomplete trust store upload" }
+$dir = [IO.Path]::GetDirectoryName($target)
+$gate = [IO.Path]::Combine($dir, '.lane-trust.guard')
+$timer = [Diagnostics.Stopwatch]::StartNew()
+while ($true) {
+  try {
+    $lock = [IO.FileStream]::new($gate, 'CreateNew', 'ReadWrite', 'None', 4096, [IO.FileOptions]::DeleteOnClose)
+    break
+  } catch {
+    $code = $_.Exception.GetBaseException().HResult -band 65535
+    if ($code -notin 32,80,183 -and !($code -eq 5 -and [IO.File]::Exists($gate))) { throw }
+    if ($timer.ElapsedMilliseconds -ge 10000) { throw "$dir is locked by another writer" }
+    Start-Sleep -Milliseconds 50
+  }
+}
+try {
+  $item = Get-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
+  if ($item.LinkType -eq 'SymbolicLink') {
+    & $data.runtime -e "const d=JSON.parse(process.env.LANE_TRUST_PUBLISH);process.exit(require('fs').realpathSync(d.store).toLowerCase()===d.target.toLowerCase()?0:1)"
+    if ($LASTEXITCODE -ne 0) { [Console]::Write('retry'); exit }
+  } elseif ($store -ne $target) { [Console]::Write('retry'); exit }
+  $actual = 'missing'
+  if ([IO.File]::Exists($target)) {
+    $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+  }
+  if ($actual -ne $expected) { [Console]::Write('retry'); exit }
+  try {
+    [IO.File]::Delete($tmp)
+    $out = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+    try { $content.WriteTo($out) } finally { $out.Dispose() }
+    if ($actual -eq 'missing') { [IO.File]::Move($tmp, $target) }
+    else { [IO.File]::Replace($tmp, $target, [NullString]::Value) }
+    [Console]::Write('published')
+  } finally { [IO.File]::Delete($tmp) }
+} finally { $lock.Dispose() }
+`;
+
+const PUBLISH_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
-const { DatabaseSync } = require("node:sqlite");
-const [dir, token, createDir] = process.argv.slice(1);
+const { spawnSync } = require("node:child_process");
+const { createDecipheriv, createHash } = require("node:crypto");
+const [store, target, stage, expected, key, iv, tag] = process.argv.slice(1);
 try {
-  if (createDir === "1") fs.mkdirSync(dir, { recursive: true });
-  else if (!fs.existsSync(dir)) {
-    console.log(JSON.stringify({ missing: true }));
-    process.exit(0);
+  const cipher = fs.readFileSync(stage);
+  fs.unlinkSync(stage);
+  fs.rmdirSync(path.dirname(stage));
+  const decrypt = createDecipheriv("aes-256-gcm", Buffer.from(key, "hex"), Buffer.from(iv, "hex"));
+  decrypt.setAuthTag(Buffer.from(tag, "hex"));
+  const input = Buffer.concat([decrypt.update(cipher), decrypt.final()]);
+  const dir = path.dirname(target);
+  if (expected === "missing") fs.mkdirSync(dir, { recursive: true });
+  const targetId = createHash("sha256").update(target).digest("hex");
+  const tmp = path.join(dir, ".lane-trust.publish-" + targetId);
+  let cmd, args, env;
+  if (process.platform === "win32") {
+    const data = { store, target, expected, tmp, size: input.length, runtime: process.execPath };
+    env = { ...process.env, LANE_TRUST_PUBLISH: JSON.stringify(data) };
+    cmd = "powershell.exe";
+    args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(${JSON.stringify(WINDOWS_PUBLISH)}, "utf16le").toString("base64")];
+  } else {
+    cmd = fs.existsSync("/usr/bin/perl") ? "/usr/bin/perl" : "perl";
+    args = ["-e", ${JSON.stringify(POSIX_PUBLISH)}, "--", store, target, expected, String(input.length), tmp];
   }
-  const lockPath = path.resolve(dir, ".lane-trust.sqlite");
-  const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
-  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("invalid trust lock file");
-  process.umask(0o077);
-  const db = new DatabaseSync(lockPath);
-  try {
-    db.exec("PRAGMA busy_timeout = ${LOCK_WAIT_MS}; BEGIN IMMEDIATE");
-    const { application_id } = db.prepare("PRAGMA application_id").get();
-    if (application_id !== 0x4c414e45) {
-      if (application_id !== 0 || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
-        throw new Error("unrecognized trust lock database");
-      }
-      db.exec("PRAGMA application_id = 0x4c414e45; CREATE TABLE challenges (token TEXT PRIMARY KEY, created INTEGER NOT NULL)");
-    }
-    const now = Date.now();
-    db.prepare("DELETE FROM challenges WHERE created < ?").run(now - ${LOCK_WAIT_MS} * 2);
-    db.prepare("INSERT INTO challenges VALUES (?, ?)").run(token, now);
-    db.exec("COMMIT");
-  } finally {
-    db.close();
-  }
-  console.log(JSON.stringify({ lockPath }));
-} catch (error) {
-  console.log(JSON.stringify({ error: error.errcode === 5 ? "locked by another writer" : error.message }));
+  const result = spawnSync(cmd, args, { input, env, encoding: "utf8", windowsHide: true });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(result.stderr.trim() || "publisher interrupted");
+  console.log(JSON.stringify({ status: result.stdout }));
+} catch (err) {
+  console.log(JSON.stringify({ error: err.message }));
 }
 `;
+
+/** @type {WeakSet<Io>} */
+const executableHosts = new WeakSet();
 
 /**
  * Run a small Node/JS helper script via `io.exec`, falling back to `process.execPath`
@@ -148,12 +233,17 @@ try {
  */
 async function execJs(io, script, args = []) {
   const tail = args.length > 0 ? ["-e", script, "--", ...args] : ["-e", script];
+  const run = async (binary) => {
+    const res = await io.exec([binary, ...tail], {});
+    if (res.code === 0) executableHosts.add(io);
+    return res;
+  };
   try {
-    const res = await io.exec(["node", ...tail], {});
+    const res = await run("node");
     if (res.code === 0) return res;
     if (process.execPath && process.execPath !== "node") {
       try {
-        const fallback = await io.exec([process.execPath, ...tail], {});
+        const fallback = await run(process.execPath);
         if (fallback.code === 0) return fallback;
       } catch {
         // Ignore fallback failure and return the primary result.
@@ -163,7 +253,7 @@ async function execJs(io, script, args = []) {
   } catch (err) {
     if (process.execPath && process.execPath !== "node") {
       try {
-        return await io.exec([process.execPath, ...tail], {});
+        return await run(process.execPath);
       } catch {
         // Rethrow primary error below.
       }
@@ -311,107 +401,85 @@ async function expandCanonicalDirs(io, rawDirs) {
   return out;
 }
 
-/**
- * @param {Io} io
- * @param {string} storePath
- * @returns {Promise<{ targetPath: string, missing: boolean, mode: number }>}
- */
-async function inspectStorePath(io, storePath) {
-  const res = await execJs(io, INSPECT_PATH_SCRIPT, [storePath]);
-  if (res.code !== 0) throw new Error(`cannot inspect "${storePath}"`);
-  const info = JSON.parse(res.stdout);
-  switch (info?.status) {
-    case "missing":
-      return { targetPath: storePath, missing: true, mode: 0o600 };
-    case "broken_symlink":
-      throw new Error(`refusing to modify broken symlink "${storePath}"`);
-    case "directory":
-      throw new Error(`trust store path "${storePath}" is a directory`);
-    case "error":
-      throw new Error(`cannot inspect "${storePath}": ${info.message || "unknown error"}`);
-    case "file":
-    case "symlink":
-      if (typeof info.target === "string" && info.target && Number.isInteger(info.mode)) {
-        return {
-          targetPath: info.status === "file" ? storePath : info.target,
-          missing: false,
-          mode: info.mode & 0o777,
-        };
-      }
-  }
-  throw new Error(`invalid inspection result for "${storePath}"`);
-}
+/** @type {Map<string, Promise<void>>} */
+const inProcessEdits = new Map();
 
 /**
- * @template T
  * @param {Io} io
- * @param {string} dir
- * @param {boolean} createDir
- * @param {(localDir: string) => Promise<T>} fn
- * @returns {Promise<T | undefined>}
+ * @param {string} dest
+ * @param {string | Buffer} content
  */
-async function withDirLock(io, dir, createDir, fn) {
-  const token = randomBytes(16).toString("hex");
-  const deadline = performance.now() + LOCK_WAIT_MS;
-  const res = await execJs(io, PREPARE_LOCK_SCRIPT, [dir, token, createDir ? "1" : "0"]);
-  if (res.code !== 0) throw new Error(`cannot prepare trust lock for "${dir}"`);
-  const info = JSON.parse(res.stdout);
-  if (info.missing === true && !createDir) return;
-  if (info.error) throw new Error(info.error);
-  if (typeof info.lockPath !== "string" || !path.isAbsolute(info.lockPath)) {
-    throw new Error(`trust lock for "${dir}" is unavailable on this host`);
-  }
-
-  const { DatabaseSync } = await import("node:sqlite");
-  const location = pathToFileURL(info.lockPath);
-  location.search = "mode=rw";
-  const db = new DatabaseSync(location.href);
+async function upload(io, dest, content) {
+  const tmp = path.join(tmpdir(), `lane-trust-local-${randomBytes(16).toString("hex")}`);
   try {
-    for (;;) {
-      try {
-        if (!db.prepare("SELECT 1 FROM challenges WHERE token = ?").get(token)) {
-          throw new Error(`trust lock for "${dir}" is not shared with the store host`);
-        }
-        db.exec("BEGIN IMMEDIATE");
-        break;
-      } catch (err) {
-        if (err?.errcode !== 5) throw err;
-        if (performance.now() >= deadline) throw new Error(`${dir} is locked by another writer`);
-        await delay(50);
-      }
-    }
-    return await fn(path.dirname(info.lockPath));
+    await writeFile(tmp, content, { mode: 0o600, flag: "wx" });
+    await io.put(tmp, dest);
   } finally {
-    db.close();
+    await unlink(tmp).catch(() => {});
   }
 }
 
 /**
  * @param {Io} io
- * @param {string} localDir
- * @param {string} targetPath
- * @param {string} content
- * @param {number} [mode]
- * @returns {Promise<void>}
+ * @param {string} store
+ * @param {(existing: string | null) => { changed: boolean, content: string } | null} edit
  */
-async function putContent(io, localDir, targetPath, content, mode = 0o600) {
-  const tmpName = `lane-trust-${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
-  const localTmp = path.join(tmpdir(), tmpName);
-  const hostPath = pathLibFor(io);
-  const stagedName = `.lane-trust.upload-${randomBytes(16).toString("hex")}`;
-  const localStage = path.join(localDir, stagedName);
-  const fileMode = mode & 0o777;
-  try {
-    await writeFile(localTmp, content, { encoding: "utf8", mode: fileMode });
+async function publishEdit(io, store, edit) {
+  const deadline = performance.now() + 10000;
+  for (;;) {
+    const existing = await io.read(store);
+    const result = edit(existing);
+    if (!result?.changed) return;
+    const inspection = await execJs(io, INSPECT_PATH_SCRIPT, [store]).catch(() => null);
+    if (!inspection || inspection.code !== 0) {
+      if (!executableHosts.has(io)) {
+        await execJs(io, 'process.stdout.write("ready")').catch(() => {});
+      }
+      if (executableHosts.has(io)) throw new Error(`cannot inspect "${store}"`);
+      await upload(io, store, result.content);
+      return;
+    }
+    const { target, stage, error } = JSON.parse(inspection.stdout);
+    if (error) throw new Error(`cannot inspect "${store}": ${error}`);
+    if (typeof target !== "string" || typeof stage !== "string") {
+      throw new Error(`invalid inspection result for "${store}"`);
+    }
+    const expected = existing === null ? "missing" : createHash("sha256").update(existing).digest("hex");
+    const key = randomBytes(32);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const bytes = Buffer.concat([cipher.update(result.content, "utf8"), cipher.final()]);
     try {
-      await chmod(localTmp, fileMode);
-    } catch {
-      // chmod may not apply on all filesystems
+      await upload(io, stage, bytes);
+      const published = await execJs(io, PUBLISH_SCRIPT, [
+        store, target, stage, expected, key.toString("hex"), iv.toString("hex"),
+        cipher.getAuthTag().toString("hex"),
+      ]);
+      if (published.code !== 0) throw new Error("publisher interrupted");
+      const reply = JSON.parse(published.stdout);
+      if (reply.status === "published") return;
+      if (reply.status !== "retry") throw new Error(reply.error || "invalid publisher response");
+    } catch (err) {
+      await execJs(io, DISCARD_STAGE_SCRIPT, [stage]).catch(() => {});
+      throw new Error(`cannot publish "${store}": ${err.message || err}`);
     }
-    await io.put(localTmp, hostPath.join(hostPath.dirname(targetPath), stagedName));
-    renameSync(localStage, path.join(localDir, hostPath.basename(targetPath)));
+    if (performance.now() >= deadline) throw new Error(`"${store}" is locked by another writer`);
+  }
+}
+
+/**
+ * @param {Io} io
+ * @param {string} store
+ * @param {(existing: string | null) => { changed: boolean, content: string } | null} edit
+ */
+async function updateStore(io, store, edit) {
+  const prev = inProcessEdits.get(store) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(() => publishEdit(io, store, edit));
+  inProcessEdits.set(store, next);
+  try {
+    await next;
   } finally {
-    await Promise.all([localTmp, localStage].map((file) => unlink(file).catch(() => {})));
+    if (inProcessEdits.get(store) === next) inProcessEdits.delete(store);
   }
 }
 
@@ -1657,14 +1725,7 @@ export async function preapprove(io, opts) {
     const dirs = await expandCanonicalDirs(io, rawDirs);
     if (dirs.length === 0) return [];
 
-    const initialInspect = await inspectStorePath(io, storePath);
-    const lockDir = pathLibFor(io).dirname(initialInspect.targetPath);
-
-    await withDirLock(io, lockDir, true, async (localDir) => {
-      const { targetPath, mode } = await inspectStorePath(io, storePath);
-      if (pathLibFor(io).dirname(targetPath) !== lockDir) throw new Error("trust store moved");
-      const existing = await io.read(targetPath);
-
+    await updateStore(io, storePath, (existing) => {
       /** @type {{ changed: boolean, content: string }} */
       let result;
       if (store.kind === "claude") {
@@ -1695,9 +1756,7 @@ export async function preapprove(io, opts) {
         });
       }
 
-      if (result.changed) {
-        await putContent(io, localDir, targetPath, result.content, mode);
-      }
+      return result;
     });
     return [];
   } catch (err) {
@@ -1744,28 +1803,11 @@ export async function forgetTrust(io, opts) {
         env: opts.env,
         workingDir: worktree,
       });
-      const initialInspect = await inspectStorePath(io, storePath);
-      if (initialInspect.missing) continue;
-
-      const preRead = await io.read(initialInspect.targetPath);
-      if (preRead === null || !textMentionsAnyTarget(preRead, targets, isWin)) continue;
-
-      const lockDir = pathLibFor(io).dirname(initialInspect.targetPath);
-      await withDirLock(io, lockDir, false, async (localDir) => {
-        const { targetPath, missing, mode } = await inspectStorePath(io, storePath);
-        if (pathLibFor(io).dirname(targetPath) !== lockDir) return;
-        if (missing) return;
-        const existing = await io.read(targetPath);
-        if (existing === null) return;
-
-        const result =
-          store.kind === "muse"
-            ? forgetMuseJson(existing, targets, isWin)
-            : forgetAgyJson(existing, targets, isWin);
-
-        if (result.changed) {
-          await putContent(io, localDir, targetPath, result.content, mode);
-        }
+      await updateStore(io, storePath, (existing) => {
+        if (existing === null || !textMentionsAnyTarget(existing, targets, isWin)) return null;
+        return store.kind === "muse"
+          ? forgetMuseJson(existing, targets, isWin)
+          : forgetAgyJson(existing, targets, isWin);
       });
     } catch {
     }

@@ -10,12 +10,11 @@ import { KNOWN_AGENT_KINDS } from "./agents.mjs";
 
 /**
  * @typedef {object} TrustStore
- * @property {string} kind
+ * @property {"claude" | "codex" | "grok" | "muse" | "agy"} kind
  * @property {"repo" | "worktree"} key
  * @property {string | null} dirEnv
  * @property {readonly string[]} homeDir
  * @property {readonly string[]} file
- * @property {"claude-json" | "codex-toml" | "grok-toml" | "muse-json" | "agy-json"} format
  */
 
 /** @type {readonly Readonly<TrustStore>[]} */
@@ -26,7 +25,6 @@ export const STORES = Object.freeze([
     dirEnv: "CLAUDE_CONFIG_DIR",
     homeDir: Object.freeze([]),
     file: Object.freeze([".claude.json"]),
-    format: "claude-json",
   }),
   Object.freeze({
     kind: "codex",
@@ -34,7 +32,6 @@ export const STORES = Object.freeze([
     dirEnv: "CODEX_HOME",
     homeDir: Object.freeze([".codex"]),
     file: Object.freeze(["config.toml"]),
-    format: "codex-toml",
   }),
   Object.freeze({
     kind: "grok",
@@ -42,7 +39,6 @@ export const STORES = Object.freeze([
     dirEnv: "GROK_HOME",
     homeDir: Object.freeze([".grok"]),
     file: Object.freeze(["trusted_folders.toml"]),
-    format: "grok-toml",
   }),
   Object.freeze({
     kind: "muse",
@@ -50,7 +46,6 @@ export const STORES = Object.freeze([
     dirEnv: "XDG_CONFIG_HOME",
     homeDir: Object.freeze([".config"]),
     file: Object.freeze(["muse", "trust.json"]),
-    format: "muse-json",
   }),
   Object.freeze({
     kind: "agy",
@@ -58,7 +53,6 @@ export const STORES = Object.freeze([
     dirEnv: null,
     homeDir: Object.freeze([".gemini", "antigravity-cli"]),
     file: Object.freeze(["settings.json"]),
-    format: "agy-json",
   }),
 ]);
 
@@ -1429,13 +1423,13 @@ export async function preapprove(io, opts) {
 
     /** @type {{ changed: boolean, content: string }} */
     let result;
-    if (store.format === "claude-json") {
+    if (store.kind === "claude") {
       result = editClaudeJson(existing, dirs);
-    } else if (store.format === "muse-json") {
+    } else if (store.kind === "muse") {
       result = editMuseJson(existing, dirs);
-    } else if (store.format === "agy-json") {
+    } else if (store.kind === "agy") {
       result = editAgyJson(existing, dirs);
-    } else if (store.format === "codex-toml") {
+    } else if (store.kind === "codex") {
       result = editTomlTrust(existing, {
         label: "codex trust store",
         tableName: "projects",
@@ -1512,7 +1506,7 @@ export async function forgetTrust(io, opts) {
       if (existing === null) continue;
 
       const result =
-        store.format === "muse-json"
+        store.kind === "muse"
           ? forgetMuseJson(existing, targets, isWin)
           : forgetAgyJson(existing, targets, isWin);
 

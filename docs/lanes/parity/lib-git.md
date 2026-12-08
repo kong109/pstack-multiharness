@@ -180,7 +180,7 @@ From Decision 0002, `src/remote/homecoming.rs:576-675`, `src/remote/lifecycle.rs
 
 From `src/git/status.rs:34-146`, `src/git/branch.rs:218-231`, and Audit C W3. Verdict: `carry`.
 
-- `isClean(io, worktree)` runs `git --no-optional-locks status --porcelain=v1 -z --untracked-files=all`, skips rename and copy source records so paths starting with `?? ` are never misclassified (`src/git/status.rs:99-114`), and returns `{ staged, unstaged, untracked }`.
+- `isClean(io, worktree)` runs `git --no-optional-locks status --porcelain=v1 -z --untracked-files=all`, skips rename and copy source records so paths starting with `??` and a space are never misclassified (`src/git/status.rs:99-114`), and returns `{ staged, unstaged, untracked }`.
 - `worktreeRemove(io, repo, { path, force })` runs `git worktree remove` and passes `--force` only when `force` is true. Only the clean-up pass uses it; normal teardown removes trees by renaming aside and pruning (Audit C W3).
 - `branchDelete(io, repo, { branch, force })` runs `git branch -d` when `force` is false and `git branch -D` when `force` is true.
 
@@ -281,7 +281,7 @@ Every Workrex item cited in issue #57 under `src/` is accounted for below with e
 | `get_worktree_window_token_in` | `src/git/worktree.rs:462-464` | drop | Replaced by `Lane.session` and `Lane.extraWindows` in `lane.json`. |
 | `has_missing_admin_dir` | `src/git/status.rs:29-31` | `git.mjs`: `gitDir` | Missing admin directory causes `gitDir` to fail, identifying broken metadata. |
 | `has_staged_changes` | `src/git/status.rs:139-141` | `git.mjs`: `isClean` | Callers check `staged.length > 0`. |
-| `has_tracked_changes` | `src/git/status.rs:45-58` | `git.mjs`: `isClean` | Callers check `staged.length > 0 || unstaged.length > 0`. |
+| `has_tracked_changes` | `src/git/status.rs:45-58` | `git.mjs`: `isClean` | Callers check whether `staged` or `unstaged` is non-empty. |
 | `has_uncommitted_changes` | `src/git/status.rs:34-41` | `git.mjs`: `isClean` | Callers check all three lists in `isClean`. |
 | `has_unstaged_changes` | `src/git/status.rs:144-146` | `git.mjs`: `isClean` | Callers check `unstaged.length > 0`. |
 | `has_untracked_files` | `src/git/status.rs:61-74` | `git.mjs`: `isClean` | Callers check `untracked.length > 0`. |

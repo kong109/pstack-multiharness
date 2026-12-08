@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import {
@@ -2370,5 +2371,357 @@ describe("waitForMany", () => {
 
     await runOrder(false);
     await runOrder(true);
+  });
+
+  test("regression(R2-A1): timeoutMs 0 completes one real-latency read pass before deciding reached > stalled > timeout", async () => {
+    /**
+     * @param {AgentObservation | null} observation
+     * @param {number} [delayMs]
+     */
+    const makeDelayedStatus = (observation, delayMs = 15) => {
+      let reads = 0;
+      const driver = stubDriver({
+        status() {
+          reads++;
+          return new Promise((resolve) => {
+            setTimeout(() => resolve(observation), delayMs);
+          });
+        },
+      });
+      return { driver, getReads: () => reads };
+    };
+
+    /**
+     * @param {AgentObservation | null} observation
+     * @param {number} [delayMs]
+     */
+    const makeDelayedBatch = (observation, delayMs = 15) => {
+      let reads = 0;
+      const driver = stubDriver({
+        statusMany(sessions) {
+          reads++;
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              /** @type {Record<string, AgentObservation | null>} */
+              const out = {};
+              for (const session of sessions) out[session] = observation;
+              resolve(out);
+            }, delayMs);
+          });
+        },
+      });
+      return { driver, getReads: () => reads };
+    };
+
+    const launchStalled = { at: new Date(Date.now() - 60_000).toISOString(), prompted: true };
+    const doneObs = obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(60_000) });
+    const stalledObs = obs({ state: "unknown", changedAt: null, now: isoAt(60_000) });
+    const workingObs = obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(60_000) });
+
+    const wfDone = makeDelayedStatus(doneObs);
+    expect(
+      await waitFor(wfDone.driver, "s-done", {
+        until: ["done"],
+        fence: null,
+        mode: "wait",
+        launch: launchStalled,
+        timeoutMs: 0,
+      }),
+    ).toEqual({ outcome: "reached", status: "done" });
+    expect(wfDone.getReads()).toBe(1);
+
+    const wfStalled = makeDelayedStatus(stalledObs);
+    expect(
+      await waitFor(wfStalled.driver, "s-stalled", {
+        until: ["done"],
+        fence: null,
+        mode: "wait",
+        launch: launchStalled,
+        timeoutMs: 0,
+      }),
+    ).toEqual({ outcome: "stalled" });
+    expect(wfStalled.getReads()).toBe(1);
+
+    const wfWorking = makeDelayedStatus(workingObs);
+    expect(
+      await waitFor(wfWorking.driver, "s-working", {
+        until: ["done"],
+        fence: null,
+        mode: "wait",
+        launch: null,
+        timeoutMs: 0,
+      }),
+    ).toEqual({ outcome: "timeout" });
+    expect(wfWorking.getReads()).toBe(1);
+
+    for (const makeDriver of [makeDelayedStatus, makeDelayedBatch]) {
+      const manyDone = makeDriver(doneObs);
+      const doneRes = await waitForMany(
+        [{ key: "k", driver: manyDone.driver, session: "s-done", fence: null, launch: launchStalled }],
+        { until: ["done"], mode: "wait", timeoutMs: 0 },
+      );
+      expect(doneRes.outcome).toBe("reached");
+      expect(doneRes.results.get("k")).toEqual({ outcome: "reached", status: "done" });
+      expect(manyDone.getReads()).toBe(1);
+
+      const manyStalled = makeDriver(stalledObs);
+      const stalledRes = await waitForMany(
+        [{ key: "k", driver: manyStalled.driver, session: "s-stalled", fence: null, launch: launchStalled }],
+        { until: ["done"], mode: "wait", timeoutMs: 0 },
+      );
+      expect(stalledRes.outcome).toBe("stalled");
+      expect(stalledRes.results.get("k")).toEqual({ outcome: "stalled" });
+      expect(manyStalled.getReads()).toBe(1);
+
+      const manyWorking = makeDriver(workingObs);
+      const workingRes = await waitForMany(
+        [{ key: "k", driver: manyWorking.driver, session: "s-working", fence: null, launch: null }],
+        { until: ["done"], mode: "wait", timeoutMs: 0 },
+      );
+      expect(workingRes.outcome).toBe("timeout");
+      expect(workingRes.results.get("k")).toEqual({ outcome: "timeout" });
+      expect(manyWorking.getReads()).toBe(1);
+    }
+
+    const slowSingle = makeDelayedStatus(doneObs, 80);
+    const tSingle = Date.now();
+    const slowSingleRes = await waitFor(slowSingle.driver, "s-slow", {
+      until: ["done"],
+      fence: null,
+      mode: "wait",
+      launch: null,
+      timeoutMs: 1,
+    });
+    expect(slowSingleRes).toEqual({ outcome: "timeout" });
+    expect(Date.now() - tSingle).toBeLessThan(60);
+
+    const slowMany = makeDelayedStatus(doneObs, 80);
+    const tMany = Date.now();
+    const slowManyRes = await waitForMany(
+      [{ key: "k", driver: slowMany.driver, session: "s-slow", fence: null, launch: null }],
+      { until: ["done"], mode: "wait", timeoutMs: 1 },
+    );
+    expect(slowManyRes.outcome).toBe("timeout");
+    expect(slowManyRes.results.get("k")).toEqual({ outcome: "timeout" });
+    expect(Date.now() - tMany).toBeLessThan(60);
+  });
+
+  test("regression(R2-A2): timeoutMs above 2147483647 keeps waiting without overflowing or printing to stderr", async () => {
+    const workingDriver = stubDriver({
+      async status() {
+        return obs({ state: "working", changedAt: isoAt(0), now: isoAt(0) });
+      },
+    });
+
+    for (const timeoutMs of [2_147_483_647, 2_147_483_648, 2_592_000_000]) {
+      const acSingle = new AbortController();
+      let singleSettled = false;
+      const singlePromise = waitFor(workingDriver, "s-large", {
+        until: ["done"],
+        fence: null,
+        mode: "wait",
+        launch: null,
+        pollIntervalMs: 500,
+        timeoutMs,
+        signal: acSingle.signal,
+      }).then((res) => {
+        singleSettled = true;
+        return res;
+      });
+
+      const acMany = new AbortController();
+      let manySettled = false;
+      const manyPromise = waitForMany(
+        [{ key: "k", driver: workingDriver, session: "s-large", fence: null, launch: null }],
+        {
+          until: ["done"],
+          mode: "wait",
+          pollIntervalMs: 500,
+          timeoutMs,
+          signal: acMany.signal,
+        },
+      ).then((res) => {
+        manySettled = true;
+        return res;
+      });
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(singleSettled).toBe(false);
+      expect(manySettled).toBe(false);
+
+      acSingle.abort();
+      acMany.abort();
+
+      expect(await singlePromise).toEqual({ outcome: "timeout" });
+      const manyResult = await manyPromise;
+      expect(manyResult.outcome).toBe("timeout");
+      expect(manyResult.results.get("k")).toEqual({ outcome: "timeout" });
+    }
+
+    const statusModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/status.mjs",
+      import.meta.url,
+    ).href;
+    const childScript = `
+      const { waitFor, waitForMany } = await import(process.env.STATUS_MODULE_URL);
+      const driver = {
+        async status() {
+          return { state: "working", changedAt: "2026-06-01T12:00:00.000Z", activeAt: null, now: "2026-06-01T12:00:00.000Z" };
+        },
+      };
+      const ac = new AbortController();
+      let singleDone = false;
+      let manyDone = false;
+      const p1 = waitFor(driver, "s1", {
+        until: ["done"],
+        fence: null,
+        mode: "wait",
+        launch: null,
+        pollIntervalMs: 500,
+        timeoutMs: 2_592_000_000,
+        signal: ac.signal,
+      }).then((r) => {
+        singleDone = true;
+        return r;
+      });
+      const p2 = waitForMany(
+        [{ key: "k1", driver, session: "s1", fence: null, launch: null }],
+        {
+          until: ["done"],
+          mode: "wait",
+          pollIntervalMs: 500,
+          timeoutMs: 2_592_000_000,
+          signal: ac.signal,
+        },
+      ).then((r) => {
+        manyDone = true;
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      if (singleDone || manyDone) {
+        process.exit(2);
+      }
+      ac.abort();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      if (r1.outcome !== "timeout" || r2.outcome !== "timeout") {
+        process.exit(3);
+      }
+    `;
+
+    const child = spawnSync(process.execPath, ["-e", childScript], {
+      encoding: "utf8",
+      env: { ...process.env, STATUS_MODULE_URL: statusModuleUrl },
+    });
+    expect(child.status).toBe(0);
+    expect(child.stderr).toBe("");
+  });
+
+  test("regression(R2-C5): waitForMany drops queued poll stalled/gone when a newer watch observation arrives before pass ends", async () => {
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitWaitA = null;
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitWaitB = null;
+    const waitDriver = stubDriver({
+      status(session) {
+        if (session === "s-a") {
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              resolve(obs({ state: "unknown", changedAt: null, now: isoAt(31_000) }));
+            }, 5);
+          });
+        }
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(obs({ state: "working", changedAt: isoAt(31_000), now: isoAt(31_000) }));
+          }, 50);
+        });
+      },
+      watch(session, onChange, signal) {
+        if (session === "s-a") emitWaitA = onChange;
+        if (session === "s-b") emitWaitB = onChange;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+    });
+
+    const waitPromise = waitForMany(
+      [
+        { key: "a", driver: waitDriver, session: "s-a", fence: null, launch: { at: isoAt(0), prompted: true } },
+        { key: "b", driver: waitDriver, session: "s-b", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        mode: "wait",
+        now: () => dateAt(31_000),
+        pollIntervalMs: 500,
+        timeoutMs: 1_000,
+      },
+    );
+
+    setTimeout(() => {
+      emitWaitA?.(obs({ state: "working", changedAt: isoAt(31_000), now: isoAt(31_000) }));
+    }, 20);
+    setTimeout(() => {
+      emitWaitA?.(obs({ state: "done", changedAt: isoAt(32_000), now: isoAt(32_000) }));
+      emitWaitB?.(obs({ state: "done", changedAt: isoAt(32_000), now: isoAt(32_000) }));
+    }, 80);
+
+    const waitResult = await waitPromise;
+    expect(waitResult.outcome).toBe("reached");
+    expect(waitResult.results.get("a")).toEqual({ outcome: "reached", status: "done" });
+    expect(waitResult.results.get("b")).toEqual({ outcome: "reached", status: "done" });
+
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitSendA = null;
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitSendB = null;
+    const sendDriver = stubDriver({
+      status(session) {
+        if (session === "s-a") {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve(null), 5);
+          });
+        }
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+          }, 50);
+        });
+      },
+      watch(session, onChange, signal) {
+        if (session === "s-a") emitSendA = onChange;
+        if (session === "s-b") emitSendB = onChange;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+    });
+
+    const sendPromise = waitForMany(
+      [
+        { key: "a", driver: sendDriver, session: "s-a", fence: null, launch: null },
+        { key: "b", driver: sendDriver, session: "s-b", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        mode: "send",
+        pollIntervalMs: 500,
+        timeoutMs: 1_000,
+      },
+    );
+
+    setTimeout(() => {
+      emitSendA?.(obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+    }, 20);
+    setTimeout(() => {
+      emitSendA?.(obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) }));
+      emitSendB?.(obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) }));
+    }, 80);
+
+    const sendResult = await sendPromise;
+    expect(sendResult.outcome).toBe("reached");
+    expect(sendResult.results.get("a")).toEqual({ outcome: "reached", status: "done" });
+    expect(sendResult.results.get("b")).toEqual({ outcome: "reached", status: "done" });
   });
 });

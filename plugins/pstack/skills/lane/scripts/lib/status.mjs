@@ -41,6 +41,8 @@ export const FIRST_HOOK_GRACE_MS = 30_000;
 export const SEND_STALL_MS = 5_000;
 export const FENCE_LAPSE_MS = 120_000;
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /** @type {Readonly<{ send: 250, wait: 2000 }>} */
 export const POLL_INTERVAL_MS = Object.freeze({
   send: 250,
@@ -79,6 +81,45 @@ const TARGET_STATUSES = new Set(["working", "waiting", "done"]);
 /** @returns {Date} */
 function defaultNow() {
   return new Date();
+}
+
+/**
+ * @param {number} timeoutMs
+ * @param {() => void} onTimeout
+ * @returns {() => void}
+ */
+function armDeadlineTimer(timeoutMs, onTimeout) {
+  let cancelled = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  const startWallMs = Date.now();
+  const targetWallMs = startWallMs + timeoutMs;
+
+  /** @param {number} nowMs */
+  const schedule = (nowMs) => {
+    if (cancelled) return;
+    const remaining = targetWallMs - nowMs;
+    if (remaining <= 0) {
+      timer = null;
+      onTimeout();
+      return;
+    }
+    const step = Math.min(remaining, MAX_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      timer = null;
+      schedule(Date.now());
+    }, step);
+  };
+
+  schedule(startWallMs);
+
+  return () => {
+    cancelled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
 }
 
 /**
@@ -441,17 +482,17 @@ export async function waitFor(driver, session, opts) {
     let settled = false;
     let watchSeq = 0;
     const watchAc = new AbortController();
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let timeoutTimer = null;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let sleepTimer = null;
+    /** @type {(() => void) | null} */
+    let cancelTimeout = null;
+    /** @type {(() => void) | null} */
+    let cancelSleep = null;
     /** @type {(() => void) | null} */
     let wakeSleep = null;
 
     const clearSleep = () => {
-      if (sleepTimer !== null) {
-        clearTimeout(sleepTimer);
-        sleepTimer = null;
+      if (cancelSleep !== null) {
+        cancelSleep();
+        cancelSleep = null;
       }
       if (wakeSleep !== null) {
         const wake = wakeSleep;
@@ -464,9 +505,9 @@ export async function waitFor(driver, session, opts) {
     const settle = (outcome) => {
       if (settled) return;
       settled = true;
-      if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer);
-        timeoutTimer = null;
+      if (cancelTimeout !== null) {
+        cancelTimeout();
+        cancelTimeout = null;
       }
       watchAc.abort();
       signal?.removeEventListener("abort", onExternalAbort);
@@ -484,12 +525,12 @@ export async function waitFor(driver, session, opts) {
           return;
         }
         wakeSleep = () => wake(undefined);
-        sleepTimer = setTimeout(() => {
-          sleepTimer = null;
+        cancelSleep = armDeadlineTimer(delayMs, () => {
+          cancelSleep = null;
           const finish = wakeSleep;
           wakeSleep = null;
           finish?.();
-        }, delayMs);
+        });
       });
 
     /**
@@ -499,11 +540,11 @@ export async function waitFor(driver, session, opts) {
     const pastDeadline = (evalNow) =>
       deadlineMs !== null && timeoutMs !== undefined && timeoutMs > 0 && evalNow.getTime() > deadlineMs;
 
-    if (timeoutMs !== undefined) {
-      timeoutTimer = setTimeout(() => {
-        timeoutTimer = null;
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      cancelTimeout = armDeadlineTimer(timeoutMs, () => {
+        cancelTimeout = null;
         settle({ outcome: "timeout" });
-      }, timeoutMs);
+      });
     }
 
     signal?.addEventListener("abort", onExternalAbort, { once: true });
@@ -729,17 +770,17 @@ export async function waitForMany(targets, opts) {
     let settled = false;
     let firstPollDone = false;
     let pendingCount = entries.length;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let timeoutTimer = null;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let sleepTimer = null;
+    /** @type {(() => void) | null} */
+    let cancelTimeout = null;
+    /** @type {(() => void) | null} */
+    let cancelSleep = null;
     /** @type {(() => void) | null} */
     let wakeSleep = null;
 
     const clearSleep = () => {
-      if (sleepTimer !== null) {
-        clearTimeout(sleepTimer);
-        sleepTimer = null;
+      if (cancelSleep !== null) {
+        cancelSleep();
+        cancelSleep = null;
       }
       if (wakeSleep !== null) {
         const wake = wakeSleep;
@@ -752,9 +793,9 @@ export async function waitForMany(targets, opts) {
     const settle = (outcome) => {
       if (settled) return;
       settled = true;
-      if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer);
-        timeoutTimer = null;
+      if (cancelTimeout !== null) {
+        cancelTimeout();
+        cancelTimeout = null;
       }
       for (const entry of entries) {
         entry.watchAc.abort();
@@ -786,12 +827,12 @@ export async function waitForMany(targets, opts) {
           return;
         }
         wakeSleep = () => wake(undefined);
-        sleepTimer = setTimeout(() => {
-          sleepTimer = null;
+        cancelSleep = armDeadlineTimer(delayMs, () => {
+          cancelSleep = null;
           const finish = wakeSleep;
           wakeSleep = null;
           finish?.();
-        }, delayMs);
+        });
       });
 
     /**
@@ -814,7 +855,7 @@ export async function waitForMany(targets, opts) {
     };
 
     /**
-     * @param {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} passOutcomes
+     * @param {Array<{ entry: WaitManyEntry, outcome: WaitOutcome, watchSeq?: number }>} passOutcomes
      * @param {Date} evalNow
      * @param {boolean} checkTimeout
      * @returns {boolean}
@@ -828,7 +869,7 @@ export async function waitForMany(targets, opts) {
       const stalled = [];
 
       for (const item of passOutcomes) {
-        if (!item.entry.pending) continue;
+        if (!item.entry.pending || (item.watchSeq !== undefined && item.entry.watchSeq !== item.watchSeq)) continue;
         if (item.outcome.outcome === "reached") {
           reached.push(item);
         } else if (item.outcome.outcome === "gone") {
@@ -886,7 +927,7 @@ export async function waitForMany(targets, opts) {
 
     /**
      * @param {WaitManyEntry[]} toPoll
-     * @param {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} passOutcomes
+     * @param {Array<{ entry: WaitManyEntry, outcome: WaitOutcome, watchSeq?: number }>} passOutcomes
      * @returns {Promise<void>}
      */
     const pollPendingTargets = async (toPoll, passOutcomes) => {
@@ -930,7 +971,7 @@ export async function waitForMany(targets, opts) {
           }
           return;
         }
-        passOutcomes.push({ entry, outcome });
+        passOutcomes.push({ entry, outcome, watchSeq: entry.watchSeq });
       };
 
       await Promise.all(
@@ -977,11 +1018,11 @@ export async function waitForMany(targets, opts) {
       );
     };
 
-    if (timeoutMs !== undefined) {
-      timeoutTimer = setTimeout(() => {
-        timeoutTimer = null;
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      cancelTimeout = armDeadlineTimer(timeoutMs, () => {
+        cancelTimeout = null;
         settlePendingTimeout();
-      }, timeoutMs);
+      });
     }
 
     signal?.addEventListener("abort", onExternalAbort, { once: true });
@@ -1048,7 +1089,7 @@ export async function waitForMany(targets, opts) {
         }
 
         const toPoll = pending.filter((e) => e.deferredOutcome === null);
-        /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
+        /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome, watchSeq?: number }>} */
         const passOutcomes = [];
 
         if (toPoll.length > 0) {

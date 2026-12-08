@@ -1855,9 +1855,10 @@ describe("Round 2 verification regressions", () => {
     expect(openOp.data.windowOnePaneBg).toBe(true);
     expect(openOp.data.windowTwoPanesFocus).toBe(true);
     expect(openOp.data.windowTwoPanesBg).toBe(false);
-    expect(openOp.data.sessionOnePaneBg).toBe(true);
-    expect(openOp.data.sessionTwoPanesBg).toBe(true);
-    expect(openOp.data.sessionFrontRequiresClient).toBe(true);
+    expect(openOp.data.sessionOnePaneCreated).toBe(true);
+    expect(openOp.data.sessionTwoPanesCreated).toBe(true);
+    expect(openOp.data.callerLocationChecked).toBe(false);
+    expect(openOp.data.sessionFrontRequiresClient).toBeUndefined();
   });
 
   test("epoch fallback reads server.status twice, status flags missing timestamps, and keys accepts Windows Ctrl-C exit code", async () => {
@@ -2188,8 +2189,8 @@ describe("Round 3 verification regressions", () => {
     expect(stolenByNew).toBe(true);
     const openOp = report.hosts[0].operations.open;
     expect(openOp.ok).toBe(false);
-    expect(openOp.data.sessionOnePaneBg).toBe(false);
-    expect(openOp.data.sessionTwoPanesBg).toBe(false);
+    expect(openOp.data.sessionOnePaneCreated).toBe(false);
+    expect(openOp.data.sessionTwoPanesCreated).toBe(false);
   });
 
   test("scrubs unlearned POSIX and Windows home paths and embedded usernames on early failure when projects is outside home", async () => {
@@ -2339,7 +2340,10 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
         "box-lnx": {
           unreachable: true,
           unreachableStderr:
-            "failed for jörg at /home/jörg/.local/state/rex and /Users/naïve/Library/rex",
+            'failed for jörg at /home/jörg/.local/state/rex, /Users/naïve/Library/rex, ' +
+            '/Users/Jo\u0308rg/.rex/config, "/Users/Jane Doe", ' +
+            'user Alice: C:\\Users\\Alice read/write error, user alice: /home/alice cannot read foo/bar, ' +
+            'and (C:\\Users\\Alice is unreachable)',
         },
       },
     });
@@ -2367,9 +2371,14 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
     expect(winDetail).toContain("<home> failed reading /tmp/foo");
     expect(lnxDetail).toContain("<home>/.local/state/rex");
     expect(lnxDetail).toContain("<home>/Library/rex");
+    expect(lnxDetail).toContain("<home>/.rex/config");
+    expect(lnxDetail).toContain('"<home>"');
+    expect(lnxDetail).toContain("<home> read/write error");
+    expect(lnxDetail).toContain("<home> cannot read foo/bar");
+    expect(lnxDetail).toContain("(<home> is unreachable)");
 
     const combined = JSON.stringify(report) + "\n" + formatMarkdownReport(report);
-    for (const secret of ["Jane Doe", "Doe", "Jörg", "Müller", "msysuser", "wsluser", "Alice", "jörg", "naïve"]) {
+    for (const secret of ["Jane Doe", "Doe", "Jörg", "Jo\u0308rg", "Müller", "msysuser", "wsluser", "Alice", "jörg", "naïve"]) {
       expect(combined.toLowerCase()).not.toContain(secret.toLowerCase());
     }
   });
@@ -2692,6 +2701,38 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
     expect(mixedFind.command).toContain("target.resolve");
     expect(mixedFind.command).toContain("session inspect --json");
     expect(mixedFind.command).not.toContain("ls --json");
+
+    const unlabeledSessFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-unlabeled",
+            label: "",
+            windowId: "win-unlabeled",
+            windowLabel: "unique-unlabeled-tab",
+            blockId: "blk-unlabeled",
+          },
+        },
+      },
+    });
+    const unlabeledReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: unlabeledSessFake.runner,
+      issueNumber: 107,
+      runId: "fndun1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+    expect(unlabeledReport.hosts[0].operations.find.ok).toBe(false);
+    expect(unlabeledReport.hosts[0].operations.find.status).toBe("partial");
   });
 
   test("isCurrent fails when REX_BLOCK is unset and whoami has a session_id without block_id", async () => {
@@ -2921,6 +2962,7 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
 
     const stuckAbort = new AbortController();
     let releaseStuck;
+    let settleSignalFired = false;
     const stuckFake = createFakeRexCluster({
       hosts: {
         local: {
@@ -2931,13 +2973,24 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
           homeDir: "/Users/localuser",
         },
       },
-      onRun: async ({ rest, next }) => {
+      onRun: async ({ rest, opts, next }) => {
         if (rest[0] === "new" && rest[1]?.includes("-sess-1")) {
+          let abortedImmediately = false;
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              settleSignalFired = true;
+              if (releaseStuck) releaseStuck();
+            },
+            { once: true },
+          );
           stuckAbort.abort("stuck-create abort");
+          abortedImmediately = Boolean(opts?.signal?.aborted);
+          expect(abortedImmediately).toBe(false);
           await new Promise((r) => {
             releaseStuck = r;
           });
-          return next();
+          return { code: 143, stdout: "", stderr: "aborted", durationMs: 40, timedOut: false };
         }
         return next();
       },
@@ -2959,13 +3012,14 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
     if (releaseStuck) releaseStuck();
 
     expect(stuckReport.aborted).toBe(true);
+    expect(settleSignalFired).toBe(true);
     expect(stuckReport.hosts[0].cleanup.verified).toBe(false);
     expect(stuckReport.hosts[0].cleanup.errors.some((e) => /in flight/i.test(e))).toBe(true);
   });
 
   test("scrubs a common-word host key such as main without corrupting probe session names or placeholders", async () => {
     const cfg = parseLaneConfig(
-      "hosts:\n  main: { os: linux, projects: /srv/work, rex: main }\n  home: { os: macos, projects: /srv/work, rex: home }\n",
+      "hosts:\n  main: { os: linux, projects: /srv/work, rex: box-lnx }\n  home: { os: macos, projects: /srv/work, rex: home }\n",
     );
     const fake = createFakeRexCluster({
       hosts: {
@@ -2976,9 +3030,9 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
           account: "localuser",
           homeDir: "/Users/localuser",
         },
-        main: {
+        "box-lnx": {
           unreachable: true,
-          unreachableStderr: "failed to connect to server main at /home/secretdev/.rex: connection refused",
+          unreachableStderr: "failed to connect to server main (box-lnx) at /home/secretdev/.rex: connection refused",
         },
         home: {
           unreachable: true,
@@ -3005,11 +3059,55 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
     expect(ctrl.cleanup.remainingSessions).toContain("probe-107-hst107-main");
 
     const mainHost = report.hosts[1];
-    expect(mainHost.operations.available.detail).toBe("failed to connect to server <host> at <home>/.rex: connection refused");
+    expect(mainHost.operations.available.detail).toBe(
+      "failed to connect to server <host> (<host>) at <home>/.rex: connection refused",
+    );
     expect(mainHost.operations.available.detail).not.toContain("main");
+    expect(mainHost.operations.available.detail).not.toContain("box-lnx");
 
     const homeHost = report.hosts[2];
     expect(homeHost.operations.available.detail).toBe("failed to connect to server <host> at <home>/.rex: connection refused");
     expect(homeHost.operations.available.detail).not.toContain("<<host>>");
+  });
+
+  test("sanitizes decorated terminal titles that start with probe-53-title", async () => {
+    const cfg = parseLaneConfig("hosts:\n  box-secret: { os: linux, projects: /srv/work, rex: box-secret }\n");
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+        "box-secret": { unreachable: true },
+      },
+      onRun: async ({ rest, next }) => {
+        const res = await next();
+        if (rest[0] === "block" && rest[1] === "call" && rest[6] === "com.superlogical.terminal.title") {
+          return {
+            ...res,
+            stdout: JSON.stringify({ title: "probe-53-title (box-secret)" }),
+          };
+        }
+        return res;
+      },
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "ttl107",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(report.hosts[0].operations.status.data.title.observed).toBe("probe-53-title (<host>)");
+    expect(JSON.stringify(report)).not.toContain("box-secret");
   });
 });

@@ -13,3 +13,8 @@ Names for the concepts this repo's design discussions keep reaching for. Archite
 - **Sync boundary** — the split between what upstream pstack owns (skill content) and what this port owns (Cursor-to-Claude-Code translation, plus the named forks declared in `tools/forks.json`). Defined in [CONTRIBUTING.md](CONTRIBUTING.md); enforced by `tools/sync.mjs`, whose substitution table and denylist live in `tools/substitutions.json` and which fails on any fork `tools/forks.json` does not declare.
 - **Upstream pin** — the per-component upstream SHA in `tools/upstream.json` that the port is synced to. `sync.mjs` advances it only when a sync completes without denylist hits or three-way binary conflicts. A text conflict does not hold it back: the conflict is written into the tree with git's markers, which the generator rejects.
 - **Invariants** — layout and flag rules enforced inside `tools/generate.mjs` (`agentSkills`, `validatePluginLayout`); `tests/invariants.test.mjs` proves each can fail against fixture trees. `tests/skill-collision-repro.sh` is the one behavioral check, needing the `claude` CLI.
+- **Lane** — one agent working in its own git worktree on one host, addressed by a handle. _Avoid_: workspace, agent, tab.
+- **Host** — a machine a lane runs on. It has one name in the lane tool, whatever each multiplexer calls it. _Avoid_: remote, node, box.
+- **Lane driver** — the part of the lane tool that makes lanes work on one multiplexer. _Avoid_: backend, mux.
+- **Coordinator** — the agent that starts lanes, waits on them, and lands their work. _Avoid_: orchestrator, lead.
+- **Brief** — the file that tells a lane's agent what to do. _Avoid_: prompt file.

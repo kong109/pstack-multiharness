@@ -1,0 +1,21 @@
+# 0002. GitHub is the only path code takes to a lane
+
+Status: accepted, 2026-12-07
+
+## Context
+
+Workrex pushed the base branch straight from the controlling machine to a private copy of the repository on the other host. That copy had no `origin`. Every brief had to tell the agent to add the remote and fetch before it could open a pull request. The direct push also needed a git transport for each multiplexer and each operating system.
+
+## Decision
+
+A host keeps an ordinary clone of each project. To start a lane, the host fetches the base from `origin` and cuts the worktree from it. If the project is not cloned on the host yet, the tool clones it from GitHub. Work returns as pull requests.
+
+A base that is not on the remote is refused. The message names the ref to push.
+
+## Consequences
+
+- A lane cannot start from commits that exist only on one machine. Push first.
+- Starting a lane needs GitHub to be reachable from the host.
+- Briefs lose the add-origin step, and a lane's checkout behaves like any other clone.
+- The tool carries no git transport of its own.
+- Worktrees that Workrex created on other hosts have no `origin` and cannot be adopted. They are finished or removed before the switch.

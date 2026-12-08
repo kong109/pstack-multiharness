@@ -2368,14 +2368,12 @@ describe("Issue #107 failure-path scrubbing and open check regressions", () => {
     expect(winDetail).toContain("<home>/.ssh/id_ed25519");
     expect(winDetail).toContain("<home>/.ssh/config");
     expect(winDetail).toContain("<home>/work");
-    expect(winDetail).toContain("<home> failed reading /tmp/foo");
+    expect(winDetail).toContain("<home> /tmp/foo");
     expect(lnxDetail).toContain("<home>/.local/state/rex");
     expect(lnxDetail).toContain("<home>/Library/rex");
     expect(lnxDetail).toContain("<home>/.rex/config");
     expect(lnxDetail).toContain('"<home>"');
-    expect(lnxDetail).toContain("<home> read/write error");
-    expect(lnxDetail).toContain("<home> cannot read foo/bar");
-    expect(lnxDetail).toContain("(<home> is unreachable)");
+    expect(lnxDetail).toContain("(<home>)");
 
     const combined = JSON.stringify(report) + "\n" + formatMarkdownReport(report);
     for (const secret of ["Jane Doe", "Doe", "Jörg", "Jo\u0308rg", "Müller", "msysuser", "wsluser", "Alice", "jörg", "naïve"]) {
@@ -4026,5 +4024,50 @@ describe("Round 3 structural scrubbing, probe-token, and open-measurement regres
     ).hosts[0].operations.find;
     expect(findOp.ok).toBe(false);
     expect(findOp.data.preExistingWindowOk).toBe(false);
+
+    const tmpWinFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-tmp",
+            label: "existing-tmp",
+            windowId: "win-tmp",
+            windowLabel: "tmp",
+            blockId: "blk-tmp",
+          },
+        },
+      },
+    });
+    const tmpDir = mkdtempSync(join(tmpdir(), "probe-107-r3tmp1-"));
+    try {
+      const tmpReport = await runProbe({
+        config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+        runner: tmpWinFake.runner,
+        issueNumber: 107,
+        runId: "r3tmp1",
+        platform: "darwin",
+        localHome: "/Users/localuser",
+        localUser: "localuser",
+        env: {},
+        timings: FAST_TIMINGS,
+        fsOps: {
+          mkdtempSync: () => tmpDir,
+          writeFileSync: (p, c) => writeFileSync(p, c, "utf8"),
+          rmSync: () => {
+            throw new Error("EACCES: permission denied");
+          },
+        },
+      });
+      expect(tmpReport.hosts[0].cleanup.verified).toBe(false);
+      expect(tmpReport.hosts[0].cleanup.errors.join("\n")).toContain(tmpDir);
+      expect(tmpReport.hosts[0].cleanup.errors.join("\n")).not.toContain("<existing-window>");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -95,6 +95,7 @@ const RESERVED_SANITIZER_WORDS = new Set([
   "none",
   "true",
   "false",
+  "tmp",
 ]);
 
 const DEFAULT_TIMINGS = Object.freeze({
@@ -110,108 +111,23 @@ const DEFAULT_TIMINGS = Object.freeze({
   cleanupKillRetries: 2,
 });
 
-const PROTECTED_SANITIZER_TOKEN_RE =
-  /(?:<(?:host|user|home|projects|account|email|redacted|existing-session|existing-window|tailnet-host|scratch-repo)>|\bprobe-\d+-[A-Za-z0-9._-]+)/g;
+const PROTECTED_PLACEHOLDER_RE =
+  /<(?:host|user|home|projects|account|email|redacted|existing-session|existing-window|tailnet-host|scratch-repo)>/g;
 
 const HOME_PREFIX_RE =
   /(?<![\p{L}\p{M}\p{N}._-])(?:[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)|\/(?:mnt\/)?[A-Za-z]\/Users\/|\/(?:Users|home)\/)/giu;
 
+const HOME_PREFIX_STICKY_RE =
+  /(?:[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)|\/(?:mnt\/)?[A-Za-z]\/Users\/|\/(?:Users|home)\/)/iyu;
+
 const HOME_WORD_RE = /[\p{L}\p{M}\p{N}_~-]+(?:['.][\p{L}\p{M}\p{N}_~-]+)*/yu;
 
-const HOME_PROSE_STOPWORDS = new Set([
-  "a",
-  "above",
-  "access",
-  "after",
-  "already",
-  "an",
-  "and",
-  "are",
-  "at",
-  "be",
-  "because",
-  "been",
-  "before",
-  "being",
-  "broken",
-  "but",
-  "by",
-  "can",
-  "cannot",
-  "client",
-  "closed",
-  "connect",
-  "connection",
-  "could",
-  "denied",
-  "did",
-  "directory",
-  "does",
-  "during",
-  "error",
-  "errors",
-  "exists",
-  "exited",
-  "failed",
-  "file",
-  "for",
-  "found",
-  "from",
-  "had",
-  "has",
-  "have",
-  "host",
-  "in",
-  "into",
-  "invalid",
-  "is",
-  "left",
-  "may",
-  "might",
-  "missing",
-  "must",
-  "no",
-  "not",
-  "of",
-  "on",
-  "onto",
-  "open",
-  "opening",
-  "or",
-  "out",
-  "path",
-  "permission",
-  "port",
-  "read",
-  "reading",
-  "refused",
-  "rejected",
-  "reset",
-  "server",
-  "should",
-  "socket",
-  "still",
-  "the",
-  "timed",
-  "timeout",
-  "to",
-  "under",
-  "unexpected",
-  "unknown",
-  "unreachable",
-  "using",
-  "via",
-  "was",
-  "were",
-  "when",
-  "while",
-  "will",
-  "with",
-  "without",
-  "would",
-  "write",
-  "writing",
-]);
+const CLAUSE_BOUNDARY_CHAR_RE = /[\r\n;,:\(\)\[\]\{\}"`<>|&]/;
+
+const WORD_CHAR_RE = /[\p{L}\p{M}\p{N}]/u;
+
+const NON_SESSION_NOT_FOUND_RE =
+  /\b(?:host|transport|endpoint|network|connection|socket|server|file|dir|directory|path|command|binary|executable|device|address|route|user|exec)\b/i;
 
 const RAW_TEXT = Symbol("rawText");
 
@@ -234,12 +150,17 @@ function resolveDetail(value, sanitizer) {
   return value;
 }
 
-function replaceOutsideProtectedTokens(text, transform) {
+function replaceOutsideProtectedTokens(text, transform, protectedTokens = []) {
+  const parts = [PROTECTED_PLACEHOLDER_RE.source];
+  if (protectedTokens.length > 0) {
+    const escaped = protectedTokens.map(escapeRegex).join("|");
+    parts.push(`(?<![\\p{L}\\p{M}\\p{N}._-])(?:${escaped})(?![\\p{L}\\p{M}\\p{N}._-])`);
+  }
+  const re = new RegExp(parts.join("|"), "gu");
   let out = "";
   let lastIndex = 0;
-  PROTECTED_SANITIZER_TOKEN_RE.lastIndex = 0;
   let match;
-  while ((match = PROTECTED_SANITIZER_TOKEN_RE.exec(text)) !== null) {
+  while ((match = re.exec(text)) !== null) {
     if (match.index > lastIndex) {
       out += transform(text.slice(lastIndex, match.index));
     }
@@ -250,6 +171,11 @@ function replaceOutsideProtectedTokens(text, transform) {
     out += transform(text.slice(lastIndex));
   }
   return out;
+}
+
+function isWordBoundaryBefore(text, index) {
+  if (index <= 0) return true;
+  return !/[\p{L}\p{M}\p{N}._-]/u.test(text[index - 1]);
 }
 
 function scrubUnlearnedHomePaths(text, recordUser) {
@@ -263,6 +189,10 @@ function scrubUnlearnedHomePaths(text, recordUser) {
     const afterPrefix = prefixStart + prefixText.length;
     if (prefixStart < cursor) continue;
 
+    HOME_WORD_RE.lastIndex = afterPrefix;
+    const firstWordMatch = HOME_WORD_RE.exec(text);
+    const firstWord = firstWordMatch ? firstWordMatch[0] : null;
+
     const prevChar = prefixStart > 0 ? text[prefixStart - 1] : "";
     const openQuote = prevChar === '"' || prevChar === "'" || prevChar === "`" ? prevChar : null;
 
@@ -274,7 +204,7 @@ function scrubUnlearnedHomePaths(text, recordUser) {
         if (ch === "\r" || ch === "\n" || ch === "\\" || ch === "/") break;
         if (ch === openQuote) {
           const nextCh = text[i + 1] ?? "";
-          if (openQuote === "'" && /[\p{L}\p{M}\p{N}]/u.test(nextCh)) {
+          if (openQuote === "'" && WORD_CHAR_RE.test(nextCh)) {
             i += 1;
             continue;
           }
@@ -282,17 +212,11 @@ function scrubUnlearnedHomePaths(text, recordUser) {
         }
         i += 1;
       }
-      const candidate = text.slice(afterPrefix, i);
       const stopCh = text[i] ?? "";
-      const candidateWords = candidate.split(/\s+/).filter(Boolean);
-      const hasProseWord = candidateWords
-        .slice(1)
-        .some((w) => HOME_PROSE_STOPWORDS.has(w.toLowerCase()));
+      const candidate = text.slice(afterPrefix, i);
       if (
-        candidate.length > 0 &&
-        !/^\s|\s$/.test(candidate) &&
+        candidate.trim().length > 0 &&
         !/[<>|?*]/.test(candidate) &&
-        !hasProseWord &&
         (stopCh === openQuote || stopCh === "\\" || stopCh === "/")
       ) {
         profileEnd = i;
@@ -300,43 +224,41 @@ function scrubUnlearnedHomePaths(text, recordUser) {
     }
 
     if (profileEnd === -1) {
-      HOME_WORD_RE.lastIndex = afterPrefix;
-      const firstWord = HOME_WORD_RE.exec(text);
-      if (!firstWord) continue;
-      profileEnd = firstWord.index + firstWord[0].length;
-
-      let matchedBackslashSubpath = false;
-      if (prefixText.includes("\\")) {
-        let scan = profileEnd;
-        while (text[scan] === " ") {
-          HOME_WORD_RE.lastIndex = scan + 1;
-          const nextWord = HOME_WORD_RE.exec(text);
-          if (!nextWord) break;
-          scan = nextWord.index + nextWord[0].length;
-          if (text[scan] === "\\") {
-            profileEnd = scan;
-            matchedBackslashSubpath = true;
-            break;
-          }
+      if (!firstWordMatch) continue;
+      let i = firstWordMatch.index + firstWordMatch[0].length;
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === "\\" || ch === "/") break;
+        if (i > afterPrefix && isWordBoundaryBefore(text, i)) {
+          HOME_PREFIX_STICKY_RE.lastIndex = i;
+          if (HOME_PREFIX_STICKY_RE.test(text)) break;
         }
-      }
-
-      if (!matchedBackslashSubpath) {
-        while (text[profileEnd] === " ") {
-          HOME_WORD_RE.lastIndex = profileEnd + 1;
-          const nextWord = HOME_WORD_RE.exec(text);
-          if (!nextWord) break;
-          if (HOME_PROSE_STOPWORDS.has(nextWord[0].toLowerCase())) break;
-          const nextEnd = nextWord.index + nextWord[0].length;
-          const afterNext = text[nextEnd] ?? "";
-          if (afterNext === "=" || afterNext === "(") break;
-          profileEnd = nextEnd;
+        if (CLAUSE_BOUNDARY_CHAR_RE.test(ch)) break;
+        if (ch === "'") {
+          const prev = text[i - 1] ?? "";
+          const next = text[i + 1] ?? "";
+          if (!(WORD_CHAR_RE.test(prev) && WORD_CHAR_RE.test(next))) break;
         }
+        i += 1;
       }
+      while (i > afterPrefix && /\s/.test(text[i - 1])) {
+        i -= 1;
+      }
+      profileEnd = i;
     }
 
-    const profile = text.slice(afterPrefix, profileEnd);
-    recordUser(profile);
+    const profile = text.slice(afterPrefix, profileEnd).trim();
+    if (!profile) continue;
+    if (firstWord) {
+      recordUser(firstWord);
+      if (/['’]s$/i.test(firstWord)) {
+        recordUser(firstWord.slice(0, -2));
+      }
+    }
+    const cleanedProfile = profile.replace(/[.!?]+$/, "").trim();
+    if (cleanedProfile && cleanedProfile !== firstWord) {
+      recordUser(cleanedProfile);
+    }
     out += text.slice(cursor, prefixStart) + "<home>";
     cursor = profileEnd;
     HOME_PREFIX_RE.lastIndex = cursor;
@@ -542,9 +464,52 @@ export function createSanitizer({
   homes = [],
   parityRepo = null,
   extraTokens = [],
+  protectedTokens = [],
 } = {}) {
   const literalMap = new Map();
   const boundaryMap = new Map();
+  const configuredSecrets = new Set();
+  const protectedTokenMap = new Map();
+
+  function recordConfiguredSecret(value) {
+    if (typeof value !== "string") return;
+    const clean = value.trim().toLowerCase();
+    if (clean.length > 0) configuredSecrets.add(clean);
+  }
+
+  function addProtectedTokens(tokens = [], { runId = null } = {}) {
+    const cleanRunId = typeof runId === "string" ? runId.trim().toLowerCase() : null;
+    for (const token of tokens) {
+      if (typeof token !== "string") continue;
+      const clean = token.trim();
+      if (!clean) continue;
+      protectedTokenMap.set(clean, { token: clean, runId: cleanRunId });
+    }
+  }
+
+  function activeProtectedTokens() {
+    if (protectedTokenMap.size === 0) return [];
+    const out = [];
+    for (const { token, runId } of protectedTokenMap.values()) {
+      const lower = token.toLowerCase();
+      let collides = false;
+      for (const secret of configuredSecrets) {
+        const startsAtBoundary =
+          lower.startsWith(secret) && !WORD_CHAR_RE.test(lower[secret.length] ?? "");
+        const inRunId =
+          Boolean(runId) &&
+          new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${escapeRegex(secret)}(?![\\p{L}\\p{M}\\p{N}])`, "iu").test(
+            runId,
+          );
+        if (lower === secret || startsAtBoundary || inRunId) {
+          collides = true;
+          break;
+        }
+      }
+      if (!collides) out.push(token);
+    }
+    return out.sort((a, b) => b.length - a.length);
+  }
 
   function addLiteral(token, replacement, { caseInsensitive = false } = {}) {
     if (typeof token !== "string") return;
@@ -582,13 +547,18 @@ export function createSanitizer({
       }
     }
     for (const home of opts.homes ?? []) {
+      recordConfiguredSecret(home);
       for (const variant of pathVariants(home)) {
         addLiteral(variant, "<home>", { caseInsensitive: true });
       }
       const derivedUser = extractUserFromHome(home);
-      if (derivedUser) addBoundary(derivedUser, "<user>");
+      if (derivedUser) {
+        recordConfiguredSecret(derivedUser);
+        addBoundary(derivedUser, "<user>");
+      }
     }
     if (opts.parityRepo) {
+      recordConfiguredSecret(opts.parityRepo);
       addLiteral(opts.parityRepo, "<scratch-repo>", { caseInsensitive: true });
     }
     for (const extra of opts.extraTokens ?? []) {
@@ -606,18 +576,29 @@ export function createSanitizer({
     }
     for (const host of opts.rexHosts ?? []) {
       const parsed = parseHostSpecTokens(host);
-      for (const h of parsed.hosts) addBoundary(h, "<host>", { allowReserved: true, allowShort: true });
-      for (const a of parsed.accounts) addBoundary(a, "<user>");
+      for (const h of parsed.hosts) {
+        recordConfiguredSecret(h);
+        addBoundary(h, "<host>", { allowReserved: true, allowShort: true });
+      }
+      for (const a of parsed.accounts) {
+        recordConfiguredSecret(a);
+        addBoundary(a, "<user>");
+      }
     }
     for (const key of opts.hostKeys ?? []) {
+      recordConfiguredSecret(key);
       addBoundary(key, "<host>", { allowReserved: true, allowShort: true });
     }
     for (const account of opts.accounts ?? []) {
+      recordConfiguredSecret(account);
       addBoundary(account, "<user>");
+    }
+    if (Array.isArray(opts.protectedTokens)) {
+      addProtectedTokens(opts.protectedTokens);
     }
   }
 
-  add({ hostKeys, rexHosts, projects, accounts, homes, parityRepo, extraTokens });
+  add({ hostKeys, rexHosts, projects, accounts, homes, parityRepo, extraTokens, protectedTokens });
 
   function scrubLiteralTokens(text) {
     let out = text;
@@ -629,7 +610,7 @@ export function createSanitizer({
     return out;
   }
 
-  function scrubStructuredIdentifiers(text) {
+  function scrubStructuredIdentifiers(text, protectedList) {
     const discoveredUsers = new Set();
     const recordUser = (name) => {
       if (typeof name !== "string") return;
@@ -647,24 +628,32 @@ export function createSanitizer({
     const sortedUsers = [...discoveredUsers].sort((a, b) => b.length - a.length);
     for (const user of sortedUsers) {
       const re = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${escapeRegex(user)}(?![\\p{L}\\p{M}\\p{N}])`, "giu");
-      out = replaceOutsideProtectedTokens(out, (segment) => segment.replace(re, "<user>"));
+      out = replaceOutsideProtectedTokens(out, (segment) => segment.replace(re, "<user>"), protectedList);
     }
     return out;
   }
 
-  function scrubBoundaryTokens(text) {
+  function scrubBoundaryTokens(text, protectedList) {
     let out = text;
     const boundaries = [...boundaryMap.values()].sort((a, b) => b.token.length - a.token.length);
     for (const entry of boundaries) {
       const re = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${escapeRegex(entry.token)}(?![\\p{L}\\p{M}\\p{N}])`, "giu");
-      out = replaceOutsideProtectedTokens(out, (segment) => segment.replace(re, entry.replacement));
+      out = replaceOutsideProtectedTokens(
+        out,
+        (segment) => segment.replace(re, entry.replacement),
+        protectedList,
+      );
     }
     return out;
   }
 
   function sanitizeString(input) {
     if (typeof input !== "string" || input.length === 0) return input;
-    return scrubBoundaryTokens(scrubStructuredIdentifiers(scrubLiteralTokens(input)));
+    const protectedList = activeProtectedTokens();
+    return scrubBoundaryTokens(
+      scrubStructuredIdentifiers(scrubLiteralTokens(input), protectedList),
+      protectedList,
+    );
   }
 
   function sanitize(value) {
@@ -680,7 +669,7 @@ export function createSanitizer({
     return value;
   }
 
-  return { add, sanitizeString, sanitize };
+  return { add, addProtectedTokens, sanitizeString, sanitize };
 }
 
 export function rexArgs(rexHost, args = []) {
@@ -844,6 +833,7 @@ export function assertPrefixed(name, prefix) {
 export function createResourceTracker({
   issueNumber = 53,
   runId = randomBytes(3).toString("hex"),
+  onGeneratedName = null,
 } = {}) {
   const issuePrefix = `probe-${issueNumber}-`;
   const runPrefix = `probe-${issueNumber}-${runId}-`;
@@ -852,6 +842,13 @@ export function createResourceTracker({
   const sessionLabels = new Map();
   const remoteTempPaths = [];
   const localTempPaths = new Set();
+  const generatedNames = new Set();
+
+  function recordGeneratedName(name) {
+    if (typeof name !== "string" || !name) return;
+    generatedNames.add(name);
+    onGeneratedName?.(name);
+  }
 
   return {
     issuePrefix,
@@ -861,8 +858,11 @@ export function createResourceTracker({
     sessionLabels,
     remoteTempPaths,
     localTempPaths,
+    generatedNames,
     name(suffix) {
-      return assertPrefixed(`${runPrefix}${suffix}`, issuePrefix);
+      const full = assertPrefixed(`${runPrefix}${suffix}`, issuePrefix);
+      recordGeneratedName(full);
+      return full;
     },
     trackSession(sessionId, label) {
       assertPrefixed(label, issuePrefix);
@@ -874,7 +874,9 @@ export function createResourceTracker({
       sessions.delete(sessionId);
     },
     trackRemoteTempPath({ path, os, relToHome = false }) {
-      assertPrefixed(basename(path), issuePrefix);
+      const base = basename(path);
+      assertPrefixed(base, issuePrefix);
+      recordGeneratedName(base);
       remoteTempPaths.push({ path, os, relToHome });
     },
     removeTrackedRemoteTempPath(path) {
@@ -883,6 +885,10 @@ export function createResourceTracker({
     },
     trackLocalTempPath(path) {
       localTempPaths.add(path);
+      const base = basename(path);
+      if (base && (base.startsWith(runPrefix) || base.startsWith("rex-probe-"))) {
+        recordGeneratedName(base);
+      }
     },
   };
 }
@@ -1193,20 +1199,26 @@ function extractWindowsList(sessionJson) {
 
 function extractWindowBlockList(win) {
   if (!isPlainObject(win)) return null;
-  if (Array.isArray(win.block_ids)) return win.block_ids;
+  if (Array.isArray(win.block_ids)) {
+    return win.block_ids.filter((id) => typeof id === "string" && id.length > 0);
+  }
   if (Array.isArray(win.blocks)) {
-    return win.blocks.map((b) => (typeof b === "string" ? b : b?.block_id ?? b?.id)).filter(Boolean);
+    return win.blocks
+      .map((b) => (typeof b === "string" ? b : b?.block_id ?? b?.id))
+      .filter((id) => typeof id === "string" && id.length > 0);
   }
   if (Array.isArray(win.layers)) {
     const ids = [];
+    let sawBlocksArray = false;
     for (const layer of win.layers) {
       if (!Array.isArray(layer?.blocks)) continue;
+      sawBlocksArray = true;
       for (const b of layer.blocks) {
         const id = typeof b === "string" ? b : b?.block_id ?? b?.id;
-        if (id) ids.push(id);
+        if (typeof id === "string" && id.length > 0) ids.push(id);
       }
     }
-    return ids;
+    return sawBlocksArray ? ids : null;
   }
   return null;
 }
@@ -1729,14 +1741,9 @@ async function runOpSafe(fn, fallbackCommand = "-") {
 
 function isSessionNotFoundStderr(stderr) {
   if (typeof stderr !== "string" || !stderr) return false;
-  if (/\b(?:session\s+not\s+found|not_found|no\s+such\s+session)\b/i.test(stderr)) return true;
-  if (
-    /\bnot\s+found\b/i.test(stderr) &&
-    !/\b(?:host|file|dir|directory|path|command|binary|executable|device|address|route|user|exec)\b/i.test(stderr)
-  ) {
-    return true;
-  }
-  return false;
+  if (/\b(?:session\s+not\s+found|no\s+such\s+session)\b/i.test(stderr)) return true;
+  if (NON_SESSION_NOT_FOUND_RE.test(stderr)) return false;
+  return /\b(?:not_found|not\s+found)\b/i.test(stderr);
 }
 
 async function killSessionWithRetry({ runner, rexHost, sessionId, timings, labelPrefix }) {
@@ -1934,7 +1941,11 @@ export async function probeHost({
 }) {
   const effectiveTimings = { ...DEFAULT_TIMINGS, ...timings };
   const runner = wrapAbortableRunner(rawRunner, signal);
-  const tracker = createResourceTracker({ issueNumber, runId });
+  const tracker = createResourceTracker({
+    issueNumber,
+    runId,
+    onGeneratedName: (name) => sanitizer?.addProtectedTokens?.([name], { runId }),
+  });
   const operations = {};
   const finalizeHost = (report) =>
     _deferSanitize || !sanitizer ? report : sanitizeHostReport(report, sanitizer);
@@ -2433,36 +2444,72 @@ export async function probeHost({
         );
 
         const prevActiveBeforeSessions = insp2Bg.ok ? insp2Bg.activeWindowId : null;
-        let callerLocationReads = 0;
-        let lastCallerBaseline = whoami;
-        let lastActiveBaseline = prevActiveBeforeSessions;
+        const hasAnyLocation = (loc) => Boolean(loc && (loc.sessionId || loc.windowId || loc.blockId));
+        const hasCompleteLocation = (loc) =>
+          Boolean(loc && loc.sessionId && loc.windowId && loc.blockId);
+        const sameLocation = (a, b) =>
+          Boolean(
+            a &&
+              b &&
+              a.sessionId === b.sessionId &&
+              a.windowId === b.windowId &&
+              a.blockId === b.blockId,
+          );
+        const readCallerWhoami = async () => {
+          const res = await runner.run(rexArgs(target.rexHost, ["whoami", "--json"]), {
+            timeoutMs: effectiveTimings.commandTimeoutMs,
+          });
+          const json = res.code === 0 ? tryParseJson(res.stdout) : null;
+          if (!json) return { ok: false, sessionId: null, windowId: null, blockId: null };
+          const fields = extractWhoamiFields(json);
+          return {
+            ok: true,
+            sessionId: fields.sessionId,
+            windowId: fields.windowId,
+            blockId: fields.blockId,
+          };
+        };
 
-        const verifySessionCreationSideEffects = async (createdSessionId) => {
-          if (prevActiveBeforeSessions === null || lastActiveBaseline === null) return false;
-          const [afterWhoamiRes, afterInsp] = await Promise.all([
-            runner.run(rexArgs(target.rexHost, ["whoami", "--json"]), {
-              timeoutMs: effectiveTimings.commandTimeoutMs,
-            }),
-            inspectActiveWindow(),
-          ]);
-          const afterWhoamiJson = afterWhoamiRes.code === 0 ? tryParseJson(afterWhoamiRes.stdout) : null;
-          if (!afterWhoamiJson || !afterInsp.ok) return false;
-          const afterWhoami = extractWhoamiFields(afterWhoamiJson);
-          if (whoami.sessionId !== null) callerLocationReads += 1;
-          const callerUnchanged =
-            afterWhoami.sessionId === whoami.sessionId &&
-            afterWhoami.windowId === whoami.windowId &&
-            afterWhoami.blockId === whoami.blockId &&
-            afterWhoami.sessionId === lastCallerBaseline.sessionId &&
-            afterWhoami.windowId === lastCallerBaseline.windowId &&
-            afterWhoami.blockId === lastCallerBaseline.blockId &&
-            afterWhoami.sessionId !== createdSessionId;
+        const expectCallerLocation = hasAnyLocation(whoami);
+        const beforeS1Whoami = prevActiveBeforeSessions !== null ? await readCallerWhoami() : null;
+
+        const evaluateSessionSideEffects = ({
+          createdSessionId,
+          beforeActive,
+          beforeWhoami,
+          afterWhoami,
+          afterInsp,
+          anchorWhoami = null,
+        }) => {
+          if (
+            prevActiveBeforeSessions === null ||
+            beforeActive === null ||
+            !beforeWhoami?.ok ||
+            !afterWhoami?.ok ||
+            !afterInsp?.ok
+          ) {
+            return { ok: false, callerComplete: false };
+          }
           const activeWinUnchanged =
-            afterInsp.activeWindowId === prevActiveBeforeSessions &&
-            afterInsp.activeWindowId === lastActiveBaseline;
-          lastCallerBaseline = afterWhoami;
-          lastActiveBaseline = afterInsp.activeWindowId;
-          return callerUnchanged && activeWinUnchanged;
+            afterInsp.activeWindowId === beforeActive &&
+            afterInsp.activeWindowId === prevActiveBeforeSessions;
+          if (expectCallerLocation) {
+            const callerComplete =
+              hasCompleteLocation(beforeWhoami) && hasCompleteLocation(afterWhoami);
+            const anchorMatches =
+              !anchorWhoami ||
+              (anchorWhoami.ok &&
+                hasCompleteLocation(anchorWhoami) &&
+                sameLocation(anchorWhoami, afterWhoami));
+            const callerUnchanged =
+              callerComplete &&
+              sameLocation(beforeWhoami, afterWhoami) &&
+              anchorMatches &&
+              afterWhoami.sessionId !== createdSessionId;
+            return { ok: callerUnchanged && activeWinUnchanged, callerComplete };
+          }
+          const callerAbsent = !hasAnyLocation(beforeWhoami) && !hasAnyLocation(afterWhoami);
+          return { ok: callerAbsent && activeWinUnchanged, callerComplete: false };
         };
 
         const s1Label = tracker.name("sess-1");
@@ -2486,11 +2533,38 @@ export async function probeHost({
           const inspS1 = inspS1Res.code === 0 ? tryParseJson(inspS1Res.stdout) : null;
           s1Blocks = extractWindowBlockList((extractLiveWindowsList(inspS1) ?? [])[0]);
         }
-        const s1SideEffectsOk =
-          s1Res.code === 0 && s1Id ? await verifySessionCreationSideEffects(s1Id) : false;
+        let afterS1Whoami = null;
+        let afterS1Insp = null;
+        let s1Check = { ok: false, callerComplete: false };
+        if (prevActiveBeforeSessions !== null && s1Res.code === 0 && s1Id) {
+          [afterS1Whoami, afterS1Insp] = await Promise.all([readCallerWhoami(), inspectActiveWindow()]);
+          s1Check = evaluateSessionSideEffects({
+            createdSessionId: s1Id,
+            beforeActive: prevActiveBeforeSessions,
+            beforeWhoami: beforeS1Whoami,
+            afterWhoami: afterS1Whoami,
+            afterInsp: afterS1Insp,
+          });
+        }
         variants.sessionOnePaneCreated = Boolean(
-          s1SideEffectsOk && Array.isArray(s1Blocks) && s1Blocks.length === 1,
+          s1Check.ok && Array.isArray(s1Blocks) && s1Blocks.length === 1,
         );
+
+        let beforeS2Whoami = null;
+        let beforeS2Active = null;
+        if (prevActiveBeforeSessions !== null) {
+          if (afterS1Whoami !== null || afterS1Insp !== null) {
+            beforeS2Whoami = afterS1Whoami?.ok ? afterS1Whoami : null;
+            beforeS2Active = afterS1Insp?.ok ? afterS1Insp.activeWindowId : null;
+          } else {
+            const [freshWhoami, freshInsp] = await Promise.all([
+              readCallerWhoami(),
+              inspectActiveWindow(),
+            ]);
+            beforeS2Whoami = freshWhoami.ok ? freshWhoami : null;
+            beforeS2Active = freshInsp.ok ? freshInsp.activeWindowId : null;
+          }
+        }
 
         const s2Label = tracker.name("sess-2p");
         const s2WinLabel = tracker.name("w2p");
@@ -2521,13 +2595,34 @@ export async function probeHost({
           const inspS2 = inspS2Res.code === 0 ? tryParseJson(inspS2Res.stdout) : null;
           s2Blocks = extractWindowBlockList((extractLiveWindowsList(inspS2) ?? [])[0]);
         }
-        const s2SideEffectsOk =
-          s2Res.code === 0 && s2Id ? await verifySessionCreationSideEffects(s2Id) : false;
+        let s2Check = { ok: false, callerComplete: false };
+        if (
+          prevActiveBeforeSessions !== null &&
+          beforeS2Active !== null &&
+          beforeS2Whoami?.ok &&
+          s2Res.code === 0 &&
+          s2Id
+        ) {
+          const [afterS2Whoami, afterS2Insp] = await Promise.all([
+            readCallerWhoami(),
+            inspectActiveWindow(),
+          ]);
+          s2Check = evaluateSessionSideEffects({
+            createdSessionId: s2Id,
+            beforeActive: beforeS2Active,
+            beforeWhoami: beforeS2Whoami,
+            afterWhoami: afterS2Whoami,
+            afterInsp: afterS2Insp,
+            anchorWhoami: beforeS1Whoami,
+          });
+        }
         variants.sessionTwoPanesCreated = Boolean(
-          s2SideEffectsOk && Array.isArray(s2Blocks) && s2Blocks.length === 2,
+          s2Check.ok && Array.isArray(s2Blocks) && s2Blocks.length === 2,
         );
 
-        const callerLocationChecked = callerLocationReads > 0;
+        const callerLocationChecked = Boolean(
+          expectCallerLocation && s1Check.callerComplete && s2Check.callerComplete,
+        );
 
         const allOk = Object.values(variants).every(Boolean);
         const summary =
@@ -3236,7 +3331,7 @@ export async function probeHost({
             })
           ).stdout,
         );
-        const winRenamed = extractWindowsList(sInsp).some(
+        const winRenamed = (extractLiveWindowsList(sInsp) ?? []).some(
           (w) => (w?.window_id ?? w?.id) === winId && (w?.label ?? w?.name) === wNew,
         );
 
@@ -3643,7 +3738,7 @@ export async function probeHost({
         { timeoutMs: effectiveTimings.commandTimeoutMs },
       );
       const inspJson = tryParseJson(inspRes.stdout);
-      const firstWin = extractWindowsList(inspJson)[0];
+      const firstWin = (extractLiveWindowsList(inspJson) ?? [])[0];
       const existingWinId = firstWin?.window_id ?? firstWin?.id ?? null;
       const existingBlockId = extractBlockIdsFromWindow(firstWin)[0] ?? null;
 
@@ -3759,7 +3854,7 @@ export async function probeHost({
             const insp = inspRes.code === 0 ? tryParseJson(inspRes.stdout) : null;
             ownWindowOk =
               insp !== null &&
-              extractWindowsList(insp).some(
+              (extractLiveWindowsList(insp) ?? []).some(
                 (w) => (w?.label ?? w?.name) === ownWinLabel && (w?.window_id ?? w?.id) === ownWinId,
               );
           }
@@ -3866,7 +3961,7 @@ export async function probeHost({
             const insp = inspRes.code === 0 ? tryParseJson(inspRes.stdout) : null;
             preExistingWindowOk =
               insp !== null &&
-              extractWindowsList(insp).some(
+              (extractLiveWindowsList(insp) ?? []).some(
                 (w) =>
                   (w?.label ?? w?.name)?.trim() === foreignWin.label &&
                   (w?.window_id ?? w?.id) === foreignWin.windowId,
@@ -4170,7 +4265,6 @@ function sanitizeOperationResult(opName, opResult, sanitizer) {
 
 function sanitizeResourceName(name, sanitizer) {
   if (typeof name !== "string") return name;
-  if (/^probe-\d+-[A-Za-z0-9._-]+$/.test(name)) return name;
   return sanitizer.sanitizeString(name);
 }
 

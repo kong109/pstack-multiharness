@@ -50,9 +50,8 @@ Exit codes that callers depend on today:
 
 | Command | Code | Meaning |
 |---|---|---|
-| `wait` | 0 | every lane reached the target status |
-| `wait` | 1 | timeout |
-| `wait` | 2 | unknown worktree |
+| `wait` | 0 | each lane, or with `--any` one lane, reached the target status or had its worktree removed |
+| `wait` | 1 | timeout, an unknown or ambiguous name, or an invalid `--status` |
 | `wait` | 3 | the agent exited |
 | `wait` | 4 | the agent stalled |
 | `send` | 3 | the agent is waiting on a prompt |
@@ -63,7 +62,15 @@ Exit codes that callers depend on today:
 | `send` | 8 | the agent's status is unknown |
 | `send` | 124 | timeout |
 
-A lane's status is one of `working`, `waiting`, `done`, or `stalled`.
+A lane's status is one of `working`, `waiting`, `done`, or `stalled`, or it has no status. No status is not an error: `status` prints `-` for it.
+
+## Deliberate differences from Workrex
+
+- `send` delivers input from a file, from standard input, or with more than one line as a file under `.lane/`, and types one sentence that names it. Workrex pastes the text, with a pause before Enter when it has a newline (`send_prompt_to_agent` in `src/multiplexer/mod.rs`). A brief travels as a file, because native Windows is a host.
+- An agent's first prompt is one sentence that names the brief file, placed under `.lane/` with a name of its own. Workrex passes the file's text on the command line through the shell (`-- "$(cat P)"` for claude, in `src/multiplexer/agent.rs`), from `.workrex/PROMPT-<branch>.md`. A brief travels as a file, because native Windows is a host.
+- On a Windows host, `lane` builds no shell text. The agent starts from `AgentLaunch.argv` with its `env`, a pane command from the config runs through `io.shellArgv`, and each such pane closes when its program exits. A hook with no `hook_shell` runs through `io.shellArgv`, not `bash -c`. Workrex types each pane's command into a shell that stays (`setup_panes` in `src/multiplexer/mod.rs`) and has no Windows build. Native Windows is a host.
+- Work on another host comes home through GitHub. `merge`, `remote pull`, and `remove -k` of a lane on another host push its branch from the host and fetch it here, so they refuse a worktree with modified or untracked files, and `rebase` of such a lane rebases onto the base as GitHub has it. Workrex copies the tree, the index, and uncommitted files over ssh (`export` and `hydrate` in `src/remote/homecoming.rs`, `keep_branch_locally` in `src/remote/lifecycle.rs`), and pushes the controller's base to the host for `rebase`. Code reaches another host only through GitHub (decision 0002).
+- `reap-agents` exits only an agent that runs in a lane on this machine. Workrex exits an agent in any pane of the local multiplexer, whether or not the pane sits in a worktree (`src/command/reap_agents.rs`). A driver addresses the sessions `lane` opened and lists no others, because one contract serves every multiplexer (decision 0001).
 
 ## Data shapes
 
@@ -78,12 +85,35 @@ type Lane = {
   mux: "rex" | "tuios" | "herdr" | "tmux";
   worktree: string;        // absolute path on the host, forward slashes on every OS
   branch: string;
-  base: string;            // the ref the branch was cut from, such as origin/main
+  base: string;            // the ref `add` started from: `--base`, else the current branch; a pull request's target for `--pr`. See the base rule below
   agent: string | null;    // agent profile name
-  session: string | null;  // the driver's opaque reference to the lane's session; null when closed
-  sentAt: string | null;   // ISO 8601; when `send` last submitted a turn. `wait` skips a state that is not newer
+  session: string | null;  // the driver's opaque reference to the agent's pane; null when closed or headless
+  launch: { at: string; prompted: boolean } | null;   // the agent's start, on the controller's clock; written with `session`. See the launch rule below
+  epoch: string | null;    // `driver.epoch` of the lane's host when `session` was written; written with `session`
+  extraWindows: string[];  // session references of the windows `open --new` added beside the agent's; `session` stays the agent's pane
+  mode: "window" | "session";     // how the lane was opened; `open` and `resurrect` reuse it unless `--mode` overrides
+  target: string | null;          // the window or session name given with `--target-name`; null means the handle
+  parentSession: string | null;   // in window mode, the session the window was opened in (`--parent-session`, or where it landed)
+  headless: boolean;       // made with `add --headless`: no managed session. `close` refuses it; `open` gives it a session and sets this false
+  homecoming: { stage: "hydrating" | "conflicted" | "merged" | "pulled"; head: string; local: string; createdBranch: boolean; createdOnOrigin: boolean } | null;
+                           // on a lane on another host while `merge` or `remote pull` brings it home: the stage reached, the commit brought, the local copy's path, whether the local branch and the branch on GitHub were new. See the homecoming rule below
   createdAt: string;       // ISO 8601
 };
+
+/** A worktree a command acts on, with or without a Lane record. `findTarget` returns it. */
+type Target = { lane: Lane | null; worktree: string; branch: string | null; host: string };   // `lane` is null for a worktree with no record, which is always on this machine
+
+/** How `removeLane` takes a lane or a worktree down. Every caller but the clean-up pass runs its own checks first and passes `checked: true`. */
+type RemoveOpts = {
+  hooks: boolean;                  // run `pre_remove` hooks
+  keepBranch: boolean;             // leave the branch. For a lane on another host, bring it home first; see the teardown rule
+  checked: boolean;                // true: remove the tree as Workrex does and the branch with `git branch -D`. false, for the clean-up pass: `git worktree remove` without `--force`, and `git branch -d`
+  squashMerged?: boolean;          // with `checked` false: the pull request is confirmed merged at the branch's head, so the branch goes with `-D`
+  forget?: boolean;                // `remove --force`: a lane whose host cannot be reached loses its pointer, and its tree stays on the host
+};
+
+/** What `merge` or `remote pull` does with the local copy `comeHome` made: merge it, or make it the lane's new home. */
+type Landing = (worktree: string) => Promise<"landed" | "conflicted">;
 
 /** One entry of the hosts table in the user's config. Local only, never committed. */
 type Host = {
@@ -94,28 +124,139 @@ type Host = {
   herdr?: string;          // what herdr calls it
 };
 
+/** The user config and the project config, merged and normalized by `loadConfig`: defaults applied, `<global>` spliced, enum spellings fixed, strings turned into objects. No consumer parses an alternative. Each key keeps its name in `src/config.rs`. */
+type Config = {
+  location: { file: string; dir: string; relDir: string } | null;   // the project file found, its directory, and that directory relative to the worktree root; null when there is none
+  main_branch: string | null;
+  base_branch: string | null;      // "auto" allowed
+  worktree_dir: string | null;     // `~` and `{project}` expanded
+  worktree_naming: "full" | "basename";
+  worktree_prefix: string | null;
+  layout: SessionLayout;           // `panes`, `layouts`, `windows`, `mode`, `window_placement`, `session_grouping`, `window_prefix`, `default_session`, `prompt_file_only`
+  agent: string;                   // the selected agent: `-a`, else the project's, else the user's, else "claude"
+  agents: Record<string, AgentEntry>;   // user config only
+  hooks: Hooks;
+  files: FileLists;
+  remote_files: FileLists;
+  merge_strategy: "merge" | "rebase" | "squash" | null;
+  merge_keep: boolean;
+  confirm_unmerged_removal: boolean;
+  auto_name: { command: string | null; model: string | null; system_prompt: string | null; background: boolean } | null;   // `command` from the user config only
+  nerdfont: boolean;
+  status_icons: { working: string; waiting: string; done: string };
+  placement: string | null;        // the default host for `add`: a key of `hosts`, or "local"
+  hosts: Record<string, Host>;     // user config only
+  cleanup: { min_age_secs: number };                          // `cleanup.min_age`; one day by default
+  github: { author: string | null; reviewer: string | null };   // user config only
+  parity: { repo: string | null };                            // user config only
+};
+
+/** One pane of the config's layout, as `config.mjs` normalizes it (`PaneConfig` in `src/config.rs`). */
+type PaneSpec = {
+  name: string | null;
+  command: string | null;          // shell text, placeholders kept as written: "<agent>", "<agent:fast> --x"
+  focus: boolean;                  // true when `zoom` is true
+  zoom: boolean;                   // at most one pane
+  split: "horizontal" | "vertical" | null;
+  size: number | null;
+  percentage: number | null;       // 1 to 100
+  target: number | null;           // index of an earlier pane; null splits the pane made last
+};
+
+/** The session part of the config. `layouts` is already applied when `-l` was given, and the default panes when no pane is set. */
+type SessionLayout = {
+  windows: Array<{ name: string | null; panes: PaneSpec[] }>;   // `panes` is one window named null; `windows` is one entry each
+  fromWindowsKey: boolean;         // the list came from `windows`, which needs mode "session"
+  mode: "window" | "session";      // default "session"
+  windowPlacement: "after_current" | "rightmost";
+  sessionGrouping: "none" | "source_tab";
+  windowPrefix: string;            // `{project}` expanded; its default depends on `nerdfont`
+  defaultSession: string | null;   // where the client goes when the session it shows is closed
+  promptFileOnly: boolean;
+};
+
+/** One entry of `agents` (`AgentEntry` in `src/config.rs`). */
+type AgentEntry = {
+  command: string;                 // `command`, else `type`, else the entry's key
+  type: string | null;
+  args: string[];
+  env: Record<string, string | { from_env: string }>;
+};
+
+type Hooks = {
+  shell: string[] | null;          // `hook_shell`; null runs a hook with ["bash", "-c"], see the hook rule below
+  post_create: string[];
+  pre_merge: string[];
+  pre_remove: string[];            // defaults to a node_modules clean-up script when a lockfile is present
+};
+
+type FileLists = { copy: string[]; symlink: string[] };   // an absent list is []
+
+/** The values a hook receives. `hooks.mjs` maps each field to `LANE_<NAME>`: `worktreePath` becomes `LANE_WORKTREE_PATH`. Paths are canonical. */
+type HookVars =
+  | { kind: "post_create"; handle: string; worktreePath: string; projectRoot: string; configDir: string }   // `configDir` is the working directory, not the config file's
+  | { kind: "pre_merge"; handle: string; branchName: string; targetBranch: string; worktreePath: string; projectRoot: string }
+  | { kind: "pre_remove"; handle: string; worktreePath: string; projectRoot: string };
+
 type DriverState = "idle" | "working" | "blocked" | "done" | "error" | "unknown";
 
-/** One pane. An empty `argv` is the host's default shell. The fields after `argv` are the `panes` config keys. */
-type Pane = { argv: string[]; name?: string; focus?: boolean; split?: "horizontal" | "vertical"; size?: number; percentage?: number; target?: number };
+/** What a driver sees in one pane, at one read. Every time in it is ISO 8601, on the clock of the machine the multiplexer runs on, and compared at whole seconds. */
+type AgentObservation = {
+  state: DriverState;              // the rules below map it to a lane status
+  changedAt: string | null;        // when `state` last changed; reading the same state again or typing into the pane does not move it. null when the agent in this pane has reported no state since the pane started
+  activeAt: string | null;         // the agent's last sign of activity of any kind, such as a report or output; null when the driver cannot tell
+  now: string;                     // that machine's clock at this read
+  title?: string;                  // the pane title, when the multiplexer has one
+  app?: string;                    // the pane's foreground program, when the multiplexer has it
+};
+
+/** The fence `send` leaves, in `sent.json` beside `lane.json`. Only `send` writes it. */
+type SentTurn = {
+  at: string;                      // ISO 8601 on the controller's clock: when the text was sent. The fence lapses for `wait` 120 s later
+  state: DriverState | null;       // the state just before the send; null when there is no baseline
+  changedAt: string | null;        // that state's `changedAt`, on the host's clock; null when there is no baseline
+};
+
+/** One pane, as a driver receives it. It has `run` or `argv`, never both, and neither for the host's default shell. `session.mjs` alone decides which; a driver implements both. The fields after `env` are the `PaneSpec` fields. */
+type Pane = {
+  run?: string;                    // shell text the driver types into the pane's interactive shell once it is ready; the shell stays when the program exits
+  argv?: string[];                 // a program the pane runs directly; the pane closes when it exits
+  env?: Record<string, string>;    // more environment for this pane's program; on a Windows host, the agent's `AgentLaunch.env`
+  agent?: boolean;                 // true for a pane that runs an agent
+  name?: string;
+  focus?: boolean;                 // the last pane with `focus` or `zoom` gets the focus; with none, the first pane
+  zoom?: boolean;                  // implies `focus`, applied after it
+  split?: "horizontal" | "vertical";   // every pane but a window's first has one
+  size?: number;
+  percentage?: number;
+  target?: number;                 // index of an earlier pane in the window; with none, the pane made last is split
+};
+
+/** One window of a session. */
+type Window = { name?: string; panes: Pane[] };   // at least one pane
 
 /** What `open` receives. A driver that cannot do a part of it does the nearest thing, and its file under docs/lanes/drivers/ says what. */
 type OpenOpts = {
-  name: string;                    // the window or session name
+  name: string;                    // the window or session name: `layout.windowPrefix` and the target name or handle
   cwd: string;
   env?: Record<string, string>;
-  panes: Pane[];                   // at least one; the first is the lane's agent, or a shell when the lane has none
+  windows: Window[];               // one entry in window mode; one or more in session mode
   mode: "window" | "session";      // a window in the caller's session, or a session of its own
-  after?: "current" | "last";      // where a new window goes
-  group?: "source-tab";            // lanes started from one tab share a session
+  after?: "current" | "last";      // where a new window goes: `window_placement` after_current or rightmost
+  group?: { project: string };     // `session_grouping: source_tab`: lanes started from one tab share a session, which the driver names from that tab's label, or `project` when the tab has the multiplexer's default label
   focus: boolean;                  // false leaves the caller's view where it is
 };
 
-/** How one agent CLI starts. `resolveAgent` returns it, and `startSession` turns it into the first pane. */
+/** How one agent CLI starts. `resolveAgent` returns it. `startSession` turns it into the agent's pane, and `send` reads how text reaches it. */
 type AgentLaunch = {
-  agent: string;                   // the profile's name, such as "claude"
+  agent: string;                   // the selector name, as the Lane records it: a key of `agents`, or the command line `-a` gave
+  kind: string | null;             // the agent CLI: "claude", "codex", and so on; the entry's `type`, else its command's executable name; null for a CLI Workrex does not know
   argv: string[];                  // the command line with no prompt
-  prompt: string[] | null;         // arguments that carry a first prompt, with "{prompt}" where the text goes; null when the CLI takes none at start
+  env: Record<string, string>;     // the entry's `env`, with each `from_env` already read from the caller's environment
+  prompt: string[] | null;         // arguments that carry a first prompt, with "{prompt}" where the text goes, inside one token where the CLI needs it ("--interactive={prompt}"); null when the CLI takes none at start
+  input: "type" | "paste";         // how text reaches this CLI once it runs: typed, or as one bracketed paste
+  bangDelay: boolean;              // the CLI needs a pause after a leading "!"
+  nameCommand: string[] | null;    // the argument list that names a branch from a prompt on standard input, for `add --auto-name` when `auto_name.command` is unset; null when the CLI has none
 };
 
 /** What each multiplexer has to provide. `host` is the multiplexer's own name for the host, or null for this machine. */
@@ -125,24 +266,34 @@ interface LaneDriver {
   /** Run to completion. Takes an argument list, never a shell string. */
   exec(host: string | null, argv: string[], opts: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }): Promise<{ code: number; stdout: string; stderr: string }>;
   put(host: string | null, localPath: string, hostPath: string): Promise<void>;
-  /** Opens the panes and returns the session reference of the first one. */
+  /** The session reference for a window or session the multiplexer has under this full name; null when it has none. */
+  find(host: string | null, name: string): Promise<string | null>;
+  /** An id that changes when the multiplexer's server on that host restarts (`server_boot_id` in `src/multiplexer/mod.rs`); null when the driver cannot tell. */
+  epoch(host: string | null): Promise<string | null>;
+  /** Opens the windows and their panes. Returns the reference of the first pane with `agent: true`, else of the first window's first pane. */
   open(host: string | null, opts: OpenOpts): Promise<string>;
-  send(session: string, text: string, opts: { submit: boolean }): Promise<void>;
+  /** With `paste`, sends `text` as one bracketed paste; otherwise types it. `submit` presses Enter after it. */
+  send(session: string, text: string, opts: { submit: boolean; paste: boolean }): Promise<void>;
+  /** Key names are tmux's: "Enter", "Escape", "C-c", "C-d", "BSpace", "Up", and so on. Each driver translates them. */
   keys(session: string, keys: string[]): Promise<void>;
+  /** The pane's text as the multiplexer gives it. The caller strips escape codes and trailing blank lines. */
   capture(session: string, opts: { lines?: number }): Promise<string>;
-  /** `updatedAt` is ISO 8601: when the state last changed, as closely as the multiplexer can tell. The driver's doc says how closely. */
-  status(session: string): Promise<{ state: DriverState; updatedAt: string; app?: string } | null>;
-  /** Calls onChange on every status change. A driver with an event stream subscribes; one without polls. */
-  watch(session: string, onChange: (state: DriverState) => void, signal: AbortSignal): Promise<void>;
+  /** null when no agent runs in the pane: the pane is gone, or its program exited and the pane's shell has the foreground. Throws when the host cannot be reached, never null. The driver's doc says how closely it knows each time. */
+  status(session: string): Promise<AgentObservation | null>;
+  /** Calls onChange with each new observation, and with null once the agent is gone. A driver with an event stream subscribes; one without polls. */
+  watch(session: string, onChange: (seen: AgentObservation | null) => void, signal: AbortSignal): Promise<void>;
+  /** Whether the session exists. It says nothing about the agent in it, or about why it is gone: `epoch` tells a restart. */
   alive(session: string): Promise<boolean>;
+  /** Whether this multiplexer reports state for that agent CLI, an `AgentLaunch.kind`. A caller treats a null kind as false. The driver's doc lists the CLIs. */
+  reportsState(kind: string): boolean;
   rename(session: string, name: string): Promise<void>;
   focus(session: string): Promise<void>;                        // brings the session to the front
   /** Closes what `open` made, with every pane in it. Given a reference from `split`, closes that one pane. */
   close(session: string): Promise<void>;
   /** True when the caller runs inside that session, in any of its panes. */
   isCurrent(session: string): Promise<boolean>;
-  /** Opens one more pane beside the session's first pane and returns the new pane's reference. Every method that takes a session takes it too. */
-  split(session: string, pane: Pane & { cwd: string; env?: Record<string, string> }): Promise<string>;
+  /** Opens one more pane beside the pane that `session` names and returns the new pane's reference. Every method that takes a session takes it too. */
+  split(session: string, pane: Pane & { cwd: string }): Promise<string>;
   /** The session reference for a window or pane the multiplexer already has, from the multiplexer's own id for it; null when there is none. */
   adopt(host: string | null, nativeId: string): Promise<string | null>;
 }
@@ -165,7 +316,7 @@ type Context = {
   dirs: { config: string; state: string };                      // the lane config and state directories
   stdout: { write(text: string): void }; stderr: { write(text: string): void };
   now(): Date;
-  config(): Promise<Config>;
+  config(opts?: { projectFile?: string; agent?: string; layout?: string }): Promise<Config>;   // `loadConfig` with `dirs.config` and `cwd`, and these options
   driverFor(mux: Lane["mux"]): Promise<LaneDriver>;
   local: Io;                                                    // this machine, with no multiplexer
   ioFor(host: string, mux: Lane["mux"]): Promise<Io>;           // `local` for "local"; else the driver's exec and put, bound to the host
@@ -179,6 +330,9 @@ class LaneError extends Error { kind: ErrorKind; constructor(kind: ErrorKind, me
 
 /** The exit code for each kind, from Workrex (`src/agent_error.rs`), and 70 for a command that is not built yet. */
 const EXIT = { error: 1, waiting: 3, ambiguous: 4, notFound: 5, stalled: 6, gone: 7, unknownStatus: 8, notImplemented: 70, timeout: 124 };
+
+/** The stable name printed for each agent kind, from Workrex (`name` in `src/agent_error.rs`). Scripts match on it. */
+const NAME = { waiting: "agent_waiting", ambiguous: "ambiguous_target", notFound: "agent_not_found", stalled: "send_stalled", gone: "agent_gone", unknownStatus: "agent_status_unknown", timeout: "timeout" };
 
 /** One file under commands/ exports one of these as `command`. */
 type Command = {
@@ -205,45 +359,86 @@ type ParityCase = {
 Rules that follow from the shapes:
 
 - git on another host runs through `driver.exec`. The tool opens no ssh connection of its own.
-- A library refuses by throwing a `LaneError`. It never prints and never exits. `cli.mjs` catches the error, prints its message to standard error, and returns `EXIT[kind]`. A command whose codes differ, as `wait`'s do in the table above, catches the error and returns its own. Anything else thrown is a bug: `cli.mjs` prints it and returns 1. Both names live in `errors.mjs`, which unit 1 writes whole. A library never writes an exit code.
+- A library refuses by throwing a `LaneError`. It never prints and never exits. `cli.mjs` catches the error, prints `Error: <NAME[kind]>: <message>` to standard error for a kind in `NAME`, and `Error: <message>` for any other, and returns `EXIT[kind]`, as Workrex does (`src/main.rs`). A command whose codes differ, as `wait`'s do in the table above, catches the error and returns its own: `wait` returns 1 for every `LaneError` that `findLane` throws, so `ambiguous` never reads as 4, its code for a stall (`resolve_worktree_path` in `src/command/wait.rs`). Anything else thrown is a bug: `cli.mjs` prints `Error: <message>` and returns 1. `LaneError`, `EXIT`, and `NAME` live in `errors.mjs`, which unit 1 writes whole. A library never writes an exit code.
 - A host has `git`, `gh`, and `node` on the path that `exec` sees. Each probe checks that on every host and records what it finds.
 - A driver method that takes a host takes the multiplexer's own name for it. `context.hostName(lane.host, lane.mux)` is the one place that looks it up.
 - A library runs a command, reads a file, and writes a file through an `Io`, on this machine and on any other. `context.mjs` implements `Io` once. A command gets one from the context: `context.local` for this machine, and `context.ioFor(lane.host, lane.mux)` for a lane.
-- No command builds a shell string. Windows paths and PowerShell make that unsafe. The one exception is text the user wrote as shell: a hook, or a pane's command in the config. It runs whole, through `io.shellArgv(text)`, and values reach it as environment variables.
-- A brief reaches a host as a file. `placeBrief` in `session.mjs` is the one way: it puts the file under `.lane/` in the worktree through `io.put`, adds `.lane/` to the repository's `info/exclude`, and returns one fixed sentence that names the file. A brief's text is never a command-line argument. `startSession` puts the sentence where `AgentLaunch.prompt` says, or sends it once the agent is up when `prompt` is null. `send` uses `placeBrief` for input from a file, from standard input, or with more than one line.
+- No command builds a shell string. Windows paths and PowerShell make that unsafe. There are two exceptions. Text the user wrote as shell, a hook or a pane's command in the config, runs whole, and values reach it as environment variables. On macOS and Linux, the agent's launch line is shell text that one function in `session.mjs` builds from an `AgentLaunch`, as `AgentCommand::shell_string` in `src/multiplexer/agent.rs` does.
+- `session.mjs` alone decides the form each `Pane` takes, and a driver implements both forms. On macOS and Linux, a pane command from the config and the agent's launch line go in `Pane.run`, as Workrex's `setup_panes` in `src/multiplexer/mod.rs` does. The driver opens the pane on the host user's `$SHELL`, else `/bin/bash`, waits until that shell is ready, and types the text in, so the shell stays when the program exits. Where that shell is not POSIX, the driver types the text wrapped in `sh -c '...'` (`wrap_for_non_posix_shell` in `src/multiplexer/util.rs`). On a Windows host, `lane` builds no shell text: the agent's pane gets `argv` from its `AgentLaunch`, with `env` in `Pane.env`, and a pane command from the config gets `argv: io.shellArgv(text)`. Such a pane closes when its program exits.
+- With `runCommands` false (`-C`), no pane runs a command, the agent included.
+- `config.mjs` applies the defaults, the default panes among them. `session.mjs` alone decides which pane runs the lane's agent, by Workrex's rule (`resolve_pane_configuration` in `src/workflow/setup.rs`), gives `<agent>` the lane's `launch`, resolves each `<agent:name>` placeholder and each command that names an agent CLI with `resolveAgent`, and marks each agent pane `agent: true`. Unit 42's parity file records the rule.
+- `loadConfig` checks each key's shape. `session.mjs` checks the layout against the resolved mode, because whether `panes` and `windows` may be used depends on it, with Workrex's messages (`validate_panes_config` and `validate_windows_config` in `src/config.rs`).
+- A lane's mode is `--mode`, else `Lane.mode` for a lane that exists, else `layout.mode`, as in `src/workflow/open.rs`. The caller sets `layout.mode` to it before it calls `startSession`. `add`, `open`, `resurrect`, and `remote pull` write `mode`, `target`, and `parentSession` into the Lane record, and `open` and `resurrect` read them to reopen the lane the way it was opened. Unit 18's parity file records what `open` does when the mode changes. These four commands also write `epoch`, read with `driver.epoch` just before `startSession`, beside the `session` it returns.
+- `add --headless` writes a Lane with `headless: true` and `session: null`, and opens nothing (`attachment=headless` in `src/workflow/create.rs`). `close` refuses a headless lane with Workrex's message (`src/command/close.rs`). `open` gives it a session and writes `headless: false`, as `src/workflow/open.rs` sets `attachment=multiplexer`.
+- `open --new` adds a window named after the lane with a `-N` suffix (`src/workflow/open.rs`). `open` appends its reference to `Lane.extraWindows`; `session` stays the agent's pane, and `launch` stays that pane's. `close` of a lane and a teardown close every window in `extraWindows` too, as `find_matching_window_targets` in `src/workflow/cleanup.rs` finds them; `rename` renames each; `list` counts the lane open while any of them is; `resurrect` reopens the agent's window only. Session mode refuses `--new`, as Workrex does.
+- A brief reaches a host as a file. `placeBrief` in `session.mjs` is the one way: it puts the text in a file under `.lane/` in the lane's working directory through `io.put`, adds `.lane/` to the main repository's `info/exclude`, and returns one fixed sentence that names the file. The working directory is the directory of the project config inside the worktree, else the worktree root (`write_prompt_file` in `src/workflow/setup.rs`). A brief's text is never a command-line argument. `startSession` puts the sentence where `AgentLaunch.prompt` says, or, when `prompt` is null, sends it once `driver.status` stops returning null. `send` uses `placeBrief` for input from a file, from standard input, or with more than one line.
+- `loadBrief` reads a brief from `-p`, `-P`, or the editor. Standard input is never a brief: `add` reads it as `--foreach` rows, and `send` reads its own input. `add` renders the brief once for each lane with `renderBrief` and that lane's values, as `render_prompt_body` in `src/command/add.rs` does, and passes the result to `startSession`.
+- A folder-trust failure never stops a lane. `preapprove` returns it as a warning, and the command prints it to standard error. `forgetTrust` clears the worktree from every store keyed by worktree, whatever agent the lane ran (`forget_local` in `src/agent_trust.rs`).
 - Lane state lives with the lane: the Lane record is the truth. The machine that creates a lane also keeps a Pointer to it, under the state directory, `context.dirs.state`. A pointer is an index. Nothing locks it, and it is dropped when its worktree is gone. Under the state directory, `pointers/` belongs to `lanes.mjs`, and `runs/` belongs to the `run` command, which keeps one directory per run there. Nothing else is kept there.
-- `findLane(context, name)` in `lanes.mjs` is the one way a command turns a name into a Lane. A name is a handle, `project:handle`, or a session reference. No name means the lane whose worktree holds `context.cwd`. It looks at the current project's lanes on this machine, then at the current project's pointers, then at other projects' pointers. It reads a record through `context.ioFor(pointer.host, pointer.mux)`. No match is a `LaneError` of kind `notFound`, and more than one is `ambiguous`.
+- `findLane(context, name)` in `lanes.mjs` is the one way a command turns a name into a Lane. A name is a handle, a branch, `project:handle`, or a session reference. A handle match wins over a branch match (`find_worktree_in` in `src/git/worktree.rs`, `find_here` in `src/remote/cache.rs`). In `project:handle`, the project is `owner/name` or the repository directory's name (`src/workflow/agent_resolve.rs`). No name means the lane whose worktree holds `context.cwd`. It looks at the current project's lanes on this machine, then at the current project's pointers, then at other projects' pointers. It reads a record through `context.ioFor(pointer.host, pointer.mux)`. No match is a `LaneError` of kind `notFound`, and more than one is `ambiguous`.
+- `findTarget(context, name)` in `lanes.mjs` resolves a name the same way, and also matches a worktree of the current project on this machine that has no Lane record, as Workrex finds any git worktree (`find_worktree_in`, and `resolve_name` in `src/command/mod.rs` for no name). `remove`, `path`, `open`, `merge`, `rebase`, and `rename` take a `Target`, so they accept a worktree with no record, as Workrex does. `open` and `rename` write a record for it. Every other command takes a Lane through `findLane`.
 - `allLanes(context, { project })` in `lanes.mjs` is the one way a command lists lanes on every host: the lanes on this machine and every pointer, each read through its own `Io`. It reports a host it cannot reach and never treats that host's lanes as gone. `list`, `status`, `wait`, `reap-agents`, and `resurrect` use it.
+- `findLane`, `findTarget`, `allLanes`, and `assertFree` skip a record whose `homecoming.stage` is `pulled`: its handle and branch belong to the local lane `remote pull` made (`find_here` in `src/remote/cache.rs`).
 - A lane is managed from the machine that created it. A record is this machine's own when it is on this machine's disk with `host: "local"`, or on another host's disk with that host's name. Any other record is foreign: another machine wrote it, and its session reference means nothing here. `listLanes` marks it. `findLane` and `allLanes` leave a foreign lane out. `lane worktrees` lists it as managed elsewhere, writes no pointer for it, and its clean-up pass leaves it to the machine that manages it.
-- `close` and a teardown write `session: null` into the Lane record. `resurrect` reopens only a lane whose record still names a session that `driver.alive` reports dead: one that ended without `lane` closing it, as after a server restart. `reap-agents` exits an idle agent with keys and leaves its session, so the record keeps it.
+- `close` and a teardown write `session: null`, `launch: null`, `epoch: null`, and `extraWindows: []` into the Lane record. `close` refuses a lane on another host with Workrex's message (`close` in `src/remote/lifecycle.rs`); a teardown of one still closes its session.
+- `resurrect` restores only what a server restart lost, in the current project only, as Workrex does (`src/workflow/resurrect.rs`, and `server_lifecycle_changed` in `src/state/store.rs`). It takes the current project's lanes from `allLanes` with `{ project }`, and reopens a lane only when its record still names a session, `driver.alive` reports that session dead, and `lane.epoch` is set and `driver.epoch` now returns null or another id. A session that ended under the same server was closed by hand and stays closed. It skips the main worktree, reopens each lane with `agentOpts: { resume: true }`, so the agent continues its conversation, runs no hooks and copies no files, and never takes the focus (`src/command/resurrect.rs`).
+- `startSession` returns `{ session, launch }`, and `add`, `open`, `resurrect`, and `remote pull` write both into the Lane record. `launch.at` is the controller's time just before the agent's command starts, and `prompted` is true when the agent starts with a brief. `launch` is null for a lane with no agent, and for an agent whose state the driver does not report (`driver.reportsState` of its `kind`). Workrex records a launch only for an agent whose status hooks are installed, so that it never reads as stalled forever (`src/multiplexer/mod.rs`).
+- `reap-agents` covers this machine's lanes only, as Workrex reaps only the local multiplexer's agents. It picks them by the age of their last activity, whatever their status, and exits each agent with `driver.keys`, leaving its session, so the record keeps it (`src/command/reap_agents.rs`). Unit 24's parity file records the details.
 - `add` writes the pointer. Taking a lane down removes it, through `context.local`, whatever host the lane is on. `lane worktrees` writes one for each lane it finds that has none.
-- A lane has one agent, and its session reference points at that agent's pane. `add` with several agents, a count, or `--foreach` makes one lane for each.
-- `send` writes the time into the Lane record as `sentAt`, with `writeLane`. `wait` passes it to `waitFor` as `since`, and `waitFor` skips a state whose `updatedAt` is not after it. So a `wait` right after a `send` does not return the last turn's `done`. The mark lapses when Workrex's does (`src/state/sent.rs`). Only the Lane record holds it, so a rename cannot orphan it.
-- A handle and a branch are unique per project across hosts. `add` and `rename` call `assertFree` from `lanes.mjs` before they create anything.
+- A lane records one agent: its session reference points at the first pane with `agent: true`, and `Lane.agent` and `Lane.launch` are that pane's. A layout can run more agents in other panes; they run, but `send`, `wait`, and `status` address only the recorded one. `add` with several agents, a count, or `--foreach` makes one lane for each.
+- `send` reads `driver.status` just before it sends and records a `SentTurn`: the controller's time, and the state and `changedAt` it read. It does so even without `--wait`. It writes the fence with `writeSent` to `sent.json` beside `lane.json`, never into the Lane record, so a `close`, `rename`, or `resurrect` that runs at the same time is never undone. Only `send` writes it, and `wait` reads it with `readSent`. `waitFor` admits an observation in three cases. The baseline's `changedAt` is null and the state maps to a status. The baseline state is `working` and `changedAt` is at or after the baseline's. Or `changedAt` is after the baseline's. It compares `changedAt` only with the baseline's `changedAt`, which comes from the same driver and so from the same clock. The fence lapses for `wait` 120 s after `at`, by the controller's clock. `send --wait` never lapses it. This is `TurnFence::admits` and `lapsed` in `src/state/sent.rs`. So a `wait` right after a `send` does not return the last turn's `done`, though a send to a working agent admits the `done` of the turn already running, as in Workrex.
+- Times in an `AgentObservation` are on the clock of the machine the multiplexer runs on. `send` compares `changedAt` with that observation's `now`, never with the controller's clock, and keeps Workrex's same-second rule (`same_second` in `src/state/sent.rs`, and its caller in `src/command/send.rs`). The controller's clock is used only for `SentTurn.at`, `Lane.launch.at`, and the deadlines `lane` sets itself.
+- `driver.status` returns null when no agent runs in the pane, because the pane is gone, or because its program exited and the pane's shell has the foreground. It throws when the host cannot be reached. A caller never reads a throw as gone: `wait` keeps waiting, and `status` reports the host as unreachable. `alive` is about the session only, for `resurrect`.
+- A lane with no running agent (`session` null, or `driver.status` null) is `notFound` (exit 5) for `send`, `capture`, and `run` (`only_agent` in `src/workflow/agent_resolve.rs`). `gone` (exit 7) is only for `send --wait`, when the agent disappears after the send. `wait` never refuses such a lane: it waits for an agent to appear, exits 3 only for an agent it saw during this wait, and counts a lane whose worktree is gone as reached (`src/command/wait.rs`).
+- `send` and `startSession` deliver text the way the agent's CLI needs (`send_prompt_to_agent` in `src/multiplexer/mod.rs`). `send` gets the lane's `AgentLaunch` from `resolveAgent`, and `startSession` is given it. Both pass `paste` to `driver.send` when its `input` is `paste`. When `bangDelay` is true and the text starts with `!`, they send `!` alone, wait 50 ms, then send the rest. A driver adds no delivery rule of its own.
+- A handle and a branch are unique per project across hosts. `add` and `rename` call `assertFree` from `lanes.mjs` before they create anything. `rename` passes `branch` only with `-b`, because only then does the branch change (`src/workflow/rename.rs`).
+- `Lane.base` is the ref `add` started from: `--base`, else the current branch, and a pull request's target for `--pr` (`comparison_base` in `src/workflow/create.rs`). Workrex keeps it on the branch, in `branch.<branch>.workrex-base`, so it survives a rename. `remove`, `merge`, and `rebase` measure unmerged work against it when it names a local branch that exists, and against the default branch otherwise (`src/command/remove.rs`, `src/command/rebase.rs`, `src/workflow/merge.rs`).
 - On another host, a project's clone is at `clonePath(host, project)`: `<Host.projects>/<name>` for the project `owner/name`. `cloneIfMissing` refuses a directory there that holds another repository. `add` and `lane worktrees` both call `clonePath`; neither builds the path.
 - `rename`, `path`, and `run` refuse a lane on another host, as Workrex does (`reject_remote` in `src/cli.rs`). Each calls `requireLocal` from `lanes.mjs`, so the refusal is one message.
-- Work on another host comes home through GitHub. `bringHome` in `git.mjs` pushes the lane's branch from its host and fetches it here. It refuses a worktree with modified or untracked files and lists them. `merge` of a lane on another host and `remote pull` both use it. After a merge, `merge` deletes from GitHub a branch that `bringHome` created there. `rebase` of such a lane rebases onto the base as GitHub has it.
-- One routine takes a lane down: `removeLane` in `teardown.mjs`. When `driver.isCurrent(lane.session)` is true, the caller sits in the session it is about to close. `removeLane` then hands the rest to `_teardown`, a detached child, as Workrex hands it to its deferred worker. That also covers Windows, which does not remove a directory a shell still sits in.
+- Work on another host comes home through GitHub. `bringHome` in `git.mjs` pushes the lane's branch from its host and fetches it here. It refuses a worktree with modified or untracked files and lists them. It then points the local branch at the commit it brought: it creates the branch, or fast-forwards it, and refuses a local branch that has diverged or that a worktree has checked out (`hydrate` in `src/remote/homecoming.rs`, `keep_branch_locally` in `src/remote/lifecycle.rs`). `comeHome` and `removeLane` call it. `rebase` of such a lane rebases onto the base as GitHub has it.
+- `comeHome` in `homecoming.mjs` is the one way `merge` of a lane on another host and `remote pull` bring it home, as `merge` and `pull` in `src/remote/homecoming.rs` do. It writes `homecoming` into the lane's record on its host before each step and resumes from it, so a run that stops on a conflict or a lost connection finishes on the next run and never lands twice. `hydrating`: `hydrateLane` makes a local copy at the handle's usual path, with `bringHome`, `files`, and `post_create`. `conflicted`: the caller's `Landing` stopped on a conflict, and the copy stays for the user to resolve; the next run resumes in it. `merged` or `pulled`: the work is home, and only the lane on its host is left to remove. Once landed, it deletes from GitHub a branch that `bringHome` created there, with `dropRemoteBranch`. The caller then removes the lane on its host with `removeLane`. `remove` refuses while the stage is `hydrating` or `conflicted` unless `--force`, `rebase` refuses while any stage is set, and `merge` and `remote pull` each refuse the other's finished stage, with Workrex's messages.
+- `remote pull` writes the local Lane before it marks the record on the host `pulled`.
+- One routine takes a lane down: `removeLane(context, target, opts)` in `teardown.mjs`. Every command that removes a lane or a worktree calls it. It works in Workrex's order (`cleanup_impl` and `perform_destructive_cleanup` in `src/workflow/cleanup.rs`): the session and each of `extraWindows`, then `pre_remove` hooks, so a hook's child cannot keep a window alive, then the folder-trust mark, the tree, the branch, and the pointer. With `checked: true` it removes the tree the way Workrex does: it deletes the worktree's `locked` file, renames the tree aside, runs `git worktree prune`, and deletes the renamed tree, so a tree that a shell or a hook's child still holds, or that holds ignored build output, still goes. It never calls `git worktree remove` then. With `checked: false` it does what the clean-up pass needs.
+- When `driver.isCurrent(lane.session)` is true, the caller sits in the session it is about to close. `removeLane` then closes the lane's other windows, runs the hooks, hands the rest to `_teardown`, a detached child, and closes the caller's own session last, as Workrex hands it to its deferred worker. That also covers Windows, which does not remove a directory a shell still sits in.
+- For a lane on another host, `keepBranch` first brings the branch home with `bringHome`, which refuses a local branch that has diverged, and then deletes from GitHub a branch that `bringHome` created there. The host's clone is going away (`keep_branch_locally` in `src/remote/lifecycle.rs`). A lane on another host that cannot be reached is refused with Workrex's message, and nothing is removed. With `forget`, `removeLane` removes only the pointer and warns that the tree may remain on the host, where `lane remote gc` removes it (`RemovalBatch::remove` in `src/remote/lifecycle.rs`).
+- `remote gc <host>` carries, with `--dry-run` and `--force`. It lists the worktrees in the clones under that host's projects directory that no pointer on the controller names, with `listLanes`, and leaves a record that `listLanes` marks foreign. It removes the rest through `removeLane` with `checked: false`, so git refuses a tree that holds work. `--force` passes `checked: true`, as Workrex's `--force` also removes a workspace whose work exists only on the host (`src/remote/node/gc.rs`). Workrex's other findings there are its own binaries and records on the host, which `lane` does not have.
+- `merge` moves the view before it removes the lane: it brings `driver.find(null, sessionName(target))` to the front when that exists, where `target` is the branch it merged into, as `navigate_to_target_and_close` in `src/workflow/cleanup.rs` does. With none, the client goes where closing the session sends it.
 - Three commands are hidden. `_exec` (unit 23) runs in the pane that `run` opens with `driver.split`: it runs the command and records its output and exit code under `runs/`. `_complete` (unit 27) is what the completion scripts call for handles and branches. `_teardown` (unit 43) is the detached child above. Each is a file under `commands/` whose `Command` has `hidden: true`, and each is started with `context.self`. `cli.mjs` dispatches a hidden command and leaves it out of help, completions, the inventory, and the command count. A unit adds no other hidden command without an issue.
-- `add`, `open`, and `resurrect` bring the new window to the front unless the caller asks for the background. `OpenOpts.focus` and `driver.focus` are the only ways the view moves.
-- `lane` prints no progress spinner. Its output is the same on a terminal and in a pipe.
+- `add` and `open` bring the new window to the front unless the caller asks for the background. `resurrect` never does. `OpenOpts.focus` and `driver.focus` are the only ways the view moves.
+- `lane` prints no progress spinner. Where Workrex's output differs between a terminal and a pipe, `lane`'s does too: `list` shows `status_icons` on a terminal and words in a pipe (`format_status_label` in `src/command/list.rs`).
 - A session reference is opaque to callers and carries its host. That is why the methods after `open` take no host.
 - A command that acts on an existing lane takes its driver from `context.driverFor(lane.mux)`. `add`, `open`, `worktrees`, and `remote` have no lane to read it from, so they choose a multiplexer through `drivers/select.mjs`. `drivers/index.mjs` maps an id to its driver file. A test passes a context whose `driverFor` returns the test driver.
-- The tmux driver's `available(host)` is false for every host but the local machine.
+- The tmux driver's `available(host)` is false for every host but the local machine. tmux reports no agent state (decision 0001), so its `status` gives `unknown` with a null `changedAt`, and its `reportsState` is false for every agent. A tmux lane never stalls, and `wait` on one ends at its timeout or when the agent exits.
 - The GitHub-only rule is about other hosts. A lane on the local machine is a worktree of the repository it was started in: it needs no `origin`, and its base can be any local ref. `ensurePushed` and `cloneIfMissing` run only for a lane on another host.
 - A parity case with `{host}` in it runs only against another host. There, the temp repository is a fresh clone of the scratch repository that the `parity.repo` config key names, so the host can fetch the base from GitHub. The harness never pushes to it, and never runs a case in a project's real clone. A command under test can push a branch there when it brings a lane home; the harness deletes every branch that carries the run's prefix at the end. It runs `scripts/lane.mjs` from its own checkout, not the launcher.
 - Parity runs share nothing. Each run gives `lane` config and state directories of its own, through `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, and replaces `{prefix}` in every case with the run's prefix. A run against another host also gets a hosts table whose `projects` directory is the run's own. So two runs never share a clone, a pointer, a handle, or a session name, and a run compares only the worktrees and branches that carry its prefix.
 - A command that is not built yet prints `not implemented` and returns 70. The parity harness and the inventory check report that as `missing`.
-- `status.mjs` maps `DriverState` to a lane status in one place: `working` is `working`, `blocked` is `waiting`, and `done` is `done`. `idle` after `working` counts as `done`, because some agents never report `done`. `working` with no change past the stall threshold is `stalled`. A missing or `unknown` state is a `LaneError` of kind `unknownStatus` (`send` exit 8). `docs/lanes/parity/lib-status.md` settles `error` and `idle` before any work from what Workrex does.
+- `status.mjs` maps `DriverState` to a lane status in one place, as Workrex does (`shown_status` in `src/multiplexer/rex/status.rs`): `working` is `working`; `blocked` is `waiting`; `done` and `error` are `done`; `idle` and `unknown` are no status. `laneStatus` returns null for no status. No status is a status of its own: `status` prints `-`, and `wait` keeps waiting. Only `send --wait` refuses it, with `unknownStatus` (exit 8), before it sends anything.
+- A lane is `stalled` when its observation maps to no status and has a null `changedAt`, `lane.launch` is set with `prompted` true, and 30 s have passed on the controller's clock since `lane.launch.at` (`FIRST_HOOK_GRACE_SECS` and `Launch::stalled` in `src/multiplexer/types.rs`). An agent that has reported any state never stalls this way. `send --wait` has its own stall: when the baseline state was not `working`, and no admitted state is seen within 5 s of the first observation after the send, it exits 6 (`src/command/send.rs`).
 
 ### Names and config
 
 - The config directory is `$XDG_CONFIG_HOME/lane`, `~/.config/lane/` by default. The state directory is `$XDG_STATE_HOME/lane`, `~/.local/state/lane/` by default. Workrex finds its own the same way, and like Workrex, `lane` ignores a value that is not an absolute path. `context.mjs` works both out once, as `context.dirs`.
-- The user config is `config.yaml` in the config directory. The project config is `.lane.yaml` at the repo root.
-- Every key Workrex reads keeps its name and its meaning, unless `docs/lanes/parity/lib-config.md` marks it `drop`.
-- Every variable a hook receives keeps its name with a new prefix: `WORKREX_<NAME>` becomes `LANE_<NAME>`, with the same value. `WORKREX_CONFIG_DIR` is one of them, so it becomes `LANE_CONFIG_DIR`. `hooks.mjs` is the one place that builds them.
-- The `Config` type lives in `config.mjs`, and unit 7 owns it. A unit that reads a config key needs unit 7. Functions outside commands take the values they need as arguments.
+- The user config is `config.yaml` in the config directory. The project config is the nearest `.lane.yaml` or `.lane.yml` from the working directory up to the worktree root; in a linked worktree that has none, the main worktree's (`find_project_config` in `src/config.rs`). `Config.location` records where it was found. `--config <file>` on `add` and `open` replaces the project file. `init` writes `.lane.yaml` at the repo root.
+- `agents`, `hosts`, `auto_name.command`, `github`, and `parity` are read from the user config only. A project file's value for one of them is ignored, not an error, as Workrex ignores `agents`, `remotes`, and `auto_name.command` there (`merge` in `src/config.rs`). They run commands or name machines and accounts, so a cloned repository must not set them.
+- Every key Workrex reads keeps its name and its meaning, unless the table below marks it `drop`. `docs/lanes/parity/lib-config.md` gives each key's default and merge rule.
+- Every variable a hook receives keeps its name with a new prefix: `WORKREX_<NAME>` becomes `LANE_<NAME>`, with the same value. `WORKREX_CONFIG_DIR` is one of them, so it becomes `LANE_CONFIG_DIR`. `hooks.mjs` is the one place that builds them, from `HookVars`.
+- A hook runs as `[...hooks.shell, text]`, with `["bash", "-c"]` when `hook_shell` is unset, as `shell_command_with_env_mode` in `src/cmd.rs` does. On a Windows host with no `hook_shell`, it runs as `io.shellArgv(text)`. For a lane on another host, a `hook_shell` whose program is an absolute path is not used there (`portable_config_with_env` in `src/remote/portable.rs`). `runHooks` applies all three.
+- For a lane on another host, `files` does not apply and `remote_files` does, as in `src/remote/portable.rs`. `sendFiles` in `files.mjs` copies those files from this machine to the host through the driver's `put`. They are not in git, so decision 0002, which is about code, does not cover them.
+- The `Config` type and the shapes it holds are under "Data shapes", and unit 1 writes them into `types.mjs`. Unit 7 owns `config.mjs`: `loadConfig` produces a `Config` and does not define it. A command reads its config with `context.config()`, so a command unit needs unit 7. A library takes the values it needs as arguments, or reads `context.config()` when its signature takes a `Context`. Its tests give that context a `Config` of their own, so a library needs unit 1's type and not unit 7.
 - The tool runs under Node with no install step, like the other shipped scripts. Node ships no YAML parser, so unit 1 vendors one under `scripts/vendor/`. Everything else imports `parseYaml` from `scripts/lib/yaml.mjs`.
+
+Workrex keys that are dropped or replaced. Every other key carries. A key is dropped only when its one reader is a Workrex feature that `lane` leaves out. These carry although no sidebar, dashboard, or sandbox needs them: `auto_name` (`add --auto-name`), `nerdfont` (the default `window_prefix`, and `list`'s pull request icons), `status_icons` (`list` on a terminal), `default_session` (where `close`, `remove`, and `merge` send the client), and `placement` (the default host for `add`).
+
+| Key | Verdict | Its reader |
+|---|---|---|
+| `status_format` | drop | the window status Workrex sets at launch and from its agent hooks (`set-window-status`); `lane` takes status from the driver |
+| `stale_after` | drop | the sidebar and the dashboard (`src/agent_staleness.rs`) |
+| `theme` | drop | the sidebar and the dashboard |
+| `dashboard`, `sidebar` | drop | the dashboard and the sidebar |
+| `sandbox` | drop | the container sandbox |
+| `auto_update_check` | drop | Workrex's `update`, which pstack's own update covers |
+| `remotes` | replaced | by `hosts`; `lane migrate` converts it |
 
 Keys that Workrex does not have:
 
@@ -269,21 +464,22 @@ plugins/pstack/skills/lane/
   scripts/vendor/               the one vendored YAML parser, with its license
   scripts/lib/cli.mjs           finds commands by scanning commands/; parses flags from each command's own table
   scripts/lib/types.mjs         the shapes above, as JSDoc typedefs
-  scripts/lib/errors.mjs        LaneError and EXIT
+  scripts/lib/errors.mjs        LaneError, EXIT, and NAME
   scripts/lib/context.mjs       the default Context: Io for this machine and for a host; the config and state directories
   scripts/lib/yaml.mjs          parseYaml, the only importer of the vendored parser
-  scripts/lib/config.mjs        user config, project config, hosts table; the Config type
+  scripts/lib/config.mjs        loadConfig: finds and merges the user config, the project config, and the hosts table into a Config
   scripts/lib/git.mjs           worktree and branch operations; bringing a branch home from another host
-  scripts/lib/lanes.mjs         Lane records, pointers, finding one lane, listing all lanes, and the naming rules
+  scripts/lib/lanes.mjs         Lane records, the fence `send` leaves, pointers, finding one lane, listing all lanes, and the naming rules
   scripts/lib/github.mjs        pull request lookups
   scripts/lib/status.mjs        driver states to lane statuses; wait logic; elapsed-time text
   scripts/lib/agents.mjs        turns an agent profile into an AgentLaunch, with resume and fork
   scripts/lib/trust.mjs         grants and forgets folder trust for each agent CLI
   scripts/lib/hooks.mjs         runs post_create, pre_remove, and pre_merge hooks with the LANE_ variables
-  scripts/lib/files.mjs         copies and links the files a project lists
-  scripts/lib/teardown.mjs      takes a lane down: hook, session, trust, worktree, branch, pointer
-  scripts/lib/session.mjs       starts a lane's session: builds OpenOpts, places the brief
-  scripts/lib/brief.mjs         loads a brief or a prompt from text, a file, or standard input; the flags that give one
+  scripts/lib/files.mjs         copies and links the files a project lists, on this machine and to another host
+  scripts/lib/homecoming.mjs    brings a lane on another host home for `merge` and `remote pull`: the local copy, and the stages a stopped run resumes from
+  scripts/lib/teardown.mjs      takes a lane down: session, hooks, trust, worktree, branch, pointer
+  scripts/lib/session.mjs       starts a lane's session: resolves the layout into OpenOpts, picks the agent's pane, builds its launch line, places the brief
+  scripts/lib/brief.mjs         loads a brief from text, a file, or the editor, and renders it for each lane; the flags that give one
   scripts/lib/commands/         one file per command; each exports `command`. `_exec`, `_complete`, and `_teardown` are hidden
   scripts/lib/drivers/          contract.mjs, index.mjs, select.mjs, rex.mjs, tuios.mjs, herdr.mjs, tmux.mjs, test.mjs
 tests/lane-<name>.test.mjs      one per command; lane-lib-<name> per library; lane-driver-<name> per driver
@@ -309,7 +505,8 @@ The list is derived, not recalled. A script reads the Workrex source at the tag,
 | The config and state directories; running a command, reading a file, and writing a file on any machine; user-written shell text | `xdg.rs`, `cmd.rs`, `remote/transport.rs`, `remote/transfer.rs`, `remote/operation.rs`, `remote/node/operation.rs`, `workflow/context.rs` | `context.mjs` | 1 |
 | The shapes that commands and libraries pass | `workflow/mod.rs`, `workflow/types.rs` | `types.mjs` | 1 |
 | How a library refuses, and the exit code for each kind of refusal | `agent_error.rs` | `errors.mjs` | 1 |
-| Worktrees, branches, base resolution, the GitHub-only checks; bringing a branch home from another host | `git/`, `remote/homecoming.rs` | `git.mjs` | 8 |
+| Worktrees, branches, base resolution, the GitHub-only checks; bringing a branch home from another host | `git/` | `git.mjs` | 8 |
+| Bringing a lane on another host home, for `merge` and `remote pull`: the local copy, and the stages a stopped run resumes from. Remote `rebase` is `rebase`'s own | `remote/homecoming.rs` | `homecoming.mjs` | 45 |
 | Lane records and pointers; finding one lane by name; listing every lane; telling a foreign record; the handle, branch, path, session-name, and clone-path rules; refusing a lane on another host | `remote/cache.rs`, `remote/agents.rs`, `state/store.rs`, `state/types.rs`, `command/mod.rs`, `workflow/agent_resolve.rs`, `naming.rs`, `util.rs` | `lanes.mjs` | 8 |
 | Pull request lookups, for `add --pr`, `list`, and the clean-up pass | `github.rs`, `workflow/pr.rs` | `github.mjs` | 44 |
 | Lane status, stall detection, waiting, and elapsed-time text (`format_elapsed_*` in `util.rs`) | `state/sent.rs`, `remote/observe.rs`, `remote/node/observe.rs`, `multiplexer/types.rs` | `status.mjs` | 9 |
@@ -321,9 +518,9 @@ The list is derived, not recalled. A script reads the Workrex source at the tag,
 | Copying and linking files | `workflow/file_ops.rs` | `files.mjs` | 41 |
 | Taking a lane down, for `remove`, `close`, `merge`, `remote pull`, the clean-up pass, and a failed `add`; also from inside the lane's own session; the guards on removing a lane on another host | `workflow/cleanup.rs` and the files beside it, `logger.rs`, `remote/lifecycle.rs` (close and remove) | `teardown.mjs` | 43 |
 | Starting a session for a new or an existing worktree, for `add`, `open`, `resurrect`, and `remote pull` | `workflow/setup.rs`, `workflow/open.rs`, and create and open in `remote/lifecycle.rs` | `session.mjs` | 42 |
-| Loading a brief or a prompt, and the flags that give one, for `add`, `open`, and `send` | `prompt.rs`, `workflow/prompt_loader.rs`, `command/args.rs` | `brief.mjs` | 42 |
+| Loading a brief or a prompt, and the flags that give one, for `add` and `open` | `prompt.rs`, `workflow/prompt_loader.rs`, `command/args.rs` | `brief.mjs` | 42 |
 
-Shared in Workrex and not carried, so they get no file: `sandbox/`, `command/sidebar/`, `command/dashboard/`, `spinner.rs`, `nerdfont.rs`, `gitlab.rs`, `markdown.rs`, `bin_name.rs`, `main.rs`, and `remote/siblings.rs`. `remote/node/` is the program Workrex runs on a host; `lane` runs none there, so apart from the three files in the table it is not carried. `state/reported.rs` holds the status that agent hooks report; `lane` takes status from the driver. `workflow/rename.rs` serves `rename` alone.
+Shared in Workrex and not carried, so they get no file: `sandbox/`, `command/sidebar/`, `command/dashboard/`, `spinner.rs`, `nerdfont.rs`, `gitlab.rs`, `markdown.rs`, `bin_name.rs`, `main.rs`, and `remote/siblings.rs`. `remote/node/` is the program Workrex runs on a host; `lane` runs none there, so apart from the three files in the table it is not carried. `state/reported.rs` holds the status that agent hooks report; `lane` takes status from the driver. `workflow/rename.rs` serves `rename` alone. `llm.rs` serves `add --auto-name` alone: unit 16 builds it in `commands/add.mjs`, from the `auto_name` key and the agent's `AgentLaunch.nameCommand`, and its parity file records how.
 
 The script follows calls from each command's own file. It does not read `src/cli.rs`, where dispatch-time checks live, so each command's parity file covers its arm there.
 
@@ -332,30 +529,35 @@ The script follows calls from each command's own file. It does not read `src/cli
 Unit 1 writes each file below as a stub that exports these names. The unit beside a file fills it in. Every caller of a library starts after the library lands, so the library's unit settles the parts of a signature that are not typed here, and its callers read the real code. A unit may add an export to its own file. It does not rename or remove a name listed here, and it does not change what is typed here: units that run side by side depend on it.
 
 ```ts
-// config.mjs, unit 7. `Config` is unit 7's type.
-loadConfig(local: Io, opts: { configDir: string; repoRoot: string | null }): Promise<Config>
+// config.mjs, unit 7. It produces the `Config` type that Data shapes gives.
+loadConfig(local: Io, opts: { configDir: string; cwd: string; projectFile?: string; agent?: string; layout?: string }): Promise<Config>
+                                                                      // finds the worktree root and the main worktree with git through `local`; `projectFile` is `--config`, `agent` is `-a`, `layout` is `-l`
 hostFor(config: Config, name: string): Host | null                    // null for "local"
 
 // git.mjs, unit 8. The Io is bound to the machine the repository is on.
 repoRoot, defaultBranch, resolveBase, worktreeList, worktreeAdd, branchList
-worktreeRemove(io: Io, repo: string, opts: { path: string; force: boolean }): Promise<void>     // no --force unless `force`
+worktreeRemove(io: Io, repo: string, opts: { path: string; force: boolean }): Promise<void>     // `git worktree remove`, no --force unless `force`; only the clean-up pass uses it
 branchDelete(io: Io, repo: string, opts: { branch: string; force: boolean }): Promise<void>     // -d, or -D when `force`
 isMerged(io: Io, repo: string, opts: { branch: string; into: string }): Promise<boolean>
 isClean(io: Io, worktree: string): Promise<{ staged: string[]; unstaged: string[]; untracked: string[] }>
 ensurePushed(io: Io, repo: string, ref: string): Promise<void>        // throws a LaneError that names the ref to push
 cloneIfMissing(io: Io, opts: { path: string; project: string }): Promise<void>
-bringHome(hostIo: Io, local: Io, opts: { hostWorktree: string; localRepo: string; branch: string }): Promise<{ created: boolean }>
+bringHome(hostIo: Io, local: Io, opts: { hostWorktree: string; localRepo: string; branch: string }): Promise<{ created: boolean; head: string; createdLocal: boolean }>
+                                                                      // `created`: the branch was new to GitHub; `createdLocal`: the local branch was new
 dropRemoteBranch(io: Io, repo: string, branch: string): Promise<void>
 
 // lanes.mjs, unit 8
 readLane(io: Io, worktree: string): Promise<Lane | null>
 writeLane(io: Io, lane: Lane): Promise<void>
+readSent(io: Io, worktree: string): Promise<SentTurn | null>
+writeSent(io: Io, worktree: string, sent: SentTurn): Promise<void>     // sent.json beside lane.json, replaced in one step
 listLanes(io: Io, repo: string, opts: { host: string }): Promise<Array<{ worktree: string; branch: string | null; lane: Lane | null; foreign: boolean }>>
                                                                       // `host` is "local" or the hosts-table key the Io is bound to; `lane` is null for a worktree with no record
 findLane(context: Context, name: string | null): Promise<Lane>         // throws `notFound` or `ambiguous`
+findTarget(context: Context, name: string | null): Promise<Target>     // as `findLane`, and also a worktree with no record
 allLanes(context: Context, opts: { project?: string }): Promise<{ lanes: Lane[]; unreachable: string[] }>
 knownHandles(context: Context): Promise<string[]>                     // from this machine's files only; never reaches a host
-assertFree(context: Context, opts: { project: string; handle: string; branch: string }): Promise<void>
+assertFree(context: Context, opts: { project: string; handle: string; branch?: string }): Promise<void>
 requireLocal(lane: Lane, command: string): void                       // throws the refusal for a lane on another host
 writePointer(context: Context, lane: Lane): Promise<void>
 removePointer(context: Context, lane: Pick<Lane, "project" | "handle">): Promise<void>
@@ -366,42 +568,59 @@ deriveHandle, branchName, worktreePath, sessionName                   // pure na
 // github.mjs, unit 44
 prForBranch(io: Io, opts: { cwd: string; branch: string }): Promise<Pr | null>
 prByNumber(io: Io, opts: { cwd: string; number: number }): Promise<Pr | null>
+listPrs(io: Io, opts: { cwd: string }): Promise<Pr[]>                 // one `gh pr list` for the repository, as `list_prs_in` in `src/github.rs`; for `list` and the clean-up pass
 // Pr = { number: number; state: "open" | "merged" | "closed"; branch: string; head: string; mergeCommit: string | null; fork: boolean }
 
 // status.mjs, unit 9
-laneStatus(observation, thresholds, now): "working" | "waiting" | "done" | "stalled"
-waitFor(driver: LaneDriver, session: string, opts: { status: string; timeoutMs?: number; since: string | null; signal?: AbortSignal }): Promise<"reached" | "timeout" | "gone" | "stalled">   // for one session
-formatElapsed(ms: number): string
+laneStatus(seen: AgentObservation, launch: Lane["launch"], now: Date): "working" | "waiting" | "done" | "stalled" | null   // null: no status. `now` is the controller's clock
+waitFor(driver: LaneDriver, session: string, opts: { until: Array<"working" | "waiting" | "done">; fence: SentTurn | null; mode: "send" | "wait"; launch: Lane["launch"]; timeoutMs?: number; signal?: AbortSignal }): Promise<{ outcome: "reached"; status: "working" | "waiting" | "done" } | { outcome: "timeout" | "gone" | "stalled" }>
+                                                                      // for one session. `mode` "send": the 5 s activity stall, no lapse, gone at once. "wait": the launch-grace stall, the 120 s lapse, gone only after the agent was seen
+formatElapsed(ms: number, style: "coarse" | "precise"): string       // `status` and `reap-agents` use coarse (`format_elapsed_secs`), `wait` and `send` precise (`format_elapsed_duration`), both in `src/util.rs`
 
 // agents.mjs and trust.mjs, unit 10
-resolveAgent(profiles, name: string, opts: { resume?: boolean; fork?: boolean }): AgentLaunch
-preapprove(io: Io, opts: { agent: string; worktree: string }): Promise<void>
-forgetTrust(io: Io, opts: { agent: string; worktree: string }): Promise<void>
+resolveAgent(agents: Config["agents"], name: string, opts: { resume?: boolean; fork?: { session: string } }): AgentLaunch
+                                                                      // a name not in `agents` is a command line; its first word gives the kind
+prepareFork(io: Io, opts: { kind: string; sourceRepo: string; worktree: string; session: string | null }): Promise<{ session: string }>
+                                                                      // for `add --fork`: a null `session` is the latest conversation; refuses a kind with no forker
+preapprove(io: Io, opts: { kind: string; repo: string; worktree: string; workingDir: string; env: Record<string, string> }): Promise<string[]>
+                                                                      // the warnings, for the caller to print; it never throws for a trust failure
+forgetTrust(io: Io, opts: { worktree: string; env: Record<string, string> }): Promise<void>     // every store keyed by worktree, whatever the agent
 
 // drivers/select.mjs, unit 11
 selectDriver(context: Context, opts: { mux?: string; host: string }): Promise<LaneDriver>
 
 // hooks.mjs and files.mjs, unit 41
-runHooks(io: Io, opts: { kind: "post_create" | "pre_remove" | "pre_merge"; hooks: string[]; vars: Record<string, string>; cwd: string }): Promise<void>
-syncFiles(io: Io, opts: { from: string; to: string; copy: string[]; symlink: string[] }): Promise<void>
+runHooks(io: Io, opts: { hooks: string[]; vars: HookVars; cwd: string; shell: string[] | null; remote: boolean }): Promise<void>
+                                                                      // `shell` is `Config.hooks.shell`; `remote` is true for a lane on another host
+syncFiles(io: Io, opts: { from: string; to: string; copy: string[]; symlink: string[] }): Promise<void>     // on one machine; `from` is the config directory
+sendFiles(local: Io, hostIo: Io, opts: { from: string; to: string; seedDir: string; copy: string[]; symlink: string[] }): Promise<void>
+                                                                      // `remote_files`, from this machine to a host: copies go into `to`, symlink sources are seeded once into `seedDir` and linked
 
 // session.mjs and brief.mjs, unit 42
-startSession(driver: LaneDriver, io: Io, opts: { host: string | null; name: string; cwd: string; launch: AgentLaunch | null; brief: string | null; layout; env?: Record<string, string>; focus: boolean }): Promise<string>
-placeBrief(io: Io, opts: { worktree: string; file: string; now: Date }): Promise<string>     // the sentence that names the placed file
-loadBrief(opts: { text?: string; file?: string; stdin?: boolean; editor?: boolean }): Promise<string | null>   // a local file path
-briefFlags                                                            // the flag-table entries for giving a brief
+startSession(driver: LaneDriver, io: Io, opts: { host: string | null; name: string; cwd: string; worktree: string; launch: AgentLaunch | null; agents: Config["agents"]; agentOpts: { resume?: boolean; fork?: { session: string } }; brief: string | null; layout: SessionLayout; runCommands: boolean; env?: Record<string, string>; focus: boolean }): Promise<{ session: string; launch: Lane["launch"] }>
+                                                                      // `cwd` is the lane's working directory and `worktree` its root. `launch` is the lane's agent, resolved with `agentOpts`; other agent panes are resolved from `agents` with the same options. `brief` is the text rendered for this lane
+placeBrief(io: Io, opts: { workingDir: string; text: string; now: Date }): Promise<string>     // the sentence that names the placed file
+loadBrief(opts: { text?: string; file?: string; editor?: boolean }): Promise<{ body: string; frontmatter: Record<string, unknown> | null } | null>
+                                                                      // null when no brief flag is given; an empty brief from the editor is a LaneError
+renderBrief(body: string, vars: Record<string, string>): string      // once for each lane, with that lane's agent, handle, and `--foreach` row
+briefFlags                                                            // the flag-table entries for giving a brief, for `add` and `open`
 
 // teardown.mjs, unit 43
-removeLane(context: Context, lane: Lane, opts: { hooks: boolean; force: boolean; keepBranch: boolean; forceBranch: boolean }): Promise<void>
+removeLane(context: Context, target: Target, opts: RemoveOpts): Promise<void>
 closeSession(context: Context, lane: Lane): Promise<void>
+
+// homecoming.mjs, unit 45. Brings a lane on another host home.
+hydrateLane(context: Context, lane: Lane, opts: { hooks: boolean }): Promise<{ worktree: string; created: boolean }>
+                                                                      // the local copy at the handle's usual path, with `files` and, with `hooks`, `post_create`; `created`: the local branch was new
+comeHome(context: Context, lane: Lane, opts: { kind: "merge" | "pull"; hooks: boolean; land: Landing }): Promise<{ worktree: string; outcome: "landed" | "conflicted" }>
+                                                                      // writes `lane.homecoming` before each step and resumes from it; the caller then removes the lane on its host
 
 // drivers/rex.mjs, tuios.mjs, herdr.mjs, tmux.mjs: units 12, 13, 14, 38
 createDriver(): LaneDriver
 
-// `layout` and `profiles` above are parts of `Config`, under the key names Workrex's own config has, so units 7, 10, and 42 agree without waiting on each other.
 
 // Written in full by unit 1: cli.mjs, context.mjs, errors.mjs, yaml.mjs, drivers/contract.mjs, drivers/index.mjs, drivers/test.mjs
-main, loadCommands, parseArgs, defaultContext, LaneError, EXIT, parseYaml, DRIVER_METHODS, assertDriver, conformance, loadDriver, createTestDriver
+main, loadCommands, parseArgs, defaultContext, LaneError, EXIT, NAME, parseYaml, DRIVER_METHODS, assertDriver, conformance, loadDriver, createTestDriver
 ```
 
 ## Built to run in parallel
@@ -414,6 +633,8 @@ The work is cut so that any two units that are ready can run at the same time wi
 - **No registry to edit.** The lane tool is port-only: none of its files exists upstream, so none has an entry in `tools/forks.json`. An entry for a path that is not a fork fails the sync check.
 - **No generated file to regenerate.** Measured on this repo: adding or editing a file inside an existing skill changes no generated file. Adding a skill changes three shared things: the slash-command table in `docs/reference.md`, the skill counts on line 7 of that file, which a test checks, and the Muse plugin manifest. Only unit 1 and units 35 to 37 add a skill.
 - **A signature changes in one place.** A unit that needs a different signature opens a separate pull request against `types.mjs` or the stub, and that pull request lands before the unit continues. After it lands, every open pull request merges `main` before it lands.
+- **The Workrex source settles what this plan gets wrong.** `lane` does what Workrex does at the tag, except for the lines under "Deliberate differences from Workrex". Where this plan says what Workrex does and the source shows otherwise, the source is right. The unit follows the source, records the case in its parity file, and names it in its pull request. When following the source needs a different type under "Data shapes" or a different signature under "Exports", the rule above applies: the unit does not work around the shape. It opens the separate pull request and tells the coordinator, who asks the overseer to approve the change and tells every unit that uses the shape. A unit may add an optional field or a new function to a file it owns without asking, and lists it in its pull request.
+- **The audits are detail, not rules.** `docs/lanes/audit/` holds three passes over the Workrex source that corrected this plan: `status.md`, `config.md`, and `lifecycle.md`. Each issue lists the entries that touch its unit, and the unit reads them before it writes its parity file. An entry is cited by file and id, as in "`config.md` W2", because two files use the same ids. Where an audit entry and this plan differ, the plan is current. Where the plan and the source differ, the rule above applies.
 - **A fix to another unit's file is its own issue.** After a unit merges, a defect in its files gets a small issue and a pull request of its own. Search the open issues for that file first: one open issue per file, so two lanes never edit one file at once.
 - **Shared code with no file yet gets a file and an issue first.** If a unit needs a helper that another command also needs, and no library file holds it, the unit does not write it inside its own command. It searches the open issues and pull requests for one, files a small issue for a new `lib/<name>.mjs` if there is none, and builds on that file when it lands. A command unit finds such a gap before it writes code: its issue lists the Workrex source files its command calls and where each one's work lives, and its parity file confirms or corrects that list.
 - **Hosts are shared by naming, not by taking turns.** A unit prefixes everything it creates on a host with its issue number: sessions `probe-<issue>-*`, branches `probe/<issue>/*`, and a temp directory of its own. Several units can use one host at once.
@@ -432,8 +653,8 @@ What can start when. The Needs columns under "Units" are exact; this table is th
 | Stage | Starts when | Units |
 |---|---|---|
 | A | now | 1, 2, 3, 4, 5, 6, each in its own lane; 35, 36, 37 in one lane |
-| B | 1 is on `main` | 7, 8, 9, 10, 11, 15, 34, 38, 41, 42, 44; 12 when 4 lands; 13 when 5 lands; 14 when 6 lands; 27 when 3 and 8 land; 39 when 3, 7, and 12 land; 43 when 8, 10, and 41 land |
-| C | 7 is on `main` | 16 when 3, 8 to 11, and 41 to 44 land; 17 when 3, 8, and 43 land; 18 when 3, 8, 10, 11, 41, and 42 land; 19 when 3, 8, 9, and 44 land; 20 when 3, 8, 41, and 43 land; 21 when 3, 8, and 41 land; 22, 24 when 3, 8, and 9 land; 23 when 3, 8, 9, and 42 land; 25 when 3 lands; 26 when 3, 8, 10, 11, and 41 to 43 land; 28 when 8, 9, 11, 43, and 44 land; 29 when 8 and 9 land |
+| B | 1 is on `main` | 7, 8, 9, 10, 11, 15, 34, 38, 41, 44; 12 when 4 lands; 13 when 5 lands; 14 when 6 lands; 27 when 3 and 8 land; 39 when 3, 7, and 12 land; 42 when 10 lands; 43 when 8, 10, and 41 land; 45 when 8 and 41 land |
+| C | 7 is on `main` | 16 when 3, 8 to 11, and 41 to 44 land; 17 when 3, 8, and 43 land; 18 when 3, 8, 10, 11, 41, and 42 land; 19 when 3, 8, 9, and 44 land; 20 when 3, 8, 41, 43, and 45 land; 21 when 3, 8, and 41 land; 22, 24 when 3, 8, and 9 land; 23 when 3, 8 to 10, and 42 land; 25 when 3 lands; 26 when 3, 8, 10, 11, 41 to 43, and 45 land; 28 when 8, 9, 11, 43, and 44 land; 29 when 8 and 9 land |
 | D | each unit's own needs land | 30 when 12, 16 to 29, and 39 land; 31 when 13, 16 to 29, and 39 land; 32 when 14, 16 to 29, and 39 land; 33 when 11 to 14 and 38 land; 40 when 16 to 29, 38, and 39 land |
 | E | gate 1 passes | the switch units |
 
@@ -453,7 +674,7 @@ Each unit that builds a library or a command first writes its parity file from t
 6. **Behavior no flag shows**: anything a caller relies on that the help text does not say.
 7. **Shared code**, in a command's file: the Workrex source files the command calls outside its own, and the `lane` file that does each one's work. The unit's issue gives a starting list. The parity file confirms or corrects it, and also covers the command's arm in `src/cli.rs`. A file that another command calls too, and that "What commands share" lacks, is a gap in this plan. The unit files the issue for it before it writes code.
 
-A verdict is `carry` (`lane` does the same), `rex-only` (it only means something under Rex; say what the other drivers do instead), or `drop` (it serves the sidebar, the dashboard, the sandbox, or a Workrex binary on another machine; give the reason).
+A verdict is `carry` (`lane` does the same), `rex-only` (it only means something under Rex; say what the other drivers do instead), or `drop` (it serves the sidebar, the dashboard, the sandbox, or a Workrex binary on another machine, or it is a config key whose one reader is a Workrex feature `lane` leaves out; give the reason, and for a config key name that feature).
 
 ## Units
 
@@ -474,7 +695,7 @@ The inventory check reads the committed captures and reports each flag that no p
 
 Units 5 and 6 put every machine on one release of their multiplexer. They may restart a tuios or herdr server to change its release only when it has no sessions. Otherwise they report that host to the overseer and go on with the others.
 
-### Libraries and drivers (14 units)
+### Libraries and drivers (15 units)
 
 Each library unit also owns one test file, `tests/lane-lib-<name>.test.mjs`, and one parity file, `docs/lanes/parity/lib-<name>.md`, with the name its issue gives. Each driver unit also owns `tests/lane-driver-<name>.test.mjs`.
 
@@ -485,9 +706,10 @@ Each library unit also owns one test file, `tests/lane-lib-<name>.test.mjs`, and
 | 9 | Status and wait: the state mapping, stall detection, waiting past the last `send`, elapsed-time text | `status.mjs` | 1 |
 | 10 | Agent CLIs: launch lines and folder trust | `agents.mjs`, `trust.mjs` | 1 |
 | 41 | Hooks and file sync | `hooks.mjs`, `files.mjs` | 1 |
-| 42 | Session start and briefs | `session.mjs`, `brief.mjs` | 1 |
+| 42 | Session start and briefs | `session.mjs`, `brief.mjs` | 1, 10 |
 | 43 | Teardown | `teardown.mjs`, `commands/_teardown.mjs` | 1, 8, 10, 41 |
 | 44 | Pull request lookups | `github.mjs` | 1 |
+| 45 | Bringing a lane home: the local copy of a lane on another host, and the stages that let `merge` and `remote pull` resume | `homecoming.mjs` | 1, 8, 41 |
 | 11 | Driver choice and `--mux` | `drivers/select.mjs`, `tests/lane-select.test.mjs` | 1 |
 | 12 | Rex driver | `drivers/rex.mjs`; adds to `docs/lanes/drivers/rex.md` | 1, 4 |
 | 13 | tuios driver | `drivers/tuios.mjs`; adds to `docs/lanes/drivers/tuios.md` | 1, 5 |
@@ -509,18 +731,18 @@ Each command unit owns `commands/<name>.mjs` and `tests/lane-<name>.test.mjs` fo
 | 17 | `remove`, `close` | 3, 7, 8, 43 |
 | 18 | `open`, `resurrect` | 3, 7, 8, 10, 11, 41, 42 |
 | 19 | `list`, `path`, `rename` | 3, 7, 8, 9, 44 |
-| 20 | `merge`, `rebase` | 3, 7, 8, 41, 43 |
+| 20 | `merge`, `rebase` | 3, 7, 8, 41, 43, 45 |
 | 21 | `sync-files`, `init` | 3, 7, 8, 41 |
 | 22 | `status`, `capture`, `shell` | 3, 7, 8, 9 |
-| 23 | `send`, `run`, and the hidden `_exec` | 3, 7, 8, 9, 42 |
+| 23 | `send`, `run`, and the hidden `_exec` | 3, 7, 8, 9, 10, 42 |
 | 24 | `wait`, `reap-agents` | 3, 7, 8, 9 |
 | 25 | `config` | 3, 7 |
-| 26 | `remote` | 3, 7, 8, 10, 11, 41, 42, 43 |
+| 26 | `remote` | 3, 7, 8, 10, 11, 41, 42, 43, 45 |
 | 27 | `completions`, and the hidden `_complete` | 1, 3, 8 |
 | 28 | `worktrees` and the clean-up pass | 7, 8, 9, 11, 43, 44 |
 | 29 | `migrate` | 7, 8, 9 |
 
-The table under "What commands share" names the file for each routine that more than one command uses. A command calls it and does not write its own. `config` and `remote` model their subcommands with the `subcommands` field. `remote pull` brings a lane home from another host, so unit 26 needs the libraries that `add` and `remove` use.
+The table under "What commands share" names the file for each routine that more than one command uses. A command calls it and does not write its own. `config` and `remote` model their subcommands with the `subcommands` field. `remote pull` brings a lane home from another host, so unit 26 needs the libraries that `add` and `remove` use, and `homecoming.mjs`.
 
 ### Integration (10 units)
 
@@ -565,16 +787,16 @@ Rerun `git grep -il workrex` when filing them, and check each file for a test th
 
 ## Gates
 
-- **Gate 1, parity.** `tools/lane-parity.mjs` runs every carried-over command through Workrex and through `lane` on each host and compares exit code, output, and disk state. tuios, herdr, and tmux have no Workrex to compare with, so they are compared with the Rex driver. tmux runs on the controller only. The Windows host is compared with Workrex's result on the Linux host. A difference that is a Workrex bug is listed and not copied. Gate 1 opens when units 1 to 44 are on `main`.
+- **Gate 1, parity.** `tools/lane-parity.mjs` runs every carried-over command through Workrex and through `lane` on each host and compares exit code, output, and disk state. tuios, herdr, and tmux have no Workrex to compare with, so they are compared with the Rex driver. tmux runs on the controller only. The Windows host is compared with Workrex's result on the Linux host. A difference that is a Workrex bug is listed and not copied. Gate 1 opens when units 1 to 45 are on `main`.
 - **Gate 2, overnight.** The switch units run unattended on other hosts, through the new tool. Their landings wait. The gate passes when every one is approved with no manual rescue.
 
 The switch lands on `main` only after gate 2 passes, so callers switch only after both gates. Then `lane migrate` runs on each host, copies of the lane skills outside the repo are removed, a search of each host for the old name comes back empty, the migrate command is deleted, and the owner gets one message with the evidence from both gates.
 
 ## Rules for every unit
 
-- Edit only the files your unit owns. Units 1 to 44 edit no file that upstream owns. Upstream is the repository `tools/upstream.json` names, whose files `tools/sync.mjs` rewrites. A switch unit edits only the lines that name Workrex.
+- Edit only the files your unit owns. Units 1 to 45 edit no file that upstream owns. Upstream is the repository `tools/upstream.json` names, whose files `tools/sync.mjs` rewrites. A switch unit edits only the lines that name Workrex.
 - A pull request that changes skill behavior adds a `changes/<slug>.md` fragment. It leaves `VERSION` and `CHANGES.md` alone.
-- Before pushing: `bun install --frozen-lockfile` at the root and in `plugins/`, `bun tools/generate.mjs`, and `bun test tests/`. The lane tree has no typecheck step. Its tests are its check.
+- Before pushing: `bun install --frozen-lockfile` at the root and in `plugins/`, `bun tools/generate.mjs --check`, and `bun test tests/`. A unit that adds a skill (unit 1 and units 35 to 37) first runs `bun tools/generate.mjs` with no flag, which rewrites the generated files, and commits what it wrote. The lane tree has no typecheck step. Its tests are its check.
 - This repo is public. Issues, pull requests, commits, docs, tests, and fixtures name no machine, no account, no home directory, and no private project. Write "the Linux host" or "the Windows host". Real names live only in the local hosts table.
 - Test behavior a caller can observe: exit code, output, and what is on disk. Use the test driver. Do not fake the command.
 - Remove every session, worktree, branch, and file your unit created on a host, and check that they are gone.
@@ -594,7 +816,7 @@ Either way, the pass removes a worktree only when all of these hold:
 - its last commit is at least as old as `cleanup.min_age`, one day by default;
 - it is not marked to keep. `lane worktrees --keep <handle or path>` writes that mark into the worktree's own git directory, and `--no-keep` removes it.
 
-It takes a worktree down with the routine `lane remove` uses, so `pre_remove` hooks run. It uses `git worktree remove` without `--force`, so git refuses a tree the checks missed. It deletes the branch with `git branch -d`. A squash merge leaves the branch outside the default branch's history, so `-d` refuses it; in that case alone, after confirming the pull request is merged at the branch's head commit, it uses `git branch -D`. It logs each removal with the branch and commit. It takes a lock per host, skips a host it cannot reach, and never treats an unreachable host's worktrees as gone.
+It takes a worktree down with `removeLane`, the routine `lane remove` uses, so `pre_remove` hooks run, and it passes a `Target` with a null `lane` for a worktree with no record. It passes `checked: false`. So, unlike `lane remove`, which removes the tree the way Workrex does, it uses `git worktree remove` without `--force`, and git refuses a tree the checks missed. It deletes the branch with `git branch -d`. A squash merge leaves the branch outside the default branch's history, so `-d` refuses it; in that case alone, after confirming the pull request is merged at the branch's head commit, it passes `squashMerged`, and the branch goes with `git branch -D`. It logs each removal with the branch and commit. It takes a lock per host, skips a host it cannot reach, and never treats an unreachable host's worktrees as gone.
 
 ## Roles
 

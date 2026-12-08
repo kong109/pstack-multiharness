@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { defaultContext, shellArgvFor } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
@@ -86,6 +86,13 @@ const REMOTE_READ_SCRIPT =
 
 /** @type {string[]} */
 const tempDirs = [];
+
+function cloneTestIo(cwd) {
+  return defaultContext({
+    cwd,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1" },
+  }).local;
+}
 
 async function makeTempDir(prefix = "lane-lib-git-") {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -377,7 +384,8 @@ describe("git.mjs", () => {
     );
   });
 
-  test.skipIf(process.platform === "win32")("worktreeList preserves newlines in paths", async () => {
+  const legacyWorktreeList = Bun.spawnSync(["git", "worktree", "list", "--porcelain", "-z"]).exitCode === 129;
+  test.skipIf(process.platform === "win32" || legacyWorktreeList)("worktreeList preserves newlines in paths", async () => {
     const tmp = await makeTempDir();
     const io = defaultContext().local;
     const repo = await initRepo(io, join(tmp, "repo"));
@@ -385,6 +393,24 @@ describe("git.mjs", () => {
     await worktreeAdd(io, repo, { path, branch: "linked", base: "main" });
     const list = await worktreeList(io, repo);
     expect(list.find((wt) => wt.branch === "linked")?.path).toBe(normalizeGitPath(realpathSync(path)));
+  });
+
+  test("worktreeList reads legacy porcelain when Git rejects -z", async () => {
+    const tmp = await makeTempDir();
+    const local = defaultContext().local;
+    const repo = await initRepo(local, join(tmp, "repo"));
+    const path = join(tmp, "linked worktree");
+    await worktreeAdd(local, repo, { path, branch: "topic", base: "main" });
+    const legacy = {
+      ...local,
+      exec(argv, opts) {
+        if (argv.includes("-z")) return Promise.resolve({ code: 129, stdout: "", stderr: "error: unknown switch 'z'" });
+        return local.exec(argv, opts);
+      },
+    };
+    const [main, linked] = await worktreeList(legacy, repo);
+    expect(main).toMatchObject({ path: repo, branch: "main", isMain: true });
+    expect(linked).toMatchObject({ path: normalizeGitPath(realpathSync(path)), branch: "topic", isMain: false });
   });
 
   test("worktreePath resolves relative directories within the UNC share", () => {
@@ -571,7 +597,7 @@ describe("git.mjs", () => {
   });
 
   test("cloneIfMissing clones missing repo, is idempotent, and refuses foreign repos or non-empty dirs", async () => {
-    const io = defaultContext().local;
+    const io = cloneTestIo();
     const { bare, root } = await setupBareAndTwoClones(io);
 
     const target = join(root, "nested", "clones", "demo-repo");
@@ -1547,6 +1573,38 @@ describe("lanes.mjs", () => {
     await expectLaneError(() => ensurePushed(io, localRepo, "v1.0~1"), "error", /v1\.0~1/);
   });
 
+  test("ensurePushed follows the tag when a branch and tag share a base name", async () => {
+    const io = defaultContext().local;
+    const { localRepo } = await setupBareAndTwoClones(io);
+    await git(io, localRepo, ["branch", "release"]);
+    await git(io, localRepo, ["push", "origin", "refs/heads/release"]);
+    await commitFile(io, localRepo, "release.txt", "one\n", "first release");
+    await git(io, localRepo, ["tag", "release"]);
+    await expectLaneError(() => ensurePushed(io, localRepo, "release~1"), "error", /release~1/);
+
+    await commitFile(io, localRepo, "release.txt", "two\n", "second release");
+    await git(io, localRepo, ["tag", "-f", "release"]);
+    await git(io, localRepo, ["push", "origin", "refs/tags/release"]);
+    await ensurePushed(io, localRepo, "release~1");
+  });
+
+  test("ensurePushed checks the tracking remote behind reflog selectors", async () => {
+    const io = defaultContext().local;
+    const { localRepo, bare } = await setupBareAndTwoClones(io);
+    await commitFile(io, localRepo, "next.txt", "next\n", "next");
+    await git(io, localRepo, ["push", "origin", "main"]);
+    await git(io, localRepo, ["remote", "add", "upstream", bare]);
+    await git(io, localRepo, ["fetch", "upstream"]);
+    await git(io, localRepo, ["branch", "--track", "tracks-up", "upstream/main"]);
+
+    for (const ref of ["main@{u}", "main@{upstream}", "main@{push}", "origin/main@{0}~1"]) {
+      await ensurePushed(io, localRepo, ref);
+    }
+    for (const ref of ["upstream/main@{0}", "remotes/upstream/main@{0}", "upstream/main@{0}~1", "tracks-up@{u}"]) {
+      await expectLaneError(() => ensurePushed(io, localRepo, ref), "error", /tracks another remote/);
+    }
+  });
+
   test("ensurePushed rejects another remote's tracking refs at a pushed commit", async () => {
     const io = defaultContext().local;
     const { localRepo, bare } = await setupBareAndTwoClones(io);
@@ -1568,15 +1626,43 @@ describe("lanes.mjs", () => {
     expect(await isMerged(io, repo, { branch: "topic", into: "main" })).toBe(false);
   });
 
+  test("cloneIfMissing accepts a shorthand that Git rewrites to GitHub", async () => {
+    const tmp = await makeTempDir();
+    const io = cloneTestIo(tmp);
+    const target = await initRepo(io, join(tmp, "repo"));
+    await git(io, target, ["remote", "add", "origin", "gh:example-org/demo-repo.git"]);
+    await git(io, target, ["config", "url.git@github.com:.insteadOf", "gh:"]);
+    await cloneIfMissing(io, { path: target, project: "example-org/demo-repo" });
+    await cloneIfMissing(io, { path: target, project: "example-org/demo-repo", url: "gh:example-org/demo-repo.git" });
+  });
+
+  test("cloneIfMissing refuses a GitHub URL that Git rewrites to another forge", async () => {
+    const tmp = await makeTempDir();
+    const io = cloneTestIo(tmp);
+    const target = await initRepo(io, join(tmp, "repo"));
+    const url = "https://github.com/example-org/demo-repo.git";
+    await git(io, target, ["remote", "add", "origin", url]);
+    await git(io, target, ["config", "url.https://gitlab.com/.insteadOf", "https://github.com/"]);
+    for (const requestedUrl of [undefined, url]) {
+      await expectLaneError(
+        () => cloneIfMissing(io, { path: target, project: "example-org/demo-repo", url: requestedUrl }),
+        "error",
+        /different repository/,
+      );
+    }
+  });
+
   test("cloneIfMissing matches the forge and project across HTTPS, SCP, and SSH aliases", async () => {
     const tmp = await makeTempDir();
-    const local = defaultContext({ cwd: tmp }).local;
+    const local = cloneTestIo(tmp);
     const config = join(tmp, "ssh_config");
     await writeFile(config, [
       "Match originalhost github-work user git",
       "  HostName github.com",
       'Match originalhost github-port user git exec "node check-port.cjs %p"',
       "  HostName ssh.github.com",
+      "Host WorkGH",
+      "  HostName GitHub.com",
       "Host github-other",
       "  HostName gitlab.com",
     ].join("\n"));
@@ -1592,6 +1678,8 @@ describe("lanes.mjs", () => {
       "https://github.com/example-org/demo-repo.git",
       "git@github.com:example-org/demo-repo.git",
       "git@github-work:example-org/demo-repo.git",
+      "git@WorkGH:example-org/demo-repo.git",
+      "ssh://git@WorkGH/example-org/demo-repo.git",
       "ssh://git@github-port:443/example-org/demo-repo.git",
       "ssh://git@ssh.github.com:443/example-org/demo-repo.git",
       "https://www.github.com/example-org/demo-repo.git",
@@ -1645,6 +1733,51 @@ describe("lanes.mjs", () => {
     await git(local, localRepo, ["remote", "set-url", "origin", bare]);
     expect(await bringHome(local, local, opts)).toEqual({ created: true, head, createdLocal: false });
     expect(await bringHome(local, local, opts)).toEqual({ created: false, head, createdLocal: false });
+  });
+
+  test.each(["unchanged", "intermediate", "host tip"])("bringHome retry checks ownership when origin is %s at push", async (originTip) => {
+    const local = defaultContext().local;
+    const { bare, localRepo, hostRepo, root } = await setupBareAndTwoClones(local);
+    await git(local, hostRepo, ["switch", "-c", "topic"]);
+    const opts = { hostWorktree: hostRepo, localRepo, branch: "topic" };
+    await git(local, bare, ["config", "receive.denyDeletes", "true"]);
+    await git(local, localRepo, ["remote", "set-url", "origin", join(root, "missing.git")]);
+    await expectLaneError(() => bringHome(local, local, opts), "error", /rollback/i);
+    await git(local, localRepo, ["remote", "set-url", "origin", bare]);
+
+    const intermediate = await commitFile(local, hostRepo, "topic.txt", "intermediate\n", "intermediate");
+    const head = await commitFile(local, hostRepo, "topic.txt", "tip\n", "tip");
+    await git(local, localRepo, ["fetch", hostRepo, "topic"]);
+    const racingHost = {
+      ...local,
+      async exec(argv, execOpts) {
+        if (argv.includes("push") && originTip !== "unchanged") {
+          const otherTip = originTip === "intermediate" ? intermediate : head;
+          await git(local, localRepo, ["push", "origin", `${otherTip}:refs/heads/topic`]);
+        }
+        return local.exec(argv, execOpts);
+      },
+    };
+    expect(await bringHome(racingHost, local, opts)).toEqual({ created: originTip === "unchanged", head, createdLocal: true });
+    expect(await git(local, bare, ["rev-parse", "topic"])).toBe(head);
+    expect(await git(local, localRepo, ["rev-parse", "topic"])).toBe(head);
+  });
+
+  test("bringHome rolls back a new branch and reports a rejected tag from the same push", async () => {
+    const local = defaultContext().local;
+    const { bare, localRepo, hostRepo } = await setupBareAndTwoClones(local);
+    await git(local, hostRepo, ["switch", "-c", "topic"]);
+    await commitFile(local, hostRepo, "topic.txt", "tip\n", "tip");
+    await git(local, hostRepo, ["tag", "-am", "release", "release"]);
+    await git(local, hostRepo, ["config", "push.followTags", "true"]);
+    const hook = join(bare, "hooks", "update");
+    await writeFile(hook, '#!/bin/sh\ntest "$1" != refs/tags/release\n');
+    await chmod(hook, 0o755);
+
+    const opts = { hostWorktree: hostRepo, localRepo, branch: "topic" };
+    const failure = await expectLaneError(() => bringHome(local, local, opts), "error", /git push/);
+    expect(await git(local, bare, ["branch", "--list", "topic"])).toBe("");
+    expect(failure.message).toMatch(/refs\/tags\/release.*\[remote rejected\].*hook declined/);
   });
 
   test("bringHome pushes the inspected commit when the host branch advances before push", async () => {

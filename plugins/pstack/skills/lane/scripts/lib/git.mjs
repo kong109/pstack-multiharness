@@ -380,14 +380,17 @@ export async function resolveBase(io, repo, opts = {}) {
  * @returns {Promise<WorktreeEntry[]>}
  */
 export async function worktreeList(io, repo) {
-  const res = await runGit(io, repo, ["worktree", "list", "--porcelain", "-z"], { readOnly: true });
+  const args = ["worktree", "list", "--porcelain"];
+  let res = await runGit(io, repo, [...args, "-z"], { readOnly: true });
+  const legacy = res.code === 129;
+  if (legacy) res = await runGit(io, repo, args, { readOnly: true });
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git worktree list in '${repo}'`, res));
   }
 
   /** @type {WorktreeEntry[]} */
   const entries = [];
-  const lines = res.stdout.split("\0");
+  const lines = legacy ? res.stdout.split(/\r?\n/) : res.stdout.split("\0");
   /** @type {WorktreeEntry | null} */
   let current = null;
 
@@ -896,7 +899,7 @@ function parseRemoteLocation(url) {
   if (segments.length < 2) return null;
   const name = segments[segments.length - 1];
   const owner = segments.slice(0, -1).join("/");
-  return { owner, name, hostname: hostname.toLowerCase(), ssh, user, port };
+  return { owner, name, hostname, ssh, user, port };
 }
 
 /**
@@ -1051,11 +1054,17 @@ export async function ensurePushed(io, repo, ref) {
     );
   }
 
-  const baseName = ref.split(/[~^]/, 1)[0];
+  const baseName = ref.split(/[~^]|@\{(?!(?:u|upstream|push)\})/i, 1)[0];
   const symbolic = await runGit(io, repo, [
     "rev-parse", "--symbolic-full-name", "--verify", "--quiet", "--end-of-options", baseName,
   ], { readOnly: true });
-  const fullName = baseName === "HEAD" || baseName === "@" ? baseName : symbolic.stdout.trim() || baseName;
+  let fullName = baseName === "HEAD" || baseName === "@" ? baseName : symbolic.stdout.trim();
+  if (!fullName && baseName && !baseName.startsWith("refs/")) {
+    const tagRef = `refs/tags/${baseName}`;
+    const localTag = await runGit(io, repo, ["show-ref", "--verify", "--quiet", tagRef], { readOnly: true });
+    if (localTag.code === 0) fullName = tagRef;
+  }
+  fullName ||= baseName;
   if (fullName.startsWith("refs/remotes/") && !fullName.startsWith("refs/remotes/origin/")) {
     throw new LaneError("error", `Ref '${ref}' tracks another remote and cannot be resolved on origin`);
   }
@@ -1146,9 +1155,7 @@ export async function ensurePushed(io, repo, ref) {
   }
 
   if (queryKind === "any" && localSha) {
-    const isLocalNamedRef = fullName.startsWith("refs/") ||
-      (await localBranchExists(io, repo, baseName)) ||
-      (await branchExists(io, repo, `refs/tags/${baseName}`));
+    const isLocalNamedRef = fullName.startsWith("refs/") || (await localBranchExists(io, repo, baseName));
     if (!isLocalNamedRef) {
       const containing = await runGit(
         io,
@@ -1218,9 +1225,10 @@ async function forgeHostname(io, remote) {
     if (remote.port) args.push("-p", remote.port);
     const config = await io.exec([...args, "--", host]);
     if (config.code === 0) {
-      host = /^hostname\s+(\S+)/im.exec(config.stdout)?.[1].toLowerCase() ?? host;
+      host = /^hostname\s+(\S+)/im.exec(config.stdout)?.[1] ?? host;
     }
   }
+  host = host.toLowerCase();
   return ["www.github.com", "ssh.github.com"].includes(host) ? "github.com" : host;
 }
 
@@ -1261,10 +1269,20 @@ export async function cloneIfMissing(io, opts) {
       );
     }
 
-    const actualOrigin = await remoteUrl(io, targetPath, "origin");
-    if (url && actualOrigin && normalizeUrlKey(actualOrigin) === normalizeUrlKey(url)) return;
+    const origin = await runGit(io, targetPath, ["remote", "get-url", "origin"], { readOnly: true });
+    if (origin.code !== 0 && origin.code !== 2) {
+      throw new LaneError("error", gitDetail("git remote get-url origin", origin));
+    }
+    const actualOrigin = origin.code === 0 ? origin.stdout.trim() : null;
+    let expectedUrl = url;
+    if (url && /^[\w-]+:(?![\\/])/.test(url)) {
+      const expanded = await runGit(io, targetPath, ["ls-remote", "--get-url", "--", url], { readOnly: true });
+      if (expanded.code !== 0) throw new LaneError("error", gitDetail("git ls-remote --get-url", expanded));
+      expectedUrl = expanded.stdout.trim();
+    }
+    if (expectedUrl && actualOrigin && normalizeUrlKey(actualOrigin) === normalizeUrlKey(expectedUrl)) return;
     const actual = actualOrigin && parseRemoteLocation(actualOrigin);
-    const expected = url ? parseRemoteLocation(url) : null;
+    const expected = expectedUrl ? parseRemoteLocation(expectedUrl) : null;
     const expectedProject = expected ? `${expected.owner}/${expected.name}` : project;
     if (
       actual && (!url || expected) &&
@@ -1503,17 +1521,27 @@ export async function bringHome(hostIo, local, opts) {
   let pushedNew = false;
   try {
     if (remoteBefore !== head) {
+      const refspec = `${head}:refs/heads/${branch}`;
       const pushRes = await runGit(hostIo, hostWorktree, [
+        "-c",
+        "core.abbrev=no",
         "push",
         "--porcelain",
         "origin",
-        `${head}:refs/heads/${branch}`,
+        refspec,
       ]);
-      if (pushRes.code !== 0) {
-        throw new LaneError("error", gitDetail(`git push origin refs/heads/${branch}`, pushRes));
+      const records = pushRes.stdout.split(/\r?\n/).map(line => line.split("\t"));
+      const status = records.find(([, ref]) => ref === refspec);
+      pushedNew = status?.[0] === "*";
+      if (pushRes.code === 0 || (status && status[0] !== "!")) {
+        const advancedOwnedTip = status?.[0] === " " && status[2] === `${ownedHead}..${head}`;
+        ownedHead = pushedNew || advancedOwnedTip ? head : null;
       }
-      pushedNew = pushRes.stdout.split("\n").some(line => line.startsWith(`*\t${head}:refs/heads/${branch}\t`));
-      if (pushedNew || ownedHead !== null) ownedHead = head;
+      if (pushRes.code !== 0) {
+        const rejected = records.filter(([flag]) => flag === "!").map(parts => parts.join("\t"));
+        const detail = gitDetail(`git push origin refs/heads/${branch}`, pushRes);
+        throw new LaneError("error", [detail, ...(pushRes.stderr.trim() ? rejected : [])].join("\n"));
+      }
     }
     const created = ownedHead !== null;
     const fetchRes = await runGit(local, localRepo, [

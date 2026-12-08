@@ -181,7 +181,9 @@ export function assertProjectConfigsSafe({
   for (const cfgPath of configPaths) {
     if (
       typeof cfgPath !== "string" ||
-      cfgPath.trim().length === 0 ||
+      cfgPath.length === 0 ||
+      cfgPath[0] === " " ||
+      cfgPath[cfgPath.length - 1] === " " ||
       cfgPath.includes("\0") ||
       cfgPath.startsWith("~")
     ) {

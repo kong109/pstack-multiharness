@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { isMain } from "../plugin.mjs";
 
 const VALID_STATES = new Set(["idle", "working", "blocked", "done", "error", "clear"]);
-const VALID_MODES = new Set(["agent", "print", "exit", "marker", "auto-name", "editor"]);
+const VALID_MODES = new Set(["agent", "agent-exitable", "print", "exit", "marker", "auto-name", "editor"]);
 
 export function formatProgramStatus({ state, app = "stub-agent", kind, msg }) {
   const mapped = state === "waiting" ? "blocked" : state;
@@ -105,6 +105,8 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg.startsWith("--name=")) {
       name = arg.slice("--name=".length);
+    } else if (arg === "--no-daemon") {
+      // Accepted and ignored so Codex launch_flags stay a no-op on the stub.
     } else {
       extra.push(arg);
     }
@@ -127,42 +129,116 @@ function parseArgs(argv) {
   return { mode: effectiveMode, app, printText, exitCode, markerPath, text, name, extra };
 }
 
-function runAgentMode(app, extra) {
-  process.stdout.write(extra.length > 0 ? `stub-agent ready ${extra.join(" ")}\n` : "stub-agent ready\n");
-
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("line", (rawLine) => {
-    const line = rawLine.trim();
+function handleAgentLine(rawLine, { app, allowExit, onExit }) {
+  const cleaned = rawLine
+    .replace(/\x1b\[200~/g, "")
+    .replace(/\x1b\[201~/g, "")
+    .replace(/[\x00-\x1f\x7f]/g, "");
+  const line = cleaned.trim();
+  if (allowExit) {
     if (line === "exit" || line === "quit") {
-      rl.close();
-      process.exit(0);
+      onExit(0);
+      return;
     }
     const exitMatch = line.match(/^exit\s+(-?\d+)$/);
     if (exitMatch) {
-      rl.close();
-      process.exit(Number(exitMatch[1]));
-    }
-    if (line.startsWith("state ")) {
-      const rest = line.slice("state ".length).trim();
-      const spaceIdx = rest.indexOf(" ");
-      const stateName = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
-      const msg = spaceIdx === -1 ? undefined : rest.slice(spaceIdx + 1);
-      process.stdout.write(formatProgramStatus({ state: stateName, app, msg }));
+      onExit(Number(exitMatch[1]));
       return;
     }
-    if (line === "waiting" || VALID_STATES.has(line)) {
-      process.stdout.write(formatProgramStatus({ state: line, app }));
-      return;
+  }
+  if (line.startsWith("state ")) {
+    const rest = line.slice("state ".length).trim();
+    const spaceIdx = rest.indexOf(" ");
+    const stateName = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
+    const msg = spaceIdx === -1 ? undefined : rest.slice(spaceIdx + 1);
+    process.stdout.write(formatProgramStatus({ state: stateName, app, msg }));
+    return;
+  }
+  if (line === "waiting" || VALID_STATES.has(line)) {
+    process.stdout.write(formatProgramStatus({ state: line, app }));
+    return;
+  }
+  if (line.startsWith("echo ")) {
+    process.stdout.write(`${line.slice("echo ".length)}\n`);
+    return;
+  }
+  process.stdout.write(`recv: ${cleaned}\n`);
+}
+
+function runAgentMode(app, extra, { allowExit = false } = {}) {
+  if (!allowExit) {
+    process.on("SIGINT", () => {});
+    process.on("SIGQUIT", () => {});
+    process.on("SIGTSTP", () => {});
+    process.on("SIGTERM", () => process.exit(0));
+    process.on("SIGHUP", () => process.exit(0));
+  }
+
+  process.stdout.write(extra.length > 0 ? `stub-agent ready ${extra.join(" ")}\n` : "stub-agent ready\n");
+
+  if (!allowExit && process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
+    try {
+      process.stdin.setRawMode(true);
+    } catch {
     }
-    if (line.startsWith("echo ")) {
-      process.stdout.write(`${line.slice("echo ".length)}\n`);
-      return;
-    }
-    process.stdout.write(`recv: ${rawLine}\n`);
+    const keepalive = setInterval(() => {}, 60_000);
+    process.stdin.setEncoding("utf8");
+    let buffer = "";
+    let prevWasCR = false;
+    process.stdin.on("data", (chunk) => {
+      for (let i = 0; i < chunk.length; i += 1) {
+        const ch = chunk[i];
+        if (ch === "\r") {
+          handleAgentLine(buffer, { app, allowExit: false, onExit: () => {} });
+          buffer = "";
+          prevWasCR = true;
+          continue;
+        }
+        if (ch === "\n") {
+          if (!prevWasCR) {
+            handleAgentLine(buffer, { app, allowExit: false, onExit: () => {} });
+            buffer = "";
+          }
+          prevWasCR = false;
+          continue;
+        }
+        prevWasCR = false;
+        const code = ch.charCodeAt(0);
+        if (code === 0x03 || code === 0x04 || code === 0x1a || code === 0x1c) {
+          continue;
+        }
+        buffer += ch;
+      }
+    });
+    process.stdin.on("end", () => {
+      if (buffer.length > 0) {
+        handleAgentLine(buffer, { app, allowExit: false, onExit: () => {} });
+        buffer = "";
+      }
+    });
+    process.stdin.resume();
+    void keepalive;
+    return;
+  }
+
+  const keepalive = allowExit ? null : setInterval(() => {}, 60_000);
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (rawLine) => {
+    handleAgentLine(rawLine, {
+      app,
+      allowExit,
+      onExit: (code) => {
+        if (keepalive) clearInterval(keepalive);
+        rl.close();
+        process.exit(code);
+      },
+    });
   });
 
   rl.on("close", () => {
-    process.exit(0);
+    if (allowExit) {
+      process.exit(0);
+    }
   });
 }
 
@@ -175,8 +251,8 @@ function runMain() {
     process.exit(2);
   }
 
-  if (opts.mode === "agent") {
-    runAgentMode(opts.app, opts.extra);
+  if (opts.mode === "agent" || opts.mode === "agent-exitable") {
+    runAgentMode(opts.app, opts.extra, { allowExit: opts.mode === "agent-exitable" });
     return;
   }
 

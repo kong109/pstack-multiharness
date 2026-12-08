@@ -263,6 +263,7 @@ export async function startRexServer({
     serverDirs.cache,
     serverDirs.claude,
     serverDirs.codex,
+    serverDirs.grok,
     serverDirs.pi,
     serverDirs.tmp,
   ]) {

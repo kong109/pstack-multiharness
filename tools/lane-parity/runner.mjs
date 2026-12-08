@@ -141,6 +141,7 @@ function buildCleanHelperEnv(sourceEnv, runDirs, nodeRoots) {
     XDG_CACHE_HOME: runDirs.cache,
     CLAUDE_CONFIG_DIR: runDirs.claude,
     CODEX_HOME: runDirs.codex,
+    GROK_HOME: runDirs.grok,
     PI_CODING_AGENT_DIR: runDirs.pi,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
@@ -520,6 +521,7 @@ export async function runParity(options = {}) {
             cache: join(runRoot, "_rex", "k"),
             claude: join(runRoot, "_rex", "cl"),
             codex: join(runRoot, "_rex", "cx"),
+            grok: join(runRoot, "_rex", "gr"),
             pi: join(runRoot, "_rex", "pi"),
             tmp: join(runRoot, "_rex", "t"),
           };
@@ -555,6 +557,7 @@ export async function runParity(options = {}) {
           cache: join(runRoot, "_rex", "k"),
           claude: join(runRoot, "_rex", "cl"),
           codex: join(runRoot, "_rex", "cx"),
+          grok: join(runRoot, "_rex", "gr"),
           pi: join(runRoot, "_rex", "pi"),
           tmp: join(runRoot, "_rex", "t"),
         };
@@ -623,6 +626,7 @@ export async function runParity(options = {}) {
         cache: join(slotRoot, "k"),
         claude: join(slotRoot, "cl"),
         codex: join(slotRoot, "cx"),
+        grok: join(slotRoot, "gr"),
         pi: join(slotRoot, "pi"),
         tmp: join(slotRoot, "t"),
         helperHome: join(slotRoot, "h"),

@@ -88,10 +88,18 @@ export const PROJECT_CONFIG_ALLOWED_KEYS = new Set([
 
 const COMPARE_FIELD_SET = new Set(COMPARE_FIELDS);
 const COMPLETION_SHELLS = new Set(["bash", "zsh", "fish", "powershell", "elvish"]);
+const MUX_MODES = new Set(["window", "session"]);
+const WAIT_STATUSES = new Set(["working", "waiting", "done"]);
 const STUB_MODES = new Set(["agent", "print", "exit", "marker", "auto-name", "editor"]);
 const SHELL_METACHAR_RE = /[;&|`$()<>\[\]{}\n\r"'\\*?~#!\0]/;
 const SAFE_NAME_RE = /^(?:\{prefix\}|[A-Za-z0-9])(?:[A-Za-z0-9._/-]|\{prefix\})*$/;
 const SAFE_AGENT_TOKEN_RE = /^[A-Za-z0-9._-]+$/;
+const POSITIVE_INT_RE = /^[1-9][0-9]*$/;
+const GITHUB_PR_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/pull\/\d+\/?$/;
+
+export const FREE_TEXT_MAX_LENGTH = 4096;
+export const FILE_CONTENT_MAX_BYTES = 65536;
+export const BRANCH_TEMPLATE_MAX_LENGTH = 256;
 
 const PANE_ALLOWED_KEYS = new Set([
   "name",
@@ -108,265 +116,474 @@ const LAYOUT_ALLOWED_KEYS = new Set(["panes"]);
 const FILES_ALLOWED_KEYS = new Set(["copy", "symlink"]);
 const STATUS_ICONS_ALLOWED_KEYS = new Set(["working", "waiting", "done"]);
 
-export const COMMAND_OPTION_SPECS = Object.freeze({
+const HELP_REFUSED = Object.freeze({
+  long: "--help",
+  short: "h",
+  code: "disallowed-option",
+  reason: "help option is not allowed in parity cases",
+});
+
+export const GLOBAL_REFUSED_OPTIONS = Object.freeze([
+  HELP_REFUSED,
+  Object.freeze({
+    long: "--version",
+    short: "V",
+    code: "disallowed-option",
+    reason: "version option is not allowed in parity cases",
+  }),
+]);
+
+export const REFUSED_COMMANDS = Object.freeze({
+  setup: { code: "non-carried-command", reason: 'command "setup" is not carried' },
+  update: { code: "non-carried-command", reason: 'command "update" is not carried' },
+  uninstall: { code: "non-carried-command", reason: 'command "uninstall" is not carried' },
+  sandbox: { code: "non-carried-command", reason: 'command "sandbox" is not carried' },
+  dashboard: { code: "non-carried-command", reason: 'command "dashboard" is not carried' },
+  sidebar: { code: "non-carried-command", reason: 'command "sidebar" is not carried' },
+  docs: { code: "non-carried-command", reason: 'command "docs" is not carried' },
+  changelog: { code: "non-carried-command", reason: 'command "changelog" is not carried' },
+  claude: { code: "non-carried-command", reason: 'command "claude" is not carried' },
+  "host-exec": { code: "non-carried-command", reason: 'command "host-exec" is not carried' },
+  "clipboard-read": { code: "non-carried-command", reason: 'command "clipboard-read" is not carried' },
+  node: { code: "non-carried-command", reason: 'command "node" is not carried' },
+  "set-window-status": { code: "non-carried-command", reason: 'command "set-window-status" is not carried' },
+  help: { code: "non-carried-command", reason: 'command "help" is not carried' },
+  "config help": { code: "disallowed-subcommand", reason: 'config subcommand "help" is not on the allow-list' },
+  "remote login": { code: "disallowed-remote-subcommand", reason: 'remote subcommand "remote login" is not on the allow-list' },
+  "remote setup": { code: "disallowed-remote-subcommand", reason: 'remote subcommand "remote setup" is not on the allow-list' },
+  "remote help": { code: "disallowed-remote-subcommand", reason: 'remote subcommand "remote help" is not on the allow-list' },
+});
+
+export const VALUE_CLASSES = Object.freeze({
+  bool: {
+    description: "boolean flag (takes no value)",
+  },
+  name: {
+    description: "safe branch, handle, or layout identifier starting with {prefix} or [A-Za-z0-9]",
+  },
+  target: {
+    description: "safe lane target identifier (refuses raw block: targets)",
+  },
+  "remote-name": {
+    description: "{host}, local, or safe identifier",
+  },
+  agent: {
+    description: "configured stub agent name from ALLOWED_STUB_AGENTS",
+  },
+  "foreach-matrix": {
+    description: "semicolon-separated key:val1,val2 matrix with exact bytes and stub-only agent values",
+  },
+  "branch-template": {
+    description: `printable ASCII template (<= ${BRANCH_TEMPLATE_MAX_LENGTH} bytes) starting with {prefix}, {{, or [A-Za-z0-9]`,
+  },
+  "pr-ref": {
+    description: "numeric PR number or https://github.com/<owner>/<repo>/pull/<n> URL",
+  },
+  forge: {
+    description: 'fixed list ["github"]',
+  },
+  "mux-mode": {
+    description: 'fixed list ["window", "session"]',
+  },
+  "wait-status": {
+    description: 'fixed list ["working", "waiting", "done"]',
+  },
+  "status-list": {
+    description: 'comma-separated members of ["working", "waiting", "done"]',
+  },
+  "completion-shell": {
+    description: 'fixed list ["bash", "zsh", "fish", "powershell", "elvish"]',
+  },
+  "positive-int": {
+    description: "positive base-10 safe integer",
+  },
+  "repo-config-path": {
+    description: "path inside temp repository (validated on symlink-resolved file)",
+  },
+  "prompt-file-path": {
+    description: "path inside run directories (validated on symlink-resolved file under Rule 1 + frontmatter grammar)",
+  },
+  "send-file-path": {
+    description: `path inside run directories (validated on symlink-resolved file under Rule 1, <= ${FILE_CONTENT_MAX_BYTES} bytes)`,
+  },
+  "prompt-text": {
+    description: `printable ASCII inline prompt text (<= ${FREE_TEXT_MAX_LENGTH} bytes)`,
+  },
+  "send-text": {
+    description: `printable ASCII message text (<= ${FREE_TEXT_MAX_LENGTH} bytes)`,
+  },
+  "session-id": {
+    description: "safe conversation session identifier for --fork=<id>",
+  },
+  "stub-command": {
+    description: "trailing command after -- invoking only {stub} with closed test program flags",
+  },
+});
+
+const REMOVE_SCHEMA = Object.freeze({
+  options: [
+    { long: "--gone", arity: "bool", valueClass: "bool" },
+    { long: "--all", arity: "bool", valueClass: "bool" },
+    { long: "--force", short: "f", arity: "bool", valueClass: "bool" },
+    { long: "--keep-branch", short: "k", arity: "bool", valueClass: "bool" },
+  ],
+  refusedOptions: [HELP_REFUSED],
+  positionals: [{ name: "NAMES", valueClass: "name", optional: true, variadic: true }],
+});
+
+const LIST_SCHEMA = Object.freeze({
+  options: [
+    { long: "--pr", arity: "bool", valueClass: "bool" },
+    { long: "--json", arity: "bool", valueClass: "bool" },
+    { long: "--all", arity: "bool", valueClass: "bool" },
+  ],
+  refusedOptions: [HELP_REFUSED],
+  positionals: [{ name: "FILTER", valueClass: "name", optional: true, variadic: true }],
+});
+
+export const COMMAND_SCHEMAS = Object.freeze({
   add: {
-    boolLong: new Set([
-      "--prompt-file-only",
-      "--no-hooks",
-      "--no-file-ops",
-      "--background",
-      "--open-if-exists",
-      "--with-changes",
-      "--include-untracked",
-      "--local",
-      "--continue",
-      "--wait",
-      "--session",
-      "--dry-run",
-      "--headless",
-      "--json",
-    ]),
-    valueLong: new Set([
-      "--pr",
-      "--forge",
-      "--base",
-      "--name",
-      "--target-name",
-      "--parent-session",
-      "--prompt",
-      "--prompt-file",
-      "--agent",
-      "--count",
-      "--foreach",
-      "--branch-template",
-      "--max-concurrent",
-      "--layout",
-      "--mode",
-      "--config",
-    ]),
-    optValueLong: new Set(["--fork", "--remote"]),
-    boolShort: new Set(["H", "F", "b", "o", "w", "u", "c", "W", "s"]),
-    valueShort: new Set(["p", "P", "a", "n", "l"]),
+    options: [
+      { long: "--pr", arity: "value", valueClass: "pr-ref" },
+      { long: "--forge", arity: "value", valueClass: "forge" },
+      {
+        long: "--auto-name",
+        short: "A",
+        arity: "bool",
+        valueClass: "bool",
+        gate: "autoName",
+        refusalCode: "program-option-refused",
+        refusalReason: "add --auto-name is refused unless auto_name points at the test program",
+      },
+      { long: "--base", arity: "value", valueClass: "name" },
+      { long: "--name", arity: "value", valueClass: "name" },
+      { long: "--target-name", arity: "value", valueClass: "name" },
+      { long: "--parent-session", arity: "value", valueClass: "name" },
+      { long: "--prompt", short: "p", arity: "value", valueClass: "prompt-text" },
+      { long: "--prompt-file", short: "P", arity: "value", valueClass: "prompt-file-path" },
+      {
+        long: "--prompt-editor",
+        short: "e",
+        arity: "bool",
+        valueClass: "bool",
+        gate: "promptEditor",
+        refusalCode: "program-option-refused",
+        refusalReason: "add --prompt-editor is refused unless the editor points at the test program",
+      },
+      { long: "--prompt-file-only", arity: "bool", valueClass: "bool" },
+      { long: "--no-hooks", short: "H", arity: "bool", valueClass: "bool" },
+      { long: "--no-file-ops", short: "F", arity: "bool", valueClass: "bool" },
+      { long: "--background", short: "b", arity: "bool", valueClass: "bool" },
+      { long: "--open-if-exists", short: "o", arity: "bool", valueClass: "bool" },
+      { long: "--with-changes", short: "w", arity: "bool", valueClass: "bool" },
+      { long: "--include-untracked", short: "u", arity: "bool", valueClass: "bool" },
+      { long: "--agent", short: "a", arity: "value", valueClass: "agent" },
+      { long: "--count", short: "n", arity: "value", valueClass: "positive-int" },
+      { long: "--foreach", arity: "value", valueClass: "foreach-matrix" },
+      { long: "--branch-template", arity: "value", valueClass: "branch-template" },
+      { long: "--max-concurrent", arity: "value", valueClass: "positive-int" },
+      { long: "--remote", arity: "opt-value", valueClass: "remote-name" },
+      { long: "--local", arity: "bool", valueClass: "bool" },
+      { long: "--layout", short: "l", arity: "value", valueClass: "name" },
+      { long: "--continue", short: "c", arity: "bool", valueClass: "bool" },
+      { long: "--fork", arity: "opt-equals", valueClass: "session-id" },
+      { long: "--wait", short: "W", arity: "bool", valueClass: "bool" },
+      { long: "--mode", arity: "value", valueClass: "mux-mode" },
+      { long: "--session", short: "s", arity: "bool", valueClass: "bool" },
+      { long: "--dry-run", arity: "bool", valueClass: "bool" },
+      { long: "--headless", arity: "bool", valueClass: "bool" },
+      { long: "--json", arity: "bool", valueClass: "bool" },
+      { long: "--config", arity: "value", valueClass: "repo-config-path" },
+    ],
+    refusedOptions: [
+      {
+        long: "--sandbox",
+        short: "S",
+        code: "sandbox-refused",
+        reason: "add --sandbox is unconditionally refused in parity runs",
+      },
+      {
+        long: "--no-pane-cmds",
+        short: "C",
+        code: "disallowed-option",
+        reason: "add --no-pane-cmds is refused because it leaves a bare shell in panes",
+      },
+      {
+        long: "--patch",
+        code: "disallowed-option",
+        reason: "add --patch is refused because it opens an interactive git editor",
+      },
+      HELP_REFUSED,
+    ],
+    positionals: [{ name: "BRANCH_NAME", valueClass: "name", optional: true }],
   },
   open: {
-    boolLong: new Set([
-      "--background",
-      "--run-hooks",
-      "--force-files",
-      "--new",
-      "--session",
-      "--continue",
-      "--prompt-file-only",
-    ]),
-    valueLong: new Set([
-      "--mode",
-      "--target-name",
-      "--parent-session",
-      "--prompt",
-      "--prompt-file",
-      "--config",
-      "--agent",
-      "--layout",
-    ]),
-    optValueLong: new Set(),
-    boolShort: new Set(["b", "n", "s", "c"]),
-    valueShort: new Set(["p", "P", "a", "l"]),
+    options: [
+      { long: "--background", short: "b", arity: "bool", valueClass: "bool" },
+      { long: "--run-hooks", arity: "bool", valueClass: "bool" },
+      { long: "--force-files", arity: "bool", valueClass: "bool" },
+      { long: "--new", short: "n", arity: "bool", valueClass: "bool" },
+      { long: "--mode", arity: "value", valueClass: "mux-mode" },
+      { long: "--session", short: "s", arity: "bool", valueClass: "bool" },
+      { long: "--target-name", arity: "value", valueClass: "name" },
+      { long: "--parent-session", arity: "value", valueClass: "name" },
+      { long: "--continue", short: "c", arity: "bool", valueClass: "bool" },
+      { long: "--prompt", short: "p", arity: "value", valueClass: "prompt-text" },
+      { long: "--prompt-file", short: "P", arity: "value", valueClass: "prompt-file-path" },
+      {
+        long: "--prompt-editor",
+        short: "e",
+        arity: "bool",
+        valueClass: "bool",
+        gate: "promptEditor",
+        refusalCode: "program-option-refused",
+        refusalReason: "open --prompt-editor is refused unless the editor points at the test program",
+      },
+      { long: "--prompt-file-only", arity: "bool", valueClass: "bool" },
+      { long: "--config", arity: "value", valueClass: "repo-config-path" },
+    ],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAMES", valueClass: "name", optional: true, variadic: true }],
   },
   close: {
-    boolLong: new Set(),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "name", optional: true }],
   },
   resurrect: {
-    boolLong: new Set(["--dry-run"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [{ long: "--dry-run", arity: "bool", valueClass: "bool" }],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
   },
   merge: {
-    boolLong: new Set([
-      "--ignore-uncommitted",
-      "--rebase",
-      "--squash",
-      "--keep",
-      "--cleanup",
-      "--no-verify",
-      "--no-hooks",
-    ]),
-    valueLong: new Set(["--into"]),
-    optValueLong: new Set(),
-    boolShort: new Set(["k", "n"]),
-    valueShort: new Set(),
+    options: [
+      { long: "--into", arity: "value", valueClass: "name" },
+      { long: "--ignore-uncommitted", arity: "bool", valueClass: "bool" },
+      { long: "--rebase", arity: "bool", valueClass: "bool" },
+      { long: "--squash", arity: "bool", valueClass: "bool" },
+      { long: "--keep", short: "k", arity: "bool", valueClass: "bool" },
+      { long: "--cleanup", arity: "bool", valueClass: "bool" },
+      { long: "--no-verify", short: "n", arity: "bool", valueClass: "bool" },
+      { long: "--no-hooks", arity: "bool", valueClass: "bool" },
+    ],
+    refusedOptions: [
+      {
+        long: "--notification",
+        code: "disallowed-option",
+        reason: "merge --notification is refused because it invokes system notification programs",
+      },
+      HELP_REFUSED,
+    ],
+    positionals: [{ name: "NAME", valueClass: "name", optional: true }],
   },
   rebase: {
-    boolLong: new Set(),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "name", optional: true }],
   },
   rename: {
-    boolLong: new Set(["--branch"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(["b"]),
-    valueShort: new Set(),
+    options: [{ long: "--branch", short: "b", arity: "bool", valueClass: "bool" }],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [
+      { name: "OLD_OR_NEW_NAME", valueClass: "name", optional: true },
+      { name: "NEW_NAME", valueClass: "name", optional: true },
+    ],
   },
-  remove: {
-    boolLong: new Set(["--gone", "--all", "--force", "--keep-branch"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(["f", "k"]),
-    valueShort: new Set(),
-  },
-  rm: {
-    boolLong: new Set(["--gone", "--all", "--force", "--keep-branch"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(["f", "k"]),
-    valueShort: new Set(),
-  },
-  list: {
-    boolLong: new Set(["--pr", "--json", "--all"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
-  },
-  ls: {
-    boolLong: new Set(["--pr", "--json", "--all"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
-  },
+  remove: REMOVE_SCHEMA,
+  rm: REMOVE_SCHEMA,
+  list: LIST_SCHEMA,
+  ls: LIST_SCHEMA,
   path: {
-    boolLong: new Set(),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "name", optional: true }],
   },
   "sync-files": {
-    boolLong: new Set(["--all"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [{ long: "--all", arity: "bool", valueClass: "bool" }],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
   },
   status: {
-    boolLong: new Set(["--json", "--all", "--git"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [
+      { long: "--json", arity: "bool", valueClass: "bool" },
+      { long: "--all", arity: "bool", valueClass: "bool" },
+      { long: "--git", arity: "bool", valueClass: "bool" },
+    ],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "WORKTREES", valueClass: "target", optional: true, variadic: true }],
   },
   send: {
-    boolLong: new Set(["--wait"]),
-    valueLong: new Set(["--file", "--until", "--timeout"]),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(["f"]),
+    options: [
+      { long: "--file", short: "f", arity: "value", valueClass: "send-file-path" },
+      { long: "--wait", arity: "bool", valueClass: "bool" },
+      { long: "--until", arity: "value", valueClass: "status-list" },
+      { long: "--timeout", arity: "value", valueClass: "positive-int" },
+    ],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [
+      { name: "NAME", valueClass: "target", optional: true },
+      { name: "TEXT", valueClass: "send-text", optional: true },
+    ],
   },
   capture: {
-    boolLong: new Set(),
-    valueLong: new Set(["--lines"]),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(["n"]),
+    options: [{ long: "--lines", short: "n", arity: "value", valueClass: "positive-int" }],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "target", optional: true }],
   },
   wait: {
-    boolLong: new Set(["--any"]),
-    valueLong: new Set(["--status", "--timeout"]),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [
+      { long: "--status", arity: "value", valueClass: "wait-status" },
+      { long: "--timeout", arity: "value", valueClass: "positive-int" },
+      { long: "--any", arity: "bool", valueClass: "bool" },
+    ],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "WORKTREES", valueClass: "target", optional: true, variadic: true }],
   },
   run: {
-    boolLong: new Set(["--background", "--keep"]),
-    valueLong: new Set(["--timeout"]),
-    optValueLong: new Set(),
-    boolShort: new Set(["b"]),
-    valueShort: new Set(),
+    options: [
+      { long: "--background", short: "b", arity: "bool", valueClass: "bool" },
+      { long: "--keep", arity: "bool", valueClass: "bool" },
+      { long: "--timeout", arity: "value", valueClass: "positive-int" },
+    ],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "target", optional: true }],
+    afterSep: { name: "COMMAND", valueClass: "stub-command", required: true },
   },
   "reap-agents": {
-    boolLong: new Set(["--force"]),
-    valueLong: new Set(["--hours"]),
-    optValueLong: new Set(),
-    boolShort: new Set(["f"]),
-    valueShort: new Set(),
+    options: [
+      { long: "--hours", arity: "value", valueClass: "positive-int" },
+      { long: "--force", short: "f", arity: "bool", valueClass: "bool", laneOnly: true },
+    ],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
   },
   shell: {
-    boolLong: new Set(["--host"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [{ long: "--host", arity: "bool", valueClass: "bool" }],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "target", optional: true }],
   },
   init: {
-    boolLong: new Set(),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
   },
   completions: {
-    boolLong: new Set(),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "SHELL", valueClass: "completion-shell", required: true }],
+  },
+  "config path": {
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
+  },
+  "config reference": {
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
+  },
+  "config edit": {
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
+    gate: "configEdit",
+    refusalCode: "program-option-refused",
+    refusalReason: "config edit is refused unless EDITOR points at the test program",
+  },
+  remote: {
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
+  },
+  "remote list": {
+    options: [{ long: "--json", arity: "bool", valueClass: "bool" }],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [],
+  },
+  "remote logs": {
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [
+      { name: "NAME", valueClass: "remote-name", optional: true },
+      { name: "REQUEST", valueClass: "name", optional: true },
+    ],
+  },
+  "remote doctor": {
+    options: [],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "remote-name", optional: true }],
+  },
+  "remote pull": {
+    options: [{ long: "--no-hooks", arity: "bool", valueClass: "bool" }],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "HANDLE", valueClass: "name", optional: true }],
+  },
+  "remote gc": {
+    options: [
+      { long: "--dry-run", arity: "bool", valueClass: "bool" },
+      { long: "--force", arity: "bool", valueClass: "bool" },
+    ],
+    refusedOptions: [HELP_REFUSED],
+    positionals: [{ name: "NAME", valueClass: "remote-name", optional: true }],
   },
 });
 
-const REMOTE_SUBCOMMAND_SPECS = Object.freeze({
-  list: {
-    boolLong: new Set(["--json"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
-  },
-  logs: {
-    boolLong: new Set(),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
-  },
-  doctor: {
-    boolLong: new Set(),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
-  },
-  pull: {
-    boolLong: new Set(["--no-hooks"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
-  },
-  gc: {
-    boolLong: new Set(["--dry-run", "--force"]),
-    valueLong: new Set(),
-    optValueLong: new Set(),
-    boolShort: new Set(),
-    valueShort: new Set(),
-  },
-});
-
-const EMPTY_SPEC = Object.freeze({
-  boolLong: new Set(),
-  valueLong: new Set(),
-  optValueLong: new Set(),
-  boolShort: new Set(),
-  valueShort: new Set(),
-});
+export function generateCommandInventory() {
+  const rows = [];
+  for (const [cmd, schema] of Object.entries(COMMAND_SCHEMAS)) {
+    for (const opt of schema.options) {
+      rows.push({
+        command: cmd,
+        kind: "option",
+        token: opt.short ? `-${opt.short}, ${opt.long}` : opt.long,
+        status: opt.gate ? `gated (${opt.gate})` : opt.laneOnly ? "lane-only" : "allowed",
+        valueClass: opt.valueClass,
+        refusalCode: opt.refusalCode ?? null,
+      });
+    }
+    for (const opt of schema.refusedOptions) {
+      rows.push({
+        command: cmd,
+        kind: "option",
+        token: opt.short ? `-${opt.short}, ${opt.long}` : opt.long,
+        status: "refused",
+        valueClass: null,
+        refusalCode: opt.code,
+      });
+    }
+    for (const pos of schema.positionals) {
+      rows.push({
+        command: cmd,
+        kind: "positional",
+        token: pos.variadic ? `${pos.name}...` : pos.name,
+        status: "allowed",
+        valueClass: pos.valueClass,
+        refusalCode: null,
+      });
+    }
+    if (schema.afterSep) {
+      rows.push({
+        command: cmd,
+        kind: "after-sep",
+        token: `-- ${schema.afterSep.name}`,
+        status: "allowed",
+        valueClass: schema.afterSep.valueClass,
+        refusalCode: null,
+      });
+    }
+  }
+  for (const [cmd, info] of Object.entries(REFUSED_COMMANDS)) {
+    rows.push({
+      command: cmd,
+      kind: "command",
+      token: cmd,
+      status: "refused",
+      valueClass: null,
+      refusalCode: info.code,
+    });
+  }
+  return rows;
+}
 
 export class ParityRefusalError extends Error {
   constructor(code, message) {
@@ -403,63 +620,101 @@ const FRONTMATTER_PLAIN_STRING_RE = /^(?:[A-Za-z0-9_]|-[A-Za-z_])[A-Za-z0-9._/ -
 const FRONTMATTER_AMBIGUOUS_NUM_RE =
   /^(?:-?0[0-9xXoObB]|-?[0-9][0-9_]*\.[0-9_]*$|-?[0-9]+_[0-9_]+$|-?[0-9][0-9_]*(?:\.[0-9_]*)?[eE][+-]?[0-9_]+$)/;
 
-function trimAsciiWhitespace(line) {
-  return line.replace(/^[ \t\v\f\r]+|[ \t\v\f\r]+$/g, "");
+export function assertPrintableAscii(
+  value,
+  label = "value",
+  { allowNewline = false, code = "disallowed-character" } = {},
+) {
+  if (typeof value !== "string") {
+    throw new ParityRefusalError(code, `${label}: expected a string`);
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const b = value.charCodeAt(i);
+    if (b >= 0x20 && b <= 0x7e) continue;
+    if (allowNewline && b === 0x0a) continue;
+    throw new ParityRefusalError(
+      code,
+      `${label}: contains disallowed byte U+${b.toString(16).toUpperCase().padStart(4, "0")} (allowed: ${allowNewline ? "0x20-0x7E and 0x0A" : "0x20-0x7E"})`,
+    );
+  }
 }
 
-function assertSafeYamlControlChars(text, filePath, errorCode) {
+export function assertPrintableAsciiBuffer(
+  buf,
+  label = "file",
+  { allowNewline = true, maxBytes = FILE_CONTENT_MAX_BYTES, code = "disallowed-character" } = {},
+) {
+  if (!(buf instanceof Uint8Array)) {
+    throw new ParityRefusalError(code, `${label}: expected byte buffer`);
+  }
+  for (let i = 0; i < buf.length; i += 1) {
+    const b = buf[i];
+    if (b >= 0x20 && b <= 0x7e) continue;
+    if (allowNewline && b === 0x0a) continue;
+    throw new ParityRefusalError(
+      code,
+      `${label}: contains disallowed byte 0x${b.toString(16).toUpperCase().padStart(2, "0")} (allowed: ${allowNewline ? "0x20-0x7E and 0x0A" : "0x20-0x7E"})`,
+    );
+  }
+  if (maxBytes !== null && buf.length > maxBytes) {
+    throw new ParityRefusalError(
+      "text-too-long",
+      `${label}: content exceeds maximum length (${buf.length} > ${maxBytes} bytes)`,
+    );
+  }
+}
+
+function hasEdgeSpace(str) {
+  return str.length > 0 && (str[0] === " " || str[str.length - 1] === " ");
+}
+
+function assertSafeProjectYamlText(text, filePath) {
   for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 0x0d) {
-      if (text.charCodeAt(i + 1) !== 0x0a) {
-        throw new ParityRefusalError(
-          errorCode,
-          `${filePath}: YAML contains lone carriage return (U+000D)`,
-        );
-      }
-      continue;
-    }
-    if (code === 0x09 || code === 0x0a) continue;
+    const b = text.charCodeAt(i);
+    if (b === 0x0a) continue;
     if (
-      code < 0x20 ||
-      code === 0x7f ||
-      (code >= 0x80 && code <= 0x9f) ||
-      code === 0x2028 ||
-      code === 0x2029 ||
-      code === 0xfeff
+      b < 0x20 ||
+      b === 0x7f ||
+      (b >= 0x80 && b <= 0x9f) ||
+      b === 0x2028 ||
+      b === 0x2029 ||
+      b === 0xfeff
     ) {
       throw new ParityRefusalError(
-        errorCode,
-        `${filePath}: YAML contains disallowed character U+${code.toString(16).toUpperCase().padStart(4, "0")}`,
+        "disallowed-character",
+        `${filePath}: contains disallowed byte U+${b.toString(16).toUpperCase().padStart(4, "0")}`,
       );
     }
+  }
+  const lines = text.split("\n");
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    if (/^ *#/.test(line)) continue;
+    assertPrintableAscii(line, `${filePath}:${idx + 1}`, { allowNewline: false });
   }
 }
 
 export function assertSafePromptText(content, filePath = "<prompt-file>") {
-  if (typeof content !== "string") {
+  assertPrintableAscii(content, filePath, { allowNewline: true, code: "disallowed-character" });
+  if (content.length > FILE_CONTENT_MAX_BYTES) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: prompt content must be a string`,
+      "text-too-long",
+      `${filePath}: prompt content exceeds maximum length (${content.length} > ${FILE_CONTENT_MAX_BYTES} bytes)`,
     );
   }
-  for (let i = 0; i < content.length; i += 1) {
-    const code = content.charCodeAt(i);
-    if (code === 0x0d) {
-      if (content.charCodeAt(i + 1) !== 0x0a) {
-        throw new ParityRefusalError(
-          "unsafe-prompt-content",
-          `${filePath}: prompt contains lone carriage return (U+000D)`,
-        );
-      }
-      continue;
-    }
-    if (code !== 0x09 && code !== 0x0a && (code < 0x20 || code > 0x7e)) {
-      throw new ParityRefusalError(
-        "unsafe-prompt-content",
-        `${filePath}: prompt contains disallowed character U+${code.toString(16).toUpperCase().padStart(4, "0")} (only printable ASCII, tab, CRLF, and LF are allowed)`,
-      );
-    }
+}
+
+export function assertSafeSendContent(
+  content,
+  filePath = "<send-file>",
+  { allowNewline = false, maxLength = allowNewline ? FILE_CONTENT_MAX_BYTES : FREE_TEXT_MAX_LENGTH } = {},
+) {
+  assertPrintableAscii(content, filePath, { allowNewline, code: "disallowed-character" });
+  if (content.length > maxLength) {
+    throw new ParityRefusalError(
+      "text-too-long",
+      `${filePath}: send content exceeds maximum length (${content.length} > ${maxLength} bytes)`,
+    );
   }
 }
 
@@ -474,8 +729,9 @@ export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-
   if (typeof text !== "string") {
     throw new ParityRefusalError(errorCode, `${filePath}: YAML content must be a string`);
   }
-  assertSafeYamlControlChars(text, filePath, errorCode);
-  if (text.trim().length === 0) return null;
+  assertSafeProjectYamlText(text, filePath);
+  const allEmptyOrComment = text.split("\n").every((line) => /^ *(?:#.*)?$/.test(line));
+  if (allEmptyOrComment) return null;
   try {
     return parser(text);
   } catch (err) {
@@ -486,20 +742,33 @@ export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-
   }
 }
 
-export function splitPromptFrontmatter(content) {
+export function splitPromptFrontmatter(content, filePath = "<prompt-file>") {
   if (typeof content !== "string") return null;
-  const rawLines = content.split("\n");
-  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
-    rawLines.pop();
+  assertPrintableAscii(content, filePath, { allowNewline: true, code: "disallowed-character" });
+  const lines = content.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
   }
-  const lines = rawLines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
-  if (lines.length === 0 || trimAsciiWhitespace(lines[0]) !== "---") {
+  if (lines.length === 0) return null;
+  if (lines[0] !== "---") {
+    if (/^ +--- *$|^--- +$/.test(lines[0])) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: padded frontmatter opening fence is refused`,
+      );
+    }
     return null;
   }
   for (let i = 1; i < lines.length; i += 1) {
-    const trimmed = trimAsciiWhitespace(lines[i]);
-    if (trimmed === "---" || trimmed === "...") {
+    const line = lines[i];
+    if (line === "---" || line === "...") {
       return lines.slice(1, i).join("\n");
+    }
+    if (/^ +(?:---|\.\.\.) *$|^(?:---|\.\.\.) +$/.test(line)) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: padded frontmatter closing fence is refused`,
+      );
     }
   }
   return null;
@@ -849,7 +1118,7 @@ function parseFrontmatterBlockKeyLine(text, filePath) {
       `${filePath}: key "${key}" requires space or newline after ":" in prompt frontmatter`,
     );
   }
-  return { key, rest: text.slice(afterColon + 1).trimStart() };
+  return { key, rest: text.slice(skipFrontmatterSpaces(text, afterColon + 1)) };
 }
 
 function parseFrontmatterBlockSequence(lines, startIdx, seqIndent, depth, filePath) {
@@ -873,7 +1142,7 @@ function parseFrontmatterBlockSequence(lines, startIdx, seqIndent, depth, filePa
     if (line.text !== "-" && !line.text.startsWith("- ")) {
       break;
     }
-    const itemRest = line.text === "-" ? "" : line.text.slice(2).trimStart();
+    const itemRest = line.text === "-" ? "" : line.text.slice(skipFrontmatterSpaces(line.text, 2));
     idx += 1;
     if (itemRest.length > 0) {
       const parsedVal = parseFrontmatterFlowValue(itemRest, 0, depth + 1, filePath);
@@ -1096,7 +1365,7 @@ export function validatePromptFrontmatter(
   { allowedAgents = ALLOWED_STUB_AGENTS, filePath = "<prompt-file>" } = {},
 ) {
   assertSafePromptText(content, filePath);
-  const yamlText = splitPromptFrontmatter(content);
+  const yamlText = splitPromptFrontmatter(content, filePath);
   if (yamlText === null) return { foreachAgents: [] };
 
   const strictParsed = parsePromptFrontmatterStrict(yamlText, filePath);
@@ -1116,7 +1385,7 @@ export function validatePromptFrontmatter(
     );
   }
   for (const k of Object.keys(parsed)) {
-    if (k !== "foreach" && k.trim() === "foreach") {
+    if (hasEdgeSpace(k)) {
       throw new ParityRefusalError(
         "invalid-prompt-frontmatter",
         `${filePath}: padded frontmatter key "${k}" is not allowed`,
@@ -1134,7 +1403,12 @@ export function validatePromptFrontmatter(
     }
     const allowedSet = new Set(allowedAgents);
     for (const [rawKey, rawValues] of Object.entries(parsed.foreach)) {
-      const key = rawKey.trim();
+      if (hasEdgeSpace(rawKey)) {
+        throw new ParityRefusalError(
+          "invalid-name",
+          `${filePath}: prompt frontmatter foreach key "${rawKey}" must not have leading or trailing spaces`,
+        );
+      }
       if (!Array.isArray(rawValues) || rawValues.length === 0) {
         throw new ParityRefusalError(
           "invalid-prompt-frontmatter",
@@ -1144,11 +1418,11 @@ export function validatePromptFrontmatter(
       for (const rawVal of rawValues) {
         if (typeof rawVal !== "string" || rawVal.length === 0) {
           throw new ParityRefusalError(
-            key === "agent" ? "disallowed-agent" : "invalid-prompt-frontmatter",
+            rawKey === "agent" ? "disallowed-agent" : "invalid-prompt-frontmatter",
             `${filePath}: prompt frontmatter foreach.${rawKey} values must be non-empty strings`,
           );
         }
-        if (key === "agent") {
+        if (rawKey === "agent") {
           if (!allowedSet.has(rawVal)) {
             throw new ParityRefusalError(
               "disallowed-agent",
@@ -1325,45 +1599,289 @@ export function validateTestProgramArgs(args, { forShellString = false } = {}) {
   return { ok: true };
 }
 
-const NAME_VALUE_LONG_OPTIONS = Object.freeze({
-  add: new Set(["--base", "--name", "--target-name", "--parent-session", "--layout"]),
-  open: new Set(["--target-name", "--parent-session", "--layout"]),
-  merge: new Set(["--into"]),
-});
+function validateValueClass(valueClass, val, { flag, allowedSet }) {
+  if (!Object.hasOwn(VALUE_CLASSES, valueClass)) {
+    return {
+      kind: "refuse",
+      code: "undeclared-value-class",
+      reason: `undeclared value class "${valueClass}" for "${flag}"`,
+    };
+  }
+  switch (valueClass) {
+    case "name":
+      if (!isSafeName(val)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `${flag} value "${val}" must start with a letter or digit`,
+        };
+      }
+      return null;
+    case "target":
+      if (val.startsWith("block:")) {
+        return {
+          kind: "refuse",
+          code: "disallowed-block-target",
+          reason: `${flag} refuses raw block target "${val}"`,
+        };
+      }
+      if (!isSafeName(val)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `${flag} target "${val}" must start with a letter or digit`,
+        };
+      }
+      return null;
+    case "remote-name":
+      if (val !== "{host}" && val !== "local" && !isSafeName(val)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `${flag} remote "${val}" must be {host}, local, or a safe identifier`,
+        };
+      }
+      return null;
+    case "agent":
+      if (!allowedSet.has(val)) {
+        return {
+          kind: "refuse",
+          code: "disallowed-agent",
+          reason: `agent "${val}" is not in allowed stub agents`,
+        };
+      }
+      return null;
+    case "foreach-matrix": {
+      const pairs = val.split(";");
+      if (pairs.length === 0 || pairs.some((segment) => segment.length === 0)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `option "${flag}" requires non-empty semicolon-separated key:val1,val2 entries`,
+        };
+      }
+      for (const pair of pairs) {
+        const colonIdx = pair.indexOf(":");
+        if (colonIdx <= 0) {
+          return {
+            kind: "refuse",
+            code: "invalid-name",
+            reason: `option "${flag}" entry "${pair}" must have the form key:val1,val2`,
+          };
+        }
+        const k = pair.slice(0, colonIdx);
+        const items = pair.slice(colonIdx + 1).split(",");
+        if (items.length === 0 || items.some((item) => item.length === 0)) {
+          return {
+            kind: "refuse",
+            code: "invalid-name",
+            reason: `option "${flag}" entry "${pair}" must not contain empty values`,
+          };
+        }
+        if (k === "agent") {
+          for (const item of items) {
+            if (!allowedSet.has(item)) {
+              return {
+                kind: "refuse",
+                code: "disallowed-agent",
+                reason: `foreach agent "${item}" is not in allowed stub agents`,
+              };
+            }
+          }
+        }
+        if (!isSafeName(k) || !items.every((item) => isSafeName(item))) {
+          return {
+            kind: "refuse",
+            code: "invalid-name",
+            reason: `option "${flag}" names and values in "${pair}" must start with a letter or digit`,
+          };
+        }
+      }
+      return null;
+    }
+    case "branch-template":
+      if (val.length > BRANCH_TEMPLATE_MAX_LENGTH) {
+        return {
+          kind: "refuse",
+          code: "text-too-long",
+          reason: `option "${flag}" exceeds max length (${BRANCH_TEMPLATE_MAX_LENGTH} bytes)`,
+        };
+      }
+      if (hasEdgeSpace(val) || !/^(?:\{prefix\}|\{\{|[A-Za-z0-9])/.test(val)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `option "${flag}" value "${val}" must start with a letter, digit, or template placeholder`,
+        };
+      }
+      return null;
+    case "pr-ref": {
+      const isNumericPr = /^\d+$/.test(val);
+      const isGitHubPrUrl = GITHUB_PR_URL_RE.test(val);
+      if (!isNumericPr && !isGitHubPrUrl) {
+        return {
+          kind: "refuse",
+          code: "disallowed-program-option",
+          reason: `add --pr "${val}" is refused (only numeric PR numbers or github.com PR URLs are allowed)`,
+        };
+      }
+      return null;
+    }
+    case "forge":
+      if (val !== "github") {
+        return {
+          kind: "refuse",
+          code: "disallowed-program-option",
+          reason: `add --forge "${val}" is refused (only "github" is allowed; other forges start external CLIs)`,
+        };
+      }
+      return null;
+    case "mux-mode":
+      if (!MUX_MODES.has(val)) {
+        return {
+          kind: "refuse",
+          code: "invalid-option-value",
+          reason: `option "${flag}" value "${val}" must be "window" or "session"`,
+        };
+      }
+      return null;
+    case "wait-status":
+      if (!WAIT_STATUSES.has(val)) {
+        return {
+          kind: "refuse",
+          code: "invalid-option-value",
+          reason: `option "${flag}" value "${val}" must be one of working, waiting, done`,
+        };
+      }
+      return null;
+    case "status-list": {
+      const parts = val.split(",");
+      if (parts.length === 0 || parts.some((p) => !WAIT_STATUSES.has(p))) {
+        return {
+          kind: "refuse",
+          code: "invalid-option-value",
+          reason: `option "${flag}" value "${val}" must be comma-separated members of working, waiting, done`,
+        };
+      }
+      return null;
+    }
+    case "completion-shell":
+      if (!COMPLETION_SHELLS.has(val)) {
+        return {
+          kind: "refuse",
+          code: "disallowed-completions-shell",
+          reason: `completions requires a shell from ${[...COMPLETION_SHELLS].join(", ")}`,
+        };
+      }
+      return null;
+    case "positive-int":
+      if (!POSITIVE_INT_RE.test(val) || !Number.isSafeInteger(Number(val))) {
+        return {
+          kind: "refuse",
+          code: "invalid-option-value",
+          reason: `option "${flag}" value "${val}" must be a positive integer`,
+        };
+      }
+      return null;
+    case "repo-config-path":
+    case "prompt-file-path":
+    case "send-file-path":
+      if (val.length === 0 || hasEdgeSpace(val) || val.startsWith("~")) {
+        return {
+          kind: "refuse",
+          code: "unsafe-option-path",
+          reason: `option "${flag}" path "${val}" leaves the run's directories`,
+        };
+      }
+      return null;
+    case "prompt-text":
+      if (val.length > FREE_TEXT_MAX_LENGTH) {
+        return {
+          kind: "refuse",
+          code: "text-too-long",
+          reason: `option "${flag}" exceeds max length (${FREE_TEXT_MAX_LENGTH} bytes)`,
+        };
+      }
+      try {
+        validatePromptFrontmatter(val, { allowedAgents: allowedSet, filePath: flag });
+      } catch (err) {
+        if (err instanceof ParityRefusalError) {
+          return { kind: "refuse", code: err.code, reason: err.message };
+        }
+        throw err;
+      }
+      return null;
+    case "send-text":
+      if (val.length > FREE_TEXT_MAX_LENGTH) {
+        return {
+          kind: "refuse",
+          code: "text-too-long",
+          reason: `${flag} exceeds max length (${FREE_TEXT_MAX_LENGTH} bytes)`,
+        };
+      }
+      return null;
+    case "session-id":
+      if (!isSafeName(val)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `option "${flag}" value "${val}" must start with a letter or digit`,
+        };
+      }
+      return null;
+    default:
+      return {
+        kind: "refuse",
+        code: "undeclared-value-class",
+        reason: `unsupported value class "${valueClass}" for "${flag}"`,
+      };
+  }
+}
 
-const HANDLE_POSITIONAL_COMMANDS = new Set([
-  "add",
-  "remove",
-  "rm",
-  "rename",
-  "merge",
-  "rebase",
-  "open",
-  "close",
-  "resurrect",
-  "list",
-  "ls",
-  "path",
-  "sync-files",
-  "status",
-  "capture",
-  "wait",
-  "run",
-  "reap-agents",
-  "shell",
-  "init",
-]);
+function buildSchemaLookups(schema) {
+  const longMap = new Map();
+  const shortMap = new Map();
+  const refusedLong = new Map();
+  const refusedShort = new Map();
+  for (const opt of schema.options) {
+    longMap.set(opt.long, opt);
+    if (opt.short) shortMap.set(opt.short, opt);
+  }
+  for (const opt of schema.refusedOptions) {
+    refusedLong.set(opt.long, opt);
+    if (opt.short) refusedShort.set(opt.short, opt);
+  }
+  return { longMap, shortMap, refusedLong, refusedShort };
+}
 
-function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} }) {
+function recordOptionSideEffects(opt, flag, val, out) {
+  if (opt.valueClass === "repo-config-path") {
+    out.configPaths.push(val);
+    out.pathOptions.push({ flag, value: val, scope: "repo" });
+  } else if (opt.valueClass === "prompt-file-path") {
+    out.promptFiles.push(val);
+    out.pathOptions.push({ flag, value: val, scope: "run", kind: "prompt-file" });
+  } else if (opt.valueClass === "send-file-path") {
+    out.sendFiles.push(val);
+    out.pathOptions.push({ flag, value: val, scope: "run", kind: "send-file" });
+  }
+  if (opt.long === "--layout") {
+    out.layoutNames.push(val);
+  }
+}
+
+function parseCommandOptions(cmd, rest, schema, { allowedSet, programHooks = {} }) {
+  const { longMap, shortMap, refusedLong, refusedShort } = buildSchemaLookups(schema);
   const positionals = [];
   const configPaths = [];
   const pathOptions = [];
   const promptFiles = [];
+  const sendFiles = [];
   const layoutNames = [];
   const seenLong = new Set();
   const seenShort = new Set();
+  const out = { configPaths, pathOptions, promptFiles, sendFiles, layoutNames };
   let sepIdx = -1;
-  const nameLongSet = NAME_VALUE_LONG_OPTIONS[cmd] ?? null;
 
   for (let i = 0; i < rest.length; i += 1) {
     const tok = rest[i];
@@ -1377,57 +1895,29 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
       const flag = eqIdx === -1 ? tok : tok.slice(0, eqIdx);
       const inlineVal = eqIdx === -1 ? null : tok.slice(eqIdx + 1);
 
-      if ((cmd === "add" || cmd === "open") && flag === "--sandbox") {
-        return {
-          kind: "refuse",
-          code: "sandbox-refused",
-          reason: `${cmd} --sandbox is unconditionally refused in parity runs`,
-        };
+      const refused = refusedLong.get(flag);
+      if (refused) {
+        return { kind: "refuse", code: refused.code, reason: refused.reason };
       }
-      if (cmd === "add" && flag === "--auto-name") {
-        if (programHooks.autoName !== true) {
-          return {
-            kind: "refuse",
-            code: "program-option-refused",
-            reason: "add --auto-name is refused unless auto_name points at the test program",
-          };
-        }
-        if (inlineVal !== null) {
-          return { kind: "refuse", code: "disallowed-option", reason: `flag "${flag}" takes no value` };
-        }
-        seenLong.add(flag);
-        continue;
-      }
-      if ((cmd === "add" || cmd === "open") && flag === "--prompt-editor") {
-        if (programHooks.promptEditor !== true) {
-          return {
-            kind: "refuse",
-            code: "program-option-refused",
-            reason: `${cmd} --prompt-editor is refused unless the editor points at the test program`,
-          };
-        }
-        if (inlineVal !== null) {
-          return { kind: "refuse", code: "disallowed-option", reason: `flag "${flag}" takes no value` };
-        }
-        seenLong.add(flag);
-        continue;
-      }
-      if ((cmd === "add" || cmd === "open") && flag === "--no-pane-cmds") {
+
+      const opt = longMap.get(flag);
+      if (!opt) {
         return {
           kind: "refuse",
           code: "disallowed-option",
-          reason: `${cmd} --no-pane-cmds is refused because it leaves a bare shell in panes`,
-        };
-      }
-      if (cmd === "add" && flag === "--patch") {
-        return {
-          kind: "refuse",
-          code: "disallowed-option",
-          reason: "add --patch is refused because it opens an interactive git editor",
+          reason: `option "${flag}" is not on the allow-list for "${cmd}"`,
         };
       }
 
-      if (spec.boolLong.has(flag)) {
+      if (opt.gate && programHooks[opt.gate] !== true) {
+        return {
+          kind: "refuse",
+          code: opt.refusalCode ?? "program-option-refused",
+          reason: opt.refusalReason ?? `option "${flag}" requires ${opt.gate} to point at the test program`,
+        };
+      }
+
+      if (opt.arity === "bool") {
         if (inlineVal !== null) {
           return {
             kind: "refuse",
@@ -1439,33 +1929,49 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
         continue;
       }
 
-      if (spec.optValueLong.has(flag)) {
-        if (inlineVal !== null && inlineVal.length === 0) {
+      if (opt.arity === "opt-equals") {
+        if (inlineVal !== null) {
+          if (inlineVal.length === 0) {
+            return {
+              kind: "refuse",
+              code: "missing-option-value",
+              reason: `option "${flag}=" requires a non-empty value`,
+            };
+          }
+          const err = validateValueClass(opt.valueClass, inlineVal, { flag, allowedSet });
+          if (err) return err;
+          recordOptionSideEffects(opt, flag, inlineVal, out);
+        }
+        seenLong.add(flag);
+        continue;
+      }
+
+      if (opt.arity === "opt-value") {
+        let val = inlineVal;
+        if (val !== null && val.length === 0) {
           return {
             kind: "refuse",
             code: "missing-option-value",
             reason: `option "${flag}=" requires a non-empty value`,
           };
         }
-        if (inlineVal !== null && flag === "--remote" && inlineVal !== "{host}" && !isSafeName(inlineVal)) {
-          return {
-            kind: "refuse",
-            code: "invalid-name",
-            reason: `option "${flag}" value "${inlineVal}" must start with a letter or digit`,
-          };
+        if (val === null) {
+          const next = rest[i + 1];
+          if (next !== undefined && next !== "--" && !next.startsWith("-")) {
+            val = next;
+            i += 1;
+          }
         }
-        if (inlineVal !== null && flag === "--fork" && !isSafeName(inlineVal)) {
-          return {
-            kind: "refuse",
-            code: "invalid-name",
-            reason: `option "${flag}" value "${inlineVal}" must start with a letter or digit`,
-          };
+        if (val !== null) {
+          const err = validateValueClass(opt.valueClass, val, { flag, allowedSet });
+          if (err) return err;
+          recordOptionSideEffects(opt, flag, val, out);
         }
         seenLong.add(flag);
         continue;
       }
 
-      if (spec.valueLong.has(flag)) {
+      if (opt.arity === "value") {
         let val = inlineVal;
         if (val === null) {
           val = rest[i + 1];
@@ -1485,144 +1991,9 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
             reason: `option "${flag}" requires a non-empty value`,
           };
         }
-        if (flag === "--agent" && !allowedSet.has(val)) {
-          return {
-            kind: "refuse",
-            code: "disallowed-agent",
-            reason: `agent "${val}" is not in allowed stub agents`,
-          };
-        }
-        if (cmd === "add" && flag === "--forge" && val !== "github") {
-          return {
-            kind: "refuse",
-            code: "disallowed-program-option",
-            reason: `add --forge "${val}" is refused (only "github" is allowed; other forges start external CLIs)`,
-          };
-        }
-        if (cmd === "add" && flag === "--pr") {
-          const isNumericPr = /^\d+$/.test(val);
-          const isGitHubPrUrl =
-            /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/pull\/\d+\/?$/.test(val);
-          if (!isNumericPr && !isGitHubPrUrl) {
-            return {
-              kind: "refuse",
-              code: "disallowed-program-option",
-              reason: `add --pr "${val}" is refused (only numeric PR numbers or github.com PR URLs are allowed)`,
-            };
-          }
-        }
-        if (cmd === "add" && flag === "--foreach") {
-          const pairs = val
-            .split(";")
-            .map((segment) => segment.trim())
-            .filter(Boolean);
-          if (pairs.length === 0) {
-            return {
-              kind: "refuse",
-              code: "invalid-name",
-              reason: `option "${flag}" requires at least one key:val1,val2 entry`,
-            };
-          }
-          for (const pair of pairs) {
-            const colonIdx = pair.indexOf(":");
-            if (colonIdx <= 0) {
-              return {
-                kind: "refuse",
-                code: "invalid-name",
-                reason: `option "${flag}" entry "${pair}" must have the form key:val1,val2`,
-              };
-            }
-            const k = pair.slice(0, colonIdx).trim();
-            const items = pair
-              .slice(colonIdx + 1)
-              .split(",")
-              .map((item) => item.trim());
-            if (k === "agent") {
-              for (const item of items) {
-                if (item.length > 0 && !allowedSet.has(item)) {
-                  return {
-                    kind: "refuse",
-                    code: "disallowed-agent",
-                    reason: `foreach agent "${item}" is not in allowed stub agents`,
-                  };
-                }
-              }
-            }
-            if (items.length === 0 || items.some((item) => item.length === 0)) {
-              return {
-                kind: "refuse",
-                code: "invalid-name",
-                reason: `option "${flag}" entry "${pair}" must not contain empty values`,
-              };
-            }
-            if (!isSafeName(k) || !items.every((item) => isSafeName(item))) {
-              return {
-                kind: "refuse",
-                code: "invalid-name",
-                reason: `option "${flag}" names and values in "${pair}" must start with a letter or digit`,
-              };
-            }
-          }
-        }
-        if (cmd === "add" && flag === "--branch-template") {
-          if (!/^(?:\{prefix\}|\{\{|[A-Za-z0-9])/.test(val)) {
-            return {
-              kind: "refuse",
-              code: "invalid-name",
-              reason: `option "${flag}" value "${val}" must start with a letter, digit, or template placeholder`,
-            };
-          }
-        }
-        if (nameLongSet && nameLongSet.has(flag) && !isSafeName(val)) {
-          return {
-            kind: "refuse",
-            code: "invalid-name",
-            reason: `option "${flag}" value "${val}" must start with a letter or digit`,
-          };
-        }
-        if (flag === "--config") {
-          if (val.startsWith("~") || val.includes("\0")) {
-            return {
-              kind: "refuse",
-              code: "unsafe-option-path",
-              reason: `option "${flag}" path "${val}" leaves the run's directories`,
-            };
-          }
-          configPaths.push(val);
-          pathOptions.push({ flag, value: val, scope: "repo" });
-        }
-        if ((cmd === "add" || cmd === "open") && flag === "--prompt") {
-          try {
-            validatePromptFrontmatter(val, { allowedAgents: allowedSet, filePath: "--prompt" });
-          } catch (err) {
-            if (err instanceof ParityRefusalError) {
-              return { kind: "refuse", code: err.code, reason: err.message };
-            }
-            throw err;
-          }
-        }
-        if ((cmd === "add" || cmd === "open") && flag === "--prompt-file") {
-          if (val.startsWith("~") || val.includes("\0")) {
-            return {
-              kind: "refuse",
-              code: "unsafe-option-path",
-              reason: `option "${flag}" path "${val}" leaves the run's directories`,
-            };
-          }
-          promptFiles.push(val);
-          pathOptions.push({ flag, value: val, scope: "run", kind: "prompt-file" });
-        }
-        if (cmd === "send" && flag === "--file") {
-          if (val.startsWith("~") || val.includes("\0")) {
-            return {
-              kind: "refuse",
-              code: "unsafe-option-path",
-              reason: `option "${flag}" path "${val}" leaves the run's directories`,
-            };
-          }
-          pathOptions.push({ flag, value: val, scope: "run" });
-        }
-        if (flag === "--layout") layoutNames.push(val);
+        const err = validateValueClass(opt.valueClass, val, { flag, allowedSet });
+        if (err) return err;
+        recordOptionSideEffects(opt, flag, val, out);
         seenLong.add(flag);
         continue;
       }
@@ -1630,57 +2001,45 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
       return {
         kind: "refuse",
         code: "disallowed-option",
-        reason: `option "${flag}" is not on the allow-list for "${cmd}"`,
+        reason: `option "${flag}" has unsupported arity "${opt.arity}"`,
       };
     }
 
     if (tok.startsWith("-") && tok.length >= 2) {
       for (let j = 1; j < tok.length; j += 1) {
         const ch = tok[j];
+        const shortFlag = `-${ch}`;
 
-        if ((cmd === "add" || cmd === "open") && ch === "S") {
-          return {
-            kind: "refuse",
-            code: "sandbox-refused",
-            reason: `${cmd} -S is unconditionally refused in parity runs`,
-          };
+        const refused = refusedShort.get(ch);
+        if (refused) {
+          return { kind: "refuse", code: refused.code, reason: refused.reason };
         }
-        if (cmd === "add" && ch === "A") {
-          if (programHooks.autoName !== true) {
-            return {
-              kind: "refuse",
-              code: "program-option-refused",
-              reason: "add -A is refused unless auto_name points at the test program",
-            };
-          }
-          seenShort.add(ch);
-          continue;
-        }
-        if ((cmd === "add" || cmd === "open") && ch === "e") {
-          if (programHooks.promptEditor !== true) {
-            return {
-              kind: "refuse",
-              code: "program-option-refused",
-              reason: `${cmd} -e is refused unless the editor points at the test program`,
-            };
-          }
-          seenShort.add(ch);
-          continue;
-        }
-        if ((cmd === "add" || cmd === "open") && ch === "C") {
+
+        const opt = shortMap.get(ch);
+        if (!opt) {
           return {
             kind: "refuse",
             code: "disallowed-option",
-            reason: `${cmd} -C is refused because it leaves a bare shell in panes`,
+            reason: `option "${shortFlag}" is not on the allow-list for "${cmd}"`,
           };
         }
 
-        if (spec.boolShort.has(ch)) {
+        if (opt.gate && programHooks[opt.gate] !== true) {
+          return {
+            kind: "refuse",
+            code: opt.refusalCode ?? "program-option-refused",
+            reason:
+              opt.refusalReason ?? `option "${shortFlag}" requires ${opt.gate} to point at the test program`,
+          };
+        }
+
+        if (opt.arity === "bool") {
           seenShort.add(ch);
+          seenLong.add(opt.long);
           continue;
         }
 
-        if (spec.valueShort.has(ch)) {
+        if (opt.arity === "value") {
           let val;
           if (j + 1 < tok.length) {
             const raw = tok.slice(j + 1);
@@ -1691,7 +2050,7 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
               return {
                 kind: "refuse",
                 code: "missing-option-value",
-                reason: `option "-${ch}" requires a value`,
+                reason: `option "${shortFlag}" requires a value`,
               };
             }
             i += 1;
@@ -1700,65 +2059,21 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
             return {
               kind: "refuse",
               code: "missing-option-value",
-              reason: `option "-${ch}" requires a non-empty value`,
+              reason: `option "${shortFlag}" requires a non-empty value`,
             };
           }
-          if ((cmd === "add" || cmd === "open") && ch === "a" && !allowedSet.has(val)) {
-            return {
-              kind: "refuse",
-              code: "disallowed-agent",
-              reason: `agent "${val}" is not in allowed stub agents`,
-            };
-          }
-          if ((cmd === "add" || cmd === "open") && ch === "l") {
-            if (!isSafeName(val)) {
-              return {
-                kind: "refuse",
-                code: "invalid-name",
-                reason: `option "-l" value "${val}" must start with a letter or digit`,
-              };
-            }
-            layoutNames.push(val);
-          }
-          if ((cmd === "add" || cmd === "open") && ch === "p") {
-            try {
-              validatePromptFrontmatter(val, { allowedAgents: allowedSet, filePath: "-p" });
-            } catch (err) {
-              if (err instanceof ParityRefusalError) {
-                return { kind: "refuse", code: err.code, reason: err.message };
-              }
-              throw err;
-            }
-          }
-          if ((cmd === "add" || cmd === "open") && ch === "P") {
-            if (val.startsWith("~") || val.includes("\0")) {
-              return {
-                kind: "refuse",
-                code: "unsafe-option-path",
-                reason: `option "-P" path "${val}" leaves the run's directories`,
-              };
-            }
-            promptFiles.push(val);
-            pathOptions.push({ flag: "-P", value: val, scope: "run", kind: "prompt-file" });
-          }
-          if (cmd === "send" && ch === "f") {
-            if (val.startsWith("~") || val.includes("\0")) {
-              return {
-                kind: "refuse",
-                code: "unsafe-option-path",
-                reason: `option "-f" path "${val}" leaves the run's directories`,
-              };
-            }
-            pathOptions.push({ flag: "-f", value: val, scope: "run" });
-          }
+          const err = validateValueClass(opt.valueClass, val, { flag: shortFlag, allowedSet });
+          if (err) return err;
+          recordOptionSideEffects(opt, shortFlag, val, out);
           seenShort.add(ch);
+          seenLong.add(opt.long);
           break;
         }
 
         return {
           kind: "refuse",
           code: "disallowed-option",
-          reason: `option "-${ch}" is not on the allow-list for "${cmd}"`,
+          reason: `option "${shortFlag}" has unsupported arity "${opt.arity}"`,
         };
       }
       continue;
@@ -1773,12 +2088,57 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
     configPaths,
     pathOptions,
     promptFiles,
+    sendFiles,
     layoutNames,
     seenLong,
     seenShort,
     sepIdx,
     afterSep: sepIdx === -1 ? [] : rest.slice(sepIdx + 1),
   };
+}
+
+function validatePositionals(cmd, positionals, schema, { allowedSet }) {
+  const specs = schema.positionals ?? [];
+  const lastSpec = specs.length > 0 ? specs[specs.length - 1] : null;
+  const isVariadic = Boolean(lastSpec?.variadic);
+
+  if (!isVariadic && positionals.length > specs.length) {
+    return {
+      kind: "refuse",
+      code: "unexpected-positional",
+      reason: `${cmd} accepts at most ${specs.length} positional argument(s), got ${positionals.length}`,
+    };
+  }
+
+  for (let i = 0; i < specs.length; i += 1) {
+    if (specs[i].required && positionals[i] === undefined) {
+      return {
+        kind: "refuse",
+        code:
+          specs[i].valueClass === "completion-shell"
+            ? "disallowed-completions-shell"
+            : "missing-positional",
+        reason: `${cmd} requires positional argument <${specs[i].name}>`,
+      };
+    }
+  }
+
+  for (let i = 0; i < positionals.length; i += 1) {
+    const posSpec = i < specs.length ? specs[i] : lastSpec;
+    if (!posSpec) {
+      return {
+        kind: "refuse",
+        code: "unexpected-positional",
+        reason: `${cmd} has no declared class for positional argument ${i}`,
+      };
+    }
+    const err = validateValueClass(posSpec.valueClass, positionals[i], {
+      flag: `${cmd} <${posSpec.name}>`,
+      allowedSet,
+    });
+    if (err) return err;
+  }
+  return null;
 }
 
 function validateRunCommandAfterSep(afterSep, { nodePath, stubPath } = {}) {
@@ -1826,6 +2186,17 @@ export function classifyInvocation(argv, opts = {}) {
     return { kind: "refuse", code: "invalid-argv", reason: "argv must be a non-empty string array" };
   }
 
+  for (let i = 0; i < argv.length; i += 1) {
+    try {
+      assertPrintableAscii(argv[i], `argv[${i}]`, { allowNewline: false });
+    } catch (err) {
+      if (err instanceof ParityRefusalError) {
+        return { kind: "refuse", code: err.code, reason: err.message };
+      }
+      throw err;
+    }
+  }
+
   const cmd = argv[0];
   if (!cmd || cmd.startsWith("-")) {
     return { kind: "refuse", code: "missing-command", reason: `expected a command, got "${cmd}"` };
@@ -1841,6 +2212,9 @@ export function classifyInvocation(argv, opts = {}) {
   const allowedSet = new Set(opts.allowedAgents ?? ALLOWED_STUB_AGENTS);
   const programHooks = opts.programHooks ?? {};
 
+  let schemaKey = cmd;
+  let schemaRest = rest;
+
   if (cmd === "config") {
     const sub = rest[0];
     if (!sub || sub.startsWith("-")) {
@@ -1850,81 +2224,56 @@ export function classifyInvocation(argv, opts = {}) {
         reason: `config requires an allow-listed subcommand (path, reference), got "${sub ?? ""}"`,
       };
     }
-    if (sub === "edit") {
-      if (programHooks.configEdit !== true) {
-        return {
-          kind: "refuse",
-          code: "program-option-refused",
-          reason: "config edit is refused unless EDITOR points at the test program",
-        };
-      }
-    } else if (sub !== "path" && sub !== "reference") {
+    schemaKey = `config ${sub}`;
+    schemaRest = rest.slice(1);
+    if (!Object.hasOwn(COMMAND_SCHEMAS, schemaKey)) {
       return {
         kind: "refuse",
         code: "disallowed-subcommand",
         reason: `config subcommand "${sub}" is not on the allow-list`,
       };
     }
-    const parsed = parseCommandOptions(`config ${sub}`, rest.slice(1), EMPTY_SPEC, {
-      allowedSet,
-      programHooks,
-    });
-    if (parsed.kind === "refuse") return parsed;
-    if (parsed.positionals.length > 0 || parsed.afterSep.length > 0) {
-      return {
-        kind: "refuse",
-        code: "disallowed-option",
-        reason: `config ${sub} does not accept extra arguments`,
-      };
-    }
-    return { kind: "both", configPaths: [], pathOptions: [], layoutNames: [] };
-  }
-
-  if (cmd === "remote") {
+  } else if (cmd === "remote") {
     if (rest.length === 0) {
-      return { kind: "both", configPaths: [], pathOptions: [], layoutNames: [] };
-    }
-    const sub = rest[0];
-    if (!Object.hasOwn(REMOTE_SUBCOMMAND_SPECS, sub)) {
-      return {
-        kind: "refuse",
-        code: "disallowed-remote-subcommand",
-        reason: `remote subcommand "remote ${sub}" is not on the allow-list`,
-      };
-    }
-    const parsed = parseCommandOptions(`remote ${sub}`, rest.slice(1), REMOTE_SUBCOMMAND_SPECS[sub], {
-      allowedSet,
-      programHooks,
-    });
-    if (parsed.kind === "refuse") return parsed;
-
-    for (const pos of [...parsed.positionals, ...parsed.afterSep]) {
-      if (pos !== "{host}" && !isSafeName(pos)) {
+      schemaKey = "remote";
+      schemaRest = [];
+    } else if (rest[0].startsWith("-")) {
+      schemaKey = "remote";
+      schemaRest = rest;
+    } else {
+      const sub = rest[0];
+      schemaKey = `remote ${sub}`;
+      schemaRest = rest.slice(1);
+      if (!Object.hasOwn(COMMAND_SCHEMAS, schemaKey)) {
         return {
           kind: "refuse",
-          code: "invalid-name",
-          reason: `remote ${sub} argument "${pos}" must start with a letter or digit`,
+          code: "disallowed-remote-subcommand",
+          reason: `remote subcommand "remote ${sub}" is not on the allow-list`,
         };
       }
     }
-
-    if (sub === "gc" && (parsed.seenLong.has("--force") || !parsed.seenLong.has("--dry-run"))) {
-      return {
-        kind: "lane-only",
-        reason: "remote gc without --dry-run must never run through workrex",
-        configPaths: [],
-        pathOptions: [],
-        layoutNames: [],
-      };
-    }
-    return { kind: "both", configPaths: [], pathOptions: [], layoutNames: [] };
   }
 
-  const spec = COMMAND_OPTION_SPECS[cmd] ?? EMPTY_SPEC;
-  const parsed = parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks });
+  const schema = COMMAND_SCHEMAS[schemaKey];
+  if (!schema) {
+    return {
+      kind: "refuse",
+      code: "non-carried-command",
+      reason: `command "${schemaKey}" has no declared schema`,
+    };
+  }
+  if (schema.gate && programHooks[schema.gate] !== true) {
+    return {
+      kind: "refuse",
+      code: schema.refusalCode ?? "program-option-refused",
+      reason: schema.refusalReason ?? `command "${schemaKey}" requires ${schema.gate}`,
+    };
+  }
+
+  const parsed = parseCommandOptions(schemaKey, schemaRest, schema, { allowedSet, programHooks });
   if (parsed.kind === "refuse") return parsed;
 
-  if (cmd === "add" && (parsed.seenLong.has("--auto-name") || parsed.seenShort.has("A"))) {
+  if (schemaKey === "add" && (parsed.seenLong.has("--auto-name") || parsed.seenShort.has("A"))) {
     const hasPromptInput =
       parsed.seenLong.has("--prompt") ||
       parsed.seenShort.has("p") ||
@@ -1940,59 +2289,9 @@ export function classifyInvocation(argv, opts = {}) {
     }
   }
 
-  if (cmd === "completions") {
-    const allPos = [...parsed.positionals, ...parsed.afterSep];
-    if (allPos.length !== 1 || !COMPLETION_SHELLS.has(allPos[0])) {
-      return {
-        kind: "refuse",
-        code: "disallowed-completions-shell",
-        reason: `completions requires a shell from ${[...COMPLETION_SHELLS].join(", ")}`,
-      };
-    }
-  }
-
-  if (cmd === "send") {
-    const target = parsed.positionals[0] ?? parsed.afterSep[0];
-    if (typeof target === "string") {
-      if (target.startsWith("block:")) {
-        return {
-          kind: "refuse",
-          code: "disallowed-block-target",
-          reason: `send refuses raw block target "${target}"`,
-        };
-      }
-      if (!isSafeName(target)) {
-        return {
-          kind: "refuse",
-          code: "invalid-name",
-          reason: `send target "${target}" must start with a letter or digit`,
-        };
-      }
-    }
-  }
-
-  if (cmd === "capture") {
-    for (const pos of [...parsed.positionals, ...parsed.afterSep]) {
-      if (pos.startsWith("block:")) {
-        return {
-          kind: "refuse",
-          code: "disallowed-block-target",
-          reason: `capture refuses raw block target "${pos}"`,
-        };
-      }
-    }
-  }
-
-  if (cmd === "run") {
-    for (const pos of parsed.positionals) {
-      if (pos.startsWith("block:")) {
-        return {
-          kind: "refuse",
-          code: "disallowed-block-target",
-          reason: `run refuses raw block target "${pos}"`,
-        };
-      }
-    }
+  if (schema.afterSep) {
+    const posErr = validatePositionals(schemaKey, parsed.positionals, schema, { allowedSet });
+    if (posErr) return posErr;
     if (parsed.sepIdx === -1) {
       return {
         kind: "refuse",
@@ -2002,32 +2301,34 @@ export function classifyInvocation(argv, opts = {}) {
     }
     const runRefusal = validateRunCommandAfterSep(parsed.afterSep, opts);
     if (runRefusal) return runRefusal;
+  } else {
+    const allPos = [...parsed.positionals, ...parsed.afterSep];
+    const posErr = validatePositionals(schemaKey, allPos, schema, { allowedSet });
+    if (posErr) return posErr;
   }
 
-  if (HANDLE_POSITIONAL_COMMANDS.has(cmd)) {
-    const targetPositionals =
-      cmd === "run" ? parsed.positionals : [...parsed.positionals, ...parsed.afterSep];
-    for (const pos of targetPositionals) {
-      if (pos !== "{host}" && !isSafeName(pos)) {
-        return {
-          kind: "refuse",
-          code: "invalid-name",
-          reason: `${cmd} argument "${pos}" must start with a letter or digit`,
-        };
-      }
-    }
+  if (schemaKey === "remote gc" && (parsed.seenLong.has("--force") || !parsed.seenLong.has("--dry-run"))) {
+    return {
+      kind: "lane-only",
+      reason: "remote gc without --dry-run must never run through workrex",
+      configPaths: [],
+      pathOptions: [],
+      promptFiles: [],
+      sendFiles: [],
+      layoutNames: [],
+    };
   }
 
-  if (cmd === "reap-agents") {
-    if (parsed.seenLong.has("--force") || parsed.seenShort.has("f")) {
-      return {
-        kind: "lane-only",
-        reason: "reap-agents --force must never run through workrex",
-        configPaths: [],
-        pathOptions: [],
-        layoutNames: [],
-      };
-    }
+  if (schemaKey === "reap-agents" && (parsed.seenLong.has("--force") || parsed.seenShort.has("f"))) {
+    return {
+      kind: "lane-only",
+      reason: "reap-agents --force must never run through workrex",
+      configPaths: [],
+      pathOptions: [],
+      promptFiles: [],
+      sendFiles: [],
+      layoutNames: [],
+    };
   }
 
   return {
@@ -2035,6 +2336,7 @@ export function classifyInvocation(argv, opts = {}) {
     configPaths: parsed.configPaths,
     pathOptions: parsed.pathOptions,
     promptFiles: parsed.promptFiles,
+    sendFiles: parsed.sendFiles,
     layoutNames: parsed.layoutNames,
   };
 }
@@ -2048,6 +2350,7 @@ export function validateSetupStep(step, opts = {}) {
   }
 
   const kind = step[0];
+  assertPrintableAscii(kind, "setup[0]", { allowNewline: false });
 
   if (kind === "{tool}") {
     const classification = classifyInvocation(step.slice(1), opts);
@@ -2067,12 +2370,18 @@ export function validateSetupStep(step, opts = {}) {
         `write setup step must be ["write", relPath, content], got ${step.length} items`,
       );
     }
+    assertPrintableAscii(step[1], "write path", { allowNewline: false });
+    assertPrintableAscii(step[2], `write content (${step[1]})`, { allowNewline: true });
     validateWrittenRelPath(step[1]);
     return { kind: "write" };
   }
 
+  for (let i = 1; i < step.length; i += 1) {
+    assertPrintableAscii(step[i], `setup ${kind}[${i}]`, { allowNewline: false });
+  }
+
   if (kind === "commit") {
-    if (step.length !== 2 || step[1].trim().length === 0) {
+    if (step.length !== 2 || step[1].length === 0 || /^ +$/.test(step[1])) {
       throw new ParityRefusalError(
         "invalid-setup-step",
         'commit setup step must be ["commit", nonEmptyMessage]',
@@ -2116,10 +2425,18 @@ export function validateCase(parityCase, opts = {}) {
   if (!parityCase || typeof parityCase !== "object" || Array.isArray(parityCase)) {
     throw new ParityRefusalError("invalid-case", "parity case must be an object");
   }
-  if (typeof parityCase.name !== "string" || parityCase.name.trim().length === 0) {
+  if (typeof parityCase.name !== "string" || parityCase.name.length === 0 || /^ +$/.test(parityCase.name)) {
     throw new ParityRefusalError("invalid-case", "parity case must have a non-empty name");
   }
-  if (typeof parityCase.command !== "string" || !CARRIED_COMMANDS.has(parityCase.command)) {
+  assertPrintableAscii(parityCase.name, "case.name", { allowNewline: false });
+  if (hasEdgeSpace(parityCase.name)) {
+    throw new ParityRefusalError("invalid-case", "parity case name must not have leading or trailing spaces");
+  }
+  if (typeof parityCase.command !== "string") {
+    throw new ParityRefusalError("non-carried-command", "case command must be a string");
+  }
+  assertPrintableAscii(parityCase.command, "case.command", { allowNewline: false });
+  if (!CARRIED_COMMANDS.has(parityCase.command)) {
     throw new ParityRefusalError(
       "non-carried-command",
       `case "${parityCase.name}" has unsupported command "${parityCase.command}"`,
@@ -2147,14 +2464,45 @@ export function validateCase(parityCase, opts = {}) {
       `case "${parityCase.name}" compare must be a non-empty subset of ${COMPARE_FIELDS.join(", ")}`,
     );
   }
-  if (
-    parityCase.expectedDifference !== undefined &&
-    (typeof parityCase.expectedDifference !== "string" || parityCase.expectedDifference.trim().length === 0)
-  ) {
-    throw new ParityRefusalError(
-      "invalid-case",
-      `case "${parityCase.name}" expectedDifference must be a non-empty string when set`,
-    );
+  if (parityCase.expectedDifference !== undefined) {
+    if (
+      typeof parityCase.expectedDifference !== "string" ||
+      parityCase.expectedDifference.length === 0 ||
+      /^ +$/.test(parityCase.expectedDifference)
+    ) {
+      throw new ParityRefusalError(
+        "invalid-case",
+        `case "${parityCase.name}" expectedDifference must be a non-empty string when set`,
+      );
+    }
+    assertPrintableAscii(parityCase.expectedDifference, "case.expectedDifference", {
+      allowNewline: false,
+    });
+  }
+
+  for (let i = 0; i < parityCase.argv.length; i += 1) {
+    if (typeof parityCase.argv[i] !== "string") {
+      throw new ParityRefusalError("invalid-argv", "argv must be a non-empty string array");
+    }
+    assertPrintableAscii(parityCase.argv[i], `case "${parityCase.name}" argv[${i}]`, {
+      allowNewline: false,
+    });
+  }
+
+  for (let s = 0; s < parityCase.setup.length; s += 1) {
+    const step = parityCase.setup[s];
+    if (!Array.isArray(step) || step.length === 0 || !step.every((x) => typeof x === "string")) {
+      throw new ParityRefusalError(
+        "invalid-setup-step",
+        "each setup step must be a non-empty array of strings",
+      );
+    }
+    for (let j = 0; j < step.length; j += 1) {
+      const allowNl = step[0] === "write" && j === 2;
+      assertPrintableAscii(step[j], `case "${parityCase.name}" setup[${s}][${j}]`, {
+        allowNewline: allowNl,
+      });
+    }
   }
 
   let mode = "both";
@@ -2180,12 +2528,24 @@ export function validateCase(parityCase, opts = {}) {
     }
   };
 
+  const checkWrittenSendFiles = (sendFiles) => {
+    for (const sf of sendFiles ?? []) {
+      if (typeof sf !== "string" || sf.length === 0) continue;
+      const normSf = posix.normalize(sf.replace(/\\/g, "/"));
+      if (writtenFiles.has(normSf)) {
+        const rawContent = writtenFiles.get(normSf);
+        assertSafeSendContent(rawContent, sf, { allowNewline: true });
+      }
+    }
+  };
+
   for (const step of parityCase.setup) {
     const stepClass = validateSetupStep(step, opts);
     if (stepClass.kind === "write") {
       writtenFiles.set(posix.normalize(step[1].replace(/\\/g, "/")), step[2]);
     } else if (step[0] === "{tool}") {
       checkWrittenPromptFiles(stepClass.promptFiles);
+      checkWrittenSendFiles(stepClass.sendFiles);
     }
     if (stepClass.kind === "lane-only") {
       mode = "lane-only";
@@ -2201,6 +2561,7 @@ export function validateCase(parityCase, opts = {}) {
     );
   }
   checkWrittenPromptFiles(argvClass.promptFiles);
+  checkWrittenSendFiles(argvClass.sendFiles);
   if (argvClass.kind === "lane-only") {
     mode = "lane-only";
     laneOnlyReason = laneOnlyReason ?? argvClass.reason;
@@ -2213,8 +2574,11 @@ export function validateCase(parityCase, opts = {}) {
 }
 
 function isRelativeSafePath(value) {
-  if (typeof value !== "string" || value.trim().length === 0) return false;
-  if (value.includes("\0")) return false;
+  if (typeof value !== "string" || value.length === 0 || hasEdgeSpace(value)) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const b = value.charCodeAt(i);
+    if (b < 0x20 || b > 0x7e) return false;
+  }
   if (isAbsolute(value)) return false;
   if (value.startsWith("/") || value.startsWith("\\") || value.startsWith("~")) return false;
   if (/^[A-Za-z]:/.test(value)) return false;
@@ -2224,6 +2588,25 @@ function isRelativeSafePath(value) {
 
 function isPlainObject(val) {
   return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function assertConfigStringsAscii(value, label) {
+  if (typeof value === "string") {
+    assertPrintableAscii(value, label, { allowNewline: false });
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertConfigStringsAscii(value[i], `${label}[${i}]`);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      assertPrintableAscii(k, `${label}.${k}`, { allowNewline: false });
+      assertConfigStringsAscii(v, `${label}.${k}`);
+    }
+  }
 }
 
 function shellQuoteIfNeeded(value) {
@@ -2236,19 +2619,13 @@ function shellQuoteIfNeeded(value) {
 }
 
 function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label }) {
-  if (typeof rawCmd !== "string" || rawCmd.trim().length === 0) {
+  if (typeof rawCmd !== "string" || rawCmd.length === 0 || hasEdgeSpace(rawCmd)) {
     throw new ParityRefusalError(
       "disallowed-project-command",
-      `${filePath}: ${label} must be a non-empty command invoking the parity test program`,
+      `${filePath}: ${label} must be a non-empty command invoking the parity test program with no leading or trailing spaces`,
     );
   }
-  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(rawCmd)) {
-    throw new ParityRefusalError(
-      "disallowed-project-command",
-      `${filePath}: ${label} command must be a single line with no control characters`,
-    );
-  }
-  const trimmed = rawCmd.trim();
+  assertPrintableAscii(rawCmd, `${filePath}: ${label}`, { allowNewline: false });
   const prefixes = [];
   if (nodePath && stubPath) {
     prefixes.push(`${nodePath} ${stubPath}`);
@@ -2266,12 +2643,12 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
 
   let matchedRest = null;
   for (const pref of prefixes) {
-    if (trimmed === pref) {
+    if (rawCmd === pref) {
       matchedRest = "";
       break;
     }
-    if (trimmed.startsWith(pref) && (trimmed[pref.length] === " " || trimmed[pref.length] === "\t")) {
-      matchedRest = trimmed.slice(pref.length).trim();
+    if (rawCmd.startsWith(pref) && rawCmd[pref.length] === " ") {
+      matchedRest = rawCmd.slice(pref.length + 1);
       break;
     }
   }
@@ -2285,14 +2662,20 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
 
   if (matchedRest.length === 0) return;
 
-  if (SHELL_METACHAR_RE.test(matchedRest)) {
+  if (hasEdgeSpace(matchedRest) || SHELL_METACHAR_RE.test(matchedRest)) {
     throw new ParityRefusalError(
       "disallowed-project-command",
-      `${filePath}: ${label} command contains shell metacharacters`,
+      `${filePath}: ${label} command contains disallowed spacing or shell metacharacters`,
     );
   }
 
-  const args = matchedRest.split(/\s+/).filter(Boolean);
+  const args = matchedRest.split(" ");
+  if (args.some((a) => a.length === 0)) {
+    throw new ParityRefusalError(
+      "disallowed-project-command",
+      `${filePath}: ${label} command contains repeated spaces`,
+    );
+  }
   const check = validateTestProgramArgs(args, { forShellString: true });
   if (!check.ok) {
     throw new ParityRefusalError(
@@ -2325,17 +2708,16 @@ function validatePaneObject(pane, { allowedSet, nodePath, stubPath, filePath, la
       );
     }
   }
-  if (typeof pane.command !== "string" || pane.command.trim().length === 0) {
+  if (typeof pane.command !== "string" || pane.command.length === 0 || hasEdgeSpace(pane.command)) {
     throw new ParityRefusalError(
       "disallowed-project-command",
-      `${filePath}: ${label} must specify a non-empty command (bare shell panes are refused)`,
+      `${filePath}: ${label} must specify a non-empty exact command (bare shell panes are refused)`,
     );
   }
 
-  const trimmed = pane.command.trim();
-  if (trimmed === "<agent>") return;
+  if (pane.command === "<agent>") return;
 
-  const agentMatch = trimmed.match(/^<agent:([A-Za-z0-9._-]+)>$/);
+  const agentMatch = pane.command.match(/^<agent:([A-Za-z0-9._-]+)>$/);
   if (agentMatch) {
     if (!allowedSet.has(agentMatch[1])) {
       throw new ParityRefusalError(
@@ -2346,7 +2728,7 @@ function validatePaneObject(pane, { allowedSet, nodePath, stubPath, filePath, la
     return;
   }
 
-  validateStubCommandString(trimmed, { nodePath, stubPath, filePath, label });
+  validateStubCommandString(pane.command, { nodePath, stubPath, filePath, label });
 }
 
 function validatePanesArray(panes, ctx) {
@@ -2409,7 +2791,7 @@ function validateHookList(val, { nodePath, stubPath, filePath, keyName }) {
         `${filePath}: "${keyName}[${i}]" must be a string`,
       );
     }
-    if (val[i].trim() === "<global>") continue;
+    if (val[i] === "<global>") continue;
     validateStubCommandString(val[i], {
       nodePath,
       stubPath,
@@ -2446,6 +2828,8 @@ export function validateProjectConfigObject(
     );
   }
 
+  assertConfigStringsAscii(parsed, filePath);
+
   const allowedSet = new Set(allowedAgents);
 
   for (const key of Object.keys(parsed)) {
@@ -2475,14 +2859,18 @@ export function validateProjectConfigObject(
   }
 
   if (parsed.worktree_dir !== undefined && parsed.worktree_dir !== null) {
-    if (typeof parsed.worktree_dir !== "string" || parsed.worktree_dir.trim().length === 0) {
+    if (
+      typeof parsed.worktree_dir !== "string" ||
+      parsed.worktree_dir.length === 0 ||
+      hasEdgeSpace(parsed.worktree_dir)
+    ) {
       throw new ParityRefusalError(
         "unsafe-project-path",
         `${filePath}: worktree_dir must be a non-empty string`,
       );
     }
     const wtVal = parsed.worktree_dir;
-    if (wtVal.includes("\0") || wtVal.startsWith("~")) {
+    if (wtVal.startsWith("~")) {
       throw new ParityRefusalError(
         "unsafe-project-path",
         `${filePath}: worktree_dir "${wtVal}" leaves the run's directories`,
@@ -2616,7 +3004,7 @@ export function validateProjectConfigObject(
     const val = parsed[staleKey];
     if (val !== undefined && val !== null) {
       const validNumber = typeof val === "number" && Number.isFinite(val) && val >= 0;
-      const validDuration = typeof val === "string" && /^\d+[smhd]?$/.test(val.trim());
+      const validDuration = typeof val === "string" && /^\d+[smhd]?$/.test(val);
       if (!validNumber && !validDuration) {
         throw new ParityRefusalError(
           "invalid-project-config",
@@ -2753,14 +3141,35 @@ export function validateAgentConfigs(agents, { stubPath, nodePath }) {
         `agent "${name}" has unsupported or unisolatable type "${entry.type ?? ""}"`,
       );
     }
-    if (entry.command !== nodePath || !Array.isArray(entry.args) || entry.args[0] !== stubPath) {
+    const dirEnvKey = AGENT_DIR_ENV[entry.type];
+    const hasEntryEnv = entry.env && Object.keys(entry.env).length > 0;
+    if (hasEntryEnv) {
       throw new ParityRefusalError(
         "non-stub-agent",
-        `agent "${name}" must invoke only the parity stub via ${nodePath} ${stubPath}`,
+        `agent "${name}" must pass ${dirEnvKey} via "exec env ..." args (non-empty entry.env causes Workrex to emit "env ... exec")`,
       );
     }
-    const dirEnvKey = AGENT_DIR_ENV[entry.type];
-    const dirVal = entry.env?.[dirEnvKey];
+    if (
+      entry.command !== "exec" ||
+      !Array.isArray(entry.args) ||
+      entry.args[0] !== "env" ||
+      typeof entry.args[1] !== "string" ||
+      entry.args[2] !== nodePath ||
+      entry.args[3] !== stubPath
+    ) {
+      throw new ParityRefusalError(
+        "non-stub-agent",
+        `agent "${name}" must exec the parity stub via exec env ${dirEnvKey}=<relDir> ${nodePath} ${stubPath}`,
+      );
+    }
+    const prefix = `${dirEnvKey}=`;
+    if (!entry.args[1].startsWith(prefix)) {
+      throw new ParityRefusalError(
+        "unsafe-agent-dir",
+        `agent "${name}" must set ${dirEnvKey} in exec env args`,
+      );
+    }
+    const dirVal = entry.args[1].slice(prefix.length);
     if (!isRelativeSafePath(dirVal)) {
       throw new ParityRefusalError(
         "unsafe-agent-dir",

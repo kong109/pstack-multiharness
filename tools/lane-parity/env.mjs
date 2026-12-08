@@ -21,6 +21,7 @@ import { basename, delimiter as PATH_DELIMITER, dirname, isAbsolute, join, resol
 import {
   ALLOWED_STUB_AGENTS,
   ParityRefusalError,
+  assertPrintableAsciiBuffer,
   classifyInvocation,
   validateAgentConfigs,
   validatePromptFrontmatter,
@@ -51,6 +52,7 @@ export const TOOL_ENV_ALLOWLIST = new Set([
   "XDG_CACHE_HOME",
   "CLAUDE_CONFIG_DIR",
   "CODEX_HOME",
+  "GROK_HOME",
   "PI_CODING_AGENT_DIR",
 ]);
 
@@ -61,6 +63,7 @@ export const REX_SERVER_ENV_ALLOWLIST = new Set([
   "XDG_CACHE_HOME",
   "CLAUDE_CONFIG_DIR",
   "CODEX_HOME",
+  "GROK_HOME",
   "PI_CODING_AGENT_DIR",
   "TMPDIR",
   "REX_SERVER",
@@ -79,6 +82,7 @@ const OWNED_ENV_DIRS = [
   "XDG_CACHE_HOME",
   "CLAUDE_CONFIG_DIR",
   "CODEX_HOME",
+  "GROK_HOME",
   "PI_CODING_AGENT_DIR",
   "TMPDIR",
 ];
@@ -394,9 +398,12 @@ function serializeYamlConfig({ worktreeDir, agents }) {
     for (const arg of entry.args) {
       lines.push(`      - ${JSON.stringify(arg)}`);
     }
-    lines.push("    env:");
-    for (const [k, v] of Object.entries(entry.env)) {
-      lines.push(`      ${k}: ${JSON.stringify(v)}`);
+    const envEntries = Object.entries(entry.env ?? {});
+    if (envEntries.length > 0) {
+      lines.push("    env:");
+      for (const [k, v] of envEntries) {
+        lines.push(`      ${k}: ${JSON.stringify(v)}`);
+      }
     }
   }
   return `${lines.join("\n")}\n`;
@@ -533,33 +540,41 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
   const agents = {
     claude: {
       type: "claude",
-      command: nodePath,
-      args: [stubPath, "--agent", "claude"],
-      env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+      command: "exec",
+      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", nodePath, stubPath, "--agent", "claude"],
+      env: {},
     },
     codex: {
       type: "codex",
-      command: nodePath,
-      args: [stubPath, "--agent", "codex"],
-      env: { CODEX_HOME: ".lane-parity-agent/codex" },
+      command: "exec",
+      args: [
+        "env",
+        "CODEX_HOME=.lane-parity-agent/codex",
+        nodePath,
+        stubPath,
+        "--agent",
+        "codex",
+        "--no-daemon",
+      ],
+      env: {},
     },
     grok: {
       type: "grok",
-      command: nodePath,
-      args: [stubPath, "--agent", "grok"],
-      env: { GROK_HOME: ".lane-parity-agent/grok" },
+      command: "exec",
+      args: ["env", "GROK_HOME=.lane-parity-agent/grok", nodePath, stubPath, "--agent", "grok"],
+      env: {},
     },
     muse: {
       type: "muse",
-      command: nodePath,
-      args: [stubPath, "--agent", "muse"],
-      env: { XDG_CONFIG_HOME: ".lane-parity-agent/muse" },
+      command: "exec",
+      args: ["env", "XDG_CONFIG_HOME=.lane-parity-agent/muse", nodePath, stubPath, "--agent", "muse"],
+      env: {},
     },
     stub: {
       type: "claude",
-      command: nodePath,
-      args: [stubPath, "--agent", "stub"],
-      env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/stub" },
+      command: "exec",
+      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/stub", nodePath, stubPath, "--agent", "stub"],
+      env: {},
     },
   };
 
@@ -582,7 +597,7 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
 }
 
 export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
-  const required = ["home", "config", "state", "cache", "claude", "codex", "pi", "tmp"];
+  const required = ["home", "config", "state", "cache", "claude", "codex", "grok", "pi", "tmp"];
   for (const key of required) {
     if (!serverDirs || typeof serverDirs[key] !== "string" || !isAbsolute(serverDirs[key])) {
       throw new ParityRefusalError(
@@ -613,6 +628,7 @@ export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
     XDG_CACHE_HOME: serverDirs.cache,
     CLAUDE_CONFIG_DIR: serverDirs.claude,
     CODEX_HOME: serverDirs.codex,
+    GROK_HOME: serverDirs.grok,
     PI_CODING_AGENT_DIR: serverDirs.pi,
     TMPDIR: serverDirs.tmp,
     REX_SERVER: rexServer,
@@ -719,6 +735,7 @@ export function buildToolEnv({
   env.XDG_CACHE_HOME = runDirs.cache;
   env.CLAUDE_CONFIG_DIR = runDirs.claude;
   env.CODEX_HOME = runDirs.codex;
+  env.GROK_HOME = runDirs.grok;
   env.PI_CODING_AGENT_DIR = runDirs.pi;
   env.TMPDIR = runDirs.tmp;
   env.GIT_CONFIG_NOSYSTEM = "1";
@@ -940,7 +957,14 @@ export function assertLaunchGuard({
 
   for (const pathOpt of classification.pathOptions ?? []) {
     const rawVal = pathOpt.value;
-    if (typeof rawVal !== "string" || rawVal.trim().length === 0 || rawVal.startsWith("~") || rawVal.includes("\0")) {
+    if (
+      typeof rawVal !== "string" ||
+      rawVal.length === 0 ||
+      rawVal[0] === " " ||
+      rawVal[rawVal.length - 1] === " " ||
+      rawVal.startsWith("~") ||
+      rawVal.includes("\0")
+    ) {
       throw new ParityRefusalError(
         "unsafe-option-path",
         `option "${pathOpt.flag}" path "${rawVal ?? ""}" leaves the run's directories`,
@@ -962,7 +986,7 @@ export function assertLaunchGuard({
         `option "${pathOpt.flag}" path "${rawVal}" resolves outside allowed run directory`,
       );
     }
-    if (pathOpt.kind === "prompt-file") {
+    if (pathOpt.kind === "prompt-file" || pathOpt.kind === "send-file") {
       let isRegularFile = false;
       try {
         isRegularFile = statSync(realTarget).isFile();
@@ -970,11 +994,14 @@ export function assertLaunchGuard({
         isRegularFile = false;
       }
       if (isRegularFile) {
-        const promptContent = readFileSync(realTarget, "utf8");
-        validatePromptFrontmatter(promptContent, {
-          allowedAgents: runCtx.allowedAgents ?? ALLOWED_STUB_AGENTS,
-          filePath: rawVal,
-        });
+        const rawBuf = readFileSync(realTarget);
+        assertPrintableAsciiBuffer(rawBuf, rawVal, { allowNewline: true });
+        if (pathOpt.kind === "prompt-file") {
+          validatePromptFrontmatter(rawBuf.toString("utf8"), {
+            allowedAgents: runCtx.allowedAgents ?? ALLOWED_STUB_AGENTS,
+            filePath: rawVal,
+          });
+        }
       }
     }
   }

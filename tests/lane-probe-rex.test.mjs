@@ -3636,3 +3636,395 @@ describe("Round 2 fix-forward regressions for PR #113", () => {
     expect(closeOp.data.window).toBe(false);
   });
 });
+
+describe("Round 3 structural scrubbing, probe-token, and open-measurement regressions", () => {
+  test("structurally scrubs unlearned home names across varied second words, quotes, path forms, subpaths, and later bare account mentions", async () => {
+    const cases = [
+      {
+        name: "quoted-drive-may",
+        stderr: 'cannot open "C:\\Users\\Jane May": denied (owner Jane May)',
+        forbidden: ["Jane", "May"],
+        expectedSubstr: '"<home>": denied',
+      },
+      {
+        name: "unquoted-fwd-may-sub",
+        stderr: "C:/Users/Jane May/AppData failed for Jane",
+        forbidden: ["Jane", "May"],
+        expectedSubstr: "<home>/AppData",
+      },
+      {
+        name: "quoted-msys-may-sub",
+        stderr: '"/c/Users/Jane May/AppData" owned by Jane',
+        forbidden: ["Jane", "May"],
+        expectedSubstr: '"<home>/AppData"',
+      },
+      {
+        name: "unquoted-wsl-will-sub",
+        stderr: "/mnt/c/Users/John Will/AppData denied for John",
+        forbidden: ["John", "Will"],
+        expectedSubstr: "<home>/AppData",
+      },
+      {
+        name: "unquoted-drive-an-sub",
+        stderr: "C:\\Users\\Lin An\\AppData\\rex failed for Lin",
+        forbidden: ["Lin", "An"],
+        expectedSubstr: "<home>\\AppData\\rex",
+      },
+      {
+        name: "unquoted-msys-to-nosub",
+        stderr: "cd /c/Users/Min To: permission denied for Min",
+        forbidden: ["Min", "To"],
+        expectedSubstr: "cd <home>: permission denied for <user>",
+      },
+      {
+        name: "unquoted-wsl-read-sub",
+        stderr: "stat /mnt/c/Users/Sam Read/Documents: denied for Sam",
+        forbidden: ["Sam", "Read"],
+        expectedSubstr: "stat <home>/Documents: denied for <user>",
+      },
+      {
+        name: "unquoted-posix-bare-later",
+        stderr: "warning: /home/jdoe isn't owned by jdoe",
+        forbidden: ["jdoe"],
+        expectedSubstr: "warning: <home>",
+      },
+      {
+        name: "unquoted-win-clause-bare-later",
+        stderr: "C:\\Users\\FixtureUser requires elevation; owner=FixtureUser",
+        forbidden: ["FixtureUser"],
+        expectedSubstr: "<home>; owner=<user>",
+      },
+      {
+        name: "unquoted-win-paren-bare-later",
+        stderr: "C:\\Users\\alice returned exit code 1 (owner alice)",
+        forbidden: ["alice"],
+        expectedSubstr: "<home> (owner <user>)",
+      },
+      {
+        name: "unquoted-mac-multi-clause-bare-later",
+        stderr: "HOME=/Users/bob rex whoami; stat /Users/bob ENOENT (owner bob)",
+        forbidden: ["bob"],
+        expectedSubstr: "(owner <user>)",
+      },
+      {
+        name: "quoted-posix-will-nosub",
+        stderr: 'cannot open "/Users/Pat Will" for Pat Will',
+        forbidden: ["Pat", "Will"],
+        expectedSubstr: 'cannot open "<home>" for <user>',
+      },
+    ];
+
+    const cfg = parseLaneConfig(
+      "hosts:\n" +
+        cases.map((c) => `  ${c.name}: { os: windows, projects: D:/work, rex: ${c.name} }`).join("\n") +
+        "\n",
+    );
+    const hosts = {
+      local: {
+        rexVersion: "1.0.1",
+        apiRevision: 31,
+        instanceId: "inst-ctrl",
+        account: "localuser",
+        homeDir: "/Users/localuser",
+      },
+    };
+    for (const c of cases) {
+      hosts[c.name] = { unreachable: true, unreachableStderr: c.stderr };
+    }
+    const fake = createFakeRexCluster({ hosts });
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "r3hm01",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i];
+      const detail = report.hosts[i + 1].operations.available.detail;
+      expect(detail).toContain(c.expectedSubstr);
+      for (const word of c.forbidden) {
+        expect(detail.toLowerCase()).not.toContain(word.toLowerCase());
+      }
+    }
+  });
+
+  test("scrubs host and account names attached to probe-shaped strings and probe-shaped host keys", async () => {
+    const cfg = parseLaneConfig(
+      [
+        "hosts:",
+        "  box-secret: { os: linux, projects: /srv/work, rex: box-secret }",
+        "  probe-107-r3tok1: { os: linux, projects: /srv/work, rex: probe-107-r3tok1 }",
+      ].join("\n"),
+    );
+    const fake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+        "box-secret": { unreachable: true, unreachableStderr: "unreachable" },
+        "probe-107-r3tok1": {
+          unreachable: true,
+          unreachableStderr: "could not resolve host probe-107-r3tok1",
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        const res = await next();
+        if (rest[0] === "block" && rest[1] === "call" && rest[6] === "com.superlogical.terminal.title") {
+          return {
+            ...res,
+            stdout: JSON.stringify({ title: "probe-53-title-box-secret_localuser" }),
+          };
+        }
+        return res;
+      },
+    });
+
+    const report = await runProbe({
+      config: cfg,
+      runner: fake.runner,
+      issueNumber: 107,
+      runId: "r3tok1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+
+    expect(report.hosts[0].operations.status.data.title.observed).toBe("probe-53-title-<host>_<user>");
+    expect(report.hosts[2].operations.available.detail).toBe("could not resolve host <host>");
+    const serialized = JSON.stringify(report) + "\n" + formatMarkdownReport(report);
+    expect(serialized).not.toContain("box-secret");
+    expect(serialized).not.toContain("probe-107-r3tok1");
+  });
+
+  test("open fails second session variant after lost first-create read and rejects incomplete caller whoami location", async () => {
+    for (const mode of ["whoami", "inspect", "location-fields"]) {
+      let variant = 0;
+      let timedOut = false;
+      const fake = createFakeRexCluster({
+        hosts: {
+          local: {
+            rexVersion: "1.0.1",
+            apiRevision: 31,
+            instanceId: "inst-ctrl",
+            account: "localuser",
+            homeDir: "/Users/localuser",
+            preExistingSession: {
+              sessionId: "sess-caller",
+              label: "caller-sess",
+              windowId: "win-a",
+              windowLabel: "tab-a",
+              blockId: "blk-a",
+            },
+            callerLocation: {
+              session_id: "sess-caller",
+              window_id: "win-a",
+              block_id: "blk-a",
+            },
+          },
+        },
+        onRun: async ({ rest, srv, next }) => {
+          if (rest[0] === "new" && rest[1]?.endsWith("-sess-1")) {
+            variant = 1;
+            srv.spec.callerLocation = { session_id: "sess-caller", window_id: "win-b", block_id: "blk-b" };
+          }
+          if (rest[0] === "api" && rest[2] === "session.create") {
+            variant = 2;
+            srv.spec.callerLocation = { session_id: "sess-caller", window_id: "win-a", block_id: "blk-a" };
+          }
+          if (
+            variant === 1 &&
+            !timedOut &&
+            ((mode === "whoami" && rest[0] === "whoami") ||
+              (mode === "inspect" && rest[0] === "session" && rest[1] === "inspect"))
+          ) {
+            timedOut = true;
+            return { code: 124, stdout: "", stderr: "timed out", durationMs: 1, timedOut: true };
+          }
+          const res = await next();
+          if (mode === "location-fields" && rest[0] === "whoami") {
+            const body = JSON.parse(res.stdout);
+            body.location = { session_id: "sess-caller" };
+            return { ...res, stdout: JSON.stringify(body) };
+          }
+          return res;
+        },
+      });
+
+      const report = await runProbe({
+        config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+        runner: fake.runner,
+        issueNumber: 107,
+        runId: `r3op${mode.slice(0, 2)}`,
+        platform: "darwin",
+        localHome: "/Users/localuser",
+        localUser: "localuser",
+        env: {},
+        timings: FAST_TIMINGS,
+      });
+
+      const openOp = report.hosts[0].operations.open;
+      expect(openOp.ok).toBe(false);
+      expect(openOp.data.sessionOnePaneCreated).toBe(false);
+      expect(openOp.data.sessionTwoPanesCreated).toBe(false);
+      expect(openOp.data.callerLocationChecked).toBe(false);
+    }
+  });
+
+  test("sweep retries NOT_FOUND transport error, open handles layout-only and null block_ids, and find rejects initial_windows fallback", async () => {
+    let orphanId = null;
+    let kills = 0;
+    const sweepFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+        },
+      },
+      onRun: async ({ rest, next }) => {
+        if (rest[0] === "new" && rest[1]?.endsWith("-sess-1")) {
+          orphanId = JSON.parse((await next()).stdout).session_id;
+          return { code: 124, stdout: "", stderr: "timed out", durationMs: 1, timedOut: true };
+        }
+        if (rest[0] === "kill" && orphanId && rest[1] === orphanId && ++kills === 1) {
+          return { code: 1, stdout: "", stderr: "NOT_FOUND: transport endpoint unavailable", durationMs: 1, timedOut: false };
+        }
+        return next();
+      },
+    });
+    const sweepReport = await runProbe({
+      config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+      runner: sweepFake.runner,
+      issueNumber: 107,
+      runId: "r3swp1",
+      platform: "darwin",
+      localHome: "/Users/localuser",
+      localUser: "localuser",
+      env: {},
+      timings: FAST_TIMINGS,
+    });
+    expect(kills).toBe(2);
+    expect(sweepReport.hosts[0].cleanup.verified).toBe(true);
+    expect(sweepFake.servers.get("local").sessions.size).toBe(0);
+
+    for (const [form, expectedOnePane] of [
+      ["layout-only", true],
+      ["null-id", false],
+    ]) {
+      const paneFake = createFakeRexCluster({
+        hosts: {
+          local: {
+            rexVersion: "1.0.1",
+            apiRevision: 31,
+            instanceId: "inst-ctrl",
+            account: "localuser",
+            homeDir: "/Users/localuser",
+          },
+        },
+        onRun: async ({ rest, srv, next }) => {
+          const res = await next();
+          if (rest[0] === "window" && rest[1] === "new" && rest[4]?.endsWith("-win-1")) {
+            const body = JSON.parse(res.stdout);
+            if (form === "layout-only") {
+              delete body.block_ids;
+              body.layers = [{ layer_id: "layer-only", kind: "tiled" }];
+            } else {
+              const win = srv.windows.get(body.window_id);
+              srv.blocks.delete(win.blockIds.pop());
+              body.block_ids = [null];
+            }
+            return { ...res, stdout: JSON.stringify(body) };
+          }
+          return res;
+        },
+      });
+      const paneOpen = (
+        await runProbe({
+          config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+          runner: paneFake.runner,
+          issueNumber: 107,
+          runId: `r3p${form.slice(0, 3)}`,
+          platform: "darwin",
+          localHome: "/Users/localuser",
+          localUser: "localuser",
+          env: {},
+          timings: FAST_TIMINGS,
+        })
+      ).hosts[0].operations.open;
+      expect(paneOpen.data.windowOnePaneFocus).toBe(expectedOnePane);
+    }
+
+    let lookupFailed = false;
+    let staleWin = null;
+    const findFake = createFakeRexCluster({
+      hosts: {
+        local: {
+          rexVersion: "1.0.1",
+          apiRevision: 31,
+          instanceId: "inst-ctrl",
+          account: "localuser",
+          homeDir: "/Users/localuser",
+          preExistingSession: {
+            sessionId: "sess-pre",
+            label: "existing-sess",
+            windowId: "win-pre",
+            windowLabel: "unique-pre-tab",
+            blockId: "blk-pre",
+          },
+        },
+      },
+      onRun: async ({ rest, srv, next }) => {
+        if (rest[0] === "api" && rest[2] === "target.resolve") {
+          const query = JSON.parse(rest[3]);
+          if (query.scope?.session === "sess-pre" && query.kinds[0] === "window") {
+            srv.windows.delete("win-pre");
+            srv.sessions.get("sess-pre").windowIds = [];
+            lookupFailed = true;
+            return { code: 1, stdout: "", stderr: "window not found", durationMs: 1, timedOut: false };
+          }
+        }
+        const res = await next();
+        if (rest[0] === "session" && rest[1] === "inspect" && rest[2] === "sess-pre") {
+          const body = JSON.parse(res.stdout);
+          if (!lookupFailed) {
+            staleWin = body.windows[0];
+          } else {
+            delete body.windows;
+            body.initial_windows = [staleWin];
+            return { ...res, stdout: JSON.stringify(body) };
+          }
+        }
+        return res;
+      },
+    });
+    const findOp = (
+      await runProbe({
+        config: { hosts: {}, parity: { repo: null }, github: { author: null, reviewer: null } },
+        runner: findFake.runner,
+        issueNumber: 107,
+        runId: "r3fnd1",
+        platform: "darwin",
+        localHome: "/Users/localuser",
+        localUser: "localuser",
+        env: {},
+        timings: FAST_TIMINGS,
+      })
+    ).hosts[0].operations.find;
+    expect(findOp.ok).toBe(false);
+    expect(findOp.data.preExistingWindowOk).toBe(false);
+  });
+});

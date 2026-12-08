@@ -23,8 +23,17 @@ const TMUX_TO_HERDR_KEYS = Object.freeze({
   Up: "up",
   BSpace: "backspace",
   "C-c": "ctrl+c",
+  "C-d": "ctrl+d",
   Enter: "enter",
 });
+
+function quotePosixSingle(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+function quotePwshSingle(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
 
 const EPOCH_KEY_CANDIDATES = Object.freeze([
   "boot_id",
@@ -136,13 +145,16 @@ const SHELL_DIALECTS = Object.freeze({
       return `printf '%s%s\\n' 'P55RDY_' '${tok}'`;
     },
     exec(tok, argValue) {
-      return `sh -c 'printf "%s%s\\n" "P55S_" "$1"; printf "ARG=%s ENV=%s\\n" "$2" "$PROBE_55_VAR"; exit 42' _ '${tok}' '${argValue}'; rc=$?; printf '%s%s:%d\\n' 'P55E_' '${tok}' "$rc"`;
+      return `sh -c 'printf "%s%s\\n" "P55S_" "$1"; printf "ARG=%s ENV=%s\\n" "$2" "$PROBE_55_VAR"; exit 42' _ ${quotePosixSingle(tok)} ${quotePosixSingle(argValue)}; rc=$?; printf '%s%s:%d\\n' 'P55E_' ${quotePosixSingle(tok)} "$rc"`;
     },
     put(tok, fileName, b64) {
       return `p="\${TMPDIR:-/tmp}/${fileName}"; (printf '%s' '${b64}' | base64 -d > "$p" 2>/dev/null || printf '%s' '${b64}' | base64 -D > "$p"); rd=$(base64 < "$p" | tr -d '\\r\\n'); rm -f "$p"; if [ -e "$p" ]; then rem=exists; else rem=gone; fi; printf '%s%s:%s:%s\\n' 'P55PUT_' '${tok}' "$rd" "$rem"`;
     },
-    removeTemp(fileName) {
-      return `rm -f "\${TMPDIR:-/tmp}/${fileName}"`;
+    removeTemp(tok, fileName) {
+      return `p="\${TMPDIR:-/tmp}/${fileName}"; rm -f "$p"; if [ -e "$p" ]; then rem=exists; else rem=gone; fi; printf '%s%s:%s\\n' 'P55RM_' '${tok}' "$rem"`;
+    },
+    setTitle(tok, title) {
+      return `printf '\\033]0;%s\\007' ${quotePosixSingle(title)}; printf '%s%s\\n' 'P55TTL_' '${tok}'`;
     },
     sendSingle(tok) {
       return `printf '%s%s\\n' 'P55SND_' '${tok}'`;
@@ -174,13 +186,16 @@ const SHELL_DIALECTS = Object.freeze({
       return `Write-Output ('P55RDY_' + '${tok}')`;
     },
     exec(tok, argValue) {
-      return `Write-Output ('P55S_' + '${tok}'); Write-Output ('ARG=${argValue} ENV=' + $env:PROBE_55_VAR); cmd /c exit 42; Write-Output ('P55E_' + '${tok}' + ':' + $LASTEXITCODE)`;
+      return `& node -e 'console.log(\`P55S_\${process.argv[1]}\`);console.log(\`ARG=\${process.argv[2]} ENV=\${process.env.PROBE_55_VAR||\`\`}\`);process.exit(42)' -- ${quotePwshSingle(tok)} ${quotePwshSingle(argValue)}; Write-Output ('P55E_' + ${quotePwshSingle(tok)} + ':' + $LASTEXITCODE)`;
     },
     put(tok, fileName, b64) {
       return `$p = Join-Path $env:TEMP '${fileName}'; [IO.File]::WriteAllBytes($p, [Convert]::FromBase64String('${b64}')); $rd = [Convert]::ToBase64String([IO.File]::ReadAllBytes($p)); Remove-Item -LiteralPath $p -Force; $rem = if (Test-Path -LiteralPath $p) { 'exists' } else { 'gone' }; Write-Output ('P55PUT_' + '${tok}' + ':' + $rd + ':' + $rem)`;
     },
-    removeTemp(fileName) {
-      return `$p = Join-Path $env:TEMP '${fileName}'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }`;
+    removeTemp(tok, fileName) {
+      return `$p = Join-Path $env:TEMP '${fileName}'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }; $rem = if (Test-Path -LiteralPath $p) { 'exists' } else { 'gone' }; Write-Output ('P55RM_' + '${tok}' + ':' + $rem)`;
+    },
+    setTitle(tok, title) {
+      return `Write-Host -NoNewline ("$([char]27)]0;" + ${quotePwshSingle(title)} + "$([char]7)"); Write-Output ('P55TTL_' + '${tok}')`;
     },
     sendSingle(tok) {
       return `Write-Output ('P55SND_' + '${tok}')`;
@@ -223,22 +238,129 @@ function normalizePlatform(platform = process.platform) {
 function stripYamlValue(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return "";
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
-  ) {
-    const inner = trimmed.slice(1, -1);
-    return trimmed.startsWith('"')
-      ? inner.replace(/\\(["\\])/g, "$1")
-      : inner.replace(/''/g, "'");
+  const quote = trimmed[0];
+  if (quote === '"' || quote === "'") {
+    let out = "";
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (quote === '"' && ch === "\\" && i + 1 < trimmed.length) {
+        out += trimmed[i + 1];
+        i += 1;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && trimmed[i + 1] === "'") {
+        out += "'";
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        return out;
+      }
+      out += ch;
+    }
+    return out;
   }
-  const commentIdx = trimmed.search(/\s+#/);
+  const commentIdx = trimmed.search(/(?:^|\s)#/);
   return (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
+}
+
+function parseFlowMapping(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let quote = null;
+  let closeIdx = -1;
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < trimmed.length) {
+        i += 1;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && trimmed[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "}") {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx < 0) return null;
+
+  const inner = trimmed.slice(1, closeIdx);
+  const parts = [];
+  let start = 0;
+  quote = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < inner.length) {
+        i += 1;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && inner[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ",") {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+
+  const out = {};
+  for (const part of parts) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const colon = seg.indexOf(":");
+    if (colon <= 0) continue;
+    const k = stripYamlValue(seg.slice(0, colon));
+    const v = stripYamlValue(seg.slice(colon + 1));
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+function tryParseHostsWithBunYaml(yamlText) {
+  if (typeof Bun === "undefined" || typeof Bun.YAML?.parse !== "function") return null;
+  let parsed;
+  try {
+    parsed = Bun.YAML.parse(yamlText);
+  } catch {
+    return null;
+  }
+  const hostsObj = parsed?.hosts;
+  if (!hostsObj || typeof hostsObj !== "object" || Array.isArray(hostsObj)) return null;
+  const entries = [];
+  for (const [hostKey, value] of Object.entries(hostsObj)) {
+    const obj = value && typeof value === "object" ? value : {};
+    entries.push({
+      hostKey: String(hostKey),
+      os: obj.os ? normalizePlatform(String(obj.os).toLowerCase()) : null,
+      projects: obj.projects ? String(obj.projects) : null,
+      herdr: obj.herdr ? String(obj.herdr) : null,
+    });
+  }
+  return entries;
 }
 
 function parseRawHostsBlock(yamlText) {
   const entries = [];
   if (typeof yamlText !== "string" || !yamlText.trim()) return entries;
+
+  const bunEntries = tryParseHostsWithBunYaml(yamlText);
+  if (bunEntries) return bunEntries;
 
   const lines = yamlText.split(/\r?\n/);
   let inHosts = false;
@@ -274,11 +396,12 @@ function parseRawHostsBlock(yamlText) {
     if (indent === hostIndent) {
       const m = trimmed.match(/^([^:#\s][^:]*?)\s*:\s*(.*)$/);
       if (!m) continue;
+      const flow = parseFlowMapping(m[2]);
       current = {
         hostKey: stripYamlValue(m[1]),
-        os: null,
-        projects: null,
-        herdr: null,
+        os: flow?.os ? normalizePlatform(flow.os.toLowerCase()) : null,
+        projects: flow?.projects ?? null,
+        herdr: flow?.herdr ?? null,
       };
       propIndent = null;
       entries.push(current);
@@ -468,6 +591,18 @@ export function sanitizeText(text, secrets = {}) {
   for (const rule of rules) {
     out = out.replace(rule.regex, rule.replacement);
   }
+  out = out.replace(/(?<![A-Za-z0-9._-])(?:\/(?:Users|home)\/[^/\s'"`:,;)]+)/g, "<home>");
+  out = out.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s'"`:,;)]+/gi, "<home>");
+  out = out.replace(/\b[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\b/g, "<ssh-target>");
+  out = out.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "<ip>");
+  return out;
+}
+
+function sanitizeErrorText(text, secrets = {}) {
+  if (typeof text !== "string" || !text) return text;
+  let out = sanitizeText(text, secrets);
+  out = out.replace(/[A-Za-z]:[\\/][^\s'"`,;)]+/g, "<path>");
+  out = out.replace(/(?<![A-Za-z0-9._-])(?:\/[A-Za-z0-9._-]+){2,}/g, "<path>");
   return out;
 }
 
@@ -698,18 +833,57 @@ class SessionTracker {
     this.openTempFiles.delete(name);
   }
 
-  async cleanupAndVerify(runner, hostOs) {
+  async cleanupAndVerify(runner, hostOs, { waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS } = {}) {
     const closed = { panes: 0, tabs: 0, workspaces: 0, tempFiles: 0 };
     const closeErrors = [];
 
     if (this.openTempFiles.size > 0 && this.openPanes.size > 0) {
       const dialect = dialectForOs(hostOs);
       const helperPane = [...this.openPanes][0];
+      let rmSeq = 0;
       for (const fileName of [...this.openTempFiles]) {
-        const res = await runner.run(["pane", "run", helperPane, dialect.removeTemp(fileName)]);
-        if (res.ok) {
+        rmSeq += 1;
+        const tok = `rm_${rmSeq}_${Math.random().toString(36).slice(2, 6)}`;
+        const marker = `P55RM_${tok}:`;
+        const runRes = await runner.run(["pane", "run", helperPane, dialect.removeTemp(tok, fileName)]);
+        if (!runRes.ok) {
+          closeErrors.push(`temp file remove ${fileName}: ${runRes.errorMessage}`);
+          continue;
+        }
+        const waitRes = await runner.run(
+          [
+            "pane",
+            "wait-output",
+            helperPane,
+            "--match",
+            marker,
+            "--source",
+            "recent-unwrapped",
+            "--lines",
+            "80",
+            "--timeout",
+            String(Math.min(waitTimeoutMs, 8000)),
+          ],
+          { timeoutMs: Math.min(waitTimeoutMs, 8000) + 5000 },
+        );
+        const readRes = waitRes.ok
+          ? await runner.run([
+              "pane",
+              "read",
+              helperPane,
+              "--source",
+              "recent-unwrapped",
+              "--lines",
+              "80",
+            ])
+          : { ok: false, stdout: "" };
+        const text = extractPaneReadText(readRes);
+        const match = text.match(new RegExp(`${escapeRegExp(marker)}(gone|exists)`));
+        if (waitRes.ok && readRes.ok && match && match[1] === "gone") {
           this.openTempFiles.delete(fileName);
           closed.tempFiles += 1;
+        } else {
+          closeErrors.push(`temp file verify ${fileName}: ${match ? match[1] : waitRes.errorMessage ?? "unverified"}`);
         }
       }
     }
@@ -750,6 +924,42 @@ class SessionTracker {
       }
     }
 
+    const sweepPanes = await runner.run(["pane", "list"]);
+    if (sweepPanes.ok) {
+      for (const pane of sweepPanes.json?.result?.panes ?? []) {
+        if (
+          !this.allPanes.has(pane.pane_id) &&
+          (matchesPrefix(pane.label, this.runPrefix) || matchesPrefix(pane.title, this.runPrefix))
+        ) {
+          const res = await runner.run(["pane", "close", pane.pane_id]);
+          if (res.ok) closed.panes += 1;
+          else if (!isNotFoundError(res)) closeErrors.push(`orphan pane close ${pane.pane_id}: ${res.errorMessage}`);
+        }
+      }
+    }
+
+    const sweepTabs = await runner.run(["tab", "list"]);
+    if (sweepTabs.ok) {
+      for (const tab of sweepTabs.json?.result?.tabs ?? []) {
+        if (!this.allTabs.has(tab.tab_id) && matchesPrefix(tab.label, this.runPrefix)) {
+          const res = await runner.run(["tab", "close", tab.tab_id]);
+          if (res.ok) closed.tabs += 1;
+          else if (!isNotFoundError(res)) closeErrors.push(`orphan tab close ${tab.tab_id}: ${res.errorMessage}`);
+        }
+      }
+    }
+
+    const sweepWs = await runner.run(["workspace", "list"]);
+    if (sweepWs.ok) {
+      for (const ws of sweepWs.json?.result?.workspaces ?? []) {
+        if (!this.allWorkspaces.has(ws.workspace_id) && matchesPrefix(ws.label, this.runPrefix)) {
+          const res = await runner.run(["workspace", "close", ws.workspace_id]);
+          if (res.ok) closed.workspaces += 1;
+          else if (!isNotFoundError(res)) closeErrors.push(`orphan workspace close ${ws.workspace_id}: ${res.errorMessage}`);
+        }
+      }
+    }
+
     const listErrors = [];
     const leaked = { workspaces: [], tabs: [], panes: [], tempFiles: [...this.openTempFiles] };
 
@@ -758,7 +968,7 @@ class SessionTracker {
       listErrors.push(`workspace list: ${wsListRes.errorMessage}`);
     } else {
       for (const ws of wsListRes.json?.result?.workspaces ?? []) {
-        if (this.allWorkspaces.has(ws.workspace_id) || matchesPrefix(ws.label, this.basePrefix)) {
+        if (this.allWorkspaces.has(ws.workspace_id) || matchesPrefix(ws.label, this.runPrefix)) {
           leaked.workspaces.push({ id: ws.workspace_id, label: ws.label ?? null });
         }
       }
@@ -769,7 +979,7 @@ class SessionTracker {
       listErrors.push(`tab list: ${tabListRes.errorMessage}`);
     } else {
       for (const tab of tabListRes.json?.result?.tabs ?? []) {
-        if (this.allTabs.has(tab.tab_id) || matchesPrefix(tab.label, this.basePrefix)) {
+        if (this.allTabs.has(tab.tab_id) || matchesPrefix(tab.label, this.runPrefix)) {
           leaked.tabs.push({ id: tab.tab_id, label: tab.label ?? null });
         }
       }
@@ -782,8 +992,8 @@ class SessionTracker {
       for (const pane of paneListRes.json?.result?.panes ?? []) {
         if (
           this.allPanes.has(pane.pane_id) ||
-          matchesPrefix(pane.label, this.basePrefix) ||
-          matchesPrefix(pane.title, this.basePrefix)
+          matchesPrefix(pane.label, this.runPrefix) ||
+          matchesPrefix(pane.title, this.runPrefix)
         ) {
           leaked.panes.push({ id: pane.pane_id, label: pane.label ?? null });
         }
@@ -875,8 +1085,10 @@ async function createWorkspaceWithCwdFallback(ctx, { label, cwd, focus = false, 
     args.push(focus ? "--focus" : "--no-focus");
     return args;
   };
+  let cwdFallbackUsed = false;
   let res = await ctx.runner.run(build(Boolean(cwd)));
-  if (!res.ok && cwd) {
+  if (!res.ok && !res.timedOut && cwd) {
+    cwdFallbackUsed = true;
     res = await ctx.runner.run(build(false));
   }
   if (res.ok) {
@@ -885,7 +1097,7 @@ async function createWorkspaceWithCwdFallback(ctx, { label, cwd, focus = false, 
     ctx.tracker.trackTab(r.tab?.tab_id);
     ctx.tracker.trackPane(r.root_pane?.pane_id);
   }
-  return res;
+  return { ...res, cwdApplied: Boolean(cwd) && !cwdFallbackUsed && res.ok, cwdFallbackUsed };
 }
 
 async function createTabWithCwdFallback(ctx, { workspaceId, label, cwd, focus = false, env = null }) {
@@ -898,8 +1110,10 @@ async function createTabWithCwdFallback(ctx, { workspaceId, label, cwd, focus = 
     args.push(focus ? "--focus" : "--no-focus");
     return args;
   };
+  let cwdFallbackUsed = false;
   let res = await ctx.runner.run(build(Boolean(cwd)));
-  if (!res.ok && cwd) {
+  if (!res.ok && !res.timedOut && cwd) {
+    cwdFallbackUsed = true;
     res = await ctx.runner.run(build(false));
   }
   if (res.ok) {
@@ -907,7 +1121,7 @@ async function createTabWithCwdFallback(ctx, { workspaceId, label, cwd, focus = 
     ctx.tracker.trackTab(r.tab?.tab_id);
     ctx.tracker.trackPane(r.root_pane?.pane_id);
   }
-  return res;
+  return { ...res, cwdApplied: Boolean(cwd) && !cwdFallbackUsed && res.ok, cwdFallbackUsed };
 }
 
 async function splitPaneWithCwdFallback(ctx, paneId, { direction = "right", ratio = null, cwd = null, env = null, focus = false }) {
@@ -921,14 +1135,16 @@ async function splitPaneWithCwdFallback(ctx, paneId, { direction = "right", rati
     args.push(focus ? "--focus" : "--no-focus");
     return args;
   };
+  let cwdFallbackUsed = false;
   let res = await ctx.runner.run(build(Boolean(cwd)));
-  if (!res.ok && cwd) {
+  if (!res.ok && !res.timedOut && cwd) {
+    cwdFallbackUsed = true;
     res = await ctx.runner.run(build(false));
   }
   if (res.ok) {
     ctx.tracker.trackPane(res.json?.result?.pane?.pane_id);
   }
-  return res;
+  return { ...res, cwdApplied: Boolean(cwd) && !cwdFallbackUsed && res.ok, cwdFallbackUsed };
 }
 
 async function restorePriorFocus(ctx) {
@@ -1003,20 +1219,32 @@ async function probeAvailable(ctx) {
   }
 
   const durationMs = performance.now() - start;
+  const metaEntry = Array.isArray(metaRes.json)
+    ? metaRes.json.find((m) => m?.label === ctx.target.machine) ?? metaRes.json[0] ?? null
+    : metaRes.json ?? null;
+  const metaStatus = metaEntry?.status ?? metaEntry?.server?.status ?? null;
+  const metaEntryError = metaEntry?.error ?? null;
+  const metaConnected =
+    metaRes.ok &&
+    (metaEntry?.server?.running === true ||
+      ["connected", "reachable", "running"].includes(String(metaStatus ?? "").toLowerCase()));
 
   if (!snapRes.ok) {
     ctx.reachable = false;
+    const safeSnapErr = sanitizeErrorText(snapRes.errorMessage, ctx.secrets);
+    const safeMetaErr = sanitizeErrorText(metaRes.errorMessage ?? metaEntryError, ctx.secrets);
     return opResult("available", {
       status: "error",
       native: true,
       durationMs,
-      summary: `Unreachable: ${snapRes.errorMessage}`,
+      summary: `Unreachable: ${safeSnapErr}`,
       details: {
         snapshotErrorCode: snapRes.errorCode,
-        metaOk: metaRes.ok,
-        metaError: metaRes.errorMessage,
+        metaOk: metaConnected,
+        metaStatus,
+        metaError: safeMetaErr,
       },
-      error: snapRes.errorMessage,
+      error: safeSnapErr,
     });
   }
 
@@ -1034,8 +1262,8 @@ async function probeAvailable(ctx) {
   ctx.serverMeta = metaRes.json ?? null;
   ctx.socketPath = !ctx.target.machine ? metaRes.json?.server?.socket ?? null : null;
 
-  const version = snapshot.version ?? metaRes.json?.server?.version ?? null;
-  const protocol = snapshot.protocol ?? metaRes.json?.server?.protocol ?? ctx.schema?.protocol ?? null;
+  const version = snapshot.version ?? metaEntry?.server?.version ?? metaEntry?.version ?? null;
+  const protocol = snapshot.protocol ?? metaEntry?.server?.protocol ?? metaEntry?.protocol ?? ctx.schema?.protocol ?? null;
   ctx.version = version;
   ctx.protocol = protocol;
 
@@ -1043,12 +1271,15 @@ async function probeAvailable(ctx) {
     status: "works",
     native: true,
     durationMs,
-    summary: `Reachable (v${version ?? "?"}, protocol ${protocol ?? "?"})`,
+    summary: `Reachable (v${version ?? "?"}, protocol ${protocol ?? "?"}, statusCmd=${metaConnected ? metaStatus ?? "ok" : metaStatus ?? "error"})`,
     details: {
       version,
       protocol,
       socketPresent: Boolean(ctx.socketPath),
       metaCommandOk: metaRes.ok,
+      metaConnected,
+      metaStatus,
+      metaError: sanitizeErrorText(metaEntryError ?? metaRes.errorMessage, ctx.secrets),
       existingCounts: {
         workspaces: (snapshot.workspaces ?? []).length,
         tabs: (snapshot.tabs ?? []).length,
@@ -1085,41 +1316,97 @@ async function probeOpen(ctx) {
   ctx.baseTabId = wsTabId;
   ctx.basePaneId = wsPaneId;
 
-  const bgWsGet = await ctx.runner.run(["workspace", "get", wsId]);
-  const bgSnap = await ctx.runner.run(["api", "snapshot"]);
-  const bgWorkspaceFocused = bgWsGet.json?.result?.workspace?.focused ?? null;
-  const focusPreservedOnNoFocus = ctx.priorFocus?.workspaceId
-    ? bgSnap.json?.result?.snapshot?.focused_workspace_id === ctx.priorFocus.workspaceId
-    : bgWorkspaceFocused === false;
-
-  const tabLabel = ctx.tracker.label("tab");
-  const tabRes = await createTabWithCwdFallback(ctx, {
-    workspaceId: wsId,
-    label: tabLabel,
-    cwd: ctx.defaultCwd,
-    focus: false,
-  });
-  const windowTabId = tabRes.json?.result?.tab?.tab_id ?? null;
-  const windowPaneId = tabRes.json?.result?.root_pane?.pane_id ?? null;
-  ctx.windowTabId = windowTabId;
-  ctx.windowTabLabel = tabLabel;
-  ctx.windowPaneId = windowPaneId;
-
-  let twoPaneId = null;
-  let twoPaneOk = false;
-  if (windowPaneId) {
-    const splitRes = await splitPaneWithCwdFallback(ctx, windowPaneId, {
-      direction: "right",
+  let bgWorkspaceFocused = null;
+  let focusPreservedOnNoFocus = false;
+  if (ctx.priorFocus?.workspaceId) {
+    await sleep(ctx.settleMs);
+    const bgWsGet = await ctx.runner.run(["workspace", "get", wsId]);
+    const bgSnap = await ctx.runner.run(["api", "snapshot"]);
+    bgWorkspaceFocused = bgWsGet.json?.result?.workspace?.focused ?? null;
+    focusPreservedOnNoFocus =
+      bgSnap.json?.result?.snapshot?.focused_workspace_id === ctx.priorFocus.workspaceId &&
+      bgWorkspaceFocused !== true;
+  } else {
+    await ctx.runner.run(["workspace", "focus", wsId]);
+    const bg2Res = await createWorkspaceWithCwdFallback(ctx, {
+      label: ctx.tracker.label("bg-chk"),
       cwd: ctx.defaultCwd,
       focus: false,
     });
-    twoPaneOk = splitRes.ok;
-    twoPaneId = splitRes.json?.result?.pane?.pane_id ?? null;
+    const bg2Id = bg2Res.json?.result?.workspace?.workspace_id ?? null;
+    try {
+      if (bg2Res.ok && bg2Id) {
+        await sleep(ctx.settleMs);
+        const bg2Get = await ctx.runner.run(["workspace", "get", bg2Id]);
+        const bg2Snap = await ctx.runner.run(["api", "snapshot"]);
+        bgWorkspaceFocused = bg2Get.json?.result?.workspace?.focused ?? null;
+        focusPreservedOnNoFocus =
+          bg2Snap.json?.result?.snapshot?.focused_workspace_id === wsId &&
+          bgWorkspaceFocused !== true;
+      }
+    } finally {
+      if (bg2Id) {
+        const closeBg2 = await ctx.runner.run(["workspace", "close", bg2Id]);
+        if (closeBg2.ok) ctx.tracker.untrackWorkspace(bg2Id);
+      }
+    }
   }
 
+  let tabRes = { ok: false, json: null };
+  let twoPaneId = null;
+  let twoPaneOk = false;
+  let tabNoFocusPreserved = false;
+  let tabFrontFocusVerified = false;
   let frontFocusVerified = false;
   let frontWsId = null;
+  let fgTabId = null;
+
   try {
+    await ctx.runner.run(["workspace", "focus", wsId]);
+    const beforeTabSnap = await ctx.runner.run(["api", "snapshot"]);
+    const activeTabBefore = beforeTabSnap.json?.result?.snapshot?.focused_tab_id ?? wsTabId;
+
+    const tabLabel = ctx.tracker.label("tab");
+    tabRes = await createTabWithCwdFallback(ctx, {
+      workspaceId: wsId,
+      label: tabLabel,
+      cwd: ctx.defaultCwd,
+      focus: false,
+    });
+    const windowTabId = tabRes.json?.result?.tab?.tab_id ?? null;
+    const windowPaneId = tabRes.json?.result?.root_pane?.pane_id ?? null;
+    ctx.windowTabId = windowTabId;
+    ctx.windowTabLabel = tabLabel;
+    ctx.windowPaneId = windowPaneId;
+
+    if (tabRes.ok) {
+      const afterBgTabSnap = await ctx.runner.run(["api", "snapshot"]);
+      tabNoFocusPreserved =
+        afterBgTabSnap.json?.result?.snapshot?.focused_tab_id === activeTabBefore;
+    }
+
+    if (windowPaneId) {
+      const splitRes = await splitPaneWithCwdFallback(ctx, windowPaneId, {
+        direction: "right",
+        cwd: ctx.defaultCwd,
+        focus: false,
+      });
+      twoPaneOk = splitRes.ok;
+      twoPaneId = splitRes.json?.result?.pane?.pane_id ?? null;
+    }
+
+    const fgTabRes = await createTabWithCwdFallback(ctx, {
+      workspaceId: wsId,
+      label: ctx.tracker.label("tab-fg"),
+      cwd: ctx.defaultCwd,
+      focus: true,
+    });
+    if (fgTabRes.ok) {
+      fgTabId = fgTabRes.json?.result?.tab?.tab_id ?? null;
+      const fgTabSnap = await ctx.runner.run(["api", "snapshot"]);
+      tabFrontFocusVerified = fgTabSnap.json?.result?.snapshot?.focused_tab_id === fgTabId;
+    }
+
     const frontRes = await createWorkspaceWithCwdFallback(ctx, {
       label: ctx.tracker.label("front"),
       cwd: ctx.defaultCwd,
@@ -1134,6 +1421,10 @@ async function probeOpen(ctx) {
         frontGet?.json?.result?.workspace?.focused === true;
     }
   } finally {
+    if (fgTabId) {
+      const closeFgTab = await ctx.runner.run(["tab", "close", fgTabId]);
+      if (closeFgTab.ok) ctx.tracker.untrackTab(fgTabId);
+    }
     await restorePriorFocus(ctx);
     if (frontWsId) {
       const closeFront = await ctx.runner.run(["workspace", "close", frontWsId]);
@@ -1150,7 +1441,14 @@ async function probeOpen(ctx) {
 
   const shellReady = await waitForShellReady(ctx, wsPaneId);
 
-  const allLayoutOk = wsRes.ok && tabRes.ok && twoPaneOk && frontFocusVerified;
+  const allLayoutOk =
+    wsRes.ok &&
+    tabRes.ok &&
+    twoPaneOk &&
+    frontFocusVerified &&
+    tabFrontFocusVerified &&
+    focusPreservedOnNoFocus &&
+    tabNoFocusPreserved;
   const durationMs = performance.now() - start;
 
   return opResult("open", {
@@ -1159,13 +1457,15 @@ async function probeOpen(ctx) {
     durationMs,
     summary: allLayoutOk
       ? `session/window/2-pane/focus/no-focus ok; direct argv launch ${directArgvSupported ? "supported" : "not supported natively"}`
-      : `Layout probe incomplete (ws=${wsRes.ok}, tab=${tabRes.ok}, split=${twoPaneOk}, focus=${frontFocusVerified})`,
+      : `Layout probe incomplete (ws=${wsRes.ok}, tab=${tabRes.ok}, split=${twoPaneOk}, frontWs=${frontFocusVerified}, frontTab=${tabFrontFocusVerified}, bgWs=${focusPreservedOnNoFocus}, bgTab=${tabNoFocusPreserved})`,
     details: {
       sessionCreated: wsRes.ok,
       windowCreated: tabRes.ok,
       twoPaneCreated: twoPaneOk,
       twoPaneIdPresent: Boolean(twoPaneId),
       noFocusPreservedPrior: focusPreservedOnNoFocus,
+      tabNoFocusPreserved,
+      tabFrontFocusVerified,
       backgroundFocusedFlag: bgWorkspaceFocused,
       frontFocusVerified,
       directArgvSupported,
@@ -1212,7 +1512,8 @@ async function probeExec(ctx) {
   try {
     await waitForShellReady(ctx, execPaneId);
     const tok = makeToken(ctx, "exec");
-    const cmd = ctx.dialect.exec(tok, "hello-arg");
+    const argValue = "hello 'arg' 55";
+    const cmd = ctx.dialect.exec(tok, argValue);
     const runRes = await ctx.runner.run(["pane", "run", execPaneId, cmd]);
     if (!runRes.ok) {
       return opResult("exec", {
@@ -1260,7 +1561,7 @@ async function probeExec(ctx) {
       startIdx >= 0 && endMatch
         ? text.slice(startIdx + startMarker.length, endMatch.index).trim()
         : "";
-    const argOk = body.includes("ARG=hello-arg");
+    const argOk = body.includes(`ARG=${argValue}`);
     const envOk = body.includes("ENV=ok55");
     const codeOk = exitCode === 42;
     const workaroundOk = waitRes.ok && readRes.ok && argOk && envOk && codeOk;
@@ -1270,11 +1571,12 @@ async function probeExec(ctx) {
       native: hasNativeExec,
       durationMs: performance.now() - start,
       summary: workaroundOk
-        ? "No native exec RPC; pane run + sentinel workaround captured argv, env=ok55, and exit code 42"
+        ? "No native exec RPC; pane run + sentinel workaround captured argv (with space & quote), env=ok55, and exit code 42"
         : `Pane exec workaround failed (wait=${waitRes.ok}, arg=${argOk}, env=${envOk}, exitCode=${exitCode})`,
       details: {
         nativeExecRpc: hasNativeExec,
         workaroundOk,
+        argValue,
         argOk,
         envOk,
         parsedExitCode: exitCode,
@@ -1452,6 +1754,9 @@ async function probeSend(ctx) {
   const sendTextProps = Object.keys(getSchemaRequestDef(ctx.schema, "pane.send_text")?.properties ?? {});
   const agentPromptProps = Object.keys(getSchemaRequestDef(ctx.schema, "agent.prompt")?.properties ?? {});
   const nativeBracketedPasteFlag = sendTextProps.some((k) => k.includes("paste"));
+  const agentPromptRes = await ctx.runner.run(["agent", "prompt", ctx.basePaneId, "probe-55-check"]);
+  const agentPromptAcceptsPaneId =
+    agentPromptRes.ok || agentPromptRes.errorCode === "agent_not_found";
 
   const singleOk = sendTextRes.ok && sendEnterRes.ok && waitSingle.ok;
 
@@ -1460,7 +1765,7 @@ async function probeSend(ctx) {
     native: true,
     durationMs: performance.now() - start,
     summary: singleOk
-      ? `pane send-text + enter works; multiline sent raw (delivered=${multilineDelivered}), no native bracketed-paste flag (agent.prompt handles agent submits)`
+      ? `pane send-text + enter works; multiline sent raw (delivered=${multilineDelivered}), no paste flag in pane.send_text schema; agent prompt on shell pane -> ${agentPromptRes.errorCode ?? (agentPromptRes.ok ? "ok" : "error")}`
       : `pane send-text/enter failed (${sendTextRes.errorMessage ?? sendEnterRes.errorMessage ?? waitSingle.errorMessage})`,
     details: {
       singleLineOk: singleOk,
@@ -1469,6 +1774,12 @@ async function probeSend(ctx) {
       nativeBracketedPasteFlag,
       paneSendTextParams: sendTextProps,
       agentPromptParams: agentPromptProps,
+      agentPromptOnShellPane: {
+        ok: agentPromptRes.ok,
+        errorCode: agentPromptRes.errorCode,
+        errorMessage: agentPromptRes.errorMessage,
+        acceptedPaneIdSyntax: agentPromptAcceptsPaneId,
+      },
     },
     error: singleOk ? null : sendTextRes.errorMessage ?? sendEnterRes.errorMessage ?? waitSingle.errorMessage,
   });
@@ -1487,8 +1798,31 @@ async function probeKeys(ctx) {
 
   const keyChecks = {};
   for (const [tmuxKey, herdrKey] of Object.entries(TMUX_TO_HERDR_KEYS)) {
+    if (tmuxKey === "C-d") continue;
     const res = await ctx.runner.run(["pane", "send-keys", ctx.basePaneId, herdrKey]);
     keyChecks[tmuxKey] = { herdrKey, ok: res.ok, errorCode: res.errorCode };
+  }
+
+  const eofSplit = await splitPaneWithCwdFallback(ctx, ctx.basePaneId, {
+    direction: "down",
+    cwd: ctx.defaultCwd,
+    focus: false,
+  });
+  const eofPaneId = eofSplit.json?.result?.pane?.pane_id ?? null;
+  if (eofSplit.ok && eofPaneId) {
+    try {
+      const eofRes = await ctx.runner.run(["pane", "send-keys", eofPaneId, TMUX_TO_HERDR_KEYS["C-d"]]);
+      keyChecks["C-d"] = { herdrKey: TMUX_TO_HERDR_KEYS["C-d"], ok: eofRes.ok, errorCode: eofRes.errorCode };
+    } finally {
+      const closeRes = await ctx.runner.run(["pane", "close", eofPaneId]);
+      if (closeRes.ok || isNotFoundError(closeRes)) ctx.tracker.untrackPane(eofPaneId);
+    }
+  } else {
+    keyChecks["C-d"] = {
+      herdrKey: TMUX_TO_HERDR_KEYS["C-d"],
+      ok: false,
+      errorCode: eofSplit.errorCode ?? "split_failed",
+    };
   }
 
   const tok = makeToken(ctx, "key");
@@ -1526,14 +1860,14 @@ async function probeKeys(ctx) {
       "--lines",
       "60",
       "--timeout",
-      String(Math.min(ctx.waitTimeoutMs, 10000)),
+      String(ctx.waitTimeoutMs),
     ],
-    { timeoutMs: Math.min(ctx.waitTimeoutMs, 10000) + 5000 },
+    { timeoutMs: ctx.waitTimeoutMs + 5000 },
   );
   const interruptElapsedMs = Math.round((performance.now() - intStart) * 10) / 10;
 
   const allKeysOk = Object.values(keyChecks).every((k) => k.ok);
-  const interruptOk = sleepRun.ok && waitSleep.ok && ctrlCRes.ok && afterRun.ok && waitAfter.ok && interruptElapsedMs < 15000;
+  const interruptOk = sleepRun.ok && waitSleep.ok && ctrlCRes.ok && afterRun.ok && waitAfter.ok && interruptElapsedMs < 24000;
   const ok = allKeysOk && interruptOk;
 
   return opResult("keys", {
@@ -1541,7 +1875,7 @@ async function probeKeys(ctx) {
     native: true,
     durationMs: performance.now() - start,
     summary: ok
-      ? `Translated keys accepted (Enter/Escape/C-c/BSpace/Up); ctrl+c interrupted 30s sleep in ${interruptElapsedMs}ms`
+      ? `Translated keys accepted (Enter/Escape/C-c/C-d/BSpace/Up); ctrl+c interrupted 30s sleep in ${interruptElapsedMs}ms`
       : `Key probe failed (allKeysOk=${allKeysOk}, interruptOk=${interruptOk})`,
     details: {
       translations: keyChecks,
@@ -1609,22 +1943,28 @@ async function probeCapture(ctx) {
   const plainHasMarker = plainText.includes(expected);
   const ansiHasMarker = ansiText.includes(expected);
   const ansiHasEscape = /\x1b\[/.test(ansiText);
-  const ok = waitRes.ok && plainRes.ok && ansiRes.ok && plainHasMarker && ansiHasMarker;
+  const plainOk = waitRes.ok && plainRes.ok && plainHasMarker;
+  const ansiOk = waitRes.ok && ansiRes.ok && ansiHasMarker && ansiHasEscape;
+  const status = plainOk && ansiOk ? "works" : plainOk ? "partial" : "error";
 
   return opResult("capture", {
-    status: ok ? "works" : "error",
+    status,
     native: true,
     durationMs: performance.now() - start,
-    summary: ok
-      ? `pane read recent-unwrapped text & ansi verified (ansiEscapes=${ansiHasEscape})`
-      : `pane read failed (plain=${plainHasMarker}, ansi=${ansiHasMarker})`,
+    summary:
+      status === "works"
+        ? "pane read recent-unwrapped plain text & ANSI escapes verified"
+        : status === "partial"
+          ? "pane read recent-unwrapped plain text verified; --format ansi omitted ANSI escape sequences"
+          : `pane read failed (plain=${plainHasMarker}, ansi=${ansiHasMarker}, ansiEscapes=${ansiHasEscape})`,
     details: {
-      plainOk: plainRes.ok && plainHasMarker,
-      ansiOk: ansiRes.ok && ansiHasMarker,
+      plainOk,
+      ansiOk,
+      ansiHasMarker,
       ansiHasEscape,
       revision: plainRes.json?.result?.read?.revision ?? null,
     },
-    error: ok ? null : plainRes.errorMessage ?? ansiRes.errorMessage ?? waitRes.errorMessage,
+    error: status === "error" ? plainRes.errorMessage ?? ansiRes.errorMessage ?? waitRes.errorMessage : null,
   });
 }
 
@@ -1639,12 +1979,37 @@ async function probeStatus(ctx) {
     });
   }
 
+  const paneGetInitial = await ctx.runner.run(["pane", "get", ctx.basePaneId]);
+  const initialPane = paneGetInitial.json?.result?.pane ?? {};
+  const initialTitle = initialPane.terminal_title_stripped ?? initialPane.terminal_title ?? initialPane.title ?? null;
+
+  const titleTok = makeToken(ctx, "ttl");
+  const expectedTitle = `probe-55-title-${titleTok}`;
+  await ctx.runner.run(["pane", "run", ctx.basePaneId, ctx.dialect.setTitle(titleTok, expectedTitle)]);
+  await ctx.runner.run(
+    [
+      "pane",
+      "wait-output",
+      ctx.basePaneId,
+      "--match",
+      `P55TTL_${titleTok}`,
+      "--source",
+      "recent-unwrapped",
+      "--lines",
+      "60",
+      "--timeout",
+      String(Math.min(ctx.waitTimeoutMs, 8000)),
+    ],
+    { timeoutMs: Math.min(ctx.waitTimeoutMs, 8000) + 5000 },
+  );
+
   const paneGet = await ctx.runner.run(["pane", "get", ctx.basePaneId]);
   const agentGet = await ctx.runner.run(["agent", "get", ctx.basePaneId]);
   const procInfo = await ctx.runner.run(["pane", "process-info", "--pane", ctx.basePaneId]);
   const snapRes = await ctx.runner.run(["api", "snapshot"]);
 
   const pane = paneGet.json?.result?.pane ?? {};
+  const oscTitleObserved = pane.terminal_title_stripped ?? pane.terminal_title ?? pane.title ?? null;
   const processInfo = procInfo.json?.result?.process_info ?? {};
   const agentStatusEnum =
     ctx.schema?.schemas?.success_response?.$defs?.AgentStatus?.enum ?? [
@@ -1664,6 +2029,8 @@ async function probeStatus(ctx) {
   const hasErrorState = agentStatusEnum.includes("error");
   const fgProcs = processInfo.foreground_processes ?? [];
   const fgApp = fgProcs[0]?.name ?? fgProcs[0]?.command ?? null;
+  const titleObserved = oscTitleObserved ?? initialTitle;
+  const titlePopulatedOnOsc = oscTitleObserved === expectedTitle;
 
   const fields = {
     state: {
@@ -1689,9 +2056,13 @@ async function probeStatus(ctx) {
       source: "not present in herdr API responses",
     },
     title: {
-      available: paneInfoProps.length === 0 || paneInfoProps.includes("terminal_title") || "title" in pane,
-      source: "PaneInfo.terminal_title / terminal_title_stripped / title",
-      observed: pane.terminal_title_stripped ?? pane.terminal_title ?? pane.title ?? null,
+      available: Boolean(titleObserved),
+      schemaHasField: paneInfoProps.length === 0 || paneInfoProps.includes("terminal_title") || "title" in pane,
+      source: "PaneInfo.terminal_title / terminal_title_stripped",
+      initialObserved: initialTitle,
+      oscTitleObserved,
+      titlePopulatedOnOsc,
+      observed: titleObserved,
     },
     app: {
       available: procInfo.ok,
@@ -1708,7 +2079,7 @@ async function probeStatus(ctx) {
     native: true,
     durationMs: performance.now() - start,
     summary: ok
-      ? `state/title/app available; missing changedAt/activeAt/now timestamps and "error" state; no-agent get -> ${agentGet.errorCode ?? (agentGet.ok ? "ok" : "error")}`
+      ? `state/app available; pane title initial=${initialTitle === null ? "null" : "set"}, osc=${titlePopulatedOnOsc}; missing changedAt/activeAt/now timestamps and "error" state; no-agent get -> ${agentGet.errorCode ?? (agentGet.ok ? "ok" : "error")}`
       : `status inspection failed (paneGet=${paneGet.ok}, procInfo=${procInfo.ok})`,
     details: {
       paneGetOk: paneGet.ok,
@@ -1757,7 +2128,7 @@ async function probeWatch(ctx) {
       },
       {
         timeoutMs: 2500,
-        waitForLines: ctx.baseTabId ? 2 : 1,
+        waitForLines: 2,
         onAfterFirstLine: ctx.baseTabId
           ? () => ctx.runner.run(["tab", "rename", ctx.baseTabId, triggerLabel])
           : null,
@@ -1767,14 +2138,17 @@ async function probeWatch(ctx) {
     const firstType = socketResult.responses?.[0]?.result?.type ?? null;
     const subscribed = firstType === "subscription_started";
     const liveEventReceived = (socketResult.responses?.length ?? 0) >= 2;
+    const ok = subscribed && liveEventReceived;
 
     return opResult("watch", {
-      status: subscribed ? "works" : "error",
+      status: ok ? "works" : "error",
       native: true,
       durationMs: performance.now() - start,
-      summary: subscribed
-        ? `Local Unix socket events.subscribe works (subscription_started, liveEvent=${liveEventReceived})`
-        : `Local socket events.subscribe failed: ${socketResult.error ?? firstType}`,
+      summary: ok
+        ? "Local Unix socket events.subscribe works (subscription_started and live event delivered)"
+        : subscribed
+          ? "Local Unix socket events.subscribe acknowledged subscription_started, but no live event was received"
+          : `Local socket events.subscribe failed: ${socketResult.error ?? firstType}`,
       details: {
         hasEventsSubscribe,
         hasEventsWait,
@@ -1783,43 +2157,59 @@ async function probeWatch(ctx) {
         firstResponseType: firstType,
         liveEventReceived,
       },
-      error: subscribed ? null : socketResult.error ?? "subscription did not start",
+      error: ok
+        ? null
+        : subscribed
+          ? socketResult.timedOut
+            ? "timed out waiting for live event"
+            : "no live event received"
+          : socketResult.error ?? "subscription did not start",
     });
   }
 
-  // Remote --machine host: CLI only exposes single-shot wait primitives (pane wait-output / agent wait)
   let waitProbeOk = false;
+  let waitError = null;
   if (ctx.basePaneId) {
     const tok = makeToken(ctx, "wat");
-    await ctx.runner.run(["pane", "run", ctx.basePaneId, ctx.dialect.ready(tok)]);
-    const w = await ctx.runner.run(
-      [
-        "pane",
-        "wait-output",
-        ctx.basePaneId,
-        "--match",
-        `P55RDY_${tok}`,
-        "--source",
-        "recent-unwrapped",
-        "--timeout",
-        String(ctx.waitTimeoutMs),
-      ],
-      { timeoutMs: ctx.waitTimeoutMs + 5000 },
-    );
-    waitProbeOk = w.ok;
+    const runRes = await ctx.runner.run(["pane", "run", ctx.basePaneId, ctx.dialect.ready(tok)]);
+    if (!runRes.ok) {
+      waitError = runRes.errorMessage;
+    } else {
+      const w = await ctx.runner.run(
+        [
+          "pane",
+          "wait-output",
+          ctx.basePaneId,
+          "--match",
+          `P55RDY_${tok}`,
+          "--source",
+          "recent-unwrapped",
+          "--timeout",
+          String(ctx.waitTimeoutMs),
+        ],
+        { timeoutMs: ctx.waitTimeoutMs + 5000 },
+      );
+      waitProbeOk = w.ok;
+      if (!w.ok) waitError = w.errorMessage;
+    }
+  } else {
+    waitError = "no base probe pane available";
   }
 
   return opResult("watch", {
-    status: waitProbeOk || hasEventsSubscribe ? "partial" : "error",
+    status: waitProbeOk ? "partial" : "error",
     native: true,
     durationMs: performance.now() - start,
-    summary: `Schema has events.subscribe=${hasEventsSubscribe}/events.wait=${hasEventsWait}, but CLI over --machine only exposes single-shot pane wait-output/agent wait (waitOk=${waitProbeOk})`,
+    summary: waitProbeOk
+      ? `Schema has events.subscribe=${hasEventsSubscribe}/events.wait=${hasEventsWait}, but CLI over --machine only exposes single-shot pane wait-output/agent wait (waitOk=true)`
+      : `Remote single-shot pane wait-output failed (${waitError ?? "unknown error"})`,
     details: {
       hasEventsSubscribe,
       hasEventsWait,
       remoteCliContinuousStream: false,
       singleShotWaitOk: waitProbeOk,
     },
+    error: waitProbeOk ? null : waitError,
   });
 }
 
@@ -1941,6 +2331,7 @@ async function probeFocus(ctx) {
   let tabFocusOk = false;
   let cliPaneFocusByIdAccepted = false;
   let cliPaneFocusError = null;
+  let agentFocusRes = null;
 
   try {
     const wsFocusRes = await ctx.runner.run(["workspace", "focus", ctx.baseWorkspaceId]);
@@ -1952,15 +2343,19 @@ async function probeFocus(ctx) {
     const snap2 = await ctx.runner.run(["api", "snapshot"]);
     tabFocusOk = tabFocusRes.ok && snap2.json?.result?.snapshot?.focused_tab_id === targetTab;
 
-    // CLI pane focus is directional only; test passing a pane ID to observe exact CLI behavior
     const paneFocusRes = await ctx.runner.run(["pane", "focus", ctx.basePaneId]);
     cliPaneFocusByIdAccepted = paneFocusRes.ok;
     cliPaneFocusError = paneFocusRes.errorMessage;
+
+    agentFocusRes = await ctx.runner.run(["agent", "focus", ctx.basePaneId]);
   } finally {
     await restorePriorFocus(ctx);
   }
 
   const rpcHasPaneFocus = ctx.schemaMethods.includes("pane.focus");
+  const agentFocusAcceptsPaneId = Boolean(
+    agentFocusRes?.ok || agentFocusRes?.errorCode === "agent_not_found",
+  );
   const ok = wsFocusOk && tabFocusOk;
 
   return opResult("focus", {
@@ -1968,13 +2363,19 @@ async function probeFocus(ctx) {
     native: true,
     durationMs: performance.now() - start,
     summary: ok
-      ? `workspace/tab focus works (prior focus restored); CLI pane focus is directional-only (pane.focus RPC=${rpcHasPaneFocus}, agent focus accepts pane ID)`
+      ? `workspace/tab focus works (prior focus restored); CLI pane focus rejects bare pane ID (directional-only); agent focus <pane> -> ${agentFocusRes?.errorCode ?? (agentFocusRes?.ok ? "ok" : "error")}; pane.focus RPC=${rpcHasPaneFocus}`
       : `Focus failed (ws=${wsFocusOk}, tab=${tabFocusOk})`,
     details: {
       workspaceFocusOk: wsFocusOk,
       tabFocusOk: tabFocusOk,
       cliPaneFocusByIdAccepted,
       cliPaneFocusError,
+      agentFocusOnShellPane: {
+        ok: Boolean(agentFocusRes?.ok),
+        errorCode: agentFocusRes?.errorCode ?? null,
+        errorMessage: agentFocusRes?.errorMessage ?? null,
+        acceptedPaneIdSyntax: agentFocusAcceptsPaneId,
+      },
       rpcPaneFocusInSchema: rpcHasPaneFocus,
       priorFocusRestored: true,
     },
@@ -2229,19 +2630,28 @@ async function probeSplit(ctx) {
   }
 
   const ok = rightRes.ok && rightCaptureOk && rightCloseOk && downRes.ok && downCloseOk;
+  const cwdDropped = Boolean(rightRes.cwdFallbackUsed || downRes.cwdFallbackUsed);
+  const status = !ok ? "error" : cwdDropped ? "partial" : "works";
 
   return opResult("split", {
-    status: ok ? "works" : "error",
+    status,
     native: true,
     durationMs: performance.now() - start,
-    summary: ok
-      ? "pane split right (--ratio 0.5, --env, capture, close) and split down verified"
-      : `split failed (right=${rightRes.ok}, envCapture=${rightCaptureOk}, down=${downRes.ok})`,
+    summary:
+      status === "works"
+        ? `pane split right (--ratio 0.5, ${rightRes.cwdApplied ? "--cwd, " : ""}--env, capture, close) and split down verified`
+        : status === "partial"
+          ? "pane split right/down succeeded only after dropping rejected --cwd flag"
+          : `split failed (right=${rightRes.ok}, envCapture=${rightCaptureOk}, down=${downRes.ok})`,
     details: {
       rightSplitOk: rightRes.ok,
+      rightCwdApplied: Boolean(rightRes.cwdApplied),
+      rightCwdFallbackUsed: Boolean(rightRes.cwdFallbackUsed),
       rightEnvCaptured: rightCaptureOk,
       rightClosed: rightCloseOk,
       downSplitOk: downRes.ok,
+      downCwdApplied: Boolean(downRes.cwdApplied),
+      downCwdFallbackUsed: Boolean(downRes.cwdFallbackUsed),
       downClosed: downCloseOk,
     },
     error: ok ? null : rightRes.errorMessage ?? downRes.errorMessage,
@@ -2256,18 +2666,19 @@ async function probeAdopt(ctx) {
   if (!wsTarget && !paneTarget) {
     const fallbackWs = ctx.baseWorkspaceId ? await ctx.runner.run(["workspace", "get", ctx.baseWorkspaceId]) : null;
     const fallbackPane = ctx.basePaneId ? await ctx.runner.run(["pane", "get", ctx.basePaneId]) : null;
-    const ok = Boolean(fallbackWs?.ok && fallbackPane?.ok);
+    const fallbackOk = Boolean(fallbackWs?.ok && fallbackPane?.ok);
     return opResult("adopt", {
-      status: ok ? "works" : "error",
+      status: fallbackOk ? "partial" : "error",
       native: true,
       durationMs: performance.now() - start,
-      summary: ok
-        ? "No pre-existing workspaces in session; verified workspace/pane get lookup by native ID"
-        : "No pre-existing workspaces and fallback lookup failed",
+      summary: fallbackOk
+        ? "No pre-existing workspace or pane in session; foreign adopt untested (verified get lookup on probe-owned IDs only)"
+        : "No pre-existing workspaces and probe-owned ID lookup failed",
       details: {
         preExistingFound: false,
-        fallbackLookupOk: ok,
+        fallbackLookupOk: fallbackOk,
       },
+      error: fallbackOk ? null : fallbackWs?.errorMessage ?? fallbackPane?.errorMessage ?? "fallback lookup failed",
     });
   }
 
@@ -2316,21 +2727,23 @@ async function probeFind(ctx) {
     ? tabs.find((t) => t.label === existingTabLabel && t.tab_id === ctx.existingTab.tab_id)
     : null;
 
-  const ok =
-    wsListRes.ok &&
-    tabListRes.ok &&
-    Boolean(ownWsMatch) &&
-    Boolean(ownTabMatch) &&
+  const preExistingChecked = Boolean(existingWsLabel || existingTabLabel);
+  const preExistingMatched =
     (!existingWsLabel || Boolean(existingWsMatch)) &&
     (!existingTabLabel || Boolean(existingTabMatch));
+  const ownMatched = wsListRes.ok && tabListRes.ok && Boolean(ownWsMatch) && Boolean(ownTabMatch);
+  const status = !ownMatched || !preExistingMatched ? "error" : preExistingChecked ? "works" : "partial";
 
   return opResult("find", {
-    status: ok ? "works" : "error",
+    status,
     native: true,
     durationMs: performance.now() - start,
-    summary: ok
-      ? `Exact-label search via workspace/tab list matched probe-owned & pre-existing (${Boolean(existingWsMatch || existingTabMatch)}) objects`
-      : `find failed (ownWs=${Boolean(ownWsMatch)}, ownTab=${Boolean(ownTabMatch)}, existingWs=${Boolean(existingWsMatch)})`,
+    summary:
+      status === "works"
+        ? "Exact-label search via workspace/tab list matched both probe-owned and pre-existing objects"
+        : status === "partial"
+          ? "Exact-label search via workspace/tab list matched probe-owned objects only (no pre-existing objects in session)"
+          : `find failed (ownWs=${Boolean(ownWsMatch)}, ownTab=${Boolean(ownTabMatch)}, existingWs=${Boolean(existingWsMatch)}, existingTab=${Boolean(existingTabMatch)})`,
     details: {
       ownWorkspaceFound: Boolean(ownWsMatch),
       ownTabFound: Boolean(ownTabMatch),
@@ -2340,7 +2753,7 @@ async function probeFind(ctx) {
       preExistingTabFound: Boolean(existingTabMatch),
       nativeFindRpc: ctx.schemaMethods.some((m) => m.includes("find")),
     },
-    error: ok ? null : wsListRes.errorMessage ?? tabListRes.errorMessage,
+    error: status === "error" ? wsListRes.errorMessage ?? tabListRes.errorMessage ?? "expected label not found" : null,
   });
 }
 
@@ -2367,6 +2780,10 @@ async function probeEpoch(ctx) {
 
   const hasEpoch = found.length > 0;
 
+  const statusObj = Array.isArray(ctx.serverMeta)
+    ? ctx.serverMeta[0] ?? {}
+    : ctx.serverMeta?.server ?? ctx.serverMeta ?? {};
+
   return opResult("epoch", {
     status: hasEpoch ? "works" : "not_possible",
     native: hasEpoch,
@@ -2377,22 +2794,27 @@ async function probeEpoch(ctx) {
     details: {
       epochFields: found,
       inspectedSnapshotKeys: Object.keys(snapshot),
-      inspectedStatusKeys: Object.keys(ctx.serverMeta?.server ?? ctx.serverMeta ?? {}),
+      inspectedStatusKeys: Object.keys(statusObj),
       inspectedPongKeys: Object.keys(pong ?? {}),
     },
   });
 }
 
-async function probeToolchain(ctx) {
-  const tools = {
-    git: { present: false, version: null },
-    gh: { present: false, version: null },
-    node: { present: false, version: null },
+function unknownToolchain(reason = "not checked") {
+  return {
+    git: { present: null, status: "unknown", version: null, reason },
+    gh: { present: null, status: "unknown", version: null, reason },
+    node: { present: null, status: "unknown", version: null, reason },
   };
-  if (!ctx.basePaneId) return tools;
+}
+
+async function probeToolchain(ctx) {
+  if (!ctx.basePaneId) return unknownToolchain("no probe pane available");
 
   const tok = makeToken(ctx, "tc");
-  await ctx.runner.run(["pane", "run", ctx.basePaneId, ctx.dialect.toolchain(tok)]);
+  const runRes = await ctx.runner.run(["pane", "run", ctx.basePaneId, ctx.dialect.toolchain(tok)]);
+  if (!runRes.ok) return unknownToolchain(runRes.errorMessage ?? "pane run failed");
+
   const waitRes = await ctx.runner.run(
     [
       "pane",
@@ -2409,7 +2831,7 @@ async function probeToolchain(ctx) {
     ],
     { timeoutMs: ctx.waitTimeoutMs + 5000 },
   );
-  if (!waitRes.ok) return tools;
+  if (!waitRes.ok) return unknownToolchain(waitRes.errorMessage ?? "toolchain check timed out");
 
   const readRes = await ctx.runner.run([
     "pane",
@@ -2420,6 +2842,9 @@ async function probeToolchain(ctx) {
     "--lines",
     "80",
   ]);
+  if (!readRes.ok) return unknownToolchain(readRes.errorMessage ?? "pane read failed");
+
+  const tools = unknownToolchain("tool line missing from output");
   const text = extractPaneReadText(readRes);
   const prefix = `P55TC_${tok}:`;
 
@@ -2436,7 +2861,9 @@ async function probeToolchain(ctx) {
     if (name in tools) {
       tools[name] = {
         present: flag === "1",
+        status: flag === "1" ? "present" : "missing",
         version: flag === "1" ? version : null,
+        reason: null,
       };
     }
   }
@@ -2470,14 +2897,6 @@ const PROBE_EXECUTION_ORDER = Object.freeze([
   ...OPERATIONS.map((op) => op.id).filter((id) => id !== "available" && id !== "open"),
 ]);
 
-function emptyToolchain() {
-  return {
-    git: { present: false, version: null },
-    gh: { present: false, version: null },
-    node: { present: false, version: null },
-  };
-}
-
 export async function probeHost(target, opts = {}) {
   const hostStart = performance.now();
   const basePrefix = opts.prefix ?? DEFAULT_PREFIX;
@@ -2496,11 +2915,13 @@ export async function probeHost(target, opts = {}) {
     target,
     runner,
     tracker,
+    secrets: opts.secrets ?? {},
     runSuffix,
     seq: 0,
     dialect: dialectForOs(target.os),
     defaultCwd: target.machine ? target.projects ?? null : tmpdir(),
     reachable: false,
+    isolatedGuardTriggered: false,
     schema: null,
     schemaMethods: [],
     initialSnapshot: null,
@@ -2526,7 +2947,7 @@ export async function probeHost(target, opts = {}) {
   };
 
   const resultsByOp = new Map();
-  let toolchain = emptyToolchain();
+  let toolchain = unknownToolchain("host not probed");
   let cleanup = {
     ok: true,
     prefix: tracker.runPrefix,
@@ -2550,9 +2971,30 @@ export async function probeHost(target, opts = {}) {
         );
         continue;
       }
+      if (opId !== "available" && ctx.isolatedGuardTriggered) {
+        resultsByOp.set(
+          opId,
+          opResult(opId, {
+            status: "skipped",
+            native: opId !== "exec" && opId !== "put" && opId !== "epoch",
+            durationMs: 0,
+            summary: "Skipped: Windows default session has active workspaces; pass --machine-override windows=<isolated-label>",
+          }),
+        );
+        continue;
+      }
       try {
         const res = await PROBE_HANDLERS[opId](ctx);
         resultsByOp.set(opId, res);
+        if (
+          opId === "available" &&
+          ctx.reachable &&
+          opts.requireIsolatedIfActive &&
+          (ctx.initialSnapshot?.workspaces?.length ?? 0) > 0
+        ) {
+          ctx.isolatedGuardTriggered = true;
+          toolchain = unknownToolchain("skipped active Windows default session");
+        }
       } catch (err) {
         resultsByOp.set(
           opId,
@@ -2560,20 +3002,24 @@ export async function probeHost(target, opts = {}) {
             status: "error",
             native: false,
             durationMs: 0,
-            summary: `Unhandled probe error: ${err?.message ?? String(err)}`,
-            error: err?.message ?? String(err),
+            summary: `Unhandled probe error: ${sanitizeErrorText(err?.message ?? String(err), ctx.secrets)}`,
+            error: sanitizeErrorText(err?.message ?? String(err), ctx.secrets),
           }),
         );
       }
     }
 
-    if (ctx.reachable && ctx.basePaneId) {
-      toolchain = await probeToolchain(ctx).catch(() => emptyToolchain());
+    if (ctx.reachable && !ctx.isolatedGuardTriggered && ctx.basePaneId) {
+      toolchain = await probeToolchain(ctx).catch((err) =>
+        unknownToolchain(err?.message ?? "toolchain probe error"),
+      );
     }
   } finally {
-    if (ctx.reachable) {
+    if (ctx.reachable && !ctx.isolatedGuardTriggered) {
       await restorePriorFocus(ctx).catch(() => {});
-      cleanup = await tracker.cleanupAndVerify(runner, target.os);
+      cleanup = await tracker.cleanupAndVerify(runner, target.os, {
+        waitTimeoutMs: ctx.waitTimeoutMs,
+      });
     }
   }
 
@@ -2634,7 +3080,9 @@ export function formatMarkdown(report) {
     const tc = ["git", "gh", "node"]
       .map((t) => {
         const entry = h.toolchain?.[t];
-        return entry?.present ? `${t}: yes` : `${t}: no`;
+        if (entry?.present === true) return `${t}: yes`;
+        if (entry?.present === false) return `${t}: no`;
+        return `${t}: unknown`;
       })
       .join(", ");
     const cleanText = h.cleanup?.ok ? "PASS" : "FAIL (leaked)";
@@ -2677,7 +3125,9 @@ export function formatMarkdown(report) {
 
     const tcLines = ["git", "gh", "node"].map((t) => {
       const entry = h.toolchain?.[t];
-      return entry?.present ? `${t}: \`${mdCell(entry.version ?? "present")}\`` : `${t}: missing`;
+      if (entry?.present === true) return `${t}: \`${mdCell(entry.version ?? "present")}\``;
+      if (entry?.present === false) return `${t}: missing`;
+      return `${t}: unknown${entry?.reason ? ` (${mdCell(entry.reason)})` : ""}`;
     });
     lines.push(`- Toolchain: ${tcLines.join(" | ")}`);
     lines.push(
@@ -2689,37 +3139,70 @@ export function formatMarkdown(report) {
   return `${lines.join("\n")}\n`;
 }
 
-function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWorkspace = false, socketPath = "/tmp/fake-herdr.sock" } = {}) {
-  let idSeq = 10;
-  const workspaces = new Map([
-    ["w1", { workspace_id: "w1", label: "existing-work", focused: true, active_tab_id: "w1:t1" }],
-  ]);
-  const tabs = new Map([
-    ["w1:t1", { tab_id: "w1:t1", workspace_id: "w1", label: "existing-tab", focused: true }],
-  ]);
-  const panes = new Map([
-    [
-      "w1:p1",
-      {
-        pane_id: "w1:p1",
-        workspace_id: "w1",
-        tab_id: "w1:t1",
-        label: "existing-pane",
-        title: "shell",
-        terminal_title: "shell",
-        terminal_title_stripped: "shell",
-        agent_status: "unknown",
-        revision: 1,
-        focused: true,
-        env: {},
-        output: "",
-      },
-    ],
-  ]);
+function unquotePosixSingle(text) {
+  return text.replace(/'\\''/g, "'");
+}
 
-  let focusedWorkspaceId = "w1";
-  let focusedTabId = "w1:t1";
-  let focusedPaneId = "w1:p1";
+function unquotePwshSingle(text) {
+  return text.replace(/''/g, "'");
+}
+
+function createMockHerdrHarness({
+  osName = "linux",
+  unreachable = false,
+  leakWorkspace = false,
+  emptySession = false,
+  ignoreNoFocus = false,
+  ackOnlyWatch = false,
+  failRemoteWait = false,
+  toolchainTimeout = false,
+  rejectSplitCwd = false,
+  stripAnsi = false,
+  timeoutFirstWorkspaceCreate = false,
+  leaveTempFile = false,
+  dropTempRemove = false,
+  socketPath = "/tmp/fake-herdr.sock",
+} = {}) {
+  let idSeq = 10;
+  let wsCreateCalls = 0;
+  const mockTempFiles = new Set();
+  const workspaces = new Map(
+    emptySession
+      ? []
+      : [["w1", { workspace_id: "w1", label: "existing-work", focused: true, active_tab_id: "w1:t1" }]],
+  );
+  const tabs = new Map(
+    emptySession
+      ? []
+      : [["w1:t1", { tab_id: "w1:t1", workspace_id: "w1", label: "existing-tab", focused: true }]],
+  );
+  const panes = new Map(
+    emptySession
+      ? []
+      : [
+          [
+            "w1:p1",
+            {
+              pane_id: "w1:p1",
+              workspace_id: "w1",
+              tab_id: "w1:t1",
+              label: "existing-pane",
+              title: null,
+              terminal_title: null,
+              terminal_title_stripped: null,
+              agent_status: "unknown",
+              revision: 1,
+              focused: true,
+              env: {},
+              output: "",
+            },
+          ],
+        ],
+  );
+
+  let focusedWorkspaceId = emptySession ? null : "w1";
+  let focusedTabId = emptySession ? null : "w1:t1";
+  let focusedPaneId = emptySession ? null : "w1:p1";
 
   const mockSchema = {
     protocol: 22,
@@ -2766,24 +3249,55 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
 
   function simulateShell(pane, text) {
     let m = text.match(/P55RDY_'\s*(?:\+\s*)?'([^']+)'/);
-    if (m) pane.output += `P55RDY_${m[1]}\n`;
-
-    m = text.match(/P55S_".*?\s'([^']+)'\s'([^']+)'/);
     if (m) {
-      const [, tok, argVal] = m;
+      if (!(failRemoteWait && m[1].includes("_wat_"))) {
+        pane.output += `P55RDY_${m[1]}\n`;
+      }
+    }
+
+    m = text.match(/sh -c '.*?exit 42' _ '([^']+)' '((?:[^']|'\\'')*)';/);
+    if (m) {
+      const tok = m[1];
+      const argVal = unquotePosixSingle(m[2]);
       pane.output += `P55S_${tok}\nARG=${argVal} ENV=${pane.env.PROBE_55_VAR ?? ""}\nP55E_${tok}:42\n`;
     }
-    m = text.match(/P55S_' \+ '([^']+)'\); Write-Output \('ARG=([^ ]+) ENV='/);
+    m = text.match(/& node -e '.*?process\.exit\(42\)' -- '([^']+)' '((?:[^']|'')*)';/);
     if (m) {
-      const [, tok, argVal] = m;
+      const tok = m[1];
+      const argVal = unquotePwshSingle(m[2]);
       pane.output += `P55S_${tok}\nARG=${argVal} ENV=${pane.env.PROBE_55_VAR ?? ""}\nP55E_${tok}:42\n`;
     }
 
     m = text.match(/FromBase64String\('([^']+)'\)|printf '%s' '([^']+)' \| base64/);
     const putTok = text.match(/P55PUT_'\s*(?:\+\s*)?'([^']+)'/);
+    const putFile = text.match(/TMPDIR:-\/tmp\}\/([^"]+)"|Join-Path \$env:TEMP '([^']+)'/);
     if (m && putTok) {
       const b64 = m[1] || m[2];
-      pane.output += `P55PUT_${putTok[1]}:${b64}:gone\n`;
+      const fname = putFile?.[1] || putFile?.[2];
+      if (leaveTempFile && fname) mockTempFiles.add(fname);
+      pane.output += `P55PUT_${putTok[1]}:${b64}:${leaveTempFile ? "exists" : "gone"}\n`;
+    }
+
+    const rmTok = text.match(/P55RM_'\s*(?:\+\s*)?'([^']+)'/);
+    if (rmTok && !dropTempRemove) {
+      const fname = putFile?.[1] || putFile?.[2];
+      if (fname) mockTempFiles.delete(fname);
+      const status = fname && mockTempFiles.has(fname) ? "exists" : "gone";
+      pane.output += `P55RM_${rmTok[1]}:${status}\n`;
+    }
+
+    const ttlTok = text.match(/P55TTL_'\s*(?:\+\s*)?'([^']+)'/);
+    if (ttlTok) {
+      const ttlVal =
+        text.match(/\\033\]0;%s\\007' '((?:[^']|'\\'')*)'/)?.[1] ??
+        text.match(/\]0;" \+ '((?:[^']|'')*)'/)?.[1] ??
+        null;
+      if (ttlVal) {
+        const cleanTitle = text.includes("\\033]0;") ? unquotePosixSingle(ttlVal) : unquotePwshSingle(ttlVal);
+        pane.terminal_title = cleanTitle;
+        pane.terminal_title_stripped = cleanTitle;
+      }
+      pane.output += `P55TTL_${ttlTok[1]}\n`;
     }
 
     m = text.match(/P55SND_'\s*(?:\+\s*)?'([^']+)'/);
@@ -2810,7 +3324,7 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
     if (m) pane.output += `P55SPL_${m[1]}:${pane.env.PROBE_55_SPLIT ?? ""}\n`;
 
     m = text.match(/P55TCD_'\s*(?:\+\s*)?'([^']+)'/);
-    if (m) {
+    if (m && !toolchainTimeout) {
       const tok = m[1];
       pane.output += `P55TC_${tok}:git:1:git version 2.45.0\n`;
       pane.output += `P55TC_${tok}:gh:1:gh version 2.50.0 (2026-01-01)\n`;
@@ -2863,7 +3377,7 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
       if (unreachable) return errJson("machine_unreachable", "ssh connection refused");
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ status: "connected", version: "0.9.5", protocol: 22 }),
+        stdout: JSON.stringify([{ id: "mock-id", label: args[2], status: "reachable", error: null }]),
         stderr: "",
       };
     }
@@ -2901,10 +3415,11 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
         return okJson({ type: "workspace_list", workspaces: [...workspaces.values()] });
       }
       if (sub === "create") {
+        wsCreateCalls += 1;
         const wsId = `w${++idSeq}`;
         const tabId = `${wsId}:t1`;
         const paneId = `${wsId}:p1`;
-        const focus = args.includes("--focus");
+        const focus = args.includes("--focus") || ignoreNoFocus || focusedWorkspaceId === null;
         const label = parseFlagValue(args, "--label") ?? wsId;
         const env = parseEnvFlags(args);
         const ws = { workspace_id: wsId, label, focused: focus, active_tab_id: tabId };
@@ -2914,9 +3429,9 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
           workspace_id: wsId,
           tab_id: tabId,
           label: null,
-          title: osName === "windows" ? "pwsh" : "zsh",
-          terminal_title: osName === "windows" ? "pwsh" : "zsh",
-          terminal_title_stripped: osName === "windows" ? "pwsh" : "zsh",
+          title: null,
+          terminal_title: null,
+          terminal_title_stripped: null,
           agent_status: "unknown",
           revision: 1,
           focused: focus,
@@ -2932,6 +3447,9 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
           focusedPaneId = paneId;
         }
         syncFocusFlags();
+        if (timeoutFirstWorkspaceCreate && wsCreateCalls === 1) {
+          return { exitCode: 1, stdout: "", stderr: "Command failed: herdr (timed out)", timedOut: true };
+        }
         return okJson({ type: "workspace_created", workspace: ws, tab, root_pane: pane });
       }
       if (sub === "get") {
@@ -2987,9 +3505,9 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
           workspace_id: wsId,
           tab_id: tabId,
           label: null,
-          title: "shell",
-          terminal_title: "shell",
-          terminal_title_stripped: "shell",
+          title: null,
+          terminal_title: null,
+          terminal_title_stripped: null,
           agent_status: "unknown",
           revision: 1,
           focused: focus,
@@ -3051,15 +3569,18 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
       if (sub === "split") {
         const target = panes.get(args[2]);
         if (!target) return errJson("pane_not_found", `pane ${args[2]} not found`);
+        if (rejectSplitCwd && args.includes("PROBE_55_SPLIT=1") && args.includes("--cwd")) {
+          return errJson("invalid_cwd", "cwd rejected");
+        }
         const paneId = `${target.workspace_id}:p${++idSeq}`;
         const pane = {
           pane_id: paneId,
           workspace_id: target.workspace_id,
           tab_id: target.tab_id,
           label: null,
-          title: "shell",
-          terminal_title: "shell",
-          terminal_title_stripped: "shell",
+          title: null,
+          terminal_title: null,
+          terminal_title_stripped: null,
           agent_status: "unknown",
           revision: 1,
           focused: args.includes("--focus"),
@@ -3078,7 +3599,6 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
         return okJson({ type: "pane_info", pane: rest });
       }
       if (sub === "focus") {
-        // Real CLI requires --direction, rejecting a bare pane ID
         if (!args.includes("--direction")) {
           return { exitCode: 2, stdout: "", stderr: "error: missing required --direction" };
         }
@@ -3108,7 +3628,7 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
         const p = panes.get(args[2]);
         if (!p) return errJson("pane_not_found", `pane ${args[2]} not found`);
         const keys = args.slice(3);
-        const valid = new Set(["enter", "esc", "ctrl+c", "backspace", "up"]);
+        const valid = new Set(["enter", "esc", "ctrl+c", "ctrl+d", "backspace", "up"]);
         if (keys.some((k) => !valid.has(k))) return errJson("invalid_key", "unknown key");
         if (keys.includes("enter") && p.pendingText) {
           simulateShell(p, p.pendingText);
@@ -3130,7 +3650,7 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
         const p = panes.get(args[2]);
         if (!p) return errJson("pane_not_found", `pane ${args[2]} not found`);
         const isAnsi = parseFlagValue(args, "--format") === "ansi" || args.includes("--ansi");
-        const text = isAnsi ? p.output : p.output.replace(/\x1b\[[0-9;]*m/g, "");
+        const text = isAnsi && !stripAnsi ? p.output : p.output.replace(/\x1b\[[0-9;]*m/g, "");
         return { exitCode: 0, stdout: text, stderr: "" };
       }
       if (sub === "process-info") {
@@ -3148,7 +3668,7 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
       }
     }
 
-    if (args[0] === "agent" && args[1] === "get") {
+    if (args[0] === "agent" && ["get", "focus", "prompt"].includes(args[1])) {
       return errJson("agent_not_found", `no recognized agent in pane ${args[2]}`);
     }
 
@@ -3167,19 +3687,29 @@ function createMockHerdrHarness({ osName = "linux", unreachable = false, leakWor
       if (typeof opts.onAfterFirstLine === "function") {
         await opts.onAfterFirstLine();
       }
+      if (ackOnlyWatch) {
+        return {
+          ok: true,
+          responses: [{ id: reqObj.id, result: { type: "subscription_started" } }],
+          timedOut: true,
+          error: null,
+          durationMs: 2500,
+        };
+      }
       return {
         ok: true,
         responses: [
           { id: reqObj.id, result: { type: "subscription_started" } },
-          { event: { type: "pane_updated" } },
+          { event: { type: "tab_renamed" } },
         ],
+        timedOut: false,
         durationMs: 2,
       };
     }
     return { ok: false, responses: [], error: "unsupported mock method", durationMs: 1 };
   }
 
-  return { execFile, socketProbe };
+  return { execFile, socketProbe, workspaces, mockTempFiles };
 }
 
 export async function runSelfTest() {
@@ -3393,6 +3923,226 @@ export async function runSelfTest() {
     leakedInOutput.length ? `leaked: ${leakedInOutput.join(", ")}` : "ok",
   );
 
+  const flowAndCommentYaml = [
+    "hosts:",
+    '  flow-linux: { os: "linux", projects: /home/dev/work, herdr: "h-linux" } # flow entry',
+    "  flow-mac: { os: macos, projects: /Users/dev/work, herdr: h-mac }",
+    "  block-win:",
+    '    os: "windows" # quoted with comment',
+    '    herdr: "h-win" # comment',
+  ].join("\n");
+  const flowTargets = parseHostsConfig(flowAndCommentYaml, "darwin");
+  assert(
+    "parseHostsConfig reads flow maps and strips quotes before inline comments",
+    flowTargets.length === 4 &&
+      flowTargets[1].role === "the Linux host" &&
+      flowTargets[1].machine === "h-linux" &&
+      flowTargets[2].role === "the macOS host" &&
+      flowTargets[2].machine === "h-mac" &&
+      flowTargets[3].role === "the Windows host" &&
+      flowTargets[3].machine === "h-win",
+    JSON.stringify(flowTargets),
+  );
+
+  const overridden = selectAndOverrideTargets(flowTargets, {
+    hostFilter: "macos",
+    overrides: parseMachineOverrides(["macos=iso-mac"]),
+  });
+  const overriddenAll = selectAndOverrideTargets(flowTargets, {
+    overrides: parseMachineOverrides(["macos=iso-mac"]),
+  });
+  assert(
+    "selectAndOverrideTargets matches role only so macos never retargets macOS controller",
+    overridden.length === 1 &&
+      overridden[0].role === "the macOS host" &&
+      overridden[0].machine === "iso-mac" &&
+      overriddenAll[0].role === "the controller" &&
+      overriddenAll[0].machine === null,
+    JSON.stringify({ overridden, ctrl: overriddenAll[0] }),
+  );
+
+  const rawErr = "ssh: unknown-user@192.0.2.55: Permission denied. Clone /srv/secret-repo and /Users/alice/code.";
+  const scrubbedErr = sanitizeErrorText(rawErr, secrets);
+  assert(
+    "sanitizeErrorText scrubs unknown logins, IPv4 addresses, and absolute paths",
+    !scrubbedErr.includes("unknown-user") &&
+      !scrubbedErr.includes("192.0.2.55") &&
+      !scrubbedErr.includes("/srv/secret-repo") &&
+      !scrubbedErr.includes("alice"),
+    scrubbedErr,
+  );
+
+  const tmpUnverifiedHarness = createMockHerdrHarness({ osName: "linux", leaveTempFile: true, dropTempRemove: true });
+  const tmpUnverifiedReport = await probeHost(targets[1], {
+    execFile: tmpUnverifiedHarness.execFile,
+    socketProbe: tmpUnverifiedHarness.socketProbe,
+    runSuffix: "t5",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "cleanup reports leaked temp file when removal is unverified",
+    tmpUnverifiedReport.operations.put.status === "error" &&
+      tmpUnverifiedReport.cleanup.ok === false &&
+      tmpUnverifiedReport.cleanup.leaked.tempFiles.length === 1 &&
+      tmpUnverifiedHarness.mockTempFiles.size === 1,
+    JSON.stringify(tmpUnverifiedReport.cleanup),
+  );
+
+  const tmpVerifiedHarness = createMockHerdrHarness({ osName: "linux", leaveTempFile: true, dropTempRemove: false });
+  const tmpVerifiedReport = await probeHost(targets[1], {
+    execFile: tmpVerifiedHarness.execFile,
+    socketProbe: tmpVerifiedHarness.socketProbe,
+    runSuffix: "t6",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "cleanup verifies temp file gone before counting it closed",
+    tmpVerifiedReport.cleanup.ok === true &&
+      tmpVerifiedReport.cleanup.closed.tempFiles === 1 &&
+      tmpVerifiedReport.cleanup.leaked.tempFiles.length === 0 &&
+      tmpVerifiedHarness.mockTempFiles.size === 0,
+    JSON.stringify(tmpVerifiedReport.cleanup),
+  );
+
+  const timeoutCreateHarness = createMockHerdrHarness({ osName: "linux", timeoutFirstWorkspaceCreate: true });
+  const timeoutCreateReport = await probeHost(targets[1], {
+    execFile: timeoutCreateHarness.execFile,
+    socketProbe: timeoutCreateHarness.socketProbe,
+    runSuffix: "t7",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "cleanup sweeps and closes untracked workspace left by timed-out create",
+    timeoutCreateReport.cleanup.ok === true &&
+      timeoutCreateReport.cleanup.leaked.workspaces.length === 0 &&
+      timeoutCreateHarness.workspaces.size === 1 &&
+      timeoutCreateHarness.workspaces.has("w1"),
+    JSON.stringify({ cleanup: timeoutCreateReport.cleanup, remaining: [...timeoutCreateHarness.workspaces.keys()] }),
+  );
+
+  const emptyHarness = createMockHerdrHarness({ osName: "windows", emptySession: true });
+  const emptyReport = await probeHost(targets[3], {
+    execFile: emptyHarness.execFile,
+    socketProbe: emptyHarness.socketProbe,
+    runSuffix: "t8",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "empty session reports partial (not works) for adopt and find",
+    emptyReport.operations.adopt.status === "partial" &&
+      emptyReport.operations.adopt.details.preExistingFound === false &&
+      emptyReport.operations.find.status === "partial" &&
+      emptyReport.operations.find.details.preExistingWorkspaceChecked === false &&
+      emptyReport.operations.find.details.preExistingTabChecked === false,
+    JSON.stringify({ adopt: emptyReport.operations.adopt, find: emptyReport.operations.find }),
+  );
+
+  const badNoFocusHarness = createMockHerdrHarness({ osName: "macos", ignoreNoFocus: true });
+  const badNoFocusReport = await probeHost(targets[0], {
+    execFile: badNoFocusHarness.execFile,
+    socketProbe: badNoFocusHarness.socketProbe,
+    runSuffix: "t9",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "open reports error and omits no-focus ok when --no-focus steals focus",
+    badNoFocusReport.operations.open.status === "error" &&
+      badNoFocusReport.operations.open.details.noFocusPreservedPrior === false &&
+      !badNoFocusReport.operations.open.summary.includes("no-focus ok"),
+    JSON.stringify(badNoFocusReport.operations.open),
+  );
+
+  const ackWatchHarness = createMockHerdrHarness({ osName: "macos", ackOnlyWatch: true });
+  const ackWatchReport = await probeHost(targets[0], {
+    execFile: ackWatchHarness.execFile,
+    socketProbe: ackWatchHarness.socketProbe,
+    runSuffix: "t10",
+    settleMs: 0,
+    secrets,
+  });
+  const failRemoteWatchHarness = createMockHerdrHarness({ osName: "linux", failRemoteWait: true });
+  const failRemoteWatchReport = await probeHost(targets[1], {
+    execFile: failRemoteWatchHarness.execFile,
+    socketProbe: failRemoteWatchHarness.socketProbe,
+    runSuffix: "t11",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "watch reports error when local live event times out or remote wait fails",
+    ackWatchReport.operations.watch.status === "error" &&
+      ackWatchReport.operations.watch.details.liveEventReceived === false &&
+      failRemoteWatchReport.operations.watch.status === "error" &&
+      failRemoteWatchReport.operations.watch.details.singleShotWaitOk === false,
+    JSON.stringify({ local: ackWatchReport.operations.watch, remote: failRemoteWatchReport.operations.watch }),
+  );
+
+  const degradedHarness = createMockHerdrHarness({
+    osName: "linux",
+    toolchainTimeout: true,
+    rejectSplitCwd: true,
+    stripAnsi: true,
+  });
+  const degradedReport = await probeHost(targets[1], {
+    execFile: degradedHarness.execFile,
+    socketProbe: degradedHarness.socketProbe,
+    runSuffix: "t12",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "toolchain timeout reports unknown, split cwd drop and stripped ANSI report partial",
+    degradedReport.toolchain.git.present === null &&
+      degradedReport.toolchain.git.status === "unknown" &&
+      degradedReport.operations.split.status === "partial" &&
+      degradedReport.operations.split.details.rightCwdFallbackUsed === true &&
+      degradedReport.operations.capture.status === "partial" &&
+      degradedReport.operations.capture.details.ansiOk === false,
+    JSON.stringify({
+      toolchain: degradedReport.toolchain.git,
+      split: degradedReport.operations.split,
+      capture: degradedReport.operations.capture,
+    }),
+  );
+
+  const guardedWinHarness = createMockHerdrHarness({ osName: "windows" });
+  const guardedWinReport = await probeHost(targets[3], {
+    execFile: guardedWinHarness.execFile,
+    socketProbe: guardedWinHarness.socketProbe,
+    requireIsolatedIfActive: true,
+    runSuffix: "t13",
+    settleMs: 0,
+    secrets,
+  });
+  assert(
+    "active Windows default guard skips mutating ops and creates zero workspaces",
+    guardedWinReport.operations.available.status === "works" &&
+      guardedWinReport.operations.open.status === "skipped" &&
+      guardedWinHarness.workspaces.size === 1 &&
+      guardedWinReport.cleanup.ok === true,
+    JSON.stringify({ open: guardedWinReport.operations.open, wsCount: guardedWinHarness.workspaces.size }),
+  );
+
+  assert(
+    "keys, focus, send, and status probe C-d, agent focus/prompt, and OSC title directly",
+    ctrlReport.operations.keys.details.translations["C-d"]?.ok === true &&
+      ctrlReport.operations.focus.details.agentFocusOnShellPane?.acceptedPaneIdSyntax === true &&
+      ctrlReport.operations.send.details.agentPromptOnShellPane?.acceptedPaneIdSyntax === true &&
+      ctrlReport.operations.status.details.fields.title.initialObserved === null &&
+      ctrlReport.operations.status.details.fields.title.titlePopulatedOnOsc === true,
+    JSON.stringify({
+      cd: ctrlReport.operations.keys.details.translations["C-d"],
+      agentFocus: ctrlReport.operations.focus.details.agentFocusOnShellPane,
+      agentPrompt: ctrlReport.operations.send.details.agentPromptOnShellPane,
+      title: ctrlReport.operations.status.details.fields.title,
+    }),
+  );
+
   const passed = results.filter((r) => r.ok).length;
   const failed = results.length - passed;
   return { ok: failed === 0, passed, failed, results };
@@ -3413,6 +4163,23 @@ function parseMachineOverrides(rawList = []) {
   return overrides;
 }
 
+export function selectAndOverrideTargets(targets, { hostFilter = null, overrides = [] } = {}) {
+  const cloned = targets.map((t) => ({ ...t, machineOverridden: Boolean(t.machineOverridden) }));
+  for (const ov of overrides) {
+    for (const target of cloned) {
+      if (target.role.toLowerCase().includes(ov.roleFilter)) {
+        target.machine = ov.machine;
+        target.machineOverridden = true;
+      }
+    }
+  }
+  if (hostFilter) {
+    const needle = hostFilter.toLowerCase();
+    return cloned.filter((t) => t.role.toLowerCase().includes(needle));
+  }
+  return cloned;
+}
+
 function usageText() {
   return [
     "Usage: bun tools/lane-probe/herdr.mjs [options]",
@@ -3422,10 +4189,10 @@ function usageText() {
     "  --format <both|json|markdown>      Output format (default both)",
     "  --json-out <path>                  Write JSON report to file",
     "  --md-out <path>                    Write Markdown report to file",
-    "  --host <role-substring>            Filter probed hosts (e.g. controller, linux, macos, windows)",
+    "  --host <role-substring>            Filter probed hosts by role (controller, linux, macos, windows)",
     "  --machine-override <role>=<label>  Override herdr machine label for a host role (repeatable)",
     "  --session <name>                   Use a named local herdr session for the controller",
-    "  --prefix <prefix>                  Prefix for probe artifacts (default probe-55-)",
+    "  --prefix <prefix>                  Prefix for probe artifacts (must start with probe-55-, default probe-55-)",
     "  --self-test                        Run built-in unit tests and exit",
     "  --help, -h                         Show this help",
   ].join("\n");
@@ -3470,25 +4237,22 @@ async function main(argv = process.argv.slice(2)) {
     throw new Error(`Invalid --format "${format}": expected both, json, or markdown`);
   }
 
+  if (!values.prefix.startsWith(DEFAULT_PREFIX)) {
+    throw new Error(`Invalid --prefix "${values.prefix}": must start with "${DEFAULT_PREFIX}"`);
+  }
+
   const configPath = values.config
     ? resolve(values.config)
     : join(homedir(), ".config", "lane", "config.yaml");
   const yamlText = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
-  let targets = parseHostsConfig(yamlText, process.platform);
+  const parsedTargets = parseHostsConfig(yamlText, process.platform);
 
   const overrides = parseMachineOverrides(values["machine-override"] ?? []);
-  const overrideMachines = [];
-  for (const ov of overrides) {
-    overrideMachines.push(ov.machine);
-    for (const target of targets) {
-      if (
-        target.role.toLowerCase().includes(ov.roleFilter) ||
-        target.os.toLowerCase().includes(ov.roleFilter)
-      ) {
-        target.machine = ov.machine;
-      }
-    }
-  }
+  const overrideMachines = overrides.map((ov) => ov.machine);
+  const targets = selectAndOverrideTargets(parsedTargets, {
+    hostFilter: values.host ?? null,
+    overrides,
+  });
 
   const localUser = (() => {
     try {
@@ -3512,18 +4276,12 @@ async function main(argv = process.argv.slice(2)) {
     accounts: localUser ? [localUser] : [],
   });
 
-  if (values.host) {
-    const needle = values.host.toLowerCase();
-    targets = targets.filter(
-      (t) => t.role.toLowerCase().includes(needle) || t.os.toLowerCase().includes(needle),
-    );
-  }
-
   const hostReports = [];
   for (const target of targets) {
     const hostReport = await probeHost(target, {
       prefix: values.prefix,
       session: values.session ?? null,
+      requireIsolatedIfActive: target.os === "windows" && !target.machineOverridden,
       secrets,
     });
     hostReports.push(hostReport);

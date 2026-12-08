@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { LaneError } from "../errors.mjs";
 
 /**
@@ -267,6 +268,12 @@ export async function conformance(makeDriver, options = {}) {
     assert.ok(complete, `pane markers missing at deadline: ${missing.join(", ")}`);
   }
 
+  async function captureText(driver, ref) {
+    const raw = await driver.capture(ref, {});
+    assert.equal(typeof raw, "string");
+    return stripVTControlCharacters(raw);
+  }
+
   function readFocus(driver) {
     return options.readFocus ? options.readFocus(driver, host) : driver.readFocus?.(host);
   }
@@ -400,6 +407,11 @@ export async function conformance(makeDriver, options = {}) {
         { cwd: workCwd },
       );
       assert.equal(failRes.code, 7);
+
+      const withinDeadline = await driver.exec(host, [nodeBin, "-p", "6 * 7"], { timeoutMs: caseTimeoutMs });
+      assert.equal(withinDeadline.code, 0);
+      assert.equal(withinDeadline.stdout.trim(), "42");
+
       let timed;
       try {
         timed = await driver.exec(host, [nodeBin, "-e", "setTimeout(()=>{},60000)"], { timeoutMs: 100 });
@@ -461,10 +473,10 @@ export async function conformance(makeDriver, options = {}) {
       assert.ok(refAgent.length > 0);
       assert.equal(await driver.alive(refAgent), true);
       const agentCaptured = await waitUntil(async () =>
-        (await driver.capture(refAgent, {})).includes("PANE_ONE_AGENT_MARKER"),
+        (await captureText(driver, refAgent)).includes("PANE_ONE_AGENT_MARKER"),
       );
       assert.equal(agentCaptured, true, "expected agent:true pane ref to capture PANE_ONE_AGENT_MARKER");
-      const agentOut = await driver.capture(refAgent, {});
+      const agentOut = await captureText(driver, refAgent);
       assert.ok(!agentOut.includes("PANE_ZERO_MARKER"), "expected agent:true pane ref not to capture pane 0");
       await verifyOpenMarkers(driver, [mA0, mA1]);
 
@@ -498,10 +510,10 @@ export async function conformance(makeDriver, options = {}) {
       assert.ok(refFirstAgent.length > 0);
       assert.equal(await driver.alive(refFirstAgent), true);
       const firstAgentCaptured = await waitUntil(async () =>
-        (await driver.capture(refFirstAgent, {})).includes("FIRST_AGENT_MARKER"),
+        (await captureText(driver, refFirstAgent)).includes("FIRST_AGENT_MARKER"),
       );
       assert.equal(firstAgentCaptured, true, "expected first agent:true pane ref to capture FIRST_AGENT_MARKER");
-      const firstAgentOut = await driver.capture(refFirstAgent, {});
+      const firstAgentOut = await captureText(driver, refFirstAgent);
       assert.ok(
         !firstAgentOut.includes("SECOND_AGENT_MARKER"),
         "expected first agent:true pane ref not to capture second agent:true pane",
@@ -534,10 +546,10 @@ export async function conformance(makeDriver, options = {}) {
       assert.ok(refFallback.length > 0);
       assert.equal(await driver.alive(refFallback), true);
       const fallbackCaptured = await waitUntil(async () =>
-        (await driver.capture(refFallback, {})).includes("FALLBACK_ZERO_MARKER"),
+        (await captureText(driver, refFallback)).includes("FALLBACK_ZERO_MARKER"),
       );
       assert.equal(fallbackCaptured, true, "expected fallback pane ref to capture FALLBACK_ZERO_MARKER");
-      const fallbackOut = await driver.capture(refFallback, {});
+      const fallbackOut = await captureText(driver, refFallback);
       assert.ok(!fallbackOut.includes("FALLBACK_ONE_MARKER"), "expected fallback pane ref not to capture pane 1");
       await verifyOpenMarkers(driver, [mC0, mC1]);
     });
@@ -621,10 +633,10 @@ export async function conformance(makeDriver, options = {}) {
       );
       assert.equal(await driver.alive(ref), true);
       const winCaptured = await waitUntil(async () =>
-        (await driver.capture(ref, {})).includes("WIN_ONE_AGENT_MARKER"),
+        (await captureText(driver, ref)).includes("WIN_ONE_AGENT_MARKER"),
       );
       assert.equal(winCaptured, true, "expected session ref to capture WIN_ONE_AGENT_MARKER");
-      const winOut = await driver.capture(ref, {});
+      const winOut = await captureText(driver, ref);
       assert.ok(!winOut.includes("WIN_ZERO_P0_MARKER"), "expected session ref not to capture window 0 pane 0");
       assert.ok(!winOut.includes("WIN_ZERO_P1_MARKER"), "expected session ref not to capture window 0 pane 1");
       await verifyOpenMarkers(driver, [mW0P0, mW0P1, mW1P0]);
@@ -795,8 +807,7 @@ export async function conformance(makeDriver, options = {}) {
       await driver.send(ref, "line-one", { submit: true, paste: false });
       await driver.send(ref, "line-two\nline-three", { submit: true, paste: true });
       const captured = await waitUntil(async () => {
-        const full = await driver.capture(ref, {});
-        assert.equal(typeof full, "string");
+        const full = await captureText(driver, ref);
         return full.includes("line-one") && full.includes("line-three");
       });
       assert.ok(captured, "expected capture to contain the submitted text");
@@ -933,20 +944,32 @@ export async function conformance(makeDriver, options = {}) {
 
     await runCase("focus succeeds", async (driver, track) => {
       for (const mode of ["window", "session"]) {
-        const previous = await readFocus(driver);
-        const ref = track(
-          await driver.open(host, {
-            name: uniqueName("focus"),
-            cwd: workCwd,
-            mode,
-            focus: false,
-            windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
-          }),
-        );
+        const opts = {
+          name: uniqueName("focus"),
+          cwd: workCwd,
+          mode,
+          focus: false,
+          windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
+        };
+        let previous = await readFocus(driver);
+        const ref = track(await driver.open(host, opts));
         if (previous !== undefined) {
           assert.equal(await readFocus(driver), previous, `focus:false must preserve the caller's view in ${mode} mode`);
         }
-        await driver.focus(ref);
+        if (mode === "window") {
+          if (previous === null) {
+            track(await driver.open(host, { ...opts, name: uniqueName("focus-baseline"), focus: true }));
+            previous = await readFocus(driver);
+          }
+          await driver.focus(ref);
+          if (previous != null) {
+            const current = await readFocus(driver);
+            assert.notEqual(current, null, "focused window must be visible");
+            assert.notEqual(current, previous, "focus must bring the new window to the front");
+          } else if (previous === null) {
+            skipped.push("focus: no visible window to compare after switching");
+          }
+        }
       }
       if (!options.readFocus && !driver.readFocus) {
         skipped.push("open: focus:false and find focus identity (pass options.readFocus to observe the caller’s view)");
@@ -984,23 +1007,27 @@ export async function conformance(makeDriver, options = {}) {
           windows: [{ panes: [{ argv, env: markerEnv("parent"), agent: true }] }],
         }),
       );
-      assert.ok(await waitUntil(async () => (await driver.capture(ref, {})).includes(markerPrefix + "parent")),
+      assert.ok(await waitUntil(async () => (await captureText(driver, ref)).includes(markerPrefix + "parent")),
         "argv pane environment missing from capture");
-      const splitRef = track(await driver.split(ref, {
-        cwd: workCwd, argv, split: "horizontal",
-        env: { LANE_CONF_PREFIX: markerPrefix, ...markerEnv("child") },
-      }));
-      assert.ok(await waitUntil(async () => (await driver.capture(splitRef, {})).includes(markerPrefix + "child")),
-        "split pane environment missing from capture");
-      assert.equal(typeof splitRef, "string");
-      assert.ok(splitRef.length > 0);
-      assert.notEqual(splitRef, ref);
-      assert.equal(await driver.alive(ref), true);
-      assert.equal(await driver.alive(splitRef), true);
+      for (const pane of [
+        { argv, env: { LANE_CONF_PREFIX: markerPrefix, ...markerEnv("child") } },
+        { run: stayAliveRun },
+      ]) {
+        const splitRef = track(await driver.split(ref, { ...pane, cwd: workCwd, split: "horizontal" }));
+        if (pane.argv) {
+          assert.ok(await waitUntil(async () => (await captureText(driver, splitRef)).includes(markerPrefix + "child")),
+            "split pane environment missing from capture");
+        }
+        assert.equal(typeof splitRef, "string");
+        assert.ok(splitRef.length > 0);
+        assert.notEqual(splitRef, ref);
+        assert.equal(await driver.alive(ref), true);
+        assert.equal(await driver.alive(splitRef), true);
 
-      await driver.close(splitRef);
-      assert.equal(await driver.alive(splitRef), false);
-      assert.equal(await driver.alive(ref), true);
+        await driver.close(splitRef);
+        assert.equal(await driver.alive(splitRef), false);
+        assert.equal(await driver.alive(ref), true);
+      }
     });
 
     await runCase("adopt returns null for unknown id and ref when scripted", async (driver) => {

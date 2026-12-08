@@ -5,6 +5,46 @@ import { dirname, join } from "node:path";
 import { conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 
+test("background session focus checks work without an attached client", async () => {
+  const summary = await conformance(() => {
+    const driver = createTestDriver();
+    const sessions = new Set();
+    return {
+      ...driver,
+      async open(host, opts) {
+        const ref = await driver.open(host, opts);
+        if (opts.mode === "session") sessions.add(ref);
+        return ref;
+      },
+      async focus(ref) {
+        if (sessions.has(ref)) throw new Error("no current client");
+        return driver.focus(ref);
+      },
+    };
+  });
+  expect(summary.failed).toBe(0);
+});
+
+test("a background window preserves an initially empty view", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      open(host, opts) {
+        const stealsEmptyView = opts.mode === "window" && driver.readFocus(host) === null;
+        return driver.open(host, { ...opts, focus: opts.focus || stealsEmptyView });
+      },
+    };
+  })).rejects.toThrow(/focus:false must preserve/);
+});
+
+test("a window focus must move the visible selection", async () => {
+  await expect(conformance(() => ({
+    ...createTestDriver(),
+    async focus() {},
+  }))).rejects.toThrow(/focus succeeds/);
+});
+
 test("find can issue a focus-only window reference", async () => {
   const summary = await conformance(() => {
     const driver = createTestDriver();
@@ -175,6 +215,20 @@ test("a live observation arriving after the startup deadline fails its case", as
   expect(delayed).toBe(true);
 });
 
+test("conformance matches visible text in captures containing terminal escape codes", async () => {
+  const summary = await conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async capture(ref, opts) {
+        const raw = await driver.capture(ref, opts);
+        return raw.replace(/[-_:]/g, "\x1b[32m$&\x1b[0m");
+      },
+    };
+  }, { timeoutMs: 500 });
+  expect(summary.failed).toBe(0);
+});
+
 test("opaque window refs, delayed startup and watch lasting until abort satisfy the contract", async () => {
   let checkedWindowFocus = false;
   let delayedStatus = false;
@@ -272,14 +326,28 @@ exec node "$@"
   }
 }, 20000);
 
+test("exec must run a command that finishes within its timeout", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      exec(host, argv, opts) {
+        if (opts?.timeoutMs !== undefined) throw new Error("timed exec is unsupported");
+        return driver.exec(host, argv, opts);
+      },
+    };
+  })).rejects.toThrow(/timed exec is unsupported/);
+});
+
 test("exec timeout may reject with an ordinary command failure", async () => {
   const summary = await conformance(() => {
     const driver = createTestDriver();
     return {
       ...driver,
       async exec(host, argv, opts) {
-        if (opts?.timeoutMs) throw new Error("command timed out");
-        return driver.exec(host, argv, opts);
+        const result = await driver.exec(host, argv, opts);
+        if (opts?.timeoutMs && result.code !== 0) throw new Error("command timed out");
+        return result;
       },
     };
   });
@@ -374,4 +442,17 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a remote 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("conformance rejects a driver that only splits argv panes", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      split(ref, pane) {
+        if (pane.run !== undefined) throw new Error("run split unsupported");
+        return driver.split(ref, pane);
+      },
+    };
+  })).rejects.toThrow(/run split unsupported/);
 });

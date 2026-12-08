@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -41,6 +42,78 @@ function extractShellBlocks(markdown) {
     }
   }
   return blocks;
+}
+
+const tempRoot = mkdtempSync(join(tmpdir(), "coordinator-test-"));
+afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+function runFanInWithStub({ finishOrder, failMerge }) {
+  const dir = mkdtempSync(join(tempRoot, "fanin-"));
+  const logPath = join(dir, "lane.log");
+  const stepPath = join(dir, "wait-step");
+  const stubPath = join(dir, "lane");
+  writeFileSync(stepPath, "0");
+  writeFileSync(
+    stubPath,
+    `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(logPath)}
+cmd="$1"
+shift
+case "$cmd" in
+  wait)
+    if [[ " $* " == *" --any "* ]]; then
+      step=$(cat ${JSON.stringify(stepPath)})
+      echo $((step + 1)) > ${JSON.stringify(stepPath)}
+    fi
+    exit 0
+    ;;
+  status)
+    step=$(cat ${JSON.stringify(stepPath)})
+    order=(${finishOrder.map((h) => JSON.stringify(h)).join(" ")})
+    if [ "$#" -eq 1 ]; then
+      for ((i = 0; i < step && i < \${#order[@]}; i++)); do
+        if [ "\${order[$i]}" = "$1" ]; then
+          echo "myproject  session  $1  done  1s  task"
+          exit 0
+        fi
+      done
+      echo "myproject  session  $1  working  1s  task"
+    fi
+    exit 0
+    ;;
+  merge)
+    exit ${failMerge ? 1 : 0}
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`,
+  );
+  chmodSync(stubPath, 0o755);
+
+  const fanInBlock = extractShellBlocks(section(skillText, "### Fan-out and fan-in"))[0];
+  expect(fanInBlock).toBeDefined();
+
+  const result = spawnSync("bash", ["-c", fanInBlock.code], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${dir}:${process.env.PATH ?? ""}`,
+      tmpfile_auth: join(dir, "auth.md"),
+      tmpfile_tests: join(dir, "tests.md"),
+      tmpfile_docs: join(dir, "docs.md"),
+    },
+  });
+  const calls = readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
+  return { status: result.status, stderr: result.stderr, calls };
+}
+
+function commandLines(code) {
+  return code
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
 }
 
 describe("coordinator skill packaging and generator invariants", () => {
@@ -142,17 +215,25 @@ describe("coordinator skill lane CLI and config contracts", () => {
     }
   });
 
-  test("merge step uses lane merge with carried flags and depends on no unbundled merge skill", () => {
+  test("merge step runs lane merge with carried flags, documents recorded base default, and depends on no unbundled merge skill", () => {
     const mergeSection = section(skillText, "### Merge and cleanup");
-    expect(mergeSection).toContain("lane merge");
+    const mergeBlocks = extractShellBlocks(mergeSection);
+    expect(mergeBlocks.length).toBeGreaterThan(0);
+    const mergeCmds = commandLines(mergeBlocks[0].code);
+    expect(mergeCmds.some((line) => /\blane merge lane-a\b/.test(line))).toBe(true);
+    expect(mergeCmds.some((line) => /\blane merge lane-a --into /.test(line))).toBe(true);
+    expect(mergeBlocks[0].code).toMatch(/lane wait lane-a --timeout 120\s*&&\s*\n?\s*lane merge lane-a/);
+
     for (const flag of ["--into", "--rebase", "--squash", "--keep", "--no-verify", "--no-hooks"]) {
       expect(mergeSection).toContain(flag);
     }
+    expect(mergeSection).toContain("recorded base branch");
+    expect(mergeSection).toContain("default branch otherwise");
+    expect(mergeSection).not.toContain("main_branch");
 
-    const fanInSection = section(skillText, "### Fan-out and fan-in");
-    expect(fanInSection).toContain("lane merge auth-module || exit 1");
-    expect(fanInSection).toContain("lane merge docs-update || exit 1");
-    expect(fanInSection).toContain("lane merge api-tests || exit 1");
+    const fanInBlocks = extractShellBlocks(section(skillText, "### Fan-out and fan-in"));
+    expect(fanInBlocks.length).toBeGreaterThan(0);
+    expect(commandLines(fanInBlocks[0].code).some((line) => /\blane merge\b/.test(line))).toBe(true);
 
     const rulesSection = section(skillText, "## Rules");
     expect(rulesSection).toContain("lane merge");
@@ -168,14 +249,15 @@ describe("coordinator skill lane CLI and config contracts", () => {
     expect(skillText).not.toMatch(/\blane config\b/);
   });
 
-  test("documents accurate lane wait exit codes, omits stale exit code 2, and notes tmux state limits", () => {
+  test("documents accurate lane wait exit codes, omits stale exit code 2, and notes tmux wait outcomes", () => {
     const waitSection = section(skillText, "### Wait for status");
     expect(waitSection.length).toBeGreaterThan(0);
     expect(waitSection).toMatch(/`0`[^\n]*target status/);
     expect(waitSection).toMatch(/`1`[^\n]*timeout/);
     expect(waitSection).toMatch(/`3`[^\n]*exited/);
     expect(waitSection).toMatch(/`4`[^\n]*stalled/);
-    expect(waitSection).toMatch(/`tmux`[^\n]*no agent state/);
+    expect(waitSection).toMatch(/`tmux`[^\n]*no agent state[^\n]*never stalls/);
+    expect(waitSection).toMatch(/In `tmux`[^\n]*exit `1` on timeout[^\n]*exit `3` when the agent exits[^\n]*exit `0` if the worktree is removed/);
     expect(skillText).not.toMatch(/worktree not found/i);
     expect(waitSection).not.toMatch(/`2`|\b2\s*=/);
 
@@ -214,12 +296,40 @@ describe("coordinator skill shell snippets", () => {
       const result = spawnSync("bash", ["-n"], { input: code, encoding: "utf8" });
       expect(result.status, `bash -n failed at line ${startLine}: ${result.stderr}`).toBe(0);
 
-      for (const line of code.split("\n")) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith("lane wait ")) {
-          expect(trimmed, `lane wait without --timeout near line ${startLine}: ${trimmed}`).toContain("--timeout");
+      for (const line of commandLines(code)) {
+        if (/\blane wait\b/.test(line)) {
+          expect(line, `lane wait without --timeout near line ${startLine}: ${line}`).toContain("--timeout");
         }
       }
     }
+  });
+
+  test("fan-in block skips later merges, watches remaining lanes, prunes, and exits non-zero when a merge fails", () => {
+    const { status, stderr, calls } = runFanInWithStub({
+      finishOrder: ["docs-update", "api-tests", "auth-module"],
+      failMerge: true,
+    });
+    expect(status, stderr).toBe(1);
+    expect(calls.filter((line) => line.startsWith("merge "))).toEqual(["merge docs-update"]);
+    expect(calls.filter((line) => line.startsWith("capture "))).toEqual([
+      "capture docs-update -n 50",
+      "capture api-tests -n 50",
+      "capture auth-module -n 50",
+    ]);
+    expect(calls.at(-1)).toBe("worktrees --prune --lanes");
+  });
+
+  test("fan-in block merges lanes in completion order and prunes at the end", () => {
+    const { status, stderr, calls } = runFanInWithStub({
+      finishOrder: ["docs-update", "api-tests", "auth-module"],
+      failMerge: false,
+    });
+    expect(status, stderr).toBe(0);
+    expect(calls.filter((line) => line.startsWith("merge "))).toEqual([
+      "merge docs-update",
+      "merge api-tests",
+      "merge auth-module",
+    ]);
+    expect(calls.at(-1)).toBe("worktrees --prune --lanes");
   });
 });

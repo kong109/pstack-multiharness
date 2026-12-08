@@ -129,7 +129,7 @@ The `lane wait` command returns these exit codes:
 
 When `lane wait` exits `4`, the lane was held past the launch grace period without reporting state, often at a startup prompt. Run `lane capture` on the stalled handle and answer any prompt with `lane send`.
 
-Under the local `tmux` driver, `lane status` reports `-` because `tmux` exposes no agent state. In `tmux`, `lane wait --status working` times out with exit `1`, so verify launch progress with `lane capture` and use `lane wait` only for agent exit or worktree removal.
+Under the local `tmux` driver, `lane status` prints `-` because `tmux` exposes no agent state, and a `tmux` lane never stalls. In `tmux`, `lane wait` ends with exit `1` on timeout, exit `3` when the agent exits, or exit `0` if the worktree is removed, so skip `--status working` and check launch progress with `lane capture`.
 
 ### Resume waiting after interruptions
 
@@ -217,19 +217,17 @@ Confirm that the lane agent committed all verified changes before merging. If un
 
 The `lane merge` command supports these flags:
 
-- `--into <branch>` sets the target branch to merge into instead of the configured `main_branch`.
+- `--into <branch>` sets the target branch to merge into instead of the default target (the lane's recorded base branch from `lane add` when that local branch exists, and the default branch otherwise).
 - `--rebase` rebases the lane branch onto the target branch before fast-forward merging.
 - `--squash` squashes the lane's commits into a single commit on the target branch.
 - `-k, --keep` keeps the worktree, session, and branch after merging instead of cleaning them up.
 - `--no-verify` skips pre-merge hooks, and `--no-hooks` skips both pre-merge and pre-remove hooks.
 
 ```bash
-# Ask the lane agent to commit any remaining changes before merging
-lane send lane-a "Stage and commit all verified changes on this branch."
-lane wait lane-a --timeout 120
-
-# Merge the lane branch and clean up its worktree and session
-lane merge lane-a
+# Ask the lane agent to commit any remaining changes, then merge only if wait succeeds
+lane send lane-a "Stage and commit all verified changes on this branch." &&
+  lane wait lane-a --timeout 120 &&
+  lane merge lane-a
 
 # Merge into a specific target branch with rebase or squash
 lane merge lane-a --into main --rebase
@@ -279,31 +277,43 @@ lane add api-tests -b -P "$tmpfile_tests"
 lane add docs-update -b -P "$tmpfile_docs"
 
 # 3. Confirm that every lane started working
-lane wait auth-module api-tests docs-update --status working --timeout 120
+remaining=(auth-module api-tests docs-update)
+status=0
+if lane wait "${remaining[@]}" --status working --timeout 120; then
+  # 4. Wait for finished lanes, review and merge done lanes one at a time, and skip later merges on failure
+  while [ "${#remaining[@]}" -gt 0 ]; do
+    lane wait "${remaining[@]}" --any --timeout 7200 || { status=1; break; }
+    lane status "${remaining[@]}"
+    next_remaining=()
+    for handle in "${remaining[@]}"; do
+      case "$(lane status "$handle")" in
+        *working*|*waiting*|*stalled*)
+          next_remaining+=("$handle")
+          ;;
+        *)
+          lane capture "$handle" -n 50
+          if [ "$status" -eq 0 ] && ! lane merge "$handle"; then
+            status=1
+          fi
+          ;;
+      esac
+    done
+    if [ "${#next_remaining[@]}" -eq "${#remaining[@]}" ]; then
+      status=1
+      break
+    fi
+    remaining=("${next_remaining[@]}")
+  done
+else
+  status=1
+fi
 
-# 4. Wait for the first lane to finish
-lane wait auth-module api-tests docs-update --any --timeout 7200
-
-# 5. Identify the finished lane, review its output, and merge it before continuing
-lane status auth-module api-tests docs-update
-lane capture auth-module -n 50
-lane merge auth-module || exit 1
-
-# 6. Repeat with the remaining lanes so finished work does not sit idle
-lane wait api-tests docs-update --any --timeout 7200
-lane status api-tests docs-update
-lane capture docs-update -n 50
-lane merge docs-update || exit 1
-
-lane wait api-tests --timeout 7200
-lane capture api-tests -n 50
-lane merge api-tests || exit 1
-
-# 7. Prune merged and clean lane worktrees at the end of the run
+# 5. Always prune merged and clean lane worktrees at the end of the run
 lane worktrees --prune --lanes
+exit "$status"
 ```
 
-After each `--any` wait, run `lane status` to identify every lane whose status is `done`. Review and merge those lanes one at a time with `lane merge`, stopping to resolve any non-zero exit before starting the next merge, and drop finished handles from later wait commands.
+After each `--any` wait, run `lane status` to identify every lane whose status is `done`. Review and merge those lanes one at a time with `lane merge`, drop finished handles from later wait commands, record any failed merge to skip later merges without leaving remaining lanes unwatched, and always finish with `lane worktrees --prune --lanes`.
 
 ## Rules
 

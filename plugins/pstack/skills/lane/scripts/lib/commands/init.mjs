@@ -5,6 +5,7 @@ export const command = {
   name: "init",
   aliases: [],
   summary: "Initialize a project configuration file for lane.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

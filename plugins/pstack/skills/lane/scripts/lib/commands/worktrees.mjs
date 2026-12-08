@@ -5,6 +5,7 @@ export const command = {
   name: "worktrees",
   aliases: [],
   summary: "Report or prune stale worktrees across hosts.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

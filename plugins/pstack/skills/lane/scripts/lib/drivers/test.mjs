@@ -35,17 +35,33 @@ function runLocalExec(argv, opts, baseEnv) {
   if (!Array.isArray(argv) || argv.length === 0 || typeof argv[0] !== "string" || argv[0].length === 0) {
     return Promise.reject(new LaneError("error", "exec requires a non-empty argv array"));
   }
+  for (const arg of argv) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      return Promise.reject(new LaneError("error", "exec argv elements must be strings without NUL bytes"));
+    }
+  }
 
   const childEnv = opts?.env ? Object.assign({}, baseEnv, opts.env) : Object.assign({}, baseEnv);
   const timeoutMs = opts?.timeoutMs;
 
   return new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), {
-      cwd: opts?.cwd,
-      env: childEnv,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd: opts?.cwd,
+        env: childEnv,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      reject(
+        new LaneError(
+          "error",
+          `failed to run "${argv[0]}": ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+      return;
+    }
 
     /** @type {Buffer[]} */
     const stdoutChunks = [];
@@ -147,6 +163,7 @@ async function runLocalPut(localPath, hostPath) {
  *   find?: Map<string, string | null> | Record<string, string | null> | ((host: string | null, name: string) => string | null | undefined),
  *   unreachableHosts?: Iterable<string | null>,
  *   onKeys?: (session: string, keys: string[]) => void,
+ *   ignoreSigint?: boolean,
  * }} [options]
  * @returns {LaneDriver & {
  *   calls: {
@@ -328,6 +345,7 @@ export function createTestDriver(options = {}) {
   function exitProgram(sessionRef) {
     const pane = panes.get(sessionRef);
     if (!pane || pane.closed) return;
+    statusQueues.delete(sessionRef);
     if (Array.isArray(pane.spec.argv)) {
       pane.closed = true;
       pane.observation = null;
@@ -345,6 +363,23 @@ export function createTestDriver(options = {}) {
       pane.observation = null;
       notifyWatchers(pane, null, true);
     }
+  }
+
+  /**
+   * @param {Pane} spec
+   * @returns {{ output: string, atShell: boolean }}
+   */
+  function initialPaneState(spec) {
+    if (spec.run === undefined && spec.argv === undefined) {
+      return { output: "", atShell: true };
+    }
+    if (typeof spec.run === "string") {
+      return { output: `${spec.run}\n`, atShell: false };
+    }
+    if (Array.isArray(spec.argv)) {
+      return { output: `${spec.argv.join(" ")}\n`, atShell: false };
+    }
+    return { output: "", atShell: false };
   }
 
   const driver = {
@@ -452,6 +487,7 @@ export function createTestDriver(options = {}) {
         for (let pIdx = 0; pIdx < win.panes.length; pIdx++) {
           const spec = win.panes[pIdx];
           const ref = `test-pane-${++paneSeq}`;
+          const init = initialPaneState(spec);
           /** @type {PaneRecord} */
           const pane = {
             ref,
@@ -461,8 +497,8 @@ export function createTestDriver(options = {}) {
             windowIndex: wIdx,
             paneIndex: pIdx,
             spec,
-            output: "",
-            atShell: false,
+            output: init.output,
+            atShell: init.atShell,
             closed: false,
             observation: null,
             watchers: new Set(),
@@ -515,6 +551,9 @@ export function createTestDriver(options = {}) {
       if (typeof options.onKeys === "function") {
         options.onKeys(sessionRef, copied);
       }
+      if (pane && !pane.closed && !pane.atShell && copied.includes("C-c") && options.ignoreSigint !== true) {
+        exitProgram(sessionRef);
+      }
     },
 
     async capture(sessionRef, opts = {}) {
@@ -536,7 +575,7 @@ export function createTestDriver(options = {}) {
       const pane = panes.get(sessionRef);
       if (!pane) return null;
       assertReachable(pane.host);
-      if (pane.closed || pane.atShell) return null;
+      if (pane.closed) return null;
 
       const queue = statusQueues.get(sessionRef);
       if (queue && queue.length > 0) {
@@ -544,10 +583,15 @@ export function createTestDriver(options = {}) {
         if (nextEntry === null || nextEntry === undefined) {
           pane.atShell = true;
           pane.observation = null;
+          notifyWatchers(pane, null, true);
           return null;
         }
-        return { ...applyObservation(pane, nextEntry) };
+        const next = applyObservation(pane, nextEntry);
+        notifyWatchers(pane, next, false);
+        return { ...next };
       }
+
+      if (pane.atShell) return null;
 
       if (pane.observation) {
         return { ...pane.observation, now: now().toISOString() };
@@ -624,17 +668,21 @@ export function createTestDriver(options = {}) {
     async close(sessionRef) {
       calls.close.push({ session: sessionRef });
       const pane = panes.get(sessionRef);
-      if (!pane || pane.closed) return;
-      assertReachable(pane.host);
-
+      if (!pane) return;
       const sess = sessions.get(pane.sessionId);
+
       if (pane.isSplit) {
+        if (pane.closed) return;
+        assertReachable(pane.host);
         pane.closed = true;
         pane.observation = null;
         sess?.paneRefs.delete(pane.ref);
         notifyWatchers(pane, null, true);
         return;
       }
+
+      if (pane.closed && (!sess || sess.closed)) return;
+      assertReachable(pane.host);
 
       if (sess) {
         sess.closed = true;
@@ -668,6 +716,7 @@ export function createTestDriver(options = {}) {
       assertReachable(parentPane.host);
 
       const ref = `test-pane-${++paneSeq}`;
+      const init = initialPaneState(paneSpec);
       /** @type {PaneRecord} */
       const childPane = {
         ref,
@@ -677,8 +726,8 @@ export function createTestDriver(options = {}) {
         windowIndex: parentPane.windowIndex,
         paneIndex: parentPane.paneIndex + 1,
         spec: paneSpec,
-        output: "",
-        atShell: false,
+        output: init.output,
+        atShell: init.atShell,
         closed: false,
         observation: null,
         watchers: new Set(),

@@ -5,6 +5,7 @@ export const command = {
   name: "remove",
   aliases: ["rm"],
   summary: "Remove a lane worktree and clean up its session.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

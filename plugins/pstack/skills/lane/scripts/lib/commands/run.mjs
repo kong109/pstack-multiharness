@@ -5,6 +5,7 @@ export const command = {
   name: "run",
   aliases: [],
   summary: "Run a command inside a lane's worktree.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

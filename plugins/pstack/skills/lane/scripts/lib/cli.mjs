@@ -64,6 +64,9 @@ function validateCommand(candidate, source) {
   if (cmd.hidden !== undefined && typeof cmd.hidden !== "boolean") {
     throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: hidden must be boolean`);
   }
+  if (cmd.stub !== undefined && typeof cmd.stub !== "boolean") {
+    throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: stub must be boolean`);
+  }
   if (!Array.isArray(cmd.flags)) {
     throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: flags must be an array`);
   }
@@ -90,13 +93,20 @@ function validateCommand(candidate, source) {
       throw new LaneError("error", `variadic positional "${pos.name}" in command "${cmd.name}" must be last`);
     }
   }
-  if (typeof cmd.run !== "function") {
+  if (cmd.subcommands !== undefined && !Array.isArray(cmd.subcommands)) {
+    throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: subcommands must be an array`);
+  }
+  const hasSubcommands = Array.isArray(cmd.subcommands) && cmd.subcommands.length > 0;
+  if (cmd.run !== undefined && typeof cmd.run !== "function") {
     throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: run must be a function`);
   }
-  if (cmd.subcommands !== undefined) {
-    if (!Array.isArray(cmd.subcommands)) {
-      throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: subcommands must be an array`);
-    }
+  if (cmd.run === undefined && !hasSubcommands) {
+    throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: run must be a function`);
+  }
+  if (cmd.stub === true && typeof cmd.run !== "function") {
+    throw new LaneError("error", `invalid command "${cmd.name}" in ${source}: stub command must provide run`);
+  }
+  if (Array.isArray(cmd.subcommands)) {
     const subSeen = new Set();
     for (const sub of cmd.subcommands) {
       const validSub = validateCommand(sub, `${source}:${cmd.name}`);
@@ -160,61 +170,223 @@ export async function loadCommands(dir) {
 }
 
 /**
- * Parse `argv` strictly against `command.flags` and `command.positionals`.
- *
- * Returns `{ help: true, flags: {}, positionals: {}, _: [] }` when `-h` or `--help`
- * appears before `--`. Otherwise returns `{ help: false, flags, positionals, _ }`,
- * where `flags` is indexed by normalized long names without leading dashes,
- * `positionals` is indexed by positional `name`, and `_` holds the raw positional tokens.
- *
- * Throws `UsageError` (exit code 2) on unknown flags, missing flag values,
- * missing required positionals, or unexpected extra positionals.
- *
- * @param {Command} command
- * @param {string[]} argv
- * @returns {{ help: boolean, flags: Record<string, unknown>, positionals: Record<string, unknown>, _: string[] }}
+ * @typedef {{ long: string, short: string | null, takesValue: boolean, repeat: boolean }} FlagDef
+ * @typedef {{
+ *   inheritedFlags: Command["flags"],
+ *   inheritedValues: Record<string, unknown>,
+ *   inheritedSeen: Set<string>,
+ * }} InheritedFlagState
  */
-export function parseArgs(command, argv) {
-  /** @type {Map<string, { long: string, short: string | null, takesValue: boolean, repeat: boolean }>} */
+
+/** @type {InheritedFlagState} */
+const EMPTY_INHERITED = {
+  inheritedFlags: [],
+  inheritedValues: {},
+  inheritedSeen: new Set(),
+};
+
+/**
+ * @param {string | undefined} token
+ * @returns {boolean}
+ */
+function isFlagShaped(token) {
+  return typeof token === "string" && token.startsWith("-") && token.length > 1;
+}
+
+/**
+ * @param {Command["flags"]} ownFlags
+ * @param {InheritedFlagState} inherited
+ */
+function buildFlagState(ownFlags, inherited) {
+  /** @type {Map<string, FlagDef>} */
   const longMap = new Map();
-  /** @type {Map<string, { long: string, short: string | null, takesValue: boolean, repeat: boolean }>} */
+  /** @type {Map<string, FlagDef>} */
   const shortMap = new Map();
   /** @type {Record<string, unknown>} */
   const flags = {};
+  /** @type {Set<string>} */
+  const seenFlags = new Set();
 
-  for (const rawFlag of command.flags ?? []) {
+  /** @param {Command["flags"][number]} rawFlag */
+  const register = (rawFlag) => {
     const longName = normalizeLong(rawFlag.long);
     const shortName = normalizeShort(rawFlag.short);
     const takesValue = typeof rawFlag.value === "string" && rawFlag.value.length > 0;
     const repeat = Boolean(rawFlag.repeat);
     const def = { long: longName, short: shortName, takesValue, repeat };
+    const prev = longMap.get(longName);
+    if (prev?.short && shortMap.get(prev.short) === prev) {
+      shortMap.delete(prev.short);
+    }
     longMap.set(longName, def);
     if (shortName) shortMap.set(shortName, def);
+  };
 
-    if (takesValue) {
-      if (repeat) flags[longName] = [];
+  for (const rawFlag of inherited.inheritedFlags) register(rawFlag);
+  for (const rawFlag of ownFlags ?? []) register(rawFlag);
+
+  for (const def of longMap.values()) {
+    if (def.takesValue) {
+      if (def.repeat) flags[def.long] = [];
     } else {
-      flags[longName] = repeat ? 0 : false;
+      flags[def.long] = def.repeat ? 0 : false;
+    }
+  }
+
+  for (const name of inherited.inheritedSeen) {
+    seenFlags.add(name);
+    if (Object.hasOwn(inherited.inheritedValues, name)) {
+      const val = inherited.inheritedValues[name];
+      flags[name] = Array.isArray(val) ? [...val] : val;
     }
   }
 
   /**
-   * @param {{ long: string, takesValue: boolean, repeat: boolean }} def
+   * @param {FlagDef} def
    * @param {string | null} val
    */
   const recordFlag = (def, val) => {
+    if (!def.repeat && seenFlags.has(def.long)) {
+      throw new UsageError(`flag "--${def.long}" cannot be used multiple times`);
+    }
+    seenFlags.add(def.long);
     if (def.takesValue) {
       if (def.repeat) {
+        if (!Array.isArray(flags[def.long])) flags[def.long] = [];
         /** @type {string[]} */ (flags[def.long]).push(/** @type {string} */ (val));
       } else {
         flags[def.long] = val;
       }
     } else if (def.repeat) {
-      flags[def.long] = /** @type {number} */ (flags[def.long]) + 1;
+      flags[def.long] = (typeof flags[def.long] === "number" ? /** @type {number} */ (flags[def.long]) : 0) + 1;
     } else {
       flags[def.long] = true;
     }
   };
+
+  return { longMap, shortMap, flags, seenFlags, recordFlag };
+}
+
+/**
+ * Parse a single flag token (long or short cluster) starting at `argv[index]`.
+ *
+ * @param {string[]} argv
+ * @param {number} index
+ * @param {Map<string, FlagDef>} longMap
+ * @param {Map<string, FlagDef>} shortMap
+ * @param {(def: FlagDef, val: string | null) => void} recordFlag
+ * @returns {{ kind: "help" } | { kind: "positional" } | { kind: "flag", nextIndex: number }}
+ */
+function parseFlagToken(argv, index, longMap, shortMap, recordFlag) {
+  const token = argv[index];
+  if (token === "-h" || token === "--help") {
+    return { kind: "help" };
+  }
+
+  if (token.startsWith("--")) {
+    const eqIdx = token.indexOf("=");
+    const rawName = eqIdx === -1 ? token.slice(2) : token.slice(2, eqIdx);
+    const inlineVal = eqIdx === -1 ? null : token.slice(eqIdx + 1);
+    const def = longMap.get(rawName);
+    if (!def) {
+      throw new UsageError(`unknown flag "--${rawName}"`);
+    }
+    if (def.takesValue) {
+      if (inlineVal !== null) {
+        recordFlag(def, inlineVal);
+        return { kind: "flag", nextIndex: index };
+      }
+      const nextVal = argv[index + 1];
+      if (index + 1 >= argv.length || isFlagShaped(nextVal)) {
+        throw new UsageError(`flag "--${def.long}" requires a value`);
+      }
+      recordFlag(def, nextVal);
+      return { kind: "flag", nextIndex: index + 1 };
+    }
+    if (inlineVal !== null) {
+      throw new UsageError(`flag "--${rawName}" does not take a value`);
+    }
+    recordFlag(def, null);
+    return { kind: "flag", nextIndex: index };
+  }
+
+  if (token.startsWith("-") && token.length > 1) {
+    const cluster = token.slice(1);
+    let nextIndex = index;
+    for (let j = 0; j < cluster.length; j++) {
+      const ch = cluster[j];
+      if (ch === "h") {
+        return { kind: "help" };
+      }
+      const def = shortMap.get(ch);
+      if (!def) {
+        throw new UsageError(`unknown flag "-${ch}"`);
+      }
+      if (def.takesValue) {
+        if (j + 1 < cluster.length) {
+          recordFlag(def, cluster.slice(j + 1));
+          break;
+        }
+        const nextVal = argv[index + 1];
+        if (index + 1 >= argv.length || isFlagShaped(nextVal)) {
+          throw new UsageError(`flag "--${def.long}" requires a value`);
+        }
+        recordFlag(def, nextVal);
+        nextIndex = index + 1;
+        break;
+      }
+      recordFlag(def, null);
+    }
+    return { kind: "flag", nextIndex };
+  }
+
+  return { kind: "positional" };
+}
+
+/**
+ * Scan leading parent flags before the first non-flag token or `--`.
+ *
+ * @param {Command} command
+ * @param {string[]} argv
+ * @param {InheritedFlagState} inherited
+ * @returns {{
+ *   help: boolean,
+ *   flags: Record<string, unknown>,
+ *   seenFlags: Set<string>,
+ *   rest: string[],
+ *   afterDoubleDash: boolean,
+ * }}
+ */
+function parseLeadingFlags(command, argv, inherited) {
+  const { longMap, shortMap, flags, seenFlags, recordFlag } = buildFlagState(command.flags ?? [], inherited);
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === "--") {
+      return { help: false, flags, seenFlags, rest: argv.slice(i + 1), afterDoubleDash: true };
+    }
+    const res = parseFlagToken(argv, i, longMap, shortMap, recordFlag);
+    if (res.kind === "help") {
+      return { help: true, flags: {}, seenFlags: new Set(), rest: [], afterDoubleDash: false };
+    }
+    if (res.kind === "flag") {
+      i = res.nextIndex;
+      continue;
+    }
+    return { help: false, flags, seenFlags, rest: argv.slice(i), afterDoubleDash: false };
+  }
+
+  return { help: false, flags, seenFlags, rest: [], afterDoubleDash: false };
+}
+
+/**
+ * @param {Command} command
+ * @param {string[]} argv
+ * @param {InheritedFlagState} inherited
+ * @returns {{ help: boolean, flags: Record<string, unknown>, positionals: Record<string, unknown>, _: string[] }}
+ */
+function parseArgsInternal(command, argv, inherited) {
+  const { longMap, shortMap, flags, recordFlag } = buildFlagState(command.flags ?? [], inherited);
 
   /** @type {string[]} */
   const rawPositionals = [];
@@ -231,60 +403,13 @@ export function parseArgs(command, argv) {
       afterDoubleDash = true;
       continue;
     }
-    if (token === "-h" || token === "--help") {
+
+    const res = parseFlagToken(argv, i, longMap, shortMap, recordFlag);
+    if (res.kind === "help") {
       return { help: true, flags: {}, positionals: {}, _: [] };
     }
-
-    if (token.startsWith("--")) {
-      const eqIdx = token.indexOf("=");
-      const rawName = eqIdx === -1 ? token.slice(2) : token.slice(2, eqIdx);
-      const inlineVal = eqIdx === -1 ? null : token.slice(eqIdx + 1);
-      const def = longMap.get(rawName);
-      if (!def) {
-        throw new UsageError(`unknown flag "--${rawName}"`);
-      }
-      if (def.takesValue) {
-        if (inlineVal !== null) {
-          recordFlag(def, inlineVal);
-        } else if (i + 1 < argv.length) {
-          recordFlag(def, argv[++i]);
-        } else {
-          throw new UsageError(`flag "--${rawName}" requires a value`);
-        }
-      } else {
-        if (inlineVal !== null) {
-          throw new UsageError(`flag "--${rawName}" does not take a value`);
-        }
-        recordFlag(def, null);
-      }
-      continue;
-    }
-
-    if (token.startsWith("-") && token.length > 1) {
-      const cluster = token.slice(1);
-      for (let j = 0; j < cluster.length; j++) {
-        const ch = cluster[j];
-        if (ch === "h") {
-          return { help: true, flags: {}, positionals: {}, _: [] };
-        }
-        const def = shortMap.get(ch);
-        if (!def) {
-          throw new UsageError(`unknown flag "-${ch}"`);
-        }
-        if (def.takesValue) {
-          if (j + 1 < cluster.length) {
-            recordFlag(def, cluster.slice(j + 1));
-            break;
-          }
-          if (i + 1 < argv.length) {
-            recordFlag(def, argv[++i]);
-          } else {
-            throw new UsageError(`flag "-${ch}" requires a value`);
-          }
-        } else {
-          recordFlag(def, null);
-        }
-      }
+    if (res.kind === "flag") {
+      i = res.nextIndex;
       continue;
     }
 
@@ -317,6 +442,25 @@ export function parseArgs(command, argv) {
   }
 
   return { help: false, flags, positionals, _: rawPositionals };
+}
+
+/**
+ * Parse `argv` strictly against `command.flags` and `command.positionals`.
+ *
+ * Returns `{ help: true, flags: {}, positionals: {}, _: [] }` when `-h` or `--help`
+ * appears before `--`. Otherwise returns `{ help: false, flags, positionals, _ }`,
+ * where `flags` is indexed by normalized long names without leading dashes,
+ * `positionals` is indexed by positional `name`, and `_` holds the raw positional tokens.
+ *
+ * Throws `UsageError` (exit code 2) on unknown flags, missing flag values,
+ * repeated non-repeatable flags, missing required positionals, or unexpected extra positionals.
+ *
+ * @param {Command} command
+ * @param {string[]} argv
+ * @returns {{ help: boolean, flags: Record<string, unknown>, positionals: Record<string, unknown>, _: string[] }}
+ */
+export function parseArgs(command, argv) {
+  return parseArgsInternal(command, argv, EMPTY_INHERITED);
 }
 
 /**
@@ -451,32 +595,90 @@ function findCommand(commands, token) {
  * @param {string[]} argv
  * @param {Context} context
  * @param {string[]} pathTokens
+ * @param {InheritedFlagState} [inherited]
  * @returns {Promise<number>}
  */
-async function dispatchCommand(cmd, argv, context, pathTokens) {
-  if (Array.isArray(cmd.subcommands) && cmd.subcommands.length > 0) {
-    if (argv.length === 0) {
-      context.stderr.write(formatCommandHelp(cmd, pathTokens));
-      return USAGE_EXIT;
-    }
-    const subToken = argv[0];
-    if (subToken === "-h" || subToken === "--help") {
+async function dispatchCommand(cmd, argv, context, pathTokens, inherited = EMPTY_INHERITED) {
+  if (cmd.stub === true) {
+    if (argv.length === 1 && (argv[0] === "-h" || argv[0] === "--help")) {
       context.stdout.write(formatCommandHelp(cmd, pathTokens));
       return 0;
     }
-    if (subToken.startsWith("-")) {
-      context.stderr.write(`Error: unknown flag "${subToken}"\n`);
-      return USAGE_EXIT;
-    }
-    const subCmd = findCommand(cmd.subcommands, subToken);
-    if (!subCmd) {
-      context.stderr.write(`Error: unknown subcommand "${subToken}" for "${pathTokens.join(" ")}"\n`);
-      return USAGE_EXIT;
-    }
-    return dispatchCommand(subCmd, argv.slice(1), context, [...pathTokens, subCmd.name]);
+    return await /** @type {NonNullable<Command["run"]>} */ (cmd.run)(context, {
+      flags: {},
+      positionals: {},
+      _: argv,
+    });
   }
 
-  const parsed = parseArgs(cmd, argv);
+  if (Array.isArray(cmd.subcommands) && cmd.subcommands.length > 0) {
+    const leading = parseLeadingFlags(cmd, argv, inherited);
+    if (leading.help) {
+      context.stdout.write(formatCommandHelp(cmd, pathTokens));
+      return 0;
+    }
+
+    if (leading.rest.length === 0) {
+      if (typeof cmd.run === "function") {
+        const parsed = parseArgsInternal(cmd, argv, inherited);
+        /** @type {Record<string, unknown>} */
+        const runArgs = {
+          ...parsed.flags,
+          ...parsed.positionals,
+          flags: parsed.flags,
+          positionals: parsed.positionals,
+          _: parsed._,
+        };
+        return await cmd.run(context, runArgs);
+      }
+      context.stderr.write(formatCommandHelp(cmd, pathTokens));
+      return USAGE_EXIT;
+    }
+
+    if (!leading.afterDoubleDash) {
+      const subCmd = findCommand(cmd.subcommands, leading.rest[0]);
+      if (subCmd) {
+        /** @type {InheritedFlagState} */
+        const nextInherited = {
+          inheritedFlags: [...inherited.inheritedFlags, ...(cmd.flags ?? [])],
+          inheritedValues: leading.flags,
+          inheritedSeen: leading.seenFlags,
+        };
+        return dispatchCommand(
+          subCmd,
+          leading.rest.slice(1),
+          context,
+          [...pathTokens, subCmd.name],
+          nextInherited,
+        );
+      }
+    }
+
+    if ((cmd.positionals ?? []).length > 0 && typeof cmd.run === "function") {
+      const parsed = parseArgsInternal(cmd, argv, inherited);
+      if (parsed.help) {
+        context.stdout.write(formatCommandHelp(cmd, pathTokens));
+        return 0;
+      }
+      /** @type {Record<string, unknown>} */
+      const runArgs = {
+        ...parsed.flags,
+        ...parsed.positionals,
+        flags: parsed.flags,
+        positionals: parsed.positionals,
+        _: parsed._,
+      };
+      return await cmd.run(context, runArgs);
+    }
+
+    if (leading.afterDoubleDash) {
+      throw new UsageError(`unexpected argument "${leading.rest[0]}"`);
+    }
+    context.stderr.write(`Error: unknown subcommand "${leading.rest[0]}" for "${pathTokens.join(" ")}"\n`);
+    return USAGE_EXIT;
+  }
+
+  const parsed = parseArgsInternal(cmd, argv, inherited);
   if (parsed.help) {
     context.stdout.write(formatCommandHelp(cmd, pathTokens));
     return 0;
@@ -490,7 +692,37 @@ async function dispatchCommand(cmd, argv, context, pathTokens) {
     positionals: parsed.positionals,
     _: parsed._,
   };
-  return await cmd.run(context, runArgs);
+  return await /** @type {NonNullable<Command["run"]>} */ (cmd.run)(context, runArgs);
+}
+
+/**
+ * @param {Command[]} commands
+ * @param {string[]} tokens
+ * @param {Context} context
+ * @returns {number}
+ */
+function dispatchHelp(commands, tokens, context) {
+  if (tokens.length === 0 || (tokens.length === 1 && (tokens[0] === "-h" || tokens[0] === "--help"))) {
+    context.stdout.write(formatTopHelp(commands));
+    return 0;
+  }
+  let current = findCommand(commands, tokens[0]);
+  if (!current) {
+    context.stderr.write(`Error: unknown command "${tokens[0]}"\n`);
+    return USAGE_EXIT;
+  }
+  const pathTokens = ["lane", current.name];
+  for (let i = 1; i < tokens.length; i++) {
+    const next = findCommand(current.subcommands ?? [], tokens[i]);
+    if (!next) {
+      context.stderr.write(`Error: unknown command "${tokens[i]}" for "${pathTokens.join(" ")}"\n`);
+      return USAGE_EXIT;
+    }
+    current = next;
+    pathTokens.push(current.name);
+  }
+  context.stdout.write(formatCommandHelp(current, pathTokens));
+  return 0;
 }
 
 /**
@@ -529,6 +761,9 @@ export async function main(argv, context, opts = {}) {
 
     const cmd = findCommand(commands, first);
     if (!cmd) {
+      if (first === "help") {
+        return dispatchHelp(commands, argv.slice(1), context);
+      }
       context.stderr.write(`Error: unknown command "${first}"\n`);
       return USAGE_EXIT;
     }

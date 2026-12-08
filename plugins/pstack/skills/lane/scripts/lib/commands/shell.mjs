@@ -5,6 +5,7 @@ export const command = {
   name: "shell",
   aliases: [],
   summary: "Open an interactive shell in a lane's worktree.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

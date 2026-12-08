@@ -5,6 +5,7 @@ export const command = {
   name: "close",
   aliases: [],
   summary: "Close a lane's multiplexer session without removing the worktree.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

@@ -5,6 +5,7 @@ export const command = {
   name: "list",
   aliases: ["ls"],
   summary: "List lanes and worktrees for the current repository.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

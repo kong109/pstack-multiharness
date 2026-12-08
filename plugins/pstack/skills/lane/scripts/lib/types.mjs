@@ -292,10 +292,11 @@
  * @property {string[]} aliases
  * @property {string} summary
  * @property {boolean} [hidden]
+ * @property {boolean} [stub]
  * @property {Array<{ long: string, short?: string, value?: string, repeat?: boolean, summary: string }>} flags
  * @property {Array<{ name: string, required?: boolean, variadic?: boolean }>} positionals
  * @property {Command[]} [subcommands]
- * @property {(context: Context, args: Record<string, unknown>) => Promise<number>} run
+ * @property {(context: Context, args: Record<string, unknown>) => Promise<number>} [run]
  */
 
 /**

@@ -5,6 +5,7 @@ export const command = {
   name: "capture",
   aliases: [],
   summary: "Capture recent terminal output from a lane's agent pane.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

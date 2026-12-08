@@ -5,6 +5,7 @@ export const command = {
   name: "merge",
   aliases: [],
   summary: "Merge a lane branch into its base branch and clean up.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

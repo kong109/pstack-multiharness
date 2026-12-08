@@ -5,6 +5,7 @@ export const command = {
   name: "open",
   aliases: [],
   summary: "Open a multiplexer session for an existing worktree.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

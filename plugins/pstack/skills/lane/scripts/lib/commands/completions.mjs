@@ -5,6 +5,7 @@ export const command = {
   name: "completions",
   aliases: [],
   summary: "Generate shell completion scripts for lane.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

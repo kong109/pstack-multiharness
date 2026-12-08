@@ -5,6 +5,7 @@ export const command = {
   name: "send",
   aliases: [],
   summary: "Send text or keys to a lane's agent pane.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

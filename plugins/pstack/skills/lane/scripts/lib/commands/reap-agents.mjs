@@ -5,6 +5,7 @@ export const command = {
   name: "reap-agents",
   aliases: [],
   summary: "Close idle or finished agent panes.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

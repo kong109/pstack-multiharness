@@ -5,6 +5,7 @@ export const command = {
   name: "sync-files",
   aliases: [],
   summary: "Copy and symlink configured project files into a worktree.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

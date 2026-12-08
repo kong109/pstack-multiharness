@@ -5,6 +5,7 @@ export const command = {
   name: "resurrect",
   aliases: [],
   summary: "Restore a lane's multiplexer session and resume its agent.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

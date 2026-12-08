@@ -5,6 +5,7 @@ export const command = {
   name: "rebase",
   aliases: [],
   summary: "Rebase a lane branch onto its target branch.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

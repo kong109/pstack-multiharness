@@ -5,6 +5,7 @@ export const command = {
   name: "migrate",
   aliases: [],
   summary: "Migrate legacy configuration and local worktrees to lane.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

@@ -5,6 +5,7 @@ export const command = {
   name: "status",
   aliases: [],
   summary: "Show live status for agent panes across lanes.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

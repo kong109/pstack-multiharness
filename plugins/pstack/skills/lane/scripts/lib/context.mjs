@@ -36,8 +36,7 @@ function snapshotEnv() {
  * @returns {val is string}
  */
 function isAbsolutePath(val) {
-  if (typeof val !== "string" || val.length === 0) return false;
-  return isAbsolute(val) || /^[A-Za-z]:[\\/]/.test(val) || /^\\\\[^\\]/.test(val);
+  return typeof val === "string" && val.length > 0 && isAbsolute(val);
 }
 
 /**
@@ -94,18 +93,34 @@ function execLocal(argv, opts, baseEnv, defaultCwd) {
   if (!Array.isArray(argv) || argv.length === 0 || typeof argv[0] !== "string" || argv[0].length === 0) {
     return Promise.reject(new LaneError("error", "exec requires a non-empty argv array"));
   }
+  for (const arg of argv) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      return Promise.reject(new LaneError("error", "exec argv elements must be strings without NUL bytes"));
+    }
+  }
 
   const childEnv = opts?.env ? Object.assign({}, baseEnv, opts.env) : Object.assign({}, baseEnv);
   const cwd = opts?.cwd ?? defaultCwd;
   const timeoutMs = opts?.timeoutMs;
 
   return new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), {
-      cwd,
-      env: childEnv,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd,
+        env: childEnv,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      reject(
+        new LaneError(
+          "error",
+          `failed to run "${argv[0]}": ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+      return;
+    }
 
     /** @type {Buffer[]} */
     const stdoutChunks = [];

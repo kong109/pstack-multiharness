@@ -5,6 +5,7 @@ export const command = {
   name: "path",
   aliases: [],
   summary: "Print the filesystem path of a lane worktree.",
+  stub: true,
   flags: [],
   positionals: [],
   subcommands: [],

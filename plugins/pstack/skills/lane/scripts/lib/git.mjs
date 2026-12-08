@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { LaneError } from "./errors.mjs";
 
 /**
@@ -128,6 +129,14 @@ function runGit(io, repo, args, opts = {}) {
 function gitDetail(action, res) {
   const text = res.stderr.trim() || res.stdout.trim();
   return text ? `${action}: ${text}` : `${action} failed (exit ${res.code})`;
+}
+
+export async function inspectPath(io, targetPath) {
+  const inspect = await io.exec(["node", "-e", PATH_INSPECT_SCRIPT, "--", targetPath]);
+  if (inspect.code !== 0) {
+    throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, inspect));
+  }
+  return /** @type {"missing" | "file" | "empty" | "nonempty"} */ (inspect.stdout.trim());
 }
 
 /**
@@ -606,6 +615,10 @@ export async function branchRename(io, repo, oldName, newName) {
  */
 export async function isMerged(io, repo, opts) {
   const { branch, into } = opts;
+  const branchRef = (await localBranchExists(io, repo, branch))
+    ? `refs/heads/${branch}`
+    : branch;
+
   let targetRef = null;
   if (await branchExists(io, repo, `refs/heads/${into}`)) {
     targetRef = `refs/heads/${into}`;
@@ -620,12 +633,12 @@ export async function isMerged(io, repo, opts) {
   const res = await runGit(
     io,
     repo,
-    ["merge-base", "--is-ancestor", branch, targetRef],
+    ["merge-base", "--is-ancestor", branchRef, targetRef],
     { readOnly: true },
   );
   if (res.code === 0) return true;
   if (res.code === 1) return false;
-  throw new LaneError("error", gitDetail(`git merge-base --is-ancestor '${branch}' '${targetRef}'`, res));
+  throw new LaneError("error", gitDetail(`git merge-base --is-ancestor '${branchRef}' '${targetRef}'`, res));
 }
 
 /**
@@ -867,6 +880,31 @@ export function parseRemoteProject(url) {
 }
 
 /**
+ * @param {string} url
+ * @returns {string | null}
+ */
+function parseRemoteHost(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith("file://")) return null;
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed).hostname.toLowerCase() || null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+    return null;
+  }
+  const scp = /^(?:[^@/\s]+@)?([A-Za-z0-9._-]+):(.+)$/.exec(trimmed);
+  if (!scp) return null;
+  const host = scp[1];
+  if (host.length === 1 && !trimmed.includes("@")) return null;
+  return host.toLowerCase();
+}
+
+/**
  * @param {string} originUrl
  * @param {string} owner
  * @param {string} repoName
@@ -959,6 +997,47 @@ export async function ensureForkRemote(io, repo, owner) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} localSha
+ * @param {string} remoteSha
+ * @param {string} remoteFullRef
+ * @returns {Promise<boolean>}
+ */
+async function isAncestorOfOriginRef(io, repo, localSha, remoteSha, remoteFullRef) {
+  if (localSha === remoteSha) return true;
+  const anc = await runGit(
+    io,
+    repo,
+    ["merge-base", "--is-ancestor", localSha, remoteSha],
+    { readOnly: true },
+  );
+  if (anc.code === 0) return true;
+  if (anc.code === 1) return false;
+
+  const tmpRef = `refs/lane-tmp/ensure-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    const fetched = await runGit(io, repo, [
+      "fetch",
+      "--no-tags",
+      "--quiet",
+      "origin",
+      `+${remoteFullRef}:${tmpRef}`,
+    ]);
+    if (fetched.code !== 0) return false;
+    const check = await runGit(
+      io,
+      repo,
+      ["merge-base", "--is-ancestor", localSha, tmpRef],
+      { readOnly: true },
+    );
+    return check.code === 0;
+  } finally {
+    await runGit(io, repo, ["update-ref", "-d", tmpRef]).catch(() => {});
+  }
+}
+
+/**
  * Verify that `ref` is pushed to `origin` with no unpushed local commits ahead of `origin`.
  * Throws a `LaneError` naming `ref` to push otherwise.
  *
@@ -976,50 +1055,65 @@ export async function ensurePushed(io, repo, ref) {
     );
   }
 
+  /** @type {string[]} */
+  let lsQueries;
+  /** @type {"head" | "tag" | "any"} */
+  let queryKind = "any";
+  /** @type {string} */
   let remoteName = ref;
-  let isOriginTrackingRef = false;
-  if (ref.startsWith("refs/remotes/origin/")) {
+
+  if (ref.startsWith("refs/tags/")) {
+    remoteName = ref.slice("refs/tags/".length);
+    queryKind = "tag";
+    lsQueries = [`refs/tags/${remoteName}`, `refs/tags/${remoteName}^{}`];
+  } else if (ref.startsWith("refs/remotes/origin/")) {
     remoteName = ref.slice("refs/remotes/origin/".length);
-    isOriginTrackingRef = true;
+    queryKind = "head";
+    lsQueries = [`refs/heads/${remoteName}`];
   } else if (ref.startsWith("origin/")) {
     remoteName = ref.slice("origin/".length);
-    isOriginTrackingRef = true;
+    queryKind = "head";
+    lsQueries = [`refs/heads/${remoteName}`];
   } else if (ref.startsWith("refs/heads/")) {
     remoteName = ref.slice("refs/heads/".length);
-  } else if (ref.startsWith("refs/tags/")) {
-    remoteName = ref.slice("refs/tags/".length);
+    queryKind = "head";
+    lsQueries = [`refs/heads/${remoteName}`];
+  } else {
+    lsQueries = [`refs/heads/${remoteName}`, `refs/tags/${remoteName}`, `refs/tags/${remoteName}^{}`];
   }
 
-  const ls = await runGit(
-    io,
-    repo,
-    ["ls-remote", "origin", `refs/heads/${remoteName}`, `refs/tags/${remoteName}`],
-    { readOnly: true },
-  );
+  const ls = await runGit(io, repo, ["ls-remote", "origin", ...lsQueries], { readOnly: true });
   if (ls.code !== 0) {
     throw new LaneError("error", gitDetail(`git ls-remote origin '${ref}'`, ls));
   }
 
   /** @type {string | null} */
   let remoteSha = null;
+  /** @type {string | null} */
+  let matchedRef = null;
+  /** @type {string | null} */
+  let tagSha = null;
+  /** @type {string | null} */
+  let peeledTagSha = null;
+
   for (const line of ls.stdout.replaceAll("\r\n", "\n").split("\n")) {
     if (!line.trim()) continue;
     const [sha, fullRef] = line.split("\t");
     if (!sha || !fullRef) continue;
-    if (fullRef === `refs/heads/${remoteName}`) {
+    if (queryKind !== "tag" && fullRef === `refs/heads/${remoteName}`) {
       remoteSha = sha.trim();
+      matchedRef = fullRef;
       break;
     }
-    if (fullRef === `refs/tags/${remoteName}` && !remoteSha) {
-      remoteSha = sha.trim();
+    if (queryKind !== "head" && fullRef === `refs/tags/${remoteName}^{}`) {
+      peeledTagSha = sha.trim();
+    } else if (queryKind !== "head" && fullRef === `refs/tags/${remoteName}`) {
+      tagSha = sha.trim();
     }
   }
-
-  if (!remoteSha) {
-    throw new LaneError(
-      "error",
-      `Ref '${ref}' is not pushed to origin; push '${ref}' first`,
-    );
+  if (!remoteSha && (peeledTagSha || tagSha)) {
+    remoteSha = peeledTagSha ?? tagSha;
+    matchedRef = `refs/tags/${remoteName}`;
   }
 
   const localRes = await runGit(
@@ -1028,27 +1122,60 @@ export async function ensurePushed(io, repo, ref) {
     ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
     { readOnly: true },
   );
-  if (localRes.code === 0) {
-    const localSha = localRes.stdout.trim();
-    if (localSha && localSha !== remoteSha) {
-      const anc = await runGit(
-        io,
-        repo,
-        ["merge-base", "--is-ancestor", localSha, remoteSha],
-        { readOnly: true },
-      );
-      if (anc.code === 0) {
-        return;
-      }
-      if (isOriginTrackingRef && anc.code !== 1) {
-        return;
-      }
-      throw new LaneError(
-        "error",
-        `Ref '${ref}' has local commits not pushed to origin; push '${ref}' first`,
-      );
+  const localSha = localRes.code === 0 ? localRes.stdout.trim() : null;
+
+  if (remoteSha && matchedRef) {
+    if (!localSha) return;
+    if (await isAncestorOfOriginRef(io, repo, localSha, remoteSha, matchedRef)) {
+      return;
     }
+    throw new LaneError(
+      "error",
+      `Ref '${ref}' has local commits not pushed to origin; push '${ref}' first`,
+    );
   }
+
+  if (queryKind === "any" && localSha) {
+    const containing = await runGit(
+      io,
+      repo,
+      ["for-each-ref", "--format=%(refname)", `--contains=${localSha}`, "refs/remotes/origin"],
+      { readOnly: true },
+    );
+    if (containing.code === 0) {
+      const originRefs = containing.stdout
+        .replaceAll("\r\n", "\n")
+        .split("\n")
+        .map((s) => s.trim())
+        .filter((s) => s.startsWith("refs/remotes/origin/") && s !== "refs/remotes/origin/HEAD");
+      for (const trackingRef of originRefs) {
+        const branchNameOnOrigin = trackingRef.slice("refs/remotes/origin/".length);
+        const checkLs = await runGit(
+          io,
+          repo,
+          ["ls-remote", "--heads", "origin", `refs/heads/${branchNameOnOrigin}`],
+          { readOnly: true },
+        );
+        if (checkLs.code !== 0) continue;
+        const firstLine = checkLs.stdout.replaceAll("\r\n", "\n").split("\n").find((l) => l.trim().length > 0);
+        if (!firstLine) continue;
+        const [headSha, fullRef] = firstLine.split("\t");
+        if (
+          headSha &&
+          fullRef === `refs/heads/${branchNameOnOrigin}` &&
+          (await isAncestorOfOriginRef(io, repo, localSha, headSha.trim(), fullRef))
+        ) {
+          return;
+        }
+      }
+    }
+    throw new LaneError(
+      "error",
+      `Commit '${ref}' is not pushed to origin; push a branch containing '${ref}' first`,
+    );
+  }
+
+  throw new LaneError("error", `Ref '${ref}' is not pushed to origin; push '${ref}' first`);
 }
 
 /**
@@ -1071,11 +1198,7 @@ function normalizeUrlKey(raw) {
  */
 export async function cloneIfMissing(io, opts) {
   const { path: targetPath, project, url } = opts;
-  const inspect = await io.exec(["node", "-e", PATH_INSPECT_SCRIPT, "--", targetPath]);
-  if (inspect.code !== 0) {
-    throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, inspect));
-  }
-  const state = inspect.stdout.trim();
+  const state = await inspectPath(io, targetPath);
 
   if (state === "file") {
     throw new LaneError("error", `Clone path '${targetPath}' exists and is not a directory`);
@@ -1104,7 +1227,9 @@ export async function cloneIfMissing(io, opts) {
 
     const actualOrigin = await remoteUrl(io, targetPath, "origin");
     const parsedActual = actualOrigin ? parseRemoteProject(actualOrigin) : null;
+    const actualHost = actualOrigin ? parseRemoteHost(actualOrigin) : null;
     const parsedExpectedUrl = url ? parseRemoteProject(url) : null;
+    const expectedHost = url ? parseRemoteHost(url) : "github.com";
 
     let matches = false;
     if (url && actualOrigin) {
@@ -1113,12 +1238,15 @@ export async function cloneIfMissing(io, opts) {
       } else if (
         parsedActual &&
         parsedExpectedUrl &&
+        actualHost &&
+        expectedHost &&
+        actualHost === expectedHost &&
         `${parsedActual.owner}/${parsedActual.name}`.toLowerCase() ===
           `${parsedExpectedUrl.owner}/${parsedExpectedUrl.name}`.toLowerCase()
       ) {
         matches = true;
       }
-    } else if (!url && parsedActual) {
+    } else if (!url && parsedActual && actualHost === "github.com") {
       matches = `${parsedActual.owner}/${parsedActual.name}`.toLowerCase() === project.toLowerCase();
     }
 
@@ -1153,9 +1281,75 @@ export async function cloneIfMissing(io, opts) {
 }
 
 /**
+ * @param {Io} local
+ * @param {string} localRepo
+ * @param {string} branch
+ * @returns {Promise<boolean>}
+ */
+async function isBranchCheckedOutLocally(local, localRepo, branch) {
+  const worktrees = await worktreeList(local, localRepo);
+  const fullRef = `refs/heads/${branch}`;
+  for (const wt of worktrees) {
+    if (wt.bare) continue;
+    if (wt.branch === branch) return true;
+    if (wt.detached) {
+      const wtGitDir = await probeGitDir(local, wt.path);
+      if (!wtGitDir) continue;
+      for (const rel of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
+        const headName = await local.read(`${wtGitDir}/${rel}`);
+        if (headName && headName.trim() === fullRef) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * @param {string} branch
+ * @param {"hydrate" | "keepBranch"} mode
+ * @param {string} handle
+ * @param {string} host
+ * @returns {never}
+ */
+function throwDivergedBranch(branch, mode, handle, host) {
+  if (mode === "keepBranch") {
+    throw new LaneError(
+      "error",
+      `Local branch '${branch}' has diverged from '${handle}' on '${host}'; nothing was removed. Rename it, or pass --force to keep only the remote branch`,
+    );
+  }
+  throw new LaneError(
+    "error",
+    `Local branch '${branch}' has commits that '${handle}' on '${host}' lacks; rename or delete it, then try again`,
+  );
+}
+
+/**
+ * @param {string} branch
+ * @param {"hydrate" | "keepBranch"} mode
+ * @param {string} handle
+ * @param {string} host
+ * @returns {never}
+ */
+function throwCheckedOutBranch(branch, mode, handle, host) {
+  if (mode === "keepBranch") {
+    throw new LaneError(
+      "error",
+      `Branch '${branch}' is checked out locally and behind '${handle}' on '${host}'; nothing was removed`,
+    );
+  }
+  throw new LaneError(
+    "error",
+    `Branch '${branch}' is checked out in a local worktree; remove that worktree first`,
+  );
+}
+
+/**
  * Push a remote host's lane branch to `origin`, fetch it into `localRepo`, and update
  * the local branch ref safely (refusing dirty host worktrees, in-progress operations,
- * diverged local branches, or checked-out branches per `mode`).
+ * wrong checked-out branch, diverged local branches, or checked-out branches per `mode`).
  *
  * @param {Io} hostIo
  * @param {Io} local
@@ -1194,11 +1388,61 @@ export async function bringHome(hostIo, local, opts) {
     );
   }
 
-  const headRes = await runGit(hostIo, hostWorktree, ["rev-parse", "HEAD"], { readOnly: true });
+  const hostBranch = await currentBranch(hostIo, hostWorktree);
+  if (hostBranch !== branch) {
+    throw new LaneError(
+      "error",
+      `Remote worktree '${hostWorktree}' is on '${hostBranch ?? "(detached HEAD)"}', not requested branch '${branch}'`,
+    );
+  }
+
+  const headRes = await runGit(
+    hostIo,
+    hostWorktree,
+    ["rev-parse", "--verify", `refs/heads/${branch}`],
+    { readOnly: true },
+  );
   if (headRes.code !== 0) {
-    throw new LaneError("error", gitDetail(`git rev-parse HEAD in '${hostWorktree}'`, headRes));
+    throw new LaneError("error", gitDetail(`git rev-parse refs/heads/${branch} in '${hostWorktree}'`, headRes));
   }
   const head = headRes.stdout.trim();
+
+  const localTipRes = await runGit(
+    local,
+    localRepo,
+    ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+    { readOnly: true },
+  );
+  const localTip = localTipRes.code === 0 ? localTipRes.stdout.trim() : null;
+  const checkedOut = await isBranchCheckedOutLocally(local, localRepo, branch);
+
+  if (mode === "hydrate" && checkedOut) {
+    throwCheckedOutBranch(branch, mode, handle, host);
+  }
+
+  if (localTip !== null && localTip !== head) {
+    const shallowRes = await runGit(
+      hostIo,
+      hostWorktree,
+      ["rev-parse", "--is-shallow-repository"],
+      { readOnly: true },
+    );
+    const isShallow = shallowRes.code === 0 && shallowRes.stdout.trim() === "true";
+    if (!isShallow) {
+      const hostAnc = await runGit(
+        hostIo,
+        hostWorktree,
+        ["merge-base", "--is-ancestor", localTip, head],
+        { readOnly: true },
+      );
+      if (hostAnc.code !== 0) {
+        throwDivergedBranch(branch, mode, handle, host);
+      }
+      if (checkedOut) {
+        throwCheckedOutBranch(branch, mode, handle, host);
+      }
+    }
+  }
 
   const lsRes = await runGit(
     hostIo,
@@ -1220,118 +1464,107 @@ export async function bringHome(hostIo, local, opts) {
     }
   }
   const created = remoteBefore === null;
+  let pushedNew = false;
 
   if (remoteBefore !== head) {
-    const pushRes = await runGit(hostIo, hostWorktree, ["push", "origin", `HEAD:refs/heads/${branch}`]);
+    const pushRes = await runGit(hostIo, hostWorktree, [
+      "push",
+      "origin",
+      `refs/heads/${branch}:refs/heads/${branch}`,
+    ]);
     if (pushRes.code !== 0) {
-      throw new LaneError("error", gitDetail(`git push origin HEAD:refs/heads/${branch}`, pushRes));
+      throw new LaneError("error", gitDetail(`git push origin refs/heads/${branch}`, pushRes));
+    }
+    if (created) {
+      pushedNew = true;
     }
   }
 
-  const fetchRes = await runGit(local, localRepo, ["fetch", "origin", `refs/heads/${branch}`]);
-  if (fetchRes.code !== 0) {
-    throw new LaneError("error", gitDetail(`git fetch origin refs/heads/${branch}`, fetchRes));
-  }
-  const fetchHeadRes = await runGit(local, localRepo, ["rev-parse", "FETCH_HEAD"], { readOnly: true });
-  if (fetchHeadRes.code !== 0) {
-    throw new LaneError("error", gitDetail("git rev-parse FETCH_HEAD", fetchHeadRes));
-  }
-  const fetchedHead = fetchHeadRes.stdout.trim();
-  if (fetchedHead !== head) {
-    throw new LaneError(
-      "error",
-      `Fetched commit '${fetchedHead}' for '${branch}' does not match host HEAD '${head}'`,
-    );
-  }
-
-  const localTipRes = await runGit(
-    local,
-    localRepo,
-    ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
-    { readOnly: true },
-  );
-  const localTip = localTipRes.code === 0 ? localTipRes.stdout.trim() : null;
-
-  const worktrees = await worktreeList(local, localRepo);
-  const checkedOut = worktrees.some((wt) => !wt.bare && wt.branch === branch);
-
-  if (localTip === null) {
-    if (mode === "hydrate" && checkedOut) {
+  const tmpFetchRef = `refs/lane-tmp/bring-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    const fetchRes = await runGit(local, localRepo, [
+      "fetch",
+      "--no-tags",
+      "origin",
+      `+refs/heads/${branch}:${tmpFetchRef}`,
+    ]);
+    if (fetchRes.code !== 0) {
+      throw new LaneError("error", gitDetail(`git fetch origin refs/heads/${branch}`, fetchRes));
+    }
+    const fetchHeadRes = await runGit(local, localRepo, ["rev-parse", tmpFetchRef], { readOnly: true });
+    if (fetchHeadRes.code !== 0) {
+      throw new LaneError("error", gitDetail(`git rev-parse ${tmpFetchRef}`, fetchHeadRes));
+    }
+    const fetchedHead = fetchHeadRes.stdout.trim();
+    if (fetchedHead !== head) {
       throw new LaneError(
         "error",
-        `Branch '${branch}' is checked out in a local worktree; remove that worktree first`,
+        `Fetched commit '${fetchedHead}' for '${branch}' does not match host HEAD '${head}'`,
       );
     }
-    const createRef = await runGit(local, localRepo, [
+
+    const currentCheckedOut = await isBranchCheckedOutLocally(local, localRepo, branch);
+    if (localTip === null) {
+      if (mode === "hydrate" && currentCheckedOut) {
+        throwCheckedOutBranch(branch, mode, handle, host);
+      }
+      const createRef = await runGit(local, localRepo, [
+        "update-ref",
+        `refs/heads/${branch}`,
+        head,
+        "",
+      ]);
+      if (createRef.code !== 0) {
+        throw new LaneError("error", gitDetail(`git update-ref refs/heads/${branch}`, createRef));
+      }
+      return { created, head, createdLocal: true };
+    }
+
+    if (localTip === head) {
+      if (mode === "hydrate" && currentCheckedOut) {
+        throwCheckedOutBranch(branch, mode, handle, host);
+      }
+      return { created, head, createdLocal: false };
+    }
+
+    const ancRes = await runGit(
+      local,
+      localRepo,
+      ["merge-base", "--is-ancestor", localTip, head],
+      { readOnly: true },
+    );
+    if (ancRes.code === 1) {
+      throwDivergedBranch(branch, mode, handle, host);
+    }
+    if (ancRes.code !== 0) {
+      throw new LaneError(
+        "error",
+        gitDetail(`git merge-base --is-ancestor '${localTip}' '${head}'`, ancRes),
+      );
+    }
+
+    if (currentCheckedOut) {
+      throwCheckedOutBranch(branch, mode, handle, host);
+    }
+
+    const updateRes = await runGit(local, localRepo, [
       "update-ref",
       `refs/heads/${branch}`,
       head,
-      "",
+      localTip,
     ]);
-    if (createRef.code !== 0) {
-      throw new LaneError("error", gitDetail(`git update-ref refs/heads/${branch}`, createRef));
-    }
-    return { created, head, createdLocal: true };
-  }
-
-  if (localTip === head) {
-    if (mode === "hydrate" && checkedOut) {
-      throw new LaneError(
-        "error",
-        `Branch '${branch}' is checked out in a local worktree; remove that worktree first`,
-      );
+    if (updateRes.code !== 0) {
+      throw new LaneError("error", gitDetail(`git update-ref refs/heads/${branch}`, updateRes));
     }
     return { created, head, createdLocal: false };
-  }
-
-  const ancRes = await runGit(
-    local,
-    localRepo,
-    ["merge-base", "--is-ancestor", localTip, head],
-    { readOnly: true },
-  );
-  if (ancRes.code === 1) {
-    if (mode === "keepBranch") {
-      throw new LaneError(
-        "error",
-        `Local branch '${branch}' has diverged from '${handle}' on '${host}'; nothing was removed. Rename it, or pass --force to keep only the remote branch`,
-      );
+  } catch (err) {
+    if (pushedNew) {
+      await dropRemoteBranch(hostIo, hostWorktree, branch).catch(() => {});
     }
-    throw new LaneError(
-      "error",
-      `Local branch '${branch}' has commits that '${handle}' on '${host}' lacks; rename or delete it, then try again`,
-    );
+    throw err;
+  } finally {
+    await runGit(local, localRepo, ["update-ref", "-d", tmpFetchRef]).catch(() => {});
   }
-  if (ancRes.code !== 0) {
-    throw new LaneError(
-      "error",
-      gitDetail(`git merge-base --is-ancestor '${localTip}' '${head}'`, ancRes),
-    );
-  }
-
-  if (checkedOut) {
-    if (mode === "keepBranch") {
-      throw new LaneError(
-        "error",
-        `Branch '${branch}' is checked out locally and behind '${handle}' on '${host}'; nothing was removed`,
-      );
-    }
-    throw new LaneError(
-      "error",
-      `Branch '${branch}' is checked out in a local worktree; remove that worktree first`,
-    );
-  }
-
-  const updateRes = await runGit(local, localRepo, [
-    "update-ref",
-    `refs/heads/${branch}`,
-    head,
-    localTip,
-  ]);
-  if (updateRes.code !== 0) {
-    throw new LaneError("error", gitDetail(`git update-ref refs/heads/${branch}`, updateRes));
-  }
-  return { created, head, createdLocal: false };
 }
 
 /**

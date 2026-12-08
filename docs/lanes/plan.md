@@ -23,7 +23,7 @@ Workrex is a separate Rust binary with its own releases. Every change needs a re
 | 7 | Driver choice | A lane opens in the multiplexer the **Coordinator** sits in. `--mux` overrides. If that multiplexer has no server on the target host, the command refuses and lists the ones that do. |
 | 8 | Windows | Native Windows is a v1 host, tested through all three drivers. A driver that cannot work there is reported with the reason, never skipped quietly. |
 | 9 | Lane skills | The `tackle`, `coordinator`, and `remote-lanes` skills move into this repo. They name no machine and no account. The `lane` skill replaces the `workrex` skill. Copies of these skills outside the repo are removed at the switch. |
-| 10 | Scope | 21 commands carry over. pstack's own setup and update cover 5. The sidebar, dashboard, and sandbox are not rebuilt. |
+| 10 | Scope | 22 commands carry over. pstack's own setup and update cover 5. The sidebar, dashboard, and sandbox are not rebuilt. |
 | 11 | Install | A launcher on `PATH` runs the copy inside the newest pstack install on the machine. The tool has no release of its own. |
 | 12 | Old config | `lane migrate` runs once per machine. It converts the user config and each project's `.workrex.yaml`, renames the `WORKREX_*` variables that hooks use, and adopts the local worktrees that Workrex made. It refuses a lane that is mid-run and lists it instead. |
 | 13 | Bar for the switch | A parity run against Workrex on every host, then one real overnight run through the new tool. The owner gets one message with the evidence. |
@@ -35,12 +35,14 @@ Workrex is a separate Rust binary with its own releases. Every change needs a re
 Carried over, with the same flags and exit codes:
 
 - Worktrees: `add`, `remove` (`rm`), `rename`, `merge`, `rebase`, `open`, `close`, `resurrect`, `list` (`ls`), `path`, `sync-files`
-- Agents: `status`, `send`, `capture`, `wait`, `run`, `reap-agents`
+- Agents: `status`, `send`, `capture`, `wait`, `run`, `reap-agents`, `shell`
 - Setup: `init`, `config`, `remote`, `completions`
 
 New: `worktrees` and `migrate`. `lane worktrees` is the cross-host report. `--prune` runs the clean-up pass, `--lanes` limits it to worktrees with a Lane record, `--keep <handle or path>` marks a worktree that the pass must leave, and `--no-keep` removes the mark.
 
 Not carried over: `dashboard`, `sidebar`, `sandbox`. Covered by pstack: `setup`, `update`, `docs`, `changelog`, `claude`.
+
+Workrex's top-level help does not list `shell`, but it is a command people run, so it carries over. Every other command Workrex accepts is hidden and internal.
 
 `docs/lanes/parity/` is the source of truth for each flag, each exit code, each output format, and each behavior that no flag shows. It holds one file per command and one per library, each written from the Workrex source by the unit that builds that code. Where this plan and those files disagree, the files win.
 
@@ -93,14 +95,37 @@ type Host = {
 
 type DriverState = "idle" | "working" | "blocked" | "done" | "error" | "unknown";
 
+/** One pane. An empty `argv` is the host's default shell. The fields after `argv` are the `panes` config keys. */
+type Pane = { argv: string[]; focus?: boolean; split?: "horizontal" | "vertical"; size?: number; percentage?: number; target?: number };
+
+/** What `open` receives. A driver that cannot do a part of it does the nearest thing, and its file under docs/lanes/drivers/ says what. */
+type OpenOpts = {
+  name: string;                    // the window or session name
+  cwd: string;
+  env?: Record<string, string>;
+  panes: Pane[];                   // at least one; the first is the lane's agent, or a shell when the lane has none
+  mode: "window" | "session";      // a window in the caller's session, or a session of its own
+  after?: "current" | "last";      // where a new window goes
+  group?: "source-tab";            // lanes started from one tab share a session
+  focus: boolean;                  // false leaves the caller's view where it is
+};
+
+/** How one agent CLI starts. `resolveAgent` returns it, and `startSession` turns it into the first pane. */
+type AgentLaunch = {
+  agent: string;                   // the profile's name, such as "claude"
+  argv: string[];                  // the command line with no prompt
+  prompt: string[] | null;         // arguments that carry a first prompt, with "{prompt}" where the text goes; null when the CLI takes none at start
+};
+
 /** What each multiplexer has to provide. `host` is the multiplexer's own name for the host, or null for this machine. */
 interface LaneDriver {
   id: "rex" | "tuios" | "herdr" | "tmux";
   available(host: string | null): Promise<boolean>;
   /** Run to completion. Takes an argument list, never a shell string. */
-  exec(host: string | null, argv: string[], opts: { cwd?: string; timeoutMs?: number }): Promise<{ code: number; stdout: string; stderr: string }>;
+  exec(host: string | null, argv: string[], opts: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }): Promise<{ code: number; stdout: string; stderr: string }>;
   put(host: string | null, localPath: string, hostPath: string): Promise<void>;
-  open(host: string | null, opts: { name: string; cwd: string; argv: string[]; layout?: unknown }): Promise<string>;
+  /** Opens the panes and returns the session reference of the first one. */
+  open(host: string | null, opts: OpenOpts): Promise<string>;
   send(session: string, text: string, opts: { submit: boolean }): Promise<void>;
   keys(session: string, keys: string[]): Promise<void>;
   capture(session: string, opts: { lines?: number }): Promise<string>;
@@ -109,27 +134,33 @@ interface LaneDriver {
   watch(session: string, onChange: (state: DriverState) => void, signal: AbortSignal): Promise<void>;
   alive(session: string): Promise<boolean>;
   rename(session: string, name: string): Promise<void>;
+  focus(session: string): Promise<void>;                        // brings the session to the front
   close(session: string): Promise<void>;
 }
 
-/** Where a lane is. One small file per lane, on the machine that created it, under the lane state directory. */
+/** Where a lane is. One small file per lane, on the machine that created it, under `pointers/` in the state directory. */
 type Pointer = { handle: string; project: string; host: string; mux: Lane["mux"]; worktree: string };
 
-/** Running a command and placing a file, already bound to one machine. Library functions take this first. */
+/** One machine, already bound: the only way a library runs a command or touches a file. Library functions take this first. */
 type Io = {
-  exec(argv: string[], opts?: { cwd?: string; timeoutMs?: number }): Promise<{ code: number; stdout: string; stderr: string }>;
-  put(localPath: string, hostPath: string): Promise<void>;
+  os: "macos" | "linux" | "windows";
+  exec(argv: string[], opts?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }): Promise<{ code: number; stdout: string; stderr: string }>;
+  put(localPath: string, hostPath: string): Promise<void>;      // replaces the file in one step
+  read(hostPath: string): Promise<string | null>;               // null when there is no such file
+  shellArgv(text: string): string[];                            // the argument list that runs user-written shell text in this machine's shell
 };
 
 /** What a command receives. It takes nothing from globals, so a test passes its own. */
 type Context = {
   cwd: string; env: Record<string, string>; home: string;
+  dirs: { config: string; state: string };                      // the lane config and state directories
   stdout: { write(text: string): void }; stderr: { write(text: string): void };
   now(): Date;
   config(): Promise<Config>;
   driverFor(mux: Lane["mux"]): Promise<LaneDriver>;
   local: Io;                                                    // this machine, with no multiplexer
   ioFor(host: string, mux: Lane["mux"]): Promise<Io>;           // `local` for "local"; else the driver's exec and put, bound to the host
+  hostName(host: string, mux: Lane["mux"]): Promise<string | null>;   // what that multiplexer calls the host; null for this machine
 };
 
 /** One file under commands/ exports one of these as `command`. */
@@ -147,6 +178,7 @@ type ParityCase = {
   command: string;                 // the carried-over command this case covers
   setup: string[][];               // argument lists run first, in a fresh temp repository; a leading "{tool}" runs the tool under test
   argv: string[];                  // arguments after the tool name; "{host}" becomes the host under test
+                                   // in both, "{prefix}" becomes the run's prefix; every handle and branch a case creates starts with it
   compare: Array<"exit" | "stdout" | "json" | "worktrees" | "branches" | "files" | "session">;
   expectedDifference?: string;     // the reason, for a Workrex bug that lane does not copy
 };
@@ -155,23 +187,34 @@ type ParityCase = {
 Rules that follow from the shapes:
 
 - git on another host runs through `driver.exec`. The tool opens no ssh connection of its own.
-- A brief reaches a host through `driver.put`, as a file. It is never a command-line argument.
-- No command builds a shell string. Windows paths and PowerShell make that unsafe.
-- Lane state lives with the lane: the Lane record is the truth. The machine that creates a lane also keeps a Pointer to it, under the lane state directory, `~/.local/state/lane/` by default. A pointer is an index. Nothing locks it, and it is dropped when its worktree is gone.
-- `findLane(context, name)` in `lanes.mjs` is the one way a command turns a name into a Lane. It looks at the current project's lanes first, then at the pointers of other projects. `project:handle` names the project outright. It reads the record through `context.ioFor(pointer.host, pointer.mux)`. No match is the unknown-worktree error, and more than one is the ambiguous-target error. `add` writes the pointer, `remove` deletes it, and `lane worktrees` writes one for each lane it finds that has none.
+- A host has `git`, `gh`, and `node` on the path that `exec` sees. Each probe checks that on every host and records what it finds.
+- A driver method that takes a host takes the multiplexer's own name for it. `context.hostName(lane.host, lane.mux)` is the one place that looks it up.
+- A library runs a command, reads a file, and writes a file through an `Io`, on this machine and on any other. `context.mjs` implements `Io` once. A command gets one from the context: `context.local` for this machine, and `context.ioFor(lane.host, lane.mux)` for a lane.
+- No command builds a shell string. Windows paths and PowerShell make that unsafe. The one exception is text the user wrote as shell: a hook, or a pane's command in the config. It runs whole, through `io.shellArgv(text)`, and values reach it as environment variables.
+- A brief reaches a host as a file. `placeBrief` in `session.mjs` is the one way: it puts the file under `.lane/` in the worktree through `io.put`, adds `.lane/` to the repository's `info/exclude`, and returns one fixed sentence that names the file. A brief's text is never a command-line argument. `startSession` puts the sentence where `AgentLaunch.prompt` says, or sends it once the agent is up when `prompt` is null. `send` uses `placeBrief` for input from a file, from standard input, or with more than one line.
+- Lane state lives with the lane: the Lane record is the truth. The machine that creates a lane also keeps a Pointer to it, under the state directory, `context.dirs.state`. A pointer is an index. Nothing locks it, and it is dropped when its worktree is gone. Under the state directory, `pointers/` belongs to `lanes.mjs` and `sent/` belongs to `status.mjs`.
+- `findLane(context, name)` in `lanes.mjs` is the one way a command turns a name into a Lane. A name is a handle, `project:handle`, or a session reference. No name means the lane whose worktree holds `context.cwd`. It looks at the current project's lanes on this machine, then at the current project's pointers, then at other projects' pointers. It reads a record through `context.ioFor(pointer.host, pointer.mux)`. No match is the unknown-worktree error, and more than one is the ambiguous-target error.
+- `allLanes(context, { project })` in `lanes.mjs` is the one way a command lists lanes on every host: the lanes on this machine and every pointer, each read through its own `Io`. It reports a host it cannot reach and never treats that host's lanes as gone. `list`, `status`, `wait`, `reap-agents`, and `resurrect` use it.
+- `add` writes the pointer. Taking a lane down removes it, through `context.local`, whatever host the lane is on. `lane worktrees` writes one for each lane it finds that has none.
 - A lane has one agent, and its session reference points at that agent's pane. `add` with several agents, a count, or `--foreach` makes one lane for each.
-- A command gets its `Io` from the context: `context.local` on this machine, and `context.ioFor(lane.host, lane.mux)` for a lane.
+- `send` leaves a mark with `markSent`, and `waitFor` ignores a status that is not newer than the mark. So a `wait` right after a `send` does not return the last turn's `done`. Both functions are in `status.mjs`.
+- Work on another host comes home through GitHub. `bringHome` in `git.mjs` pushes the lane's branch from its host and fetches it here. It refuses a worktree with modified or untracked files and lists them. `merge` of a lane on another host and `remote pull` both use it. After a merge, `merge` deletes from GitHub a branch that `bringHome` created there. `rebase` of such a lane rebases onto the base as GitHub has it.
+- One routine takes a lane down: `removeLane` in `teardown.mjs`. It also handles a caller that sits in the lane's own session, by closing that session last.
+- `add`, `open`, and `resurrect` bring the new window to the front unless the caller asks for the background. `OpenOpts.focus` and `driver.focus` are the only ways the view moves.
+- `lane` prints no progress spinner. Its output is the same on a terminal and in a pipe.
 - A session reference is opaque to callers and carries its host. That is why the methods after `open` take no host.
 - A command that acts on an existing lane takes its driver from `context.driverFor(lane.mux)`. `add`, `open`, `worktrees`, and `remote` have no lane to read it from, so they choose a multiplexer through `drivers/select.mjs`. `drivers/index.mjs` maps an id to its driver file. A test passes a context whose `driverFor` returns the test driver.
 - The tmux driver's `available(host)` is false for every host but the local machine.
 - The GitHub-only rule is about other hosts. A lane on the local machine is a worktree of the repository it was started in: it needs no `origin`, and its base can be any local ref. `ensurePushed` and `cloneIfMissing` run only for a lane on another host.
-- A parity case with `{host}` in it runs only against another host. There, the temp repository is a fresh clone of the scratch repository that the `parity.repo` config key names, so the host can fetch the base from GitHub. The harness never pushes to it, and never runs a case in a project's real clone. Each run gives `lane` a hosts table whose `projects` directory is the run's own, named with the run's prefix, so two runs on one host never share a clone, and it compares only the worktrees and branches that carry that prefix. It runs `scripts/lane.mjs` from its own checkout, not the launcher.
+- A parity case with `{host}` in it runs only against another host. There, the temp repository is a fresh clone of the scratch repository that the `parity.repo` config key names, so the host can fetch the base from GitHub. The harness never pushes to it, and never runs a case in a project's real clone. A command under test can push a branch there when it brings a lane home; the harness deletes every branch that carries the run's prefix at the end. It runs `scripts/lane.mjs` from its own checkout, not the launcher.
+- Parity runs share nothing. Each run gives `lane` config and state directories of its own, through `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, and replaces `{prefix}` in every case with the run's prefix. A run against another host also gets a hosts table whose `projects` directory is the run's own. So two runs never share a clone, a pointer, a handle, or a session name, and a run compares only the worktrees and branches that carry its prefix.
 - A command that is not built yet prints `not implemented` and returns 70. The parity harness and the inventory check report that as `missing`.
 - `status.mjs` maps `DriverState` to a lane status in one place: `working` is `working`, `blocked` is `waiting`, and `done` is `done`. `idle` after `working` counts as `done`, because some agents never report `done`. `working` with no change past the stall threshold is `stalled`. A missing or `unknown` state is the unknown-status error (`send` exit 8). `docs/lanes/parity/lib-status.md` settles `error` and `idle` before any work from what Workrex does.
 
 ### Names and config
 
-- The user config is `config.yaml` in the lane config directory, `~/.config/lane/` by default. `lane` finds that directory the way Workrex finds its own; unit 7's parity file records how. The project config is `.lane.yaml` at the repo root.
+- The config directory is `$XDG_CONFIG_HOME/lane`, `~/.config/lane/` by default. The state directory is `$XDG_STATE_HOME/lane`, `~/.local/state/lane/` by default. Workrex finds its own the same way, and like Workrex, `lane` ignores a value that is not an absolute path. `context.mjs` works both out once, as `context.dirs`.
+- The user config is `config.yaml` in the config directory. The project config is `.lane.yaml` at the repo root.
 - Every key Workrex reads keeps its name and its meaning, unless `docs/lanes/parity/lib-config.md` marks it `drop`.
 - Every variable a hook receives keeps its name with a new prefix: `WORKREX_<NAME>` becomes `LANE_<NAME>`, with the same value. `WORKREX_CONFIG_DIR` is one of them, so it becomes `LANE_CONFIG_DIR`. `hooks.mjs` is the one place that builds them.
 - The `Config` type lives in `config.mjs`, and unit 7 owns it. A unit that reads a config key needs unit 7. Functions outside commands take the values they need as arguments.
@@ -201,18 +244,20 @@ plugins/pstack/skills/lane/
   scripts/vendor/               the one vendored YAML parser, with its license
   scripts/lib/cli.mjs           finds commands by scanning commands/; parses flags from each command's own table
   scripts/lib/types.mjs         the shapes above, as JSDoc typedefs
+  scripts/lib/context.mjs       the default Context: Io for this machine and for a host; the config and state directories
   scripts/lib/yaml.mjs          parseYaml, the only importer of the vendored parser
   scripts/lib/config.mjs        user config, project config, hosts table; the Config type
-  scripts/lib/git.mjs           worktree and branch operations through driver.exec
-  scripts/lib/lanes.mjs         Lane records, pointers, finding a lane by name, and the naming rules
-  scripts/lib/status.mjs        driver states to lane statuses; wait logic; exit codes; elapsed-time text
-  scripts/lib/agents.mjs        turns an agent profile into a command line
-  scripts/lib/trust.mjs         pre-approves a new worktree folder for each agent CLI
+  scripts/lib/git.mjs           worktree and branch operations; bringing a branch home from another host
+  scripts/lib/lanes.mjs         Lane records, pointers, finding one lane, listing all lanes, and the naming rules
+  scripts/lib/github.mjs        pull request lookups
+  scripts/lib/status.mjs        driver states to lane statuses; wait logic; the mark send leaves; exit codes; elapsed-time text
+  scripts/lib/agents.mjs        turns an agent profile into an AgentLaunch, with resume and fork
+  scripts/lib/trust.mjs         grants and forgets folder trust for each agent CLI
   scripts/lib/hooks.mjs         runs post_create, pre_remove, and pre_merge hooks with the LANE_ variables
   scripts/lib/files.mjs         copies and links the files a project lists
-  scripts/lib/teardown.mjs      takes a lane down: hook, session, worktree, branch, pointer
-  scripts/lib/session.mjs       starts a lane's session: layout, window name, agent command line
-  scripts/lib/brief.mjs         loads a brief or a prompt from text, a file, or standard input
+  scripts/lib/teardown.mjs      takes a lane down: hook, session, trust, worktree, branch, pointer
+  scripts/lib/session.mjs       starts a lane's session: builds OpenOpts, places the brief
+  scripts/lib/brief.mjs         loads a brief or a prompt from text, a file, or standard input; the flags that give one
   scripts/lib/commands/         one file per command; each exports `command`
   scripts/lib/drivers/          contract.mjs, index.mjs, select.mjs, rex.mjs, tuios.mjs, herdr.mjs, tmux.mjs, test.mjs
 tests/lane-<name>.test.mjs      one per command; lane-lib-<name> per library; lane-driver-<name> per driver
@@ -224,26 +269,34 @@ docs/lanes/results/             one file per multiplexer: what passed on each ho
 docs/lanes/drivers/             one file per multiplexer: what it can do on each host
 ```
 
-`drivers/test.mjs` is the driver that tests use. Its `exec` runs for real on the local machine, so git behaves as it will in use. Its sessions are simulated in memory with scripted status. Every command is testable with it and with no multiplexer.
+`drivers/test.mjs` is the driver that tests use. Its `exec` runs for real on the local machine, so git behaves as it will in use. Its sessions are simulated in memory with scripted status, and it records each `OpenOpts` and each `focus` call. Every command is testable with it and with no multiplexer.
 
 ### What commands share
 
-Every routine that more than one command needs has one file and one unit. The list comes from the Workrex source: each internal module that two or more carried-over commands use has a row. A command calls these and writes none of them itself.
+Everything that more than one command needs has one file and one unit. A command calls these and writes none of them itself.
 
-| What more than one command needs | File | Unit |
-|---|---|---|
-| User config, project config, the hosts table | `config.mjs` | 7 |
-| Worktrees, branches, base resolution | `git.mjs` | 8 |
-| Lane records, pointers, finding a lane by name on any host; the handle, branch, path, and session-name rules | `lanes.mjs` | 8 |
-| Lane status from driver state, waiting, exit codes, elapsed-time text | `status.mjs` | 9 |
-| An agent profile's command line | `agents.mjs` | 10 |
-| Folder trust | `trust.mjs` | 10 |
-| Choosing a multiplexer | `drivers/select.mjs` | 11 |
-| Running `post_create`, `pre_remove`, and `pre_merge` hooks | `hooks.mjs` | 41 |
-| Copying and linking files | `files.mjs` | 41 |
-| Taking a lane down, for `remove`, `merge`, the clean-up pass, and a failed `add` | `teardown.mjs` | 41 |
-| Starting a session, for `add`, `open`, and `resurrect` | `session.mjs` | 42 |
-| Loading a brief or a prompt, for `add`, `open`, and `send` | `brief.mjs` | 42 |
+The list is derived, not recalled. A script reads the Workrex source at the tag, follows each carried-over command through the code it calls, by path and by method name, and lists every source file that two or more commands reach. There are 72. Each is in the table below or in the list under it. Paths are under `src/`.
+
+| Shared work | Workrex source | `lane` file | Unit |
+|---|---|---|---|
+| User config, project config, the hosts table, which host a lane goes to | `config.rs`, `remote/mod.rs` | `config.mjs` | 7 |
+| The config and state directories; running a command, reading a file, and writing a file on any machine; user-written shell text | `xdg.rs`, `cmd.rs`, `remote/transport.rs`, `remote/transfer.rs`, `remote/operation.rs`, `remote/node/operation.rs`, `workflow/context.rs` | `context.mjs` | 1 |
+| The shapes that commands and libraries pass | `workflow/mod.rs`, `workflow/types.rs` | `types.mjs` | 1 |
+| Worktrees, branches, base resolution, the GitHub-only checks; bringing a branch home from another host | `git/`, `remote/homecoming.rs` | `git.mjs` | 8 |
+| Lane records and pointers; finding one lane by name; listing every lane; the handle, branch, path, and session-name rules | `remote/cache.rs`, `remote/agents.rs`, `command/mod.rs`, `workflow/agent_resolve.rs`, `naming.rs`, `util.rs` | `lanes.mjs` | 8 |
+| Pull request lookups, for `add --pr`, `list`, and the clean-up pass | `github.rs`, `workflow/pr.rs` | `github.mjs` | 44 |
+| Lane status, waiting, the mark `send` leaves for `wait`, exit codes, elapsed-time text | `state/`, `remote/observe.rs` | `status.mjs` | 9 |
+| An agent's launch line, with resume and fork | `multiplexer/agent.rs`, `multiplexer/conversation.rs`, `multiplexer/types.rs` | `agents.mjs` | 10 |
+| Folder trust: grant and forget | `agent_trust.rs` | `trust.mjs` | 10 |
+| Choosing a multiplexer | `multiplexer/mod.rs` | `drivers/select.mjs` | 11 |
+| Windows, panes, and sessions: open, focus, close, rename, send, capture | `multiplexer/`, `remote/rex_jump.rs`, `remote/lifecycle.rs` | the drivers, through `LaneDriver` | 12, 13, 14, 38 |
+| Running `post_create`, `pre_remove`, and `pre_merge` hooks | `command/mod.rs` | `hooks.mjs` | 41 |
+| Copying and linking files | `workflow/file_ops.rs` | `files.mjs` | 41 |
+| Taking a lane down, for `remove`, `close`, `merge`, `remote pull`, the clean-up pass, and a failed `add`; also from inside the lane's own session | `workflow/cleanup.rs` and the files beside it, `logger.rs` | `teardown.mjs` | 43 |
+| Starting a session for a new or an existing worktree, for `add`, `open`, `resurrect`, and `remote pull` | `workflow/setup.rs`, `workflow/open.rs` | `session.mjs` | 42 |
+| Loading a brief or a prompt, and the flags that give one, for `add`, `open`, and `send` | `prompt.rs`, `workflow/prompt_loader.rs`, `command/args.rs` | `brief.mjs` | 42 |
+
+Shared in Workrex and not carried, so they get no file: `sandbox/`, `command/sidebar/`, `command/dashboard/`, `spinner.rs`, `nerdfont.rs`, `gitlab.rs`, `markdown.rs`, `bin_name.rs`, `main.rs`, `remote/siblings.rs`, and `remote/node/gc.rs`. `state/reported.rs` holds the status that agent hooks report; `lane` takes status from the driver. `workflow/rename.rs` serves `rename` alone.
 
 ## Built to run in parallel
 
@@ -256,7 +309,7 @@ The work is cut so that any two units that are ready can run at the same time wi
 - **No generated file to regenerate.** Measured on this repo: adding or editing a file inside an existing skill changes no generated file. Adding a skill changes three shared things: the slash-command table in `docs/reference.md`, the skill counts on line 7 of that file, which a test checks, and the Muse plugin manifest. Only unit 1 and units 35 to 37 add a skill.
 - **A signature changes in one place.** A unit that needs a different signature opens a separate pull request against `types.mjs` or the stub, and that pull request lands before the unit continues. After it lands, every open pull request merges `main` before it lands.
 - **A fix to another unit's file is its own issue.** After a unit merges, a defect in its files gets a small issue and a pull request of its own. Search the open issues for that file first: one open issue per file, so two lanes never edit one file at once.
-- **Shared code with no file yet gets a file and an issue first.** If a unit needs a helper that another command also needs, and no library file holds it, the unit does not write it inside its own command. It searches the open issues and pull requests for one, files a small issue for a new `lib/<name>.mjs` if there is none, and builds on that file when it lands.
+- **Shared code with no file yet gets a file and an issue first.** If a unit needs a helper that another command also needs, and no library file holds it, the unit does not write it inside its own command. It searches the open issues and pull requests for one, files a small issue for a new `lib/<name>.mjs` if there is none, and builds on that file when it lands. A command unit finds such a gap before it writes code, because its parity file lists the Workrex source files its command calls, and each must have a row under "What commands share".
 - **Hosts are shared by naming, not by taking turns.** A unit prefixes everything it creates on a host with its issue number: sessions `probe-<issue>-*`, branches `probe/<issue>/*`, and a temp directory of its own. Several units can use one host at once.
 - **A unit starts when the units it needs are on `main`.** There is no wave boundary to wait for.
 
@@ -273,12 +326,14 @@ What can start when. The Needs columns under "Units" are exact; this table is th
 | Stage | Starts when | Units |
 |---|---|---|
 | A | now | 1, 2, 3, 4, 5, 6, each in its own lane; 35, 36, 37 in one lane |
-| B | 1 is on `main` | 7, 8, 9, 10, 11, 15, 34, 38, 41, 42; 27 when 3 lands; 12, 13, 14 as each one's probe lands; 39 when 3, 7, and 12 land |
-| C | 7 is on `main` | 25 when 3 lands; 26 when 3 and 11 land; 29 when 8 lands; 28 when 8, 9, 11, and 41 land; 17, 20, 21 when 3, 8, and 41 land; 19, 22, 24 when 3, 8, and 9 land; 23 when 42 lands as well; 18 when 3, 8, 10, 11, and 42 land; 16 when 9 and 41 land as well |
-| D | the drivers are on `main` | 33 when 11 to 14 and 38 land; 30, 31, 32, 40, each when its own driver, 39, and 16 to 29 land |
+| B | 1 is on `main` | 7, 8, 9, 10, 11, 15, 34, 38, 41, 42, 44; 12 when 4 lands; 13 when 5 lands; 14 when 6 lands; 27 when 3 lands; 39 when 3, 7, and 12 land; 43 when 8, 10, and 41 land |
+| C | 7 is on `main` | 16 when 3, 8 to 11, and 41 to 44 land; 17 when 3, 8, and 43 land; 18 when 3, 8, 10, 11, 41, and 42 land; 19 when 3, 8, 9, and 44 land; 20 when 3, 8, 41, and 43 land; 21 when 3, 8, and 41 land; 22, 24 when 3, 8, and 9 land; 23 when 3, 8, 9, and 42 land; 25 when 3 lands; 26 when 3, 8, 10, 11, and 41 to 43 land; 28 when 8, 9, 11, 43, and 44 land; 29 when 8 and 9 land |
+| D | each unit's own needs land | 30 when 12, 16 to 29, and 39 land; 31 when 13, 16 to 29, and 39 land; 32 when 14, 16 to 29, and 39 land; 33 when 11 to 14 and 38 land; 40 when 16 to 29, 38, and 39 land |
 | E | gate 1 passes | the switch units |
 
-The longest chain is 1, then 8, then a command, then 30, then the switch: five units end to end. Everything else runs beside it.
+Rows B to D are generated from the Needs columns, so they cannot drift from them.
+
+The longest chain is 1, then 8, then 43, then a command, then 30, then the switch: six units end to end. Everything else runs beside it.
 
 ## Parity files
 
@@ -290,6 +345,7 @@ Each unit that builds a library or a command first writes its parity file from t
 4. **Effects**: what changes on disk and in the multiplexer.
 5. **Inputs**: each environment variable and config key it reads.
 6. **Behavior no flag shows**: anything a caller relies on that the help text does not say.
+7. **Shared code**, in a command's file: each Workrex source file outside the command's own that the command calls, and the `lane` file that "What commands share" gives for it. A source file with no row there is a gap in this plan. The unit files the issue for it before it writes code.
 
 A verdict is `carry` (`lane` does the same), `rex-only` (it only means something under Rex; say what the other drivers do instead), or `drop` (it serves the sidebar, the dashboard, the sandbox, or a Workrex binary on another machine; give the reason).
 
@@ -301,7 +357,7 @@ A verdict is `carry` (`lane` does the same), `rex-only` (it only means something
 
 | # | Unit | Owns | Needs |
 |---|---|---|---|
-| 1 | Scaffold | the `skills/lane/` tree as stubs, with `cli.mjs`, `types.mjs`, `yaml.mjs` and the vendored parser, `drivers/contract.mjs`, `drivers/index.mjs`, `drivers/test.mjs`; `tests/lane-scaffold.test.mjs`; the skill's row and the counts in `docs/reference.md`; the Muse manifest; the parser's `NOTICE.md` entry | none |
+| 1 | Scaffold | the `skills/lane/` tree as stubs, with `cli.mjs`, `types.mjs`, `context.mjs`, `yaml.mjs` and the vendored parser, `drivers/contract.mjs`, `drivers/index.mjs`, `drivers/test.mjs`; `tests/lane-scaffold.test.mjs`; the skill's row and the counts in `docs/reference.md`; the Muse manifest; the parser's `NOTICE.md` entry | none |
 | 2 | Help captures and the inventory check | `tools/lane-inventory.mjs`, the committed `--help` captures, `tests/lane-inventory.test.mjs`, `docs/lanes/parity/not-carried.md` | none |
 | 3 | Parity harness | `tools/lane-parity.mjs`, the case loader, the stub agent, `tests/lane-parity.test.mjs` | none |
 | 4 | Rex probe | `tools/lane-probe/rex.mjs`, `docs/lanes/drivers/rex.md` | none |
@@ -312,18 +368,20 @@ The inventory check reads the committed captures and reports each flag that no p
 
 Units 5 and 6 put every machine on one release of their multiplexer. They may restart a tuios or herdr server to change its release only when it has no sessions. Otherwise they report that host to the overseer and go on with the others.
 
-### Libraries and drivers (12 units)
+### Libraries and drivers (14 units)
 
 Each library unit also owns one test file, `tests/lane-lib-<name>.test.mjs`, and one parity file, `docs/lanes/parity/lib-<name>.md`, with the name its issue gives. Each driver unit also owns `tests/lane-driver-<name>.test.mjs`.
 
 | # | Unit | Owns | Needs |
 |---|---|---|---|
 | 7 | Config: user config, project config, hosts table | `config.mjs` | 1 |
-| 8 | Lane records and git: records, pointers, finding a lane, naming, worktrees, branches, base-branch resolution, the GitHub-only rule | `lanes.mjs`, `git.mjs` | 1 |
-| 9 | Status and wait: the state mapping, stall detection, exit codes, elapsed-time text | `status.mjs` | 1 |
-| 10 | Agent CLIs: profiles and folder trust | `agents.mjs`, `trust.mjs` | 1 |
-| 41 | Lifecycle steps: hooks, file sync, and teardown | `hooks.mjs`, `files.mjs`, `teardown.mjs` | 1 |
+| 8 | Lane records and git: records, pointers, finding and listing lanes, naming, worktrees, branches, base-branch resolution, the GitHub-only rule, bringing a branch home | `lanes.mjs`, `git.mjs` | 1 |
+| 9 | Status and wait: the state mapping, stall detection, the mark `send` leaves, exit codes, elapsed-time text | `status.mjs` | 1 |
+| 10 | Agent CLIs: launch lines and folder trust | `agents.mjs`, `trust.mjs` | 1 |
+| 41 | Hooks and file sync | `hooks.mjs`, `files.mjs` | 1 |
 | 42 | Session start and briefs | `session.mjs`, `brief.mjs` | 1 |
+| 43 | Teardown | `teardown.mjs` | 1, 8, 10, 41 |
+| 44 | Pull request lookups | `github.mjs` | 1 |
 | 11 | Driver choice and `--mux` | `drivers/select.mjs`, `tests/lane-select.test.mjs` | 1 |
 | 12 | Rex driver | `drivers/rex.mjs` | 1, 4 |
 | 13 | tuios driver | `drivers/tuios.mjs` | 1, 5 |
@@ -341,22 +399,22 @@ Each command unit owns `commands/<name>.mjs` and `tests/lane-<name>.test.mjs` fo
 
 | # | Unit | Needs |
 |---|---|---|
-| 16 | `add` | 3, 7, 8, 9, 10, 11, 41, 42 |
-| 17 | `remove`, `close` | 3, 7, 8, 41 |
-| 18 | `open`, `resurrect` | 3, 7, 8, 10, 11, 42 |
-| 19 | `list`, `path`, `rename` | 3, 7, 8, 9 |
-| 20 | `merge`, `rebase` | 3, 7, 8, 41 |
+| 16 | `add` | 3, 7, 8, 9, 10, 11, 41, 42, 43, 44 |
+| 17 | `remove`, `close` | 3, 7, 8, 43 |
+| 18 | `open`, `resurrect` | 3, 7, 8, 10, 11, 41, 42 |
+| 19 | `list`, `path`, `rename` | 3, 7, 8, 9, 44 |
+| 20 | `merge`, `rebase` | 3, 7, 8, 41, 43 |
 | 21 | `sync-files`, `init` | 3, 7, 8, 41 |
-| 22 | `status`, `capture` | 3, 7, 8, 9 |
+| 22 | `status`, `capture`, `shell` | 3, 7, 8, 9 |
 | 23 | `send`, `run` | 3, 7, 8, 9, 42 |
 | 24 | `wait`, `reap-agents` | 3, 7, 8, 9 |
 | 25 | `config` | 3, 7 |
-| 26 | `remote` | 3, 7, 11 |
+| 26 | `remote` | 3, 7, 8, 10, 11, 41, 42, 43 |
 | 27 | `completions` | 1, 3 |
-| 28 | `worktrees` and the clean-up pass | 7, 8, 9, 11, 41 |
-| 29 | `migrate` | 7, 8 |
+| 28 | `worktrees` and the clean-up pass | 7, 8, 9, 11, 43, 44 |
+| 29 | `migrate` | 7, 8, 9 |
 
-The table under "What commands share" names the file for each routine that more than one command uses. A command calls it and does not write its own. `config` and `remote` model their subcommands with the `subcommands` field.
+The table under "What commands share" names the file for each routine that more than one command uses. A command calls it and does not write its own. `config` and `remote` model their subcommands with the `subcommands` field. `remote pull` brings a lane home from another host, so unit 26 needs the libraries that `add` and `remove` use.
 
 ### Integration (10 units)
 
@@ -373,7 +431,7 @@ The table under "What commands share" names the file for each routine that more 
 | 36 | The `coordinator` skill | `skills/coordinator/` | none |
 | 37 | The `remote-lanes` skill | `skills/remote-lanes/` | none |
 
-Unit 39 gives the harness three things that units 30 to 32 and 40 all use: `--host <name>` runs the `{host}` cases against a host from the hosts table, `--mux <id>` runs `lane` through one driver, and a baseline can be written from `lane` as well as from Workrex. It reads facts on another host through a driver's `exec`.
+Unit 3's harness already gives each run a prefix and its own config and state directories. Unit 39 adds three things that units 30 to 32 and 40 all use: `--host <name>` runs the `{host}` cases against a host from the hosts table, in a `projects` directory of the run's own; `--mux <id>` runs `lane` through one driver; and a baseline can be written from `lane` as well as from Workrex. It reads facts on another host through a driver's `exec`.
 
 Units 30 to 32 each run the conformance suite and every parity case on the controller, the Linux host, the macOS host, and the Windows host, and record the result for each. Unit 40 does the same for tmux, on the controller only. Units 31, 32, and 40 each write their own Rex baseline with `--only lane --mux rex --write-baseline`, so none waits for unit 30. Workrex runs against another host only in units 39 and 30, which run one after the other. They also run `config`, `remote`, `completions`, `worktrees`, and `migrate --dry-run` there. They run `worktrees --prune` only in a test repository that the unit created.
 
@@ -401,14 +459,14 @@ Rerun `git grep -il workrex` when filing them, and check each file for a test th
 
 ## Gates
 
-- **Gate 1, parity.** `tools/lane-parity.mjs` runs every carried-over command through Workrex and through `lane` on each host and compares exit code, output, and disk state. tuios, herdr, and tmux have no Workrex to compare with, so they are compared with the Rex driver. tmux runs on the controller only. The Windows host is compared with Workrex's result on the Linux host. A difference that is a Workrex bug is listed and not copied. Gate 1 opens when units 1 to 42 are on `main`.
+- **Gate 1, parity.** `tools/lane-parity.mjs` runs every carried-over command through Workrex and through `lane` on each host and compares exit code, output, and disk state. tuios, herdr, and tmux have no Workrex to compare with, so they are compared with the Rex driver. tmux runs on the controller only. The Windows host is compared with Workrex's result on the Linux host. A difference that is a Workrex bug is listed and not copied. Gate 1 opens when units 1 to 44 are on `main`.
 - **Gate 2, overnight.** The switch units run unattended on other hosts, through the new tool. Their landings wait. The gate passes when every one is approved with no manual rescue.
 
 The switch lands on `main` only after gate 2 passes, so callers switch only after both gates. Then `lane migrate` runs on each host, copies of the lane skills outside the repo are removed, a search of each host for the old name comes back empty, the migrate command is deleted, and the owner gets one message with the evidence from both gates.
 
 ## Rules for every unit
 
-- Edit only the files your unit owns. Units 1 to 42 edit no file that upstream owns. A switch unit edits only the lines that name Workrex.
+- Edit only the files your unit owns. Units 1 to 44 edit no file that upstream owns. A switch unit edits only the lines that name Workrex.
 - A pull request that changes skill behavior adds a `changes/<slug>.md` fragment. It leaves `VERSION` and `CHANGES.md` alone.
 - Before pushing: `bun install --frozen-lockfile` at the root and in `plugins/`, `bun tools/generate.mjs`, and `bun test tests/`. The lane tree has no typecheck step. Its tests are its check.
 - This repo is public. Issues, pull requests, commits, docs, tests, and fixtures name no machine, no account, no home directory, and no private project. Write "the Linux host" or "the Windows host". Real names live only in the local hosts table.

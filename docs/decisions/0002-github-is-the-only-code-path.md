@@ -20,4 +20,5 @@ This rule is about lanes on another host. A lane on the local machine is a workt
 - Starting a lane needs GitHub to be reachable from the host.
 - Briefs lose the add-origin step, and a lane's checkout behaves like any other clone.
 - The tool carries no git transport of its own.
+- Work on another host comes home the same way. For `merge` of a lane on another host and for `remote pull`, the host pushes the lane's branch and this machine fetches it. Changes that are not committed do not travel; the command refuses and lists them.
 - Worktrees that Workrex created on other hosts have no `origin` and cannot be adopted. They are finished or removed before the switch.

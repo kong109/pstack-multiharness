@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import {
   DEFAULT_PROFILE,
@@ -79,36 +80,26 @@ function createTrackedLocalIo(home, extraEnv = {}) {
 /**
  * @param {Map<string, string>} [initialFiles]
  */
-function createFakeWindowsIo(initialFiles = new Map()) {
-  /** @type {Map<string, string>} */
-  const files = new Map(initialFiles);
-  let putCount = 0;
-
-  /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io} */
-  const io = {
-    os: "windows",
-    async exec() {
-      return { code: 1, stdout: "", stderr: "not supported on fake io" };
-    },
-    async read(hostPath) {
-      return files.has(hostPath) ? files.get(hostPath) ?? null : null;
-    },
-    async put(localPath, hostPath) {
-      putCount++;
-      const text = await readFile(localPath, "utf8");
-      files.set(hostPath, text);
-    },
-    shellArgv(text) {
-      return ["powershell.exe", "-NoProfile", "-Command", text];
-    },
-  };
-
+async function createFakeWindowsIo(initialFiles = new Map()) {
+  const root = await makeTempDir("lane-trust-windows-");
+  const tracked = createTrackedLocalIo(root);
+  function onDisk(value) {
+    if (value.startsWith(root) || !/^[a-z]:[\\/]/i.test(value)) return value;
+    return join(root, value[0].toUpperCase(), ...value.slice(3).split(/[\\/]/));
+  }
+  for (const [name, text] of initialFiles) {
+    const file = onDisk(name);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, text);
+  }
   return {
-    io,
-    files,
-    getPutCount: () => putCount,
-    resetPuts: () => {
-      putCount = 0;
+    ...tracked,
+    io: {
+      ...tracked.io,
+      os: "windows",
+      exec: (argv, opts) => tracked.io.exec(argv.map(onDisk), opts),
+      read: (file) => tracked.io.read(onDisk(file)),
+      put: (source, file) => tracked.io.put(source, onDisk(file)),
     },
   };
 }
@@ -1451,7 +1442,7 @@ describe("preapprove and forgetTrust", () => {
   });
 
   test("handles Windows backslash paths in TOML and JSON via fake Windows Io", async () => {
-    const fake = createFakeWindowsIo();
+    const fake = await createFakeWindowsIo();
     const env = { USERPROFILE: "C:\\Users\\dev" };
 
     expect(
@@ -1465,7 +1456,7 @@ describe("preapprove and forgetTrust", () => {
     ).toEqual([]);
 
     const codexPath = "C:\\Users\\dev\\.codex\\config.toml";
-    expect(fake.files.get(codexPath)).toBe(
+    expect(await fake.io.read(codexPath)).toBe(
       '[projects."C:\\\\repos\\\\app"]\ntrust_level = "trusted"\n',
     );
 
@@ -1502,14 +1493,14 @@ describe("preapprove and forgetTrust", () => {
     ).toEqual([]);
 
     const agyPath = "C:\\Users\\dev\\.gemini\\antigravity-cli\\settings.json";
-    expect(JSON.parse(fake.files.get(agyPath) ?? "{}").trustedWorkspaces).toEqual([
+    expect(JSON.parse((await fake.io.read(agyPath)) ?? "{}").trustedWorkspaces).toEqual([
       "C:\\work\\feature",
       "C:\\work\\feature\\sub",
       "C:\\work\\feature-2",
     ]);
 
     await forgetTrust(fake.io, { worktree: "c:\\work\\feature", env: envDrive });
-    expect(JSON.parse(fake.files.get(agyPath) ?? "{}").trustedWorkspaces).toEqual([
+    expect(JSON.parse((await fake.io.read(agyPath)) ?? "{}").trustedWorkspaces).toEqual([
       "C:\\work\\feature-2",
     ]);
   });
@@ -1536,10 +1527,14 @@ describe("preapprove and forgetTrust", () => {
     expect(codexText).toContain(`[projects."${linkRepo}"]`);
     expect(codexText).toContain(`[projects."${realpathSync(realRepo)}"]`);
 
+    const original = '{"projects":{}}\n';
+    const storePath = join(home, ".claude.json");
+    await writeFile(storePath, original);
     const failingIo = {
       ...tracked.io,
-      async put() {
-        throw new Error("disk full");
+      async put(source, destination) {
+        await tracked.io.put(source, destination);
+        throw new Error("upload interrupted");
       },
     };
     const warnings = await preapprove(failingIo, {
@@ -1550,7 +1545,8 @@ describe("preapprove and forgetTrust", () => {
       env: tracked.env,
     });
     expect(warnings.length).toBe(1);
-    expect(warnings[0]).toContain("disk full");
+    expect(warnings[0]).toContain("upload interrupted");
+    expect(await readFile(storePath, "utf8")).toBe(original);
   });
 
   test("concurrent preapprove processes serialize so no worktree entry is lost", async () => {
@@ -1608,9 +1604,61 @@ describe("preapprove and forgetTrust", () => {
         expect(parsed.trustedWorkspaces).toContain(wt);
       }
     }
+  }, 20000);
+
+  test("a disjoint remote store with the same path as a local store is left untouched", async () => {
+    const controller = await makeTempDir("lane-trust-local-");
+    const remote = await makeTempDir("lane-trust-remote-");
+    const tracked = createTrackedLocalIo(controller);
+    const { io, env } = tracked;
+    const options = { kind: "claude", repo: "/repo/old", worktree: "/work", workingDir: "/work", env };
+    expect(await preapprove(io, options)).toEqual([]);
+    const localFiles = await readdir(controller);
+    const localStore = await readFile(join(controller, ".claude.json"), "utf8");
+    tracked.resetPuts();
+    const toRemote = (value) => value.replaceAll(controller, remote);
+    const transport = {
+      ...io,
+      async exec(argv, opts) {
+        const res = await io.exec(argv.map(toRemote), opts);
+        return { ...res, stdout: res.stdout.replaceAll(basename(remote), basename(controller)) };
+      },
+      read: (path) => io.read(toRemote(path)),
+      put: (source, path) => io.put(source, toRemote(path)),
+    };
+    const warnings = await preapprove(transport, { ...options, repo: "/repo/new" });
+    expect(warnings).toHaveLength(1);
+    expect(tracked.getPutCount()).toBe(0);
+    expect(await readdir(remote)).not.toContain(".claude.json");
+    expect(await readdir(controller)).toEqual(localFiles);
+    expect(await readFile(join(controller, ".claude.json"), "utf8")).toBe(localStore);
   });
 
-  test("recovers immediately after SIGINT or SIGKILL interrupts a lock holder and allows forgetTrust", async () => {
+  test("preapprove preserves the host's signal listeners throughout a store update", async () => {
+    const home = await makeTempDir("lane-trust-signals-");
+    const { io, env } = createTrackedLocalIo(home);
+    const onInterrupt = () => {};
+    process.once("SIGINT", onInterrupt);
+    try {
+      const listeners = () => ["SIGINT", "SIGTERM"].map((signal) => process.rawListeners(signal));
+      const before = listeners();
+      const observed = [];
+      const warnings = await preapprove({
+        ...io,
+        async read(path) {
+          observed.push(listeners());
+          return io.read(path);
+        },
+      }, { kind: "claude", repo: home, worktree: home, workingDir: home, env });
+      expect(warnings).toEqual([]);
+      expect(observed).toEqual([before]);
+      expect(listeners()).toEqual(before);
+    } finally {
+      process.removeListener("SIGINT", onInterrupt);
+    }
+  });
+
+  test("interrupted holders and waiters leave the store ready for preapprove and forgetTrust", async () => {
     const trustUrl = new URL(
       "../plugins/pstack/skills/lane/scripts/lib/trust.mjs",
       import.meta.url,
@@ -1622,14 +1670,21 @@ describe("preapprove and forgetTrust", () => {
     const holderCode = `
       import { defaultContext } from ${JSON.stringify(contextUrl)};
       import { preapprove } from ${JSON.stringify(trustUrl)};
-      const [home, wt] = process.argv.slice(1);
+      const [home, wt, lockDir] = process.argv.slice(1);
       const env = { HOME: home, PATH: process.env.PATH ?? "" };
       const real = defaultContext({ cwd: wt, env, home }).local;
       const io = {
         ...real,
+        async exec(argv, opts) {
+          if (lockDir && argv.includes(lockDir)) {
+            process.send(argv);
+            return new Promise((resolve) => process.once("message", resolve));
+          }
+          return real.exec(argv, opts);
+        },
         async read(p) {
           process.stdout.write("IN_LOCK\\n");
-          await new Promise((r) => setTimeout(r, 5000));
+          await new Promise((r) => setTimeout(r, 15000));
           return real.read(p);
         },
       };
@@ -1655,13 +1710,45 @@ describe("preapprove and forgetTrust", () => {
           if (out.includes("IN_LOCK")) resolve();
         });
         holder.on("error", reject);
-        holder.on("close", () => resolve());
+        holder.on("close", (code) => reject(new Error(`holder exited before its store read (${code})`)));
       });
-      holder.kill(sig);
-      await new Promise((resolve) => holder.on("close", resolve));
+      const storeDir = join(home, ".gemini", "antigravity-cli");
+      const tracked = createTrackedLocalIo(home);
+      let storeCommand;
+      try {
+        if (sig === "SIGKILL") {
+          const waiter = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", holderCode, "--", home, wt2, storeDir],
+            { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+          );
+          const closed = once(waiter, "close");
+          try {
+            const [argv] = await Promise.race([
+              once(waiter, "message"),
+              closed.then(() => { throw new Error("waiter exited before requesting the lock"); }),
+            ]);
+            storeCommand = tracked.io.exec(argv);
+          } finally {
+            waiter.kill("SIGKILL");
+            await closed;
+          }
+        }
+      } finally {
+        if (holder.exitCode !== null || holder.signalCode !== null) {
+          throw new Error("holder exited before the interrupt");
+        }
+        const closed = once(holder, "close");
+        holder.kill(sig);
+        await closed;
+      }
+      if (storeCommand) expect((await storeCommand).code).toBe(0);
+      const entries = await readdir(storeDir);
+      expect(entries.filter((entry) =>
+        entry === ".lane-trust.lock" || entry === ".lane-trust.evict" || entry.startsWith(".lane-trust.tmp."),
+      )).toEqual([]);
 
       const t0 = Date.now();
-      const tracked = createTrackedLocalIo(home);
       const warnings = await preapprove(tracked.io, {
         kind: "agy",
         repo: wt2,
@@ -1723,9 +1810,9 @@ describe("preapprove and forgetTrust", () => {
         await readFile(join(forgetHome, ".gemini", "antigravity-cli", "settings.json"), "utf8"),
       ).trustedWorkspaces,
     ).toEqual([]);
-  });
+  }, 20000);
 
-  test("stale-lock recovery grants the lock to at most one concurrent waiter at a time", async () => {
+  test("concurrent writers keep every entry with a leftover lock and eviction file", async () => {
     const trustUrl = new URL(
       "../plugins/pstack/skills/lane/scripts/lib/trust.mjs",
       import.meta.url,
@@ -1771,7 +1858,12 @@ describe("preapprove and forgetTrust", () => {
       await mkdir(agyDir, { recursive: true });
       await writeFile(
         join(agyDir, ".lane-trust.lock"),
-        JSON.stringify({ token: "stale-token", pid: 1, at: Date.now() - 60000 }),
+        JSON.stringify({ token: "stale-token", pid: process.pid, at: Date.now() - (round % 2) * 60000 }),
+        "utf8",
+      );
+      await writeFile(
+        join(agyDir, ".lane-trust.evict"),
+        JSON.stringify({ token: "stale-eviction", pid: 1, at: Date.now() - 60000 }),
         "utf8",
       );
       const worktrees = [0, 1, 2, 3, 4, 5].map((idx) => join(home, `wt${idx}`));
@@ -1910,7 +2002,7 @@ describe("preapprove and forgetTrust", () => {
     const winHome = "C:\\Users\\dev";
     const winMusePath = "C:\\Users\\dev\\.config\\muse\\trust.json";
     const winAgyPath = "C:\\Users\\dev\\.gemini\\antigravity-cli\\settings.json";
-    const fake = createFakeWindowsIo(
+    const fake = await createFakeWindowsIo(
       new Map([
         [
           winMusePath,
@@ -1948,14 +2040,14 @@ describe("preapprove and forgetTrust", () => {
       worktree: "C:\\Users\\dev\\wt\\feat",
       env: { USERPROFILE: winHome },
     });
-    expect(Object.keys(JSON.parse(fake.files.get(winMusePath) ?? "{}").projects)).toEqual([
+    expect(Object.keys(JSON.parse((await fake.io.read(winMusePath)) ?? "{}").projects)).toEqual([
       "C:/Users/dev/wt/feat-2",
     ]);
-    expect(JSON.parse(fake.files.get(winAgyPath) ?? "{}").trustedWorkspaces).toEqual([
+    expect(JSON.parse((await fake.io.read(winAgyPath)) ?? "{}").trustedWorkspaces).toEqual([
       "C:/Users/dev/wt/feat-2",
     ]);
 
-    const fakeMixedOnly = createFakeWindowsIo(
+    const fakeMixedOnly = await createFakeWindowsIo(
       new Map([
         [
           winMusePath,
@@ -1985,13 +2077,13 @@ describe("preapprove and forgetTrust", () => {
       worktree: "C:\\Users\\dev\\wt\\mixed",
       env: { USERPROFILE: winHome },
     });
-    expect(Object.keys(JSON.parse(fakeMixedOnly.files.get(winMusePath) ?? "{}").projects)).toEqual([
+    expect(Object.keys(JSON.parse((await fakeMixedOnly.io.read(winMusePath)) ?? "{}").projects)).toEqual([
       "C:/Users/dev/wt/keep",
     ]);
-    expect(JSON.parse(fakeMixedOnly.files.get(winAgyPath) ?? "{}").trustedWorkspaces).toEqual([
+    expect(JSON.parse((await fakeMixedOnly.io.read(winAgyPath)) ?? "{}").trustedWorkspaces).toEqual([
       "C:/Users/dev/wt/keep",
     ]);
-  });
+  }, 20000);
 
   test("preapprove supports TOML 1.1, UTF-8 BOM, dotted inline keys, rejects invalid dates, and preserves file mode", async () => {
     const home = await makeTempDir("lane-trust-toml11-");

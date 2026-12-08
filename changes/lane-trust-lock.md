@@ -1,0 +1,1 @@
+Folder-trust updates now hold a SQLite transaction through the store write. Process exit releases the lock, and lane leaves the caller's signal handlers alone. A caller that cannot lock the store filesystem skips the update.

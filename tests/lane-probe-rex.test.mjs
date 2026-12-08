@@ -3523,7 +3523,7 @@ describe("Round 2 fix-forward regressions for PR #113", () => {
       env: {},
       timings: FAST_TIMINGS,
     });
-    expect(dnsAttempts).toBe(1);
+    expect(dnsAttempts).toBe(2);
     expect(dnsReport.hosts[0].cleanup.verified).toBe(true);
     expect(dnsFake.servers.get("local").sessions.size).toBe(0);
 

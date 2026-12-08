@@ -581,7 +581,7 @@ sessionName(prefix: string, name: string): string                     // `prefix
 prForBranch(io: Io, opts: { cwd: string; branch: string }): Promise<Pr | null>
 prByNumber(io: Io, opts: { cwd: string; number: number }): Promise<Pr | null>
 listPrs(io: Io, opts: { cwd: string }): Promise<Pr[]>                 // one `gh pr list` for the repository, as `list_prs_in` in `src/github.rs`; for `list` and the clean-up pass
-// Pr = { number: number; state: "open" | "merged" | "closed"; branch: string; head: string; mergeCommit: string | null; fork: boolean }
+// Pr = { number: number; state: "open" | "merged" | "closed"; branch: string; head: string; mergeCommit: string | null; fork: boolean; base: string; draft: boolean; headOwner: string | null; title: string; author: string | null }
 
 // status.mjs, unit 9
 laneStatus(seen: AgentObservation, launch: Lane["launch"], now: Date): "working" | "waiting" | "done" | "stalled" | null   // null: no status. `now` is the controller's clock

@@ -17,7 +17,7 @@ Workrex is a separate Rust binary with its own releases. Every change needs a re
 | 1 | Multiplexers | One driver contract. Rex, tuios, and herdr drivers all ship in v1. A tmux driver hosts lanes on the local machine only and refuses a lane on another host. See [decision 0001](../decisions/0001-one-lane-contract-three-drivers.md). |
 | 2 | Packaging | A walled-off component inside the pstack plugin. It edits no upstream-owned file. See [decision 0003](../decisions/0003-lane-ships-inside-the-plugin.md). |
 | 3 | Command | A new command, `lane`, with Workrex's commands, flags, and exit codes. People type it by hand and agents call it. No `workrex` shim. |
-| 4 | Code transport | GitHub only. A base that is not on the remote is refused. See [decision 0002](../decisions/0002-github-is-the-only-code-path.md). |
+| 4 | Code transport | Code reaches another host through GitHub only. For a lane on another host, a base that is not on the remote is refused. A lane on the local machine needs no remote. See [decision 0002](../decisions/0002-github-is-the-only-code-path.md). |
 | 5 | Delivery | One issue per unit, run in parallel wherever the dependency table allows. Each pull request gets an independent review. No merge waits on the owner. The overseer checks the scaffold and both gates on real machines. |
 | 6 | Servers | tuios and herdr servers are installed on every **Host**, at one release each. |
 | 7 | Driver choice | A lane opens in the multiplexer the **Coordinator** sits in. `--mux` overrides. If that multiplexer has no server on the target host, the command refuses and lists the ones that do. |
@@ -38,7 +38,7 @@ Carried over, with the same flags and exit codes:
 - Agents: `status`, `send`, `capture`, `wait`, `run`, `reap-agents`
 - Setup: `init`, `config`, `remote`, `completions`
 
-New: `worktrees` and `migrate`. `lane worktrees` is the cross-host report. `--prune` runs the clean-up pass, `--lanes` limits it to worktrees with a Lane record, and `--keep <handle or path>` marks a worktree that the pass must leave.
+New: `worktrees` and `migrate`. `lane worktrees` is the cross-host report. `--prune` runs the clean-up pass, `--lanes` limits it to worktrees with a Lane record, `--keep <handle or path>` marks a worktree that the pass must leave, and `--no-keep` removes the mark.
 
 Not carried over: `dashboard`, `sidebar`, `sandbox`. Covered by pstack: `setup`, `update`, `docs`, `changelog`, `claude`.
 
@@ -71,7 +71,7 @@ Units implement against these shapes. They are written as TypeScript for precisi
 /** One lane. Stored as lane.json in the worktree's own git directory, so it is never tracked and is deleted with the worktree. */
 type Lane = {
   handle: string;          // the name callers pass; unique per project on a host
-  project: string;         // "owner/name", read from the origin URL
+  project: string;         // "owner/name" from the origin URL; the repository directory's name when there is no origin
   host: string;            // a key of the hosts table, or "local"
   mux: "rex" | "tuios" | "herdr" | "tmux";
   worktree: string;        // absolute path on the host, forward slashes on every OS
@@ -126,6 +126,7 @@ type Command = {
   name: string; aliases: string[]; summary: string;
   flags: Array<{ long: string; short?: string; value?: string; repeat?: boolean; summary: string }>;
   positionals: Array<{ name: string; required?: boolean; variadic?: boolean }>;
+  subcommands?: Command[];         // `config` and `remote` have them; cli.mjs dispatches on the first positional
   run(context: Context, args: Record<string, unknown>): Promise<number>;   // the exit code
 };
 
@@ -133,8 +134,8 @@ type Command = {
 type ParityCase = {
   name: string;
   command: string;                 // the carried-over command this case covers
-  setup: string[][];               // argument lists run in a fresh temp repository
-  argv: string[];                  // arguments after the tool name
+  setup: string[][];               // argument lists run first, in a fresh temp repository; a leading "{tool}" runs the tool under test
+  argv: string[];                  // arguments after the tool name; "{host}" becomes the host under test
   compare: Array<"exit" | "stdout" | "json" | "worktrees" | "branches" | "files" | "session">;
   expectedDifference?: string;     // the reason, for a Workrex bug that lane does not copy
 };
@@ -147,16 +148,18 @@ Rules that follow from the shapes:
 - No command builds a shell string. Windows paths and PowerShell make that unsafe.
 - Lane state lives with the lane. There is no global registry to lock or to drift.
 - A session reference is opaque to callers and carries its host. That is why the methods after `open` take no host.
-- A command that acts on an existing lane takes its driver from `context.driverFor(lane.mux)`. Only `add` and `open` choose a multiplexer, through `drivers/select.mjs`. `drivers/index.mjs` maps an id to its driver file. A test passes a context whose `driverFor` returns the test driver.
+- A command that acts on an existing lane takes its driver from `context.driverFor(lane.mux)`. `add`, `open`, `worktrees`, and `remote` have no lane to read it from, so they choose a multiplexer through `drivers/select.mjs`. `drivers/index.mjs` maps an id to its driver file. A test passes a context whose `driverFor` returns the test driver.
 - The tmux driver's `available(host)` is false for every host but the local machine.
+- The GitHub-only rule is about other hosts. A lane on the local machine is a worktree of the repository it was started in: it needs no `origin`, and its base can be any local ref. `ensurePushed` and `cloneIfMissing` run only for a lane on another host.
+- A parity case with `{host}` in it runs only against another host. There, the temp repository is a fresh clone of the scratch repository that the `parity.repo` config key names, so the host can fetch the base from GitHub. The harness never pushes to it, and never runs a case in a project's real clone.
 - A command that is not built yet prints `not implemented` and returns 70. The parity harness and the inventory check report that as `missing`.
 - `status.mjs` maps `DriverState` to a lane status in one place: `working` is `working`, `blocked` is `waiting`, and `done` is `done`. `idle` after `working` counts as `done`, because some agents never report `done`. `working` with no change past the stall threshold is `stalled`. A missing or `unknown` state is the unknown-status error (`send` exit 8). `docs/lanes/parity/lib-status.md` settles `error` and `idle` before any work from what Workrex does.
 
 ### Names and config
 
-- The user config is `~/.config/lane/config.yaml`, or the path in `LANE_CONFIG`. The project config is `.lane.yaml` at the repo root.
+- The user config is `config.yaml` in the lane config directory, `~/.config/lane/` by default. `lane` finds that directory the way Workrex finds its own; unit 7's parity file records how. The project config is `.lane.yaml` at the repo root.
 - Every key Workrex reads keeps its name and its meaning, unless `docs/lanes/parity/lib-config.md` marks it `drop`.
-- Every variable a hook receives keeps its name with a new prefix: `WORKREX_<NAME>` becomes `LANE_<NAME>`, with the same value.
+- Every variable a hook receives keeps its name with a new prefix: `WORKREX_<NAME>` becomes `LANE_<NAME>`, with the same value. `WORKREX_CONFIG_DIR` is one of them, so it becomes `LANE_CONFIG_DIR`. `hooks.mjs` is the one place that builds them.
 - The `Config` type lives in `config.mjs`, and unit 7 owns it. A unit that reads a config key needs unit 7. Functions outside commands take the values they need as arguments.
 - The tool runs under Node with no install step, like the other shipped scripts. Node ships no YAML parser, so unit 1 vendors one under `scripts/vendor/`. Everything else imports `parseYaml` from `scripts/lib/yaml.mjs`.
 
@@ -170,6 +173,8 @@ cleanup:
 github:
   author: <login>      # the account that authors, pushes, and merges
   reviewer: <login>    # the account that posts review verdicts
+parity:
+  repo: <owner>/<name> # a scratch GitHub repository that every host can clone, for parity cases on other hosts
 ```
 
 ## Layout
@@ -188,6 +193,9 @@ plugins/pstack/skills/lane/
   scripts/lib/lanes.mjs         reads and writes Lane records
   scripts/lib/status.mjs        driver states to lane statuses; wait logic; exit codes
   scripts/lib/trust.mjs         pre-approves a new worktree folder for each agent CLI
+  scripts/lib/hooks.mjs         runs post_create, pre_remove, and pre_merge hooks with the LANE_ variables
+  scripts/lib/files.mjs         copies and links the files a project lists
+  scripts/lib/session.mjs       starts a lane's session: brief, layout, window name
   scripts/lib/commands/         one file per command; each exports `command`
   scripts/lib/drivers/          contract.mjs, index.mjs, select.mjs, rex.mjs, tuios.mjs, herdr.mjs, tmux.mjs, test.mjs
 tests/lane-<name>.test.mjs      one per command; lane-lib-<name> per library; lane-driver-<name> per driver
@@ -212,6 +220,7 @@ The work is cut so that any two units that are ready can run at the same time wi
 - **No generated file to regenerate.** Measured on this repo: adding or editing a file inside an existing skill changes no generated file. Adding a skill changes three shared things: the slash-command table in `docs/reference.md`, the skill counts on line 7 of that file, which a test checks, and the Muse plugin manifest. Only unit 1 and units 35 to 37 add a skill.
 - **A signature changes in one place.** A unit that needs a different signature opens a separate pull request against `types.mjs` or the stub, and that pull request lands before the unit continues. After it lands, every open pull request merges `main` before it lands.
 - **A fix to another unit's file is its own issue.** After a unit merges, a defect in its files gets a small issue and a pull request of its own. Search the open issues for that file first: one open issue per file, so two lanes never edit one file at once.
+- **Shared code with no file yet gets a file and an issue first.** If a unit needs a helper that another command also needs, and no library file holds it, the unit does not write it inside its own command. It searches the open issues and pull requests for one, files a small issue for a new `lib/<name>.mjs` if there is none, and builds on that file when it lands.
 - **Hosts are shared by naming, not by taking turns.** A unit prefixes everything it creates on a host with its issue number: sessions `probe-<issue>-*`, branches `probe/<issue>/*`, and a temp directory of its own. Several units can use one host at once.
 - **A unit starts when the units it needs are on `main`.** There is no wave boundary to wait for.
 
@@ -228,9 +237,9 @@ What can start when. The Needs columns under "Units" are exact; this table is th
 | Stage | Starts when | Units |
 |---|---|---|
 | A | now | 1, 2, 3, 4, 5, 6, each in its own lane; 35, 36, 37 in one lane |
-| B | 1 is on `main` | 7, 8, 9, 10, 11, 15, 34, 38; then 27 when 3 lands; then 12, 13, 14 as each one's probe lands |
-| C | 3 and 7 are on `main` | 25; then 17, 19, 20, 21, 29 when 8 lands; then 22, 23, 24, 28 when 9 lands; then 26 when 11 lands; then 16, 18 when 10 and 11 land |
-| D | 11 to 14 and 38 are on `main` | 33; then 30, 31, 32, each when its driver and 16 to 29 land |
+| B | 1 is on `main` | 7, 8, 9, 10, 11, 15, 34, 38, 41; 27 when 3 lands; 12, 13, 14 as each one's probe lands; 39 when 3 and 12 land |
+| C | 7 is on `main` | 25 when 3 lands; 26 when 3 and 11 land; 29 when 8 lands; 28 when 8, 9, and 11 land; 19 when 3 and 8 land; 17, 20, 21 when 3, 8, and 41 land; 22, 23, 24 when 3, 8, and 9 land; 18 when 3, 8, 10, 11, and 41 land; 16 when 9 lands as well |
+| D | the drivers are on `main` | 33 when 11 to 14 and 38 land; 30, 31, 32, 40, each when its own driver, 39, and 16 to 29 land |
 | E | gate 1 passes | the switch units |
 
 The longest chain is 1, then 8, then a command, then 30, then the switch: five units end to end. Everything else runs beside it.
@@ -267,7 +276,7 @@ The inventory check reads the committed captures and reports each flag that no p
 
 Units 5 and 6 put every machine on one release of their multiplexer. They may restart a tuios or herdr server to change its release only when it has no sessions. Otherwise they report that host to the overseer and go on with the others.
 
-### Libraries and drivers (10 units)
+### Libraries and drivers (11 units)
 
 Each library unit also owns `tests/lane-lib-<name>.test.mjs` and `docs/lanes/parity/lib-<name>.md`. Each driver unit also owns `tests/lane-driver-<name>.test.mjs`.
 
@@ -277,6 +286,7 @@ Each library unit also owns `tests/lane-lib-<name>.test.mjs` and `docs/lanes/par
 | 8 | Lane records and git: worktrees, branches, base-branch resolution, the GitHub-only rule | `lanes.mjs`, `git.mjs` | 1 |
 | 9 | Status and wait: the state mapping, stall detection, exit codes | `status.mjs` | 1 |
 | 10 | Folder trust for each agent CLI | `trust.mjs` | 1 |
+| 41 | Shared steps: hooks, file sync, and session start | `hooks.mjs`, `files.mjs`, `session.mjs` | 1 |
 | 11 | Driver choice and `--mux` | `drivers/select.mjs`, `tests/lane-select.test.mjs` | 1 |
 | 12 | Rex driver | `drivers/rex.mjs` | 1, 4 |
 | 13 | tuios driver | `drivers/tuios.mjs` | 1, 5 |
@@ -294,35 +304,41 @@ Each command unit owns `commands/<name>.mjs` and `tests/lane-<name>.test.mjs` fo
 
 | # | Unit | Needs |
 |---|---|---|
-| 16 | `add` | 3, 7, 8, 9, 10, 11 |
-| 17 | `remove`, `close` | 3, 7, 8 |
-| 18 | `open`, `resurrect` | 3, 7, 8, 10, 11 |
+| 16 | `add` | 3, 7, 8, 9, 10, 11, 41 |
+| 17 | `remove`, `close` | 3, 7, 8, 41 |
+| 18 | `open`, `resurrect` | 3, 7, 8, 10, 11, 41 |
 | 19 | `list`, `path`, `rename` | 3, 7, 8 |
-| 20 | `merge`, `rebase` | 3, 7, 8 |
-| 21 | `sync-files`, `init` | 3, 7, 8 |
+| 20 | `merge`, `rebase` | 3, 7, 8, 41 |
+| 21 | `sync-files`, `init` | 3, 7, 8, 41 |
 | 22 | `status`, `capture` | 3, 7, 8, 9 |
 | 23 | `send`, `run` | 3, 7, 8, 9 |
 | 24 | `wait`, `reap-agents` | 3, 7, 8, 9 |
 | 25 | `config` | 3, 7 |
 | 26 | `remote` | 3, 7, 11 |
 | 27 | `completions` | 1, 3 |
-| 28 | `worktrees` and the clean-up pass | 7, 8, 9 |
+| 28 | `worktrees` and the clean-up pass | 7, 8, 9, 11 |
 | 29 | `migrate` | 7, 8 |
 
-### Integration (8 units)
+Running hooks, copying and linking files, and starting a session are each used by more than one command. They live in unit 41's files, and a command calls them. `config` and `remote` model their subcommands with the `subcommands` field.
+
+### Integration (10 units)
 
 | # | Unit | Owns | Needs |
 |---|---|---|---|
-| 30 | Rex on every host | `docs/lanes/results/rex.md`; fixes in `drivers/rex.mjs` | 12, 16 to 29 |
-| 31 | tuios on every host | `docs/lanes/results/tuios.md`; fixes in `drivers/tuios.mjs` | 13, 16 to 29 |
-| 32 | herdr on every host | `docs/lanes/results/herdr.md`; fixes in `drivers/herdr.mjs` | 14, 16 to 29 |
+| 39 | Parity runs on other hosts and through a chosen driver | `tools/lane-parity.mjs` and `tools/lane-parity/` after unit 3, except `cases/`; `tests/lane-parity-hosts.test.mjs` | 3, 12 |
+| 30 | Rex on every host | `docs/lanes/results/rex.md`; fixes in `drivers/rex.mjs` | 12, 39, 16 to 29 |
+| 31 | tuios on every host | `docs/lanes/results/tuios.md`; fixes in `drivers/tuios.mjs` | 13, 39, 16 to 29 |
+| 32 | herdr on every host | `docs/lanes/results/herdr.md`; fixes in `drivers/herdr.mjs` | 14, 39, 16 to 29 |
+| 40 | tmux on the controller | `docs/lanes/results/tmux.md`; fixes in `drivers/tmux.mjs` | 38, 39, 16 to 29 |
 | 33 | `pane-agent.mjs` onto the drivers | `pane-agent.mjs` and its test. It keeps the Workrex path until the switch | 11, 12, 13, 14, 38 |
 | 34 | The `lane` skill | `skills/lane/SKILL.md` | 1 |
 | 35 | The `tackle` skill | `skills/tackle/` | none |
 | 36 | The `coordinator` skill | `skills/coordinator/` | none |
 | 37 | The `remote-lanes` skill | `skills/remote-lanes/` | none |
 
-Units 30 to 32 each run the conformance suite and every parity case on the controller, the Linux host, the macOS host, and the Windows host, and record the result for each. They also run `config`, `remote`, `completions`, `worktrees`, and `migrate --dry-run` there. They run `worktrees --prune` only in a test repository that the unit created.
+Unit 39 gives the harness three things that units 30 to 32 and 40 all use: `--host <name>` runs the `{host}` cases against a host from the hosts table, `--mux <id>` runs `lane` through one driver, and a baseline can be written from `lane` as well as from Workrex. It reads facts on another host through a driver's `exec`.
+
+Units 30 to 32 each run the conformance suite and every parity case on the controller, the Linux host, the macOS host, and the Windows host, and record the result for each. Unit 40 does the same for tmux, on the controller only. They also run `config`, `remote`, `completions`, `worktrees`, and `migrate --dry-run` there. They run `worktrees --prune` only in a test repository that the unit created.
 
 Workrex has no Windows build. On the Windows host, a case is compared with Workrex's result for the same case on the Linux host, after the harness normalizes paths.
 
@@ -348,14 +364,14 @@ Rerun `git grep -il workrex` when filing them, and check each file for a test th
 
 ## Gates
 
-- **Gate 1, parity.** `tools/lane-parity.mjs` runs every carried-over command through Workrex and through `lane` on each host and compares exit code, output, and disk state. tuios, herdr, and tmux have no Workrex to compare with, so they are compared with the Rex driver. tmux runs on the controller only. The Windows host is compared with Workrex's result on the Linux host. A difference that is a Workrex bug is listed and not copied. Gate 1 opens when units 1 to 38 are on `main`.
+- **Gate 1, parity.** `tools/lane-parity.mjs` runs every carried-over command through Workrex and through `lane` on each host and compares exit code, output, and disk state. tuios, herdr, and tmux have no Workrex to compare with, so they are compared with the Rex driver. tmux runs on the controller only. The Windows host is compared with Workrex's result on the Linux host. A difference that is a Workrex bug is listed and not copied. Gate 1 opens when units 1 to 41 are on `main`.
 - **Gate 2, overnight.** The switch units run unattended on other hosts, through the new tool. Their landings wait. The gate passes when every one is approved with no manual rescue.
 
 The switch lands on `main` only after gate 2 passes, so callers switch only after both gates. Then `lane migrate` runs on each host, copies of the lane skills outside the repo are removed, a search of each host for the old name comes back empty, the migrate command is deleted, and the owner gets one message with the evidence from both gates.
 
 ## Rules for every unit
 
-- Edit only the files your unit owns. Units 1 to 38 edit no file that upstream owns. A switch unit edits only the lines that name Workrex.
+- Edit only the files your unit owns. Units 1 to 41 edit no file that upstream owns. A switch unit edits only the lines that name Workrex.
 - A pull request that changes skill behavior adds a `changes/<slug>.md` fragment. It leaves `VERSION` and `CHANGES.md` alone.
 - Before pushing: `bun install --frozen-lockfile` at the root and in `plugins/`, `bun tools/generate.mjs`, and `bun test tests/`. The lane tree has no typecheck step. Its tests are its check.
 - This repo is public. Issues, pull requests, commits, docs, tests, and fixtures name no machine, no account, no home directory, and no private project. Write "the Linux host" or "the Windows host". Real names live only in the local hosts table.
@@ -363,7 +379,7 @@ The switch lands on `main` only after gate 2 passes, so callers switch only afte
 - Remove every session, worktree, branch, and file your unit created on a host, and check that they are gone.
 - Never stop or restart a Rex server. Sessions people are using live in it. Only units 5 and 6 may restart a tuios or herdr server, under the condition given with them.
 - Until the switch, no existing caller moves to `lane`. The skills that units 35 to 37 add to this repo call `lane`; the copies outside the repo keep calling Workrex. Workrex stays installed and keeps running the lanes that build this.
-- No pstack release is cut from `main` between unit 1 and gate 1. A release would ship a `lane` that does not work yet. The first release that contains it is cut after gate 1 passes.
+- No pstack release is cut from `main` from the first lane unit's landing until gate 1 passes. A release would ship a `lane` that does not work yet, or skills that call it. The first release that contains it is cut after gate 1 passes.
 
 ## Clean-up pass
 

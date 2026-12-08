@@ -12,6 +12,8 @@ A host keeps an ordinary clone of each project. To start a lane, the host fetche
 
 A base that is not on the remote is refused. The message names the ref to push.
 
+This rule is about lanes on another host. A lane on the local machine is a worktree of the repository it was started in. It needs no remote, and its base can be any local ref.
+
 ## Consequences
 
 - A lane cannot start from commits that exist only on one machine. Push first.

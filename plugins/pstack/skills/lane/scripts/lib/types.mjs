@@ -293,7 +293,7 @@
  * @property {string} summary
  * @property {boolean} [hidden]
  * @property {boolean} [stub]
- * @property {Array<{ long: string, short?: string, value?: string, optionalValue?: boolean, repeat?: boolean, summary: string }>} flags
+ * @property {Array<{ long: string, short?: string, value?: string, optionalValue?: boolean | "space", repeat?: boolean, summary: string }>} flags
  * @property {Array<{ name: string, required?: boolean, variadic?: boolean }>} positionals
  * @property {Command[]} [subcommands]
  * @property {(context: Context, args: Record<string, unknown>) => Promise<number>} [run]
@@ -319,6 +319,11 @@
  * @property {string} head
  * @property {string | null} mergeCommit
  * @property {boolean} fork
+ * @property {string} base gh `baseRefName`, the branch the pull request targets
+ * @property {boolean} draft gh `isDraft`
+ * @property {string | null} headOwner gh `headRepositoryOwner.login`; null when GitHub no longer has the head repository
+ * @property {string} title
+ * @property {string | null} author gh `author.login`; null when GitHub reports no author
  */
 
 export {};

@@ -66,6 +66,7 @@ This document records the Workrex behavior at tag `v0.1.284-rex.2` that `plugins
 - The turn fence lives in `sent.json` beside `lane.json`, read and written by `readSent` and `writeSent` in `lanes.mjs` (`docs/lanes/audit/status.md` A18). `status.mjs` accepts `fence` as an in-memory `SentTurn | null` value.
 - `waitFor` calls `driver.watch` at most once per call and aborts its internal `AbortController` as soon as `waitFor` settles or `watch` reports `null`. It never calls `driver.watch` a second time after `watch` reports `null`.
 - `waitFor` calls `driver.status` for the initial read and on each poll interval, or when a driver cannot watch or its watch stream ends.
+- `waitForMany` queries only the named sessions passed in `targets`, sleeps at least `pollIntervalMs` (2 s by default in `wait` mode) between rounds, prefers one `driver.statusMany(sessions)` batch call per driver per round when the driver offers it, and falls back to one `driver.status(session)` call per pending lane per round otherwise.
 
 ## Inputs
 
@@ -150,6 +151,14 @@ From `src/workflow/agent_resolve.rs:248-260`, `src/command/send.rs:154-190,238-2
 - A lane with no running agent (`session` null or `driver.status` null) is `notFound` (exit 5) for `send`, `capture`, and `run`.
 - `gone` (exit 7) applies only during `send --wait`, when the agent disappears after the send.
 - `wait` never refuses a lane with no running agent. It waits for an agent to appear, exits 3 only for an agent it saw during this wait whose worktree still exists, and counts a lane whose worktree is gone as reached (exit 0).
+
+### Deliberate differences from Workrex
+
+- **Scoped, rate-limited, batch-preferring multi-lane `wait` (`waitForMany`).** In Workrex, `workrex wait --status waiting --any` over 15 lanes reconciled all agents on the multiplexer server (`StateStore::load_reconciled_agents` in `src/command/wait.rs:201`), issuing about 500 requests per second across every session and block on the server and crashing the Rex server under sustained polling. `lane` intentionally diverges in four ways:
+  1. `waitFor` and `waitForMany` query only the named target sessions and never walk or enumerate other sessions or blocks on the server.
+  2. Multi-lane `wait` pauses at least 2 seconds between rounds (`POLL_INTERVAL_MS.wait = 2000`), measured from the end of one round to the start of the next, and stops querying lanes that already reached their target.
+  3. Where a driver offers a batch status method (`driver.statusMany(sessions)`), `waitForMany` issues one batch request per driver per round instead of one `driver.status(session)` request per lane.
+  4. A counting-driver test verifies that waiting over 15 lanes for 10 seconds makes at most 6 rounds (at most 90 `status` calls without batching, or at most 6 `statusMany` calls with batching) and zero calls for unrelated sessions.
 
 ## Workrex source items
 

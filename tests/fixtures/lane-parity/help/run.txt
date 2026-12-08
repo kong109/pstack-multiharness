@@ -1,0 +1,13 @@
+Run a command in a worktree's window
+
+Usage: workrex-0.1.284-rex.2 run [OPTIONS] <NAME> -- <COMMAND>...
+
+Arguments:
+  <NAME>        Worktree name (supports cross-project with project:handle syntax), or an agent's pane ID
+  <COMMAND>...  Command to run (everything after --)
+
+Options:
+  -b, --background         Run in background without waiting (default: wait and stream output)
+      --keep               Keep run artifacts after completion (for debugging)
+      --timeout <TIMEOUT>  Maximum wait time in seconds
+  -h, --help               Print help

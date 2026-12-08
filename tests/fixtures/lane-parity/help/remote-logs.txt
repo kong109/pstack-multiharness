@@ -1,0 +1,10 @@
+List laptop operation logs, or print one request's output (no SSH)
+
+Usage: workrex-0.1.284-rex.2 remote logs <NAME> [REQUEST]
+
+Arguments:
+  <NAME>     Remote name
+  [REQUEST]  Request ID printed in the remote pane; omit to list log paths
+
+Options:
+  -h, --help  Print help

@@ -1,0 +1,16 @@
+Open a native Rex shell session in a remote workspace
+
+The shell starts in the workspace's working directory on its server, in a new container when the agent runs in one. Exiting the shell leaves the agent and its workspace running.
+
+Usage: workrex-0.1.284-rex.2 shell [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          Remote workspace handle or branch (supports project:handle)
+
+Options:
+      --host
+          Run on the server itself even when the agent runs in a container
+
+  -h, --help
+          Print help (see a summary with '-h')

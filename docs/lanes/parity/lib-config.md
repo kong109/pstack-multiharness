@@ -125,7 +125,7 @@ Keys added by `docs/lanes/plan.md` that do not exist in Workrex:
 1. Without `projectFile`, `loadConfig` runs `git rev-parse --show-toplevel` in `cwd` through `local.exec`. Outside a git repository, `location` is `null` and only the user config applies.
 2. Inside a worktree, `loadConfig` canonicalizes both `cwd` and the worktree root, checks containment by path component (so directories whose names start with `..` such as `..tools` stay inside the worktree), and walks from `cwd` up to the worktree root checking `.lane.yaml` before `.lane.yml` at each directory. The first match sets `location = { file, dir, relDir }`, with `relDir` relative to the worktree root (`""` at root, forward slashes on every OS).
 3. If no file is found in the worktree, `loadConfig` checks `git rev-parse --git-dir --git-common-dir`. When they differ (a linked worktree), it resolves the main worktree root via `git worktree list --porcelain` and checks `.lane.yaml` then `.lane.yml` there. A match sets `location = { file, dir: mainRoot, relDir: "" }`.
-4. With `projectFile` (`--config`), discovery is skipped. A relative path joins onto `cwd` without collapsing `..` before filesystem resolution so symlinks followed by `..` resolve through the OS. The file must exist and be a regular file, it still merges with the user config, and `location = { file: absPath, dir: dirname(absPath), relDir: "" }`.
+4. With `projectFile` (`--config`), discovery is skipped. A relative path appends onto `cwd` without collapsing `..` before filesystem resolution so symlinks followed by `..` resolve through the OS. When the resolved target does not exist, `loadConfig` throws `Config file not found: <path as given>` and never falls back to lexical path normalization. The file must exist and be a regular file, it still merges with the user config, and `location = { file: absPath, dir: dirname(absPath), relDir: "" }`.
 
 ### Defaults root and automatic defaults
 
@@ -147,7 +147,7 @@ Keys added by `docs/lanes/plan.md` that do not exist in Workrex:
 
 ### Normalization at the boundary
 
-- Unquoted finite YAML numeric scalars in string keys and string lists (such as `base_branch: 2026`, `default_session: 0`, `window_prefix: 1`, `worktree_dir: 2024`, `post_create: [make, 1]`) are coerced to strings to match `serde_yaml`.
+- Unquoted numeric and boolean YAML scalars in string keys, string lists, and `agents` entries (known difference from Workrex, tracked in [issue #142](https://github.com/kong109/pstack-multiharness/issues/142)): Workrex (`serde_yaml`) reads plain unquoted numeric scalars in string keys and lists as their raw YAML source text, while rejecting them in `agents`. Because `parseYaml` in `yaml.mjs` returns already-typed JavaScript values rather than scalar source text, coercing numbers with `String()` would silently rewrite values such as `1.10` or `007`. Until `yaml.mjs` exposes scalar text, `lane` refuses numbers and booleans in string keys, string lists, and `agents` entries with a `LaneError` naming the file and the key.
 - `PaneSpec`: `zoom: true` forces `focus: true`. Missing optional fields normalize to `null` or `false`.
 - `WindowConfig`: missing `panes` normalizes to `[]`.
 - `AgentEntry`: string shorthand `"cmd --flag"` becomes `{ command: "cmd --flag", type: null, args: [], env: {} }`. Map shorthand fills `command` from `command ?? type ?? key`. Env keys and `from_env` targets must match `/^[A-Za-z_][A-Za-z0-9_]*$/`.

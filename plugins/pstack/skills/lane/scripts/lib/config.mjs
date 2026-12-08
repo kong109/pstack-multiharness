@@ -310,10 +310,14 @@ async function pathExistsOnDisk(candidatePath) {
   }
 }
 
-function joinRawPath(base, rel) {
-  if (isAbsolute(rel)) return rel;
-  const trimmedBase = base.endsWith("/") || base.endsWith("\\") ? base : `${base}${sep}`;
-  return `${trimmedBase}${rel}`;
+/**
+ * @param {string} base
+ * @param {string} rel
+ * @returns {string}
+ */
+function appendRawRelative(base, rel) {
+  const hasTrailingSep = base.endsWith("/") || (sep === "\\" && base.endsWith("\\"));
+  return hasTrailingSep ? `${base}${rel}` : `${base}${sep}${rel}`;
 }
 
 /**
@@ -325,7 +329,9 @@ function isInside(child, parent) {
   const rel = relative(parent, child);
   if (rel === "") return true;
   if (isAbsolute(rel)) return false;
-  return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !rel.startsWith("..\\");
+  if (rel === ".." || rel.startsWith(`..${sep}`)) return false;
+  if (sep === "\\" && rel.startsWith("../")) return false;
+  return true;
 }
 
 /**
@@ -576,27 +582,16 @@ export async function findProjectConfig(local, cwd) {
 
 /**
  * @param {unknown} value
- * @returns {string | null}
- */
-function coerceYamlScalarString(value) {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  return null;
-}
-
-/**
- * @param {unknown} value
  * @param {string} filePath
  * @param {string} key
  * @returns {string | undefined}
  */
 function expectOptionalString(value, filePath, key) {
   if (value === undefined || value === null) return undefined;
-  const coerced = coerceYamlScalarString(value);
-  if (coerced === null) {
+  if (typeof value !== "string") {
     throw invalidKey(filePath, key, "expected a string");
   }
-  return coerced;
+  return value;
 }
 
 /**
@@ -658,11 +653,10 @@ function expectOptionalStringList(value, filePath, key) {
   /** @type {string[]} */
   const out = [];
   for (let i = 0; i < value.length; i++) {
-    const coerced = coerceYamlScalarString(value[i]);
-    if (coerced === null) {
+    if (typeof value[i] !== "string") {
       throw invalidKey(filePath, `${key}[${i}]`, "expected a string");
     }
-    out.push(coerced);
+    out.push(value[i]);
   }
   return out;
 }
@@ -819,9 +813,8 @@ function parseRawFileLists(value, filePath, keyPath) {
  */
 function parseAgentEntry(value, filePath, agentKey) {
   const keyPath = `agents.${agentKey}`;
-  const shorthand = coerceYamlScalarString(value);
-  if (shorthand !== null) {
-    return { command: shorthand, type: null, args: [], env: {} };
+  if (typeof value === "string") {
+    return { command: value, type: null, args: [], env: {} };
   }
   if (!isPlainObject(value)) {
     throw invalidKey(filePath, keyPath, "expected a command string or agent mapping");
@@ -841,9 +834,8 @@ function parseAgentEntry(value, filePath, agentKey) {
       if (!ENV_NAME_RE.test(envKey)) {
         throw invalidKey(filePath, envKeyPath, "must be a valid environment variable name");
       }
-      const envScalar = coerceYamlScalarString(envVal);
-      if (envScalar !== null) {
-        defineOwn(env, envKey, envScalar);
+      if (typeof envVal === "string") {
+        defineOwn(env, envKey, envVal);
       } else if (isPlainObject(envVal)) {
         const keys = Object.keys(envVal);
         if (keys.length !== 1 || keys[0] !== "from_env") {
@@ -1384,9 +1376,12 @@ function expandProjectPlaceholder(template, projectName) {
 function expandLeadingTilde(pathStr) {
   const home = homedir();
   if (pathStr === "~") return home;
-  if (pathStr.startsWith("~/") || pathStr.startsWith("~\\")) {
-    const rest = pathStr.slice(2);
-    return rest.length === 0 ? home : joinRawPath(home, rest);
+  if (pathStr.startsWith("~/") || (sep === "\\" && pathStr.startsWith("~\\"))) {
+    let rest = pathStr.slice(2);
+    while (rest.startsWith("/") || (sep === "\\" && rest.startsWith("\\"))) {
+      rest = rest.slice(1);
+    }
+    return rest.length === 0 ? home : appendRawRelative(home, rest);
   }
   return pathStr;
 }
@@ -1702,7 +1697,7 @@ export async function loadConfig(local, opts) {
     if (typeof projectFile !== "string" || projectFile.trim().length === 0) {
       throw new LaneError("error", "--config path must not be empty");
     }
-    const rawPath = joinRawPath(cwd, projectFile);
+    const rawPath = isAbsolute(projectFile) ? projectFile : appendRawRelative(cwd, projectFile);
     let fileStat = null;
     try {
       fileStat = await stat(rawPath);
@@ -1725,12 +1720,7 @@ export async function loadConfig(local, opts) {
         throw new LaneError("error", `--config path must be a regular file: ${projectFile}`);
       }
     }
-    const absPath =
-      fileStat !== null
-        ? await canonOrSelf(rawPath)
-        : isAbsolute(projectFile)
-          ? projectFile
-          : resolve(cwd, projectFile);
+    const absPath = fileStat !== null ? await canonOrSelf(rawPath) : rawPath;
     const text = await local.read(absPath);
     if (text === null) {
       throw new LaneError("error", `Config file not found: ${projectFile}`);

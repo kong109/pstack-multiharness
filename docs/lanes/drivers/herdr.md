@@ -2,13 +2,63 @@
 
 This reference records what `herdr` supports on all four lane hosts and how each `LaneDriver` operation maps to `herdr` commands. The `herdr` driver is written from these measurements.
 
-Regenerate the live probe matrix with:
+## Regenerating the probe matrix
+
+Do not run the bare probe command against the Windows host while its `default` session holds the machine owner's work. By default, `tools/lane-probe/herdr.mjs` checks `api snapshot` on the Windows host and skips all mutating operations if `default` has active workspaces without `--machine-override`.
+
+Run the probe on the controller, the Linux host, and the macOS host directly:
 
 ```sh
-bun tools/lane-probe/herdr.mjs
+bun tools/lane-probe/herdr.mjs --host controller
+bun tools/lane-probe/herdr.mjs --host linux
+bun tools/lane-probe/herdr.mjs --host macos
 ```
 
-When a remote host's default session has active user workspaces (as on the Windows host during this probe), pass `--machine-override <role>=<isolated-machine-label>` to target a temporary named session instead.
+### Rerunning the probe on the Windows host
+
+`herdr machine add <target> --remote-session <name>` fails against the Windows host. To probe the Windows host without touching its `default` session, run an isolated `probe-55-*` named server in interactive desktop logon (through a temporary `probe-55-*` Rex session) and point a temporary profile entry in `~/.local/state/herdr/client/endpoints.json` at that named session:
+
+1. Start a temporary named `herdr` server inside a new Rex session on the Windows host (desktop logon is required for Windows Credential Manager access and `ctrl+c` interrupt delivery):
+
+	```sh
+	rex -S <windows-rex-host> new probe-55-rex -- herdr --session probe-55-iso server --allow-unelevated-clients
+	```
+
+	Wait until `ssh <windows-ssh-target> "herdr --session probe-55-iso status --json"` reports `"running":true`.
+
+2. Add a temporary entry to the `ssh` array in `~/.local/state/herdr/client/endpoints.json` on the controller. The `id` field must be 32 lowercase hexadecimal characters:
+
+	```json
+	{
+		"id": "<32-lowercase-hex-chars>",
+		"label": "probe-55-win-iso",
+		"target": "<windows-ssh-target>",
+		"session": "probe-55-iso",
+		"enabled": true
+	}
+	```
+
+3. Optional, to exercise the foreign-window branch of `adopt` and `find` (an empty isolated session reports `partial` for both): create one pre-existing workspace before running the probe:
+
+	```sh
+	herdr --machine probe-55-win-iso workspace create --label probe-55-pre --focus
+	```
+
+4. Run the probe targeting only the Windows host through the temporary profile:
+
+	```sh
+	bun tools/lane-probe/herdr.mjs --host windows --machine-override windows=probe-55-win-iso
+	```
+
+5. Clean up every temporary artifact and verify none remain:
+
+	```sh
+	herdr --machine probe-55-win-iso workspace close <pre-workspace-id>
+	# Remove the probe-55-win-iso entry from ~/.local/state/herdr/client/endpoints.json
+	ssh <windows-ssh-target> "herdr --session probe-55-iso server stop"
+	rex -S <windows-rex-host> kill probe-55-rex
+	ssh <windows-ssh-target> '$d = Join-Path $env:APPDATA "herdr\sessions\probe-55-iso"; if (Test-Path $d) { Remove-Item -Recurse -Force $d }'
+	```
 
 ## Releases before and after
 
@@ -19,38 +69,38 @@ The controller ran `herdr 0.9.5` (stable, protocol 22) at the start of unit 6. U
 | the controller | macOS (arm64) | `0.9.5` (stopped) | `0.9.5` (running) | 22 | Local default server started with no prior active sessions. |
 | the Linux host | Linux (x86_64) | not installed | `0.9.5` (running) | 22 | Installed via official release manifest and registered with `herdr machine add`. |
 | the macOS host | macOS (arm64) | not installed | `0.9.5` (running) | 22 | Installed via official release manifest and registered with `herdr machine add`. |
-| the Windows host | Windows (x86_64) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | 22 | Default server had active sessions, so restart and upgrade were skipped. Probed in an isolated `probe-55-*` named session that was stopped and deleted afterward. Compatible with controller protocol 22. |
+| the Windows host | Windows (x86_64) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | 22 | Default server had active sessions, so restart and upgrade were skipped. Probed in an isolated `probe-55-*` named session started inside a temporary `probe-55-*` Rex session, then stopped and removed. Compatible with controller protocol 22. |
 
 The Linux host and the macOS host were added to the local hosts table (`~/.config/lane/config.yaml`) under their `herdr:` keys, joining the Windows host's existing `herdr:` entry.
 
 ## LaneDriver operation matrix
 
-Every cell below comes from a live run of `tools/lane-probe/herdr.mjs` across all four hosts. On remote hosts, every `herdr` command runs with the global prefix `herdr --machine <host>`. Timings are wall-clock durations for the full operation probe (which includes setup and verification sub-calls where noted).
+Every cell below comes from a live run of `tools/lane-probe/herdr.mjs` across all four hosts. On remote hosts, every `herdr` command runs with the global prefix `herdr --machine <host>`. Timings are wall-clock durations for the full operation probe (including setup and verification sub-calls where noted).
 
 | Operation | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
-| `available` | `herdr api snapshot` and `herdr status --json` (14.8 ms) | `herdr --machine <host> api snapshot` and `herdr machine status <host> --json` (1064.3 ms) | `herdr --machine <host> api snapshot` and `herdr machine status <host> --json` (718.3 ms) | `herdr --machine <host> api snapshot` and `herdr machine status <host> --json` (10021.5 ms) |
-| `exec` | `not possible` natively (no exec RPC). Workaround via `pane run` with split start/end sentinels, `pane wait-output`, and `pane read` captured argv, `--env`, stdout, and exit code 42 (1140.6 ms). | `not possible` natively. Same `pane run` sentinel workaround succeeded (2350.6 ms). | `not possible` natively. Same `pane run` sentinel workaround succeeded (1429.4 ms). | `not possible` natively. Same PowerShell `pane run` sentinel workaround succeeded (12142.9 ms). |
-| `put` | `not possible` natively (no file-transfer RPC). Workaround via base64 `pane run` wrote, verified, and deleted a temp file (116.4 ms). | `not possible` natively. Same base64 `pane run` workaround succeeded (1261.3 ms). | `not possible` natively. Same base64 `pane run` workaround succeeded (766.9 ms). | `not possible` natively. Same PowerShell `[Convert]::FromBase64String` `pane run` workaround succeeded (6418.4 ms). |
-| `open` | Partial. `workspace create` (session), `tab create` (window), `pane split` (two panes), `--focus`, and `--no-focus` all work (661.4 ms). Direct `Pane.argv` launch is `not possible` because create commands always start the host shell. | Partial. Same commands work (4300.4 ms). Direct `Pane.argv` launch is `not possible`. | Partial. Same commands work (3288.1 ms). Direct `Pane.argv` launch is `not possible`. | Partial. Same commands work (26184.0 ms). Direct `Pane.argv` launch is `not possible` because panes open `pwsh.exe` and require `pane run` or `agent start`. |
-| `send` | Partial. `herdr pane send-text <pane> <text>` plus `herdr pane send-keys <pane> enter` delivers single-line and raw multiline text (240.5 ms). `pane send-text` has no bracketed-paste flag. `herdr agent prompt` handles bracketed paste for recognized agents. | Partial. Same commands work (2350.5 ms). `pane send-text` has no bracketed-paste flag. | Partial. Same commands work (1316.1 ms). `pane send-text` has no bracketed-paste flag. | Partial. Same commands work (15438.9 ms). `pane send-text` has no bracketed-paste flag. `agent prompt` handles paste framing on Windows. |
-| `keys` | `herdr pane send-keys <pane> <keys...>` with tmux translation (`Enter` to `enter`, `Escape` to `esc`, `C-c` to `ctrl+c`, `C-d` to `ctrl+d`, `BSpace` to `backspace`, `Up` to `up`). `ctrl+c` interrupted a 30 s sleep in 370.0 ms (508.8 ms total). | Same command works. `ctrl+c` interrupted a 30 s sleep in 1383.1 ms (3844.3 ms total). | Same command works. `ctrl+c` interrupted a 30 s sleep in 998.8 ms (2177.4 ms total). | Same command works. `ctrl+c` interrupted a 30 s sleep in 6699.0 ms (20942.7 ms total). |
-| `capture` | `herdr pane read <pane> --source recent-unwrapped --lines 50` (plain text on stdout) and `--format ansi` (ANSI escapes preserved) both work (122.7 ms). | Same command works (1351.9 ms). | Same command works (810.2 ms). | Same command works (8545.1 ms). |
-| `status` | Partial. `pane get`, `agent get`, and `pane process-info --pane <pane>` return `state`, `title`, and foreground `app` (`zsh`), and `agent get` returns `agent_not_found` on a shell pane (17.8 ms). `changedAt`, `activeAt`, `now`, and `error` state are `not possible` from the server. | Partial. Same commands work (`bash` foreground app, 1333.4 ms). Missing `changedAt`, `activeAt`, `now`, and `error` state. | Partial. Same commands work (`zsh` foreground app, 468.0 ms). Missing `changedAt`, `activeAt`, `now`, and `error` state. | Partial. Same commands work (`pwsh.exe` foreground app, 8476.5 ms). Missing `changedAt`, `activeAt`, `now`, and `error` state. |
-| `watch` | JSON-RPC `events.subscribe` over the local Unix socket (`herdr.sock`) works and delivers live events (215.3 ms with a live `tab_renamed` event on the follow-up run after adding the `tab.renamed` trigger; 2502.2 ms timeout before that fix). | Partial. Protocol 22 includes `events.subscribe` and `events.wait`, but `herdr --machine <host>` exposes only single-shot `pane wait-output` and `agent wait` (470.6 ms on the four-host run, 549.7 ms on the follow-up run). | Partial. Same single-shot CLI waits over `--machine` (245.8 ms). | Partial. Same single-shot CLI waits over `--machine` (4040.5 ms). |
-| `alive` | `herdr pane get <pane>` succeeds while open and returns `pane_not_found` after close (51.4 ms). | Same command works (1370.8 ms). | Same command works (886.1 ms). | Same command works (8360.8 ms). |
-| `rename` | `herdr workspace rename`, `herdr tab rename`, and `herdr pane rename` update labels in `get` and `list` (31.5 ms). | Same commands work (2817.3 ms). | Same commands work (839.7 ms). | Same commands work (14992.5 ms). |
-| `focus` | Partial. `workspace focus <ws>` and `tab focus <tab>` work (31.8 ms). CLI `pane focus` accepts only `--direction`, not a pane ID. `agent focus <pane>` accepts a pane ID for agent panes, and the socket RPC includes `pane.focus`. | Partial. Same behavior (2115.7 ms). | Partial. Same behavior (711.8 ms). | Partial. Same behavior (13218.9 ms). |
-| `close` | `herdr pane close <pane>`, `herdr tab close <tab>`, and `herdr workspace close <ws>` remove targets from `list` (202.5 ms). | Same commands work (2720.7 ms). | Same commands work (1972.3 ms). | Same commands work (18674.9 ms). |
-| `isCurrent` | Panes inherit `HERDR_ENV=1`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`, and `HERDR_PANE_ID`, and `herdr pane current --current` resolves the calling pane (116.9 ms). | Same environment variables and `herdr pane current --current` match (796.5 ms). | Same environment variables and `herdr pane current --current` match (812.5 ms). | Same environment variables and `herdr pane current --current` match (6143.8 ms). |
-| `split` | `herdr pane split <pane> --direction right --ratio 0.5 --cwd <cwd> --env K=V --no-focus` and `--direction down` return usable pane IDs (526.9 ms). | Same commands work (3473.2 ms). | Same commands work (2058.8 ms). | Same commands work (18216.2 ms). |
-| `adopt` | `herdr workspace get <id>` and `herdr pane get <id>` resolve pre-existing native IDs without modifying them (9.7 ms). | Same commands work (688.6 ms). | Same commands work (476.3 ms). | Same commands work (4041.8 ms). |
-| `find` | No native find RPC. Scanning `herdr workspace list` and `herdr tab list` by exact label matches both probe-created and pre-existing objects (8.6 ms). | Same list scan works (701.5 ms). | Same list scan works (537.6 ms). | Same list scan works (3773.3 ms). |
-| `epoch` | `not possible`. `api snapshot`, `status --json`, and socket `ping` and `pong` expose no server boot ID, start time, or restart counter (111.5 ms). | `not possible`. Protocol 22 schema has no boot ID (353.8 ms). | `not possible`. Protocol 22 schema has no boot ID (116.9 ms). | `not possible`. Protocol 22 schema has no boot ID (1845.6 ms). |
+| `available` | `herdr api snapshot` and `herdr status --json` (`running`, 20.7 ms) | `herdr --machine <host> api snapshot` and `herdr machine status <host> --json` (`reachable`, 679.3 ms) | `herdr --machine <host> api snapshot` and `herdr machine status <host> --json` (`reachable`, 952.0 ms) | `herdr --machine <isolated-label> api snapshot` worked (10601.1 ms), while `herdr machine status <isolated-label> --json` returned `status: "error"` on the temporary isolated profile. Against the saved `default` profile, both `api snapshot` and `herdr machine status <host> --json` (`reachable`) worked (9613.8 ms read-only check). |
+| `exec` | `not possible` natively (no exec RPC). Workaround via `pane run` invoking `sh -c` with a real argument containing a space and single quotes (`hello 'arg' 55`), `--env`, split start and end sentinels, `pane wait-output`, and `pane read` captured stdout and exit code 42 (1401.0 ms). | `not possible` natively. Same `sh -c` `pane run` sentinel workaround captured real argv, `--env`, stdout, and exit code 42 (1586.6 ms). | `not possible` natively. Same `sh -c` `pane run` sentinel workaround succeeded (1099.5 ms). | `not possible` natively. PowerShell `pane run` workaround invoking `node -e` with real argv (`hello 'arg' 55`), `--env`, split sentinels, and `$LASTEXITCODE` captured stdout and exit code 42 (12353.7 ms). |
+| `put` | `not possible` natively (no file-transfer RPC). Workaround via base64 `pane run` wrote, verified, and deleted a temp file (121.5 ms). | `not possible` natively. Same base64 `pane run` workaround succeeded (908.0 ms). | `not possible` natively. Same base64 `pane run` workaround succeeded (876.3 ms). | `not possible` natively. Same PowerShell `[Convert]::FromBase64String` `pane run` workaround succeeded (5987.9 ms). |
+| `open` | Error on background workspace focus (748.0 ms). `workspace create` (session, `--focus`), `tab create` (window, `--focus` and `--no-focus`), and `pane split` (two panes) worked. `workspace create --no-focus` returned `focused: false` immediately, then lost focus within 250 ms when the controller's active Sidebar plugin attached a `Sidebar` pane (`noFocusPreservedPrior=false`). Direct `Pane.argv` launch is `not possible`. | Partial (5674.2 ms). `workspace create` (`--focus` and `--no-focus`), `tab create` (`--focus` and `--no-focus`), and `pane split` (two panes) all worked with prior focus preserved on `--no-focus`. Direct `Pane.argv` launch is `not possible`. | Partial (5775.5 ms). Same commands worked with prior focus preserved on `--no-focus`. Direct `Pane.argv` launch is `not possible`. | Partial (38101.9 ms). Same commands worked with prior focus preserved on `--no-focus`. Direct `Pane.argv` launch is `not possible` because panes open `pwsh.exe` and require `pane run` or `agent start`. |
+| `send` | Partial (254.2 ms). `herdr pane send-text <pane> <text>` plus `herdr pane send-keys <pane> enter` delivered single-line and raw multiline text. `pane.send_text` has no bracketed-paste parameter in the protocol 22 schema. `herdr agent prompt <pane> <text>` accepted a pane ID target and returned `agent_not_found` on a shell pane (bracketed paste on a live agent was not exercised by this probe). | Partial (2529.3 ms). Same commands worked, and `agent prompt <pane> <text>` returned `agent_not_found` on a shell pane. | Partial (1254.5 ms). Same commands worked, and `agent prompt <pane> <text>` returned `agent_not_found` on a shell pane. | Partial (16239.9 ms). Same commands worked, and `agent prompt <pane> <text>` returned `agent_not_found` on a shell pane. |
+| `keys` | `herdr pane send-keys <pane> <keys...>` with tmux translation (`Enter` to `enter`, `Escape` to `esc`, `C-c` to `ctrl+c`, `C-d` to `ctrl+d` in a disposable split pane, `BSpace` to `backspace`, `Up` to `up`). `ctrl+c` interrupted a 30 s sleep in 376.3 ms (558.7 ms total). | Same six translated keys accepted. `ctrl+c` interrupted a 30 s sleep in 1569.8 ms (4982.2 ms total). | Same six translated keys accepted. `ctrl+c` interrupted a 30 s sleep in 955.3 ms (3531.8 ms total). | Same six translated keys accepted in the desktop-logon isolated session. `ctrl+c` interrupted a 30 s sleep in 6515.5 ms (25833.3 ms total). In an SSH-started headless Windows server, `ctrl+c` exited 0 without interrupting `Start-Sleep`. |
+| `capture` | `herdr pane read <pane> --source recent-unwrapped --lines 50` (plain text on stdout) and `--format ansi` (ANSI escape sequences verified present) both worked (123.3 ms). | Same commands worked with ANSI escapes verified (1305.2 ms). | Same commands worked with ANSI escapes verified (1166.8 ms). | Same commands worked with ANSI escapes verified (7599.9 ms). |
+| `status` | Partial (136.3 ms). `pane get`, `agent get` (`agent_not_found` on a shell pane), and `pane process-info --pane <pane>` returned `state` (`unknown`) and foreground `app` (`zsh`). `pane get` returned `null` for `terminal_title` on a plain shell pane and populated `terminal_title` and `terminal_title_stripped` after the pane emitted an OSC 0 title sequence. `changedAt`, `activeAt`, `now` (host clock), and `error` state are `not possible` natively. | Partial (2615.3 ms). Same commands worked (`bash` foreground app; `terminal_title` was `null` initially and populated after OSC 0). Missing `changedAt`, `activeAt`, `now`, and `error` state. | Partial (1161.5 ms). Same commands worked (`zsh` foreground app; `terminal_title` was `null` initially and populated after OSC 0). Missing `changedAt`, `activeAt`, `now`, and `error` state. | Partial (13585.1 ms). Same commands worked (`pwsh.exe` foreground app; Windows ConPTY set an initial `terminal_title` to the `pwsh.exe` path and OSC 0 updated it). Missing `changedAt`, `activeAt`, `now`, and `error` state. |
+| `watch` | JSON-RPC `events.subscribe` over the local Unix socket (`herdr.sock`) subscribed and delivered a live `tab_renamed` event (219.2 ms). | Partial (968.9 ms). Protocol 22 includes `events.subscribe` and `events.wait`, but `herdr --machine <host>` exposes only single-shot `pane wait-output` and `agent wait`. | Partial (239.8 ms). Same single-shot CLI waits over `--machine`. | Partial (3850.7 ms). Same single-shot CLI waits over `--machine`. |
+| `alive` | `herdr pane get <pane>` succeeded while open and returned `pane_not_found` after close (49.3 ms). | Same command worked (1158.1 ms). | Same command worked (877.1 ms). | Same command worked (7834.2 ms). |
+| `rename` | `herdr workspace rename <id> <label>`, `herdr tab rename <id> <label>`, and `herdr pane rename <id> <label>` updated labels in `get` and `list` (29.2 ms). | Same commands worked (2115.0 ms). | Same commands worked (952.2 ms). | Same commands worked (13801.3 ms). |
+| `focus` | Partial (38.9 ms). `herdr workspace focus <ws>` and `herdr tab focus <tab>` worked and restored prior focus. CLI `herdr pane focus <pane>` failed because it requires `--direction`. `herdr agent focus <pane>` accepted a pane ID target and returned `agent_not_found` on a shell pane (focusing an active agent pane was not exercised by this shell probe). `pane.focus` exists in the protocol 22 schema. | Partial (2245.1 ms). Same behavior observed. | Partial (962.9 ms). Same behavior observed. | Partial (13106.1 ms). Same behavior observed. |
+| `close` | `herdr pane close <pane>`, `herdr tab close <tab>`, and `herdr workspace close <ws>` removed targets from `list` (243.1 ms). | Same commands worked (2446.9 ms). | Same commands worked (1870.4 ms). | Same commands worked (17681.4 ms). |
+| `isCurrent` | Panes inherited `HERDR_ENV=1`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`, and `HERDR_PANE_ID`, and `herdr pane current --current` matched the calling pane (504.5 ms). | Same environment variables and `herdr pane current --current` matched (1206.6 ms). | Same environment variables and `herdr pane current --current` matched (687.0 ms). | Same environment variables and `herdr pane current --current` matched (5864.1 ms). |
+| `split` | `herdr pane split <pane> --direction right --ratio 0.5 --cwd <cwd> --env K=V --no-focus` and `--direction down` returned usable pane IDs with `--cwd` applied and env verified (732.9 ms). | Same commands worked with `--cwd` applied (3146.8 ms). | Same commands worked with `--cwd` applied (2171.3 ms). | Same commands worked with `--cwd` applied (17195.1 ms). |
+| `adopt` | `herdr workspace get <id>` and `herdr pane get <id>` resolved pre-existing native IDs without modifying them (8.6 ms). | Same commands worked on pre-existing objects (616.7 ms). | Same commands worked on pre-existing objects (527.6 ms). | Same commands resolved the pre-created `probe-55-pre` workspace and pane in the isolated session (3826.7 ms). Without a pre-existing workspace, an empty isolated session yields `partial`. |
+| `find` | No native find RPC. Scanning `herdr workspace list` and `herdr tab list` by exact label matched both probe-created and pre-existing objects (7.7 ms). | Same list scan matched both probe-created and pre-existing objects (570.5 ms). | Same list scan matched both probe-created and pre-existing objects (355.4 ms). | Same list scan matched both probe-created objects and the pre-created `probe-55-pre` workspace and tab in the isolated session (3827.8 ms). Without a pre-existing workspace, an empty isolated session yields `partial`. |
+| `epoch` | `not possible` (105.3 ms). `api snapshot`, `status --json`, and socket `ping` and `pong` expose no server boot ID, start time, or restart counter. | `not possible` (303.6 ms). Protocol 22 schema has no boot ID. | `not possible` (119.0 ms). Protocol 22 schema has no boot ID. | `not possible` (1959.2 ms). Protocol 22 schema has no boot ID. |
 
 ### Contract notes from source audits
 
-- **Status fields (`status.md` A3).** `AgentObservation` requires `changedAt` (when `state` last changed, unchanged by repeated reads or typing) and `activeAt` (last activity of any kind), plus the host clock `now`. Herdr exposes only monotonic counters (`AgentInfo.state_change_seq`, `AgentInfo.completion_seq`, and `PaneInfo.revision`) and zero wall-clock timestamps. The `herdr` driver must synthesize `changedAt` and `activeAt` from counter transitions (recording the controller timestamp only when `state_change_seq` advances for `changedAt`, and when `revision` or `completion_seq` advances for `activeAt`, returning `null` before an agent reports a state) and document that `now` comes from the controller clock rather than the host clock. Note also that `herdr pane read` prints raw text to stdout rather than JSON.
+- **Status fields (`status.md` A3).** `AgentObservation` requires `changedAt` (when `state` last changed, unchanged by repeated reads or typing), `activeAt` (last activity of any kind), and `now` on the observed host's clock. Herdr exposes only monotonic counters (`AgentInfo.state_change_seq`, `AgentInfo.completion_seq`, and `PaneInfo.revision`) and no wall-clock timestamps or host clock. The host-clock requirement for `now` is unmet natively by Herdr. Reading the observed host's clock requires either a separate `exec` workaround (at full remote-exec latency cost) or an explicit design decision in Unit 14. Note also that `herdr pane read` prints raw text to stdout rather than JSON.
 - **Find (`lifecycle.md` S9).** Herdr has no `find` RPC. The driver implements `find(host, name)` by reading `workspace list` and `tab list` and matching exact `label` strings.
 - **Epoch (`lifecycle.md` S11).** Herdr exposes no restart-sensitive boot ID anywhere in `api snapshot`, `status --json`, or `ping` and `pong`. `driver.epoch` must return `null` on all four hosts. As a result, `lane resurrect` cannot distinguish a Herdr server restart from a manually closed window.
 
@@ -69,14 +119,14 @@ Every cell below comes from a live run of `tools/lane-probe/herdr.mjs` across al
 
 `gh auth status` and `git ls-remote` against the scratch repository were tested inside isolated `probe-55-*` named Herdr sessions on the Windows host (leaving the owner's `default` session untouched).
 
-- **SSH-started Herdr server failed.** When the named Herdr server was started over SSH, it ran inside a Windows network logon session that cannot unlock Windows Credential Manager (DPAPI). Inside a pane of that server, `gh auth status` exited 1 (`The token in default is invalid`), and `git ls-remote` failed with `fatal: Unable to persist credentials with the 'wincredman' credential store` and prompted for an HTTPS password.
-- **Desktop-logon (Rex-pane-started) Herdr server passed.** When the named Herdr server was started from inside a Rex pane (which runs in the interactive desktop logon), `gh auth status` exited 0 (authenticated via `keyring`) and `GIT_TERMINAL_PROMPT=0 git ls-remote` of the scratch repository exited 0 and returned `HEAD`.
+- **SSH-started Herdr server failed.** When the named Herdr server was started over SSH, it ran inside a Windows network logon session that cannot unlock Windows Credential Manager (DPAPI). Inside a pane of that server, `gh auth status` exited 1 (`The token in default is invalid`), and `git ls-remote` failed with `fatal: Unable to persist credentials with the 'wincredman' credential store` and prompted for an HTTPS password. In addition, `herdr pane send-keys <pane> ctrl+c` exited 0 without interrupting `Start-Sleep -Seconds 30` in that headless SSH session.
+- **Desktop-logon (Rex-pane-started) Herdr server passed.** When the named Herdr server was started from inside a Rex pane (interactive desktop logon), `gh auth status` exited 0 (authenticated via `keyring`), `GIT_TERMINAL_PROMPT=0 git ls-remote` of the scratch repository exited 0 and returned `HEAD`, and `herdr pane send-keys <pane> ctrl+c` interrupted a 30 s sleep in 6.52 s.
 
 Operational rules for the Windows host:
 
 1. Start the Windows `herdr` server from the interactive desktop logon or from a Rex pane, never over SSH.
 2. Set `GIT_TERMINAL_PROMPT=0` on every `git` invocation on the Windows host so a credential failure returns an error instead of hanging on a password prompt.
-3. Respect the Windows elevation boundary. An elevated (Administrator) `herdr` server rejects connections from unelevated local clients with `Access is denied (os error 5)` unless restarted with `--allow-unelevated-clients`, while elevated SSH sessions can connect via `herdr --machine`.
+3. Respect the Windows elevation boundary. An elevated (Administrator) `herdr` server rejects connections from unelevated local clients with `Access is denied (os error 5)` unless started with `--allow-unelevated-clients`, while elevated SSH sessions can connect via `herdr --machine`.
 
 ## Answers to driver design questions
 
@@ -84,12 +134,12 @@ Operational rules for the Windows host:
 
 No. Herdr protocol 22 has no non-interactive `exec` or `put` RPC. `herdr pane run <pane> <command>` queues command text and Enter into an interactive shell pane and returns immediately on admission without waiting for execution or returning an exit code.
 
-**Workaround and cost.** Run commands in a dedicated or target shell pane with split start and end sentinels (split across concatenated strings so `pane wait-output` never matches the echoed command line), print the shell exit code (`$?` on POSIX, `$LASTEXITCODE` on PowerShell), wait with `herdr pane wait-output`, and parse stdout from `herdr pane read --source recent-unwrapped`. Measured round-trip cost for a single command with one argument, one environment variable, and exit code capture:
+**Workaround and cost.** Run commands in a dedicated or target shell pane with split start and end sentinels (split across concatenated strings so `pane wait-output` never matches the echoed command line), print the shell exit code (`$?` on POSIX, `$LASTEXITCODE` on PowerShell), wait with `herdr pane wait-output`, and parse stdout from `herdr pane read --source recent-unwrapped`. Measured round-trip cost for a single command passing a real argument with a space and quotes (`hello 'arg' 55`), one environment variable, and exit code capture:
 
-- the controller: 1.14 s
-- the Linux host: 2.35 s
-- the macOS host: 1.43 s
-- the Windows host: 12.14 s
+- the controller: 1.40 s
+- the Linux host: 1.59 s
+- the macOS host: 1.10 s
+- the Windows host: 12.35 s
 
 Each remote `herdr --machine` CLI call spawns a fresh SSH `remote-api-bridge` process, which dominates latency on Windows (where each CLI call also starts PowerShell). The workaround also inherits shell-dialect quoting rules and terminal scrollback limits.
 
@@ -97,7 +147,7 @@ Each remote `herdr --machine` CLI call spawns a fresh SSH `remote-api-bridge` pr
 
 Both exist depending on transport:
 
-- **Local controller.** The server's Unix socket (`herdr.sock`) accepts newline-delimited JSON-RPC `events.subscribe` requests, including `pane.agent_status_changed`, `pane.agent_detected`, `pane.updated`, `pane.exited`, `pane.closed`, and `tab.renamed`. Live delivery was verified in 215.3 ms.
+- **Local controller.** The server's Unix socket (`herdr.sock`) accepts newline-delimited JSON-RPC `events.subscribe` requests, including `pane.agent_status_changed`, `pane.agent_detected`, `pane.updated`, `pane.exited`, `pane.closed`, and `tab.renamed`. Live `tab_renamed` delivery was verified in 219.2 ms.
 - **Remote hosts over `herdr --machine`.** The CLI exposes no continuous event subscription command. It provides only single-shot blocking commands (`herdr agent wait` and `herdr pane wait-output`). A CLI-based `herdr` driver on remote hosts must either poll `api snapshot` and `agent get` or loop single-shot `agent wait` calls, unless the driver opens its own forwarded JSON-RPC stream to the remote server.
 
 ### Which status values does it report, and for which agent CLIs?
@@ -109,7 +159,7 @@ Herdr reports five `AgentStatus` values in `PaneInfo.agent_status` and `AgentInf
 Status detection comes from two layers:
 
 - **Built-in screen-detection manifests (22 CLIs):** Active out of the box with no hooks installed (`pi`, `claude`, `codex`, `gemini`, `cursor`, `devin`, `agy`, `cline`, `opencode`, `copilot`, `kimi`, `kiro`, `droid`, `amp`, `grok`, `hermes`, `kilo`, `qodercli`, `qwen`, `letta`, `maki`, `muse`).
-- **Optional hook and extension integrations (18 CLIs):** Installable via `herdr integration install <agent>` (`pi`, `omp`, `claude`, `codex`, `copilot`, `devin`, `droid`, `kimi`, `opencode`, `kilo`, `hermes`, `qodercli`, `qwen`, `letta`, `cursor`, `mastracode`, `antigravity-cli`, `grok`). Note that as of `herdr 0.9.5`, Codex status uses screen detection rather than hooks.
+- **Optional hook and extension integrations (18 CLIs):** Installable via `herdr integration install <agent>` (`pi`, `omp`, `claude`, `codex`, `copilot`, `devin`, `droid`, `kimi`, `opencode`, `kilo`, `hermes`, `qodercli`, `qwen`, `letta`, `cursor`, `mastracode`, `antigravity-cli`, `grok`). As of `herdr 0.9.5`, Codex status uses screen detection rather than hooks.
 
 Caveats observed during probing and documented by `herdr --skill`:
 
@@ -118,12 +168,12 @@ Caveats observed during probing and documented by `herdr --skill`:
 
 ### Does it reach the Windows host from the controller?
 
-Yes. `herdr --machine <label>` reaches the Windows host from the controller over SSH (`remote-api-bridge`, protocol 22). All 18 probed operations executed against an isolated named session on the Windows host (`0.9.4-preview.2026-10-14-fbd2ae23927f`, protocol 22), and read-only `workspace list` reached the running `default` session.
+Yes. `herdr --machine <label>` reaches the Windows host from the controller over SSH (`remote-api-bridge`, protocol 22). All 18 probed operations executed against an isolated named session on the Windows host (`0.9.4-preview.2026-10-14-fbd2ae23927f`, protocol 22), and read-only `api snapshot` and `machine status` reached the running `default` session.
 
 Two constraints apply on the Windows host:
 
-- Latency is high (~3.8 s to 26.2 s per multi-step operation) because every `herdr --machine` invocation starts a new SSH + PowerShell bridge.
-- GitHub operations (`gh` and HTTPS `git`) require the Windows `herdr` server to be started from an interactive desktop logon (or a Rex pane), not over SSH.
+- Latency is high (about 2.0 s to 38.1 s per multi-step operation) because every `herdr --machine` invocation starts a new SSH and PowerShell bridge.
+- GitHub operations (`gh` and HTTPS `git`) and `ctrl+c` sleep interruption require the Windows `herdr` server to start from an interactive desktop logon (or a Rex pane), not over SSH.
 
 ### What does each agent CLI do on first start in a new worktree?
 

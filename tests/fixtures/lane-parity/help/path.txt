@@ -1,0 +1,9 @@
+Get the filesystem path of a worktree
+
+Usage: workrex-0.1.284-rex.2 path <NAME>
+
+Arguments:
+  <NAME>  Worktree name (directory name)
+
+Options:
+  -h, --help  Print help

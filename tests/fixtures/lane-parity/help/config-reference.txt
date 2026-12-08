@@ -1,0 +1,6 @@
+Print the default configuration reference with all options documented
+
+Usage: workrex-0.1.284-rex.2 config reference
+
+Options:
+  -h, --help  Print help

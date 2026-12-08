@@ -38,6 +38,18 @@ Handle every `workrex wait` exit code explicitly:
 | `3` | agent exited | Run `workrex capture <handle>` and inspect git and PR state before deciding to advance, fix, or relaunch. |
 | `4` | stalled or waiting on a dialog | Run `workrex capture <handle>`. Answer a safe prompt or intervene with `workrex send <handle> ...`, then re-arm `workrex wait`. If `workrex send` refuses an open dialog with exit `3` (`agent_waiting`), send the keystroke with `rex send-key` on the block ID, or ask the user when the prompt requests ungranted authority. |
 
+### Closing finished Workrex lanes and worktrees
+
+Remove every finished Workrex-managed lane or worktree with `workrex remove <handle>`. Workrex stops the agent, closes its Rex tab or session and all its panes, deletes the worktree, and clears its workspace state. Use `--force` only after you verify that you have committed, pushed, or merged any edits you need. Add `--keep-branch` to preserve the branch ref.
+
+Never delete a Workrex worktree with raw `git worktree remove`. Git removes the directory and leaves the Rex tab and its agent running against a deleted folder. `workrex close <handle>` keeps a local worktree and refuses remote workspaces. Use `workrex remove` to delete the worktree.
+
+For lanes created with `--remote <host>` and their Workrex-managed children, run `workrex remove <handle>` on the controller machine that manages the remote. Workrex adopts child workspaces created on the node and lists them in `workrex list` and `workrex status --all`. Never run `workrex remove` over SSH inside the remote node repository. That invokes local removal and deletes the folder while the hosted Rex tab, idle agent process, and node workspace record remain.
+
+If a remote lane sees "a remote workspace may only request an operation on its own handle", report the child handle to the controller. The controller removes it with `workrex remove <handle>`. Never fall back to raw `git worktree remove` inside the lane.
+
+Check `workrex list` for stale workspaces. On a remote host, check the tabs with `rex -S <remote-server> window ls`. If an out-of-band deletion left orphan node state, run `workrex remote gc <remote>`.
+
 ## Arm it
 
 1. Inside T3 Code, where `schedule_task` is available, print the task's arguments and pass the fields to `schedule_task` unchanged. Record the returned `scheduledTaskId` in the decision trail.

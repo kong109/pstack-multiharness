@@ -153,13 +153,16 @@ function removeWorktree({ repo, path, branch, base }, discard) {
 
 // workrex remove asks before it drops a branch with commits, and exits 0 when stdin answers no, so without --force it runs only on an unused branch and the outcome is read from disk.
 // With --force it deletes whatever branch the worktree has checked out, which an agent may have switched, so a discard keeps that and deletes only its own branch.
-function releaseWorkrex({ repo, path, branch, base, workrex: handle }, { keep, discard }, runner) {
+function releaseWorkrex({ repo, path, branch, base, workrex: handle }, { keep = false, discard = false } = {}, runner) {
+  let removeResult = null;
   if (discard) {
-    runner("workrex", ["remove", "--force", "--keep-branch", handle], { cwd: repo, input: "" });
-    if (!existsSync(path)) sh("git", ["-C", repo, "branch", "-D", branch]);
-  } else if (!keep && branchTip(repo, branch) === base) runner("workrex", ["remove", handle], { cwd: repo, input: "" });
-  if (existsSync(path)) runner("workrex", ["close", handle], { cwd: repo, input: "" });
-  return { path, removed: !existsSync(path), branch: branchTip(repo, branch) ? branch : null };
+    removeResult = runner("workrex", ["remove", "--force", "--keep-branch", handle], { cwd: repo, input: "" });
+    if (removeResult.status === 0 && !existsSync(path)) sh("git", ["-C", repo, "branch", "-D", branch]);
+  } else if (!keep && branchTip(repo, branch) === base) {
+    removeResult = runner("workrex", ["remove", handle], { cwd: repo, input: "" });
+  }
+  if (existsSync(path) || removeResult?.status !== 0) runner("workrex", ["close", handle], { cwd: repo, input: "" });
+  return { path, removed: removeResult?.status === 0 && !existsSync(path), branch: branchTip(repo, branch) ? branch : null };
 }
 
 function herdrJson(runner, args, timeoutMs) {
@@ -573,6 +576,7 @@ export function rexMux({ runner, env, clock }) {
     rmSync(marker, { force: true });
     const r = runner("workrex", ["add", branch, "--name", handle, "--base", base, "--background", "--local", "--agent", `sh ${shellWord(script)}`], { cwd: repo, input: "" });
     if (r.status !== 0) throw new Error(`workrex add failed: ${failure(r)}`);
+    state.worktree.opened = true;
     const reported = () => (existsSync(marker) ? readFileSync(marker, "utf8").split("\n") : []);
     for (let i = 0; i < 120 && reported().length < 4; i++) clock.sleep(250);
     const [reportedSession, pane, root] = reported();
@@ -842,8 +846,8 @@ export function launch(options, deps) {
   ownedPrivateDir(panesRoot(env));
   // A nested agent cannot create a worktree from inside a Codex sandbox, and its child needs its uncommitted edits, so it runs in place.
   const tree = access === "write" && !inPlace && !self ? planWorktree(name, resolve(cwd)) : null;
-  // In Rex, Workrex creates the worktree with its tab, so the project's file copies and post_create hooks run and the worker shows in its dashboard.
-  const worktree = tree && (muxId === "rex" && deps.runner("workrex", ["--version"]).status === 0 ? { ...tree, workrex: basename(tree.path) } : addWorktree(tree));
+  const useLocalWorkrex = Boolean(tree) && muxId === "rex" && !env.WORKREX_NODE_ROOT && !env.WORKREX_NODE_WORKSPACE && deps.runner("workrex", ["--version"]).status === 0;
+  const worktree = tree && (useLocalWorkrex ? { ...tree, workrex: basename(tree.path) } : addWorktree(tree));
   let state = null;
   try {
     mkdirSync(run, { recursive: true });
@@ -864,7 +868,7 @@ export function launch(options, deps) {
   } catch (error) {
     try { if (state) mux.close?.(state); } finally {
       rmSync(run, { recursive: true, force: true });
-      const left = worktree && (worktree.workrex ? releaseWorkrex(worktree, false, deps.runner) : removeWorktree(worktree));
+      const left = worktree && (worktree.workrex ? worktree.opened && releaseWorkrex(worktree, { keep: false, discard: false }, deps.runner) : removeWorktree(worktree));
       if (left && !left.removed) error.message += `; the worktree ${left.path} has changes and was kept`;
     }
     throw error;

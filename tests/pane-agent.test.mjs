@@ -1696,6 +1696,51 @@ test("a workrex worktree_dir elsewhere moves the agent there, and close follows 
   expect(existsSync(tree)).toBe(false);
 });
 
+for (const marker of ["WORKREX_NODE_ROOT", "WORKREX_NODE_WORKSPACE"]) {
+  test(`remote Workrex teardown uses git and a plain Rex tab with ${marker}`, () => {
+    const dir = repo();
+    const { runner, calls } = scripted({ ...rexBase, ...workrexRules(dir).rules, ...rexDone() });
+    const deps = { runner, env: { ...rexEnv(), [marker]: dir }, clock: fakeClock() };
+    const out = launch(options({ access: "write", cwd: dir }), deps);
+    expect(out.route).toBe("git");
+    expect(calls.find((c) => c[0] === "rex" && c[1] === "window" && c[2] === "new")).toContain(out.worktree);
+    expect(calls.some((c) => c[0] === "workrex" && c[1] === "add")).toBe(false);
+    expect(close("arena-a", {}, deps).worktree.removed).toBe(true);
+    expect(calls).toContainEqual(["rex", "window", "close", "-s", "session:s1", "window:w1"]);
+    expect(existsSync(out.worktree)).toBe(false);
+  });
+}
+
+test("Workrex teardown closes the handle when a custom worktree cannot report its path or be removed", () => {
+  const dir = repo();
+  const trees = join(root, "custom-worktrees");
+  const { rules } = workrexRules(dir, { trees, pane: null, removeFails: true });
+  const { runner, calls } = scripted({ ...rexBase, ...rules });
+  expect(() => launch(options({ access: "write", cwd: dir }), { runner, env: rexEnv(), clock: fakeClock() }))
+    .toThrow(/no pane started the agent.*; the worktree .* has changes and was kept$/);
+  expect(calls.filter((c) => c[0] === "workrex").slice(-2)).toEqual([
+    ["workrex", "remove", "pstack-arena-a"],
+    ["workrex", "close", "pstack-arena-a"],
+  ]);
+  expect(existsSync(join(trees, "pstack-arena-a"))).toBe(true);
+});
+
+test("Workrex teardown leaves a conflicting handle alone when add fails", () => {
+  const dir = repo();
+  const { runner, calls } = scripted({
+    ...rexBase,
+    ...workrexRules(dir).rules,
+    "workrex add": () => {
+      gitIn(dir, "worktree", "add", "-q", "-b", "pstack/arena-a", `${dir}__worktrees/pstack-arena-a`);
+      return { status: 1, stdout: "", stderr: "handle already exists" };
+    },
+  });
+  expect(() => launch(options({ access: "write", cwd: dir }), { runner, env: rexEnv(), clock: fakeClock() }))
+    .toThrow(/^workrex add failed: handle already exists$/);
+  expect(calls.filter((c) => c[0] === "workrex").map((c) => c[1])).toEqual(["--version", "add"]);
+  expect(existsSync(`${dir}__worktrees/pstack-arena-a`)).toBe(true);
+});
+
 test("a done verdict names the close command, a later launch lists finished agents, and close --finished closes only those", () => {
   const blocks = ["block:f1", "block:f2", "block:f3"];
   let opened = 0;

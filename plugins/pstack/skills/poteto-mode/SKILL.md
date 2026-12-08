@@ -33,7 +33,7 @@ The remaining triggers live only here:
 - Bot review comments → judge each on its merits, per `references/bugbot-triage.md`.
 - Deploying to a managed platform (Railway, Fly, Vercel, Heroku, and the like) → load that platform's skill, project-local or installed, before running its CLI, the same way Shipping step 1 resolves the forge before the first PR operation.
 - A defect found mid-task → severity decides its artifact, not where it turned up. A correctness or data gap gets a tracked issue even when it surfaces while writing a closure doc; a cosmetic margin can stay in the doc.
-- Long or unattended work → **show-me-your-work**. When agents run in the background while the user is away, arm the [watchdog](references/watchdog.md) and disarm it when done. Before ending a turn with active external Workrex lanes (`workrex add -b` or `workrex send`), arm a background `workrex wait --any` per [Wait for Workrex lanes](references/watchdog.md#wait-for-workrex-lanes).
+- Long or unattended work → **show-me-your-work**. When agents run in the background while the user is away, arm the [watchdog](references/watchdog.md) and disarm it when done. Before ending a turn with active external Workrex lanes (`workrex add -b` or `workrex send`), arm a background `workrex wait --any` per [Wait for Workrex lanes](references/watchdog.md#wait-for-workrex-lanes). Remove finished Workrex worktrees and lanes with `workrex remove <handle>` from the controller machine, never raw `git worktree remove` and never `workrex remove` over SSH on a remote node, so Workrex closes the Rex tab and panes with the worktree per [Closing finished Workrex lanes and worktrees](references/watchdog.md#closing-finished-workrex-lanes-and-worktrees).
 
 ## Principles
 

@@ -211,6 +211,26 @@ const rules = [
     file: "poteto-mode/playbooks/autopilot-full.md",
     phrase: "When owners or verifiers run as external Workrex lanes (`workrex add -b` or `workrex send`), arm a background `workrex wait --any`",
   },
+  {
+    source: "Workrex worktree and tab teardown",
+    file: "poteto-mode/SKILL.md",
+    phrase: "Remove finished Workrex worktrees and lanes with `workrex remove <handle>` from the controller machine",
+  },
+  {
+    source: "Workrex worktree and tab teardown",
+    file: "poteto-mode/playbooks/worktree-cleanup.md",
+    phrase: "run `workrex remove --force --keep-branch <handle>` from the controller machine",
+  },
+  {
+    source: "Workrex worktree and tab teardown",
+    file: "poteto-mode/playbooks/worktree-cleanup.md",
+    phrase: "Never run raw `git worktree remove` on a Workrex worktree or `workrex remove` over SSH inside a remote node repository.",
+  },
+  {
+    source: "Workrex worktree and tab teardown",
+    file: "poteto-mode/playbooks/autopilot-full.md",
+    phrase: "Remove finished Workrex lanes and child worktrees with `workrex remove` from the controller machine",
+  },
 ];
 
 describe("port-local skill rules", () => {

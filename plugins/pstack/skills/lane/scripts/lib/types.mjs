@@ -293,7 +293,7 @@
  * @property {string} summary
  * @property {boolean} [hidden]
  * @property {boolean} [stub]
- * @property {Array<{ long: string, short?: string, value?: string, optionalValue?: boolean, repeat?: boolean, summary: string }>} flags
+ * @property {Array<{ long: string, short?: string, value?: string, optionalValue?: boolean | "space", repeat?: boolean, summary: string }>} flags
  * @property {Array<{ name: string, required?: boolean, variadic?: boolean }>} positionals
  * @property {Command[]} [subcommands]
  * @property {(context: Context, args: Record<string, unknown>) => Promise<number>} [run]

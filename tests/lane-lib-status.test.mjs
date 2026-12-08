@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { getEventListeners } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import {
@@ -2822,13 +2824,100 @@ describe("wait-loop edge cases", () => {
           any,
           now: () => dateAt(FIRST_HOOK_GRACE_MS),
           timeoutMs: terminal === "gone" ? undefined : 30,
-          signal: AbortSignal.timeout(1_000),
+          signal: AbortSignal.timeout(2_500),
         });
         expect(result.outcome).toBe(terminal);
         expect(result.key).toBe("watched");
         expect(result.results.get("watched")).toEqual({ outcome: terminal });
       });
     }
+  }
+
+  for (const path of ["deadline", "grace", "partial success"]) {
+    test(`waitForMany rejects and cleans up when onTargetOutcome throws on ${path}`, async () => {
+      const failure = new Error("outcome callback failed");
+      const signal = AbortSignal.timeout(2_500);
+      /** @type {AbortSignal[]} */
+      const siblingWatches = [];
+      const driver = stubDriver({
+        async watch(session, onChange, signal) {
+          if (session === "hung") siblingWatches.push(signal);
+          else if (path !== "partial success") onChange(null);
+        },
+        async status(session) {
+          if (session === "reporting") return obs({ state: "done" });
+          return new Promise(() => {});
+        },
+      });
+      const wait = waitForMany([target("reporting", driver), target("hung", driver)], {
+        until, mode: "send", any: path !== "partial success", signal,
+        timeoutMs: path === "deadline" ? 30 : undefined,
+        onTargetOutcome() { throw failure; },
+      });
+      await expect(wait).rejects.toBe(failure);
+      expect(signal.aborted).toBe(false);
+      expect(getEventListeners(signal, "abort")).toHaveLength(0);
+      expect(siblingWatches.map(watch => watch.aborted)).toEqual([true]);
+    });
+  }
+
+  test("waitForMany gives a later failure a fresh grace period after recovery", async () => {
+    const driver = stubDriver({
+      async watch(session, onChange) {
+        if (session === "recovers") {
+          onChange(obs());
+          onChange(obs({ state: "working" }));
+        } else if (session === "stalls") {
+          await delay(600);
+          onChange(obs());
+        }
+      },
+      async status(session) {
+        if (session === "ready") {
+          await delay(1_250);
+          return obs({ state: "done" });
+        }
+        return new Promise(() => {});
+      },
+    });
+    const targets = ["recovers", "stalls", "ready"].map(session => ({
+      ...target(session, driver),
+      launch: { at: isoAt(0), prompted: true },
+    }));
+    const result = await waitForMany(targets, {
+      until, any: true, now: () => dateAt(FIRST_HOOK_GRACE_MS), timeoutMs: 3_000,
+    });
+    expect(result.outcome).toBe("reached");
+    expect(result.key).toBe("ready");
+  });
+
+  for (const { source, any, timeoutMs } of [
+    { source: "poll", any: true, timeoutMs: 0 },
+    { source: "poll", any: true, timeoutMs: 2_000 },
+    { source: "poll", any: false, timeoutMs: 0 },
+    { source: "watch", any: true, timeoutMs: 2_000 },
+  ]) {
+    test(`waitForMany allows a 300 ms sibling read after ${source} gone (any=${any}, timeout=${timeoutMs})`, async () => {
+      const gone = stubDriver(source === "poll"
+        ? { async status() { return null; } }
+        : { async watch(_session, onChange) { onChange(null); } });
+      const ready = stubDriver({
+        async status() {
+          await delay(300);
+          return obs({ state: "done" });
+        },
+      });
+      /** @type {string[]} */
+      const callbacks = [];
+      const result = await waitForMany([target("gone", gone), target("ready", ready)], {
+        until, mode: "send", any, timeoutMs,
+        onTargetOutcome(key) { callbacks.push(key); },
+      });
+      expect(result.outcome).toBe(any ? "reached" : "gone");
+      expect(result.key).toBe(any ? "ready" : "gone");
+      expect(result.results.get("ready")).toEqual({ outcome: "reached", status: "done" });
+      expect(callbacks).toEqual(any ? ["ready"] : ["ready", "gone"]);
+    });
   }
 
   test("waitForMany prefers a same-round reached over watch gone in a later round", async () => {

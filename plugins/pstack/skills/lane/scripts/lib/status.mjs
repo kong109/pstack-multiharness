@@ -41,8 +41,7 @@ export const FIRST_HOOK_GRACE_MS = 30_000;
 export const SEND_STALL_MS = 5_000;
 export const FENCE_LAPSE_MS = 120_000;
 
-const ROUND_FAILURE_GRACE_MS = 100;
-const ZERO_TIMEOUT_READ_MS = 1_000;
+const ROUND_READ_BUDGET_MS = 1_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** @type {Readonly<{ send: 250, wait: 2000 }>} */
@@ -88,7 +87,7 @@ function defaultNow() {
 /** @param {number | undefined} timeoutMs */
 function waitDeadline(timeoutMs) {
   if (timeoutMs === undefined) return Infinity;
-  return performance.now() + (timeoutMs === 0 ? ZERO_TIMEOUT_READ_MS : timeoutMs);
+  return performance.now() + (timeoutMs === 0 ? ROUND_READ_BUDGET_MS : timeoutMs);
 }
 
 /**
@@ -725,7 +724,7 @@ export async function waitForMany(targets, opts) {
     deferredOutcome: null,
   }));
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
     let polling = true;
     /** @type {(() => void) | null} */
@@ -750,8 +749,7 @@ export async function waitForMany(targets, opts) {
       }
     };
 
-    /** @param {WaitManyOutcome} outcome */
-    const settle = (outcome) => {
+    const cleanup = () => {
       if (settled) return;
       settled = true;
       if (cancelTimeout !== null) {
@@ -764,6 +762,11 @@ export async function waitForMany(targets, opts) {
       }
       signal?.removeEventListener("abort", onExternalAbort);
       clearSleep();
+    };
+
+    /** @param {WaitManyOutcome} outcome */
+    const settle = (outcome) => {
+      cleanup();
       resolve(outcome);
     };
 
@@ -806,7 +809,12 @@ export async function waitForMany(targets, opts) {
       pendingCount--;
       entry.watchAc.abort();
       results.set(entry.key, outcome);
-      onTargetOutcome?.(entry.key, outcome);
+      try {
+        onTargetOutcome?.(entry.key, outcome);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     };
 
     const flushFailures = () => {
@@ -838,7 +846,13 @@ export async function waitForMany(targets, opts) {
      * @param {boolean} fromWatch
      */
     const acceptOutcome = (entry, outcome, fromWatch) => {
-      entry.deferredOutcome = null;
+      if (entry.deferredOutcome !== null && (outcome === null || outcome.outcome === "reached")) {
+        entry.deferredOutcome = null;
+        if (!entries.some((lane) => lane.pending && lane.deferredOutcome !== null)) {
+          cancelFailureGrace?.();
+          cancelFailureGrace = null;
+        }
+      }
       if (outcome === null) return;
       if (outcome.outcome === "reached") {
         recordTargetOutcome(entry, outcome);
@@ -854,7 +868,7 @@ export async function waitForMany(targets, opts) {
       if (!polling || (fromWatch && (!any || entries.length === 1))) {
         flushFailures();
       } else {
-        cancelFailureGrace ??= armDeadlineTimer(performance.now() + ROUND_FAILURE_GRACE_MS, flushFailures);
+        cancelFailureGrace ??= armDeadlineTimer(performance.now() + ROUND_READ_BUDGET_MS, flushFailures);
       }
     };
 

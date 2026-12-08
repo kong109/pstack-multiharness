@@ -34,8 +34,6 @@ export const PROJECT_CONFIG_NAMES = new Set([
   ".lane.yml",
 ]);
 
-// Matches src/agent_trust.rs Store::path. Kinds without a dir_env (e.g. agy)
-// cannot be isolated from the operator's own agent directory and are refused.
 export const AGENT_DIR_ENV = Object.freeze({
   claude: "CLAUDE_CONFIG_DIR",
   codex: "CODEX_HOME",
@@ -91,7 +89,7 @@ export const PROJECT_CONFIG_ALLOWED_KEYS = new Set([
 const COMPARE_FIELD_SET = new Set(COMPARE_FIELDS);
 const COMPLETION_SHELLS = new Set(["bash", "zsh", "fish", "powershell", "elvish"]);
 const STUB_MODES = new Set(["agent", "print", "exit", "marker", "auto-name", "editor"]);
-const SHELL_METACHAR_RE = /[;&|`$()<>\n\r"'\\*?~#!]/;
+const SHELL_METACHAR_RE = /[;&|`$()<>\[\]{}\n\r"'\\*?~#!\0]/;
 const SAFE_NAME_RE = /^(?:\{prefix\}|[A-Za-z0-9])(?:[A-Za-z0-9._/-]|\{prefix\})*$/;
 const SAFE_AGENT_TOKEN_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -197,7 +195,6 @@ export const COMMAND_OPTION_SPECS = Object.freeze({
       "--cleanup",
       "--no-verify",
       "--no-hooks",
-      "--notification",
     ]),
     valueLong: new Set(["--into"]),
     optValueLong: new Set(),
@@ -690,6 +687,34 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
             reason: `agent "${val}" is not in allowed stub agents`,
           };
         }
+        if (cmd === "add" && flag === "--forge" && val !== "github") {
+          return {
+            kind: "refuse",
+            code: "disallowed-program-option",
+            reason: `add --forge "${val}" is refused (only "github" is allowed; other forges start external CLIs)`,
+          };
+        }
+        if (cmd === "add" && flag === "--pr") {
+          const isNumericPr = /^\d+$/.test(val);
+          const isGitHubPrUrl =
+            /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/pull\/\d+\/?$/.test(val);
+          if (!isNumericPr && !isGitHubPrUrl) {
+            return {
+              kind: "refuse",
+              code: "disallowed-program-option",
+              reason: `add --pr "${val}" is refused (only numeric PR numbers or github.com PR URLs are allowed)`,
+            };
+          }
+        }
+        if (cmd === "add" && flag === "--branch-template") {
+          if (!/^(?:\{prefix\}|\{\{|[A-Za-z0-9])/.test(val)) {
+            return {
+              kind: "refuse",
+              code: "invalid-name",
+              reason: `option "${flag}" value "${val}" must start with a letter, digit, or template placeholder`,
+            };
+          }
+        }
         if (nameLongSet && nameLongSet.has(flag) && !isSafeName(val)) {
           return {
             kind: "refuse",
@@ -885,13 +910,18 @@ function validateRunCommandAfterSep(afterSep, { nodePath, stubPath } = {}) {
   }
 
   let stubArgs = null;
-  if (afterSep[0] === "{stub}") {
+  if (nodePath && stubPath) {
+    if (afterSep[0] === nodePath && afterSep[1] === stubPath) {
+      stubArgs = afterSep.slice(2);
+    } else if (afterSep[0] === stubPath) {
+      stubArgs = afterSep.slice(1);
+    }
+  } else if (afterSep[0] === "{stub}") {
     stubArgs = afterSep.slice(1);
-  } else if (nodePath && stubPath && afterSep[0] === nodePath && afterSep[1] === stubPath) {
-    stubArgs = afterSep.slice(2);
   } else if (stubPath && afterSep[0] === stubPath) {
     stubArgs = afterSep.slice(1);
-  } else {
+  }
+  if (stubArgs === null) {
     return {
       kind: "refuse",
       code: "disallowed-run-command",
@@ -959,6 +989,13 @@ export function classifyInvocation(argv, opts = {}) {
       programHooks,
     });
     if (parsed.kind === "refuse") return parsed;
+    if (parsed.positionals.length > 0 || parsed.afterSep.length > 0) {
+      return {
+        kind: "refuse",
+        code: "disallowed-option",
+        reason: `config ${sub} does not accept extra arguments`,
+      };
+    }
     return { kind: "both", configPaths: [], pathOptions: [], layoutNames: [] };
   }
 
@@ -990,7 +1027,7 @@ export function classifyInvocation(argv, opts = {}) {
       }
     }
 
-    if (sub === "gc" && !parsed.seenLong.has("--dry-run")) {
+    if (sub === "gc" && (parsed.seenLong.has("--force") || !parsed.seenLong.has("--dry-run"))) {
       return {
         kind: "lane-only",
         reason: "remote gc without --dry-run must never run through workrex",
@@ -1281,15 +1318,25 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
       `${filePath}: ${label} must be a non-empty command invoking the parity test program`,
     );
   }
+  if (/[\r\n\0]/.test(rawCmd)) {
+    throw new ParityRefusalError(
+      "disallowed-project-command",
+      `${filePath}: ${label} command must be a single line with no control characters`,
+    );
+  }
   const trimmed = rawCmd.trim();
-  const prefixes = ["{stub}"];
+  const prefixes = [];
   if (nodePath && stubPath) {
     prefixes.push(`${nodePath} ${stubPath}`);
     prefixes.push(`${shellQuoteIfNeeded(nodePath)} ${shellQuoteIfNeeded(stubPath)}`);
-  }
-  if (stubPath) {
     prefixes.push(stubPath);
     prefixes.push(shellQuoteIfNeeded(stubPath));
+  } else {
+    prefixes.push("{stub}");
+    if (stubPath) {
+      prefixes.push(stubPath);
+      prefixes.push(shellQuoteIfNeeded(stubPath));
+    }
   }
   prefixes.sort((a, b) => b.length - a.length);
 
@@ -1299,7 +1346,7 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
       matchedRest = "";
       break;
     }
-    if (trimmed.startsWith(pref) && /\s/.test(trimmed[pref.length])) {
+    if (trimmed.startsWith(pref) && (trimmed[pref.length] === " " || trimmed[pref.length] === "\t")) {
       matchedRest = trimmed.slice(pref.length).trim();
       break;
     }
@@ -1438,6 +1485,7 @@ function validateHookList(val, { nodePath, stubPath, filePath, keyName }) {
         `${filePath}: "${keyName}[${i}]" must be a string`,
       );
     }
+    if (val[i].trim() === "<global>") continue;
     validateStubCommandString(val[i], {
       nodePath,
       stubPath,
@@ -1624,11 +1672,31 @@ export function validateProjectConfigObject(
     if (!isPlainObject(parsed.status_icons)) {
       throw new ParityRefusalError("invalid-project-config", `${filePath}: status_icons must be an object`);
     }
-    for (const k of Object.keys(parsed.status_icons)) {
+    for (const [k, v] of Object.entries(parsed.status_icons)) {
       if (!STATUS_ICONS_ALLOWED_KEYS.has(k)) {
         throw new ParityRefusalError(
           "disallowed-project-config-key",
           `${filePath}: status_icons.${k} is not allowed`,
+        );
+      }
+      if (v !== undefined && v !== null && typeof v !== "string") {
+        throw new ParityRefusalError(
+          "invalid-project-config",
+          `${filePath}: status_icons.${k} must be a string`,
+        );
+      }
+    }
+  }
+
+  for (const staleKey of ["stale_after", "stale_after_secs"]) {
+    const val = parsed[staleKey];
+    if (val !== undefined && val !== null) {
+      const validNumber = typeof val === "number" && Number.isFinite(val) && val >= 0;
+      const validDuration = typeof val === "string" && /^\d+[smhd]?$/.test(val.trim());
+      if (!validNumber && !validDuration) {
+        throw new ParityRefusalError(
+          "invalid-project-config",
+          `${filePath}: ${staleKey} must be a non-negative number or duration`,
         );
       }
     }

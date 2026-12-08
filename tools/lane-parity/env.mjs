@@ -9,6 +9,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -63,6 +64,8 @@ export const REX_SERVER_ENV_ALLOWLIST = new Set([
   "TERM",
   "LANG",
   "LC_ALL",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_GLOBAL",
 ]);
 
 const OWNED_ENV_DIRS = [
@@ -424,6 +427,15 @@ const RUN_GIT_IDENTITY_HEADER = [
   "\teditor = true",
 ].join("\n") + "\n";
 
+export function buildServerGitConfig({ destPath } = {}) {
+  if (typeof destPath !== "string" || destPath.length === 0) {
+    throw new ParityRefusalError("invalid-git-config", "destPath is required for buildServerGitConfig");
+  }
+  mkdirSync(dirname(destPath), { recursive: true });
+  writeFileSync(destPath, RUN_GIT_IDENTITY_HEADER, "utf8");
+  return RUN_GIT_IDENTITY_HEADER;
+}
+
 export function buildRunGitConfig({ sourceEnv = {}, destPath } = {}) {
   if (typeof destPath !== "string" || destPath.length === 0) {
     throw new ParityRefusalError("invalid-git-config", "destPath is required for buildRunGitConfig");
@@ -577,6 +589,8 @@ export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
     REX_SERVER: rexServer,
     PATH: systemPathDirs.join(PATH_DELIMITER),
     SHELL: shell,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: join(serverDirs.config, "gitconfig"),
   };
 
   for (const key of ["TERM", "LANG", "LC_ALL"]) {
@@ -747,6 +761,33 @@ export function assertLaunchGuard({
     );
   }
 
+  if (env.GIT_CONFIG_NOSYSTEM !== "1") {
+    throw new ParityRefusalError(
+      "invalid-git-config",
+      "GIT_CONFIG_NOSYSTEM must be \"1\" in tool environment",
+    );
+  }
+  const gitGlobalPath = env.GIT_CONFIG_GLOBAL;
+  if (typeof gitGlobalPath !== "string" || !isAbsolute(gitGlobalPath)) {
+    throw new ParityRefusalError(
+      "invalid-git-config",
+      "GIT_CONFIG_GLOBAL must be an absolute file owned by this parity run",
+    );
+  }
+  const canonGitGlobal = canonicalPath(gitGlobalPath);
+  let gitGlobalIsFile = false;
+  try {
+    gitGlobalIsFile = statSync(gitGlobalPath).isFile();
+  } catch {
+    gitGlobalIsFile = false;
+  }
+  if (!gitGlobalIsFile || !isInsideOrEqual(canonGitGlobal, rootCanon)) {
+    throw new ParityRefusalError(
+      "invalid-git-config",
+      `GIT_CONFIG_GLOBAL (${gitGlobalPath}) must be a file owned by this parity run`,
+    );
+  }
+
   for (const key of Object.keys(env ?? {})) {
     if (key.startsWith("WORKREX_")) {
       throw new ParityRefusalError(
@@ -865,6 +906,25 @@ export function assertLaunchGuard({
   }
 
   const repoCanon = canonicalPath(runCtx.repoDir);
+  const resolveRealOptionPath = (startPath) => {
+    let current = startPath;
+    for (let hop = 0; hop < 16; hop += 1) {
+      const parentCanon = canonicalPathNearestAncestor(current);
+      let st;
+      try {
+        st = lstatSync(current);
+      } catch {
+        return parentCanon;
+      }
+      if (!st.isSymbolicLink()) {
+        return canonicalPath(current);
+      }
+      const linkTarget = readlinkSync(current);
+      current = resolve(dirname(current), linkTarget);
+    }
+    throw new ParityRefusalError("unsafe-option-path", `symlink loop resolving "${startPath}"`);
+  };
+
   for (const pathOpt of classification.pathOptions ?? []) {
     const rawVal = pathOpt.value;
     if (typeof rawVal !== "string" || rawVal.trim().length === 0 || rawVal.startsWith("~") || rawVal.includes("\0")) {
@@ -882,26 +942,12 @@ export function assertLaunchGuard({
         `option "${pathOpt.flag}" path "${rawVal}" escapes allowed run directory`,
       );
     }
-    const canonTarget = canonicalPathNearestAncestor(resolvedTarget);
-    if (!isInsideOrEqual(canonTarget, allowedCanon)) {
+    const realTarget = resolveRealOptionPath(resolvedTarget);
+    if (!isInsideOrEqual(realTarget, allowedCanon)) {
       throw new ParityRefusalError(
         "unsafe-option-path",
         `option "${pathOpt.flag}" path "${rawVal}" resolves outside allowed run directory`,
       );
-    }
-    try {
-      const st = lstatSync(resolvedTarget);
-      if (st.isSymbolicLink()) {
-        const realTarget = canonicalPath(resolvedTarget);
-        if (!isInsideOrEqual(realTarget, allowedCanon)) {
-          throw new ParityRefusalError(
-            "unsafe-option-path",
-            `option "${pathOpt.flag}" symlink "${rawVal}" points outside allowed run directory`,
-          );
-        }
-      }
-    } catch (err) {
-      if (err instanceof ParityRefusalError) throw err;
     }
   }
 

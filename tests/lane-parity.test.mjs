@@ -258,6 +258,13 @@ describe("policy classification and case validation", () => {
     expect(classifyInvocation(["add", "-bC", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["open", "-C", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "--patch", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--forge", "gitlab", "--pr", "1"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--forge=gitlab", "--pr", "1"]).kind).toBe("refuse");
+    expect(
+      classifyInvocation(["add", "--pr", "https://gitlab.com/org/repo/-/merge_requests/1"]).kind,
+    ).toBe("refuse");
+    expect(classifyInvocation(["add", "--forge", "github", "--pr", "42"]).kind).toBe("both");
+    expect(classifyInvocation(["merge", "--notification", "{prefix}-a"]).kind).toBe("refuse");
 
     // Program-gated options: refused by default, allowed when programHooks points them at test program
     expect(classifyInvocation(["add", "-A", "{prefix}-a"]).kind).toBe("refuse");
@@ -417,7 +424,8 @@ describe("policy classification and case validation", () => {
       { windows: [{ name: "w", panes: [{ name: "bare" }] }] },
       { layouts: { dev: { panes: [{ command: "zsh" }] } } },
       { post_create: ["echo hi"] },
-      { post_create: ["<global>"] },
+      { post_create: [`${process.execPath} ${STUB_PATH} --print {a,b}`] },
+      { post_create: ["{stub} --marker m.txt"] },
       { pre_remove: ["<cleanup-node-modules>"] },
       { pre_merge: [`${process.execPath} ${STUB_PATH} --print ok; id`] },
       { worktree_dir: "~/wt" },
@@ -440,7 +448,7 @@ describe("policy classification and case validation", () => {
       expect(() => validateProjectConfigObject(badObj, baseOpts)).toThrow(ParityRefusalError);
     }
 
-    // Valid project config object
+    const stubCmd = `${process.execPath} ${STUB_PATH}`;
     const validRes = validateProjectConfigObject(
       {
         agent: "claude",
@@ -448,19 +456,18 @@ describe("policy classification and case validation", () => {
         placement: "local",
         auto_update_check: false,
         files: { copy: ["README.md"], symlink: ["config/app.json"] },
-        panes: [{ command: "<agent>", focus: true }, { command: `{stub} --marker m.txt --text ok` }],
+        panes: [{ command: "<agent>", focus: true }, { command: `${stubCmd} --marker m.txt --text ok` }],
         layouts: { safe: { panes: [{ command: "<agent:codex>" }] } },
-        post_create: [`${process.execPath} ${STUB_PATH} --marker hooks/created.txt`],
-        pre_remove: [],
+        post_create: ["<global>", `${stubCmd} --marker hooks/created.txt`],
+        pre_remove: ["<global>"],
       },
       baseOpts,
     );
     expect(validRes.layouts.has("safe")).toBe(true);
 
-    // Filesystem scanner: valid .workrex.yaml + layout check
     writeFileSync(
       join(repoDir, ".workrex.yaml"),
-      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "{stub} --marker m.txt"\npost_create:\n  - "{stub} --marker hook.txt"\n`,
+      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "${stubCmd} --marker m.txt"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
       "utf8",
     );
     expect(() =>
@@ -735,6 +742,8 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
     expect(env.CLAUDE_CONFIG_DIR).toBe(serverDirs.claude);
     expect(env.TMPDIR).toBe(serverDirs.tmp);
     expect(env.REX_SERVER).toBe("unix:///tmp/rx123456/s.sock");
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(env.GIT_CONFIG_GLOBAL).toBe(join(serverDirs.config, "gitconfig"));
     expect(env.SHELL).toBe("/bin/zsh");
     expect(env.SSH_AUTH_SOCK).toBeUndefined();
     expect(env.GH_CONFIG_DIR).toBeUndefined();
@@ -976,10 +985,10 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       }),
     ).not.toThrow();
 
-    // Path-valued CLI options must stay inside runRoot (and repoDir for --config)
     writeFileSync(join(repoDir, "prompt.md"), "hello\n", "utf8");
     writeFileSync(join(outsideDir, "secret.txt"), "secret\n", "utf8");
     symlinkSync(join(outsideDir, "secret.txt"), join(repoDir, "escape-link.md"));
+    symlinkSync(join(outsideDir, "nonexistent.txt"), join(repoDir, "broken-escape.md"));
     expect(() =>
       assertLaunchGuard({ ...baseCall, argv: ["add", "-P", "prompt.md", "lp-1-a"] }),
     ).not.toThrow();
@@ -996,10 +1005,20 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       ["open", "--prompt-file", "~/secret.md", "lp-1-a"],
       ["add", "-P", "escape-link.md", "lp-1-a"],
       ["send", "--file", "escape-link.md", "lp-1-a"],
+      ["add", "-P", "broken-escape.md", "lp-1-a"],
+      ["send", "-f", "broken-escape.md", "lp-1-a"],
     ]) {
       expect(() => assertLaunchGuard({ ...baseCall, argv: badPathArgv })).toThrow(ParityRefusalError);
     }
     rmSync(join(repoDir, "escape-link.md"));
+    rmSync(join(repoDir, "broken-escape.md"));
+
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, GIT_CONFIG_NOSYSTEM: "0" } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, GIT_CONFIG_GLOBAL: join(outsideDir, "secret.txt") } }),
+    ).toThrow(ParityRefusalError);
 
     rmSync(join(runDirs.config, "workrex", "config.yaml"));
     expect(() => assertLaunchGuard(baseCall)).toThrow(ParityRefusalError);
@@ -2231,6 +2250,11 @@ process.exit(1);
       expect(rec.env.CLAUDE_CONFIG_DIR).toBe(dirs1.claude);
       expect(rec.env.TMPDIR).toBe(dirs1.tmp);
       expect(rec.env.REX_SERVER).toBe(handle1.address);
+      expect(rec.env.GIT_CONFIG_NOSYSTEM).toBe("1");
+      expect(rec.env.GIT_CONFIG_GLOBAL).toBe(join(dirs1.config, "gitconfig"));
+      const srvGitCfg = readFileSync(rec.env.GIT_CONFIG_GLOBAL, "utf8");
+      expect(srvGitCfg).toContain("name = Parity Test");
+      expect(srvGitCfg).not.toContain("credential");
       expect(rec.env.SSH_AUTH_SOCK).toBeUndefined();
       expect(rec.env.GH_TOKEN).toBeUndefined();
       expect(rec.env.REX_SESSION).toBeUndefined();
@@ -2316,6 +2340,11 @@ process.exit(1);
         expect(report.WORKREX).toBe("");
         expect(report.LANE).toBe("");
         expect(report.REX_SERVER).toBe(handle.address);
+        expect(report.GIT_CONFIG_NOSYSTEM).toBe("1");
+        expect(report.GIT_CONFIG_GLOBAL).toBe(handle.env.GIT_CONFIG_GLOBAL);
+        const realSrvGit = readFileSync(handle.env.GIT_CONFIG_GLOBAL, "utf8");
+        expect(realSrvGit).toContain("name = Parity Test");
+        expect(realSrvGit).not.toContain("credential");
       } finally {
         await handle.stop();
         rmSync(sockDir, { recursive: true, force: true });

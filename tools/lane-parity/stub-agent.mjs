@@ -184,7 +184,6 @@ function runMain() {
     try {
       readFileSync(0, "utf8");
     } catch {
-      // ignore unreadable stdin
     }
     process.stdout.write(`${opts.name ?? "auto-branch"}\n`);
     process.exit(opts.exitCode ?? 0);

@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter as PATH_DELIMITER, isAbsolute, join, resolve, sep } from "node:path";
 
-import { buildRexServerEnv, canonicalPathWithParent } from "./env.mjs";
+import { buildRexServerEnv, buildServerGitConfig, canonicalPathWithParent } from "./env.mjs";
 import { ParityRefusalError } from "./policy.mjs";
 
 const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
@@ -214,7 +214,6 @@ export async function stopRexServer(handle, { sigtermTimeoutMs = 5000, sigkillTi
       try {
         process.kill(-pid, "SIGKILL");
       } catch {
-        // ignore if process group already exited
       }
     }
 
@@ -262,6 +261,7 @@ export async function startRexServer({
     mkdirSync(dir, { recursive: true });
   }
   writeFileSync(sock.emptyConfigPath, "", "utf8");
+  buildServerGitConfig({ destPath: join(serverDirs.config, "gitconfig") });
 
   const serverEnv = buildRexServerEnv({
     serverDirs,
@@ -379,7 +379,6 @@ export async function startRexServer({
     try {
       await stopRexServer(handle);
     } catch {
-      // best effort
     }
     if (createdSocketDir) {
       rmSync(sock.socketDir, { recursive: true, force: true });
@@ -646,6 +645,26 @@ export function assertPaneIsolationReport(report, expectedEnv = {}) {
     );
   }
 
+  if (expectedEnv.GIT_CONFIG_GLOBAL && report.GIT_CONFIG_GLOBAL !== undefined) {
+    const actualGit = canonComparePath(report.GIT_CONFIG_GLOBAL);
+    const expectedGit = canonComparePath(expectedEnv.GIT_CONFIG_GLOBAL);
+    if (!actualGit || actualGit !== expectedGit) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `Rex pane login shell received wrong GIT_CONFIG_GLOBAL: expected "${expectedEnv.GIT_CONFIG_GLOBAL}", got "${report.GIT_CONFIG_GLOBAL ?? ""}"`,
+      );
+    }
+  }
+
+  if (expectedEnv.GIT_CONFIG_NOSYSTEM && report.GIT_CONFIG_NOSYSTEM !== undefined) {
+    if (report.GIT_CONFIG_NOSYSTEM !== expectedEnv.GIT_CONFIG_NOSYSTEM) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `Rex pane login shell received wrong GIT_CONFIG_NOSYSTEM: expected "${expectedEnv.GIT_CONFIG_NOSYSTEM}", got "${report.GIT_CONFIG_NOSYSTEM ?? ""}"`,
+      );
+    }
+  }
+
   if (typeof report.WORKREX === "string" && report.WORKREX.trim().length > 0) {
     throw new ParityRefusalError(
       "rex-pane-isolation-failed",
@@ -679,8 +698,8 @@ export async function verifyRexPaneIsolation({
     const pane = rexAdapter.createCasePane(session.sessionId, "probe-0", probeDir);
     const quoteSingle = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
     const cmd = [
-      `printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_STATE_HOME=%s\\nXDG_CACHE_HOME=%s\\nREX_SERVER=%s\\nWORKREX=%s\\nLANE=%s\\n'`,
-      `"$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$REX_SERVER"`,
+      `printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_STATE_HOME=%s\\nXDG_CACHE_HOME=%s\\nREX_SERVER=%s\\nGIT_CONFIG_GLOBAL=%s\\nGIT_CONFIG_NOSYSTEM=%s\\nWORKREX=%s\\nLANE=%s\\n'`,
+      `"$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$REX_SERVER" "$GIT_CONFIG_GLOBAL" "$GIT_CONFIG_NOSYSTEM"`,
       `"$(command -v workrex 2>/dev/null || true)"`,
       `"$(command -v lane 2>/dev/null || true)"`,
       `> ${quoteSingle(tmpFile)} && mv ${quoteSingle(tmpFile)} ${quoteSingle(outFile)}`,

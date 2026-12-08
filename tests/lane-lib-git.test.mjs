@@ -1520,12 +1520,24 @@ describe("lanes.mjs", () => {
     expect(await isMerged(io, repo, { branch: "topic", into: "main" })).toBe(false);
   });
 
-  test("cloneIfMissing refuses an existing clone from another forge when owner/name matches", async () => {
+  test("cloneIfMissing accepts GitHub HTTPS, SCP, SSH alias, ssh.github.com:443, and www.github.com origins, and refuses different owner/name", async () => {
     const tmp = await makeTempDir();
     const io = defaultContext({ cwd: tmp }).local;
     const target = await initRepo(io, join(tmp, "demo-repo"));
-    await git(io, target, ["remote", "add", "origin", "https://gitlab.example.com/example-org/demo-repo.git"]);
+    await git(io, target, ["remote", "add", "origin", "https://github.com/example-org/demo-repo.git"]);
 
+    for (const originUrl of [
+      "https://github.com/example-org/demo-repo.git",
+      "git@github.com:example-org/demo-repo.git",
+      "git@github-work:example-org/demo-repo.git",
+      "ssh://git@ssh.github.com:443/example-org/demo-repo.git",
+      "https://www.github.com/example-org/demo-repo.git",
+    ]) {
+      await git(io, target, ["remote", "set-url", "origin", originUrl]);
+      await cloneIfMissing(io, { path: target, project: "example-org/demo-repo" });
+    }
+
+    await git(io, target, ["remote", "set-url", "origin", "https://github.com/other-org/demo-repo.git"]);
     await expectLaneError(
       () => cloneIfMissing(io, { path: target, project: "example-org/demo-repo" }),
       "error",
@@ -1725,5 +1737,240 @@ describe("lanes.mjs", () => {
     } finally {
       await chmod(pointersDirPath, 0o700);
     }
+  }, 15000);
+
+  test("ensurePushed rejects unpushed local branch or tag even when its commit is on origin/main", async () => {
+    const io = defaultContext().local;
+    const { localRepo } = await setupBareAndTwoClones(io);
+
+    await git(io, localRepo, ["branch", "unpushed-at-main", "main"]);
+    await expectLaneError(
+      () => ensurePushed(io, localRepo, "unpushed-at-main"),
+      "error",
+      /Ref 'unpushed-at-main' is not pushed to origin; push 'unpushed-at-main' first/,
+    );
+
+    await git(io, localRepo, ["tag", "v-local-only", "main"]);
+    await expectLaneError(
+      () => ensurePushed(io, localRepo, "v-local-only"),
+      "error",
+      /Ref 'v-local-only' is not pushed to origin; push 'v-local-only' first/,
+    );
+
+    const headSha = await git(io, localRepo, ["rev-parse", "main"]);
+    await ensurePushed(io, localRepo, headSha);
+  });
+
+  test("lookup misses return notFound when an unrelated host is offline, and current-project offline branch blocks cross-project fallback", async () => {
+    const tmp = await makeTempDir();
+    const stateDir = join(tmp, "state");
+    const driver = createTestDriver();
+    const localIo = defaultContext({ cwd: tmp }).local;
+    const onlineIo = ioFromTestDriver(driver, "online-host");
+    const offlineIo = ioFromTestDriver(driver, "offline-host");
+
+    const repoA = await initRepo(localIo, join(tmp, "proj-a"));
+    await git(localIo, repoA, ["remote", "add", "origin", "https://github.com/example-org/proj-a.git"]);
+
+    const remoteA = await initRepo(offlineIo, join(tmp, "remote-proj-a"));
+    const wtOffline = join(tmp, "remote-proj-a__worktrees", "off-lane");
+    await worktreeAdd(offlineIo, remoteA, { path: wtOffline, branch: "shared-branch", base: "main" });
+    const offlineLane = makeLane({
+      handle: "off-lane",
+      project: "example-org/proj-a",
+      host: "offline-host",
+      worktree: normalizeGitPath(realpathSync(wtOffline)),
+      branch: "shared-branch",
+    });
+    await writeLane(offlineIo, offlineLane);
+
+    const remoteB = await initRepo(onlineIo, join(tmp, "remote-proj-b"));
+    const wtOnlineB = join(tmp, "remote-proj-b__worktrees", "other-lane");
+    await worktreeAdd(onlineIo, remoteB, { path: wtOnlineB, branch: "shared-branch", base: "main" });
+    const onlineLaneB = makeLane({
+      handle: "other-lane",
+      project: "example-org/proj-b",
+      host: "online-host",
+      worktree: normalizeGitPath(realpathSync(wtOnlineB)),
+      branch: "shared-branch",
+    });
+    await writeLane(onlineIo, onlineLaneB);
+
+    const ctxInA = defaultContext({
+      cwd: repoA,
+      dirs: { config: join(tmp, "cfg"), state: stateDir },
+      ioFor: async (host) => (host === "local" ? localIo : ioFromTestDriver(driver, host)),
+    });
+    await writePointer(ctxInA, offlineLane);
+    await writePointer(ctxInA, onlineLaneB);
+
+    driver.setUnreachable("offline-host", true);
+
+    await expectLaneError(() => findLane(ctxInA, "does-not-exist"), "notFound");
+    await expectLaneError(() => findTarget(ctxInA, "does-not-exist"), "notFound");
+    await expectLaneError(() => findLane(ctxInA, "other-proj:missing"), "notFound");
+    await expectLaneError(() => findLane(ctxInA, "proj-a:missing"), "notFound");
+
+    await expectLaneError(() => findLane(ctxInA, "shared-branch"), "error", /offline-host/);
+    await expectLaneError(() => findLane(ctxInA, "proj-a:shared-branch"), "error", /offline-host/);
+    await expectLaneError(() => findLane(ctxInA, "off-lane"), "error", /offline-host/);
+
+    expect((await findLane(ctxInA, "other-lane")).project).toBe("example-org/proj-b");
+  }, 15000);
+
+  test("directory-name:handle works for remote lanes with distinct controller checkout name and across sibling local checkouts of the same owner/name", async () => {
+    const tmp = await makeTempDir();
+    const stateDir = join(tmp, "state");
+    const driver = createTestDriver();
+    const localIo = defaultContext({ cwd: tmp }).local;
+    const remoteIo = ioFromTestDriver(driver, "linux-host");
+
+    const firstCheckout = await initRepo(localIo, join(tmp, "b-first"));
+    await git(localIo, firstCheckout, ["remote", "add", "origin", "https://github.com/example-org/b-repo.git"]);
+    const wtOne = join(tmp, "b-first__worktrees", "one");
+    await worktreeAdd(localIo, firstCheckout, { path: wtOne, branch: "one", base: "main" });
+    const laneOne = makeLane({
+      handle: "one",
+      project: "example-org/b-repo",
+      host: "local",
+      worktree: normalizeGitPath(realpathSync(wtOne)),
+      branch: "one",
+    });
+    await writeLane(localIo, laneOne);
+
+    const secondCheckout = await initRepo(localIo, join(tmp, "b-second"));
+    await git(localIo, secondCheckout, ["remote", "add", "origin", "https://github.com/example-org/b-repo.git"]);
+    const wtTwo = join(tmp, "b-second__worktrees", "two");
+    await worktreeAdd(localIo, secondCheckout, { path: wtTwo, branch: "two", base: "main" });
+    const laneTwo = makeLane({
+      handle: "two",
+      project: "example-org/b-repo",
+      host: "local",
+      worktree: normalizeGitPath(realpathSync(wtTwo)),
+      branch: "two",
+    });
+    await writeLane(localIo, laneTwo);
+
+    const hostClone = await initRepo(remoteIo, join(tmp, "b-repo"));
+    const wtRem = join(tmp, "b-repo__worktrees", "rem-one");
+    await worktreeAdd(remoteIo, hostClone, { path: wtRem, branch: "rem-one", base: "main" });
+    const laneRem = makeLane({
+      handle: "rem-one",
+      project: "example-org/b-repo",
+      host: "linux-host",
+      worktree: normalizeGitPath(realpathSync(wtRem)),
+      branch: "rem-one",
+    });
+    await writeLane(remoteIo, laneRem);
+
+    const ioFor = async (host) => (host === "local" ? localIo : ioFromTestDriver(driver, host));
+    const ctxFirst = defaultContext({ cwd: firstCheckout, dirs: { config: join(tmp, "cfg"), state: stateDir }, ioFor });
+    const ctxSecond = defaultContext({ cwd: secondCheckout, dirs: { config: join(tmp, "cfg"), state: stateDir }, ioFor });
+    const ctxOutside = defaultContext({ cwd: tmp, dirs: { config: join(tmp, "cfg"), state: stateDir }, ioFor });
+
+    await writePointer(ctxFirst, laneOne);
+    await writePointer(ctxSecond, laneTwo);
+    await writePointer(ctxFirst, laneRem);
+
+    expect((await findLane(ctxFirst, "b-first:rem-one")).handle).toBe("rem-one");
+    expect((await findLane(ctxOutside, "b-first:rem-one")).handle).toBe("rem-one");
+    expect((await findLane(ctxOutside, "b-repo:rem-one")).handle).toBe("rem-one");
+
+    expect((await findLane(ctxFirst, "b-second:two")).handle).toBe("two");
+    expect((await findLane(ctxOutside, "b-second:two")).handle).toBe("two");
+    expect((await findLane(ctxSecond, "b-first:one")).handle).toBe("one");
+    await expectLaneError(() => findLane(ctxFirst, "b-first:two"), "notFound");
+  }, 15000);
+
+  test("bringHome rollback preserves newer origin commits via lease, assertFree skips reachable driver pointers, and resolvePointer drops file-replaced worktree pointers", async () => {
+    const tmp = await makeTempDir();
+    const stateDir = join(tmp, "state");
+    const local = defaultContext({ cwd: tmp }).local;
+    const { bare, localRepo, hostRepo, root } = await setupBareAndTwoClones(local);
+    const driver = createTestDriver();
+    const hostIo = ioFromTestDriver(driver, "linux-host");
+
+    const hostWt = join(root, "host-lease");
+    await worktreeAdd(hostIo, hostRepo, { path: hostWt, branch: "lease-br", base: "main" });
+    await commitFile(hostIo, hostWt, "a.txt", "a\n", "host commit");
+
+    const otherClone = join(root, "other-clone");
+    await git(local, root, ["clone", bare, otherClone]);
+    await git(local, otherClone, ["config", "user.email", "test@example.com"]);
+    await git(local, otherClone, ["config", "user.name", "Test User"]);
+
+    let raced = false;
+    const racingLocal = {
+      ...local,
+      async exec(argv, execOpts) {
+        if (!raced && argv.includes("fetch") && argv.some((a) => a.includes("refs/heads/lease-br"))) {
+          raced = true;
+          await git(local, otherClone, ["fetch", "origin", "lease-br:lease-br"]);
+          await git(local, otherClone, ["checkout", "lease-br"]);
+          await commitFile(local, otherClone, "teammate.txt", "teammate\n", "teammate race commit");
+          await git(local, otherClone, ["push", "origin", "lease-br"]);
+        }
+        return local.exec(argv, execOpts);
+      },
+    };
+    await expectLaneError(
+      () => bringHome(hostIo, racingLocal, { hostWorktree: hostWt, localRepo, branch: "lease-br" }),
+      "error",
+      /does not match host HEAD/,
+    );
+    const teammateSha = await git(local, otherClone, ["rev-parse", "refs/heads/lease-br"]);
+    const bareSha = await git(local, bare, ["rev-parse", "refs/heads/lease-br"]);
+    expect(bareSha).toBe(teammateSha);
+
+    const driverRex = createTestDriver({ id: "rex" });
+    const driverTuios = createTestDriver({ id: "tuios" });
+    const rexIo = ioFromTestDriver(driverRex, "linux-host");
+    const tuiosIo = ioFromTestDriver(driverTuios, "linux-host");
+    const mixedRepo = await initRepo(tuiosIo, join(tmp, "mixed-repo"));
+    const wtTuios = join(tmp, "mixed-repo__worktrees", "pulled-tuios");
+    await worktreeAdd(tuiosIo, mixedRepo, { path: wtTuios, branch: "pulled-br", base: "main" });
+    const pulledTuiosLane = makeLane({
+      handle: "pulled-tuios",
+      project: "example-org/mixed",
+      host: "linux-host",
+      mux: "tuios",
+      worktree: normalizeGitPath(realpathSync(wtTuios)),
+      branch: "pulled-br",
+      homecoming: { stage: "pulled", head: "abc", local: "/tmp/x", createdBranch: false, createdOnOrigin: false },
+    });
+    await writeLane(tuiosIo, pulledTuiosLane);
+
+    const offlineRexLane = makeLane({
+      handle: "off-rex",
+      project: "example-org/mixed",
+      host: "linux-host",
+      mux: "rex",
+      worktree: join(tmp, "rex-wt"),
+      branch: "off-rex-br",
+    });
+
+    const replacedFile = join(tmp, "replaced-wt");
+    await writeFile(replacedFile, "not a directory\n", "utf8");
+    const fileReplacedLane = makeLane({
+      handle: "file-gone",
+      project: "example-org/mixed",
+      host: "linux-host",
+      mux: "tuios",
+      worktree: normalizeGitPath(realpathSync(replacedFile)),
+      branch: "file-gone-br",
+    });
+
+    const mixedCtx = defaultContext({
+      cwd: tmp,
+      dirs: { config: join(tmp, "cfg"), state: stateDir },
+      ioFor: async (host, mux) => (host === "local" ? local : mux === "tuios" ? tuiosIo : rexIo),
+    });
+    await writePointer(mixedCtx, pulledTuiosLane);
+    await writePointer(mixedCtx, offlineRexLane);
+    await writePointer(mixedCtx, fileReplacedLane);
+    driverRex.setUnreachable("linux-host", true);
+
+    await assertFree(mixedCtx, { project: "example-org/mixed", handle: "pulled-tuios", branch: "pulled-br" });
+    expect((await listPointers(mixedCtx)).some((p) => p.handle === "file-gone")).toBe(false);
   }, 15000);
 });

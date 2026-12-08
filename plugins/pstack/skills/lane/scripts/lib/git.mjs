@@ -880,31 +880,6 @@ export function parseRemoteProject(url) {
 }
 
 /**
- * @param {string} url
- * @returns {string | null}
- */
-function parseRemoteHost(url) {
-  if (typeof url !== "string") return null;
-  const trimmed = url.trim();
-  if (!trimmed || trimmed.startsWith("file://")) return null;
-  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
-    try {
-      return new URL(trimmed).hostname.toLowerCase() || null;
-    } catch {
-      return null;
-    }
-  }
-  if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
-    return null;
-  }
-  const scp = /^(?:[^@/\s]+@)?([A-Za-z0-9._-]+):(.+)$/.exec(trimmed);
-  if (!scp) return null;
-  const host = scp[1];
-  if (host.length === 1 && !trimmed.includes("@")) return null;
-  return host.toLowerCase();
-}
-
-/**
  * @param {string} originUrl
  * @param {string} owner
  * @param {string} repoName
@@ -1136,43 +1111,48 @@ export async function ensurePushed(io, repo, ref) {
   }
 
   if (queryKind === "any" && localSha) {
-    const containing = await runGit(
-      io,
-      repo,
-      ["for-each-ref", "--format=%(refname)", `--contains=${localSha}`, "refs/remotes/origin"],
-      { readOnly: true },
-    );
-    if (containing.code === 0) {
-      const originRefs = containing.stdout
-        .replaceAll("\r\n", "\n")
-        .split("\n")
-        .map((s) => s.trim())
-        .filter((s) => s.startsWith("refs/remotes/origin/") && s !== "refs/remotes/origin/HEAD");
-      for (const trackingRef of originRefs) {
-        const branchNameOnOrigin = trackingRef.slice("refs/remotes/origin/".length);
-        const checkLs = await runGit(
-          io,
-          repo,
-          ["ls-remote", "--heads", "origin", `refs/heads/${branchNameOnOrigin}`],
-          { readOnly: true },
-        );
-        if (checkLs.code !== 0) continue;
-        const firstLine = checkLs.stdout.replaceAll("\r\n", "\n").split("\n").find((l) => l.trim().length > 0);
-        if (!firstLine) continue;
-        const [headSha, fullRef] = firstLine.split("\t");
-        if (
-          headSha &&
-          fullRef === `refs/heads/${branchNameOnOrigin}` &&
-          (await isAncestorOfOriginRef(io, repo, localSha, headSha.trim(), fullRef))
-        ) {
-          return;
+    const isLocalNamedRef =
+      (await localBranchExists(io, repo, ref)) ||
+      (await branchExists(io, repo, `refs/tags/${ref}`));
+    if (!isLocalNamedRef) {
+      const containing = await runGit(
+        io,
+        repo,
+        ["for-each-ref", "--format=%(refname)", `--contains=${localSha}`, "refs/remotes/origin"],
+        { readOnly: true },
+      );
+      if (containing.code === 0) {
+        const originRefs = containing.stdout
+          .replaceAll("\r\n", "\n")
+          .split("\n")
+          .map((s) => s.trim())
+          .filter((s) => s.startsWith("refs/remotes/origin/") && s !== "refs/remotes/origin/HEAD");
+        for (const trackingRef of originRefs) {
+          const branchNameOnOrigin = trackingRef.slice("refs/remotes/origin/".length);
+          const checkLs = await runGit(
+            io,
+            repo,
+            ["ls-remote", "--heads", "origin", `refs/heads/${branchNameOnOrigin}`],
+            { readOnly: true },
+          );
+          if (checkLs.code !== 0) continue;
+          const firstLine = checkLs.stdout.replaceAll("\r\n", "\n").split("\n").find((l) => l.trim().length > 0);
+          if (!firstLine) continue;
+          const [headSha, fullRef] = firstLine.split("\t");
+          if (
+            headSha &&
+            fullRef === `refs/heads/${branchNameOnOrigin}` &&
+            (await isAncestorOfOriginRef(io, repo, localSha, headSha.trim(), fullRef))
+          ) {
+            return;
+          }
         }
       }
+      throw new LaneError(
+        "error",
+        `Commit '${ref}' is not pushed to origin; push a branch containing '${ref}' first`,
+      );
     }
-    throw new LaneError(
-      "error",
-      `Commit '${ref}' is not pushed to origin; push a branch containing '${ref}' first`,
-    );
   }
 
   throw new LaneError("error", `Ref '${ref}' is not pushed to origin; push '${ref}' first`);
@@ -1227,9 +1207,7 @@ export async function cloneIfMissing(io, opts) {
 
     const actualOrigin = await remoteUrl(io, targetPath, "origin");
     const parsedActual = actualOrigin ? parseRemoteProject(actualOrigin) : null;
-    const actualHost = actualOrigin ? parseRemoteHost(actualOrigin) : null;
     const parsedExpectedUrl = url ? parseRemoteProject(url) : null;
-    const expectedHost = url ? parseRemoteHost(url) : "github.com";
 
     let matches = false;
     if (url && actualOrigin) {
@@ -1238,15 +1216,12 @@ export async function cloneIfMissing(io, opts) {
       } else if (
         parsedActual &&
         parsedExpectedUrl &&
-        actualHost &&
-        expectedHost &&
-        actualHost === expectedHost &&
         `${parsedActual.owner}/${parsedActual.name}`.toLowerCase() ===
           `${parsedExpectedUrl.owner}/${parsedExpectedUrl.name}`.toLowerCase()
       ) {
         matches = true;
       }
-    } else if (!url && parsedActual && actualHost === "github.com") {
+    } else if (parsedActual) {
       matches = `${parsedActual.owner}/${parsedActual.name}`.toLowerCase() === project.toLowerCase();
     }
 
@@ -1503,8 +1478,15 @@ export async function bringHome(hostIo, local, opts) {
       );
     }
 
+    const freshLocalTipRes = await runGit(
+      local,
+      localRepo,
+      ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+      { readOnly: true },
+    );
+    const currentLocalTip = freshLocalTipRes.code === 0 ? freshLocalTipRes.stdout.trim() : null;
     const currentCheckedOut = await isBranchCheckedOutLocally(local, localRepo, branch);
-    if (localTip === null) {
+    if (currentLocalTip === null) {
       if (mode === "hydrate" && currentCheckedOut) {
         throwCheckedOutBranch(branch, mode, handle, host);
       }
@@ -1520,7 +1502,7 @@ export async function bringHome(hostIo, local, opts) {
       return { created, head, createdLocal: true };
     }
 
-    if (localTip === head) {
+    if (currentLocalTip === head) {
       if (mode === "hydrate" && currentCheckedOut) {
         throwCheckedOutBranch(branch, mode, handle, host);
       }
@@ -1530,7 +1512,7 @@ export async function bringHome(hostIo, local, opts) {
     const ancRes = await runGit(
       local,
       localRepo,
-      ["merge-base", "--is-ancestor", localTip, head],
+      ["merge-base", "--is-ancestor", currentLocalTip, head],
       { readOnly: true },
     );
     if (ancRes.code === 1) {
@@ -1539,7 +1521,7 @@ export async function bringHome(hostIo, local, opts) {
     if (ancRes.code !== 0) {
       throw new LaneError(
         "error",
-        gitDetail(`git merge-base --is-ancestor '${localTip}' '${head}'`, ancRes),
+        gitDetail(`git merge-base --is-ancestor '${currentLocalTip}' '${head}'`, ancRes),
       );
     }
 
@@ -1551,7 +1533,7 @@ export async function bringHome(hostIo, local, opts) {
       "update-ref",
       `refs/heads/${branch}`,
       head,
-      localTip,
+      currentLocalTip,
     ]);
     if (updateRes.code !== 0) {
       throw new LaneError("error", gitDetail(`git update-ref refs/heads/${branch}`, updateRes));
@@ -1559,7 +1541,12 @@ export async function bringHome(hostIo, local, opts) {
     return { created, head, createdLocal: false };
   } catch (err) {
     if (pushedNew) {
-      await dropRemoteBranch(hostIo, hostWorktree, branch).catch(() => {});
+      await runGit(hostIo, hostWorktree, [
+        "push",
+        "origin",
+        `--force-with-lease=refs/heads/${branch}:${head}`,
+        `:refs/heads/${branch}`,
+      ]).catch(() => {});
     }
     throw err;
   } finally {

@@ -23,6 +23,8 @@ fi
 if ! [[ "$max_mins" =~ ^[0-9]+$ ]] || ! [[ "$interval" =~ ^[0-9]+$ ]]; then
   usage
 fi
+max_mins=$((10#$max_mins))
+interval=$((10#$interval))
 
 snap() {
   local host handle
@@ -31,8 +33,10 @@ snap() {
 h="$1"
 for f in "$HOME"/lanes/*.status; do
   if [ -f "$f" ]; then
-    printf '%s:%s\n' "$h" "$(basename "$f")"
-    cat "$f"
+    b=$(basename "$f")
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s:%s %s\n' "$h" "$b" "$line"
+    done < "$f"
   fi
 done
 EOF
@@ -42,8 +46,13 @@ EOF
   (
     cd "$proj_dir" 2>/dev/null || exit 0
     lane status 2>/dev/null | awk -v p="$prefix" '
-      $1 != "NAME" && $1 != "WORKTREE" && $1 != "No" && index($1, p) == 1 && $2 == "waiting" {
-        print $1, $2
+      {
+        h = $1
+        sub(/@.*/, "", h)
+        status = ($2 ~ /^\(/ ? $3 : $2)
+        if ($1 != "NAME" && $1 != "WORKTREE" && $1 != "No" && index(h, p) == 1 && status == "waiting") {
+          print $1, status
+        }
       }
     '
   )
@@ -58,26 +67,29 @@ EOF
       fi
     done < <(
       lane status 2>/dev/null | awk -v p="$prefix" '
-        $1 != "NAME" && $1 != "WORKTREE" && $1 != "No" && index($1, p) == 1 {
-          sub(/@.*/, "", $1)
-          print $1
+        {
+          h = $1
+          sub(/@.*/, "", h)
+          if ($1 != "NAME" && $1 != "WORKTREE" && $1 != "No" && index(h, p) == 1) {
+            print h
+          }
         }
       '
     )
   )
 }
 
-mkdir -p "$state_dir"
+mkdir -p "$state_dir" || exit 1
 prev_snap=""
 if [ -f "$state_dir/poll-prev" ]; then
-  prev_snap=$(cat "$state_dir/poll-prev")
+  prev_snap=$(cat "$state_dir/poll-prev") || exit 1
 fi
 
 end_ts=$(( $(date +%s) + max_mins * 60 ))
 while [ "$(date +%s)" -lt "$end_ts" ]; do
   cur_snap=$(snap "$@")
   if [ "$cur_snap" != "$prev_snap" ]; then
-    printf '%s\n' "$cur_snap" > "$state_dir/poll-prev"
+    printf '%s\n' "$cur_snap" > "$state_dir/poll-prev" || exit 1
     printf 'CHANGED at %s\n' "$(date '+%H:%M')"
     diff <(printf '%s\n' "$prev_snap") <(printf '%s\n' "$cur_snap") | grep '^[<>]' || true
     exit 0

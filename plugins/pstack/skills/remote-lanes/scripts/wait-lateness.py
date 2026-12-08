@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import math
 import statistics
 import threading
 import time
@@ -34,8 +35,8 @@ def main():
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be at least 1")
-    if args.delay <= 0:
-        parser.error("--delay must be positive")
+    if not math.isfinite(args.delay) or args.delay <= 0:
+        parser.error("--delay must be a finite positive number")
 
     sleep_ms = measure(lambda: time.sleep(args.delay), args.samples, args.delay)
     event = threading.Event()

@@ -12,12 +12,20 @@ const DEFAULT_PARITY_DIR = join(REPO_ROOT, "docs/lanes/parity");
 const UNLISTED_CARRIED_COMMANDS = ["shell"];
 const VALID_NOT_CARRIED_REASONS = new Set(["not rebuilt", "covered by pstack"]);
 const USAGE = "usage: node tools/lane-inventory.mjs [--strict] [--help-dir <dir>] [--parity-dir <dir>]";
+const HELP_TEXT = [
+  USAGE,
+  "",
+  "Compares committed Workrex --help captures against docs/lanes/parity/*.md.",
+  "Built-in help subcommands are excluded, and -h and --help flags are optional in ## Flags tables.",
+].join("\n");
 
 const SECTION_HEADING_RE = /^([A-Za-z][A-Za-z0-9 _-]*):$/;
+const USAGE_LINE_RE = /^Usage:\s+(\S+)(.*)$/;
 const OPT_VALUE_PART = String.raw`(?:(?:\s*\[?=|\s+\[?)<[^>]+>(?:\.\.\.)?\]?)*`;
 const OPT_SHORT_AND_LONG_RE = new RegExp(`^  (-[A-Za-z0-9]), (--[a-z0-9][a-z0-9-]*)${OPT_VALUE_PART}(?:$| {2,}|\t)`);
 const OPT_LONG_ONLY_RE = new RegExp(`^      (--[a-z0-9][a-z0-9-]*)${OPT_VALUE_PART}(?:$| {2,}|\t)`);
 const OPT_SHORT_ONLY_RE = new RegExp(`^  (-[A-Za-z0-9])${OPT_VALUE_PART}(?:$| {2,}|\t)`);
+const UNRECOGNIZED_OPT_RE = /^ {1,8}-/;
 const COMMAND_LINE_RE = /^  ([a-z][a-z0-9-]*)(?: {2,}|\t|$)/;
 const PARITY_FLAG_KEY_RE = /^(?:[a-z][a-z0-9-]*\s+)?--[a-z0-9][a-z0-9-]*$/;
 const SHORT_FLAG_RE = /^-[A-Za-z0-9]$/;
@@ -32,12 +40,140 @@ function isHelpFlag(long) {
   return long === "--help" || long === "--version" || long === "-h" || long === "-V";
 }
 
+function findMatchingBackticks(text, startIdx, tickCount) {
+  let i = startIdx;
+  while (i < text.length) {
+    if (text[i] === "\n" && (text[i + 1] === "\n" || (text[i + 1] === "\r" && text[i + 2] === "\n"))) {
+      return -1;
+    }
+    if (text[i] === "`") {
+      let run = 0;
+      while (i + run < text.length && text[i + run] === "`") {
+        run += 1;
+      }
+      if (run === tickCount) {
+        return i + run;
+      }
+      i += run;
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+
+export function stripHtmlComments(markdown) {
+  let out = "";
+  let i = 0;
+  let atLineStart = true;
+  let fenceChar = null;
+  let fenceLen = 0;
+  let inComment = false;
+
+  while (i < markdown.length) {
+    if (inComment) {
+      if (markdown.startsWith("-->", i)) {
+        inComment = false;
+        i += 3;
+      } else {
+        const ch = markdown[i];
+        if (ch === "\n" || ch === "\r") {
+          out += ch;
+          atLineStart = true;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (atLineStart) {
+      let lineEnd = markdown.indexOf("\n", i);
+      if (lineEnd === -1) lineEnd = markdown.length;
+      const line = markdown.slice(i, lineEnd).replace(/\r$/, "");
+      const sliceEnd = lineEnd < markdown.length ? lineEnd + 1 : lineEnd;
+
+      if (fenceChar) {
+        const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+          fenceChar = null;
+          fenceLen = 0;
+        }
+        out += markdown.slice(i, sliceEnd);
+        i = sliceEnd;
+        atLineStart = true;
+        continue;
+      }
+
+      const openMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+      if (openMatch && (openMatch[1][0] === "~" || !openMatch[2].includes("`"))) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        out += markdown.slice(i, sliceEnd);
+        i = sliceEnd;
+        atLineStart = true;
+        continue;
+      }
+    }
+
+    if (markdown.startsWith("<!--", i)) {
+      inComment = true;
+      atLineStart = false;
+      i += 4;
+      continue;
+    }
+
+    if (markdown[i] === "`") {
+      let run = 0;
+      while (i + run < markdown.length && markdown[i + run] === "`") {
+        run += 1;
+      }
+      const closeEnd = findMatchingBackticks(markdown, i + run, run);
+      if (closeEnd !== -1) {
+        const span = markdown.slice(i, closeEnd);
+        out += span;
+        atLineStart = span.endsWith("\n");
+        i = closeEnd;
+        continue;
+      }
+      out += markdown.slice(i, i + run);
+      atLineStart = false;
+      i += run;
+      continue;
+    }
+
+    const ch = markdown[i];
+    out += ch;
+    atLineStart = ch === "\n";
+    i += 1;
+  }
+
+  return out;
+}
+
 export function parseHelpCapture(text) {
+  let usage = null;
   const commands = [];
   const flags = [];
+  const unparsedOptions = [];
   let section = null;
 
   for (const line of splitLines(text)) {
+    const usageMatch = line.match(USAGE_LINE_RE);
+    if (usageMatch) {
+      if (!usage) {
+        const bin = usageMatch[1];
+        const command = [];
+        for (const token of usageMatch[2].trim().split(/\s+/).filter(Boolean)) {
+          if (token.startsWith("[") || token.startsWith("<") || token.startsWith("-")) break;
+          if (!COMMAND_NAME_RE.test(token)) break;
+          command.push(token);
+        }
+        usage = { bin, command };
+      }
+      section = null;
+      continue;
+    }
+
     const headingMatch = line.match(SECTION_HEADING_RE);
     if (headingMatch) {
       section = headingMatch[1] === "Usage" ? null : headingMatch[1];
@@ -68,6 +204,9 @@ export function parseHelpCapture(text) {
         flags.push({ long: short, short, isHelp: isHelpFlag(short) });
         continue;
       }
+      if (UNRECOGNIZED_OPT_RE.test(line)) {
+        unparsedOptions.push(line.trim());
+      }
     } else if (section && section !== "Arguments") {
       const cmdMatch = line.match(COMMAND_LINE_RE);
       if (cmdMatch && cmdMatch[1] !== "help") {
@@ -76,7 +215,29 @@ export function parseHelpCapture(text) {
     }
   }
 
-  return { commands, flags };
+  return { usage, commands, flags, unparsedOptions };
+}
+
+function validateCapture(fileName, parsed, expectedTokens, errors) {
+  const expectedLabel = expectedTokens.length === 0 ? "top-level command" : expectedTokens.join(" ");
+  if (!parsed.usage) {
+    errors.push(`capture "${fileName}" is missing a Usage line`);
+  } else if (!parsed.usage.bin.startsWith("workrex")) {
+    errors.push(`capture "${fileName}" Usage line does not start with workrex (found "${parsed.usage.bin}")`);
+  } else {
+    const foundTokens = parsed.usage.command;
+    const matches =
+      foundTokens.length === expectedTokens.length &&
+      foundTokens.every((token, idx) => token === expectedTokens[idx]);
+    if (!matches) {
+      const foundLabel = foundTokens.length === 0 ? "top-level command" : foundTokens.join(" ");
+      errors.push(`capture "${fileName}" Usage line does not match "${expectedLabel}" (found "${foundLabel}")`);
+    }
+  }
+
+  for (const optionLine of parsed.unparsedOptions) {
+    errors.push(`unrecognized option line in "${fileName}": ${optionLine}`);
+  }
 }
 
 export function loadCaptureInventory(helpDir, { notCarried = null } = {}) {
@@ -107,6 +268,7 @@ export function loadCaptureInventory(helpDir, { notCarried = null } = {}) {
   }
 
   const rootParsed = parseHelpCapture(readFileSync(rootFile, "utf8"));
+  validateCapture("workrex.txt", rootParsed, [], errors);
   const topLevelCommands = [...new Set(rootParsed.commands)];
   const allCommands = [...new Set([...topLevelCommands, ...UNLISTED_CARRIED_COMMANDS])].sort();
   const expectedFiles = new Set(["workrex.txt"]);
@@ -128,6 +290,7 @@ export function loadCaptureInventory(helpDir, { notCarried = null } = {}) {
     }
 
     const parsed = parseHelpCapture(readFileSync(cmdFilePath, "utf8"));
+    validateCapture(cmdFileName, parsed, [cmd], errors);
     const flags = parsed.flags.map((flag) => ({
       key: flag.long,
       long: flag.long,
@@ -155,6 +318,7 @@ export function loadCaptureInventory(helpDir, { notCarried = null } = {}) {
       }
       if (allowSubcommand) {
         const subParsed = parseHelpCapture(readFileSync(subFilePath, "utf8"));
+        validateCapture(subFileName, subParsed, [cmd, sub], errors);
         for (const flag of subParsed.flags) {
           flags.push({
             key: `${sub} ${flag.long}`,
@@ -233,35 +397,48 @@ function stripCode(cell) {
   return trimmed;
 }
 
-function extractFirstTable(lines) {
+function extractAllTables(lines) {
+  const tables = [];
   let fence = null;
   for (let i = 0; i < lines.length - 1; i += 1) {
     const line = lines[i];
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      fence = fence && fence[0] === fenceMatch[1][0] && fenceMatch[1].length >= fence.length ? null : fenceMatch[1];
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fence[0] &&
+        fenceMatch[1].length >= fence.length &&
+        fenceMatch[2].trim() === ""
+      ) {
+        fence = null;
+      }
       continue;
     }
-    if (fence) continue;
+    if (fenceMatch && (fenceMatch[1][0] === "~" || !fenceMatch[2].includes("`"))) {
+      fence = fenceMatch[1];
+      continue;
+    }
 
     const header = splitTableRow(line);
     const separator = splitTableRow(lines[i + 1]);
     if (!header || !isSeparatorRow(separator)) continue;
 
     const rows = [];
-    for (let j = i + 2; j < lines.length; j += 1) {
+    let j = i + 2;
+    for (; j < lines.length; j += 1) {
       if (lines[j].trim() === "") break;
       const cells = splitTableRow(lines[j]);
       if (!cells) break;
       rows.push(cells);
     }
-    return { header, rows };
+    tables.push({ header, rows });
+    i = j - 1;
   }
-  return null;
+  return tables;
 }
 
 export function parseNotCarried(markdown) {
-  const table = extractFirstTable(splitLines(markdown));
+  const table = extractAllTables(splitLines(stripHtmlComments(markdown)))[0] ?? null;
   if (!table) {
     return { entries: [], errors: ["not-carried.md: missing command table"] };
   }
@@ -302,19 +479,29 @@ export function parseNotCarried(markdown) {
 }
 
 export function parseParityFlags(markdown) {
-  const lines = splitLines(markdown);
+  const lines = splitLines(stripHtmlComments(markdown));
   let start = -1;
   let end = lines.length;
   let fence = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      fence = fence && fence[0] === fenceMatch[1][0] && fenceMatch[1].length >= fence.length ? null : fenceMatch[1];
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fence[0] &&
+        fenceMatch[1].length >= fence.length &&
+        fenceMatch[2].trim() === ""
+      ) {
+        fence = null;
+      }
       continue;
     }
-    if (fence) continue;
+    if (fenceMatch && (fenceMatch[1][0] === "~" || !fenceMatch[2].includes("`"))) {
+      fence = fenceMatch[1];
+      continue;
+    }
 
     if (start === -1) {
       if (/^##\s+(?:1\.\s+)?Flags\s*$/i.test(line)) {
@@ -327,54 +514,84 @@ export function parseParityFlags(markdown) {
   }
 
   if (start === -1) {
-    return { found: false, hasShortColumn: false, rows: [], duplicates: [], invalid: [] };
+    return {
+      found: false,
+      tableCount: 0,
+      hasShortColumn: false,
+      missingShortColumns: 0,
+      rows: [],
+      duplicates: [],
+      invalid: [],
+    };
   }
 
   const sectionLines = lines.slice(start, end);
-  const table = extractFirstTable(sectionLines);
-  if (!table) {
-    return { found: true, hasShortColumn: false, rows: [], duplicates: [], invalid: [] };
+  const tables = extractAllTables(sectionLines);
+  if (tables.length === 0) {
+    return {
+      found: true,
+      tableCount: 0,
+      hasShortColumn: false,
+      missingShortColumns: 0,
+      rows: [],
+      duplicates: [],
+      invalid: [],
+    };
   }
-
-  const headers = table.header.map((h) => stripCode(h).toLowerCase());
-  const longIdx = headers.findIndex((h) => /\b(long|flag)\b/.test(h));
-  const shortIdx = headers.findIndex((h) => /\bshort\b/.test(h));
-  const keyCol = longIdx === -1 ? 0 : longIdx;
-  const hasShortColumn = shortIdx !== -1;
 
   const rows = [];
   const duplicates = [];
   const invalid = [];
   const seen = new Set();
+  let missingShortColumns = 0;
 
-  for (const cells of table.rows) {
-    const rawKey = stripCode(cells[keyCol] ?? "").replace(/\s+/g, " ");
-    if (!rawKey || !PARITY_FLAG_KEY_RE.test(rawKey)) {
-      invalid.push(rawKey || "<empty>");
-      continue;
+  for (const table of tables) {
+    const headers = table.header.map((h) => stripCode(h).toLowerCase());
+    const longIdx = headers.findIndex((h) => /\b(long|flag)\b/.test(h));
+    const shortIdx = headers.findIndex((h) => /\bshort\b/.test(h));
+    const keyCol = longIdx === -1 ? 0 : longIdx;
+    const tableHasShort = shortIdx !== -1;
+    if (!tableHasShort) {
+      missingShortColumns += 1;
     }
-    if (seen.has(rawKey)) {
-      duplicates.push(rawKey);
-      continue;
-    }
-    seen.add(rawKey);
 
-    let short = null;
-    if (hasShortColumn) {
-      const rawShort = stripCode(cells[shortIdx] ?? "");
-      if (rawShort && !EMPTY_SHORT_RE.test(rawShort)) {
-        if (!SHORT_FLAG_RE.test(rawShort)) {
-          invalid.push(`${rawKey} short "${rawShort}"`);
-          continue;
-        }
-        short = rawShort;
+    for (const cells of table.rows) {
+      const rawKey = stripCode(cells[keyCol] ?? "").replace(/\s+/g, " ");
+      if (!rawKey || !PARITY_FLAG_KEY_RE.test(rawKey)) {
+        invalid.push(rawKey || "<empty>");
+        continue;
       }
-    }
+      if (seen.has(rawKey)) {
+        duplicates.push(rawKey);
+        continue;
+      }
+      seen.add(rawKey);
 
-    rows.push({ key: rawKey, short });
+      let short = null;
+      if (tableHasShort) {
+        const rawShort = stripCode(cells[shortIdx] ?? "");
+        if (rawShort && !EMPTY_SHORT_RE.test(rawShort)) {
+          if (!SHORT_FLAG_RE.test(rawShort)) {
+            invalid.push(`${rawKey} short "${rawShort}"`);
+            continue;
+          }
+          short = rawShort;
+        }
+      }
+
+      rows.push({ key: rawKey, short });
+    }
   }
 
-  return { found: true, hasShortColumn, rows, duplicates, invalid };
+  return {
+    found: true,
+    tableCount: tables.length,
+    hasShortColumn: missingShortColumns === 0,
+    missingShortColumns,
+    rows,
+    duplicates,
+    invalid,
+  };
 }
 
 export function checkInventory({
@@ -436,6 +653,20 @@ export function checkInventory({
     const cmdErrors = [];
     if (!parsed.found) {
       cmdErrors.push("missing ## Flags section");
+    }
+    if (parsed.missingShortColumns > 0) {
+      const capturedShorts = [
+        ...new Set(
+          [...allowedFlags.values()]
+            .filter((flag) => flag.short && (!flag.isHelp || parityRows.has(flag.key)))
+            .map((flag) => flag.short),
+        ),
+      ].sort();
+      if (capturedShorts.length > 0) {
+        cmdErrors.push(`missing Short name column (cannot verify ${capturedShorts.join(", ")})`);
+      } else {
+        cmdErrors.push("missing Short name column");
+      }
     }
     for (const dup of parsed.duplicates) {
       cmdErrors.push(`duplicate flag "${dup}"`);
@@ -557,7 +788,7 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   if (parsed.help) {
-    console.log(USAGE);
+    console.log(HELP_TEXT);
     return 0;
   }
 

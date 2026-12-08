@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   cpSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -22,6 +23,7 @@ import {
   parseHelpCapture,
   parseNotCarried,
   parseParityFlags,
+  stripHtmlComments,
 } from "../tools/lane-inventory.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -219,6 +221,15 @@ function runCli(args, toolPath = TOOL_PATH) {
   return result;
 }
 
+function expectedRepoReport(parityDir) {
+  const carried = Object.keys(EXPECTED_CARRIED_FLAGS).sort();
+  const lines = carried.map((cmd) =>
+    existsSync(join(parityDir, `${cmd}.md`)) ? `${cmd}: covered` : `${cmd}: missing`,
+  );
+  const allCovered = carried.every((cmd) => existsSync(join(parityDir, `${cmd}.md`)));
+  return { lines: lines.join("\n"), strictStatus: allCovered ? 0 : 1 };
+}
+
 describe("committed help captures and repository state", () => {
   test("contains all 41 expected capture files with LF line endings and no private paths", () => {
     const files = readdirSync(REAL_HELP_DIR).sort();
@@ -233,7 +244,7 @@ describe("committed help captures and repository state", () => {
     expect(files).toEqual(expectedFiles);
     expect(files).toHaveLength(41);
 
-    const privatePathPattern = /(\/Users\/|\/home\/|[A-Za-z]:\\|\b\d{1,3}(?:\.\d{1,3}){3}\b|\.local\b)/;
+    const privatePathPattern = /(\/Users\/|\/home\/|~\/|[A-Za-z]:\\|\b\d{1,3}(?:\.\d{1,3}){3}\b|\.local\b)/;
     for (const file of files) {
       const text = readFileSync(join(REAL_HELP_DIR, file), "utf8");
       expect(text.length, `${file} should be non-empty`).toBeGreaterThan(0);
@@ -258,21 +269,55 @@ describe("committed help captures and repository state", () => {
     expect(inventory.commands.get("remote")?.subcommands).toEqual(EXPECTED_REMOTE_SUBS);
   });
 
-  test("CLI against the committed repository exits 0 by default and 1 with --strict", () => {
-    const expectedLines = Object.keys(EXPECTED_CARRIED_FLAGS)
-      .sort()
-      .map((cmd) => `${cmd}: missing`)
-      .join("\n");
+  test("CLI against the committed repository exits 0 by default and matches disk state with --strict", () => {
+    const expected = expectedRepoReport(REAL_PARITY_DIR);
 
     const relaxed = runCli([]);
     expect(relaxed.status).toBe(0);
     expect(relaxed.stderr).toBe("");
-    expect(relaxed.stdout.trim()).toBe(expectedLines);
+    expect(relaxed.stdout.trim()).toBe(expected.lines);
 
     const strict = runCli(["--strict"]);
-    expect(strict.status).toBe(1);
+    expect(strict.status).toBe(expected.strictStatus);
     expect(strict.stderr).toBe("");
-    expect(strict.stdout.trim()).toBe(expectedLines);
+    expect(strict.stdout.trim()).toBe(expected.lines);
+  });
+
+  test("landing a real parity file like rebase.md switches it to covered without breaking repo assertions", () => {
+    const copiedParityDir = makeTempDir("lane-parity-repo-copy-");
+    cpSync(REAL_PARITY_DIR, copiedParityDir, { recursive: true });
+    writeFileSync(join(copiedParityDir, "rebase.md"), renderParityDoc("rebase", [["--help", "-h"]]));
+
+    const copiedExpected = expectedRepoReport(copiedParityDir);
+    const copiedRelaxed = runCli(["--parity-dir", copiedParityDir]);
+    expect(copiedRelaxed.status).toBe(0);
+    expect(copiedRelaxed.stderr).toBe("");
+    expect(copiedRelaxed.stdout.trim()).toBe(copiedExpected.lines);
+    expect(copiedRelaxed.stdout).toContain("rebase: covered");
+
+    const copiedStrict = runCli(["--strict", "--parity-dir", copiedParityDir]);
+    expect(copiedStrict.status).toBe(copiedExpected.strictStatus);
+    expect(copiedStrict.stderr).toBe("");
+    expect(copiedStrict.stdout.trim()).toBe(copiedExpected.lines);
+
+    const isolatedDir = makeTempParityDir();
+    writeFileSync(join(isolatedDir, "rebase.md"), renderParityDoc("rebase", [["--help", "-h"]]));
+    const isolatedExpected = expectedRepoReport(isolatedDir);
+    expect(isolatedExpected.strictStatus).toBe(1);
+
+    const isolatedRelaxed = runCli(["--parity-dir", isolatedDir]);
+    expect(isolatedRelaxed.status).toBe(0);
+    expect(isolatedRelaxed.stderr).toBe("");
+    expect(isolatedRelaxed.stdout.trim()).toBe(isolatedExpected.lines);
+    expect(isolatedRelaxed.stdout).toContain("rebase: covered");
+    for (const cmd of Object.keys(EXPECTED_CARRIED_FLAGS).filter((name) => name !== "rebase")) {
+      expect(isolatedRelaxed.stdout).toContain(`${cmd}: missing`);
+    }
+
+    const isolatedStrict = runCli(["--strict", "--parity-dir", isolatedDir]);
+    expect(isolatedStrict.status).toBe(1);
+    expect(isolatedStrict.stderr).toBe("");
+    expect(isolatedStrict.stdout.trim()).toBe(isolatedExpected.lines);
   });
 });
 
@@ -430,16 +475,21 @@ describe("fixture parity file verification", () => {
     expect(report.errors).toEqual([]);
   });
 
-  test("missing ## Flags section fails, empty Flags table passes for flagless commands, and tables without Short name work", () => {
+  test("missing ## Flags section fails, flagless tables pass, and omitting Short name column fails", () => {
     const parityDir = makeTempParityDir();
     writeFileSync(join(parityDir, "init.md"), "# init\n\n## Exit codes\n\n0 on success.\n");
     writeFileSync(
       join(parityDir, "path.md"),
       "# path\n\n## 1. Flags\n\n| Long name | Short name |\n|---|---|\n\n## 2. Exit codes\n\n0.\n",
     );
+    writeFileSync(join(parityDir, "close.md"), renderParityDoc("close", []));
     writeFileSync(
       join(parityDir, "remove.md"),
       renderParityDoc("remove", EXPECTED_CARRIED_FLAGS.remove, { includeShortColumn: false }),
+    );
+    writeFileSync(
+      join(parityDir, "shell.md"),
+      renderParityDoc("shell", EXPECTED_CARRIED_FLAGS.shell, { includeShortColumn: false }),
     );
 
     const report = checkInventory({ helpDir: REAL_HELP_DIR, parityDir, strict: false });
@@ -451,7 +501,113 @@ describe("fixture parity file verification", () => {
       errors: ["missing ## Flags section"],
     });
     expect(byCmd.get("path")).toEqual({ command: "path", status: "covered" });
-    expect(byCmd.get("remove")).toEqual({ command: "remove", status: "covered" });
+    expect(byCmd.get("close")).toEqual({ command: "close", status: "covered" });
+    expect(byCmd.get("remove")).toMatchObject({
+      status: "failed",
+      errors: ["missing Short name column (cannot verify -f, -k)"],
+    });
+    expect(byCmd.get("shell")).toMatchObject({
+      status: "failed",
+      errors: ["missing Short name column"],
+    });
+
+    const cli = runCli(["--help-dir", REAL_HELP_DIR, "--parity-dir", parityDir]);
+    expect(cli.status).toBe(1);
+    expect(cli.stdout).toContain("remove: error missing Short name column (cannot verify -f, -k)");
+    expect(cli.stdout).toContain("shell: error missing Short name column");
+  });
+
+  test("second table under ## Flags is checked and extra flags in it fail", () => {
+    const parityDir = makeTempParityDir();
+    writeFileSync(
+      join(parityDir, "remove.md"),
+      [
+        "# remove",
+        "",
+        "## Flags",
+        "",
+        "| Long name | Short name | Value | Default | Effect | Verdict |",
+        "|---|---|---|---|---|---|",
+        "| `--gone` | - | - | - | test | carry |",
+        "| `--all` | - | - | - | test | carry |",
+        "| `--force` | `-f` | - | - | test | carry |",
+        "| `--keep-branch` | `-k` | - | - | test | carry |",
+        "",
+        "### Extra options",
+        "",
+        "| Long name | Short name | Value | Default | Effect | Verdict |",
+        "|---|---|---|---|---|---|",
+        "| `--ghost` | `-g` | - | - | test | carry |",
+        "",
+        "## Exit codes",
+        "",
+        "0 on success.",
+      ].join("\n"),
+    );
+
+    const cli = runCli(["--help-dir", REAL_HELP_DIR, "--parity-dir", parityDir]);
+    expect(cli.status).toBe(1);
+    expect(cli.stdout).toContain("remove: extra --ghost");
+  });
+
+  test("HTML-commented tables before real tables are ignored while real extra flags still fail", () => {
+    const parityDir = makeTempParityDir();
+    writeFileSync(
+      join(parityDir, "remove.md"),
+      [
+        "# remove",
+        "",
+        "## Flags",
+        "",
+        "<!--",
+        "| Long name | Short name |",
+        "|---|---|",
+        "| `--ghost` | `-g` |",
+        "-->",
+        "",
+        "| Long name | Short name | Value | Default | Effect | Verdict |",
+        "|---|---|---|---|---|---|",
+        "| `--gone` | - | - | - | test | carry |",
+        "| `--all` | - | - | - | test | carry |",
+        "| `--force` | `-f` | - | - | test | carry |",
+        "| `--keep-branch` | `-k` | - | - | test | carry |",
+      ].join("\n"),
+    );
+
+    const cleanReport = checkInventory({ helpDir: REAL_HELP_DIR, parityDir, strict: false });
+    expect(cleanReport.ok).toBe(true);
+    expect(cleanReport.results.find((row) => row.command === "remove")).toEqual({
+      command: "remove",
+      status: "covered",
+    });
+
+    writeFileSync(
+      join(parityDir, "remove.md"),
+      [
+        "# remove",
+        "",
+        "## Flags",
+        "",
+        "<!--",
+        "| Long name | Short name |",
+        "|---|---|",
+        "| `--ignored` | `-i` |",
+        "-->",
+        "",
+        "| Long name | Short name | Value | Default | Effect | Verdict |",
+        "|---|---|---|---|---|---|",
+        "| `--gone` | - | - | - | test | carry |",
+        "| `--all` | - | - | - | test | carry |",
+        "| `--force` | `-f` | - | - | test | carry |",
+        "| `--keep-branch` | `-k` | - | - | test | carry |",
+        "| `--ghost` | `-g` | - | - | test | carry |",
+      ].join("\n"),
+    );
+
+    const dirtyCli = runCli(["--help-dir", REAL_HELP_DIR, "--parity-dir", parityDir]);
+    expect(dirtyCli.status).toBe(1);
+    expect(dirtyCli.stdout).toContain("remove: extra --ghost");
+    expect(dirtyCli.stdout).not.toContain("--ignored");
   });
 });
 
@@ -480,6 +636,68 @@ describe("structural integrity and CLI handling", () => {
     const report = checkInventory({ helpDir, parityDir });
     expect(report.ok).toBe(false);
     expect(report.errors.some((err) => err.includes("bogus.txt"))).toBe(true);
+  });
+
+  test("mismatched or missing Usage line in a capture file fails", () => {
+    const parityDir = makeTempParityDir();
+
+    const swappedHelpDir = makeTempHelpDir();
+    copyFileSync(join(swappedHelpDir, "remote-doctor.txt"), join(swappedHelpDir, "remote-pull.txt"));
+    const swappedReport = checkInventory({ helpDir: swappedHelpDir, parityDir });
+    expect(swappedReport.ok).toBe(false);
+    expect(
+      swappedReport.errors.some(
+        (err) => err.includes("remote-pull.txt") && err.includes("remote pull") && err.includes("remote doctor"),
+      ),
+    ).toBe(true);
+
+    const missingUsageDir = makeTempHelpDir();
+    writeFileSync(join(missingUsageDir, "shell.txt"), "Open shell\n\nOptions:\n  -h, --help  Print help\n");
+    const missingUsageReport = checkInventory({ helpDir: missingUsageDir, parityDir });
+    expect(missingUsageReport.ok).toBe(false);
+    expect(missingUsageReport.errors.some((err) => err.includes("shell.txt") && err.includes("Usage"))).toBe(true);
+
+    const wrongBinDir = makeTempHelpDir();
+    writeFileSync(join(wrongBinDir, "shell.txt"), "Usage: othercli shell [OPTIONS]\n");
+    const wrongBinReport = checkInventory({ helpDir: wrongBinDir, parityDir });
+    expect(wrongBinReport.ok).toBe(false);
+    expect(wrongBinReport.errors.some((err) => err.includes("shell.txt") && err.includes("othercli"))).toBe(true);
+  });
+
+  test("unrecognized option line in Options section fails parsing and inventory check", () => {
+    const parsed = parseHelpCapture(
+      [
+        "Demo command",
+        "",
+        "Usage: workrex demo [OPTIONS]",
+        "",
+        "Options:",
+        "    --bad_flag  Snake case option",
+        "  --two-space   Misindented long option",
+        "      --good    Valid option",
+        "          --wrapped-mention  Wrapped description line",
+        "  -h, --help    Print help",
+      ].join("\n"),
+    );
+    expect(parsed.unparsedOptions).toEqual([
+      "--bad_flag  Snake case option",
+      "--two-space   Misindented long option",
+    ]);
+    expect(parsed.flags).toEqual([
+      { long: "--good", short: null, isHelp: false },
+      { long: "--help", short: "-h", isHelp: true },
+    ]);
+
+    const parityDir = makeTempParityDir();
+    const helpDir = makeTempHelpDir();
+    const shellText = readFileSync(join(helpDir, "shell.txt"), "utf8");
+    writeFileSync(join(helpDir, "shell.txt"), `${shellText.trimEnd()}\n    --bad_flag  Unexpected option\n`);
+
+    const report = checkInventory({ helpDir, parityDir });
+    expect(report.ok).toBe(false);
+    expect(
+      report.errors.some((err) => err.includes("shell.txt") && err.includes("--bad_flag  Unexpected option")),
+    ).toBe(true);
   });
 
   test("removing a command from not-carried.md makes it a carried command", () => {
@@ -552,6 +770,8 @@ describe("structural integrity and CLI handling", () => {
         "  -h, --help         Print help",
       ].join("\n"),
     );
+    expect(parsed.usage).toEqual({ bin: "workrex", command: ["demo"] });
+    expect(parsed.unparsedOptions).toEqual([]);
     expect(parsed.flags).toEqual([
       { long: "--alpha", short: null, isHelp: false },
       { long: "--beta", short: null, isHelp: false },
@@ -559,6 +779,39 @@ describe("structural integrity and CLI handling", () => {
       { long: "--quiet", short: "-q", isHelp: false },
       { long: "--help", short: "-h", isHelp: true },
     ]);
+
+    const stripped = stripHtmlComments(
+      [
+        "keep <!-- drop --> text",
+        "<!-- multi",
+        "line -->",
+        "inline `<!-- kept -->` code",
+        "```md",
+        "<!-- fenced kept -->",
+        "```",
+      ].join("\n"),
+    );
+    expect(stripped).toContain("keep  text");
+    expect(stripped).not.toContain("drop");
+    expect(stripped).not.toContain("multi");
+    expect(stripped).toContain("`<!-- kept -->`");
+    expect(stripped).toContain("<!-- fenced kept -->");
+
+    const notCarriedWithComment = parseNotCarried(
+      [
+        "<!--",
+        "| Command | Reason |",
+        "|---|---|",
+        "| `bogus` | dropped |",
+        "-->",
+        "",
+        "| Command | Reason |",
+        "|---|---|",
+        "| `docs` | covered by pstack |",
+      ].join("\n"),
+    );
+    expect(notCarriedWithComment.errors).toEqual([]);
+    expect(notCarriedWithComment.entries).toEqual([{ command: "docs", reason: "covered by pstack" }]);
 
     const flagsResult = parseParityFlags(
       [
@@ -579,7 +832,14 @@ describe("structural integrity and CLI handling", () => {
     expect(flagsResult.invalid).toEqual(["not-a-flag"]);
   });
 
-  test("CLI rejects unknown flags with exit code 2 and works through a symlinked repo path", () => {
+  test("CLI prints help, rejects unknown flags with exit code 2, and works through a symlinked repo path", () => {
+    const help = runCli(["--help"]);
+    expect(help.status).toBe(0);
+    expect(help.stderr).toBe("");
+    expect(help.stdout).toContain("usage: node tools/lane-inventory.mjs");
+    expect(help.stdout).toContain("--help");
+    expect(help.stdout).toContain("help subcommands");
+
     const bad = runCli(["--bogus"]);
     expect(bad.status).toBe(2);
     expect(bad.stdout).toBe("");
@@ -593,11 +853,24 @@ describe("structural integrity and CLI handling", () => {
     const linkedRepo = join(linkHost, "repo");
     symlinkSync(REPO_ROOT, linkedRepo);
 
+    const repoExpected = expectedRepoReport(REAL_PARITY_DIR);
     const linkedRun = runCli([], join(linkedRepo, "tools/lane-inventory.mjs"));
     expect(linkedRun.status).toBe(0);
     expect(linkedRun.stderr).toBe("");
-    expect(linkedRun.stdout).toContain("add: missing");
-    expect(linkedRun.stdout).toContain("remote: missing");
-    expect(linkedRun.stdout).toContain("shell: missing");
+    expect(linkedRun.stdout.trim()).toBe(repoExpected.lines);
+    for (const cmd of ["add", "remote", "shell"]) {
+      const expectedStatus = existsSync(join(REAL_PARITY_DIR, `${cmd}.md`)) ? "covered" : "missing";
+      expect(linkedRun.stdout).toContain(`${cmd}: ${expectedStatus}`);
+    }
+
+    const fixtureParityDir = makeTempParityDir();
+    writeFileSync(join(fixtureParityDir, "rebase.md"), renderParityDoc("rebase", [["--help", "-h"]]));
+    const linkedFixtureRun = runCli(
+      ["--parity-dir", fixtureParityDir],
+      join(linkedRepo, "tools/lane-inventory.mjs"),
+    );
+    expect(linkedFixtureRun.status).toBe(0);
+    expect(linkedFixtureRun.stderr).toBe("");
+    expect(linkedFixtureRun.stdout.trim()).toBe(expectedRepoReport(fixtureParityDir).lines);
   });
 });

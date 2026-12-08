@@ -2,7 +2,7 @@
 
 This reference lists every command from `workrex --help` in `v0.1.284-rex.2` that `lane` does not carry. See [the lane tool plan](../plan.md#commands) for the full command list and the carried commands.
 
-`tools/lane-inventory.mjs` checks this table against `tests/fixtures/lane-parity/help/workrex.txt`. Every top-level command in `workrex.txt` other than `help` appears either here or as a carried command with its own file under `docs/lanes/parity/`.
+`tools/lane-inventory.mjs` checks this table against `tests/fixtures/lane-parity/help/workrex.txt`. Every top-level command in `workrex.txt` other than `help` appears either here or as a carried command with its own file under `docs/lanes/parity/`. The built-in `help` subcommand from clap has no capture at the top level, under `config`, or under `remote`. The built-in `-h` and `--help` flags are optional in `## Flags` tables.
 
 | Command | Reason | Notes |
 |---|---|---|

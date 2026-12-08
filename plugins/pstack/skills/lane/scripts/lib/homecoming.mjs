@@ -919,21 +919,17 @@ export async function comeHome(context, lane, opts) {
 
   if (plan.action === "alreadyLanded") {
     const existing = /** @type {HomecomingRecord} */ (lane.homecoming);
+    let mainRoot = preResolvedMainRoot ?? null;
     if (existing.createdOnOrigin) {
-      const mainRoot = preResolvedMainRoot ?? (await mainWorktreeRoot(context.local, context.cwd));
+      mainRoot = mainRoot ?? (await mainWorktreeRoot(context.local, context.cwd));
       await dropOriginAndClearFlag(context.local, mainRoot, lane, existing, () =>
         context.ioFor(lane.host, lane.mux),
       );
-      if (isNonEmptyString(existing.head)) {
-        try {
-          const staleReceipt = await receiptPathFor(context.local, mainRoot, lane, existing.head);
-          await deleteReceipt(context.local, staleReceipt);
-        } catch {}
-      }
-    } else if (isNonEmptyString(existing.head)) {
+    }
+    if (isNonEmptyString(existing.head)) {
       try {
-        const mainRoot = preResolvedMainRoot ?? (await mainWorktreeRoot(context.local, context.cwd));
-        const staleReceipt = await receiptPathFor(context.local, mainRoot, lane, existing.head);
+        const root = mainRoot ?? (await mainWorktreeRoot(context.local, context.cwd));
+        const staleReceipt = await receiptPathFor(context.local, root, lane, existing.head);
         await deleteReceipt(context.local, staleReceipt);
       } catch {}
     }

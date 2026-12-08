@@ -22,4 +22,6 @@ pstack's setup writes a small launcher onto `PATH` once per machine. The launche
 - The command a person types and the skills that call it are always the same version.
 - The tool cannot be pinned or rolled back apart from pstack.
 - A broken pstack update breaks the hand-typed command too.
+- The tool's files exist only in this port, so they have no entry in `tools/forks.json`. The interview that led to this record said they would be declared there. The sync check fails on an entry for a path that is not a fork, so they are not.
+- Node ships no YAML parser and the plugin has no install step, so the tool carries one vendored parser.
 - Every machine needs Node. A compiled binary would start about 25 ms sooner, which is not worth a build for three operating systems.

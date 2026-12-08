@@ -10,7 +10,7 @@ A Rex-only lane tool would have been the fastest way to retire Workrex. It would
 
 ## Decision
 
-The lane tool defines a lane without naming a multiplexer. Each multiplexer gets a driver that implements one contract. Rex, tuios, and herdr drivers all ship before Workrex retires. tmux stays local-only and refuses a lane on another host with a message.
+The lane tool defines a lane without naming a multiplexer. Each multiplexer gets a driver that implements one contract. Rex, tuios, and herdr drivers all ship before Workrex retires. tmux gets a driver too, for lanes on the local machine only. It refuses a lane on another host with a message.
 
 A lane opens in the multiplexer its coordinator sits in. `--mux` overrides that. If that multiplexer has no server on the target host, the command refuses and lists the ones that do.
 

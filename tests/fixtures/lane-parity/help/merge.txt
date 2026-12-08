@@ -1,0 +1,18 @@
+Merge a branch, then clean up the worktree and Rex window
+
+Usage: workrex-0.1.284-rex.2 merge [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Worktree name or branch (defaults to current directory)
+
+Options:
+      --into <INTO>         The target branch to merge into (defaults to main_branch from config)
+      --ignore-uncommitted  Ignore uncommitted and staged changes
+      --rebase              Rebase the branch onto the main branch before merging (fast-forward)
+      --squash              Squash all commits from the branch into a single commit on the main branch
+  -k, --keep                Keep the worktree, window, and branch after merging (skip cleanup)
+      --cleanup             Clean up the worktree, window, and branch after merging
+  -n, --no-verify           Skip running pre-merge hooks
+      --no-hooks            Skip running all hooks (pre-merge and pre-remove)
+      --notification        Show a system notification on successful merge
+  -h, --help                Print help

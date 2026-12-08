@@ -1,0 +1,10 @@
+Capture terminal output from a running agent
+
+Usage: workrex-0.1.284-rex.2 capture [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Worktree name (supports cross-project with project:handle syntax), or an agent's pane ID
+
+Options:
+  -n, --lines <LINES>  Number of lines to capture [default: 200]
+  -h, --help           Print help

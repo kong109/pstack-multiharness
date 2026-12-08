@@ -1,0 +1,9 @@
+Generate shell completions
+
+Usage: workrex-0.1.284-rex.2 completions <SHELL>
+
+Arguments:
+  <SHELL>  The shell to generate completions for [possible values: bash, elvish, fish, powershell, zsh]
+
+Options:
+  -h, --help  Print help

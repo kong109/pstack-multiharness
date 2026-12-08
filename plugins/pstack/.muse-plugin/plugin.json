@@ -156,6 +156,11 @@
         "enabledDefault": true
       },
       {
+        "id": "lane",
+        "path": "skills/lane/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "maintain-formal-verification-skill",
         "path": "skills/maintain-formal-verification-skill/SKILL.md",
         "enabledDefault": true
@@ -363,6 +368,11 @@
       {
         "id": "swarm",
         "path": "skills/swarm/SKILL.md",
+        "enabledDefault": true
+      },
+      {
+        "id": "tackle",
+        "path": "skills/tackle/SKILL.md",
         "enabledDefault": true
       },
       {

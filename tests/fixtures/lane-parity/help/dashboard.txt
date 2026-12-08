@@ -1,0 +1,10 @@
+Show a TUI dashboard of all active workrex agents across all sessions
+
+Usage: workrex-0.1.284-rex.2 dashboard [OPTIONS]
+
+Options:
+  -P, --preview-size <PREVIEW_SIZE>  Preview pane size as percentage (10-90). Larger = more preview, less table
+  -d, --diff                         Open diff view directly for the current worktree
+  -s, --session                      Filter to only show agents in the current session
+  -t, --tab <TAB>                    Open directly on the specified tab [possible values: agents, worktrees]
+  -h, --help                         Print help

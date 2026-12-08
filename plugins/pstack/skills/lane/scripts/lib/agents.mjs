@@ -376,6 +376,13 @@ export function extractExecutableStem(program) {
  * @param {string} command
  * @returns {{
  *   prefixArgv: string[],
+ *   envBin: string | null,
+ *   envFlags: string[],
+ *   envIgnores: boolean,
+ *   envUnsets: Set<string>,
+ *   sawDoubleDash: boolean,
+ *   leadingEnv: Array<[string, string]>,
+ *   postEnvAssignments: Array<[string, string]>,
  *   program: string,
  *   args: string[],
  *   inlineEnv: Array<[string, string]>,
@@ -402,40 +409,54 @@ export function parseAgentCommand(command) {
     throw new LaneError("error", `agent command has no executable: ${command}`);
   }
 
+  /** @type {string | null} */
+  let envBin = null;
   /** @type {string[]} */
-  const prefixArgv = [];
+  const envFlags = [];
+  let envIgnores = false;
+  /** @type {Set<string>} */
+  const envUnsets = new Set();
+  let sawDoubleDash = false;
   /** @type {Array<[string, string]>} */
-  const inlineEnv = [...leadingEnv];
+  const postEnvAssignments = [];
 
-  if (extractExecutableStem(tokens[i]).toLowerCase() === "env") {
-    const envBin = tokens[i];
+  if (extractExecutableStem(tokens[i]) === "env") {
+    envBin = tokens[i];
     i++;
-    /** @type {string[]} */
-    const envFlags = [];
-    /** @type {Array<[string, string]>} */
-    const envAssignments = [];
-    let sawDoubleDash = false;
+    let inFlags = true;
 
     while (i < tokens.length) {
       const tok = tokens[i];
 
-      if (tok === "--") {
+      if (inFlags && tok === "--") {
         sawDoubleDash = true;
+        inFlags = false;
         i++;
-        break;
+        continue;
       }
 
-      if (envAssignments.length === 0 && tok.startsWith("-")) {
+      if (inFlags && postEnvAssignments.length === 0 && tok.startsWith("-")) {
         if (tok === "-") {
           envFlags.push(tok);
+          envIgnores = true;
           i++;
           continue;
         }
         if (tok.startsWith("--")) {
+          if (tok === "--ignore-environment") {
+            envIgnores = true;
+          }
           const eq = tok.indexOf("=");
+          if (eq !== -1 && tok.startsWith("--unset=")) {
+            const unsetKey = tok.slice("--unset=".length);
+            if (unsetKey) envUnsets.add(unsetKey);
+          }
           if (eq === -1 && ENV_VALUE_LONG_FLAGS.has(tok)) {
             if (i + 1 >= tokens.length) {
               throw new LaneError("error", `env flag ${tok} requires a value: ${command}`);
+            }
+            if (tok === "--unset") {
+              envUnsets.add(tokens[i + 1]);
             }
             envFlags.push(tok, tokens[i + 1]);
             i += 2;
@@ -448,10 +469,18 @@ export function parseAgentCommand(command) {
 
         envFlags.push(tok);
         let needsNextArg = false;
+        let nextArgIsUnset = false;
         for (let k = 1; k < tok.length; k++) {
-          if (ENV_VALUE_SHORT_FLAGS.has(tok[k])) {
+          const flagCh = tok[k];
+          if (flagCh === "i") {
+            envIgnores = true;
+          }
+          if (ENV_VALUE_SHORT_FLAGS.has(flagCh)) {
             if (k === tok.length - 1) {
               needsNextArg = true;
+              nextArgIsUnset = flagCh === "u";
+            } else if (flagCh === "u") {
+              envUnsets.add(tok.slice(k + 1));
             }
             break;
           }
@@ -461,6 +490,9 @@ export function parseAgentCommand(command) {
           if (i >= tokens.length) {
             throw new LaneError("error", `env flag ${tok} requires a value: ${command}`);
           }
+          if (nextArgIsUnset) {
+            envUnsets.add(tokens[i]);
+          }
           envFlags.push(tokens[i]);
           i++;
         }
@@ -469,7 +501,7 @@ export function parseAgentCommand(command) {
 
       const pair = parseEnvAssignment(tok);
       if (pair) {
-        envAssignments.push(pair);
+        postEnvAssignments.push(pair);
         i++;
         continue;
       }
@@ -480,22 +512,32 @@ export function parseAgentCommand(command) {
     if (i >= tokens.length) {
       throw new LaneError("error", `agent command has no executable after env: ${command}`);
     }
+  }
 
-    if (envFlags.length > 0) {
-      prefixArgv.push(envBin, ...envFlags);
-      for (const [k, v] of envAssignments) {
-        prefixArgv.push(`${k}=${v}`);
-      }
-      if (sawDoubleDash) {
-        prefixArgv.push("--");
-      }
-    } else {
-      inlineEnv.push(...envAssignments);
+  /** @type {string[]} */
+  const prefixArgv = [];
+  if (envBin && envFlags.length > 0) {
+    prefixArgv.push(envBin, ...envFlags);
+    if (sawDoubleDash) {
+      prefixArgv.push("--");
     }
   }
 
+  /** @type {Array<[string, string]>} */
+  const inlineEnv = [
+    ...(envIgnores ? [] : leadingEnv.filter(([k]) => !envUnsets.has(k))),
+    ...postEnvAssignments,
+  ];
+
   return {
     prefixArgv,
+    envBin,
+    envFlags,
+    envIgnores,
+    envUnsets,
+    sawDoubleDash,
+    leadingEnv,
+    postEnvAssignments,
     program: tokens[i],
     args: tokens.slice(i + 1),
     inlineEnv,
@@ -514,7 +556,7 @@ export function resolveProfileKind(command, typeOverride = null) {
   if (typeof command === "string" && command.trim().length > 0) {
     try {
       const parsed = parseAgentCommand(command);
-      const stem = extractExecutableStem(parsed.program).toLowerCase();
+      const stem = extractExecutableStem(parsed.program);
       if (Object.hasOwn(PROFILES, stem)) {
         return stem;
       }
@@ -524,7 +566,7 @@ export function resolveProfileKind(command, typeOverride = null) {
   }
 
   if (typeof typeOverride === "string" && typeOverride.trim().length > 0) {
-    const normalized = typeOverride.trim().toLowerCase();
+    const normalized = typeOverride.trim();
     if (Object.hasOwn(PROFILES, normalized)) {
       return normalized;
     }
@@ -588,7 +630,7 @@ function prependLaunchFlags(args, profile) {
  * @param {string} name
  * @param {{
  *   resume?: boolean,
- *   fork?: { session: string, worktree?: string } | null,
+ *   fork?: { session: string, worktree?: string, cwd?: string } | null,
  *   env?: Record<string, string | undefined>,
  * }} [opts]
  * @returns {AgentLaunch}
@@ -625,13 +667,13 @@ export function resolveAgent(agents, name, opts = {}) {
   }
 
   const parsed = parseAgentCommand(rawCommand);
-  const stem = extractExecutableStem(parsed.program).toLowerCase();
+  const stem = extractExecutableStem(parsed.program);
   /** @type {string | null} */
   let kind = null;
   if (Object.hasOwn(PROFILES, stem)) {
     kind = stem;
   } else if (typeof entry?.type === "string" && entry.type.trim().length > 0) {
-    const normalizedType = entry.type.trim().toLowerCase();
+    const normalizedType = entry.type.trim();
     if (Object.hasOwn(PROFILES, normalizedType)) {
       kind = normalizedType;
     }
@@ -662,6 +704,26 @@ export function resolveAgent(agents, name, opts = {}) {
   }
 
   /** @type {string[]} */
+  const envPrefixArgv = [];
+  if (parsed.envBin && parsed.envFlags.length > 0) {
+    envPrefixArgv.push(parsed.envBin, ...parsed.envFlags);
+    if (parsed.sawDoubleDash) {
+      envPrefixArgv.push("--");
+    }
+    if (parsed.envIgnores) {
+      for (const [k, v] of Object.entries(env)) {
+        envPrefixArgv.push(`${k}=${v}`);
+      }
+    } else {
+      for (const [k, v] of Object.entries(env)) {
+        if (parsed.envUnsets.has(k)) {
+          envPrefixArgv.push(`${k}=${v}`);
+        }
+      }
+    }
+  }
+
+  /** @type {string[]} */
   let args = [...parsed.args];
   if (Array.isArray(entry?.args) && entry.args.length > 0) {
     args.push(...entry.args);
@@ -684,11 +746,16 @@ export function resolveAgent(agents, name, opts = {}) {
     } else if (profile.forker === "pi") {
       args.push("--fork", session);
     } else if (profile.forker === "codex") {
-      if (typeof fork.worktree === "string" && fork.worktree.length > 0) {
-        args.push("fork", "-C", fork.worktree, session);
-      } else {
-        args.push("fork", session);
+      const forkDir =
+        typeof fork.cwd === "string" && fork.cwd.trim().length > 0
+          ? fork.cwd
+          : typeof fork.worktree === "string" && fork.worktree.trim().length > 0
+            ? fork.worktree
+            : null;
+      if (!forkDir) {
+        throw new LaneError("error", "codex fork requires a target directory (worktree or cwd) for -C");
       }
+      args.push("fork", "-C", forkDir, session);
     }
   }
 
@@ -697,7 +764,7 @@ export function resolveAgent(agents, name, opts = {}) {
   return {
     agent: name,
     kind,
-    argv: [...parsed.prefixArgv, parsed.program, ...args],
+    argv: [...envPrefixArgv, parsed.program, ...args],
     env,
     prompt: profile.prompt ? [...profile.prompt] : null,
     input: profile.input,
@@ -973,7 +1040,7 @@ function forkCodex(sourceRepo, worktree, session) {
       continue;
     }
     const src = payload.source;
-    if (src !== undefined && src !== null && src !== "cli" && src !== "vscode") {
+    if (src !== undefined && src !== "cli" && src !== "vscode") {
       continue;
     }
     if (!pathsMatch(cwd, sourceRepo)) {
@@ -1149,9 +1216,10 @@ try {
  *   sourceRepo: string,
  *   worktree: string,
  *   session: string | null,
+ *   workingDir?: string,
  *   env?: Record<string, string>,
  * }} opts
- * @returns {Promise<{ session: string, worktree?: string }>}
+ * @returns {Promise<{ session: string, worktree?: string, cwd?: string }>}
  */
 export async function prepareFork(io, opts) {
   const normalizedKind = normalizeForkKind(opts?.kind);
@@ -1163,6 +1231,10 @@ export async function prepareFork(io, opts) {
   const sourceRepo = opts?.sourceRepo;
   const worktree = opts?.worktree;
   const session = opts?.session ?? null;
+  const workingDir =
+    typeof opts?.workingDir === "string" && opts.workingDir.trim().length > 0
+      ? opts.workingDir
+      : null;
 
   if (typeof sourceRepo !== "string" || sourceRepo.trim().length === 0) {
     throw new LaneError("error", "prepareFork requires a non-empty sourceRepo");
@@ -1200,6 +1272,10 @@ export async function prepareFork(io, opts) {
 
   if (!parsed || parsed.ok !== true || !parsed.result || typeof parsed.result.session !== "string") {
     throw new LaneError("error", parsed?.error || `failed to prepare ${profile.forker} fork`);
+  }
+
+  if (profile.forker === "codex" && workingDir) {
+    return { ...parsed.result, cwd: workingDir };
   }
 
   return parsed.result;

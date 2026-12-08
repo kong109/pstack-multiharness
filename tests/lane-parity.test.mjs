@@ -42,7 +42,10 @@ import {
   AGENT_DIR_ENV,
   ALLOWED_STUB_AGENTS,
   ParityRefusalError,
+  assertSafePromptText,
   classifyInvocation,
+  parsePromptFrontmatterStrict,
+  splitPromptFrontmatter,
   validateAgentConfigs,
   validateCase,
   validateProjectConfigObject,
@@ -3202,5 +3205,436 @@ setInterval(() => {}, 1000);
     } finally {
       await handle.stop();
     }
+  });
+});
+
+describe("B4: fail-closed prompt character, fence, and YAML allow-list validation", () => {
+  function makeGuardFixture(prefix = "lp-b4-guard-") {
+    const runRoot = makeTempDir(prefix);
+    const runDirs = {
+      config: join(runRoot, "c"),
+      state: join(runRoot, "s"),
+      cache: join(runRoot, "k"),
+      claude: join(runRoot, "cl"),
+      codex: join(runRoot, "cx"),
+      pi: join(runRoot, "pi"),
+      tmp: join(runRoot, "t"),
+    };
+    const repoDir = join(runRoot, "r");
+    const worktreeDir = join(runRoot, "w");
+    const sockDir = join(runRoot, "sock");
+    for (const d of [...Object.values(runDirs), repoDir, worktreeDir, sockDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    const rexServer = `unix://${join(sockDir, "s.sock")}`;
+    const realWorkrex = writeFakeNativeBinary(join(runRoot, "workrex-bin"));
+    buildToolConfigs({
+      xdgConfigHome: runDirs.config,
+      stubPath: STUB_PATH,
+      nodePath: process.execPath,
+      worktreeDir,
+    });
+    const env = buildToolEnv({
+      runDirs,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      rexServer,
+      rexSession: "session:run",
+      rexBlock: "block:case-1",
+    });
+    const runCtx = {
+      runRoot,
+      repoDir,
+      worktreeDir,
+      ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+      rexServer,
+      socketDir: sockDir,
+      isRexServerRunning: () => true,
+      activeRexSession: "session:run",
+      activeRexBlock: "block:case-1",
+      allowedAgents: ALLOWED_STUB_AGENTS,
+    };
+    return { runRoot, repoDir, realWorkrex, env, runCtx };
+  }
+
+  test("refuses U+0085 on opening and closing fences across validatePromptFrontmatter, validateCase, and assertLaunchGuard (including symlinks)", () => {
+    const openingNel = "---\u0085\nforeach:\n  agent: [sh]\n---\npwn\n";
+    const closingNel = "---\nforeach:\n  agent: [sh]\n---\u0085\npwn\n";
+    const { repoDir, realWorkrex, env, runCtx } = makeGuardFixture("lp-b4-nel-");
+
+    for (const [idx, payload] of [openingNel, closingNel].entries()) {
+      expectRefusal(() => assertSafePromptText(payload, "prompt.md"), "unsafe-prompt-content");
+      expectRefusal(() => validatePromptFrontmatter(payload), "unsafe-prompt-content");
+      expectRefusal(
+        () =>
+          validateCase({
+            name: `b4-nel-fence-${idx}`,
+            command: "add",
+            setup: [["write", "prompt.md", payload]],
+            argv: ["add", "{prefix}-a", "-P", "prompt.md"],
+            compare: ["exit"],
+          }),
+        "unsafe-prompt-content",
+      );
+
+      const fileName = `nel-fence-${idx}.md`;
+      const linkName = `nel-link-${idx}.md`;
+      writeFileSync(join(repoDir, fileName), payload, "utf8");
+      symlinkSync(fileName, join(repoDir, linkName));
+
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv: ["add", "lp-1-a", "-P", fileName],
+            cwd: repoDir,
+            env,
+            runCtx,
+          }),
+        "unsafe-prompt-content",
+      );
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv: ["add", "lp-1-a", `--prompt-file=${linkName}`],
+            cwd: repoDir,
+            env,
+            runCtx,
+          }),
+        "unsafe-prompt-content",
+      );
+    }
+  });
+
+  test("refuses U+0085, U+2028, and U+2029 inside YAML frontmatter across validatePromptFrontmatter, validateCase, and assertLaunchGuard", () => {
+    const payloads = [
+      ["nel", "---\nforeach:\u0085  agent: [sh]\n---\npwn\n"],
+      ["ls", "---\nforeach:\u2028  agent: [sh]\n---\npwn\n"],
+      ["ps", "---\nforeach:\u2029  agent: [sh]\n---\npwn\n"],
+    ];
+    const { repoDir, realWorkrex, env, runCtx } = makeGuardFixture("lp-b4-lb-");
+
+    for (const [label, payload] of payloads) {
+      expectRefusal(() => validatePromptFrontmatter(payload), "unsafe-prompt-content");
+      expectRefusal(
+        () =>
+          validateCase({
+            name: `b4-yaml-${label}`,
+            command: "add",
+            setup: [["write", "prompt.md", payload]],
+            argv: ["add", "{prefix}-a", "-P", "prompt.md"],
+            compare: ["exit"],
+          }),
+        "unsafe-prompt-content",
+      );
+      const fileName = `yaml-${label}.md`;
+      writeFileSync(join(repoDir, fileName), payload, "utf8");
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv: ["add", "lp-1-a", "-P", fileName],
+            cwd: repoDir,
+            env,
+            runCtx,
+          }),
+        "unsafe-prompt-content",
+      );
+    }
+  });
+
+  test("refuses non-ASCII body, BOM, lone CR, and control characters in prompts (files and inline add/open -p/--prompt)", () => {
+    const unsafeBodies = [
+      "---\ntitle: ok\n---\nbody with caf\u00e9\n",
+      "plain body with emoji \u{1f916}\n",
+      "\uFEFF---\nforeach:\n  agent: [claude]\n---\nwork\n",
+      "\uFEFFplain prompt without frontmatter\n",
+      "line one\rline two\n",
+      "trailing lone cr\r",
+      "double cr\r\r\n",
+      "form feed\fhere\n",
+      "vertical tab\vhere\n",
+      "nul byte\0here\n",
+      "del char\x7fhere\n",
+    ];
+    const { repoDir, realWorkrex, env, runCtx } = makeGuardFixture("lp-b4-chars-");
+
+    for (const [idx, payload] of unsafeBodies.entries()) {
+      expectRefusal(() => validatePromptFrontmatter(payload), "unsafe-prompt-content");
+      expectRefusal(
+        () =>
+          validateCase({
+            name: `b4-unsafe-char-${idx}`,
+            command: "add",
+            setup: [["write", "prompt.md", payload]],
+            argv: ["add", "{prefix}-a", "-P", "prompt.md"],
+            compare: ["exit"],
+          }),
+        "unsafe-prompt-content",
+      );
+
+      for (const cmd of ["add", "open"]) {
+        expect(classifyInvocation([cmd, "{prefix}-a", "-p", payload])).toMatchObject({
+          kind: "refuse",
+          code: "unsafe-prompt-content",
+        });
+        expect(classifyInvocation([cmd, "{prefix}-a", `--prompt=${payload}`])).toMatchObject({
+          kind: "refuse",
+          code: "unsafe-prompt-content",
+        });
+      }
+
+      const fileName = `unsafe-${idx}.md`;
+      writeFileSync(join(repoDir, fileName), payload, "utf8");
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv: ["open", "lp-1-a", "-P", fileName],
+            cwd: repoDir,
+            env,
+            runCtx,
+          }),
+        "unsafe-prompt-content",
+      );
+    }
+
+    // Inline open -p / --prompt also refuses disallowed frontmatter foreach.agent
+    expect(
+      classifyInvocation(["open", "{prefix}-a", "-p", "---\nforeach:\n  agent: [sh]\n---\npwn\n"]),
+    ).toMatchObject({ kind: "refuse", code: "disallowed-agent" });
+    expect(
+      classifyInvocation(["open", "{prefix}-a", "--prompt=---\nforeach:\n  agent: [agy]\n---\npwn\n"]),
+    ).toMatchObject({ kind: "refuse", code: "disallowed-agent" });
+  });
+
+  test("fence detection trims ASCII spaces, tabs, form feed, and vertical tab on first line and closing fence", () => {
+    expect(splitPromptFrontmatter("  \t---\t  \nkey: val\n  ---\t\nbody\n")).toBe("key: val");
+    expect(splitPromptFrontmatter("\f\v---\v\f\nkey: val\n\f...\v\nbody\n")).toBe("key: val");
+    expect(splitPromptFrontmatter(" \t---\r\nkey: val\r\n\t...\r\nbody\r\n")).toBe("key: val");
+    // Only the first line opens frontmatter
+    expect(splitPromptFrontmatter("\n---\nkey: val\n---\n")).toBeNull();
+    expect(splitPromptFrontmatter("intro\n---\nkey: val\n---\n")).toBeNull();
+    // Unclosed fence returns null
+    expect(splitPromptFrontmatter("---\nkey: val\n")).toBeNull();
+
+    expectRefusal(
+      () => validatePromptFrontmatter(" \t---\t \nforeach:\n  agent: [sh]\n\t--- \npwn\n"),
+      "disallowed-agent",
+    );
+    expectRefusal(
+      () => validatePromptFrontmatter("  ---\t\r\nforeach:\r\n  agent: [python3]\r\n \t...\t \r\npwn\r\n"),
+      "disallowed-agent",
+    );
+  });
+
+  test("refuses every disallowed YAML feature inside frontmatter with invalid-prompt-frontmatter", () => {
+    const disallowedFrontmatters = [
+      ["explicit-tag-str", "---\n!!str foreach:\n  agent: [sh]\n---\npwn\n"],
+      ["custom-tag", "---\nforeach: !custom { agent: [sh] }\n---\npwn\n"],
+      ["complex-key-block", "---\n? foreach\n: { agent: [sh] }\n---\npwn\n"],
+      ["complex-key-flow", "---\n{? agent: [sh]}\n---\npwn\n"],
+      ["double-quote-hex-escape", '---\nforeach:\n  "ag\\x65nt": [sh]\n---\npwn\n'],
+      ["double-quote-unicode-escape", '---\n"for\\u0065ach":\n  agent: [sh]\n---\npwn\n'],
+      ["double-quote-escaped-quote", '---\ntitle: "hello \\"world\\""\n---\nbody\n'],
+      ["single-quote-escaped-quote", "---\ntitle: 'don''t'\n---\nbody\n"],
+      ["anchor-and-alias", "---\nbase: &x [sh]\nforeach:\n  agent: *x\n---\npwn\n"],
+      ["merge-key-alias", "---\nbase: &b\n  agent: [sh]\nforeach:\n  <<: *b\n---\npwn\n"],
+      ["merge-key-inline", "---\nforeach:\n  <<: { agent: [sh] }\n---\npwn\n"],
+      ["directive-yaml-1.1", "---\n%YAML 1.1\nforeach:\n  agent: [claude]\n---\nbody\n"],
+      ["embedded-doc-start", "---\ntitle: ok\n--- extra\nforeach:\n  agent: [sh]\n---\npwn\n"],
+      ["embedded-doc-end", "---\ntitle: ok\n... extra\n---\npwn\n"],
+      ["tab-indentation", "---\nforeach:\n\tagent: [sh]\n---\npwn\n"],
+      ["tab-in-value", "---\ntitle: hello\tworld\n---\nbody\n"],
+      ["block-scalar-literal", "---\nnotes: |\n  line one\n  line two\n---\nbody\n"],
+      ["block-scalar-folded", "---\nnotes: >\n  line one\n  line two\n---\nbody\n"],
+      ["duplicate-top-key", "---\nforeach:\n  env: [dev]\nforeach:\n  agent: [sh]\n---\npwn\n"],
+      ["duplicate-nested-key", "---\nforeach:\n  agent: [claude]\n  agent: [sh]\n---\npwn\n"],
+      ["duplicate-flow-key", "---\n{ foreach: { agent: [claude], agent: [sh] } }\n---\npwn\n"],
+      ["yaml11-key-yes", "---\nyes: 1\n---\nbody\n"],
+      ["yaml11-key-on", "---\non: 1\n---\nbody\n"],
+      ["yaml11-val-yes", "---\nflag: yes\n---\nbody\n"],
+      ["yaml11-val-no", "---\nflag: no\n---\nbody\n"],
+      ["yaml11-val-on", "---\nflag: on\n---\nbody\n"],
+      ["yaml11-val-octal", "---\noct: 010\n---\nbody\n"],
+      ["yaml11-val-sexagesimal", "---\nsexagesimal: 1:20\n---\nbody\n"],
+      ["yaml11-val-underscore-num", "---\ncount: 1_000\n---\nbody\n"],
+      ["yaml11-val-hex", "---\nhex: 0x10\n---\nbody\n"],
+      ["yaml11-val-tilde", "---\nempty: ~\n---\nbody\n"],
+      ["multiline-double-quoted", '---\ntitle: "hello\n  world"\n---\nbody\n'],
+      ["multiline-single-quoted", "---\ntitle: 'hello\n  world'\n---\nbody\n"],
+      ["multiline-plain-scalar", "---\ntitle: hello\n  world\n---\nbody\n"],
+      ["padded-foreach-key", '---\n" foreach ":\n  agent: [claude]\n---\nbody\n'],
+      ["trailing-comma-flow-seq", "---\nforeach:\n  agent: [claude,]\n---\nbody\n"],
+      ["trailing-comma-flow-map", "---\n{ foreach: { agent: [claude] }, }\n---\nbody\n"],
+      ["unquoted-flow-no-space", "---\n{foreach:{agent:[claude]}}\n---\nbody\n"],
+    ];
+
+    for (const [label, payload] of disallowedFrontmatters) {
+      expectRefusal(
+        () => validatePromptFrontmatter(payload, { filePath: `${label}.md` }),
+        "invalid-prompt-frontmatter",
+      );
+    }
+
+    // Direct parsePromptFrontmatterStrict rejects excessive nesting depth (> 8)
+    expectRefusal(
+      () => parsePromptFrontmatterStrict("a: [[[[[[[[[1]]]]]]]]]", "deep.md"),
+      "invalid-prompt-frontmatter",
+    );
+  });
+
+  test("accepts valid ordinary prompts across validatePromptFrontmatter, validateCase, and assertLaunchGuard", () => {
+    const { repoDir, realWorkrex, env, runCtx } = makeGuardFixture("lp-b4-valid-");
+    const validCases = [
+      {
+        name: "no-frontmatter-tabs-crlf",
+        content: "Fix the bug.\r\n\t- keep tabs in body\r\n\t- keep CRLF\r\n",
+        expectedAgents: [],
+      },
+      {
+        name: "frontmatter-no-agent",
+        content: [
+          "---",
+          "# metadata header",
+          "title: Release checklist",
+          "author: Alice Smith",
+          "draft: false",
+          "retries: 3",
+          "tags: [cli, parity]",
+          "---",
+          "Run the checklist.",
+          "",
+        ].join("\n"),
+        expectedAgents: [],
+      },
+      {
+        name: "foreach-env-block",
+        content: [
+          "---",
+          "foreach:",
+          "  env:",
+          "    - dev",
+          "    - prod",
+          "---",
+          "Check environment.",
+          "",
+        ].join("\n"),
+        expectedAgents: [],
+      },
+      {
+        name: "foreach-env-flow-mapping",
+        content: "---\n{ foreach: { env: [dev, staging] } }\n---\nCheck flow env.\n",
+        expectedAgents: [],
+      },
+      {
+        name: "foreach-agent-block-indented",
+        content: [
+          "---",
+          "foreach:",
+          "  agent:",
+          "    - claude",
+          "    - codex",
+          "---",
+          "Work on task.",
+          "",
+        ].join("\n"),
+        expectedAgents: ["claude", "codex"],
+      },
+      {
+        name: "foreach-agent-block-same-indent",
+        content: [
+          "---",
+          "foreach:",
+          "  agent:",
+          "  - claude",
+          "  - codex",
+          "  env: [dev]",
+          "---",
+          "Work on task.",
+          "",
+        ].join("\n"),
+        expectedAgents: ["claude", "codex"],
+      },
+      {
+        name: "foreach-agent-flow-crlf-dots-padded-fence",
+        content:
+          " \t---\t \r\nforeach:\r\n  agent: [claude, codex]\r\n\t...\t \r\nWork on task.\r\n",
+        expectedAgents: ["claude", "codex"],
+      },
+    ];
+
+    for (const tc of validCases) {
+      expect(validatePromptFrontmatter(tc.content)).toEqual({
+        foreachAgents: tc.expectedAgents,
+      });
+      expect(
+        validateCase({
+          name: `b4-valid-${tc.name}`,
+          command: "add",
+          setup: [["write", "prompt.md", tc.content]],
+          argv: ["add", "{prefix}-a", "-P", "prompt.md"],
+          compare: ["exit"],
+        }).mode,
+      ).toBe("both");
+
+      const fileName = `valid-${tc.name}.md`;
+      writeFileSync(join(repoDir, fileName), tc.content, "utf8");
+      expect(() =>
+        assertLaunchGuard({
+          tool: "workrex",
+          binaryPath: realWorkrex,
+          argv: ["add", "lp-1-a", "-P", fileName],
+          cwd: repoDir,
+          env,
+          runCtx,
+        }),
+      ).not.toThrow();
+    }
+
+    // Valid {prefix} placeholder inside written prompt file env list works in validateCase
+    expect(
+      validateCase({
+        name: "b4-valid-prefix-env",
+        command: "add",
+        setup: [["write", "prompt.md", "---\nforeach:\n  env: [{prefix}-a]\n---\nok\n"]],
+        argv: ["add", "{prefix}-a", "-P", "prompt.md"],
+        compare: ["exit"],
+      }).mode,
+    ).toBe("both");
+  });
+
+  test("parseYamlStrict refuses Unicode line breaks and lone CR in project configs while accepting emoji comments and empty/null docs", () => {
+    for (const badYaml of [
+      "# comment\u0085agent: sh\n",
+      "# comment\u2028agent: sh\n",
+      "# comment\u2029agent: sh\n",
+      "# comment\ragent: sh\n",
+      "\uFEFFagent: claude\n",
+      "agent: claude\x00\n",
+    ]) {
+      expectRefusal(() => parseYamlStrict(badYaml, ".workrex.yaml"), "invalid-project-config");
+    }
+
+    const emojiExampleConfig = [
+      "# workrex project configuration",
+      "# Status icons: \u{1f916} working, \u{1f4ac} waiting, \u2705 done",
+      "# agent: claude",
+      "",
+    ].join("\n");
+
+    expect(parseYamlStrict(emojiExampleConfig, ".workrex.yaml")).toBeNull();
+    expect(parseYamlStrict("", ".workrex.yaml")).toBeNull();
+    expect(parseYamlStrict("---", ".workrex.yaml")).toBeNull();
+    expect(parseYamlStrict("~", ".workrex.yaml")).toBeNull();
+    expect(
+      validateProjectConfigObject(parseYamlStrict(emojiExampleConfig, ".workrex.yaml"), {
+        filePath: ".workrex.yaml",
+      }),
+    ).toEqual({ layouts: new Set(), worktreeDir: null });
   });
 });

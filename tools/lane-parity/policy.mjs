@@ -376,6 +376,93 @@ export class ParityRefusalError extends Error {
   }
 }
 
+const FRONTMATTER_MAX_DEPTH = 8;
+
+const FRONTMATTER_RESERVED_KEYWORDS = new Set([
+  "true",
+  "false",
+  "null",
+  "yes",
+  "no",
+  "on",
+  "off",
+  "y",
+  "n",
+  "~",
+  ".inf",
+  "-.inf",
+  "+.inf",
+  ".nan",
+]);
+
+const FRONTMATTER_DOUBLE_QUOTED_INNER_RE = /^[\x20-\x21\x23-\x5B\x5D-\x7E]*$/;
+const FRONTMATTER_SINGLE_QUOTED_INNER_RE = /^[\x20-\x26\x28-\x7E]*$/;
+const FRONTMATTER_PLAIN_KEY_RE = /^[A-Za-z_][A-Za-z0-9._-]*$/;
+const FRONTMATTER_INT_RE = /^(?:0|-?[1-9][0-9]*)$/;
+const FRONTMATTER_PLAIN_STRING_RE = /^(?:[A-Za-z0-9_]|-[A-Za-z_])[A-Za-z0-9._/ -]*$/;
+const FRONTMATTER_AMBIGUOUS_NUM_RE =
+  /^(?:-?0[0-9xXoObB]|-?[0-9][0-9_]*\.[0-9_]*$|-?[0-9]+_[0-9_]+$|-?[0-9][0-9_]*(?:\.[0-9_]*)?[eE][+-]?[0-9_]+$)/;
+
+function trimAsciiWhitespace(line) {
+  return line.replace(/^[ \t\v\f\r]+|[ \t\v\f\r]+$/g, "");
+}
+
+function assertSafeYamlControlChars(text, filePath, errorCode) {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x0d) {
+      if (text.charCodeAt(i + 1) !== 0x0a) {
+        throw new ParityRefusalError(
+          errorCode,
+          `${filePath}: YAML contains lone carriage return (U+000D)`,
+        );
+      }
+      continue;
+    }
+    if (code === 0x09 || code === 0x0a) continue;
+    if (
+      code < 0x20 ||
+      code === 0x7f ||
+      (code >= 0x80 && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0xfeff
+    ) {
+      throw new ParityRefusalError(
+        errorCode,
+        `${filePath}: YAML contains disallowed character U+${code.toString(16).toUpperCase().padStart(4, "0")}`,
+      );
+    }
+  }
+}
+
+export function assertSafePromptText(content, filePath = "<prompt-file>") {
+  if (typeof content !== "string") {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt content must be a string`,
+    );
+  }
+  for (let i = 0; i < content.length; i += 1) {
+    const code = content.charCodeAt(i);
+    if (code === 0x0d) {
+      if (content.charCodeAt(i + 1) !== 0x0a) {
+        throw new ParityRefusalError(
+          "unsafe-prompt-content",
+          `${filePath}: prompt contains lone carriage return (U+000D)`,
+        );
+      }
+      continue;
+    }
+    if (code !== 0x09 && code !== 0x0a && (code < 0x20 || code > 0x7e)) {
+      throw new ParityRefusalError(
+        "unsafe-prompt-content",
+        `${filePath}: prompt contains disallowed character U+${code.toString(16).toUpperCase().padStart(4, "0")} (only printable ASCII, tab, CRLF, and LF are allowed)`,
+      );
+    }
+  }
+}
+
 export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-project-config") {
   const parser = globalThis.Bun?.YAML?.parse;
   if (typeof parser !== "function") {
@@ -387,6 +474,7 @@ export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-
   if (typeof text !== "string") {
     throw new ParityRefusalError(errorCode, `${filePath}: YAML content must be a string`);
   }
+  assertSafeYamlControlChars(text, filePath, errorCode);
   if (text.trim().length === 0) return null;
   try {
     return parser(text);
@@ -400,12 +488,16 @@ export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-
 
 export function splitPromptFrontmatter(content) {
   if (typeof content !== "string") return null;
-  const lines = content.split(/\r?\n/);
-  if (lines.length === 0 || lines[0].trim() !== "---") {
+  const rawLines = content.split("\n");
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
+  const lines = rawLines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+  if (lines.length === 0 || trimAsciiWhitespace(lines[0]) !== "---") {
     return null;
   }
   for (let i = 1; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
+    const trimmed = trimAsciiWhitespace(lines[i]);
     if (trimmed === "---" || trimmed === "...") {
       return lines.slice(1, i).join("\n");
     }
@@ -413,20 +505,623 @@ export function splitPromptFrontmatter(content) {
   return null;
 }
 
+function stripFrontmatterLineComment(line, filePath) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === "\\") {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: double-quoted escape sequences are not allowed in prompt frontmatter`,
+        );
+      }
+      if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || line[i - 1] === " ")) {
+      return line.slice(0, i);
+    }
+  }
+  if (quote !== null) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: unclosed or multiline quoted string in prompt frontmatter`,
+    );
+  }
+  return line;
+}
+
+function defineOwnField(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function skipFrontmatterSpaces(str, pos) {
+  let i = pos;
+  while (i < str.length && str[i] === " ") i += 1;
+  return i;
+}
+
+function parseFrontmatterDoubleQuoted(str, pos, filePath) {
+  let i = pos + 1;
+  while (i < str.length && str[i] !== '"') {
+    if (str[i] === "\\") {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: double-quoted escape sequences are not allowed in prompt frontmatter`,
+      );
+    }
+    i += 1;
+  }
+  if (i >= str.length) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: unclosed double-quoted string in prompt frontmatter`,
+    );
+  }
+  const inner = str.slice(pos + 1, i);
+  if (!FRONTMATTER_DOUBLE_QUOTED_INNER_RE.test(inner)) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: disallowed character in double-quoted string in prompt frontmatter`,
+    );
+  }
+  return { value: inner, pos: i + 1 };
+}
+
+function parseFrontmatterSingleQuoted(str, pos, filePath) {
+  const i = str.indexOf("'", pos + 1);
+  if (i === -1) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: unclosed single-quoted string in prompt frontmatter`,
+    );
+  }
+  const inner = str.slice(pos + 1, i);
+  if (!FRONTMATTER_SINGLE_QUOTED_INNER_RE.test(inner)) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: disallowed character in single-quoted string in prompt frontmatter`,
+    );
+  }
+  return { value: inner, pos: i + 1 };
+}
+
+function validateFrontmatterPlainKey(rawKey, filePath) {
+  if (
+    !FRONTMATTER_PLAIN_KEY_RE.test(rawKey) ||
+    FRONTMATTER_RESERVED_KEYWORDS.has(rawKey.toLowerCase())
+  ) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: disallowed frontmatter key "${rawKey}"`,
+    );
+  }
+  return rawKey;
+}
+
+function parseFrontmatterPlainScalar(raw, filePath) {
+  if (raw.length === 0) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: empty scalar in prompt frontmatter`,
+    );
+  }
+  if (FRONTMATTER_INT_RE.test(raw)) {
+    const num = Number(raw);
+    if (!Number.isSafeInteger(num)) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: integer "${raw}" out of safe range in prompt frontmatter`,
+      );
+    }
+    return num;
+  }
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  if (raw === "null") return null;
+  if (
+    !FRONTMATTER_PLAIN_STRING_RE.test(raw) ||
+    FRONTMATTER_RESERVED_KEYWORDS.has(raw.toLowerCase()) ||
+    FRONTMATTER_AMBIGUOUS_NUM_RE.test(raw)
+  ) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: disallowed plain scalar "${raw}" in prompt frontmatter`,
+    );
+  }
+  return raw;
+}
+
+function parseFrontmatterFlowValue(str, startPos, depth, filePath) {
+  if (depth > FRONTMATTER_MAX_DEPTH) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+    );
+  }
+  const pos = skipFrontmatterSpaces(str, startPos);
+  if (pos >= str.length) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: unexpected end of value in prompt frontmatter`,
+    );
+  }
+  const ch = str[pos];
+  if (ch === "{") return parseFrontmatterFlowMapping(str, pos, depth, filePath);
+  if (ch === "[") return parseFrontmatterFlowSequence(str, pos, depth, filePath);
+  if (ch === '"') return parseFrontmatterDoubleQuoted(str, pos, filePath);
+  if (ch === "'") return parseFrontmatterSingleQuoted(str, pos, filePath);
+
+  let end = pos;
+  while (end < str.length && str[end] !== "," && str[end] !== "]" && str[end] !== "}") {
+    end += 1;
+  }
+  const raw = str.slice(pos, end).replace(/ +$/g, "");
+  return { value: parseFrontmatterPlainScalar(raw, filePath), pos: end };
+}
+
+function parseFrontmatterFlowSequence(str, startPos, depth, filePath) {
+  if (depth + 1 > FRONTMATTER_MAX_DEPTH) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+    );
+  }
+  let pos = skipFrontmatterSpaces(str, startPos + 1);
+  const result = [];
+  if (pos < str.length && str[pos] === "]") {
+    return { value: result, pos: pos + 1 };
+  }
+  while (pos < str.length) {
+    const item = parseFrontmatterFlowValue(str, pos, depth + 1, filePath);
+    result.push(item.value);
+    pos = skipFrontmatterSpaces(str, item.pos);
+    if (pos >= str.length) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: unclosed flow sequence in prompt frontmatter`,
+      );
+    }
+    if (str[pos] === "]") {
+      return { value: result, pos: pos + 1 };
+    }
+    if (str[pos] === ",") {
+      pos = skipFrontmatterSpaces(str, pos + 1);
+      if (pos >= str.length || str[pos] === "]" || str[pos] === ",") {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: trailing comma or empty element in prompt frontmatter flow sequence`,
+        );
+      }
+      continue;
+    }
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: unexpected token "${str[pos]}" in prompt frontmatter flow sequence`,
+    );
+  }
+  throw new ParityRefusalError(
+    "invalid-prompt-frontmatter",
+    `${filePath}: unclosed flow sequence in prompt frontmatter`,
+  );
+}
+
+function parseFrontmatterFlowMapping(str, startPos, depth, filePath) {
+  if (depth + 1 > FRONTMATTER_MAX_DEPTH) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+    );
+  }
+  let pos = skipFrontmatterSpaces(str, startPos + 1);
+  const obj = {};
+  const seenKeys = new Set();
+  if (pos < str.length && str[pos] === "}") {
+    return { value: obj, pos: pos + 1 };
+  }
+  while (pos < str.length) {
+    let key;
+    let quoted = false;
+    if (str[pos] === '"') {
+      const q = parseFrontmatterDoubleQuoted(str, pos, filePath);
+      key = q.value;
+      pos = q.pos;
+      quoted = true;
+    } else if (str[pos] === "'") {
+      const q = parseFrontmatterSingleQuoted(str, pos, filePath);
+      key = q.value;
+      pos = q.pos;
+      quoted = true;
+    } else {
+      let end = pos;
+      while (
+        end < str.length &&
+        str[end] !== ":" &&
+        str[end] !== " " &&
+        str[end] !== "," &&
+        str[end] !== "}"
+      ) {
+        end += 1;
+      }
+      key = validateFrontmatterPlainKey(str.slice(pos, end), filePath);
+      pos = end;
+    }
+    pos = skipFrontmatterSpaces(str, pos);
+    if (pos >= str.length || str[pos] !== ":") {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: expected ":" after key "${key}" in prompt frontmatter flow mapping`,
+      );
+    }
+    pos += 1;
+    if (!quoted) {
+      if (pos >= str.length || str[pos] !== " ") {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: unquoted key "${key}" requires space after ":" in prompt frontmatter flow mapping`,
+        );
+      }
+    }
+    if (seenKeys.has(key)) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: duplicate key "${key}" in prompt frontmatter`,
+      );
+    }
+    seenKeys.add(key);
+
+    const val = parseFrontmatterFlowValue(str, pos, depth + 1, filePath);
+    defineOwnField(obj, key, val.value);
+    pos = skipFrontmatterSpaces(str, val.pos);
+    if (pos >= str.length) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: unclosed flow mapping in prompt frontmatter`,
+      );
+    }
+    if (str[pos] === "}") {
+      return { value: obj, pos: pos + 1 };
+    }
+    if (str[pos] === ",") {
+      pos = skipFrontmatterSpaces(str, pos + 1);
+      if (pos >= str.length || str[pos] === "}" || str[pos] === ",") {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: trailing comma or empty entry in prompt frontmatter flow mapping`,
+        );
+      }
+      continue;
+    }
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: unexpected token "${str[pos]}" in prompt frontmatter flow mapping`,
+    );
+  }
+  throw new ParityRefusalError(
+    "invalid-prompt-frontmatter",
+    `${filePath}: unclosed flow mapping in prompt frontmatter`,
+  );
+}
+
+function parseFrontmatterBlockKeyLine(text, filePath) {
+  let key;
+  let colonIdx;
+  if (text[0] === '"') {
+    const q = parseFrontmatterDoubleQuoted(text, 0, filePath);
+    key = q.value;
+    colonIdx = q.pos;
+  } else if (text[0] === "'") {
+    const q = parseFrontmatterSingleQuoted(text, 0, filePath);
+    key = q.value;
+    colonIdx = q.pos;
+  } else {
+    colonIdx = text.indexOf(":");
+    if (colonIdx <= 0) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: expected mapping key in prompt frontmatter`,
+      );
+    }
+    key = validateFrontmatterPlainKey(text.slice(0, colonIdx), filePath);
+  }
+
+  if (colonIdx >= text.length || text[colonIdx] !== ":") {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: expected ":" immediately after key "${key}" in prompt frontmatter`,
+    );
+  }
+  const afterColon = colonIdx + 1;
+  if (afterColon === text.length) {
+    return { key, rest: "" };
+  }
+  if (text[afterColon] !== " ") {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: key "${key}" requires space or newline after ":" in prompt frontmatter`,
+    );
+  }
+  return { key, rest: text.slice(afterColon + 1).trimStart() };
+}
+
+function parseFrontmatterBlockSequence(lines, startIdx, seqIndent, depth, filePath) {
+  if (depth > FRONTMATTER_MAX_DEPTH) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+    );
+  }
+  const arr = [];
+  let idx = startIdx;
+  while (idx < lines.length) {
+    const line = lines[idx];
+    if (line.indent < seqIndent) break;
+    if (line.indent > seqIndent) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: unexpected indentation in prompt frontmatter sequence`,
+      );
+    }
+    if (line.text !== "-" && !line.text.startsWith("- ")) {
+      break;
+    }
+    const itemRest = line.text === "-" ? "" : line.text.slice(2).trimStart();
+    idx += 1;
+    if (itemRest.length > 0) {
+      const parsedVal = parseFrontmatterFlowValue(itemRest, 0, depth + 1, filePath);
+      if (skipFrontmatterSpaces(itemRest, parsedVal.pos) !== itemRest.length) {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: unexpected trailing tokens in prompt frontmatter sequence item`,
+        );
+      }
+      if (idx < lines.length && lines[idx].indent > seqIndent) {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: multiline sequence item is not allowed in prompt frontmatter`,
+        );
+      }
+      arr.push(parsedVal.value);
+    } else if (idx < lines.length && lines[idx].indent > seqIndent) {
+      const childIndent = lines[idx].indent;
+      const nested =
+        lines[idx].text === "-" || lines[idx].text.startsWith("- ")
+          ? parseFrontmatterBlockSequence(lines, idx, childIndent, depth + 1, filePath)
+          : parseFrontmatterBlockMapping(lines, idx, childIndent, depth + 1, filePath);
+      arr.push(nested.value);
+      idx = nested.nextIdx;
+    } else {
+      arr.push(null);
+    }
+  }
+  if (arr.length === 0) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: empty block sequence in prompt frontmatter`,
+    );
+  }
+  return { value: arr, nextIdx: idx };
+}
+
+function parseFrontmatterBlockMapping(lines, startIdx, baseIndent, depth, filePath) {
+  if (depth > FRONTMATTER_MAX_DEPTH) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+    );
+  }
+  const obj = {};
+  const seenKeys = new Set();
+  let idx = startIdx;
+  while (idx < lines.length) {
+    const line = lines[idx];
+    if (line.indent < baseIndent) break;
+    if (line.indent > baseIndent) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: unexpected indentation in prompt frontmatter`,
+      );
+    }
+    const { key, rest } = parseFrontmatterBlockKeyLine(line.text, filePath);
+    if (seenKeys.has(key)) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: duplicate key "${key}" in prompt frontmatter`,
+      );
+    }
+    seenKeys.add(key);
+    idx += 1;
+
+    if (rest.length > 0) {
+      const parsedVal = parseFrontmatterFlowValue(rest, 0, depth + 1, filePath);
+      if (skipFrontmatterSpaces(rest, parsedVal.pos) !== rest.length) {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: unexpected trailing tokens in prompt frontmatter value`,
+        );
+      }
+      if (idx < lines.length && lines[idx].indent > baseIndent) {
+        throw new ParityRefusalError(
+          "invalid-prompt-frontmatter",
+          `${filePath}: multiline plain scalar is not allowed in prompt frontmatter`,
+        );
+      }
+      defineOwnField(obj, key, parsedVal.value);
+    } else if (idx < lines.length && lines[idx].indent > baseIndent) {
+      const childIndent = lines[idx].indent;
+      const nested =
+        lines[idx].text === "-" || lines[idx].text.startsWith("- ")
+          ? parseFrontmatterBlockSequence(lines, idx, childIndent, depth + 1, filePath)
+          : parseFrontmatterBlockMapping(lines, idx, childIndent, depth + 1, filePath);
+      defineOwnField(obj, key, nested.value);
+      idx = nested.nextIdx;
+    } else if (
+      idx < lines.length &&
+      lines[idx].indent === baseIndent &&
+      (lines[idx].text === "-" || lines[idx].text.startsWith("- "))
+    ) {
+      const nested = parseFrontmatterBlockSequence(lines, idx, baseIndent, depth + 1, filePath);
+      defineOwnField(obj, key, nested.value);
+      idx = nested.nextIdx;
+    } else {
+      defineOwnField(obj, key, null);
+    }
+  }
+  if (seenKeys.size === 0) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: expected block mapping in prompt frontmatter`,
+    );
+  }
+  return { value: obj, nextIdx: idx };
+}
+
+export function parsePromptFrontmatterStrict(yamlText, filePath = "<prompt-file>") {
+  if (typeof yamlText !== "string") {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: prompt frontmatter must be a string`,
+    );
+  }
+  for (let i = 0; i < yamlText.length; i += 1) {
+    const code = yamlText.charCodeAt(i);
+    if (code === 0x09) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: tab characters are not allowed in prompt frontmatter`,
+      );
+    }
+    if (code !== 0x0a && (code < 0x20 || code > 0x7e)) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: frontmatter contains disallowed character U+${code.toString(16).toUpperCase().padStart(4, "0")}`,
+      );
+    }
+  }
+
+  const lines = [];
+  for (const rawLine of yamlText.split("\n")) {
+    const stripped = stripFrontmatterLineComment(rawLine, filePath);
+    const trimmedRight = stripped.replace(/ +$/g, "");
+    if (trimmedRight.length === 0) continue;
+    let indent = 0;
+    while (indent < trimmedRight.length && trimmedRight[indent] === " ") {
+      indent += 1;
+    }
+    const text = trimmedRight.slice(indent);
+    if (
+      text.startsWith("%") ||
+      text === "---" ||
+      text.startsWith("--- ") ||
+      text === "..." ||
+      text.startsWith("... ")
+    ) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: YAML directives and embedded document markers are not allowed in prompt frontmatter`,
+      );
+    }
+    lines.push({ indent, text });
+  }
+
+  if (lines.length === 0) return {};
+  if (lines[0].indent !== 0) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: top-level prompt frontmatter must start at column 0`,
+    );
+  }
+  if (lines[0].text.startsWith("{")) {
+    const joined = lines.map((l) => l.text).join(" ");
+    const parsed = parseFrontmatterFlowMapping(joined, 0, 0, filePath);
+    if (skipFrontmatterSpaces(joined, parsed.pos) !== joined.length) {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: unexpected trailing tokens after prompt frontmatter flow mapping`,
+      );
+    }
+    return parsed.value;
+  }
+
+  const parsed = parseFrontmatterBlockMapping(lines, 0, 0, 0, filePath);
+  if (parsed.nextIdx !== lines.length) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: unexpected trailing content in prompt frontmatter`,
+    );
+  }
+  return parsed.value;
+}
+
+function deepEqualYaml(a, b) {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualYaml(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const protoA = Object.getPrototypeOf(a);
+  const protoB = Object.getPrototypeOf(b);
+  if (
+    (protoA !== Object.prototype && protoA !== null) ||
+    (protoB !== Object.prototype && protoB !== null)
+  ) {
+    return false;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.hasOwn(b, k)) return false;
+    if (!deepEqualYaml(a[k], b[k])) return false;
+  }
+  return true;
+}
+
 export function validatePromptFrontmatter(
   content,
   { allowedAgents = ALLOWED_STUB_AGENTS, filePath = "<prompt-file>" } = {},
 ) {
+  assertSafePromptText(content, filePath);
   const yamlText = splitPromptFrontmatter(content);
   if (yamlText === null) return { foreachAgents: [] };
 
-  const parsed = parseYamlStrict(yamlText, filePath, "invalid-prompt-frontmatter");
-  if (parsed === null || parsed === undefined) return { foreachAgents: [] };
+  const strictParsed = parsePromptFrontmatterStrict(yamlText, filePath);
+  const rawBunParsed = parseYamlStrict(yamlText, filePath, "invalid-prompt-frontmatter");
+  const bunParsed = rawBunParsed === null || rawBunParsed === undefined ? {} : rawBunParsed;
+  if (!deepEqualYaml(strictParsed, bunParsed)) {
+    throw new ParityRefusalError(
+      "invalid-prompt-frontmatter",
+      `${filePath}: frontmatter failed parser agreement check`,
+    );
+  }
+  const parsed = strictParsed;
   if (!isPlainObject(parsed)) {
     throw new ParityRefusalError(
       "invalid-prompt-frontmatter",
       `${filePath}: prompt frontmatter must be a YAML mapping`,
     );
+  }
+  for (const k of Object.keys(parsed)) {
+    if (k !== "foreach" && k.trim() === "foreach") {
+      throw new ParityRefusalError(
+        "invalid-prompt-frontmatter",
+        `${filePath}: padded frontmatter key "${k}" is not allowed`,
+      );
+    }
   }
 
   const foreachAgents = [];
@@ -896,7 +1591,7 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
           configPaths.push(val);
           pathOptions.push({ flag, value: val, scope: "repo" });
         }
-        if (cmd === "add" && flag === "--prompt") {
+        if ((cmd === "add" || cmd === "open") && flag === "--prompt") {
           try {
             validatePromptFrontmatter(val, { allowedAgents: allowedSet, filePath: "--prompt" });
           } catch (err) {
@@ -1025,7 +1720,7 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
             }
             layoutNames.push(val);
           }
-          if (cmd === "add" && ch === "p") {
+          if ((cmd === "add" || cmd === "open") && ch === "p") {
             try {
               validatePromptFrontmatter(val, { allowedAgents: allowedSet, filePath: "-p" });
             } catch (err) {
@@ -1472,7 +2167,12 @@ export function validateCase(parityCase, opts = {}) {
       if (typeof pf !== "string" || pf.length === 0) continue;
       const normPf = posix.normalize(pf.replace(/\\/g, "/"));
       if (writtenFiles.has(normPf)) {
-        validatePromptFrontmatter(writtenFiles.get(normPf), {
+        const rawContent = writtenFiles.get(normPf);
+        const expandedContent =
+          typeof rawContent === "string"
+            ? rawContent.replaceAll("{prefix}", "lp-00000000")
+            : rawContent;
+        validatePromptFrontmatter(expandedContent, {
           allowedAgents,
           filePath: pf,
         });

@@ -2,9 +2,9 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
-  chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter as PATH_DELIMITER, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expandCase, loadCases } from "./cases.mjs";
@@ -24,30 +24,78 @@ import {
   assertLaunchGuard,
   buildToolConfigs,
   buildToolEnv,
-  extractBinaryFromWrapper,
-  isWrapperScript,
   readSourceEnv,
   resolveLaneEntry,
   resolveWorkrexBinary,
   scrubPath,
 } from "./env.mjs";
 import { normalizeValue } from "./normalize.mjs";
+import { ensureRealDir, joinCheckedCasePath } from "./path-guard.mjs";
 import {
   ALLOWED_STUB_AGENTS,
   ParityRefusalError,
   validateCase,
   validateSetupStep,
 } from "./policy.mjs";
-import { createRexAdapter, discoverRexServer } from "./rex.mjs";
+import {
+  assertPaneIsolationReport,
+  createRexAdapter,
+  resolveRexBinary,
+  startRexServer,
+  verifyRexPaneIsolation,
+} from "./rex.mjs";
+
+export const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
+
+export class ParityTimeoutError extends Error {
+  constructor(tool, argv, timeoutMs) {
+    const cmdText = Array.isArray(argv) ? argv.join(" ") : String(argv ?? "");
+    super(`parity tool "${tool}" timed out after ${timeoutMs}ms: ${cmdText}`);
+    this.name = "ParityTimeoutError";
+    this.tool = tool;
+    this.argv = argv;
+    this.timeoutMs = timeoutMs;
+  }
+}
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, "../..");
 const STUB_AGENT_PATH = join(MODULE_DIR, "stub-agent.mjs");
+const PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+const SAFE_GIT_FLAGS = Object.freeze([
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.editor=true",
+  "-c",
+  "sequence.editor=true",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "commit.gpgSign=false",
+  "-c",
+  "tag.gpgSign=false",
+  "-c",
+  "gpg.program=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "core.sshCommand=false",
+  "-c",
+  "credential.helper=",
+  "-c",
+  "protocol.allow=never",
+]);
 
 function defaultExecCommand(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, {
     cwd: opts.cwd,
     env: opts.env,
+    timeout: opts.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+    killSignal: "SIGKILL",
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -59,16 +107,23 @@ function defaultExecCommand(cmd, args, opts = {}) {
   };
 }
 
-function defaultExecTool({ tool, binaryPath, nodePath, argv, cwd, env }) {
+function defaultExecTool({ tool, binaryPath, nodePath, argv, cwd, env, timeoutMs = DEFAULT_TOOL_TIMEOUT_MS }) {
   const execCmd = tool === "lane" ? nodePath : binaryPath;
   const execArgs = tool === "lane" ? [binaryPath, ...argv] : argv;
   const res = spawnSync(execCmd, execArgs, {
     cwd,
     env,
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  if (res.error) throw res.error;
+  if (res.error) {
+    if (res.error.code === "ETIMEDOUT") {
+      throw new ParityTimeoutError(tool, argv, timeoutMs);
+    }
+    throw res.error;
+  }
   return {
     code: res.status ?? 1,
     stdout: res.stdout ?? "",
@@ -76,85 +131,20 @@ function defaultExecTool({ tool, binaryPath, nodePath, argv, cwd, env }) {
   };
 }
 
-const WORKREX_BLOCKED_MARKER = "PARITY_WORKREX_BLOCKED";
-
-function createShadowWorkrexBin(nobinDir) {
-  mkdirSync(nobinDir, { recursive: true });
-  const stub = join(nobinDir, "workrex");
-  writeFileSync(stub, `#!/bin/sh\necho ${WORKREX_BLOCKED_MARKER} >&2\nexit 126\n`, "utf8");
-  chmodSync(stub, 0o755);
-  return nobinDir;
-}
-
-function collectForbiddenWorkrexPaths(workrexBinary, rawPath) {
-  const paths = new Set();
-  const addPath = (p) => {
-    if (!p || !existsSync(p)) return;
-    paths.add(resolve(p));
-    paths.add(canonDir(p));
-  };
-  if (workrexBinary) addPath(workrexBinary);
-  for (const dir of (rawPath ?? "").split(PATH_DELIMITER).filter(Boolean)) {
-    const candidate = join(dir, "workrex");
-    if (!existsSync(candidate)) continue;
-    addPath(candidate);
-    try {
-      if (isWrapperScript(candidate)) {
-        const unwrapped = extractBinaryFromWrapper(candidate);
-        if (unwrapped) addPath(unwrapped);
-      }
-    } catch {
-      continue;
-    }
-  }
-  return paths;
-}
-
-function resolveProgramCandidates(prog, repoDir, pathStrings) {
-  const found = [];
-  if (prog.includes("/") || prog.includes("\\")) {
-    const target = isAbsolute(prog) ? resolve(prog) : resolve(repoDir, prog);
-    if (existsSync(target)) found.push(target);
-    return found;
-  }
-  for (const rawPath of pathStrings) {
-    for (const dir of (rawPath ?? "").split(PATH_DELIMITER).filter(Boolean)) {
-      const candidate = join(dir, prog);
-      if (existsSync(candidate)) {
-        found.push(candidate);
-        break;
-      }
-    }
-  }
-  return found;
-}
-
-function assertHelperNotWorkrex(prog, repoDir, pathStrings, forbiddenPaths) {
-  if (forbiddenPaths.size === 0) return;
-  for (const candidate of resolveProgramCandidates(prog, repoDir, pathStrings)) {
-    const abs = resolve(candidate);
-    const real = canonDir(candidate);
-    if (forbiddenPaths.has(abs) || forbiddenPaths.has(real)) {
-      throw new ParityRefusalError(
-        "direct-workrex-setup",
-        `setup step program "${prog}" resolves to the workrex binary; use {tool} instead`,
-      );
-    }
-  }
-}
-
-function buildCleanHelperEnv(sourceEnv, runDirs, nobinDir, nodeRoots) {
-  const scrubbed = scrubPath(sourceEnv.PATH ?? "", { nodeRoots });
+function buildCleanHelperEnv(sourceEnv, runDirs, nodeRoots) {
   const env = {
-    PATH: nobinDir ? `${nobinDir}${PATH_DELIMITER}${scrubbed}` : scrubbed,
+    PATH: scrubPath(sourceEnv.PATH ?? "", { nodeRoots, excludeInstalledTools: true }),
     HOME: runDirs.helperHome,
     TMPDIR: runDirs.tmp,
     XDG_CONFIG_HOME: runDirs.config,
     XDG_STATE_HOME: runDirs.state,
     XDG_CACHE_HOME: runDirs.cache,
     CLAUDE_CONFIG_DIR: runDirs.claude,
+    CODEX_HOME: runDirs.codex,
+    GROK_HOME: runDirs.grok,
+    PI_CODING_AGENT_DIR: runDirs.pi,
     GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: join(runDirs.config, "gitconfig"),
+    GIT_CONFIG_GLOBAL: "/dev/null",
   };
   if (sourceEnv.USER) env.USER = sourceEnv.USER;
   return env;
@@ -162,7 +152,7 @@ function buildCleanHelperEnv(sourceEnv, runDirs, nobinDir, nodeRoots) {
 
 function buildTemplateGitEnv(sourceEnv, tmpDir, homeDir, nodeRoots) {
   const env = {
-    PATH: scrubPath(sourceEnv.PATH ?? "", { nodeRoots }),
+    PATH: scrubPath(sourceEnv.PATH ?? "", { nodeRoots, excludeInstalledTools: true }),
     HOME: homeDir,
     TMPDIR: tmpDir,
     GIT_CONFIG_NOSYSTEM: "1",
@@ -180,19 +170,52 @@ function runHelperCommand(execCommand, cmd, args, opts) {
   return res.stdout;
 }
 
-function initTempGitRepo(repoDir, helperEnv, execCommand) {
-  runHelperCommand(execCommand, "git", ["init", "-b", "main"], { cwd: repoDir, env: helperEnv });
-  appendFileSync(
-    join(repoDir, ".git", "config"),
-    "\n[user]\n\tname = Parity Test\n\temail = parity@example.test\n[commit]\n\tgpgsign = false\n",
-    "utf8",
-  );
-  writeFileSync(join(repoDir, "README.md"), "# parity\n", "utf8");
-  runHelperCommand(execCommand, "git", ["add", "README.md"], { cwd: repoDir, env: helperEnv });
-  runHelperCommand(execCommand, "git", ["commit", "-m", "initial"], {
+function runSafeGit(execCommand, repoDir, args, helperEnv) {
+  return runHelperCommand(execCommand, "git", [...SAFE_GIT_FLAGS, ...args], {
     cwd: repoDir,
     env: helperEnv,
   });
+}
+
+function initTempGitRepo(repoDir, helperEnv, execCommand) {
+  runSafeGit(execCommand, repoDir, ["init", "-b", "main"], helperEnv);
+  appendFileSync(
+    join(repoDir, ".git", "config"),
+    "\n[user]\n\tname = Parity Test\n\temail = parity@example.test\n[core]\n\teditor = true\n[commit]\n\tgpgsign = false\n",
+    "utf8",
+  );
+  writeFileSync(join(repoDir, "README.md"), "# parity\n", "utf8");
+  runSafeGit(execCommand, repoDir, ["add", "README.md"], helperEnv);
+  runSafeGit(execCommand, repoDir, ["commit", "-m", "initial"], helperEnv);
+}
+
+function writeSetupFile(repoDir, relPath, content) {
+  const target = joinCheckedCasePath(repoDir, relPath, {
+    errorCode: "disallowed-write-path",
+    allowDotConfig: true,
+  });
+  mkdirSync(dirname(target), { recursive: true });
+  try {
+    const st = lstatSync(target);
+    if (st.isSymbolicLink() || st.isDirectory()) {
+      throw new ParityRefusalError(
+        "disallowed-write-path",
+        `refused to overwrite symlink or directory at "${relPath}"`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof ParityRefusalError) throw err;
+  }
+  writeFileSync(target, content, "utf8");
+}
+
+function listCurrentWorktreePaths(execCommand, repoDir, helperEnv) {
+  try {
+    const out = runSafeGit(execCommand, repoDir, ["-C", repoDir, "worktree", "list", "--porcelain"], helperEnv);
+    return parseWorktreePorcelain(out).map((wt) => wt.path);
+  } catch {
+    return [];
+  }
 }
 
 function parseWorktreePorcelain(stdout) {
@@ -290,11 +313,11 @@ function collectFilesSnapshot(repoDir, worktreeDir, worktrees) {
 }
 
 function collectBranches(execCommand, repoDir, helperEnv) {
-  const refsOut = runHelperCommand(
+  const refsOut = runSafeGit(
     execCommand,
-    "git",
+    repoDir,
     ["-C", repoDir, "for-each-ref", "--format=%(refname:short)\t%(tree)", "refs/heads"],
-    { cwd: repoDir, env: helperEnv },
+    helperEnv,
   );
   const rows = refsOut
     .split(/\r?\n/)
@@ -302,11 +325,11 @@ function collectBranches(execCommand, repoDir, helperEnv) {
     .filter(Boolean)
     .map((line) => {
       const [name, tree = ""] = line.split("\t");
-      const countOut = runHelperCommand(
+      const countOut = runSafeGit(
         execCommand,
-        "git",
+        repoDir,
         ["-C", repoDir, "rev-list", "--count", `refs/heads/${name}`],
-        { cwd: repoDir, env: helperEnv },
+        helperEnv,
       );
       return { name, commits: Number(countOut.trim()), tree };
     });
@@ -368,6 +391,13 @@ export async function runParity(options = {}) {
   const execCommand = options.execCommand ?? defaultExecCommand;
   const execTool = options.execTool ?? defaultExecTool;
   const skipBinaryCheck = Boolean(options.skipBinaryCheck);
+  const toolTimeoutMs = options.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
+  if (!Number.isFinite(toolTimeoutMs) || toolTimeoutMs <= 0) {
+    throw new ParityRefusalError(
+      "invalid-timeout",
+      `toolTimeoutMs must be a positive number, got "${toolTimeoutMs}"`,
+    );
+  }
 
   if (only && only !== "workrex") {
     throw new ParityRefusalError("invalid-only", `unsupported --only value "${only}" (expected "workrex")`);
@@ -420,22 +450,35 @@ export async function runParity(options = {}) {
     workrexBinary = resolveWorkrexBinary({
       explicitPath: options.workrexPath,
       rawPath: srcEnv.PATH ?? "",
+      nodeRoots,
     });
   } else if (needsWorkrex) {
     workrexBinary = resolveWorkrexBinary({
       rawPath: srcEnv.PATH ?? "",
+      nodeRoots,
     });
+  }
+
+  if (options.prefix !== undefined) {
+    if (typeof options.prefix !== "string" || !PREFIX_RE.test(options.prefix)) {
+      throw new ParityRefusalError(
+        "invalid-prefix",
+        `--prefix must start with a letter or digit and match ${PREFIX_RE}, got "${options.prefix}"`,
+      );
+    }
   }
 
   const rand = randomBytes(4).toString("hex");
   const runPrefix = options.prefix ? `${options.prefix}-${rand}` : `lp-${rand}`;
 
   const needsAnyToolExecution = needsWorkrex || needsLane;
-  const runRoot = needsAnyToolExecution ? mkdtempSync(join(tmpdir(), "lp-")) : null;
-  const forbiddenWorkrexPaths = collectForbiddenWorkrexPaths(workrexBinary, srcEnv.PATH ?? "");
+  const runRoot = needsAnyToolExecution ? realpathSync(mkdtempSync(join(tmpdir(), "lp-"))) : null;
 
   let rexAdapter = null;
   let rexServer = options.rexServer ?? null;
+  let rexSocketDir = null;
+  let rexServerHandle = null;
+  let resolvedRexBin = null;
   let templateRepoDir = null;
 
   const results = [];
@@ -458,10 +501,88 @@ export async function runParity(options = {}) {
     if (needsAnyToolExecution) {
       if (options.rex) {
         rexAdapter = options.rex;
-        rexServer = rexServer ?? srcEnv.REX_SERVER ?? "local";
+        if (typeof options.startRexServer === "function") {
+          const serverDirs = {
+            home: join(runRoot, "_rex", "h"),
+            config: join(runRoot, "_rex", "c"),
+            state: join(runRoot, "_rex", "s"),
+            cache: join(runRoot, "_rex", "k"),
+            claude: join(runRoot, "_rex", "cl"),
+            codex: join(runRoot, "_rex", "cx"),
+            grok: join(runRoot, "_rex", "gr"),
+            pi: join(runRoot, "_rex", "pi"),
+            tmp: join(runRoot, "_rex", "t"),
+          };
+          rexServerHandle = await options.startRexServer({
+            rexBin: options.rexBin,
+            serverDirs,
+            sourceEnv: srcEnv,
+            readyTimeoutMs: options.rexReadyTimeoutMs,
+          });
+          rexServer = rexServer ?? rexServerHandle.address;
+          rexSocketDir = rexServerHandle.socketDir;
+        } else {
+          rexSocketDir = ensureRealDir(join(runRoot, "_sock"));
+          const defaultSocketAddr = `unix://${join(rexSocketDir, "s.sock")}`;
+          rexServer = rexServer ?? defaultSocketAddr;
+          let fakeStopped = false;
+          rexServerHandle = {
+            address: rexServer,
+            socketDir: rexSocketDir,
+            isAlive: () => !fakeStopped,
+            async stop() {
+              fakeStopped = true;
+            },
+          };
+        }
       } else {
-        rexServer = rexServer ?? discoverRexServer({ sourceEnv: srcEnv });
-        rexAdapter = createRexAdapter({ server: rexServer, sourceEnv: srcEnv });
+        resolvedRexBin = resolveRexBinary({ rexBin: options.rexBin, sourceEnv: srcEnv });
+        const serverDirs = {
+          home: join(runRoot, "_rex", "h"),
+          config: join(runRoot, "_rex", "c"),
+          state: join(runRoot, "_rex", "s"),
+          cache: join(runRoot, "_rex", "k"),
+          claude: join(runRoot, "_rex", "cl"),
+          codex: join(runRoot, "_rex", "cx"),
+          grok: join(runRoot, "_rex", "gr"),
+          pi: join(runRoot, "_rex", "pi"),
+          tmp: join(runRoot, "_rex", "t"),
+        };
+        const starter = options.startRexServer ?? startRexServer;
+        rexServerHandle = await starter({
+          rexBin: resolvedRexBin ?? options.rexBin,
+          serverDirs,
+          sourceEnv: srcEnv,
+          readyTimeoutMs: options.rexReadyTimeoutMs,
+        });
+        rexServer = rexServer ?? rexServerHandle.address;
+        rexSocketDir = rexServerHandle.socketDir;
+        rexAdapter = createRexAdapter({
+          rexBin: resolvedRexBin ?? options.rexBin ?? "rex",
+          server: rexServer,
+          socketDir: rexSocketDir,
+          serverEnv: rexServerHandle.env ?? {},
+        });
+      }
+
+      const probeDir = join(runRoot, "_probe");
+      if (typeof options.verifyPaneIsolation === "function") {
+        const probeReport = await options.verifyPaneIsolation({
+          rexAdapter,
+          serverEnv: rexServerHandle?.env ?? {},
+          probeDir,
+          prefix: runPrefix,
+        });
+        if (probeReport !== undefined) {
+          assertPaneIsolationReport(probeReport, rexServerHandle?.env ?? {});
+        }
+      } else if (!options.rex) {
+        await verifyRexPaneIsolation({
+          rexAdapter,
+          serverEnv: rexServerHandle?.env ?? {},
+          probeDir,
+          prefix: runPrefix,
+        });
       }
 
       templateRepoDir = join(runRoot, "_tpl");
@@ -479,7 +600,11 @@ export async function runParity(options = {}) {
 
     const runSingleTool = (tool, parityCase, caseIdx) => {
       const binaryPath = tool === "workrex" ? workrexBinary : laneInfo.path;
-      const expanded = expandCase(parityCase, { prefix: runPrefix });
+      const expanded = expandCase(parityCase, {
+        prefix: runPrefix,
+        nodePath,
+        stubPath: STUB_AGENT_PATH,
+      });
 
       const slotRoot = join(runRoot, `${caseIdx}${tool[0]}`);
       const runDirs = {
@@ -487,26 +612,29 @@ export async function runParity(options = {}) {
         state: join(slotRoot, "s"),
         cache: join(slotRoot, "k"),
         claude: join(slotRoot, "cl"),
+        codex: join(slotRoot, "cx"),
+        grok: join(slotRoot, "gr"),
+        pi: join(slotRoot, "pi"),
         tmp: join(slotRoot, "t"),
         helperHome: join(slotRoot, "h"),
+        rexBin: join(slotRoot, "rb"),
       };
-      const nobinDir = join(slotRoot, "nobin");
       const repoDir = join(slotRoot, "r");
       const worktreeDir = join(slotRoot, "w");
 
       for (const dir of [...Object.values(runDirs), worktreeDir]) {
         mkdirSync(dir, { recursive: true });
       }
-      createShadowWorkrexBin(nobinDir);
       cpSync(templateRepoDir, repoDir, { recursive: true });
 
-      const helperEnv = buildCleanHelperEnv(srcEnv, runDirs, nobinDir, nodeRoots);
+      const helperEnv = buildCleanHelperEnv(srcEnv, runDirs, nodeRoots);
 
       buildToolConfigs({
         xdgConfigHome: runDirs.config,
         stubPath: STUB_AGENT_PATH,
         nodePath,
         worktreeDir,
+        sourceEnv: srcEnv,
       });
 
       const normCtx = {
@@ -532,6 +660,7 @@ export async function runParity(options = {}) {
           rexSession: pane.sessionId,
           rexBlock: pane.blockId,
           nodeRoots,
+          rexBin: resolvedRexBin,
         });
 
         const runCtx = {
@@ -539,17 +668,24 @@ export async function runParity(options = {}) {
           repoDir,
           worktreeDir,
           ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+          rexServer,
+          socketDir: rexSocketDir,
+          isRexServerRunning: () => Boolean(rexServerHandle?.isAlive()),
+          nodeRoots,
           callerRexSession: srcEnv.REX_SESSION,
           callerRexBlock: srcEnv.REX_BLOCK,
           activeRexSession: pane.sessionId,
           activeRexBlock: pane.blockId,
           allowedAgents: ALLOWED_STUB_AGENTS,
+          nodePath,
+          stubPath: STUB_AGENT_PATH,
         };
 
         for (let stepIdx = 0; stepIdx < expanded.setup.length; stepIdx += 1) {
           const step = expanded.setup[stepIdx];
           if (step[0] === "{tool}") {
             const stepArgv = step.slice(1);
+            runCtx.worktreePaths = listCurrentWorktreePaths(execCommand, repoDir, helperEnv);
             assertLaunchGuard({
               tool,
               binaryPath,
@@ -567,6 +703,7 @@ export async function runParity(options = {}) {
               cwd: repoDir,
               env: toolEnv,
               stdin: "ignore",
+              timeoutMs: toolTimeoutMs,
             });
             if (tool === "lane" && res.code === 70) {
               slotResult = { missing: true, reason: "not implemented (exit 70 in setup)" };
@@ -587,31 +724,23 @@ export async function runParity(options = {}) {
               return slotResult;
             }
           } else {
-            validateSetupStep(step);
-            assertHelperNotWorkrex(
-              step[0],
-              repoDir,
-              [helperEnv.PATH, srcEnv.PATH ?? ""],
-              forbiddenWorkrexPaths,
-            );
-            const res = execCommand(step[0], step.slice(1), {
-              cwd: repoDir,
-              env: helperEnv,
-            });
-            if (res.code === 126 && res.stderr.includes(WORKREX_BLOCKED_MARKER)) {
-              throw new ParityRefusalError(
-                "direct-workrex-setup",
-                "setup step attempted to invoke workrex outside {tool}",
-              );
-            }
-            if (res.code !== 0) {
-              throw new Error(
-                `setup step "${step.join(" ")}" failed (exit ${res.code}): ${res.stderr.trim()}`,
-              );
+            validateSetupStep(step, { nodePath, stubPath: STUB_AGENT_PATH });
+            if (step[0] === "write") {
+              writeSetupFile(repoDir, step[1], step[2]);
+            } else if (step[0] === "commit") {
+              runSafeGit(execCommand, repoDir, ["add", "-A"], helperEnv);
+              runSafeGit(execCommand, repoDir, ["commit", "--allow-empty", "-m", step[1]], helperEnv);
+            } else if (step[0] === "branch") {
+              const args = ["branch", "--", step[1]];
+              if (step[2]) args.push(step[2]);
+              runSafeGit(execCommand, repoDir, args, helperEnv);
+            } else if (step[0] === "checkout") {
+              runSafeGit(execCommand, repoDir, ["checkout", step[1]], helperEnv);
             }
           }
         }
 
+        runCtx.worktreePaths = listCurrentWorktreePaths(execCommand, repoDir, helperEnv);
         assertLaunchGuard({
           tool,
           binaryPath,
@@ -630,6 +759,7 @@ export async function runParity(options = {}) {
           cwd: repoDir,
           env: toolEnv,
           stdin: "ignore",
+          timeoutMs: toolTimeoutMs,
         });
 
         if (tool === "lane" && mainRes.code === 70) {
@@ -637,11 +767,11 @@ export async function runParity(options = {}) {
           return slotResult;
         }
 
-        const worktreeStdout = runHelperCommand(
+        const worktreeStdout = runSafeGit(
           execCommand,
-          "git",
+          repoDir,
           ["-C", repoDir, "worktree", "list", "--porcelain"],
-          { cwd: repoDir, env: helperEnv },
+          helperEnv,
         );
         const worktrees = parseWorktreePorcelain(worktreeStdout);
         const branches = collectBranches(execCommand, repoDir, helperEnv);
@@ -706,7 +836,11 @@ export async function runParity(options = {}) {
         return null;
       } finally {
         try {
-          rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+          if (typeof rexAdapter.resetSessions === "function") {
+            rexAdapter.resetSessions();
+          } else if (typeof rexAdapter.cleanup === "function") {
+            rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+          }
         } catch (err) {
           slotCleanupError = err;
         }
@@ -833,6 +967,19 @@ export async function runParity(options = {}) {
   } catch (err) {
     primaryError = err;
   } finally {
+    if (rexServerHandle) {
+      try {
+        await rexServerHandle.stop();
+      } catch (err) {
+        if (!cleanupError) cleanupError = err;
+      }
+    }
+    if (rexSocketDir && existsSync(rexSocketDir)) {
+      rmSync(rexSocketDir, { recursive: true, force: true });
+      if (existsSync(rexSocketDir) && !cleanupError) {
+        cleanupError = new Error(`parity Rex socket directory survived cleanup: ${rexSocketDir}`);
+      }
+    }
     if (runRoot) {
       rmSync(runRoot, { recursive: true, force: true });
       if (existsSync(runRoot) && !cleanupError) {

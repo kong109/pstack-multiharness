@@ -1,25 +1,62 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter as PATH_DELIMITER, isAbsolute, join, resolve } from "node:path";
 
-import { scrubPath } from "./env.mjs";
+import { buildRexServerEnv, buildServerGitConfig } from "./env.mjs";
+import { assertSocketInsideDir } from "./path-guard.mjs";
+import { ParityRefusalError } from "./policy.mjs";
 
-function buildCleanRexEnv(sourceEnv = {}, server) {
-  const env = {};
-  if (sourceEnv.HOME) env.HOME = sourceEnv.HOME;
-  if (sourceEnv.USER) env.USER = sourceEnv.USER;
-  if (sourceEnv.PATH) {
-    const nodeRoots = sourceEnv.WORKREX_NODE_ROOT ? [sourceEnv.WORKREX_NODE_ROOT] : [];
-    env.PATH = scrubPath(sourceEnv.PATH, { nodeRoots });
+const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
+export const MIN_READY_POLL_INTERVAL_MS = 1_000;
+
+function isExecutableFile(filePath) {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
   }
-  if (server) env.REX_SERVER = server;
-  return env;
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
 function defaultExec(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, {
     cwd: opts.cwd,
     env: opts.env,
+    input: opts.input,
+    timeout: opts.timeoutMs ?? 15_000,
+    killSignal: "SIGKILL",
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [opts.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
   });
   if (res.error) throw res.error;
   return {
@@ -37,20 +74,316 @@ function parseJsonOutput(label, stdout) {
   }
 }
 
-export function discoverRexServer({ rexBin = "rex", sourceEnv = {}, exec = defaultExec } = {}) {
-  if (typeof sourceEnv.REX_SERVER === "string" && sourceEnv.REX_SERVER.trim().length > 0) {
-    return sourceEnv.REX_SERVER.trim();
+export function assertRunOwnedSocket(server, socketDir) {
+  if (typeof server !== "string" || !server.startsWith("unix://")) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `Rex server address must be a run-owned unix:// socket, got "${server ?? ""}"`,
+    );
   }
-  const res = exec(rexBin, ["whoami", "--json"], { env: buildCleanRexEnv(sourceEnv) });
-  if (res.code !== 0) {
-    throw new Error(`rex whoami failed (exit ${res.code}): ${res.stderr.trim()}`);
+  if (typeof socketDir !== "string" || socketDir.length === 0) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      "Rex adapter requires the run-owned socketDir to verify server ownership",
+    );
   }
-  const parsed = parseJsonOutput("rex whoami", res.stdout);
-  const endpoint = parsed?.endpoint ?? parsed?.server;
-  if (typeof endpoint !== "string" || endpoint.length === 0) {
-    throw new Error("rex whoami --json did not return an endpoint");
+  const sockPath = server.slice("unix://".length);
+  if (!isAbsolute(sockPath)) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `Rex socket path must be absolute: "${sockPath}"`,
+    );
   }
-  return endpoint;
+  assertSocketInsideDir(sockPath, socketDir, "invalid-rex-server");
+}
+
+export function resolveRexBinary({ rexBin, sourceEnv = {} } = {}) {
+  if (typeof rexBin === "string" && rexBin.length > 0) {
+    if (isAbsolute(rexBin) || rexBin.includes("/") || rexBin.includes("\\")) {
+      const resolved = resolve(rexBin);
+      return isExecutableFile(resolved) ? resolved : null;
+    }
+    for (const dir of (sourceEnv.PATH ?? "").split(PATH_DELIMITER).filter(Boolean)) {
+      const candidate = join(dir, rexBin);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
+    return null;
+  }
+
+  const binNames = process.platform === "win32" ? ["rex.exe", "rex"] : ["rex"];
+  for (const dir of (sourceEnv.PATH ?? "").split(PATH_DELIMITER).filter(Boolean)) {
+    for (const name of binNames) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
+  }
+
+  if (typeof sourceEnv.HOME === "string" && sourceEnv.HOME.length > 0) {
+    const macBundle = join(
+      sourceEnv.HOME,
+      "Library",
+      "Application Support",
+      "com.superlogical.rex",
+      "RexServer",
+      "Versions",
+      "Current",
+      "Rex Server.app",
+      "Contents",
+      "MacOS",
+      "rex",
+    );
+    if (isExecutableFile(macBundle)) return macBundle;
+  }
+
+  return null;
+}
+
+export function createShortSocketDir() {
+  const base = process.platform === "win32" ? tmpdir() : "/tmp";
+  const rawDir = mkdtempSync(join(base, "rx"));
+  const socketDir = realpathSync(rawDir);
+  const socketPath = join(socketDir, "s.sock");
+
+  if (process.platform !== "win32" && Buffer.byteLength(socketPath) >= 104) {
+    rmSync(socketDir, { recursive: true, force: true });
+    throw new ParityRefusalError(
+      "socket-path-too-long",
+      `Rex socket path exceeds 104-byte Unix socket limit (${Buffer.byteLength(socketPath)} bytes): ${socketPath}`,
+    );
+  }
+
+  return {
+    socketDir,
+    socketPath,
+    address: `unix://${socketPath}`,
+    stateDir: join(socketDir, "state"),
+    emptyConfigPath: join(socketDir, "empty.conf"),
+  };
+}
+
+export async function stopRexServer(handle, { sigtermTimeoutMs = 5000, sigkillTimeoutMs = 3000 } = {}) {
+  if (!handle) return;
+  const pid = handle.pid;
+  if (!Number.isInteger(pid) || pid <= 0) {
+    handle._stopped = true;
+    return;
+  }
+
+  const isDead = () => (typeof handle._hasExited === "function" && handle._hasExited()) || !isPidAlive(pid);
+
+  if (isDead()) {
+    handle._stopped = true;
+    return;
+  }
+
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (err) {
+    if (err?.code === "ESRCH") {
+      handle._stopped = true;
+      return;
+    }
+    throw err;
+  }
+
+  const termDeadline = Date.now() + sigtermTimeoutMs;
+  while (Date.now() < termDeadline) {
+    if (isDead()) {
+      handle._stopped = true;
+      return;
+    }
+    await sleep(50);
+  }
+
+  if (!isDead()) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch (err) {
+      if (err?.code !== "ESRCH") throw err;
+    }
+    if (process.platform !== "win32") {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+      }
+    }
+
+    const killDeadline = Date.now() + sigkillTimeoutMs;
+    while (Date.now() < killDeadline) {
+      if (isDead()) {
+        handle._stopped = true;
+        return;
+      }
+      await sleep(100);
+    }
+  }
+
+  handle._stopped = true;
+  if (!isDead()) {
+    throw new Error(`isolated Rex server (pid ${pid}) survived SIGKILL`);
+  }
+}
+
+export async function startRexServer({
+  rexBin,
+  serverDirs,
+  sourceEnv = {},
+  readyTimeoutMs = 15_000,
+  readyPollIntervalMs = MIN_READY_POLL_INTERVAL_MS,
+  socketInfo = null,
+  exec = defaultExec,
+} = {}) {
+  const resolvedBin = resolveRexBinary({ rexBin, sourceEnv });
+  if (!resolvedBin) {
+    throw new ParityRefusalError("rex-not-found", "rex binary not found on PATH or standard install location");
+  }
+
+  const pollIntervalMs = Math.max(
+    MIN_READY_POLL_INTERVAL_MS,
+    Number.isFinite(readyPollIntervalMs) ? readyPollIntervalMs : MIN_READY_POLL_INTERVAL_MS,
+  );
+  const createdSocketDir = !socketInfo;
+  const sock = socketInfo ?? createShortSocketDir();
+
+  for (const dir of [
+    sock.stateDir,
+    serverDirs.home,
+    serverDirs.config,
+    serverDirs.state,
+    serverDirs.cache,
+    serverDirs.claude,
+    serverDirs.codex,
+    serverDirs.grok,
+    serverDirs.pi,
+    serverDirs.tmp,
+  ]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  writeFileSync(sock.emptyConfigPath, "", "utf8");
+  buildServerGitConfig({ destPath: join(serverDirs.config, "gitconfig") });
+
+  const serverEnv = buildRexServerEnv({
+    serverDirs,
+    rexServer: sock.address,
+    sourceEnv,
+  });
+
+  const logPath = join(sock.socketDir, "server.log");
+  const logFd = openSync(logPath, "a");
+
+  let child;
+  try {
+    child = spawn(
+      resolvedBin,
+      [
+        "server",
+        "run",
+        "--listen",
+        sock.address,
+        "--state-dir",
+        sock.stateDir,
+        "--restore=false",
+        "--config",
+        sock.emptyConfigPath,
+      ],
+      {
+        env: serverEnv,
+        stdio: ["ignore", logFd, logFd],
+        detached: true,
+      },
+    );
+  } finally {
+    closeSync(logFd);
+  }
+
+  let exited = false;
+  let exitCode = null;
+  let exitSignal = null;
+  let spawnError = null;
+  child.once("exit", (code, signal) => {
+    exited = true;
+    exitCode = code;
+    exitSignal = signal;
+  });
+  child.once("error", (err) => {
+    spawnError = err;
+    exited = true;
+  });
+  child.unref();
+
+  const handle = {
+    address: sock.address,
+    socketPath: sock.socketPath,
+    socketDir: sock.socketDir,
+    stateDir: sock.stateDir,
+    emptyConfigPath: sock.emptyConfigPath,
+    pid: child.pid,
+    logPath,
+    env: serverEnv,
+    _stopped: false,
+    _hasExited: () => exited || child.exitCode !== null,
+    isAlive() {
+      return !handle._stopped && !exited && child.exitCode === null && isPidAlive(child.pid);
+    },
+    async stop() {
+      return stopRexServer(handle);
+    },
+  };
+
+  const readLogTail = () => {
+    try {
+      return readFileSync(logPath, "utf8").trim().slice(-600);
+    } catch {
+      return "";
+    }
+  };
+
+  const deadline = Date.now() + readyTimeoutMs;
+  let lastErr = "";
+
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`failed to spawn isolated Rex server: ${spawnError.message}`);
+      }
+      if (exited || child.exitCode !== null) {
+        const logTail = readLogTail();
+        throw new Error(
+          `isolated Rex server exited prematurely (code=${exitCode ?? child.exitCode}, signal=${exitSignal ?? "none"})${logTail ? `: ${logTail}` : ""}`,
+        );
+      }
+
+      try {
+        const probe = exec(
+          resolvedBin,
+          ["--autostart=false", "-S", sock.address, "whoami", "--json"],
+          { env: serverEnv, timeoutMs: 2000 },
+        );
+        if (probe.code === 0) {
+          return handle;
+        }
+        lastErr = probe.stderr.trim() || probe.stdout.trim();
+      } catch (err) {
+        lastErr = err?.message ?? String(err);
+      }
+
+      await sleep(pollIntervalMs);
+    }
+
+    const logTail = readLogTail();
+    throw new Error(
+      `isolated Rex server did not become ready within ${readyTimeoutMs}ms${lastErr ? ` (${lastErr})` : ""}${logTail ? `: ${logTail}` : ""}`,
+    );
+  } catch (err) {
+    try {
+      await stopRexServer(handle);
+    } catch {
+    }
+    if (createdSocketDir) {
+      rmSync(sock.socketDir, { recursive: true, force: true });
+    }
+    throw err;
+  }
 }
 
 function extractSessionsList(parsed) {
@@ -61,7 +394,10 @@ function extractSessionsList(parsed) {
 
 function countWindowBlocks(win) {
   if (Array.isArray(win?.layers)) {
-    return win.layers.reduce((sum, layer) => sum + (Array.isArray(layer?.blocks) ? layer.blocks.length : 0), 0);
+    return win.layers.reduce(
+      (sum, layer) => sum + (Array.isArray(layer?.blocks) ? layer.blocks.length : 0),
+      0,
+    );
   }
   if (Array.isArray(win?.blocks)) return win.blocks.length;
   if (Array.isArray(win?.block_ids)) return win.block_ids.length;
@@ -79,15 +415,44 @@ function countSessionBlocks(session) {
   return 0;
 }
 
-export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec = defaultExec } = {}) {
-  const preexistingIds = new Set();
-  let baselineCaptured = false;
+function shellBlock(cwd, shell) {
+  const options = {
+    shell: "none",
+    login: false,
+    command: [shell, "-l"],
+  };
+  if (cwd) options.cwd = cwd;
+  return {
+    block: {
+      flavor: "com.superlogical.terminal.shell",
+      options,
+    },
+  };
+}
 
-  function runRex(args, cwd) {
-    const fullArgs = server ? ["-S", server, ...args] : args;
+export function createRexAdapter({
+  rexBin = "rex",
+  server,
+  socketDir,
+  serverEnv = {},
+  exec = defaultExec,
+  timeoutMs = 15_000,
+} = {}) {
+  assertRunOwnedSocket(server, socketDir);
+
+  const shell =
+    typeof serverEnv.SHELL === "string" && ALLOWED_SYSTEM_SHELLS.has(serverEnv.SHELL)
+      ? serverEnv.SHELL
+      : "/bin/sh";
+
+  function runRex(args, opts = {}) {
+    assertRunOwnedSocket(server, socketDir);
+    const fullArgs = ["--autostart=false", "-S", server, ...args];
     const res = exec(rexBin, fullArgs, {
-      cwd,
-      env: buildCleanRexEnv(sourceEnv, server),
+      cwd: opts.cwd,
+      env: serverEnv,
+      input: opts.input,
+      timeoutMs,
     });
     if (res.code !== 0) {
       throw new Error(`rex ${args.join(" ")} failed (exit ${res.code}): ${res.stderr.trim()}`);
@@ -95,26 +460,30 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
     return res.stdout;
   }
 
+  function apiCall(method, payload = {}, opts = {}) {
+    const out = runRex(["api", "call", method, "-"], {
+      cwd: opts.cwd,
+      input: JSON.stringify(payload),
+    });
+    if (!out.trim()) return {};
+    return parseJsonOutput(`rex api call ${method}`, out);
+  }
+
   return {
     createSession(label, cwd) {
-      if (!baselineCaptured) {
-        try {
-          const existing = extractSessionsList(
-            parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])),
-          );
-          for (const s of existing) {
-            const sId = s.id ?? s.session_id ?? s.sessionId;
-            if (sId) preexistingIds.add(sId);
-          }
-          baselineCaptured = true;
-        } catch {
-          baselineCaptured = false;
-        }
-      }
-      const args = ["new", label, "--window", "init"];
-      if (cwd) args.push("-c", cwd);
-      args.push("--json");
-      const parsed = parseJsonOutput("rex new", runRex(args, cwd));
+      const parsed = apiCall(
+        "session.create",
+        {
+          label,
+          initial_windows: [
+            {
+              window_label: "init",
+              layout: shellBlock(cwd, shell),
+            },
+          ],
+        },
+        { cwd },
+      );
       const sessionId = parsed.session_id ?? parsed.sessionId ?? parsed.id;
       const firstInitial = parsed.initial_windows?.[0];
       const initWindowId =
@@ -133,22 +502,31 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
         parsed.windows?.[0]?.blocks?.[0]?.id ??
         null;
       if (!sessionId) {
-        throw new Error("rex new --json did not return a session id");
+        throw new Error("rex api call session.create did not return a session id");
       }
-      preexistingIds.delete(sessionId);
       return { sessionId, label, initWindowId, initBlockId };
     },
 
     createCasePane(sessionId, label, cwd) {
-      const args = ["window", "new", "-s", sessionId, label, "--focus=false"];
-      if (cwd) args.push("-c", cwd);
-      args.push("--json");
-      const parsed = parseJsonOutput("rex window new", runRex(args, cwd));
+      const parsed = apiCall(
+        "session.new_window",
+        {
+          session_id: sessionId,
+          window_label: label,
+          layout: shellBlock(cwd, shell),
+          focus: false,
+        },
+        { cwd },
+      );
       const windowId = parsed.window_id ?? parsed.windowId ?? parsed.id ?? null;
       const blockId =
-        parsed.block_id ?? parsed.blockId ?? parsed.block_ids?.[0] ?? parsed.blocks?.[0]?.id ?? null;
+        parsed.block_id ??
+        parsed.blockId ??
+        parsed.block_ids?.[0] ??
+        parsed.blocks?.[0]?.id ??
+        null;
       if (!blockId) {
-        throw new Error("rex window new --json did not return a block id");
+        throw new Error("rex api call session.new_window did not return a block id");
       }
       return {
         sessionId: parsed.session_id ?? parsed.sessionId ?? sessionId,
@@ -158,13 +536,13 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
     },
 
     collectSessions(callerSessionId, prefix) {
-      const sessions = extractSessionsList(parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])));
+      const sessions = extractSessionsList(apiCall("session.list", {}));
       const descriptors = [];
 
       const resolveSessionDetail = (s, sId) => {
         if (Array.isArray(s.windows)) return s;
         if (!sId) return s;
-        return parseJsonOutput("rex session inspect", runRex(["session", "inspect", sId, "--json"]));
+        return apiCall("session.view", { session_id: sId });
       };
 
       for (const s of sessions) {
@@ -206,30 +584,160 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
       return descriptors;
     },
 
-    cleanup(callerSessionId, prefix) {
-      const isOwnedSession = (s) => {
+    resetSessions() {
+      const before = extractSessionsList(apiCall("session.list", {}));
+      for (const s of before) {
         const sId = s.id ?? s.session_id ?? s.sessionId;
-        const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-        if (sId === callerSessionId) return true;
-        if (!baselineCaptured) return false;
-        if (sId && preexistingIds.has(sId)) return false;
-        return Boolean(prefix && sLabel.includes(prefix));
-      };
-
-      const before = extractSessionsList(parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])));
-      const toKill = before.filter(isOwnedSession);
-
-      for (const s of toKill) {
-        const sId = s.id ?? s.session_id ?? s.sessionId;
-        if (sId) runRex(["session", "kill", sId]);
+        if (sId) apiCall("session.destroy", { session_id: sId });
       }
+      const after = extractSessionsList(apiCall("session.list", {}));
+      if (after.length > 0) {
+        const names = after.map((s) => s.label ?? s.id ?? s.session_id).join(", ");
+        throw new Error(`Rex session reset left surviving sessions: ${names}`);
+      }
+    },
 
-      const after = extractSessionsList(parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])));
-      const remaining = after.filter(isOwnedSession);
-      if (remaining.length > 0) {
-        const names = remaining.map((s) => s.label ?? s.id ?? s.session_id).join(", ");
-        throw new Error(`Rex cleanup left surviving parity sessions: ${names}`);
+    blockCall(blockId, method, args = {}) {
+      const out = runRex(["block", "call", "-b", blockId, method, "-"], {
+        input: JSON.stringify(args),
+      });
+      const trimmed = out.trim();
+      if (!trimmed) return {};
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return out;
       }
     },
   };
+}
+
+function canonComparePath(p) {
+  if (typeof p !== "string" || p.length === 0) return "";
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export function assertPaneIsolationReport(report, expectedEnv = {}) {
+  if (!report || typeof report !== "object") {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      "Rex pane isolation probe returned no report",
+    );
+  }
+
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
+    if (!expectedEnv[key]) continue;
+    const actual = canonComparePath(report[key]);
+    const expected = canonComparePath(expectedEnv[key]);
+    if (!actual || actual !== expected) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `Rex pane login shell received wrong ${key}: expected "${expectedEnv[key]}", got "${report[key] ?? ""}"`,
+      );
+    }
+  }
+
+  if (expectedEnv.REX_SERVER && report.REX_SERVER !== expectedEnv.REX_SERVER) {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      `Rex pane login shell received wrong REX_SERVER: expected "${expectedEnv.REX_SERVER}", got "${report.REX_SERVER ?? ""}"`,
+    );
+  }
+
+  if (expectedEnv.GIT_CONFIG_GLOBAL && report.GIT_CONFIG_GLOBAL !== undefined) {
+    const actualGit = canonComparePath(report.GIT_CONFIG_GLOBAL);
+    const expectedGit = canonComparePath(expectedEnv.GIT_CONFIG_GLOBAL);
+    if (!actualGit || actualGit !== expectedGit) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `Rex pane login shell received wrong GIT_CONFIG_GLOBAL: expected "${expectedEnv.GIT_CONFIG_GLOBAL}", got "${report.GIT_CONFIG_GLOBAL ?? ""}"`,
+      );
+    }
+  }
+
+  if (expectedEnv.GIT_CONFIG_NOSYSTEM && report.GIT_CONFIG_NOSYSTEM !== undefined) {
+    if (report.GIT_CONFIG_NOSYSTEM !== expectedEnv.GIT_CONFIG_NOSYSTEM) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `Rex pane login shell received wrong GIT_CONFIG_NOSYSTEM: expected "${expectedEnv.GIT_CONFIG_NOSYSTEM}", got "${report.GIT_CONFIG_NOSYSTEM ?? ""}"`,
+      );
+    }
+  }
+
+  if (typeof report.WORKREX === "string" && report.WORKREX.trim().length > 0) {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      `Rex pane login shell found workrex on PATH: "${report.WORKREX.trim()}"`,
+    );
+  }
+
+  if (typeof report.LANE === "string" && report.LANE.trim().length > 0) {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      `Rex pane login shell found lane on PATH: "${report.LANE.trim()}"`,
+    );
+  }
+}
+
+export async function verifyRexPaneIsolation({
+  rexAdapter,
+  serverEnv = {},
+  probeDir,
+  prefix = "lp-probe",
+  timeoutMs = 10_000,
+} = {}) {
+  mkdirSync(probeDir, { recursive: true });
+  const outFile = join(probeDir, "pane-isolation.env");
+  const tmpFile = `${outFile}.tmp`;
+  rmSync(outFile, { force: true });
+  rmSync(tmpFile, { force: true });
+
+  const session = rexAdapter.createSession(`${prefix}-probe`, probeDir);
+  try {
+    const pane = rexAdapter.createCasePane(session.sessionId, "probe-0", probeDir);
+    const quoteSingle = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+    const cmd = [
+      `printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_STATE_HOME=%s\\nXDG_CACHE_HOME=%s\\nREX_SERVER=%s\\nGIT_CONFIG_GLOBAL=%s\\nGIT_CONFIG_NOSYSTEM=%s\\nWORKREX=%s\\nLANE=%s\\n'`,
+      `"$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$REX_SERVER" "$GIT_CONFIG_GLOBAL" "$GIT_CONFIG_NOSYSTEM"`,
+      `"$(command -v workrex 2>/dev/null || true)"`,
+      `"$(command -v lane 2>/dev/null || true)"`,
+      `> ${quoteSingle(tmpFile)} && mv ${quoteSingle(tmpFile)} ${quoteSingle(outFile)}`,
+    ].join(" ");
+
+    rexAdapter.blockCall(pane.blockId, "write", { data: `${cmd}\n` });
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !existsSync(outFile)) {
+      await sleep(100);
+    }
+
+    if (!existsSync(outFile)) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `timed out after ${timeoutMs}ms waiting for Rex pane login shell isolation probe`,
+      );
+    }
+
+    const raw = readFileSync(outFile, "utf8");
+    const report = {};
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf("=");
+      if (idx === -1) continue;
+      report[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+
+    assertPaneIsolationReport(report, serverEnv);
+    return report;
+  } finally {
+    rmSync(outFile, { force: true });
+    rmSync(tmpFile, { force: true });
+    if (typeof rexAdapter.resetSessions === "function") {
+      rexAdapter.resetSessions();
+    }
+  }
 }

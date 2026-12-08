@@ -3,9 +3,9 @@
 import { isMain } from "./plugin.mjs";
 import { ParityLeakError } from "./lane-parity/compare.mjs";
 import { ParityRefusalError } from "./lane-parity/policy.mjs";
-import { runParity } from "./lane-parity/runner.mjs";
+import { ParityTimeoutError, runParity } from "./lane-parity/runner.mjs";
 
-export { runParity };
+export { ParityTimeoutError, runParity };
 
 export const USAGE = `Usage: tools/lane-parity.mjs [options]
 
@@ -108,7 +108,7 @@ async function main() {
     });
     process.exit(result.exitCode);
   } catch (err) {
-    if (err instanceof ParityRefusalError || err instanceof ParityLeakError) {
+    if (err instanceof ParityRefusalError || err instanceof ParityLeakError || err instanceof ParityTimeoutError) {
       process.stderr.write(`Error: ${err.message}\n`);
       process.exit(2);
     }

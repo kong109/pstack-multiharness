@@ -4,6 +4,15 @@ import { pathToFileURL } from "node:url";
 
 import { ParityRefusalError, validateCase } from "./policy.mjs";
 
+export function shellQuoteIfNeeded(value) {
+  if (typeof value !== "string") return "";
+  if (value.length === 0) return "''";
+  if (/[\s"'\\$`!&|;()<>?*~#]/.test(value)) {
+    return `'${value.replace(/'/g, "'\\''")}'`;
+  }
+  return value;
+}
+
 export async function loadCases(casesPath, opts = {}) {
   if (!casesPath || !existsSync(casesPath)) return [];
 
@@ -52,9 +61,9 @@ export async function loadCases(casesPath, opts = {}) {
   return loaded;
 }
 
-export function expandCase(parityCase, { prefix, host } = {}) {
-  const expandToken = (token) => {
-    let out = token;
+export function expandCase(parityCase, { prefix, host, nodePath, stubPath } = {}) {
+  const expandText = (text) => {
+    let out = text;
     if (prefix !== undefined) {
       out = out.split("{prefix}").join(prefix);
     }
@@ -64,9 +73,44 @@ export function expandCase(parityCase, { prefix, host } = {}) {
     return out;
   };
 
+  const expandArgvTokens = (tokens) => {
+    const out = [];
+    for (const token of tokens) {
+      if (token === "{stub}" && nodePath && stubPath) {
+        out.push(nodePath, stubPath);
+      } else {
+        out.push(expandText(token));
+      }
+    }
+    return out;
+  };
+
+  const stubCommandString =
+    nodePath && stubPath ? `${shellQuoteIfNeeded(nodePath)} ${shellQuoteIfNeeded(stubPath)}` : null;
+
+  const expandStep = (step) => {
+    if (!Array.isArray(step) || step.length === 0) return step;
+    if (step[0] === "{tool}") {
+      return ["{tool}", ...expandArgvTokens(step.slice(1))];
+    }
+    if (step[0] === "write" && step.length === 3) {
+      const relPath = expandText(step[1]);
+      let content = expandText(step[2]);
+      if (stubCommandString !== null) {
+        content = content.replace(
+          /exec \{stub\} --(?=$|["'\s])/g,
+          `exec ${stubCommandString} --mode agent --`,
+        );
+        content = content.split("{stub}").join(stubCommandString);
+      }
+      return ["write", relPath, content];
+    }
+    return step.map(expandText);
+  };
+
   return {
     ...parityCase,
-    setup: parityCase.setup.map((step) => step.map(expandToken)),
-    argv: parityCase.argv.map(expandToken),
+    setup: parityCase.setup.map(expandStep),
+    argv: expandArgvTokens(parityCase.argv),
   };
 }

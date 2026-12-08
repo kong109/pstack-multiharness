@@ -217,6 +217,10 @@ describe("Rex driver pure helpers & contract shape", () => {
       ["End", "end"],
       ["PPage", "pageup"],
       ["NPage", "pagedown"],
+      ["PageUp", "pageup"],
+      ["PageDown", "pagedown"],
+      ["PgUp", "pageup"],
+      ["PgDn", "pagedown"],
       ["F1", "f1"],
       ["F12", "f12"],
       ["C-c", "ctrl+c"],
@@ -275,7 +279,7 @@ describe("Rex driver pure helpers & contract shape", () => {
 
   test("wrapForNonPosixShell leaves POSIX/Windows shells untouched and wraps non-POSIX Unix shells", () => {
     const cmd = "FOO='bar' echo hi";
-    for (const posix of ["sh", "bash", "zsh", "-zsh", "/bin/bash", "dash", "ksh", "pwsh", "powershell", "cmd"]) {
+    for (const posix of ["sh", "bash", "zsh", "-zsh", "/bin/bash", "dash", "ksh", "pwsh", "powershell", "cmd", "login", "/usr/bin/login"]) {
       expect(wrapForNonPosixShell(cmd, posix)).toBe(cmd);
     }
     expect(wrapForNonPosixShell(cmd, null)).toBe(cmd);
@@ -320,6 +324,17 @@ describe("Rex driver pure helpers & contract shape", () => {
       { state: "working", updated_at: "2026-01-01T00:00:01Z", owner: { pid: 999, name: "other" } },
     ];
     expect(selectProgramStatus(wrongOwnerOnly, fg)).toBeNull();
+
+    const jsonNullOwner = [
+      { state: "working", updated_at: "2026-01-01T00:00:02Z", owner: { pid: null, name: null } },
+    ];
+    expect(selectProgramStatus(jsonNullOwner, fg)?.state).toBe("working");
+
+    const winFg = { pid: 77, command: "C:\\Program Files\\nodejs\\node.exe" };
+    const winRec = [
+      { state: "blocked", updated_at: "2026-01-01T00:00:03Z", owner: { pid: 77, name: "node.exe" } },
+    ];
+    expect(selectProgramStatus(winRec, winFg)?.state).toBe("blocked");
   });
 
   test("buildWindowLayout builds nested splits with target, percentage, skipped panes, and API rev env rules", () => {
@@ -397,6 +412,12 @@ describe("Rex driver pure helpers & contract shape", () => {
         },
       },
     });
+
+    const fullPct = buildWindowLayout(
+      [{}, { split: "horizontal", percentage: 100 }],
+      { cwd: "/work", apiRevision: 31 },
+    );
+    expect(fullPct.layout.split.ratio).toBe(0.05);
   });
 
   test("reportsState returns true only for confirmed native OSC 7501 CLIs", () => {
@@ -553,7 +574,12 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
       });
 
-      const driver = createDriver({ transport, env: {}, defaultSession: "session:s1" });
+      const driver = createDriver({
+        transport,
+        env: {},
+        defaultSession: "session:s1",
+        existsLocal: (p) => p === "/local/src.txt",
+      });
       await driver.put(host, "/local/src.txt", host === null ? "/missing/dir/file.txt" : "C:\\missing\\dir\\file.txt");
       expect(cpAttempts).toBe(2);
 
@@ -563,6 +589,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         "cp",
         "-s",
         "session:s1",
+        "--",
         "/local/src.txt",
         host === null ? ":/missing/dir/file.txt" : ":/C:/missing/dir/file.txt",
       ]);
@@ -622,6 +649,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       expect(await driver.alive(paneRef)).toBe(false);
       await driver.rename(ref, "renamed-win");
       await driver.rename(sessRef, "renamed-sess");
+      await driver.rename(paneRef, "-renamed-pane");
       await driver.focus(ref);
       await driver.focus(sessRef);
       await driver.close(paneRef);
@@ -630,7 +658,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
       const stripped = calls.map((c) => stripHostPrefix(c.args));
       expect(stripped).toContainEqual(["send", "-s", "session:s1", "-b", "block:b1", "--", "hello"]);
-      expect(stripped).toContainEqual(["send-key", "-s", "session:s1", "-b", "block:b1", "enter"]);
+      expect(stripped).toContainEqual(["send-key", "-s", "session:s1", "-b", "block:b1", "--", "enter"]);
       expect(stripped).toContainEqual([
         "api",
         "call",
@@ -639,13 +667,16 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         "block.event",
         JSON.stringify({ block_id: "block:b1", event: { type: "paste", payload: { text: "a\nb" } } }),
       ]);
-      expect(stripped).toContainEqual(["send-key", "-s", "session:s1", "-b", "block:b1", "ctrl+c", "shift+tab", "enter"]);
+      expect(stripped).toContainEqual(["send-key", "-s", "session:s1", "-b", "block:b1", "--", "ctrl+c", "shift+tab", "enter"]);
       expect(stripped).toContainEqual(["capture", "-s", "session:s1", "-b", "block:b1", "--trim", "--unwrap"]);
       expect(stripped).toContainEqual(["block", "inspect", "-s", "session:s1", "block:b1", "--json"]);
-      expect(stripped).toContainEqual(["window", "rename", "-s", "session:s1", "window:w1", "renamed-win"]);
-      expect(stripped).toContainEqual(["session", "rename", "session:s2", "renamed-sess"]);
+      expect(stripped).toContainEqual(["window", "rename", "-s", "session:s1", "--", "window:w1", "renamed-win"]);
+      expect(stripped).toContainEqual(["session", "rename", "--", "session:s2", "renamed-sess"]);
+      expect(stripped).toContainEqual(["block", "rename", "-s", "session:s1", "--", "block:b3", "-renamed-pane"]);
       expect(stripped).toContainEqual(["block", "focus", "-s", "session:s1", "block:b1"]);
+      expect(stripped).toContainEqual(["do", "session.select", "--args", JSON.stringify({ session_id: "session:s1" })]);
       expect(stripped).toContainEqual(["block", "focus", "-s", "session:s2", "block:b2"]);
+      expect(stripped).toContainEqual(["do", "session.select", "--args", JSON.stringify({ session_id: "session:s2" })]);
       expect(stripped).toContainEqual(["block", "close", "-s", "session:s1", "block:b3"]);
       expect(stripped).toContainEqual(["window", "close", "-s", "session:s1", "window:w1"]);
       expect(stripped).toContainEqual(["kill", "session:s2"]);
@@ -1038,12 +1069,12 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     });
 
     phase = "working-2";
-    clockMs = Date.parse("2026-06-01T12:00:10.000Z");
+    clockMs = Date.parse("2026-06-01T12:00:15.400Z");
     const obs2 = await driver.status(ref);
     expect(obs2?.state).toBe("working");
     expect(obs2?.changedAt).toBe("2026-06-01T12:00:05.000Z");
     expect(obs2?.activeAt).toBe("2026-06-01T12:00:12.000Z");
-    expect(obs2?.now).toBe("2026-06-01T12:00:12.000Z");
+    expect(obs2?.now).toBe("2026-06-01T12:00:15.000Z");
 
     phase = "done";
     clockMs = Date.parse("2026-06-01T12:00:25.100Z");
@@ -1099,7 +1130,11 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       return { code: 0, stdout: "{}" };
     });
 
-    const driver = createDriver({ transport, env: {} });
+    const driver = createDriver({
+      transport,
+      env: {},
+      timings: { watchAttachSyncMs: 0, clockProbeTimeoutMs: 5 },
+    });
     const ref = encodeRef({
       v: 1,
       kind: "window",
@@ -1116,6 +1151,19 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(streams.length).toBe(1);
     expect(streams[0].args).toEqual(["--autostart=false", "-S", "linux-box", "events", "-s", "session:s1", "--json"]);
 
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: {
+          session_id: "session:s1",
+          event: {
+            type: "client_connected",
+            payload: { connected_at: "2026-06-01T12:00:02.000Z" },
+          },
+        },
+      }),
+    );
+
     state = "working";
     streams[0].emitLine(
       JSON.stringify({
@@ -1130,7 +1178,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       }),
     );
 
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 20));
     expect(seen.some((o) => o?.state === "working")).toBe(true);
 
     state = "gone";
@@ -1157,7 +1205,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     const p2 = driver.watch(ref, (obs) => seen2.push(obs), ac2.signal);
     ac2.abort();
     await p2;
-    expect(streams[1].killed).toBe(true);
+    expect(streams.at(-1).killed).toBe(true);
     expect(seen2).toEqual([]);
   });
 
@@ -1342,6 +1390,381 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     await expect(driver.close(ref)).rejects.toThrow(LaneError);
   });
 
+  test("exec throws LaneError when rex wait fails with a server connection timeout (exit 4)", async () => {
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") return { stdout: JSON.stringify([{ session_id: "session:s1" }]) };
+      if (sub[0] === "api" && sub[4] === "session.new_block") return { stdout: JSON.stringify({ block_id: "block:b1" }) };
+      if (sub[0] === "wait") {
+        return { code: 4, stderr: "connecting to rex server: ssh: connect to host box: Operation timed out" };
+      }
+      return { code: 0, stdout: "" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    await expect(driver.exec("linux-box", ["echo", "hi"], { timeoutMs: 5000 })).rejects.toThrow(LaneError);
+  });
+
+  test("open inspects session when session.create omits block_ids inside initial_windows", async () => {
+    let inspected = false;
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") return { stdout: JSON.stringify({ api_revision: 37 }) };
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:new1",
+            initial_windows: [{ window_id: "window:w1" }],
+          }),
+        };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect" && sub[2] === "session:new1") {
+        inspected = true;
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:new1",
+            windows: [
+              {
+                window_id: "window:w1",
+                layers: [{ blocks: [{ block_id: "block:b0" }, { block_id: "block:b1" }] }],
+              },
+            ],
+          }),
+        };
+      }
+      if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+        return { stdout: JSON.stringify({ foreground: { pid: 10, name: "zsh" } }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = await driver.open(null, {
+      name: "sess-no-blocks",
+      cwd: "/work",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ run: "echo zero" }, { run: "echo one", agent: true, split: "horizontal", focus: true }] }],
+    });
+    expect(inspected).toBe(true);
+    expect(decodeRef(ref).blockId).toBe("block:b1");
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped).toContainEqual(["send", "-s", "session:new1", "-b", "block:b1", "--", "echo one"]);
+    expect(stripped).toContainEqual(["block", "focus", "-s", "session:new1", "block:b1"]);
+    expect(stripped.some((a) => a[0] === "do" && a[1] === "session.select")).toBe(false);
+  });
+
+  test("open with group and focus:true selects the grouped session on client", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") {
+        return { stdout: JSON.stringify({ api_revision: 37, session_id: "session:caller", window_id: "window:c" }) };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect") {
+        return { stdout: JSON.stringify({ session_id: "session:caller", label: "main", windows: [{ window_id: "window:c", label: "tab" }] }) };
+      }
+      if (sub[0] === "ls") return { stdout: JSON.stringify([{ session_id: "session:grp", label: "tab" }]) };
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: "window:gw", block_ids: ["block:gb"] }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: { REX_BLOCK: "block:caller" } });
+    await driver.open(null, {
+      name: "lane-g",
+      cwd: "/work",
+      mode: "window",
+      focus: true,
+      group: { project: "demo" },
+      windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+    });
+    expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+      "do",
+      "session.select",
+      "--args",
+      JSON.stringify({ session_id: "session:grp" }),
+    ]);
+  });
+
+  test("typePaneRun waits past macOS login wrapper and sends command unwrapped once shell starts", async () => {
+    let processReads = 0;
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") return { stdout: JSON.stringify({ api_revision: 37 }) };
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: "window:w1", block_ids: ["block:b1"] }) };
+      }
+      if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+        processReads += 1;
+        if (processReads <= 2) {
+          return { stdout: JSON.stringify({ child: { pid: 1, name: "login" }, foreground: { pid: 1, name: "login" } }) };
+        }
+        return { stdout: JSON.stringify({ child: { pid: 1, name: "login" }, foreground: { pid: 2, name: "zsh" } }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      defaultSession: "session:s1",
+      sleep: async () => {},
+    });
+    await driver.open(null, {
+      name: "login-wait",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ run: "echo ready" }] }],
+    });
+    expect(processReads).toBe(3);
+    expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+      "send",
+      "-s",
+      "session:s1",
+      "-b",
+      "block:b1",
+      "--",
+      "echo ready",
+    ]);
+  });
+
+  test("put rejects missing local file without running rex cp or remote mkdirSync", async () => {
+    const { transport, calls } = createFakeTransport(() => ({ code: 0, stdout: "" }));
+    const driver = createDriver({ transport, env: {}, existsLocal: () => false });
+    await expect(driver.put("linux-box", "-missing.md", "/remote/dest.md")).rejects.toThrow(LaneError);
+    expect(calls.length).toBe(0);
+  });
+
+  test("keys passes leading-dash keys after -- terminator", async () => {
+    const { transport, calls } = createFakeTransport(() => ({ code: 0, stdout: "" }));
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+    await driver.keys(ref, ["-", "PageUp"]);
+    expect(stripHostPrefix(calls[0].args)).toEqual(["send-key", "-s", "session:s1", "-b", "block:b1", "--", "-", "pageup"]);
+  });
+
+  test("status returns null when shell has foreground even with stale program_status record, throws on corrupt JSON, and extracts Windows app basename", async () => {
+    let mode = "shell-with-record";
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] !== "block" || sub[1] !== "call") return { code: 0, stdout: "{}" };
+      const method = sub[6];
+      if (method === "com.superlogical.terminal.process") {
+        if (mode === "shell-with-record") {
+          return { stdout: JSON.stringify({ child: { pid: 10, name: "zsh" }, foreground: { pid: 10, name: "zsh" } }) };
+        }
+        if (mode === "corrupt") {
+          return { stdout: "not valid json" };
+        }
+        return {
+          stdout: JSON.stringify({
+            foreground: { pid: 77, command: "C:\\Program Files\\nodejs\\node.exe" },
+          }),
+        };
+      }
+      if (method === "com.superlogical.terminal.program_status") {
+        return {
+          stdout: JSON.stringify({
+            records: [{ state: "working", updated_at: "2026-06-01T12:00:05Z" }],
+          }),
+        };
+      }
+      return { stdout: JSON.stringify({ title: "Win" }) };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    expect(await driver.status(ref)).toBeNull();
+
+    mode = "corrupt";
+    await expect(driver.status(ref)).rejects.toThrow(LaneError);
+
+    mode = "win-app";
+    const obs = await driver.status(ref);
+    expect(obs?.app).toBe("node.exe");
+    expect(obs?.state).toBe("working");
+  });
+
+  test("alive treats exit code 3 as not-found even when window name contains timeout", async () => {
+    const { transport } = createFakeTransport(() => ({
+      code: 3,
+      stderr: 'window "timeout-unreachable" not found',
+    }));
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+    expect(await driver.alive(ref)).toBe(false);
+  });
+
+  test("remote status measures and caches remote host clock offset for both ahead and behind clocks", async () => {
+    for (const [hostName, offsetSec] of [
+      ["ahead-host", 30],
+      ["behind-host", -30],
+    ]) {
+      const localBaseMs = Date.parse("2026-06-01T12:00:00.000Z");
+      const remoteAtMs = localBaseMs + offsetSec * 1000;
+      const { transport, streams } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "block" && sub[1] === "call") {
+          const method = sub[6];
+          if (method === "com.superlogical.terminal.process") {
+            return { stdout: JSON.stringify({ foreground: { pid: 42, name: "claude" } }) };
+          }
+          if (method === "com.superlogical.terminal.program_status") {
+            return {
+              stdout: JSON.stringify({
+                records: [
+                  {
+                    state: "done",
+                    updated_at: new Date(remoteAtMs - 5000).toISOString(),
+                    owner: { pid: 42, name: "claude" },
+                  },
+                ],
+              }),
+            };
+          }
+          return { stdout: JSON.stringify({ title: "" }) };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const origSpawnStream = transport.spawnStream;
+      transport.spawnStream = (args, opts) => {
+        const stream = origSpawnStream(args, opts);
+        queueMicrotask(() => {
+          streams.at(-1).emitLine(
+            JSON.stringify({
+              type: "session_event",
+              payload: {
+                session_id: "session:s1",
+                event: {
+                  type: "client_connected",
+                  payload: { connected_at: new Date(remoteAtMs).toISOString() },
+                },
+              },
+            }),
+          );
+        });
+        return stream;
+      };
+
+      const driver = createDriver({ transport, env: {}, now: () => new Date(localBaseMs) });
+      const ref = encodeRef({
+        v: 1,
+        kind: "window",
+        host: hostName,
+        sessionId: "session:s1",
+        windowId: "window:w1",
+        blockId: "block:b1",
+      });
+
+      const obs1 = await driver.status(ref);
+      expect(obs1?.now).toBe(new Date(remoteAtMs).toISOString());
+      expect(streams.length).toBe(1);
+
+      const obs2 = await driver.status(ref);
+      expect(obs2?.now).toBe(new Date(remoteAtMs).toISOString());
+      expect(streams.length).toBe(1);
+    }
+  });
+
+  test("watch recovers state missed before attach via client_connected, avoids duplicate initial emit, aborts in-flight calls, and rejects on unexpected disconnect", async () => {
+    let state = "unknown";
+    /** @type {AbortSignal[]} */
+    const seenSignals = [];
+    const { transport, streams } = createFakeTransport((args, opts) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        if (opts?.signal) seenSignals.push(opts.signal);
+        const method = sub[6];
+        if (method === "com.superlogical.terminal.process") {
+          return { stdout: JSON.stringify({ foreground: { pid: 50, name: "claude" } }) };
+        }
+        if (method === "com.superlogical.terminal.program_status") {
+          if (state === "working") {
+            return {
+              stdout: JSON.stringify({
+                records: [{ state: "working", updated_at: "2026-06-01T12:00:05Z", owner: { pid: 50, name: "claude" } }],
+              }),
+            };
+          }
+          return { stdout: JSON.stringify({ records: [] }) };
+        }
+        return { stdout: JSON.stringify({ title: "" }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {}, timings: { watchAttachSyncMs: 0 } });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    const seen = [];
+    const ac = new AbortController();
+    const watchP = driver.watch(ref, (obs) => seen.push(obs), ac.signal);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seen).toEqual([]);
+
+    state = "working";
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: { session_id: "session:s1", event: { type: "client_connected", payload: {} } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seen.length).toBe(1);
+    expect(seen[0]?.state).toBe("working");
+
+    streams[0].emitLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: { session_id: "session:s1", event: { type: "client_connected", payload: {} } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seen.length).toBe(1);
+
+    expect(seenSignals.length).toBeGreaterThan(0);
+    ac.abort();
+    await watchP;
+    expect(seenSignals.every((s) => s.aborted)).toBe(true);
+
+    const acDisc = new AbortController();
+    const discPromise = driver.watch(ref, () => {}, acDisc.signal);
+    streams[1].emitClose(1, "ssh disconnected");
+    await expect(discPromise).rejects.toThrow(LaneError);
+  });
+
   test("exec creates and kills a temporary session when host has zero sessions", async () => {
     const { transport, calls } = createFakeTransport((args) => {
       const sub = stripHostPrefix(args);
@@ -1419,7 +1842,7 @@ describe("Rex driver real-Rex conformance on controller", () => {
       delete isolatedEnv.REX_BLOCK;
       delete isolatedEnv.REX_SESSION;
       delete isolatedEnv.REX_WINDOW;
-      delete isolatedEnv.REX_CLIENT;
+      isolatedEnv.REX_CLIENT = "probe-61-no-client";
 
       try {
         const inspectMain = runRawRex(["session", "inspect", mainSessionId, "--json"]);

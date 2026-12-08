@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { LaneError } from "../errors.mjs";
@@ -86,6 +87,10 @@ const NAMED_KEYS = Object.freeze({
   End: "end",
   PPage: "pageup",
   NPage: "pagedown",
+  PageUp: "pageup",
+  PageDown: "pagedown",
+  PgUp: "pageup",
+  PgDn: "pagedown",
   F1: "f1",
   F2: "f2",
   F3: "f3",
@@ -108,6 +113,7 @@ const MODIFIER_PREFIXES = Object.freeze([
 
 const POSIX_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "pdksh"]);
 const WINDOWS_SHELLS = new Set(["pwsh", "powershell", "cmd"]);
+const LOGIN_WRAPPERS = new Set(["login"]);
 const SHELL_NAMES = new Set([
   ...POSIX_SHELLS,
   ...WINDOWS_SHELLS,
@@ -119,7 +125,6 @@ const SHELL_NAMES = new Set([
   "elvish",
   "ion",
   "xonsh",
-  "login",
 ]);
 
 const DEFAULT_TIMINGS = Object.freeze({
@@ -127,6 +132,8 @@ const DEFAULT_TIMINGS = Object.freeze({
   execWaitSec: 120,
   readyTimeoutMs: 4_000,
   readyPollMs: 60,
+  watchAttachSyncMs: 250,
+  clockProbeTimeoutMs: 2_000,
 });
 
 const EXEC_HELPER_SCRIPT = [
@@ -324,18 +331,26 @@ export function groupedSessionLabel({ callerTabLabel = null, callerSessionLabel 
 }
 
 /**
+ * @param {string} value
+ * @returns {string}
+ */
+function exeBasename(value) {
+  return basename(value.replace(/\\/g, "/"));
+}
+
+/**
  * @param {string | null | undefined} raw
  * @returns {string}
  */
 function normalizeExeName(raw) {
   if (typeof raw !== "string" || raw.trim().length === 0) return "";
-  const base = basename(raw.trim().replace(/\\/g, "/"));
+  const base = exeBasename(raw.trim());
   return base.replace(/^-+/, "").replace(/\.exe$/i, "").toLowerCase();
 }
 
 /**
  * Wrap a POSIX shell command for non-POSIX Unix shells (fish, nu, csh, tcsh, etc.).
- * Leaves POSIX shells and Windows shells untouched.
+ * Leaves POSIX shells, Windows shells, and login wrappers untouched.
  *
  * @param {string} command
  * @param {string | null | undefined} shellName
@@ -343,7 +358,12 @@ function normalizeExeName(raw) {
  */
 export function wrapForNonPosixShell(command, shellName) {
   const normalized = normalizeExeName(shellName);
-  if (!normalized || POSIX_SHELLS.has(normalized) || WINDOWS_SHELLS.has(normalized)) {
+  if (
+    !normalized ||
+    POSIX_SHELLS.has(normalized) ||
+    WINDOWS_SHELLS.has(normalized) ||
+    LOGIN_WRAPPERS.has(normalized)
+  ) {
     return command;
   }
   if (normalized === "nu" || normalized === "nushell") {
@@ -369,12 +389,12 @@ function matchesForegroundName(ownerName, foreground) {
   for (const field of [foreground.name, foreground.argv0, foreground.command]) {
     if (typeof field === "string" && field.length > 0) {
       candidates.add(field);
-      candidates.add(basename(field));
+      candidates.add(exeBasename(field));
     }
   }
   if (Array.isArray(foreground.argv) && typeof foreground.argv[0] === "string" && foreground.argv[0].length > 0) {
     candidates.add(foreground.argv[0]);
-    candidates.add(basename(foreground.argv[0]));
+    candidates.add(exeBasename(foreground.argv[0]));
   }
   return candidates.has(ownerName);
 }
@@ -403,10 +423,10 @@ export function selectProgramStatus(records, foreground = null) {
     if (!isPlainObject(record)) return false;
     if (!record.owner || !foreground) return true;
     const owner = /** @type {Record<string, any>} */ (record.owner);
-    if (owner.pid !== undefined && foreground.pid !== undefined && owner.pid !== foreground.pid) {
+    if (owner.pid != null && foreground.pid != null && owner.pid !== foreground.pid) {
       return false;
     }
-    if (owner.name !== undefined && !matchesForegroundName(owner.name, foreground)) {
+    if (owner.name != null && !matchesForegroundName(owner.name, foreground)) {
       return false;
     }
     return true;
@@ -494,7 +514,7 @@ function mergeEnv(baseEnv, paneEnv) {
  * @returns {number}
  */
 function ratioFromPercentage(percentage) {
-  if (typeof percentage === "number" && Number.isFinite(percentage) && percentage >= 1 && percentage <= 99) {
+  if (typeof percentage === "number" && Number.isFinite(percentage) && percentage >= 1 && percentage <= 100) {
     return Math.min(0.95, Math.max(0.05, Number((1 - percentage / 100).toFixed(4))));
   }
   return 0.5;
@@ -669,7 +689,7 @@ function isShellForeground(proc) {
   const fg = proc.foreground;
   const fgName = normalizeExeName(fg.name ?? fg.argv0 ?? fg.command ?? (Array.isArray(fg.argv) ? fg.argv[0] : ""));
   if (!fgName) return false;
-  return SHELL_NAMES.has(fgName);
+  return SHELL_NAMES.has(fgName) || LOGIN_WRAPPERS.has(fgName);
 }
 
 /**
@@ -678,10 +698,10 @@ function isShellForeground(proc) {
  */
 function isConnectionError(res) {
   if (res.spawnError) return true;
-  if (res.timedOut) return true;
   if (res.code === 4) return true;
+  if (res.code === 3) return false;
   const msg = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
-  return /connecting to rex server|no such host|connection refused|unreachable|dial (?:tcp|unix)|timed out|timeout|server is not running|autostart|failed to connect|handshake|ssh:/i.test(
+  return /connecting to rex server|no such host|connection refused|unreachable|dial (?:tcp|unix)|operation timed out|i\/o timeout|context deadline exceeded|server is not running|autostart|failed to connect|handshake|ssh:/i.test(
     msg,
   );
 }
@@ -1061,6 +1081,7 @@ function createDefaultTransport({ rexBin, env, commandTimeoutMs }) {
  *   env?: Record<string, string | undefined>,
  *   now?: () => Date,
  *   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>,
+ *   existsLocal?: (path: string) => boolean,
  *   defaultSession?: string | null,
  *   execNodeBin?: string,
  *   timings?: Partial<typeof DEFAULT_TIMINGS>,
@@ -1071,6 +1092,7 @@ export function createDriver(deps = {}) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => new Date());
   const sleep = deps.sleep ?? defaultSleep;
+  const existsLocal = deps.existsLocal ?? existsSync;
   const defaultSession = typeof deps.defaultSession === "string" && deps.defaultSession.length > 0
     ? deps.defaultSession
     : null;
@@ -1090,6 +1112,8 @@ export function createDriver(deps = {}) {
   const shortBlockMethodHosts = new Set();
   /** @type {Map<string, { state: DriverState, changedAt: string | null }>} */
   const changedAtTracker = new Map();
+  /** @type {Map<string, number>} */
+  const remoteClockOffsetCache = new Map();
 
   /**
    * @param {string | null} host
@@ -1246,19 +1270,21 @@ export function createDriver(deps = {}) {
    * @param {string} sessionId
    * @param {string} blockId
    * @param {string} method
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<TransportResult & { parsed: any }>}
    */
-  async function callBlockMethod(host, sessionId, blockId, method) {
+  async function callBlockMethod(host, sessionId, blockId, method, opts = {}) {
     const key = hostKey(host);
     const shortName = method.includes(".") ? method.slice(method.lastIndexOf(".") + 1) : method;
     const primary = shortBlockMethodHosts.has(key) ? shortName : method;
-    let res = await runRex(host, ["block", "call", "-s", sessionId, "-b", blockId, primary]);
+    let res = await runRex(host, ["block", "call", "-s", sessionId, "-b", blockId, primary], opts);
     if (
       res.code !== 0 &&
+      !opts.signal?.aborted &&
       primary !== shortName &&
       /has no method|unknown method/i.test(`${res.stderr}\n${res.stdout}`)
     ) {
-      const retry = await runRex(host, ["block", "call", "-s", sessionId, "-b", blockId, shortName]);
+      const retry = await runRex(host, ["block", "call", "-s", sessionId, "-b", blockId, shortName], opts);
       if (retry.code === 0 || !/has no method|unknown method/i.test(`${retry.stderr}\n${retry.stdout}`)) {
         shortBlockMethodHosts.add(key);
         res = retry;
@@ -1285,16 +1311,16 @@ export function createDriver(deps = {}) {
       if (procRes.code === 0 && isPlainObject(procRes.parsed)) {
         const fg = procRes.parsed.foreground;
         const child = procRes.parsed.child;
-        if (isPlainObject(fg)) {
-          shellName =
-            (typeof fg.name === "string" && fg.name) ||
+        const candidate = isPlainObject(fg)
+          ? (typeof fg.name === "string" && fg.name) ||
             (typeof fg.argv0 === "string" && fg.argv0) ||
             (isPlainObject(child) && typeof child.name === "string" && child.name) ||
-            null;
-          break;
-        }
-        if (isPlainObject(child)) {
-          shellName = (typeof child.name === "string" && child.name) || null;
+            null
+          : isPlainObject(child) && typeof child.name === "string"
+            ? child.name
+            : null;
+        if (candidate && !LOGIN_WRAPPERS.has(normalizeExeName(candidate))) {
+          shellName = candidate;
           break;
         }
       }
@@ -1315,7 +1341,7 @@ export function createDriver(deps = {}) {
         `failed to send run command (${sendRes.code}): ${sendRes.stderr.trim() || sendRes.stdout.trim()}`,
       );
     }
-    const keyRes = await runRex(host, ["send-key", "-s", sessionId, "-b", blockId, "enter"]);
+    const keyRes = await runRex(host, ["send-key", "-s", sessionId, "-b", blockId, "--", "enter"]);
     if (keyRes.code !== 0) {
       throw new LaneError(
         "error",
@@ -1363,6 +1389,255 @@ export function createDriver(deps = {}) {
     try {
       await runRex(host, ["do", "session.select", "--args", JSON.stringify({ session_id: sessionId })]);
     } catch {}
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {unknown} serverTimestamp
+   * @param {number} [localRefMs]
+   */
+  function recordRemoteClockSample(host, serverTimestamp, localRefMs = now().getTime()) {
+    if (host === null || typeof serverTimestamp !== "string" || serverTimestamp.length === 0) return;
+    const parsed = Date.parse(serverTimestamp);
+    if (!Number.isFinite(parsed)) return;
+    remoteClockOffsetCache.set(hostKey(host), parsed - localRefMs);
+  }
+
+  /**
+   * @param {string} host
+   * @param {string} sessionId
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<number>}
+   */
+  async function measureRemoteClockOffset(host, sessionId, signal) {
+    const key = hostKey(host);
+    if (remoteClockOffsetCache.has(key)) {
+      return remoteClockOffsetCache.get(key) ?? 0;
+    }
+
+    const t0 = now().getTime();
+    const probeAc = new AbortController();
+    const onParentAbort = () => probeAc.abort();
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+
+    let measuredOffset = null;
+    try {
+      measuredOffset = await new Promise((resolveProbe) => {
+        let settled = false;
+        let stream = null;
+        const done = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            stream?.kill();
+          } catch {}
+          resolveProbe(val);
+        };
+
+        const timer = setTimeout(() => done(null), timings.clockProbeTimeoutMs);
+        timer.unref?.();
+
+        if (signal?.aborted) {
+          done(null);
+          return;
+        }
+
+        stream = transport.spawnStream(rexArgs(host, ["events", "-s", sessionId, "--json"]), {
+          signal: probeAc.signal,
+        });
+        stream.onLine((line) => {
+          const evt = tryParseJson(line);
+          if (!isPlainObject(evt)) return;
+          const inner =
+            evt.type === "session_event" && isPlainObject(evt.payload?.event)
+              ? /** @type {Record<string, any>} */ (evt.payload.event)
+              : evt;
+          const ts =
+            inner?.payload?.connected_at ??
+            evt?.payload?.connected_at ??
+            evt?.connected_at ??
+            inner?.payload?.timestamp ??
+            evt?.timestamp ??
+            null;
+          if (typeof ts === "string") {
+            const parsed = Date.parse(ts);
+            if (Number.isFinite(parsed)) {
+              const t1 = now().getTime();
+              done(parsed - Math.round((t0 + t1) / 2));
+            }
+          }
+        });
+        stream.onClose(() => done(null));
+      });
+    } finally {
+      probeAc.abort();
+      signal?.removeEventListener("abort", onParentAbort);
+    }
+
+    if (measuredOffset === null && !signal?.aborted) {
+      try {
+        const execStart = now().getTime();
+        const res = await driver.exec(
+          host,
+          [jsBinFor(host), "-e", "process.stdout.write(String(Date.now()))"],
+          { timeoutMs: timings.clockProbeTimeoutMs },
+        );
+        const execEnd = now().getTime();
+        const remoteMs = Number(res.stdout.trim());
+        if (res.code === 0 && Number.isFinite(remoteMs) && remoteMs > 0) {
+          measuredOffset = remoteMs - Math.round((execStart + execEnd) / 2);
+        }
+      } catch {}
+    }
+
+    const offset = measuredOffset ?? 0;
+    if (measuredOffset !== null || !signal?.aborted) {
+      remoteClockOffsetCache.set(key, offset);
+    }
+    return offset;
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {string} sessionId
+   * @param {unknown} serverNowRaw
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<number>}
+   */
+  async function resolveHostNowMs(host, sessionId, serverNowRaw, signal) {
+    if (typeof serverNowRaw === "string") {
+      const serverMs = Date.parse(serverNowRaw);
+      if (Number.isFinite(serverMs)) {
+        recordRemoteClockSample(host, serverNowRaw);
+        return serverMs;
+      }
+    }
+    if (host === null) {
+      return now().getTime();
+    }
+    const offset = await measureRemoteClockOffset(host, sessionId, signal);
+    return now().getTime() + offset;
+  }
+
+  /**
+   * @param {RexRef} ref
+   * @param {{ signal?: AbortSignal }} [opts]
+   * @returns {Promise<AgentObservation | null>}
+   */
+  async function readStatus(ref, opts = {}) {
+    const trackerKey = blockTrackerKey(ref);
+    if (!ref.blockId) {
+      changedAtTracker.delete(trackerKey);
+      return null;
+    }
+
+    const [psRes, procRes, titleRes] = await Promise.all([
+      callBlockMethod(ref.host, ref.sessionId, ref.blockId, "com.superlogical.terminal.program_status", opts),
+      callBlockMethod(ref.host, ref.sessionId, ref.blockId, "com.superlogical.terminal.process", opts),
+      callBlockMethod(ref.host, ref.sessionId, ref.blockId, "com.superlogical.terminal.title", opts),
+    ]);
+
+    for (const r of [psRes, procRes, titleRes]) {
+      if (r.code !== 0 && isConnectionError(r)) {
+        throw new LaneError("error", `rex status failed (${r.code}): ${r.stderr.trim() || r.stdout.trim()}`);
+      }
+    }
+
+    if (
+      (psRes.code !== 0 && isNotFoundError(psRes)) ||
+      (procRes.code !== 0 && isNotFoundError(procRes)) ||
+      (titleRes.code !== 0 && isNotFoundError(titleRes))
+    ) {
+      changedAtTracker.delete(trackerKey);
+      return null;
+    }
+
+    if (procRes.code !== 0) {
+      throw new LaneError(
+        "error",
+        `rex terminal.process failed (${procRes.code}): ${procRes.stderr.trim() || procRes.stdout.trim()}`,
+      );
+    }
+    if (psRes.code !== 0) {
+      throw new LaneError(
+        "error",
+        `rex terminal.program_status failed (${psRes.code}): ${psRes.stderr.trim() || psRes.stdout.trim()}`,
+      );
+    }
+
+    if (!isPlainObject(procRes.parsed)) {
+      throw new LaneError("error", "rex terminal.process returned invalid JSON");
+    }
+    if (psRes.parsed === null) {
+      throw new LaneError("error", "rex terminal.program_status returned invalid JSON");
+    }
+
+    const proc = procRes.parsed;
+    const fg = isPlainObject(proc.foreground) ? proc.foreground : null;
+    const hasLastExit = proc.last_exit !== null && proc.last_exit !== undefined;
+
+    if (!fg || hasLastExit || isShellForeground(proc)) {
+      changedAtTracker.delete(trackerKey);
+      return null;
+    }
+
+    const records = Array.isArray(psRes.parsed)
+      ? psRes.parsed
+      : Array.isArray(psRes.parsed?.records)
+        ? psRes.parsed.records
+        : Array.isArray(psRes.parsed?.statuses)
+          ? psRes.parsed.statuses
+          : [];
+
+    const selected = selectProgramStatus(records, fg);
+    const title = extractTitle(titleRes);
+
+    const rawApp =
+      (typeof fg.name === "string" && fg.name) ||
+      (typeof fg.argv0 === "string" && exeBasename(fg.argv0)) ||
+      (typeof fg.command === "string" && exeBasename(fg.command)) ||
+      (Array.isArray(fg.argv) && typeof fg.argv[0] === "string" && exeBasename(fg.argv[0])) ||
+      undefined;
+    const app = typeof rawApp === "string" && rawApp.length > 0 ? rawApp : undefined;
+
+    const serverNowRaw = psRes.parsed?.now ?? psRes.parsed?.server_time ?? null;
+    const hostNowMs = await resolveHostNowMs(ref.host, ref.sessionId, serverNowRaw, opts.signal);
+    const nowIso = truncateToWholeSecond(hostNowMs) ?? new Date(hostNowMs).toISOString();
+
+    if (selected !== null) {
+      /** @type {DriverState} */
+      const state = VALID_DRIVER_STATES.has(selected.state)
+        ? /** @type {DriverState} */ (selected.state)
+        : "unknown";
+      const activeAt = truncateToWholeSecond(selected.updatedAt);
+      const prev = changedAtTracker.get(trackerKey);
+      let changedAt;
+      if (prev && prev.state === state && prev.changedAt !== null) {
+        changedAt = prev.changedAt;
+      } else {
+        changedAt = activeAt;
+        changedAtTracker.set(trackerKey, { state, changedAt });
+      }
+
+      /** @type {AgentObservation} */
+      const obs = { state, changedAt, activeAt, now: nowIso };
+      if (title !== undefined) obs.title = title;
+      if (app !== undefined) obs.app = app;
+      return obs;
+    }
+
+    changedAtTracker.delete(trackerKey);
+    /** @type {AgentObservation} */
+    const obs = {
+      state: "unknown",
+      changedAt: null,
+      activeAt: null,
+      now: nowIso,
+    };
+    if (title !== undefined) obs.title = title;
+    if (app !== undefined) obs.app = app;
+    return obs;
   }
 
   /**
@@ -1519,14 +1794,14 @@ export function createDriver(deps = {}) {
           { timeoutMs: waitTimeoutMs },
         );
 
-        if (waitRes.timedOut || (waitRes.code !== 0 && /timed out/i.test(waitRes.stderr))) {
-          return { code: 1, stdout: "", stderr: `command timed out: ${argv[0]}` };
-        }
         if (isConnectionError(waitRes)) {
           throw new LaneError(
             "error",
             `rex wait failed (${waitRes.code}): ${waitRes.stderr.trim() || waitRes.stdout.trim()}`,
           );
+        }
+        if (waitRes.timedOut || (waitRes.code !== 0 && /timed out/i.test(waitRes.stderr))) {
+          return { code: 1, stdout: "", stderr: `command timed out: ${argv[0]}` };
         }
 
         const capRes = await runRex(host, [
@@ -1609,10 +1884,13 @@ export function createDriver(deps = {}) {
       if (typeof localPath !== "string" || localPath.length === 0) {
         throw new LaneError("error", "put requires a non-empty localPath");
       }
+      if (!existsLocal(localPath)) {
+        throw new LaneError("error", `local file not found: ${localPath}`);
+      }
       const remoteTarget = formatRexRemotePath(hostPath);
       const cpArgs = defaultSession
-        ? ["cp", "-s", defaultSession, localPath, remoteTarget]
-        : ["cp", localPath, remoteTarget];
+        ? ["cp", "-s", defaultSession, "--", localPath, remoteTarget]
+        : ["cp", "--", localPath, remoteTarget];
 
       let res = await runRex(host, cpArgs);
       if (res.code === 0) return;
@@ -1723,7 +2001,12 @@ export function createDriver(deps = {}) {
         }
 
         let initialWindows = extractWindowsList(json);
-        if (initialWindows.length < builtWindows.length) {
+        const needsInspect =
+          initialWindows.length < builtWindows.length ||
+          builtWindows.some(
+            (bw, idx) => extractBlockIdsFromWindow(initialWindows[idx]).length < bw.layoutOrder.length,
+          );
+        if (needsInspect) {
           initialWindows = extractWindowsList(await inspectSession(host, createdSessionId));
         }
 
@@ -1742,14 +2025,16 @@ export function createDriver(deps = {}) {
         return createdSessionId;
       }
 
+      /** @type {ReturnType<typeof extractWhoamiFields> | null} */
+      let callerInfo = null;
+
       if (opts.mode === "session") {
         sessionId = await createSessionWithWindows(opts.name, false);
       } else {
-        /** @type {ReturnType<typeof extractWhoamiFields> | null} */
-        let callerInfo = null;
         const needCaller =
           Boolean(opts.group) ||
           opts.after === "current" ||
+          Boolean(opts.focus) ||
           (!defaultSession && host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0);
         if (needCaller && host === null) {
           callerInfo = await readWhoami(null);
@@ -1876,6 +2161,7 @@ export function createDriver(deps = {}) {
       let focusBlockId = createdWindows[0]?.paneToBlock.get(0) ?? null;
       /** @type {string | null} */
       let focusWindowId = createdWindows[0]?.windowId ?? null;
+      let hasExplicitFocus = false;
       /** @type {string[]} */
       const zoomedBlocks = [];
 
@@ -1887,6 +2173,7 @@ export function createDriver(deps = {}) {
           if (pane.focus || pane.zoom) {
             focusBlockId = blockId;
             focusWindowId = cw.windowId;
+            hasExplicitFocus = true;
           }
           if (pane.zoom) {
             zoomedBlocks.push(blockId);
@@ -1900,9 +2187,15 @@ export function createDriver(deps = {}) {
         } else if (focusWindowId) {
           await runRex(host, ["window", "focus", "-s", sessionId, focusWindowId]);
         }
-        if (opts.mode === "session") {
+        const switchesSession =
+          opts.mode === "session" ||
+          Boolean(opts.group) ||
+          (callerInfo?.sessionId !== null && callerInfo?.sessionId !== undefined && callerInfo.sessionId !== sessionId);
+        if (switchesSession) {
           await selectSessionOnClient(host, sessionId);
         }
+      } else if (opts.mode === "session" && hasExplicitFocus && focusBlockId) {
+        await runRex(host, ["block", "focus", "-s", sessionId, focusBlockId]);
       }
 
       for (const zBlockId of zoomedBlocks) {
@@ -2026,7 +2319,7 @@ export function createDriver(deps = {}) {
       }
 
       if (submit) {
-        const keyRes = await runRex(ref.host, ["send-key", "-s", ref.sessionId, "-b", ref.blockId, "enter"]);
+        const keyRes = await runRex(ref.host, ["send-key", "-s", ref.sessionId, "-b", ref.blockId, "--", "enter"]);
         if (keyRes.code !== 0) failRex(keyRes, "rex send-key enter");
       }
     },
@@ -2038,7 +2331,7 @@ export function createDriver(deps = {}) {
         throw new LaneError("notFound", "cannot send keys to a reference without a block ID");
       }
       const translated = keyList.map((k) => translateKey(k));
-      const res = await runRex(ref.host, ["send-key", "-s", ref.sessionId, "-b", ref.blockId, ...translated]);
+      const res = await runRex(ref.host, ["send-key", "-s", ref.sessionId, "-b", ref.blockId, "--", ...translated]);
       if (res.code !== 0) failRex(res, "rex send-key");
     },
 
@@ -2070,129 +2363,7 @@ export function createDriver(deps = {}) {
     },
 
     async status(session) {
-      const ref = decodeRef(session);
-      const trackerKey = blockTrackerKey(ref);
-      if (!ref.blockId) {
-        changedAtTracker.delete(trackerKey);
-        return null;
-      }
-
-      const [psRes, procRes, titleRes] = await Promise.all([
-        callBlockMethod(ref.host, ref.sessionId, ref.blockId, "com.superlogical.terminal.program_status"),
-        callBlockMethod(ref.host, ref.sessionId, ref.blockId, "com.superlogical.terminal.process"),
-        callBlockMethod(ref.host, ref.sessionId, ref.blockId, "com.superlogical.terminal.title"),
-      ]);
-
-      for (const r of [psRes, procRes, titleRes]) {
-        if (r.code !== 0 && isConnectionError(r)) {
-          throw new LaneError("error", `rex status failed (${r.code}): ${r.stderr.trim() || r.stdout.trim()}`);
-        }
-      }
-
-      if (
-        (psRes.code !== 0 && isNotFoundError(psRes)) ||
-        (procRes.code !== 0 && isNotFoundError(procRes)) ||
-        (titleRes.code !== 0 && isNotFoundError(titleRes))
-      ) {
-        changedAtTracker.delete(trackerKey);
-        return null;
-      }
-
-      if (procRes.code !== 0) {
-        throw new LaneError(
-          "error",
-          `rex terminal.process failed (${procRes.code}): ${procRes.stderr.trim() || procRes.stdout.trim()}`,
-        );
-      }
-      if (psRes.code !== 0) {
-        throw new LaneError(
-          "error",
-          `rex terminal.program_status failed (${psRes.code}): ${psRes.stderr.trim() || psRes.stdout.trim()}`,
-        );
-      }
-
-      const proc = isPlainObject(procRes.parsed) ? procRes.parsed : null;
-      const fg = proc && isPlainObject(proc.foreground) ? proc.foreground : null;
-      const hasLastExit = proc !== null && proc.last_exit !== null && proc.last_exit !== undefined;
-
-      if (!fg) {
-        changedAtTracker.delete(trackerKey);
-        return null;
-      }
-      if (hasLastExit) {
-        changedAtTracker.delete(trackerKey);
-        return null;
-      }
-
-      const records = Array.isArray(psRes.parsed)
-        ? psRes.parsed
-        : Array.isArray(psRes.parsed?.records)
-          ? psRes.parsed.records
-          : Array.isArray(psRes.parsed?.statuses)
-            ? psRes.parsed.statuses
-            : [];
-
-      const selected = selectProgramStatus(records, fg);
-      if (selected === null && isShellForeground(proc)) {
-        changedAtTracker.delete(trackerKey);
-        return null;
-      }
-
-      const title = extractTitle(titleRes);
-
-      const rawApp =
-        (typeof fg.name === "string" && fg.name) ||
-        (typeof fg.argv0 === "string" && basename(fg.argv0)) ||
-        (typeof fg.command === "string" && basename(fg.command)) ||
-        (Array.isArray(fg.argv) && typeof fg.argv[0] === "string" && basename(fg.argv[0])) ||
-        undefined;
-      const app = typeof rawApp === "string" && rawApp.length > 0 ? rawApp : undefined;
-
-      const serverNowRaw = psRes.parsed?.now ?? psRes.parsed?.server_time ?? null;
-      const baseNowMs =
-        typeof serverNowRaw === "string" && !Number.isNaN(Date.parse(serverNowRaw))
-          ? Date.parse(serverNowRaw)
-          : now().getTime();
-
-      if (selected !== null) {
-        /** @type {DriverState} */
-        const state = VALID_DRIVER_STATES.has(selected.state)
-          ? /** @type {DriverState} */ (selected.state)
-          : "unknown";
-        const activeAt = truncateToWholeSecond(selected.updatedAt);
-        const prev = changedAtTracker.get(trackerKey);
-        let changedAt;
-        if (prev && prev.state === state && prev.changedAt !== null) {
-          changedAt = prev.changedAt;
-        } else {
-          changedAt = activeAt;
-          changedAtTracker.set(trackerKey, { state, changedAt });
-        }
-
-        const activeMs = activeAt ? Date.parse(activeAt) : 0;
-        const changedMs = changedAt ? Date.parse(changedAt) : 0;
-        const flooredNowMs = Math.max(baseNowMs, activeMs, changedMs);
-        const nowIso = truncateToWholeSecond(flooredNowMs) ?? new Date(flooredNowMs).toISOString();
-
-        /** @type {AgentObservation} */
-        const obs = { state, changedAt, activeAt, now: nowIso };
-        if (title !== undefined) obs.title = title;
-        if (app !== undefined) obs.app = app;
-        return obs;
-      }
-
-      changedAtTracker.delete(trackerKey);
-      const nowIso = truncateToWholeSecond(baseNowMs) ?? new Date(baseNowMs).toISOString();
-      /** @type {AgentObservation} */
-      const obs = {
-        state: "unknown",
-        changedAt: null,
-        activeAt: null,
-        now: nowIso,
-      };
-      if (title !== undefined) obs.title = title;
-      if (app !== undefined) obs.app = app;
-      return obs;
+      return readStatus(decodeRef(session));
     },
 
     async watch(session, onChange, signal) {
@@ -2203,20 +2374,41 @@ export function createDriver(deps = {}) {
         return;
       }
 
+      const watchAc = new AbortController();
       const stream = transport.spawnStream(
         rexArgs(ref.host, ["events", "-s", ref.sessionId, "--json"]),
-        { signal },
+        { signal: watchAc.signal },
       );
 
       await new Promise((resolve, reject) => {
         let finished = false;
-        let sawReportedState = false;
+        let postAttachSynced = false;
+        /** @type {string | null} */
+        let lastEmittedKey = null;
         let queue = Promise.resolve();
+
+        /**
+         * @param {AgentObservation} obs
+         * @returns {string}
+         */
+        const observationKey = (obs) =>
+          JSON.stringify([obs.state, obs.changedAt, obs.activeAt, obs.title ?? "", obs.app ?? ""]);
+
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let attachSyncTimer = null;
+        const clearAttachSyncTimer = () => {
+          if (attachSyncTimer !== null) {
+            clearTimeout(attachSyncTimer);
+            attachSyncTimer = null;
+          }
+        };
 
         const finish = (emitNull, err = null) => {
           if (finished) return;
           finished = true;
+          clearAttachSyncTimer();
           signal?.removeEventListener("abort", onAbort);
+          watchAc.abort();
           try {
             stream.kill();
           } catch {}
@@ -2235,37 +2427,53 @@ export function createDriver(deps = {}) {
 
         const enqueueRefresh = (emitUnknown = false) => {
           queue = queue.then(async () => {
-            if (finished || signal?.aborted) return;
+            if (finished || watchAc.signal.aborted) return;
             let obs;
             try {
-              obs = await driver.status(session);
+              obs = await readStatus(ref, { signal: watchAc.signal });
             } catch (err) {
-              if (!finished && !signal?.aborted) {
+              if (!finished && !watchAc.signal.aborted) {
                 finish(false, err);
               }
               return;
             }
-            if (finished || signal?.aborted) return;
+            if (finished || watchAc.signal.aborted) return;
             if (obs === null) {
               finish(true);
               return;
             }
-            if (obs.state !== "unknown") {
-              sawReportedState = true;
-              onChange(obs);
-            } else if (emitUnknown) {
-              onChange(obs);
+            if (obs.state !== "unknown" || emitUnknown) {
+              const key = observationKey(obs);
+              if (key !== lastEmittedKey) {
+                lastEmittedKey = key;
+                onChange(obs);
+              }
             }
           });
         };
 
+        const triggerPostAttachSync = () => {
+          if (postAttachSynced || finished || watchAc.signal.aborted) return;
+          postAttachSynced = true;
+          clearAttachSyncTimer();
+          enqueueRefresh(false);
+        };
+
+        if (timings.watchAttachSyncMs > 0) {
+          attachSyncTimer = setTimeout(() => {
+            attachSyncTimer = null;
+            triggerPostAttachSync();
+          }, timings.watchAttachSyncMs);
+          attachSyncTimer.unref?.();
+        }
+
         stream.onLine((line) => {
-          if (finished || signal?.aborted) return;
+          if (finished || watchAc.signal.aborted) return;
           const evt = tryParseJson(line);
           if (!isPlainObject(evt)) return;
 
           if (
-            (evt.type === "session_destroyed" || evt.type === "session_closed") &&
+            (evt.type === "session_destroyed" || evt.type === "session_closed" || evt.type === "session_removed") &&
             (!evt.payload?.session_id || evt.payload.session_id === ref.sessionId)
           ) {
             finish(true);
@@ -2273,9 +2481,8 @@ export function createDriver(deps = {}) {
           }
 
           if (evt.type === "connected" || evt.type === "session_attached" || evt.type === "attached") {
-            if (!sawReportedState) {
-              enqueueRefresh(false);
-            }
+            recordRemoteClockSample(ref.host, evt.payload?.connected_at ?? evt.connected_at);
+            triggerPostAttachSync();
             return;
           }
 
@@ -2284,8 +2491,14 @@ export function createDriver(deps = {}) {
               ? /** @type {Record<string, any>} */ (evt.payload.event)
               : evt;
 
+          if (inner.type === "client_connected") {
+            recordRemoteClockSample(ref.host, inner.payload?.connected_at);
+            triggerPostAttachSync();
+            return;
+          }
+
           if (
-            (inner.type === "session_destroyed" || inner.type === "session_closed") &&
+            (inner.type === "session_destroyed" || inner.type === "session_closed" || inner.type === "session_removed") &&
             (!inner.payload?.session_id || inner.payload.session_id === ref.sessionId)
           ) {
             finish(true);
@@ -2320,25 +2533,33 @@ export function createDriver(deps = {}) {
               name === "child_exited" ||
               name === "process_changed"
             ) {
+              postAttachSynced = true;
+              clearAttachSyncTimer();
               enqueueRefresh(true);
             }
           }
         });
 
         stream.onClose((code, stderrText) => {
-          if (finished || signal?.aborted) return;
+          if (finished || watchAc.signal.aborted) return;
           queue = queue.then(async () => {
-            if (finished || signal?.aborted) return;
+            if (finished || watchAc.signal.aborted) return;
             try {
-              const obs = await driver.status(session);
-              if (finished || signal?.aborted) return;
+              const obs = await readStatus(ref, { signal: watchAc.signal });
+              if (finished || watchAc.signal.aborted) return;
               if (obs === null) {
                 finish(true);
               } else {
-                finish(false);
+                finish(
+                  false,
+                  new LaneError(
+                    "error",
+                    `rex events stream disconnected (${code}): ${stderrText.trim() || "unexpected close"}`,
+                  ),
+                );
               }
             } catch (err) {
-              if (!finished && !signal?.aborted) {
+              if (!finished && !watchAc.signal.aborted) {
                 const failure = err instanceof LaneError
                   ? err
                   : new LaneError("error", `rex events closed (${code}): ${stderrText.trim()}`);
@@ -2377,12 +2598,12 @@ export function createDriver(deps = {}) {
       }
       const args =
         ref.kind === "session"
-          ? ["session", "rename", ref.sessionId, name]
-          : ref.windowId
-            ? ["window", "rename", "-s", ref.sessionId, ref.windowId, name]
+          ? ["session", "rename", "--", ref.sessionId, name]
+          : ref.kind === "window" && ref.windowId
+            ? ["window", "rename", "-s", ref.sessionId, "--", ref.windowId, name]
             : ref.blockId
-              ? ["block", "rename", "-s", ref.sessionId, ref.blockId, name]
-              : ["session", "rename", ref.sessionId, name];
+              ? ["block", "rename", "-s", ref.sessionId, "--", ref.blockId, name]
+              : ["session", "rename", "--", ref.sessionId, name];
 
       const res = await runRex(ref.host, args);
       if (res.code !== 0) failRex(res, "rex rename");
@@ -2419,6 +2640,7 @@ export function createDriver(deps = {}) {
 
       const res = await runRex(ref.host, args);
       if (res.code !== 0) failRex(res, "rex focus");
+      await selectSessionOnClient(ref.host, ref.sessionId);
     },
 
     async close(session) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -93,6 +94,53 @@ function parseYamlKeyValue(trimmed) {
   return null;
 }
 
+function parseInlineYamlMapping(text) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  const inner = trimmed.slice(1, -1);
+  const out = {};
+  let part = "";
+  let quote = null;
+  let depth = 0;
+  const flushPart = () => {
+    const piece = part.trim();
+    part = "";
+    if (!piece) return;
+    const kv = parseYamlKeyValue(piece);
+    if (kv && !kv.rest.startsWith("{") && !kv.rest.startsWith("[")) {
+      out[kv.key] = parseYamlScalar(kv.rest);
+    }
+  };
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      part += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < inner.length) {
+        part += inner[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      part += ch;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+      part += ch;
+    } else if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      part += ch;
+    } else if (ch === "," && depth === 0) {
+      flushPart();
+    } else {
+      part += ch;
+    }
+  }
+  flushPart();
+  return out;
+}
+
 export function parseHostsConfig(yamlText, localOs = normalizeOs(process.platform)) {
   const normalizedLocalOs = normalizeOs(localOs);
   const rawHosts = {};
@@ -102,6 +150,7 @@ export function parseHostsConfig(yamlText, localOs = normalizeOs(process.platfor
   let sectionIndent = -1;
   let currentHost = null;
   let hostIndent = -1;
+  let hostFieldIndent = -1;
 
   for (const rawLine of String(yamlText ?? "").split(/\r?\n/)) {
     const cleaned = stripYamlComment(rawLine);
@@ -113,6 +162,7 @@ export function parseHostsConfig(yamlText, localOs = normalizeOs(process.platfor
     if (indent === 0) {
       currentHost = null;
       hostIndent = -1;
+      hostFieldIndent = -1;
       const kv = parseYamlKeyValue(trimmed);
       if (!kv) {
         section = null;
@@ -145,11 +195,22 @@ export function parseHostsConfig(yamlText, localOs = normalizeOs(process.platfor
       if (!kv) continue;
       if (hostIndent === -1 || indent <= hostIndent) {
         hostIndent = indent;
+        hostFieldIndent = -1;
         currentHost = kv.key;
-        rawHosts[currentHost] = {};
+        if (kv.rest.startsWith("{")) {
+          rawHosts[currentHost] = parseInlineYamlMapping(kv.rest) ?? {};
+          currentHost = null;
+        } else {
+          rawHosts[currentHost] = {};
+        }
         continue;
       }
       if (currentHost && indent > hostIndent) {
+        if (hostFieldIndent === -1) {
+          hostFieldIndent = indent;
+        }
+        if (indent !== hostFieldIndent) continue;
+        if (kv.rest === "") continue;
         rawHosts[currentHost][kv.key] = parseYamlScalar(kv.rest);
       }
     }
@@ -244,59 +305,65 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const SCHEMA_PROTECTED_WORDS = new Set(["linux", "macos", "windows", "local", "controller"]);
+
 function buildSecretsMap(hosts, parityRepo, env = process.env) {
-  const pairs = [];
-  const add = (raw, replacement) => {
+  const entries = [];
+  const add = (raw, replacement, { kind = "ident", caseInsensitive = false } = {}) => {
     if (typeof raw !== "string") return;
     const trimmed = raw.trim();
-    if (!trimmed || trimmed === "local" || trimmed === "controller") return;
-    pairs.push([trimmed, replacement]);
+    if (!trimmed) return;
+    if (kind === "ident" && SCHEMA_PROTECTED_WORDS.has(trimmed.toLowerCase())) return;
+    entries.push({ raw: trimmed, replacement, kind, caseInsensitive });
   };
 
-  if (parityRepo) add(parityRepo, "<parity-repo>");
+  if (parityRepo) add(parityRepo, "<parity-repo>", { kind: "path" });
 
   const remoteHomeRe = /^(\/(?:home|Users)\/([^/]+)|([A-Za-z]:[\\/])Users[\\/]([^\\/]+))/i;
 
   for (const host of hosts ?? []) {
+    const isWin = host.os === "windows";
     if (host.projects) {
-      add(host.projects, "<projects>");
-      add(host.projects.replace(/\//g, "\\"), "<projects>");
-      add(host.projects.replace(/\\/g, "/"), "<projects>");
+      add(host.projects, "<projects>", { kind: "path", caseInsensitive: isWin });
+      add(host.projects.replace(/\//g, "\\"), "<projects>", { kind: "path", caseInsensitive: isWin });
+      add(host.projects.replace(/\\/g, "/"), "<projects>", { kind: "path", caseInsensitive: isWin });
       const match = host.projects.match(remoteHomeRe);
       if (match) {
         const remoteHome = match[1];
         const remoteUser = match[2] ?? match[4];
-        add(remoteHome, "<home>");
-        add(remoteHome.replace(/\//g, "\\"), "<home>");
-        add(remoteHome.replace(/\\/g, "/"), "<home>");
-        if (remoteUser) add(remoteUser, "<user>");
+        add(remoteHome, "<home>", { kind: "path", caseInsensitive: isWin });
+        add(remoteHome.replace(/\//g, "\\"), "<home>", { kind: "path", caseInsensitive: isWin });
+        add(remoteHome.replace(/\\/g, "/"), "<home>", { kind: "path", caseInsensitive: isWin });
+        if (remoteUser) add(remoteUser, "<user>", { kind: "ident", caseInsensitive: isWin });
       }
     }
-    if (host.tuiosHost) add(host.tuiosHost, "<host>");
-    if (host.key && host.key !== "local") add(host.key, "<host>");
+    if (host.tuiosHost) add(host.tuiosHost, "<host>", { kind: "ident" });
+    if (host.key && host.key !== "local") add(host.key, "<host>", { kind: "ident" });
   }
 
   const home = env.HOME || os.homedir();
   if (home) {
-    add(home, "<home>");
-    add(home.replace(/\//g, "\\"), "<home>");
+    const winHome = /^[A-Za-z]:[\\/]/.test(home);
+    add(home, "<home>", { kind: "path", caseInsensitive: winHome });
+    add(home.replace(/\//g, "\\"), "<home>", { kind: "path", caseInsensitive: winHome });
   }
 
   const user = env.USER || env.LOGNAME || safeUsername();
-  if (user) add(user, "<user>");
+  if (user) add(user, "<user>", { kind: "ident" });
 
   const hostname = safeHostname();
   if (hostname) {
-    add(hostname, "<host>");
+    add(hostname, "<host>", { kind: "ident" });
     const shortHost = hostname.split(".")[0];
-    if (shortHost && shortHost !== hostname) add(shortHost, "<host>");
+    if (shortHost && shortHost !== hostname) add(shortHost, "<host>", { kind: "ident" });
   }
 
   const deduped = new Map();
-  for (const [raw, rep] of pairs) {
-    if (!deduped.has(raw)) deduped.set(raw, rep);
+  for (const entry of entries) {
+    const key = `${entry.kind}:${entry.caseInsensitive ? entry.raw.toLowerCase() : entry.raw}`;
+    if (!deduped.has(key)) deduped.set(key, entry);
   }
-  return [...deduped.entries()].sort((a, b) => b[0].length - a[0].length);
+  return [...deduped.values()].sort((a, b) => b.raw.length - a.raw.length);
 }
 
 function safeUsername() {
@@ -315,28 +382,40 @@ function safeHostname() {
   }
 }
 
-function sanitizeString(text, secretPairs) {
+const GENERIC_POSIX_HOME_RE = /\/(?:home|Users)\/[A-Za-z0-9._-]+/g;
+const GENERIC_WIN_HOME_RE = /[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+/gi;
+
+function sanitizeString(text, secretEntries) {
   let out = text;
-  for (const [secret, replacement] of secretPairs) {
+  for (const entry of secretEntries) {
+    const secret = Array.isArray(entry) ? entry[0] : entry.raw;
+    const replacement = Array.isArray(entry) ? entry[1] : entry.replacement;
+    const kind = Array.isArray(entry) ? "path" : entry.kind;
+    const flags = Array.isArray(entry) ? "g" : entry.caseInsensitive ? "gi" : "g";
     if (!secret) continue;
     const escaped = escapeRegExp(secret);
-    const re = secret.length < 3 ? new RegExp(`\\b${escaped}\\b`, "g") : new RegExp(escaped, "g");
+    const re =
+      kind === "ident"
+        ? new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`, flags)
+        : new RegExp(escaped, flags);
     out = out.replace(re, replacement);
   }
+  out = out.replace(GENERIC_POSIX_HOME_RE, "<home>");
+  out = out.replace(GENERIC_WIN_HOME_RE, "<home>");
   return out;
 }
 
 export function sanitizeValue(value, secrets) {
-  const secretPairs = Array.isArray(secrets)
+  const secretEntries = Array.isArray(secrets)
     ? secrets
     : buildSecretsMap(secrets?.hosts, secrets?.parityRepo, secrets?.env);
 
-  if (typeof value === "string") return sanitizeString(value, secretPairs);
-  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, secretPairs));
+  if (typeof value === "string") return sanitizeString(value, secretEntries);
+  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, secretEntries));
   if (value && typeof value === "object") {
     const result = {};
     for (const [k, v] of Object.entries(value)) {
-      result[sanitizeString(k, secretPairs)] = sanitizeValue(v, secretPairs);
+      result[k] = sanitizeValue(v, secretEntries);
     }
     return result;
   }
@@ -536,11 +615,15 @@ export function createTransport({ binary = "tuios", env = process.env } = {}) {
     let nextId = 1;
     if (host) {
       const id = nextId++;
-      socket.write(formatRpcRequest(id, "open-host-connection", { host }));
-      const reply = await reader.nextJson(timeoutMs);
-      if (reply.error) {
+      try {
+        socket.write(formatRpcRequest(id, "open-host-connection", { host }));
+        const reply = await reader.nextJson(timeoutMs);
+        if (reply.error) {
+          throw new TuiosRpcError(reply.error.code, reply.error.message, reply.error.hint);
+        }
+      } catch (err) {
         socket.destroy();
-        throw new TuiosRpcError(reply.error.code, reply.error.message, reply.error.hint);
+        throw err;
       }
     }
     return { socket, reader, nextId };
@@ -932,7 +1015,7 @@ async function opPut(ctx) {
     directRes.code === 4 ||
     directFail?.code === "forbidden" ||
     /forbidden|files_roots/i.test(`${directRes.stdout}\n${directRes.stderr}`);
-  if (directRes.code === 0) {
+  if (!directRefused) {
     ctx.cleanup.remoteFiles.add(outsideTarget);
     await removeRemoteFile(ctx, outsideTarget);
   }
@@ -952,17 +1035,41 @@ async function opPut(ctx) {
   ctx.cleanup.remoteFiles.add(remoteDst);
 
   let verified = false;
+  let movedVerified = false;
+  const movedTarget = ctx.hostSpec.projects
+    ? `${ctx.hostSpec.projects.replace(/[\\/]+$/, "")}/${ctx.prefix}-put-moved.txt`
+    : ctx.hostSpec.os === "windows"
+      ? `C:/Temp/${ctx.prefix}-put-moved.txt`
+      : `/tmp/${ctx.prefix}-put-moved.txt`;
   if (recvRes.code === 0) {
     const readRes = await readRemoteFileViaExec(ctx, remoteDst);
     verified = readRes.exit === 0 && readRes.stdout.includes(payload);
+    if (verified) {
+      ctx.cleanup.remoteFiles.add(movedTarget);
+      const moveRes =
+        ctx.hostSpec.os === "windows"
+          ? await execOnHost(ctx, [
+              "powershell",
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              `Move-Item -Force -LiteralPath ${quotePowerShellSingle(toWindowsPath(remoteDst))} -Destination ${quotePowerShellSingle(toWindowsPath(movedTarget))}`,
+            ])
+          : await execOnHost(ctx, ["mv", "-f", remoteDst, movedTarget]);
+      if (moveRes.exit === 0) {
+        const readMoved = await readRemoteFileViaExec(ctx, movedTarget);
+        movedVerified = readMoved.exit === 0 && readMoved.stdout.includes(payload);
+      }
+      await removeRemoteFile(ctx, movedTarget);
+    }
   }
   const removed = await removeRemoteFile(ctx, remoteDst);
   ctx.fs.rm(localSrc);
 
   const status =
-    directRes.code === 0 && verified
+    directRes.code === 0 && verified && movedVerified
       ? "ok"
-      : directRefused && verified
+      : directRefused && verified && movedVerified
         ? "partial"
         : "error";
 
@@ -973,12 +1080,13 @@ async function opPut(ctx) {
         ? `direct refused (exit ${directRes.code}, files_roots)`
         : `direct failed (exit ${directRes.code})`,
     `receive_dir=${verified ? "ok" : `failed(exit ${recvRes.code})`}`,
+    `move_via_exec=${movedVerified ? "ok" : "failed"}`,
     `removed=${removed}`,
   ].join(", ");
 
   return {
     status,
-    command: "tuios cp --json --conflict replace <local> <host>:<path> & <host>:",
+    command: "tuios cp --json --conflict replace <local> <host>:<path> & <host>: + mv via exec",
     detail,
     data: {
       directExit: directRes.code,
@@ -986,6 +1094,7 @@ async function opPut(ctx) {
       directErrorCode: directFail?.code ?? null,
       receiveExit: recvRes.code,
       receiveVerified: verified,
+      movedVerified,
       removed,
     },
   };
@@ -1106,13 +1215,23 @@ async function opOpen(ctx) {
 
 async function opSend(ctx) {
   const { session, windowId } = await ensureMainSession(ctx);
-  const typeMarker = `PROBE_TYPE_${ctx.issue}`;
-  const pasteMarker = `PROBE_PASTE_${ctx.issue}`;
+  const typePrefix = `PROBE_TYPE_`;
+  const pastePrefix = `PROBE_PASTE_`;
+  const typeMarker = `${typePrefix}${ctx.issue}`;
+  const pasteMarker = `${pastePrefix}${ctx.issue}`;
+  const typeCmd =
+    ctx.hostSpec.os === "windows"
+      ? `Write-Output ('${typePrefix}' + '${ctx.issue}')`
+      : `printf '%s%s\\n' '${typePrefix}' '${ctx.issue}'`;
+  const pasteCmd =
+    ctx.hostSpec.os === "windows"
+      ? `Write-Output ('${pastePrefix}' + '${ctx.issue}')`
+      : `printf '%s%s\\n' '${pastePrefix}' '${ctx.issue}'`;
 
   await ctx.transport.call(ctx.tuiosHost, "send-text", {
     session,
     window: windowId,
-    text: `echo ${typeMarker}`,
+    text: typeCmd,
     paste: false,
     submit: true,
   });
@@ -1121,7 +1240,7 @@ async function opSend(ctx) {
   await ctx.transport.call(ctx.tuiosHost, "send-text", {
     session,
     window: windowId,
-    text: `echo ${pasteMarker}`,
+    text: pasteCmd,
     paste: true,
     submit: true,
   });
@@ -1292,6 +1411,25 @@ async function opStatus(ctx) {
   });
   const title = extractWindowName(winInfo);
 
+  let defaultTitle = null;
+  try {
+    const unnamedWin = await ctx.transport.call(ctx.tuiosHost, "new-window", {
+      session,
+      focus: false,
+    });
+    if (unnamedWin?.window_id) {
+      await ctx.sleep(ctx.shortWaitMs);
+      const unnamedInfo = await ctx.transport.call(ctx.tuiosHost, "get-window", {
+        session,
+        window: unnamedWin.window_id,
+      });
+      defaultTitle = unnamedInfo?.title ?? extractWindowName(unnamedInfo);
+      await ctx.transport
+        .call(ctx.tuiosHost, "close-window", { session, window: unnamedWin.window_id })
+        .catch(() => {});
+    }
+  } catch {}
+
   let app = null;
   let detectNote = null;
   try {
@@ -1333,6 +1471,7 @@ async function opStatus(ctx) {
       typingMovedTimestamp,
       hasHostClockFromState,
       title,
+      defaultTitle,
       app,
       appAvailable: Boolean(app),
       detectNote,
@@ -2004,15 +2143,35 @@ async function checkGithub(ctx) {
 async function remoteFileExists(ctx, remotePath) {
   try {
     const stat = await ctx.transport.call(ctx.tuiosHost, "file-stat", { path: remotePath });
-    return Boolean(stat.exists);
+    if (typeof stat?.exists === "boolean") {
+      return stat.exists ? "exists" : "absent";
+    }
+  } catch {}
+
+  try {
+    if (ctx.hostSpec.os === "windows") {
+      const target = toWindowsPath(remotePath);
+      const res = await execOnHost(ctx, [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `if (Test-Path -LiteralPath ${quotePowerShellSingle(target)}) { Write-Output 'EXISTS' } else { Write-Output 'ABSENT' }`,
+      ]);
+      if (res.exit !== 0 || res.timedOut) return "unverified";
+      if (res.stdout.includes("EXISTS")) return "exists";
+      if (res.stdout.includes("ABSENT")) return "absent";
+      return "unverified";
+    }
+    const res = remotePath.startsWith("~/")
+      ? await execOnHost(ctx, ["sh", "-c", 'test -e "$HOME/$1"', "_", remotePath.slice(2)])
+      : await execOnHost(ctx, ["test", "-e", remotePath]);
+    if (res.timedOut) return "unverified";
+    if (res.exit === 0) return "exists";
+    if (res.exit === 1) return "absent";
+    return "unverified";
   } catch {
-    const res =
-      ctx.hostSpec.os === "windows"
-        ? await execOnHost(ctx, ["cmd", "/c", "dir", "/b", toWindowsPath(remotePath)])
-        : remotePath.startsWith("~/")
-          ? await execOnHost(ctx, ["sh", "-c", 'test -e "$HOME/$1"', "_", remotePath.slice(2)])
-          : await execOnHost(ctx, ["test", "-e", remotePath]);
-    return res.exit === 0;
+    return "unverified";
   }
 }
 
@@ -2024,7 +2183,11 @@ async function cleanupHost(ctx, reachable) {
     try {
       ctx.fs.rm(localPath);
     } catch {}
-    if (ctx.fs.exists(localPath)) leftoverFiles.push(localPath);
+    try {
+      if (ctx.fs.exists(localPath)) leftoverFiles.push(localPath);
+    } catch {
+      leftoverFiles.push(`${localPath} (unverified)`);
+    }
   }
 
   if (!reachable) {
@@ -2035,15 +2198,8 @@ async function cleanupHost(ctx, reachable) {
     };
   }
 
-  const sessionsToKill = new Set(ctx.cleanup.sessions);
-  try {
-    const listed = extractSessionNames(await ctx.transport.call(ctx.tuiosHost, "list-sessions"));
-    for (const name of listed) {
-      if (name.startsWith(`${ctx.prefix}-`)) sessionsToKill.add(name);
-    }
-  } catch {}
-
-  for (const name of sessionsToKill) {
+  const ownSessions = new Set(ctx.cleanup.sessions);
+  for (const name of ownSessions) {
     try {
       await ctx.transport.call(ctx.tuiosHost, "kill-session", { session: name });
     } catch {}
@@ -2055,19 +2211,26 @@ async function cleanupHost(ctx, reachable) {
     } catch {}
   }
 
-  try {
-    const remaining = extractSessionNames(await ctx.transport.call(ctx.tuiosHost, "list-sessions"));
-    for (const name of remaining) {
-      if (name.startsWith(`${ctx.prefix}-`)) leftoverSessions.push(name);
+  if (ownSessions.size > 0) {
+    try {
+      const remaining = new Set(
+        extractSessionNames(await ctx.transport.call(ctx.tuiosHost, "list-sessions")),
+      );
+      for (const name of ownSessions) {
+        if (remaining.has(name)) leftoverSessions.push(name);
+      }
+    } catch {
+      for (const name of ownSessions) leftoverSessions.push(name);
     }
-  } catch {
-    for (const name of sessionsToKill) leftoverSessions.push(name);
   }
 
   for (const remotePath of ctx.cleanup.remoteFiles) {
-    try {
-      if (await remoteFileExists(ctx, remotePath)) leftoverFiles.push(remotePath);
-    } catch {}
+    const state = await remoteFileExists(ctx, remotePath);
+    if (state === "exists") {
+      leftoverFiles.push(remotePath);
+    } else if (state === "unverified") {
+      leftoverFiles.push(`${remotePath} (unverified)`);
+    }
   }
 
   return {
@@ -2095,9 +2258,10 @@ function emptyTools() {
 
 export async function runHostProbe(hostSpec, opts = {}) {
   const issue = String(opts.issue ?? DEFAULT_ISSUE);
+  const runId = String(opts.runId ?? randomBytes(3).toString("hex"));
   const transport = opts.transport ?? createTransport();
   const isLocal = hostSpec.key === "local" || hostSpec.role === "controller";
-  const prefix = `probe-${issue}`;
+  const prefix = `probe-${issue}-${runId}`;
 
   if (!isLocal && !hostSpec.tuiosHost) {
     const operations = {};
@@ -2147,6 +2311,7 @@ export async function runHostProbe(hostSpec, opts = {}) {
   let githubCheck = { ghAuth: null, gitLsRemote: null };
   let cleanup = { ok: true, leftoverSessions: [], leftoverFiles: [] };
 
+  if (opts.activeContexts) opts.activeContexts.add(ctx);
   try {
     const availOp = OPERATIONS[0];
     const availStart = performance.now();
@@ -2211,6 +2376,7 @@ export async function runHostProbe(hostSpec, opts = {}) {
     }
   } finally {
     cleanup = await cleanupHost(ctx, reachable);
+    if (opts.activeContexts) opts.activeContexts.delete(ctx);
   }
 
   return {
@@ -2225,8 +2391,14 @@ export async function runHostProbe(hostSpec, opts = {}) {
   };
 }
 
+export function computeExitCode(report) {
+  const hosts = report?.hosts ?? [];
+  return hosts.some((h) => h?.cleanup?.ok === false) ? 1 : 0;
+}
+
 export async function runProbe(opts = {}) {
   const issue = String(opts.issue ?? DEFAULT_ISSUE);
+  const runId = String(opts.runId ?? randomBytes(3).toString("hex"));
   const env = opts.env ?? process.env;
 
   let hosts = opts.hosts;
@@ -2251,16 +2423,39 @@ export async function runProbe(opts = {}) {
   }
 
   const transport = opts.transport ?? createTransport({ env });
+  const activeContexts = new Set();
+  const installSignals = opts.installSignalHandlers ?? false;
+  let signalCleaning = false;
+  const onSignal = (sig) => {
+    if (signalCleaning) return;
+    signalCleaning = true;
+    Promise.all([...activeContexts].map((c) => cleanupHost(c, true).catch(() => {}))).finally(() => {
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    });
+  };
+  if (installSignals) {
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+  }
   const reports = [];
-  for (const hostSpec of selectedHosts) {
-    reports.push(
-      await runHostProbe(hostSpec, {
-        ...opts,
-        issue,
-        parityRepo,
-        transport,
-      }),
-    );
+  try {
+    for (const hostSpec of selectedHosts) {
+      reports.push(
+        await runHostProbe(hostSpec, {
+          ...opts,
+          issue,
+          runId,
+          parityRepo,
+          transport,
+          activeContexts,
+        }),
+      );
+    }
+  } finally {
+    if (installSignals) {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
   }
 
   const rawReport = {
@@ -2377,6 +2572,12 @@ function createFakeHostState({
   reachable = true,
   refuseRemoteEnv = false,
   refuseDirectCp = false,
+  timeoutDirectCpAfterWrite = false,
+  failFileRemove = false,
+  failFileStat = false,
+  timeoutFileExistExec = false,
+  echoOnlySend = false,
+  initialSessions = [],
   hasProcessDetect = true,
   bumpTsOnRepeat = false,
   bumpTsOnType = false,
@@ -2388,6 +2589,23 @@ function createFakeHostState({
   let clock = 1_780_000_000;
   const sessions = new Map();
   const files = new Map();
+
+  for (const preName of initialSessions) {
+    const id = `${osKind}-pre-${++winCounter}`;
+    const w = {
+      window_id: id,
+      display_name: "shell",
+      lines: [],
+      state: "none",
+      agent_state_at: 0,
+      evidence_age_ms: 0,
+    };
+    sessions.set(preName, {
+      name: preName,
+      focused_window_id: id,
+      windows: new Map([[id, w]]),
+    });
+  }
 
   const getSession = (name) => {
     const s = sessions.get(name);
@@ -2430,6 +2648,8 @@ function createFakeHostState({
     bootId,
     reachable,
     refuseDirectCp,
+    timeoutDirectCpAfterWrite,
+    sessions,
     files,
     nextSeq: () => ++seq,
     handleVerb(verb, params = {}) {
@@ -2502,9 +2722,68 @@ function createFakeHostState({
               duration_ms: 2,
             };
           }
+          if (line.includes("Test-Path") || line.includes("test -e")) {
+            if (timeoutFileExistExec) {
+              return { exit: 124, stdout: "", stderr: "timed out", timed_out: true, duration_ms: 5 };
+            }
+            const normLine = line.replace(/\\/g, "/").toLowerCase();
+            const matched = [...files.keys()].some((k) =>
+              normLine.includes(k.replace(/^~\//, "").replace(/\\/g, "/").toLowerCase()),
+            );
+            if (line.includes("Test-Path")) {
+              return {
+                exit: 0,
+                stdout: Buffer.from(matched ? "EXISTS\r\n" : "ABSENT\r\n").toString("base64"),
+                stderr: "",
+                timed_out: false,
+                duration_ms: 2,
+              };
+            }
+            return { exit: matched ? 0 : 1, stdout: "", stderr: "", timed_out: false, duration_ms: 2 };
+          }
+          if (line.startsWith("mv -f ") || line.includes("Move-Item")) {
+            let srcPath = null;
+            let dstPath = null;
+            if (line.startsWith("mv -f ")) {
+              const tokens = line.slice("mv -f ".length).trim().split(/\s+/).map((t) => t.replace(/^'|'$/g, ""));
+              srcPath = tokens[0];
+              dstPath = tokens[1];
+            } else {
+              const m = line.match(/-LiteralPath\s+'+([^']+)'+\s+-Destination\s+'+([^']+)'+/);
+              if (m) {
+                srcPath = m[1];
+                dstPath = m[2];
+              }
+            }
+            if (srcPath && dstPath) {
+              const normSrc = srcPath.replace(/^%USERPROFILE%[\\/]/i, "~/").replace(/\\/g, "/");
+              const normDst = dstPath.replace(/^%USERPROFILE%[\\/]/i, "~/").replace(/\\/g, "/");
+              const entry = [...files.entries()].find(
+                ([k]) => k.replace(/\\/g, "/").toLowerCase() === normSrc.toLowerCase(),
+              );
+              if (entry) {
+                files.delete(entry[0]);
+                files.set(normDst, entry[1]);
+                return { exit: 0, stdout: "", stderr: "", timed_out: false, duration_ms: 2 };
+              }
+            }
+            return { exit: 1, stdout: "", stderr: Buffer.from("mv failed").toString("base64"), timed_out: false, duration_ms: 2 };
+          }
+          if (line.includes("rm -f") || line.includes("'del'") || line.includes("del /f")) {
+            if (failFileRemove) {
+              return { exit: 1, stdout: "", stderr: Buffer.from("rm refused").toString("base64"), timed_out: false, duration_ms: 2 };
+            }
+            const normLine = line.replace(/\\/g, "/").toLowerCase();
+            for (const k of [...files.keys()]) {
+              if (normLine.includes(k.replace(/^~\//, "").replace(/\\/g, "/").toLowerCase())) {
+                files.delete(k);
+              }
+            }
+            return { exit: 0, stdout: "", stderr: "", timed_out: false, duration_ms: 2 };
+          }
           if (line.includes("cat ") || line.includes("type ") || line.includes("'type'")) {
             const matched = [...files.entries()].find(([k]) =>
-              line.replace(/\\/g, "/").includes(k.replace(/^~\//, "").replace(/\\/g, "/")),
+              line.replace(/\\/g, "/").toLowerCase().includes(k.replace(/^~\//, "").replace(/\\/g, "/").toLowerCase()),
             );
             if (!matched) {
               return { exit: 1, stdout: "", stderr: Buffer.from("missing").toString("base64") };
@@ -2520,11 +2799,18 @@ function createFakeHostState({
           return { exit: 0, stdout: "", stderr: "", timed_out: false, duration_ms: 1 };
         }
         case "file-remove": {
-          files.delete(params.path);
+          if (failFileRemove) throw new TuiosRpcError("no_permission", "simulated file-remove failure");
+          const normTarget = String(params.path ?? "").replace(/\\/g, "/").toLowerCase();
+          for (const k of [...files.keys()]) {
+            if (k.replace(/\\/g, "/").toLowerCase() === normTarget) files.delete(k);
+          }
           return { path: params.path };
         }
         case "file-stat": {
-          return { path: params.path, exists: files.has(params.path) };
+          if (failFileStat) throw new TuiosRpcError("transport", "simulated file-stat failure");
+          const normTarget = String(params.path ?? "").replace(/\\/g, "/").toLowerCase();
+          const exists = [...files.keys()].some((k) => k.replace(/\\/g, "/").toLowerCase() === normTarget);
+          return { path: params.path, exists };
         }
         case "new-session": {
           if (sessions.has(params.name)) {
@@ -2607,8 +2893,15 @@ function createFakeHostState({
         case "send-text": {
           const { w } = getWindow(params.session, params.window);
           const text = String(params.text ?? "");
-          const echoMatch = text.match(/^echo\s+(.+)$/);
-          w.lines.push(echoMatch ? echoMatch[1] : text);
+          w.lines.push(text);
+          if (!echoOnlySend) {
+            const printfMatch = text.match(/^printf\s+'%s%s\\n'\s+'([^']+)'\s+'([^']+)'$/);
+            const psMatch = text.match(/^Write-Output\s+\('([^']+)'\s*\+\s*'([^']+)'\)$/);
+            const echoMatch = text.match(/^echo\s+(.+)$/);
+            if (printfMatch) w.lines.push(`${printfMatch[1]}${printfMatch[2]}`);
+            else if (psMatch) w.lines.push(`${psMatch[1]}${psMatch[2]}`);
+            else if (echoMatch) w.lines.push(echoMatch[1]);
+          }
           if (bumpTsOnType && w.agent_state_at > 0) w.agent_state_at += 1;
           return { ok: true };
         }
@@ -2777,6 +3070,15 @@ function createFakeTransport(hostStates, virtualFs) {
           const remotePath = dst.slice(colon + 1);
           const state = getState(targetHost);
           if (!state.reachable) return { code: 5, stdout: "", stderr: "unreachable", ms: 2 };
+          if (remotePath && state.timeoutDirectCpAfterWrite) {
+            state.files.set(remotePath, content);
+            return {
+              code: 124,
+              stdout: "",
+              stderr: "Timed out after 30000ms",
+              ms: 2,
+            };
+          }
           if (remotePath && state.refuseDirectCp) {
             return {
               code: 4,
@@ -2789,7 +3091,7 @@ function createFakeTransport(hostStates, virtualFs) {
           state.files.set(finalPath, content);
           return {
             code: 0,
-            stdout: `${JSON.stringify({ event: "done", dst: finalPath, exit: 0 })}\n`,
+            stdout: `${JSON.stringify({ event: "done", dst: `${targetHost}:${finalPath}`, exit: 0 })}\n`,
             stderr: "",
             ms: 2,
           };
@@ -3155,6 +3457,7 @@ parity:
       { key: "local", role: "controller", os: "linux", tuiosHost: null, projects: null },
       {
         issue: "54",
+        runId: "stub1",
         transport: stubbornTransport,
         fs: virtualFs,
         localTmpDir: "/tmp/lane-probe-stubborn",
@@ -3165,7 +3468,175 @@ parity:
       },
     );
     assert.equal(stubbornReport.cleanup.ok, false);
-    assert.ok(stubbornReport.cleanup.leftoverSessions.includes("probe-54-main"));
+    assert.ok(stubbornReport.cleanup.leftoverSessions.includes("probe-54-stub1-main"));
+    assert.equal(computeExitCode({ hosts: [stubbornReport] }), 1);
+    assert.equal(computeExitCode({ hosts: [downReport] }), 0);
+  });
+
+  check("parseHostsConfig supports inline YAML mappings and ignores nested host sub-maps", () => {
+    const yaml = `
+hosts:
+  inline-linux: { os: linux, projects: /home/u/projects, rex: r1, tuios: inline-linux }
+  inline-win: { os: windows, projects: "C:/Users/u/projects", tuios: inline-win } # comment
+  block-mac:
+    os: macos
+    projects: /Users/u/projects
+    tuios: block-mac
+    nested:
+      os: windows
+      tuios: wrong-tuios
+`;
+    const parsed = parseHostsConfig(yaml, "macos");
+    assert.equal(parsed.hosts.length, 4);
+    assert.equal(parsed.hosts[1].os, "linux");
+    assert.equal(parsed.hosts[1].tuiosHost, "inline-linux");
+    assert.equal(parsed.hosts[1].projects, "/home/u/projects");
+    assert.equal(parsed.hosts[2].os, "windows");
+    assert.equal(parsed.hosts[2].tuiosHost, "inline-win");
+    assert.equal(parsed.hosts[3].os, "macos");
+    assert.equal(parsed.hosts[3].tuiosHost, "block-mac");
+  });
+
+  check("sanitizeValue preserves schema words and scrubs external homes and Windows paths case-insensitively", () => {
+    const hosts = [
+      { key: "win", role: "Windows host", os: "windows", tuiosHost: "win", projects: "C:/Users/WinUser/projects" },
+      { key: "mac", role: "macOS host", os: "macos", tuiosHost: "mac", projects: "/srv/projects" },
+      { key: "linux", role: "Linux host", os: "linux", tuiosHost: "linux", projects: "/opt/repos" },
+    ];
+    const dirty = {
+      window: "macos windows linux host win and mac",
+      toolLinux: "/home/alice/.local/bin/node",
+      toolWin: "c:\\users\\winuser\\appdata\\local\\node.exe",
+      projWin: "c:/users/winuser/projects/app",
+    };
+    const clean = sanitizeValue(dirty, {
+      hosts,
+      parityRepo: "owner/scratch",
+      env: { HOME: "/Users/localuser", USER: "localuser" },
+    });
+    assert.ok("window" in clean, "schema key window must not be rewritten");
+    assert.ok(clean.window.includes("macos"), "word macos must stay intact");
+    assert.ok(clean.window.includes("windows"), "word windows must stay intact");
+    assert.ok(clean.window.includes("linux"), "word linux must stay intact");
+    assert.ok(!/\bwin\b/.test(clean.window), "standalone host name win must be scrubbed");
+    assert.ok(!/\bmac\b/.test(clean.window), "standalone host name mac must be scrubbed");
+    assert.equal(clean.toolLinux, "<home>/.local/bin/node");
+    assert.equal(clean.toolWin.includes("winuser"), false);
+    assert.equal(clean.projWin, "<projects>/app");
+  });
+
+  check("cleanupHost removes only this run's sessions and preserves pre-existing probe-54-* sessions", async () => {
+    const virtualFs = createVirtualFs();
+    const state = createFakeHostState({
+      osKind: "linux",
+      version: "0.13.3",
+      instance: "inst-iso",
+      bootId: "boot-iso",
+      initialSessions: ["probe-54-other-run"],
+    });
+    const transport = createFakeTransport({ local: state }, virtualFs);
+    const report = await runHostProbe(
+      { key: "local", role: "controller", os: "linux", tuiosHost: null, projects: null },
+      {
+        issue: "54",
+        runId: "r2test",
+        transport,
+        fs: virtualFs,
+        localTmpDir: "/tmp/lane-probe-iso",
+        sleep: async () => {},
+        statusWaitMs: 0,
+        shortWaitMs: 0,
+        pollIntervalMs: 0,
+      },
+    );
+    assert.equal(report.cleanup.ok, true);
+    assert.equal(state.sessions.has("probe-54-other-run"), true, "foreign probe-54-* session must remain alive");
+    assert.equal(state.sessions.size, 1);
+  });
+
+  check("cleanupHost flags unverified files on timeout/error and tracks direct cp timeouts", async () => {
+    const virtualFs = createVirtualFs();
+    const unverifiedState = createFakeHostState({
+      osKind: "linux",
+      version: "0.13.3",
+      instance: "inst-unv",
+      bootId: "boot-unv",
+      timeoutDirectCpAfterWrite: true,
+      failFileRemove: true,
+      failFileStat: true,
+      timeoutFileExistExec: true,
+    });
+    const transport = createFakeTransport({ "unv-box": unverifiedState }, virtualFs);
+    const report = await runHostProbe(
+      { key: "unv-box", role: "Linux host", os: "linux", tuiosHost: "unv-box", projects: "/home/u/projects" },
+      {
+        issue: "54",
+        runId: "unv1",
+        transport,
+        fs: virtualFs,
+        localTmpDir: "/tmp/lane-probe-unv",
+        sleep: async () => {},
+        statusWaitMs: 0,
+        shortWaitMs: 0,
+        pollIntervalMs: 0,
+      },
+    );
+    assert.equal(report.cleanup.ok, false, "unverified remote file must fail cleanup.ok");
+    assert.ok(
+      report.cleanup.leftoverFiles.some((f) => f.includes("probe-54-unv1-put.txt") && f.includes("unverified")),
+      `expected direct cp timeout path flagged unverified, got: ${JSON.stringify(report.cleanup.leftoverFiles)}`,
+    );
+    assert.equal(computeExitCode({ hosts: [report] }), 1);
+  });
+
+  check("opSend rejects input echo alone when shell does not evaluate expression", async () => {
+    const virtualFs = createVirtualFs();
+    const echoState = createFakeHostState({
+      osKind: "linux",
+      version: "0.13.3",
+      instance: "inst-echo",
+      bootId: "boot-echo",
+      echoOnlySend: true,
+    });
+    const report = await runHostProbe(
+      { key: "local", role: "controller", os: "linux", tuiosHost: null, projects: null },
+      {
+        issue: "54",
+        runId: "echo1",
+        transport: createFakeTransport({ local: echoState }, virtualFs),
+        fs: virtualFs,
+        localTmpDir: "/tmp/lane-probe-echo",
+        sleep: async () => {},
+        statusWaitMs: 0,
+        shortWaitMs: 0,
+        pollIntervalMs: 0,
+        pollTimeoutMs: 5,
+      },
+    );
+    assert.equal(report.operations.send.status, "error");
+    assert.equal(report.operations.send.data.typedMatched, false);
+    assert.equal(report.operations.send.data.pastedMatched, false);
+  });
+
+  check("openConnection closes socket on handshake timeout", async () => {
+    const sockPath = path.join(os.tmpdir(), `lane-probe-hs-timeout-${process.pid}-${Date.now()}.sock`);
+    rmSync(sockPath, { force: true });
+    let closedOnServer = false;
+    const server = net.createServer((conn) => {
+      conn.on("close", () => {
+        closedOnServer = true;
+      });
+    });
+    await new Promise((resolve) => server.listen(sockPath, resolve));
+    try {
+      const transport = createTransport({ env: { ...process.env, TUIOS_SOCKET: sockPath } });
+      await assert.rejects(() => transport.call("hung-host", "hello", {}, 80), /Timed out/);
+      await sleep(50);
+      assert.equal(closedOnServer, true, "socket must be destroyed when open-host-connection times out");
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      rmSync(sockPath, { force: true });
+    }
   });
 
   let passed = 0;
@@ -3236,6 +3707,7 @@ async function main() {
     configPath: args.configPath ?? undefined,
     hostFilter: args.hostFilter,
     issue: args.issue,
+    installSignalHandlers: true,
   });
 
   const md = formatMarkdown(report);
@@ -3257,6 +3729,9 @@ async function main() {
   } else {
     process.stdout.write(`${md}\n\n\`\`\`json\n${json}\`\`\`\n`);
   }
+
+  const exitCode = computeExitCode(report);
+  if (exitCode !== 0) process.exitCode = exitCode;
 }
 
 if (import.meta.main) {

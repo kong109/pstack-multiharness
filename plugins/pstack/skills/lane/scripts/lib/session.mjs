@@ -26,13 +26,20 @@ import { sessionName } from "./lanes.mjs";
  */
 
 /**
- * @typedef {{ kind: "shell" } | { kind: "agent", launch: AgentLaunch } | { kind: "command", raw: string }} ClassifiedPane
+ * @typedef {
+ *   | { kind: "shell" }
+ *   | { kind: "agent", launch: AgentLaunch, rawCommand?: string, envPrefix?: Record<string, string> }
+ *   | { kind: "command", raw: string }
+ * } ClassifiedPane
  */
 
 const SAFE_SHELL_WORD_RE = /^[A-Za-z0-9%+,\-./:=@_]+$/;
 const DEFAULT_READY_POLL_MS = 50;
 const DEFAULT_READY_TIMEOUT_MS = 15_000;
 const DEFAULT_BANG_DELAY_MS = 50;
+const DEFAULT_WINDOWS_MODE_HINT = "Add 'mode: session' to your config.";
+
+let briefSeq = 0;
 
 /**
  * @param {number} ms
@@ -56,18 +63,29 @@ function resolveDate(nowInput) {
 
 /**
  * @param {string} p
+ * @param {Io["os"]} os
  * @returns {boolean}
  */
-function isHostAbsolutePath(p) {
-  return p.startsWith("/") || p.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(p);
+function isHostAbsolutePath(p, os) {
+  if (os === "windows") {
+    return p.startsWith("/") || p.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(p);
+  }
+  return p.startsWith("/");
 }
 
 /**
  * @param {string} p
+ * @param {Io["os"]} os
  * @returns {string}
  */
-function stripTrailingHostSep(p) {
+function stripTrailingHostSep(p, os) {
   let s = p;
+  if (os !== "windows") {
+    while (s.length > 1 && s.endsWith("/")) {
+      s = s.slice(0, -1);
+    }
+    return s;
+  }
   while (s.length > 1 && (s.endsWith("/") || s.endsWith("\\"))) {
     if (/^[A-Za-z]:[\\/]$/.test(s)) break;
     if (/^(\/\/|\\\\)[^\\/]+[\\/][^\\/]+[\\/]$/.test(s)) break;
@@ -79,14 +97,27 @@ function stripTrailingHostSep(p) {
 /**
  * @param {string} base
  * @param {string} rel
+ * @param {Io["os"]} os
  * @returns {string}
  */
-function joinHostPath(base, rel) {
+function joinHostPath(base, rel, os) {
+  if (os !== "windows") {
+    const cleanBase = stripTrailingHostSep(base, os);
+    const cleanRel = rel.replace(/^\/+/, "");
+    if (!cleanBase) return cleanRel;
+    if (!cleanRel) return cleanBase;
+    if (cleanBase.endsWith("/")) {
+      return `${cleanBase}${cleanRel}`;
+    }
+    return `${cleanBase}/${cleanRel}`;
+  }
   const useBackslash = base.includes("\\") && !base.includes("/");
   const sep = useBackslash ? "\\" : "/";
-  const cleanBase = stripTrailingHostSep(base);
+  const cleanBase = stripTrailingHostSep(base, os);
   const strippedRel = rel.replace(/^[\\/]+/, "");
-  const cleanRel = useBackslash ? strippedRel.replaceAll("/", "\\") : strippedRel.replaceAll("\\", "/");
+  const cleanRel = useBackslash
+    ? strippedRel.replaceAll("/", "\\")
+    : strippedRel.replaceAll("\\", "/");
   if (!cleanBase) return cleanRel;
   if (!cleanRel) return cleanBase;
   if (cleanBase.endsWith("/") || cleanBase.endsWith("\\")) {
@@ -98,14 +129,38 @@ function joinHostPath(base, rel) {
 /**
  * @param {string} base
  * @param {string} target
+ * @param {Io["os"]} os
  * @returns {string}
  */
-function resolveHostPath(base, target) {
-  if (isHostAbsolutePath(target)) {
-    return stripTrailingHostSep(target);
+function resolveHostPath(base, target, os) {
+  if (isHostAbsolutePath(target, os)) {
+    return stripTrailingHostSep(target, os);
   }
+  if (os !== "windows") {
+    const cleanBase = stripTrailingHostSep(base, os);
+    const root = cleanBase.startsWith("/") ? "/" : "";
+    const rest = root ? cleanBase.replace(/^\/+/, "") : cleanBase;
+
+    /** @type {string[]} */
+    const parts = [];
+    for (const seg of [...rest.split("/"), ...target.split("/")]) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+          parts.pop();
+        } else if (!root) {
+          parts.push("..");
+        }
+      } else {
+        parts.push(seg);
+      }
+    }
+
+    return stripTrailingHostSep(`${root}${parts.join("/")}`, os);
+  }
+
   const useBackslash = base.includes("\\") && !base.includes("/");
-  const normBase = stripTrailingHostSep(base).replaceAll("\\", "/");
+  const normBase = stripTrailingHostSep(base, os).replaceAll("\\", "/");
   const normTarget = target.replaceAll("\\", "/");
 
   let root = "";
@@ -138,20 +193,40 @@ function resolveHostPath(base, target) {
     }
   }
 
-  const resolved = stripTrailingHostSep(`${root}${parts.join("/")}`);
+  const resolved = stripTrailingHostSep(`${root}${parts.join("/")}`, os);
   return useBackslash ? resolved.replaceAll("/", "\\") : resolved;
 }
 
 /**
  * @param {string} p
+ * @param {Io["os"]} os
  * @returns {string}
  */
-function basenameOf(p) {
+function basenameOf(p, os) {
   if (typeof p !== "string") return "";
-  const norm = p.replaceAll("\\", "/").replace(/\/+$/, "");
-  if (!norm || /^[A-Za-z]:$/.test(norm)) return "";
+  const norm = (os === "windows" ? p.replaceAll("\\", "/") : p).replace(/\/+$/, "");
+  if (!norm || (os === "windows" && /^[A-Za-z]:$/.test(norm))) return "";
   const idx = norm.lastIndexOf("/");
   return idx === -1 ? norm : norm.slice(idx + 1);
+}
+
+/**
+ * @param {string} worktree
+ * @param {Io["os"]} os
+ * @returns {string}
+ */
+function projectNameFromWorktree(worktree, os) {
+  if (typeof worktree !== "string") return "";
+  const norm = os === "windows" ? worktree.replaceAll("\\", "/") : worktree;
+  const segments = norm
+    .split("/")
+    .filter((s) => s.length > 0 && !(os === "windows" && /^[A-Za-z]:$/.test(s)));
+  for (let i = segments.length - 2; i >= 0; i--) {
+    if (segments[i].endsWith("__worktrees") && segments[i].length > "__worktrees".length) {
+      return segments[i].slice(0, -"__worktrees".length);
+    }
+  }
+  return basenameOf(worktree, os);
 }
 
 /**
@@ -167,7 +242,12 @@ async function writeTextViaPut(io, hostPath, content, prefix) {
     `lane-${prefix}-${process.pid}-${randomBytes(6).toString("hex")}.tmp`,
   );
   try {
-    await writeFile(tmpPath, content, "utf8");
+    try {
+      await writeFile(tmpPath, content, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new LaneError("error", `Failed to stage temporary file '${tmpPath}': ${msg}`);
+    }
     await io.put(tmpPath, hostPath);
   } finally {
     await unlink(tmpPath).catch(() => {});
@@ -217,7 +297,41 @@ export function formatAgentLaunchLine(agentLaunch, promptSentence = null) {
 
   if (promptSentence !== null && promptSentence !== undefined && Array.isArray(agentLaunch.prompt)) {
     for (const tok of agentLaunch.prompt) {
-      parts.push(shellQuote(tok.replaceAll("{prompt}", promptSentence)));
+      parts.push(shellQuote(tok.replaceAll("{prompt}", () => promptSentence)));
+    }
+  }
+
+  return parts.join(" ");
+}
+
+/**
+ * Format a POSIX shell launch line for a literal agent command while preserving
+ * shell expansions in `rawCommand`.
+ *
+ * @param {string} rawCommand
+ * @param {Record<string, string> | undefined} envPrefix
+ * @param {string[] | null} promptTemplate
+ * @param {string | null} [promptSentence]
+ * @returns {string}
+ */
+function formatRawAgentCommand(rawCommand, envPrefix, promptTemplate, promptSentence = null) {
+  /** @type {string[]} */
+  const parts = [];
+  const envEntries = Object.entries(envPrefix ?? {});
+  if (envEntries.length > 0) {
+    envEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    parts.push("env");
+    for (const [key, val] of envEntries) {
+      parts.push(`${key}=${shellQuote(val)}`);
+    }
+    parts.push(rawCommand.trimStart());
+  } else {
+    parts.push(rawCommand);
+  }
+
+  if (promptSentence !== null && promptSentence !== undefined && Array.isArray(promptTemplate)) {
+    for (const tok of promptTemplate) {
+      parts.push(shellQuote(tok.replaceAll("{prompt}", () => promptSentence)));
     }
   }
 
@@ -270,19 +384,21 @@ export async function placeBrief(io, opts) {
   }
   const nowDate = resolveDate(opts.now);
   const compactIso = nowDate.toISOString().replace(/[-:.]/g, "");
-  const suffix = randomBytes(4).toString("hex");
-  const relPath = `.lane/brief-${compactIso}-${suffix}.md`;
-  const hostPath = joinHostPath(opts.workingDir, relPath);
+  const suffix = randomBytes(8).toString("hex");
+  const relPath = `.lane/brief-${compactIso}-${++briefSeq}-${suffix}.md`;
+  const hostPath = joinHostPath(opts.workingDir, relPath, io.os);
 
   await writeTextViaPut(io, hostPath, opts.text, "brief");
 
   const res = await io.exec(["git", "rev-parse", "--git-common-dir"], { cwd: opts.workingDir });
-  if (res.code === 0 && res.stdout.trim().length > 0) {
-    const commonDir = resolveHostPath(opts.workingDir, res.stdout.trim());
-    const excludePath = joinHostPath(commonDir, "info/exclude");
+  const rawCommonDir = res.code === 0 ? res.stdout.replace(/(?:\r?\n)+$/, "") : "";
+  if (rawCommonDir.length > 0) {
+    const commonDir = resolveHostPath(opts.workingDir, rawCommonDir, io.os);
+    const excludePath = joinHostPath(commonDir, "info/exclude", io.os);
     const existing = await io.read(excludePath);
     const hasEntry =
-      existing !== null && existing.split(/\r?\n/).some((line) => line.trim() === ".lane/");
+      existing !== null &&
+      existing.split("\n").some((line) => line.replace(/\r$/, "") === ".lane/");
     if (!hasEntry) {
       const prefix =
         existing !== null && existing.length > 0
@@ -407,6 +523,57 @@ export function validateWindowsConfig(windows) {
 }
 
 /**
+ * Return `true` if `cmd` contains an unquoted shell operator (`;`, `|`, `&`, or `\n`).
+ *
+ * @param {string} cmd
+ * @returns {boolean}
+ */
+function hasUnquotedShellOperator(cmd) {
+  let inSingle = false;
+  let inDouble = false;
+  const len = cmd.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = cmd[i];
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < len) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 < len) {
+        i++;
+      }
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Return `true` if `commandLine` invokes `<agent>` or the same executable stem as `agentCommand`.
  *
  * @param {string} commandLine
@@ -415,6 +582,9 @@ export function validateWindowsConfig(windows) {
  */
 export function isAgentCommand(commandLine, agentCommand) {
   if (typeof commandLine !== "string" || commandLine.trim().length === 0) {
+    return false;
+  }
+  if (hasUnquotedShellOperator(commandLine)) {
     return false;
   }
 
@@ -529,6 +699,7 @@ export function resolvePaneConfiguration(panes, launch) {
     }
     const cmd = pane.command.trim();
     if (parseAgentPlaceholder(cmd) !== null) return true;
+    if (hasUnquotedShellOperator(cmd)) return false;
     if (isKnownAgent(cmd)) return true;
     if (launchProgram !== null && isAgentCommand(cmd, launchProgram)) return true;
     if (launch.kind !== null && launch.kind !== undefined && isAgentCommand(cmd, launch.kind)) {
@@ -543,7 +714,7 @@ export function resolvePaneConfiguration(panes, launch) {
 
   const resolved = panes.map((pane) => ({ ...pane }));
   const isEmptyCommand = (/** @type {PaneSpec} */ p) =>
-    p.command === null || p.command === undefined || p.command.trim().length === 0;
+    p.command === null || p.command === undefined;
 
   const focusedEmptyIdx = resolved.findIndex((p) => p.focus && isEmptyCommand(p));
   if (focusedEmptyIdx !== -1) {
@@ -599,7 +770,75 @@ export function classifyPaneCommand(rawCommand, launch, agents = {}, agentOpts =
         return { kind: "agent", launch };
       }
       const extra = splitShellWords(placeholder.extraArgs);
-      return { kind: "agent", launch: cloneLaunchWithExtraArgs(launch, extra) };
+      const hasConfigured =
+        agents !== null &&
+        agents !== undefined &&
+        typeof agents === "object" &&
+        Object.hasOwn(agents, launch.agent);
+      /** @type {AgentLaunch} */
+      let resolved;
+      if (hasConfigured) {
+        const mergedEntry = {
+          ...agents[launch.agent],
+          args: [...(agents[launch.agent].args ?? []), ...extra],
+        };
+        const mergedAgents = { ...agents, [launch.agent]: mergedEntry };
+        resolved = resolveAgent(mergedAgents, launch.agent, agentOpts);
+      } else if (typeof launch.agent === "string" && launch.agent.trim().length > 0) {
+        const launchProgram = extractLaunchProgram(launch);
+        let parsedAgent = null;
+        try {
+          parsedAgent = parseAgentCommand(launch.agent);
+        } catch {
+          parsedAgent = null;
+        }
+        if (
+          parsedAgent !== null &&
+          (launchProgram === null || parsedAgent.program === launchProgram)
+        ) {
+          const inlineKeys = new Set(parsedAgent.inlineEnv.map(([k]) => k));
+          /** @type {Record<string, string>} */
+          const inheritedEnv = {};
+          for (const [k, v] of Object.entries(launch.env ?? {})) {
+            if (!inlineKeys.has(k)) {
+              inheritedEnv[k] = v;
+            }
+          }
+          resolved = resolveAgent(
+            {
+              [launch.agent]: {
+                command: launch.agent,
+                type: launch.kind ?? null,
+                args: extra,
+                env: inheritedEnv,
+              },
+            },
+            launch.agent,
+            agentOpts,
+          );
+        } else if (Array.isArray(launch.argv) && launch.argv.length > 0) {
+          resolved = resolveAgent(
+            {
+              [launch.agent]: {
+                command: launch.argv.map(shellQuote).join(" "),
+                type: launch.kind ?? null,
+                args: extra,
+                env: { ...(launch.env ?? {}) },
+              },
+            },
+            launch.agent,
+            agentOpts,
+          );
+        } else {
+          resolved = cloneLaunchWithExtraArgs(launch, extra);
+        }
+      } else {
+        resolved = cloneLaunchWithExtraArgs(launch, extra);
+      }
+      if (launch.prompt === null) {
+        resolved = { ...resolved, prompt: null };
+      }
+      return { kind: "agent", launch: resolved };
     }
 
     if (placeholder.extraArgs.length === 0) {
@@ -625,6 +864,10 @@ export function classifyPaneCommand(rawCommand, launch, agents = {}, agentOpts =
         };
     const mergedAgents = { ...(agents ?? {}), [placeholder.name]: mergedEntry };
     return { kind: "agent", launch: resolveAgent(mergedAgents, placeholder.name, agentOpts) };
+  }
+
+  if (hasUnquotedShellOperator(rawCommand)) {
+    return { kind: "command", raw: rawCommand };
   }
 
   const launchProgram = extractLaunchProgram(launch);
@@ -657,11 +900,19 @@ export function classifyPaneCommand(rawCommand, launch, agents = {}, agentOpts =
       syntheticKey,
       agentOpts,
     );
-    return { kind: "agent", launch: resolved };
+    const envPrefix =
+      launchProgram !== null &&
+      rawCommand.trimStart().startsWith(launchProgram) &&
+      Object.keys(inheritedEnv).length > 0
+        ? inheritedEnv
+        : undefined;
+    return envPrefix !== undefined
+      ? { kind: "agent", launch: resolved, rawCommand, envPrefix }
+      : { kind: "agent", launch: resolved, rawCommand };
   }
 
   if (isKnownAgent(rawCommand)) {
-    return { kind: "agent", launch: resolveAgent(agents, rawCommand, agentOpts) };
+    return { kind: "agent", launch: resolveAgent(agents, rawCommand, agentOpts), rawCommand };
   }
 
   return { kind: "command", raw: rawCommand };
@@ -726,6 +977,7 @@ export function validatePromptConsumption(classifiedWindows, allResolvedPanes, l
  *   readyPollMs?: number,
  *   readyTimeoutMs?: number,
  *   bangDelayMs?: number,
+ *   windowsModeHint?: string,
  * }} opts
  * @returns {Promise<{ session: string, launch: Lane["launch"] }>}
  */
@@ -748,6 +1000,7 @@ export async function startSession(driver, io, opts) {
     readyPollMs = DEFAULT_READY_POLL_MS,
     readyTimeoutMs = DEFAULT_READY_TIMEOUT_MS,
     bangDelayMs = DEFAULT_BANG_DELAY_MS,
+    windowsModeHint = DEFAULT_WINDOWS_MODE_HINT,
   } = opts;
 
   const hasGroup = layout.sessionGrouping === "source_tab";
@@ -764,7 +1017,7 @@ export async function startSession(driver, io, opts) {
     if (effectiveMode !== "session") {
       throw new LaneError(
         "error",
-        "'windows' configuration requires 'mode: session'. Add 'mode: session' to your config.",
+        `'windows' configuration requires 'mode: session'. ${windowsModeHint}`,
       );
     }
     validateWindowsConfig(rawWindows);
@@ -850,12 +1103,21 @@ export async function startSession(driver, io, opts) {
         if (isWindowsHost) {
           const promptArgs =
             promptSentence !== null && Array.isArray(classified.launch.prompt)
-              ? classified.launch.prompt.map((tok) => tok.replaceAll("{prompt}", promptSentence))
+              ? classified.launch.prompt.map((tok) =>
+                  tok.replaceAll("{prompt}", () => promptSentence),
+                )
               : [];
           pane.argv = [...classified.launch.argv, ...promptArgs];
           if (classified.launch.env && Object.keys(classified.launch.env).length > 0) {
             pane.env = { ...classified.launch.env };
           }
+        } else if (classified.rawCommand !== undefined) {
+          pane.run = formatRawAgentCommand(
+            classified.rawCommand,
+            classified.envPrefix,
+            classified.launch.prompt,
+            promptSentence,
+          );
         } else {
           pane.run = formatAgentLaunchLine(classified.launch, promptSentence);
         }
@@ -901,7 +1163,7 @@ export async function startSession(driver, io, opts) {
     const groupProject =
       typeof project === "string" && project.trim().length > 0
         ? project.trim()
-        : basenameOf(worktree);
+        : projectNameFromWorktree(worktree, io.os);
     openOpts.group = { project: groupProject };
   }
 
@@ -918,6 +1180,9 @@ export async function startSession(driver, io, opts) {
 
     while (true) {
       const obs = await driver.status(session);
+      if (Date.now() >= deadline) {
+        throw new LaneError("timeout", "Timed out waiting for agent to start before sending brief");
+      }
       if (obs !== null) {
         break;
       }

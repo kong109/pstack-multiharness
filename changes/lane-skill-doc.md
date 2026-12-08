@@ -1,0 +1,1 @@
+Replaces the stub `plugins/pstack/skills/lane/SKILL.md` with full agent usage guidance for the `lane` CLI. The skill documents starting, watching, messaging, waiting on, and removing lanes, multiplexer selection and `--mux`, the `hosts` table and GitHub-only transport, `lane wait` exit codes, and `Error: <name>: <message>` agent error codes.

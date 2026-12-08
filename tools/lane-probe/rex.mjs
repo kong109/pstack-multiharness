@@ -387,12 +387,32 @@ export function createSanitizer({
   }
 
   function scrubStructuredIdentifiers(text) {
-    return text
+    const discoveredUsers = new Set();
+    const recordUser = (name) => {
+      if (typeof name !== "string") return;
+      const clean = name.trim();
+      if (clean.length > 1 && !RESERVED_SANITIZER_WORDS.has(clean.toLowerCase())) {
+        discoveredUsers.add(clean);
+      }
+    };
+    let out = text
+      .replace(/(?<![A-Za-z0-9._-])\/(?:Users|home)\/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?=$|\/|[\s"'`:;,.)\]])/g, (_m, user) => {
+        recordUser(user);
+        return "<home>";
+      })
+      .replace(/(?<![A-Za-z0-9._-])[A-Za-z]:(?:\\+|\/)Users(?:\\+|\/)([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?=$|\\|\/|[\s"'`:;,.)\]])/gi, (_m, user) => {
+        recordUser(user);
+        return "<home>";
+      })
       .replace(/\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\.ts\.net\.?/gi, "<tailnet-host>")
       .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "<email>")
       .replace(/((?:Logged in|Failed to log in|log in) to [^\s]+ account )([^\s(]+)/gi, "$1<account>")
       .replace(/(\baccount\s+)([A-Za-z0-9][A-Za-z0-9-]{0,38})(\s+\()/gi, "$1<account>$3")
       .replace(/((?:-u|--user)(?:=|\s+))([A-Za-z0-9][A-Za-z0-9-]{0,38})\b/gi, "$1<account>");
+    for (const user of discoveredUsers) {
+      out = out.replace(new RegExp(`(?<![A-Za-z0-9])${escapeRegex(user)}(?![A-Za-z0-9])`, "gi"), "<user>");
+    }
+    return out;
   }
 
   function scrubBoundaryTokens(text) {
@@ -887,7 +907,7 @@ function extractTargetResolveHit(parsed) {
 }
 
 function formatCmd(rexHost, args) {
-  const full = ["rex", ...rexArgs(rexHost, args)];
+  const full = rexHost ? ["rex", "-S", "<host>", ...args] : ["rex", ...args];
   return full
     .map((part) => (/\s|['"{}]/.test(part) ? JSON.stringify(part) : part))
     .join(" ");
@@ -1801,7 +1821,6 @@ export async function probeHost({
         timeoutMs: effectiveTimings.commandTimeoutMs,
       });
       if (cpRes.code !== 0) {
-        tracker.removeTrackedRemoteTempPath(remoteRel);
         return {
           status: "fail",
           ok: false,
@@ -1963,6 +1982,25 @@ export async function probeHost({
             insp2Bg.activeWindowId !== w2BgId,
         );
 
+        const prevActiveBeforeSessions = insp2Bg.ok ? insp2Bg.activeWindowId : null;
+
+        const verifySessionStayedBackground = async (createdSessionId) => {
+          const [afterWhoamiRes, afterInsp] = await Promise.all([
+            runner.run(rexArgs(target.rexHost, ["whoami", "--json"]), {
+              timeoutMs: effectiveTimings.commandTimeoutMs,
+            }),
+            inspectActiveWindow(),
+          ]);
+          const afterWhoamiJson = afterWhoamiRes.code === 0 ? tryParseJson(afterWhoamiRes.stdout) : null;
+          if (!afterWhoamiJson || !afterInsp.ok) return false;
+          const afterWhoami = extractWhoamiFields(afterWhoamiJson);
+          const callerUnchanged =
+            afterWhoami.sessionId === whoami.sessionId && afterWhoami.sessionId !== createdSessionId;
+          const activeWinUnchanged =
+            prevActiveBeforeSessions === null || afterInsp.activeWindowId === prevActiveBeforeSessions;
+          return callerUnchanged && activeWinUnchanged;
+        };
+
         const s1Label = tracker.name("sess-1");
         const s1WinLabel = tracker.name("w1");
         const s1Res = await runner.run(
@@ -1975,7 +2013,8 @@ export async function probeHost({
           tracker.trackSession(s1Id, s1Label);
           createdSessions.push(s1Id);
         }
-        variants.sessionOnePaneBg = Boolean(s1Res.code === 0 && s1Id && whoami.sessionId !== s1Id);
+        const s1BgOk = s1Res.code === 0 && s1Id ? await verifySessionStayedBackground(s1Id) : false;
+        variants.sessionOnePaneBg = Boolean(s1BgOk);
 
         const s2Label = tracker.name("sess-2p");
         const s2WinLabel = tracker.name("w2p");
@@ -2006,7 +2045,11 @@ export async function probeHost({
           const inspS2 = inspS2Res.code === 0 ? tryParseJson(inspS2Res.stdout) : null;
           s2Blocks = extractBlockIdsFromWindow(extractWindowsList(inspS2)[0]);
         }
-        variants.sessionTwoPanesBg = Boolean(s2Res.code === 0 && s2Id && s2Blocks.length === 2 && whoami.sessionId !== s2Id);
+        const s2BgOk =
+          s2Res.code === 0 && s2Id && s2Blocks.length === 2
+            ? await verifySessionStayedBackground(s2Id)
+            : false;
+        variants.sessionTwoPanesBg = Boolean(s2BgOk);
       } finally {
         for (const wid of createdWindows) {
           await runner.run(rexArgs(target.rexHost, ["window", "close", "-s", mainSessionId, wid]), {
@@ -2913,7 +2956,7 @@ export async function probeHost({
         }
 
         const closeCmdLabel = target.rexHost
-          ? `rex -S ${target.rexHost} block close / window close / kill`
+          ? "rex -S <host> block close / window close / kill"
           : "rex block close / window close / kill";
         const ok = paneCloseOk && windowCloseOk && sessionCloseOk;
         return {
@@ -2937,7 +2980,7 @@ export async function probeHost({
           if (k.code === 0) tracker.untrackSession(sessId);
         }
       }
-    }, target.rexHost ? `rex -S ${target.rexHost} block close / window close / kill` : "rex block close / window close / kill");
+    }, target.rexHost ? "rex -S <host> block close / window close / kill" : "rex block close / window close / kill");
 
     operations.isCurrent = await runOpSafe(async (started) => {
       const envBlock = target.rexHost === null && typeof env?.REX_BLOCK === "string" && env.REX_BLOCK.trim()
@@ -3350,7 +3393,7 @@ export async function probeHost({
         const findCommand = usedTargetResolve
           ? formatCmd(target.rexHost, ["api", "call", "target.resolve", "..."])
           : target.rexHost
-            ? `rex -S ${target.rexHost} ls --json / session inspect --json`
+            ? "rex -S <host> ls --json / session inspect --json"
             : "rex ls --json / session inspect --json";
 
         const ok =
@@ -3546,7 +3589,95 @@ export async function runProbe({
     hosts: hostReports,
   };
 
-  return sanitizer.sanitize(rawReport);
+  return sanitizeReport(rawReport, sanitizer);
+}
+
+function sanitizeToolingMode(modeObj, sanitizer) {
+  if (!isPlainObject(modeObj)) return modeObj;
+  const out = {};
+  for (const [tool, entry] of Object.entries(modeObj)) {
+    out[tool] = isPlainObject(entry)
+      ? {
+          ...entry,
+          version: typeof entry.version === "string" ? sanitizer.sanitizeString(entry.version) : entry.version,
+          error: typeof entry.error === "string" ? sanitizer.sanitizeString(entry.error) : entry.error,
+        }
+      : entry;
+  }
+  return out;
+}
+
+function sanitizeOperationResult(opName, opResult, sanitizer) {
+  if (!isPlainObject(opResult)) return opResult;
+  const sanitized = {
+    ...opResult,
+    detail: typeof opResult.detail === "string" ? sanitizer.sanitizeString(opResult.detail) : opResult.detail,
+  };
+  if (opName === "status" && isPlainObject(opResult.data)) {
+    const data = { ...opResult.data };
+    if (isPlainObject(data.title) && typeof data.title.observed === "string") {
+      data.title = { ...data.title, observed: sanitizer.sanitizeString(data.title.observed) };
+    }
+    if (isPlainObject(data.app) && typeof data.app.observed === "string") {
+      data.app = { ...data.app, observed: sanitizer.sanitizeString(data.app.observed) };
+    }
+    sanitized.data = data;
+  }
+  return sanitized;
+}
+
+function sanitizeReport(report, sanitizer) {
+  return {
+    ...report,
+    hosts: report.hosts.map((host) => {
+      const operations = {};
+      for (const [opName, opVal] of Object.entries(host.operations ?? {})) {
+        operations[opName] = sanitizeOperationResult(opName, opVal, sanitizer);
+      }
+      const toolingPath = isPlainObject(host.toolingPath)
+        ? {
+            ...host.toolingPath,
+            nodeBin:
+              typeof host.toolingPath.nodeBin === "string"
+                ? sanitizer.sanitizeString(host.toolingPath.nodeBin)
+                : host.toolingPath.nodeBin,
+            loginShell: sanitizeToolingMode(host.toolingPath.loginShell, sanitizer),
+            directNoShell: sanitizeToolingMode(host.toolingPath.directNoShell, sanitizer),
+          }
+        : host.toolingPath;
+      const windowsGithub = isPlainObject(host.windowsGithub)
+        ? {
+            ghAuth: isPlainObject(host.windowsGithub.ghAuth)
+              ? {
+                  ...host.windowsGithub.ghAuth,
+                  detail: sanitizer.sanitizeString(host.windowsGithub.ghAuth.detail ?? ""),
+                }
+              : host.windowsGithub.ghAuth,
+            gitLsRemote: isPlainObject(host.windowsGithub.gitLsRemote)
+              ? {
+                  ...host.windowsGithub.gitLsRemote,
+                  detail: sanitizer.sanitizeString(host.windowsGithub.gitLsRemote.detail ?? ""),
+                }
+              : host.windowsGithub.gitLsRemote,
+          }
+        : host.windowsGithub;
+      const cleanup = isPlainObject(host.cleanup)
+        ? {
+            ...host.cleanup,
+            remainingSessions: (host.cleanup.remainingSessions ?? []).map((s) => sanitizer.sanitizeString(s)),
+            remainingFiles: (host.cleanup.remainingFiles ?? []).map((f) => sanitizer.sanitizeString(f)),
+            errors: (host.cleanup.errors ?? []).map((e) => sanitizer.sanitizeString(e)),
+          }
+        : host.cleanup;
+      return {
+        ...host,
+        toolingPath,
+        windowsGithub,
+        operations,
+        cleanup,
+      };
+    }),
+  };
 }
 
 function escapeMdCell(value) {

@@ -8,6 +8,8 @@ Regenerate the live probe matrix with:
 bun tools/lane-probe/herdr.mjs
 ```
 
+When a remote host's default session has active user workspaces (as on the Windows host during this probe), pass `--machine-override <role>=<isolated-machine-label>` to target a temporary named session instead.
+
 ## Releases before and after
 
 The controller ran `herdr 0.9.5` (stable, protocol 22) at the start of unit 6. Unit 6 installed `herdr 0.9.5` on the Linux host and the macOS host, started their servers, and registered both hosts as saved `herdr` machines.
@@ -19,7 +21,7 @@ The controller ran `herdr 0.9.5` (stable, protocol 22) at the start of unit 6. U
 | the macOS host | macOS (arm64) | not installed | `0.9.5` (running) | 22 | Installed via official release manifest and registered with `herdr machine add`. |
 | the Windows host | Windows (x86_64) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | 22 | Default server had active sessions, so restart and upgrade were skipped. Probed in an isolated `probe-55-*` named session that was stopped and deleted afterward. Compatible with controller protocol 22. |
 
-Every remote host was added to the local hosts table (`~/.config/lane/config.yaml`) under its `herdr:` key.
+The Linux host and the macOS host were added to the local hosts table (`~/.config/lane/config.yaml`) under their `herdr:` keys, joining the Windows host's existing `herdr:` entry.
 
 ## LaneDriver operation matrix
 
@@ -35,7 +37,7 @@ Every cell below comes from a live run of `tools/lane-probe/herdr.mjs` across al
 | `keys` | `herdr pane send-keys <pane> <keys...>` with tmux translation (`Enter` to `enter`, `Escape` to `esc`, `C-c` to `ctrl+c`, `C-d` to `ctrl+d`, `BSpace` to `backspace`, `Up` to `up`). `ctrl+c` interrupted a 30 s sleep in 370.0 ms (508.8 ms total). | Same command works. `ctrl+c` interrupted a 30 s sleep in 1383.1 ms (3844.3 ms total). | Same command works. `ctrl+c` interrupted a 30 s sleep in 998.8 ms (2177.4 ms total). | Same command works. `ctrl+c` interrupted a 30 s sleep in 6699.0 ms (20942.7 ms total). |
 | `capture` | `herdr pane read <pane> --source recent-unwrapped --lines 50` (plain text on stdout) and `--format ansi` (ANSI escapes preserved) both work (122.7 ms). | Same command works (1351.9 ms). | Same command works (810.2 ms). | Same command works (8545.1 ms). |
 | `status` | Partial. `pane get`, `agent get`, and `pane process-info --pane <pane>` return `state`, `title`, and foreground `app` (`zsh`), and `agent get` returns `agent_not_found` on a shell pane (17.8 ms). `changedAt`, `activeAt`, `now`, and `error` state are `not possible` from the server. | Partial. Same commands work (`bash` foreground app, 1333.4 ms). Missing `changedAt`, `activeAt`, `now`, and `error` state. | Partial. Same commands work (`zsh` foreground app, 468.0 ms). Missing `changedAt`, `activeAt`, `now`, and `error` state. | Partial. Same commands work (`pwsh.exe` foreground app, 8476.5 ms). Missing `changedAt`, `activeAt`, `now`, and `error` state. |
-| `watch` | JSON-RPC `events.subscribe` over the local Unix socket (`herdr.sock`) works and delivers live events (215.3 ms with live `tab_renamed` event). | Partial. Protocol 22 includes `events.subscribe` and `events.wait`, but `herdr --machine <host>` exposes only single-shot `pane wait-output` and `agent wait` (470.6 ms). | Partial. Same single-shot CLI waits over `--machine` (245.8 ms). | Partial. Same single-shot CLI waits over `--machine` (4040.5 ms). |
+| `watch` | JSON-RPC `events.subscribe` over the local Unix socket (`herdr.sock`) works and delivers live events (215.3 ms with a live `tab_renamed` event on the follow-up run after adding the `tab.renamed` trigger; 2502.2 ms timeout before that fix). | Partial. Protocol 22 includes `events.subscribe` and `events.wait`, but `herdr --machine <host>` exposes only single-shot `pane wait-output` and `agent wait` (470.6 ms on the four-host run, 549.7 ms on the follow-up run). | Partial. Same single-shot CLI waits over `--machine` (245.8 ms). | Partial. Same single-shot CLI waits over `--machine` (4040.5 ms). |
 | `alive` | `herdr pane get <pane>` succeeds while open and returns `pane_not_found` after close (51.4 ms). | Same command works (1370.8 ms). | Same command works (886.1 ms). | Same command works (8360.8 ms). |
 | `rename` | `herdr workspace rename`, `herdr tab rename`, and `herdr pane rename` update labels in `get` and `list` (31.5 ms). | Same commands work (2817.3 ms). | Same commands work (839.7 ms). | Same commands work (14992.5 ms). |
 | `focus` | Partial. `workspace focus <ws>` and `tab focus <tab>` work (31.8 ms). CLI `pane focus` accepts only `--direction`, not a pane ID. `agent focus <pane>` accepts a pane ID for agent panes, and the socket RPC includes `pane.focus`. | Partial. Same behavior (2115.7 ms). | Partial. Same behavior (711.8 ms). | Partial. Same behavior (13218.9 ms). |
@@ -137,4 +139,4 @@ Nine installed agent CLIs were launched inside a freshly created linked git work
 | `opencode` | No folder trust prompt. Showed a dismissible release-notes modal (`What's new`, `ok enter` or `esc`). | `ok enter` | `idle` | No trust pre-approval needed, but a first-run update dialog may require `esc` or `enter` after upgrades. |
 | `pi` | No trust prompt. Opens directly at the interactive input prompt. | none | `idle` | Ready for input immediately after launch. |
 | `omp` | No trust prompt. Opens directly at the interactive input prompt. | none | `idle` | Ready for input immediately after launch. |
-| `grok` | No folder trust prompt. Showed a browser OAuth sign-in screen when unsigned. | none | `idle` (false idle) | Requires prior authentication. Herdr reports `idle` on the sign-in screen. |
+| `grok` | Stopped at a browser OAuth sign-in screen when unsigned, so post-auth folder trust behavior was not observed. | none | `idle` (false idle) | Requires prior authentication. Herdr reports `idle` on the sign-in screen. |

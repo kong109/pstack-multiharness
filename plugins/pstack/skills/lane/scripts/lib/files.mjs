@@ -167,7 +167,11 @@ function parsePattern(pattern, op) {
   if (pattern.includes("\\0")) {
     throw new Error("Invalid " + op + " pattern: pattern must not contain NUL bytes");
   }
-  if (/^(?:[\\\\/]|[A-Za-z]:)/.test(pattern)) {
+  const isAbsolutePattern =
+    process.platform === "win32"
+      ? /^(?:[\\\\/]|[A-Za-z]:)/.test(pattern)
+      : /^(?:[\\\\/]|[A-Za-z]:[\\\\/])/.test(pattern);
+  if (isAbsolutePattern) {
     throw new Error(
       "Path traversal detected for " + op + " pattern '" + pattern + "': pattern must be relative"
     );
@@ -187,13 +191,17 @@ function parsePattern(pattern, op) {
     throw new Error("Invalid " + op + " pattern '" + pattern + "': pattern must name a relative path");
   }
   const requireDir = pattern.endsWith("/") || pattern.endsWith("\\\\");
-  const tokens = segs.map((seg) => {
-    if (seg === "**") return { kind: "globstar" };
-    if (!seg.includes("*") && !seg.includes("?") && !seg.includes("[")) {
-      return { kind: "literal", value: seg };
+  const tokens = [];
+  for (const seg of segs) {
+    if (seg === "**") {
+      if (tokens.length > 0 && tokens[tokens.length - 1].kind === "globstar") continue;
+      tokens.push({ kind: "globstar" });
+    } else if (!seg.includes("*") && !seg.includes("?") && !seg.includes("[")) {
+      tokens.push({ kind: "literal", value: seg });
+    } else {
+      tokens.push({ kind: "glob", match: compileSegment(seg, pattern) });
     }
-    return { kind: "glob", match: compileSegment(seg, pattern) };
-  });
+  }
   return { tokens, requireDir };
 }
 
@@ -201,10 +209,14 @@ function validateRelParts(relPath) {
   if (typeof relPath !== "string" || relPath.length === 0 || relPath.includes("\\0")) {
     throw new Error("Invalid relative path: " + JSON.stringify(relPath));
   }
-  if (/^(?:[\\\\/]|[A-Za-z]:)/.test(relPath)) {
+  const isAbs =
+    process.platform === "win32"
+      ? /^(?:[\\\\/]|[A-Za-z]:)/.test(relPath)
+      : relPath.startsWith("/");
+  if (isAbs) {
     throw new Error("Path traversal detected: path must be relative: " + relPath);
   }
-  const parts = relPath.split(/[\\\\/]/);
+  const parts = process.platform === "win32" ? relPath.split(/[\\\\/]/) : relPath.split("/");
   for (const part of parts) {
     if (part === "" || part === "." || part === "..") {
       throw new Error("Path traversal detected: invalid path component in " + relPath);
@@ -251,7 +263,9 @@ function resolvePattern(fromDir, canonicalFrom, parsed) {
     const isLast = segIdx === tokens.length - 1;
 
     if (token.kind === "globstar") {
-      walk(curDir, relParts, segIdx + 1, visited);
+      if (!isLast) {
+        walk(curDir, relParts, segIdx + 1, visited);
+      }
       const entries = readSortedDir(curDir);
       for (const name of entries) {
         const childPath = path.join(curDir, name);
@@ -284,6 +298,9 @@ function resolvePattern(fromDir, canonicalFrom, parsed) {
           }
         }
         if (isDir && realChild && !visited.has(realChild)) {
+          if (isLast) {
+            recordMatch(childParts, childPath);
+          }
           visited.add(realChild);
           walk(childPath, childParts, segIdx, visited);
           visited.delete(realChild);
@@ -503,7 +520,7 @@ function prepareTree(rootDir, entries) {
       if (dMeta && !dMeta.isDirectory()) removeEntry(destPath);
       fs.mkdirSync(destPath, { recursive: true });
     } else if (entry.kind === "file") {
-      if (dMeta) removeEntry(destPath);
+      if (dMeta && dMeta.isDirectory()) removeEntry(destPath);
       fileTargets[entry.relPath] = destPath;
     } else if (entry.kind === "symlink") {
       if (dMeta) removeEntry(destPath);
@@ -555,7 +572,21 @@ function handle(req) {
         const sMeta = fs.statSync(srcPath);
         const dMeta = lstatOrNull(destPath);
         if (sMeta.isDirectory()) {
-          if (dMeta && !dMeta.isDirectory()) removeEntry(destPath);
+          if (dMeta && !dMeta.isDirectory()) {
+            let destIsDirThroughLink = false;
+            if (dMeta.isSymbolicLink()) {
+              try {
+                destIsDirThroughLink = fs.statSync(destPath).isDirectory();
+              } catch {
+                destIsDirThroughLink = false;
+              }
+            }
+            if (!destIsDirThroughLink) {
+              throw new Error(
+                "Failed to copy directory '" + srcPath + "' to '" + destPath + "': File exists"
+              );
+            }
+          }
           copyDirRecursive(srcPath, destPath);
           copied++;
         } else if (sMeta.isFile()) {
@@ -751,7 +782,7 @@ try {
   process.stdout.write(JSON.stringify(result));
 } catch (err) {
   process.stderr.write(err && err.message ? err.message : String(err));
-  process.exit(1);
+  process.exitCode = 1;
 } finally {
   if (cleanupPayloadDir) {
     try {
@@ -785,7 +816,7 @@ async function runWorker(io, payload) {
   } else {
     let localDir = null;
     let hostDir = null;
-    let workerCompleted = false;
+    let workerSucceeded = false;
     try {
       localDir = await mkdtemp(join(tmpdir(), "lane-worker-local-"));
       const localPayload = join(localDir, "payload.json");
@@ -800,7 +831,7 @@ async function runWorker(io, payload) {
       const hostPayload = `${hostDir.replace(/[\\/]+$/, "")}/payload.json`;
       await putFile(io, localPayload, hostPayload);
       res = await io.exec(["node", "-e", WORKER_SCRIPT, "--", "--file", hostPayload], {});
-      workerCompleted = true;
+      workerSucceeded = res.code === 0;
     } catch (err) {
       if (err instanceof LaneError) throw err;
       const reason = err instanceof Error ? err.message : String(err);
@@ -811,7 +842,7 @@ async function runWorker(io, payload) {
           await rm(localDir, { recursive: true, force: true });
         } catch {}
       }
-      if (hostDir && !workerCompleted) {
+      if (hostDir && !workerSucceeded) {
         try {
           await io.exec(
             ["node", "-e", 'require("node:fs").rmSync(process.argv[1],{recursive:true,force:true})', "--", hostDir],

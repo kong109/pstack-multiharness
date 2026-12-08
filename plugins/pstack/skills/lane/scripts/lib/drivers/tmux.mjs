@@ -287,6 +287,15 @@ function extractInteractiveShellBase(startCmd) {
       idx++;
     }
   }
+  if (
+    idx + 4 <= tokens.length &&
+    (tokens[idx] === "/bin/sh" || tokens[idx] === "sh") &&
+    tokens[idx + 1] === "-c" &&
+    tokens[idx + 2] === 'exec "$@"' &&
+    tokens[idx + 3] === "_"
+  ) {
+    idx += 4;
+  }
 
   const remaining = tokens.slice(idx);
   if (remaining.length !== 1) return null;
@@ -341,10 +350,13 @@ function buildTmuxArgv(tmuxBin, socket, subArgs, includeSocket = true) {
   return [tmuxBin, ...escaped];
 }
 
+const SH_EXEC_WRAPPER = ["/bin/sh", "-c", 'exec "$@"', "_"];
+
 /**
- * Wrap pane commands with `env --` whenever per-pane env vars are present or `commandArgv` has
- * one element (tmux runs a single-element command through `/bin/sh -c`, and `new-session -e`
- * leaks into the session environment).
+ * Wrap pane commands to isolate per-pane env vars without `new-session -e` (which leaks into the
+ * session environment) and to avoid tmux's single-argument `/bin/sh -c` parsing. When `argv[0]`
+ * contains `=`, route through `/bin/sh -c 'exec "$@"' _` so `env(1)` never parses the program path
+ * as a `NAME=VALUE` assignment.
  * @param {string[]} commandArgv
  * @param {Record<string, string>} mergedEnv
  * @returns {string[]}
@@ -357,8 +369,14 @@ function buildPaneCommandArgv(commandArgv, mergedEnv) {
       envPairs.push(`${k}=${v}`);
     }
   }
-  if (envPairs.length > 0 || commandArgv.length === 1) {
-    return ["env", "--", ...envPairs, ...commandArgv];
+  const hasEqInProg = commandArgv.length > 0 && commandArgv[0].includes("=");
+  if (envPairs.length > 0) {
+    return hasEqInProg
+      ? ["env", "--", ...envPairs, ...SH_EXEC_WRAPPER, ...commandArgv]
+      : ["env", "--", ...envPairs, ...commandArgv];
+  }
+  if (commandArgv.length === 1) {
+    return hasEqInProg ? [...SH_EXEC_WRAPPER, ...commandArgv] : ["env", "--", ...commandArgv];
   }
   return [...commandArgv];
 }
@@ -1189,6 +1207,8 @@ export function createDriver(options = {}) {
           const pane0 = win.panes[0];
           const pane0Env = Object.assign({}, baseEnv, pane0.env ?? {});
           const isFirstNewSession = wIdx === 0 && firstWinKind === "new-session";
+          const followPrev =
+            wIdx > 0 && (opts.after === "last" || opts.after === "current") && createdWindowIds.length > 0;
           const pane0Args = isFirstNewSession
             ? buildNewSessionArgs({
                 sessionName: firstSessionName,
@@ -1198,8 +1218,13 @@ export function createDriver(options = {}) {
                 commandArgv: commandForPane(pane0),
               })
             : buildNewWindowArgs({
-                target: wIdx === 0 ? firstWindowTarget : `${targetSessionId}:`,
-                afterCurrent: wIdx === 0 ? firstAfterCurrent : false,
+                target:
+                  wIdx === 0
+                    ? firstWindowTarget
+                    : followPrev
+                      ? createdWindowIds[createdWindowIds.length - 1]
+                      : `${targetSessionId}:`,
+                afterCurrent: wIdx === 0 ? firstAfterCurrent : followPrev,
                 windowName: wIdx === 0 ? firstWindowName : win.name,
                 cwd: opts.cwd,
                 env: pane0Env,
@@ -1505,14 +1530,16 @@ export function createDriver(options = {}) {
         "-p",
         "-t",
         ref.paneId,
-        "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
+        "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_dead}",
       ]);
       if (paneRes.code === 0) {
-        const [epoch = "", sId = "", wId = "", pId = ""] = paneRes.stdout.replace(/\r?\n$/, "").split("\t");
+        const [epoch = "", sId = "", wId = "", pId = "", paneDead = ""] = paneRes.stdout
+          .replace(/\r?\n$/, "")
+          .split("\t");
         if (EPOCH_TOKEN_RE.test(epoch) && epoch !== ref.epoch) {
           throw new LaneError("notFound", `tmux server restarted; session reference "${ref.targetId}" is stale`);
         }
-        if (epoch === ref.epoch && pId === ref.paneId && sId && wId) {
+        if (epoch === ref.epoch && pId === ref.paneId && paneDead !== "1" && sId && wId) {
           sessionId = sId;
           windowId = wId;
           paneId = pId;

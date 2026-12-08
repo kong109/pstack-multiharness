@@ -18,12 +18,8 @@ const SEMVER_RE = new RegExp(
 const DIGITS_RE = new RegExp("^\\d+\x24");
 
 const MANIFESTS = [
-  ".claude-plugin/plugin.json",
-  ".codex-plugin/plugin.json",
-  ".antigravity-plugin/plugin.json",
+  ...["claude", "codex", "antigravity", "muse", "grok"].map((h) => "." + h + "-plugin/plugin.json"),
   ".github/plugin/plugin.json",
-  ".muse-plugin/plugin.json",
-  ".grok-plugin/plugin.json",
   "plugin.json",
   "package.json",
 ];

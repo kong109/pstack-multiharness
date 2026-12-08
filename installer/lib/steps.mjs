@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 
 import { which } from "./detect.mjs";
 import { stagePlugin, withoutNodeModules } from "./bundle.mjs";
+import { ensureLaneLauncher } from "./lane-launcher.mjs";
 
 export function describeStep(step) {
   switch (step.kind) {
@@ -118,7 +119,9 @@ const EXECUTORS = {
 
 export function execute(step, ctx) {
   try {
-    return EXECUTORS[step.kind](step, ctx);
+    const outcome = EXECUTORS[step.kind](step, ctx);
+    if (outcome.ok) ensureLaneLauncher(ctx);
+    return outcome;
   } catch (error) {
     return { ok: false, detail: error.message };
   }

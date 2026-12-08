@@ -4,7 +4,7 @@ Start with the [README](../README.md) for installation and your first task.
 
 ## Slash commands
 
-The package includes 81 skill directories: 57 public skills and 24 `principle-*` references. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
+The package includes 82 skill directories: 58 public skills and 24 `principle-*` references. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
 
 Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 
@@ -67,6 +67,7 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/align-intent` | interactive local browser interview with pros/cons per option, option-reactive animated visuals, plain-language `/bro` summaries, Submit/Clarify rounds, and live glossary and decision docs |
 | `/bro-survey` | compact, single-question-at-a-time interactive HTML survey with ELI12/ELI15 explanations, side-by-side "Today" vs. "With selected option" animated visuals or images, 3+ options with recommendation and pros/cons, None of the above + comments, and one-click Copy all results |
 | `/bro-status` | concise 3-part plain-English status brief: last owner instructions and goal, done vs. remaining (including waves/lanes/issues), and blocker count with one-line summaries pointing to `/bro-survey` |
+| `/tackle` | resolve GitHub issues in order through pstack into one run branch, approve the landing PR, and merge approved landings to main one at a time |
 
 ## Fork-specific workflows
 

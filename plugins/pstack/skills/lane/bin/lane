@@ -12,7 +12,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const SEMVER_RE = new RegExp(
-  "^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z.-]+)?\x24"
+  "^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?\x24"
 );
 const DIGITS_RE = new RegExp("^\\d+\x24");
 
@@ -23,11 +23,11 @@ const MANIFESTS = [
   "package.json",
 ];
 
-const ALLOWED_NAMES = {
-  "pstack": true,
-  "pstack-multiharness": true,
-  "pstack-claude": true,
-};
+const ALLOWED_NAMES = new Set([
+  "pstack",
+  "pstack-multiharness",
+  "pstack-claude",
+]);
 
 function parseSemver(raw) {
   if (typeof raw !== "string") return null;
@@ -60,7 +60,11 @@ function compareSemver(a, b) {
     if (aPre[i] === bPre[i]) continue;
     const aNum = DIGITS_RE.test(aPre[i]);
     const bNum = DIGITS_RE.test(bPre[i]);
-    if (aNum && bNum) return Number(aPre[i]) - Number(bPre[i]);
+    if (aNum && bNum) {
+      const ai = BigInt(aPre[i]);
+      const bi = BigInt(bPre[i]);
+      return ai < bi ? -1 : ai > bi ? 1 : 0;
+    }
     if (aNum) return -1;
     if (bNum) return 1;
     return aPre[i] < bPre[i] ? -1 : 1;
@@ -123,7 +127,7 @@ function readPluginMeta(dir) {
       continue;
     }
     if (!parsed || typeof parsed !== "object") continue;
-    if (typeof parsed.name === "string" && !ALLOWED_NAMES[parsed.name]) {
+    if (typeof parsed.name === "string" && !ALLOWED_NAMES.has(parsed.name)) {
       return { valid: false, version: null };
     }
     if (typeof parsed.version === "string") {
@@ -188,12 +192,24 @@ function expandPluginRoots(spec) {
         }
       }
     }
+  } else if (kind === "opencode-cache") {
+    out.push(path.join(root, "node_modules", "pstack", "plugins", "pstack"));
+    const npmDir = path.join(root, "npm");
+    for (const pkg of listDirs(npmDir)) {
+      if (!pkg.includes("pstack")) continue;
+      const pkgDir = path.join(npmDir, pkg);
+      for (const ver of listDirs(pkgDir)) {
+        out.push(path.join(pkgDir, ver, "node_modules", "pstack", "plugins", "pstack"));
+        out.push(path.join(pkgDir, ver, "node_modules", "pstack"));
+      }
+    }
   }
   return out;
 }
 
 function buildRootTable(env, home) {
   const xdgData = absEnv(env.XDG_DATA_HOME, path.join(home, ".local", "share"));
+  const xdgCache = absEnv(env.XDG_CACHE_HOME, path.join(home, ".cache"));
   const kimiHome = absEnv(env.KIMI_CODE_HOME, path.join(home, ".kimi-code"));
   const roots = [
     { kind: "direct", root: path.join(xdgData, "open-pstack", "pstack") },
@@ -216,6 +232,7 @@ function buildRootTable(env, home) {
     { kind: "direct", root: path.join(kimiHome, "plugins", "managed", "pstack", "plugins", "pstack") },
     { kind: "direct", root: path.join(kimiHome, "plugins", "pstack") },
     { kind: "pi-git", root: path.join(absEnv(env.PI_CODING_AGENT_DIR, path.join(home, ".pi", "agent")), "git") },
+    { kind: "opencode-cache", root: path.join(xdgCache, "opencode") },
     { kind: "skill-dir", root: path.join(home, ".agents", "skills", "lane") },
     { kind: "skill-dir", root: path.join(absEnv(env.FREEHAND_HOME, path.join(home, ".freehand")), "skills", "lane") }
   );

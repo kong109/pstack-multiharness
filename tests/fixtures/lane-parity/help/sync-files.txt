@@ -1,0 +1,7 @@
+Re-apply file operations (copy/symlink) to worktrees
+
+Usage: workrex-0.1.284-rex.2 sync-files [OPTIONS]
+
+Options:
+      --all   Sync all worktrees instead of just the current one
+  -h, --help  Print help

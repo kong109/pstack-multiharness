@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import {
   accessSync,
   closeSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -21,6 +23,7 @@ import {
   classifyInvocation,
   validateAgentConfigs,
 } from "./policy.mjs";
+import { assertProjectConfigsSafe } from "./project-config.mjs";
 
 export const TOOL_ENV_ALLOWLIST = new Set([
   "HOME",
@@ -124,6 +127,7 @@ export function readSourceEnv(rawEnv = process.env) {
     GH_CONFIG_DIR: rawEnv.GH_CONFIG_DIR,
     GH_TOKEN: rawEnv.GH_TOKEN,
     GITHUB_TOKEN: rawEnv.GITHUB_TOKEN,
+    GIT_CONFIG_GLOBAL: rawEnv.GIT_CONFIG_GLOBAL,
     REX_SERVER: rawEnv.REX_SERVER,
     REX_SESSION: rawEnv.REX_SESSION,
     REX_BLOCK: rawEnv.REX_BLOCK,
@@ -388,7 +392,105 @@ function serializeYamlConfig({ worktreeDir, agents }) {
   return `${lines.join("\n")}\n`;
 }
 
-export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDir }) {
+export function canonicalPathNearestAncestor(filePath) {
+  let current = resolve(filePath);
+  const tail = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return tail.length > 0 ? join(current, ...tail.reverse()) : current;
+      }
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function escapeGitConfigString(value) {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+const RUN_GIT_IDENTITY_HEADER = [
+  "[user]",
+  "\tname = Parity Test",
+  "\temail = parity@example.test",
+  "[commit]",
+  "\tgpgsign = false",
+  "[core]",
+  "\teditor = true",
+].join("\n") + "\n";
+
+export function buildRunGitConfig({ sourceEnv = {}, destPath } = {}) {
+  if (typeof destPath !== "string" || destPath.length === 0) {
+    throw new ParityRefusalError("invalid-git-config", "destPath is required for buildRunGitConfig");
+  }
+
+  let credentialBlocks = "";
+  const hasGlobalSource = Boolean(
+    sourceEnv.HOME || sourceEnv.XDG_CONFIG_HOME || sourceEnv.GIT_CONFIG_GLOBAL,
+  );
+
+  if (hasGlobalSource) {
+    const cleanPath =
+      scrubPath(sourceEnv.PATH ?? "", { excludeInstalledTools: true }) ||
+      SYSTEM_PATH_DIRS.filter((d) => existsSync(d)).join(PATH_DELIMITER);
+
+    const gitEnv = {
+      PATH: cleanPath,
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    if (sourceEnv.HOME) gitEnv.HOME = sourceEnv.HOME;
+    if (sourceEnv.XDG_CONFIG_HOME) gitEnv.XDG_CONFIG_HOME = sourceEnv.XDG_CONFIG_HOME;
+    if (sourceEnv.GIT_CONFIG_GLOBAL) gitEnv.GIT_CONFIG_GLOBAL = sourceEnv.GIT_CONFIG_GLOBAL;
+
+    const res = spawnSync(
+      "git",
+      ["config", "--global", "--null", "--get-regexp", "^credential(\\..+)?\\.helper$"],
+      {
+        env: gitEnv,
+        encoding: "utf8",
+        timeout: 5_000,
+        killSignal: "SIGKILL",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+    if (!res.error && res.status === 0 && typeof res.stdout === "string" && res.stdout.length > 0) {
+      const blocks = [];
+      for (const record of res.stdout.split("\0")) {
+        if (!record) continue;
+        const nlIdx = record.indexOf("\n");
+        const key = nlIdx === -1 ? record : record.slice(0, nlIdx);
+        const val = nlIdx === -1 ? "" : record.slice(nlIdx + 1);
+        const match = key.match(/^credential(?:\.(.+))?\.helper$/);
+        if (!match) continue;
+        const scope = match[1];
+        if (/[\r\n\0]/.test(val) || (scope && /[\r\n\0]/.test(scope))) continue;
+
+        const header = scope
+          ? `[credential "${escapeGitConfigString(scope)}"]`
+          : "[credential]";
+        const line =
+          val.length === 0
+            ? "\thelper ="
+            : `\thelper = "${escapeGitConfigString(val)}"`;
+        blocks.push(`${header}\n${line}\n`);
+      }
+      credentialBlocks = blocks.join("");
+    }
+  }
+
+  const output = `${RUN_GIT_IDENTITY_HEADER}${credentialBlocks}`;
+  mkdirSync(dirname(destPath), { recursive: true });
+  writeFileSync(destPath, output, "utf8");
+  return output;
+}
+
+export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDir, sourceEnv = {} }) {
   const agents = {
     claude: {
       type: "claude",
@@ -435,7 +537,7 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
   const gitConfig = join(xdgConfigHome, "gitconfig");
   writeFileSync(workrexConfig, yamlText, "utf8");
   writeFileSync(laneConfig, yamlText, "utf8");
-  writeFileSync(gitConfig, "", "utf8");
+  buildRunGitConfig({ sourceEnv, destPath: gitConfig });
 
   return { workrexConfig, laneConfig, gitConfig, agents };
 }
@@ -761,4 +863,56 @@ export function assertLaunchGuard({
   if (tool === "workrex" && classification.kind === "lane-only") {
     throw new ParityRefusalError("workrex-lane-only-refused", classification.reason);
   }
+
+  const repoCanon = canonicalPath(runCtx.repoDir);
+  for (const pathOpt of classification.pathOptions ?? []) {
+    const rawVal = pathOpt.value;
+    if (typeof rawVal !== "string" || rawVal.trim().length === 0 || rawVal.startsWith("~") || rawVal.includes("\0")) {
+      throw new ParityRefusalError(
+        "unsafe-option-path",
+        `option "${pathOpt.flag}" path "${rawVal ?? ""}" leaves the run's directories`,
+      );
+    }
+    const allowedRaw = pathOpt.scope === "repo" ? runCtx.repoDir : runCtx.runRoot;
+    const allowedCanon = pathOpt.scope === "repo" ? repoCanon : rootCanon;
+    const resolvedTarget = resolve(runCtx.repoDir, rawVal);
+    if (!isInsideOrEqual(resolvedTarget, resolve(allowedRaw))) {
+      throw new ParityRefusalError(
+        "unsafe-option-path",
+        `option "${pathOpt.flag}" path "${rawVal}" escapes allowed run directory`,
+      );
+    }
+    const canonTarget = canonicalPathNearestAncestor(resolvedTarget);
+    if (!isInsideOrEqual(canonTarget, allowedCanon)) {
+      throw new ParityRefusalError(
+        "unsafe-option-path",
+        `option "${pathOpt.flag}" path "${rawVal}" resolves outside allowed run directory`,
+      );
+    }
+    try {
+      const st = lstatSync(resolvedTarget);
+      if (st.isSymbolicLink()) {
+        const realTarget = canonicalPath(resolvedTarget);
+        if (!isInsideOrEqual(realTarget, allowedCanon)) {
+          throw new ParityRefusalError(
+            "unsafe-option-path",
+            `option "${pathOpt.flag}" symlink "${rawVal}" points outside allowed run directory`,
+          );
+        }
+      }
+    } catch (err) {
+      if (err instanceof ParityRefusalError) throw err;
+    }
+  }
+
+  assertProjectConfigsSafe({
+    repoDir: runCtx.repoDir,
+    worktreeDir: runCtx.worktreeDir,
+    worktreePaths: runCtx.worktreePaths ?? [],
+    configPaths: classification.configPaths ?? [],
+    layoutNames: classification.layoutNames ?? [],
+    allowedAgents: runCtx.allowedAgents ?? ALLOWED_STUB_AGENTS,
+    nodePath: runCtx.nodePath ?? null,
+    stubPath: runCtx.stubPath ?? null,
+  });
 }

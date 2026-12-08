@@ -1,4 +1,4 @@
-import { isAbsolute } from "node:path";
+import { isAbsolute, posix, resolve, sep } from "node:path";
 
 export const CARRIED_COMMANDS = new Set([
   "add",
@@ -27,16 +27,11 @@ export const CARRIED_COMMANDS = new Set([
   "completions",
 ]);
 
-export const FORBIDDEN_REMOTE_SUBCOMMANDS = new Set(["login", "setup"]);
-
-export const HIDDEN_REMOTE_SUBCOMMANDS = new Set([
-  "attach",
-  "git-ssh",
-  "node",
-  "observer",
-  "exec",
-  "hydrate",
-  "export",
+export const PROJECT_CONFIG_NAMES = new Set([
+  ".workrex.yaml",
+  ".workrex.yml",
+  ".lane.yaml",
+  ".lane.yml",
 ]);
 
 // Matches src/agent_trust.rs Store::path. Kinds without a dir_env (e.g. agy)
@@ -60,33 +55,321 @@ export const COMPARE_FIELDS = Object.freeze([
   "session",
 ]);
 
-const COMPARE_FIELD_SET = new Set(COMPARE_FIELDS);
-const WORKREX_BIN_NAMES = new Set([
-  "workrex",
-  "workrex.exe",
-  "workrex.cmd",
-  "workrex.bat",
-  "workrex.ps1",
+export const PROJECT_CONFIG_ALLOWED_KEYS = new Set([
+  "main_branch",
+  "base_branch",
+  "worktree_dir",
+  "window_prefix",
+  "worktree_naming",
+  "worktree_prefix",
+  "merge_strategy",
+  "merge_keep",
+  "confirm_unmerged_removal",
+  "files",
+  "remote_files",
+  "status_format",
+  "status_icons",
+  "nerdfont",
+  "stale_after",
+  "stale_after_secs",
+  "mode",
+  "session_grouping",
+  "default_session",
+  "window_placement",
+  "prompt_file_only",
+  "placement",
+  "auto_update_check",
+  "agent",
+  "panes",
+  "windows",
+  "layouts",
+  "post_create",
+  "pre_merge",
+  "pre_remove",
 ]);
-const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "cmd", "cmd.exe"]);
-const AGENT_SHORT_VALUE_FLAGS = {
-  add: new Set(["p", "P", "l", "n", "r"]),
-  open: new Set(["p", "P", "l"]),
-};
-const WRAPPER_VALUE_FLAGS = {
-  env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
-  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
-  nice: new Set(["-n", "--adjustment"]),
-  stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
-  ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid"]),
-  sudo: new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"]),
-  command: new Set(),
-  exec: new Set(["-a"]),
-  nohup: new Set(),
-  time: new Set(["-f", "-o"]),
-  chrt: new Set(),
-  taskset: new Set(["-c", "-p"]),
-};
+
+const COMPARE_FIELD_SET = new Set(COMPARE_FIELDS);
+const COMPLETION_SHELLS = new Set(["bash", "zsh", "fish", "powershell", "elvish"]);
+const STUB_MODES = new Set(["agent", "print", "exit", "marker", "auto-name", "editor"]);
+const SHELL_METACHAR_RE = /[;&|`$()<>\n\r"'\\*?~#!]/;
+const SAFE_NAME_RE = /^(?:\{prefix\}|[A-Za-z0-9])(?:[A-Za-z0-9._/-]|\{prefix\})*$/;
+const SAFE_AGENT_TOKEN_RE = /^[A-Za-z0-9._-]+$/;
+
+const PANE_ALLOWED_KEYS = new Set([
+  "name",
+  "command",
+  "focus",
+  "split",
+  "size",
+  "percentage",
+  "target",
+  "zoom",
+]);
+const WINDOW_ALLOWED_KEYS = new Set(["name", "panes"]);
+const LAYOUT_ALLOWED_KEYS = new Set(["panes"]);
+const FILES_ALLOWED_KEYS = new Set(["copy", "symlink"]);
+const STATUS_ICONS_ALLOWED_KEYS = new Set(["working", "waiting", "done"]);
+
+export const COMMAND_OPTION_SPECS = Object.freeze({
+  add: {
+    boolLong: new Set([
+      "--prompt-file-only",
+      "--no-hooks",
+      "--no-file-ops",
+      "--background",
+      "--open-if-exists",
+      "--with-changes",
+      "--include-untracked",
+      "--local",
+      "--continue",
+      "--wait",
+      "--session",
+      "--dry-run",
+      "--headless",
+      "--json",
+    ]),
+    valueLong: new Set([
+      "--pr",
+      "--forge",
+      "--base",
+      "--name",
+      "--target-name",
+      "--parent-session",
+      "--prompt",
+      "--prompt-file",
+      "--agent",
+      "--count",
+      "--foreach",
+      "--branch-template",
+      "--max-concurrent",
+      "--layout",
+      "--mode",
+      "--config",
+    ]),
+    optValueLong: new Set(["--fork", "--remote"]),
+    boolShort: new Set(["H", "F", "b", "o", "w", "u", "c", "W", "s"]),
+    valueShort: new Set(["p", "P", "a", "n", "l"]),
+  },
+  open: {
+    boolLong: new Set([
+      "--background",
+      "--run-hooks",
+      "--force-files",
+      "--new",
+      "--session",
+      "--continue",
+      "--prompt-file-only",
+    ]),
+    valueLong: new Set([
+      "--mode",
+      "--target-name",
+      "--parent-session",
+      "--prompt",
+      "--prompt-file",
+      "--config",
+      "--agent",
+      "--layout",
+    ]),
+    optValueLong: new Set(),
+    boolShort: new Set(["b", "n", "s", "c"]),
+    valueShort: new Set(["p", "P", "a", "l"]),
+  },
+  close: {
+    boolLong: new Set(),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  resurrect: {
+    boolLong: new Set(["--dry-run"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  merge: {
+    boolLong: new Set([
+      "--ignore-uncommitted",
+      "--rebase",
+      "--squash",
+      "--keep",
+      "--cleanup",
+      "--no-verify",
+      "--no-hooks",
+      "--notification",
+    ]),
+    valueLong: new Set(["--into"]),
+    optValueLong: new Set(),
+    boolShort: new Set(["k", "n"]),
+    valueShort: new Set(),
+  },
+  rebase: {
+    boolLong: new Set(),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  rename: {
+    boolLong: new Set(["--branch"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(["b"]),
+    valueShort: new Set(),
+  },
+  remove: {
+    boolLong: new Set(["--gone", "--all", "--force", "--keep-branch"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(["f", "k"]),
+    valueShort: new Set(),
+  },
+  rm: {
+    boolLong: new Set(["--gone", "--all", "--force", "--keep-branch"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(["f", "k"]),
+    valueShort: new Set(),
+  },
+  list: {
+    boolLong: new Set(["--pr", "--json", "--all"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  ls: {
+    boolLong: new Set(["--pr", "--json", "--all"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  path: {
+    boolLong: new Set(),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  "sync-files": {
+    boolLong: new Set(["--all"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  status: {
+    boolLong: new Set(["--json", "--all", "--git"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  send: {
+    boolLong: new Set(["--wait"]),
+    valueLong: new Set(["--file", "--until", "--timeout"]),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(["f"]),
+  },
+  capture: {
+    boolLong: new Set(),
+    valueLong: new Set(["--lines"]),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(["n"]),
+  },
+  wait: {
+    boolLong: new Set(["--any"]),
+    valueLong: new Set(["--status", "--timeout"]),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  run: {
+    boolLong: new Set(["--background", "--keep"]),
+    valueLong: new Set(["--timeout"]),
+    optValueLong: new Set(),
+    boolShort: new Set(["b"]),
+    valueShort: new Set(),
+  },
+  "reap-agents": {
+    boolLong: new Set(["--force", "--dry-run"]),
+    valueLong: new Set(["--hours"]),
+    optValueLong: new Set(),
+    boolShort: new Set(["f"]),
+    valueShort: new Set(),
+  },
+  shell: {
+    boolLong: new Set(["--host"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  init: {
+    boolLong: new Set(),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  completions: {
+    boolLong: new Set(),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+});
+
+const REMOTE_SUBCOMMAND_SPECS = Object.freeze({
+  list: {
+    boolLong: new Set(["--json"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  logs: {
+    boolLong: new Set(),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  doctor: {
+    boolLong: new Set(),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  pull: {
+    boolLong: new Set(["--no-hooks"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+  gc: {
+    boolLong: new Set(["--dry-run", "--force"]),
+    valueLong: new Set(),
+    optValueLong: new Set(),
+    boolShort: new Set(),
+    valueShort: new Set(),
+  },
+});
+
+const EMPTY_SPEC = Object.freeze({
+  boolLong: new Set(),
+  valueLong: new Set(),
+  optValueLong: new Set(),
+  boolShort: new Set(),
+  valueShort: new Set(),
+});
 
 export class ParityRefusalError extends Error {
   constructor(code, message) {
@@ -96,83 +379,535 @@ export class ParityRefusalError extends Error {
   }
 }
 
-function executableBaseName(token) {
-  const parts = token.split(/[\\/]/);
-  return (parts[parts.length - 1] ?? "").toLowerCase();
+export function isSafeName(value) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (!SAFE_NAME_RE.test(value)) return false;
+  if (value.includes("..") || value.includes("@{") || value.includes("//")) return false;
+  if (value.endsWith(".") || value.endsWith("/") || value.endsWith(".lock")) return false;
+  return true;
 }
 
-function isWorkrexExecutable(token) {
-  return WORKREX_BIN_NAMES.has(executableBaseName(token));
+export function validateSafeName(value, label = "name") {
+  if (!isSafeName(value)) {
+    throw new ParityRefusalError(
+      "invalid-name",
+      `${label} "${value ?? ""}" must start with a letter or digit and contain only safe name characters`,
+    );
+  }
 }
 
-function checkAgentFlags(cmd, rest, allowedSet) {
-  const shortValueFlags = AGENT_SHORT_VALUE_FLAGS[cmd] ?? null;
-  for (let i = 0; i < rest.length; i += 1) {
-    const tok = rest[i];
-    if (tok === "--") break;
+export function validateWrittenRelPath(relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    throw new ParityRefusalError("disallowed-write-path", "write path must be a non-empty string");
+  }
+  if (relPath.includes("\0") || relPath.includes("\\")) {
+    throw new ParityRefusalError(
+      "disallowed-write-path",
+      `write path "${relPath}" contains forbidden characters`,
+    );
+  }
+  if (
+    isAbsolute(relPath) ||
+    relPath.startsWith("/") ||
+    relPath.startsWith("~") ||
+    /^[A-Za-z]:/.test(relPath)
+  ) {
+    throw new ParityRefusalError(
+      "disallowed-write-path",
+      `write path "${relPath}" must be relative to the temp repository`,
+    );
+  }
 
-    if (tok.startsWith("--agent=")) {
-      const val = tok.slice("--agent=".length);
-      if (!allowedSet.has(val)) {
-        return {
-          kind: "refuse",
-          code: "disallowed-agent",
-          reason: `agent "${val}" is not in allowed stub agents`,
-        };
-      }
-      continue;
+  const segments = relPath.split("/");
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg || seg === "." || seg === "..") {
+      throw new ParityRefusalError(
+        "disallowed-write-path",
+        `write path "${relPath}" contains disallowed segment "${seg}"`,
+      );
     }
+    if (seg.startsWith(".")) {
+      const isFinalProjectConfig = i === segments.length - 1 && PROJECT_CONFIG_NAMES.has(seg);
+      if (!isFinalProjectConfig) {
+        throw new ParityRefusalError(
+          "disallowed-write-path",
+          `write path "${relPath}" may not contain dot-prefixed segment "${seg}"`,
+        );
+      }
+    }
+  }
+}
 
-    if (tok === "--agent") {
-      const val = rest[i + 1];
-      if (!val || !allowedSet.has(val)) {
-        return {
-          kind: "refuse",
-          code: "disallowed-agent",
-          reason: `agent "${val ?? ""}" is not in allowed stub agents`,
-        };
+function validateMarkerRelPath(relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    return "marker path must be a non-empty relative path";
+  }
+  if (
+    relPath.includes("\0") ||
+    relPath.includes("\\") ||
+    isAbsolute(relPath) ||
+    relPath.startsWith("/") ||
+    relPath.startsWith("~") ||
+    /^[A-Za-z]:/.test(relPath)
+  ) {
+    return `unsafe marker path "${relPath}"`;
+  }
+  for (const seg of relPath.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
+      return `unsafe marker path segment "${seg}" in "${relPath}"`;
+    }
+  }
+  return null;
+}
+
+export function validateTestProgramArgs(args, { forShellString = false } = {}) {
+  if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
+    return { ok: false, reason: "test program arguments must be strings" };
+  }
+
+  const checkShellSafe = (tok) => {
+    if (forShellString && (SHELL_METACHAR_RE.test(tok) || /\s/.test(tok))) {
+      return `shell metacharacter or whitespace in test program argument "${tok}"`;
+    }
+    return null;
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    const shellErr = checkShellSafe(tok);
+    if (shellErr) return { ok: false, reason: shellErr };
+
+    let flag = tok;
+    let val;
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx !== -1 && tok.startsWith("--")) {
+      flag = tok.slice(0, eqIdx);
+      val = tok.slice(eqIdx + 1);
+    } else if (tok.startsWith("--")) {
+      val = args[i + 1];
+      if (val === undefined) {
+        return { ok: false, reason: `test program flag "${flag}" requires a value` };
       }
       i += 1;
-      continue;
+    } else {
+      return { ok: false, reason: `unexpected test program argument "${tok}"` };
     }
 
-    if (!shortValueFlags) continue;
+    const valShellErr = checkShellSafe(val);
+    if (valShellErr) return { ok: false, reason: valShellErr };
 
-    if (tok.startsWith("-") && !tok.startsWith("--") && tok.length >= 2) {
+    switch (flag) {
+      case "--mode":
+        if (!STUB_MODES.has(val)) {
+          return { ok: false, reason: `unsupported test program mode "${val}"` };
+        }
+        break;
+      case "--agent":
+        if (!SAFE_AGENT_TOKEN_RE.test(val)) {
+          return { ok: false, reason: `invalid test program --agent "${val}"` };
+        }
+        break;
+      case "--print":
+      case "--text":
+        break;
+      case "--exit":
+        if (!/^-?\d+$/.test(val)) {
+          return { ok: false, reason: `invalid integer for --exit: "${val}"` };
+        }
+        break;
+      case "--marker": {
+        const markerErr = validateMarkerRelPath(val);
+        if (markerErr) return { ok: false, reason: markerErr };
+        break;
+      }
+      case "--name":
+        if (!isSafeName(val)) {
+          return { ok: false, reason: `invalid --name "${val}"` };
+        }
+        break;
+      default:
+        return { ok: false, reason: `disallowed test program flag "${flag}"` };
+    }
+  }
+
+  return { ok: true };
+}
+
+const NAME_VALUE_LONG_OPTIONS = Object.freeze({
+  add: new Set(["--base", "--name", "--target-name", "--parent-session", "--layout"]),
+  open: new Set(["--target-name", "--parent-session", "--layout"]),
+  merge: new Set(["--into"]),
+});
+
+const HANDLE_POSITIONAL_COMMANDS = new Set([
+  "add",
+  "remove",
+  "rm",
+  "rename",
+  "merge",
+  "rebase",
+  "open",
+  "close",
+  "resurrect",
+  "list",
+  "ls",
+  "path",
+  "status",
+  "capture",
+  "wait",
+  "run",
+  "shell",
+]);
+
+function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} }) {
+  const positionals = [];
+  const configPaths = [];
+  const pathOptions = [];
+  const layoutNames = [];
+  const seenLong = new Set();
+  const seenShort = new Set();
+  let sepIdx = -1;
+  const nameLongSet = NAME_VALUE_LONG_OPTIONS[cmd] ?? null;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === "--") {
+      sepIdx = i;
+      break;
+    }
+
+    if (tok.startsWith("--")) {
+      const eqIdx = tok.indexOf("=");
+      const flag = eqIdx === -1 ? tok : tok.slice(0, eqIdx);
+      const inlineVal = eqIdx === -1 ? null : tok.slice(eqIdx + 1);
+
+      if ((cmd === "add" || cmd === "open") && flag === "--sandbox") {
+        return {
+          kind: "refuse",
+          code: "sandbox-refused",
+          reason: `${cmd} --sandbox is unconditionally refused in parity runs`,
+        };
+      }
+      if (cmd === "add" && flag === "--auto-name") {
+        if (programHooks.autoName !== true) {
+          return {
+            kind: "refuse",
+            code: "program-option-refused",
+            reason: "add --auto-name is refused unless auto_name points at the test program",
+          };
+        }
+        if (inlineVal !== null) {
+          return { kind: "refuse", code: "disallowed-option", reason: `flag "${flag}" takes no value` };
+        }
+        seenLong.add(flag);
+        continue;
+      }
+      if ((cmd === "add" || cmd === "open") && flag === "--prompt-editor") {
+        if (programHooks.promptEditor !== true) {
+          return {
+            kind: "refuse",
+            code: "program-option-refused",
+            reason: `${cmd} --prompt-editor is refused unless the editor points at the test program`,
+          };
+        }
+        if (inlineVal !== null) {
+          return { kind: "refuse", code: "disallowed-option", reason: `flag "${flag}" takes no value` };
+        }
+        seenLong.add(flag);
+        continue;
+      }
+      if ((cmd === "add" || cmd === "open") && flag === "--no-pane-cmds") {
+        return {
+          kind: "refuse",
+          code: "disallowed-option",
+          reason: `${cmd} --no-pane-cmds is refused because it leaves a bare shell in panes`,
+        };
+      }
+      if (cmd === "add" && flag === "--patch") {
+        return {
+          kind: "refuse",
+          code: "disallowed-option",
+          reason: "add --patch is refused because it opens an interactive git editor",
+        };
+      }
+
+      if (spec.boolLong.has(flag)) {
+        if (inlineVal !== null) {
+          return {
+            kind: "refuse",
+            code: "disallowed-option",
+            reason: `boolean option "${flag}" does not accept a value`,
+          };
+        }
+        seenLong.add(flag);
+        continue;
+      }
+
+      if (spec.optValueLong.has(flag)) {
+        if (inlineVal !== null && inlineVal.length === 0) {
+          return {
+            kind: "refuse",
+            code: "missing-option-value",
+            reason: `option "${flag}=" requires a non-empty value`,
+          };
+        }
+        if (inlineVal !== null && flag === "--remote" && inlineVal !== "{host}" && !isSafeName(inlineVal)) {
+          return {
+            kind: "refuse",
+            code: "invalid-name",
+            reason: `option "${flag}" value "${inlineVal}" must start with a letter or digit`,
+          };
+        }
+        seenLong.add(flag);
+        continue;
+      }
+
+      if (spec.valueLong.has(flag)) {
+        let val = inlineVal;
+        if (val === null) {
+          val = rest[i + 1];
+          if (val === undefined || val === "--") {
+            return {
+              kind: "refuse",
+              code: "missing-option-value",
+              reason: `option "${flag}" requires a value`,
+            };
+          }
+          i += 1;
+        }
+        if (val.length === 0) {
+          return {
+            kind: "refuse",
+            code: "missing-option-value",
+            reason: `option "${flag}" requires a non-empty value`,
+          };
+        }
+        if (flag === "--agent" && !allowedSet.has(val)) {
+          return {
+            kind: "refuse",
+            code: "disallowed-agent",
+            reason: `agent "${val}" is not in allowed stub agents`,
+          };
+        }
+        if (nameLongSet && nameLongSet.has(flag) && !isSafeName(val)) {
+          return {
+            kind: "refuse",
+            code: "invalid-name",
+            reason: `option "${flag}" value "${val}" must start with a letter or digit`,
+          };
+        }
+        if (flag === "--config") {
+          if (val.startsWith("~") || val.includes("\0")) {
+            return {
+              kind: "refuse",
+              code: "unsafe-option-path",
+              reason: `option "${flag}" path "${val}" leaves the run's directories`,
+            };
+          }
+          configPaths.push(val);
+          pathOptions.push({ flag, value: val, scope: "repo" });
+        }
+        if ((cmd === "add" || cmd === "open") && flag === "--prompt-file") {
+          if (val.startsWith("~") || val.includes("\0")) {
+            return {
+              kind: "refuse",
+              code: "unsafe-option-path",
+              reason: `option "${flag}" path "${val}" leaves the run's directories`,
+            };
+          }
+          pathOptions.push({ flag, value: val, scope: "run" });
+        }
+        if (cmd === "send" && flag === "--file") {
+          if (val.startsWith("~") || val.includes("\0")) {
+            return {
+              kind: "refuse",
+              code: "unsafe-option-path",
+              reason: `option "${flag}" path "${val}" leaves the run's directories`,
+            };
+          }
+          pathOptions.push({ flag, value: val, scope: "run" });
+        }
+        if (flag === "--layout") layoutNames.push(val);
+        seenLong.add(flag);
+        continue;
+      }
+
+      return {
+        kind: "refuse",
+        code: "disallowed-option",
+        reason: `option "${flag}" is not on the allow-list for "${cmd}"`,
+      };
+    }
+
+    if (tok.startsWith("-") && tok.length >= 2) {
       for (let j = 1; j < tok.length; j += 1) {
         const ch = tok[j];
-        if (ch === "a") {
+
+        if ((cmd === "add" || cmd === "open") && ch === "S") {
+          return {
+            kind: "refuse",
+            code: "sandbox-refused",
+            reason: `${cmd} -S is unconditionally refused in parity runs`,
+          };
+        }
+        if (cmd === "add" && ch === "A") {
+          if (programHooks.autoName !== true) {
+            return {
+              kind: "refuse",
+              code: "program-option-refused",
+              reason: "add -A is refused unless auto_name points at the test program",
+            };
+          }
+          seenShort.add(ch);
+          continue;
+        }
+        if ((cmd === "add" || cmd === "open") && ch === "e") {
+          if (programHooks.promptEditor !== true) {
+            return {
+              kind: "refuse",
+              code: "program-option-refused",
+              reason: `${cmd} -e is refused unless the editor points at the test program`,
+            };
+          }
+          seenShort.add(ch);
+          continue;
+        }
+        if ((cmd === "add" || cmd === "open") && ch === "C") {
+          return {
+            kind: "refuse",
+            code: "disallowed-option",
+            reason: `${cmd} -C is refused because it leaves a bare shell in panes`,
+          };
+        }
+
+        if (spec.boolShort.has(ch)) {
+          seenShort.add(ch);
+          continue;
+        }
+
+        if (spec.valueShort.has(ch)) {
           let val;
           if (j + 1 < tok.length) {
             const raw = tok.slice(j + 1);
             val = raw.startsWith("=") ? raw.slice(1) : raw;
           } else {
             val = rest[i + 1];
+            if (val === undefined || val === "--") {
+              return {
+                kind: "refuse",
+                code: "missing-option-value",
+                reason: `option "-${ch}" requires a value`,
+              };
+            }
             i += 1;
           }
-          if (!val || !allowedSet.has(val)) {
+          if (!val) {
+            return {
+              kind: "refuse",
+              code: "missing-option-value",
+              reason: `option "-${ch}" requires a non-empty value`,
+            };
+          }
+          if ((cmd === "add" || cmd === "open") && ch === "a" && !allowedSet.has(val)) {
             return {
               kind: "refuse",
               code: "disallowed-agent",
-              reason: `agent "${val ?? ""}" is not in allowed stub agents`,
+              reason: `agent "${val}" is not in allowed stub agents`,
             };
           }
-          break;
-        }
-        if (shortValueFlags.has(ch)) {
-          if (j + 1 === tok.length) {
-            i += 1;
+          if ((cmd === "add" || cmd === "open") && ch === "l") {
+            if (!isSafeName(val)) {
+              return {
+                kind: "refuse",
+                code: "invalid-name",
+                reason: `option "-l" value "${val}" must start with a letter or digit`,
+              };
+            }
+            layoutNames.push(val);
           }
+          if ((cmd === "add" || cmd === "open") && ch === "P") {
+            if (val.startsWith("~") || val.includes("\0")) {
+              return {
+                kind: "refuse",
+                code: "unsafe-option-path",
+                reason: `option "-P" path "${val}" leaves the run's directories`,
+              };
+            }
+            pathOptions.push({ flag: "-P", value: val, scope: "run" });
+          }
+          if (cmd === "send" && ch === "f") {
+            if (val.startsWith("~") || val.includes("\0")) {
+              return {
+                kind: "refuse",
+                code: "unsafe-option-path",
+                reason: `option "-f" path "${val}" leaves the run's directories`,
+              };
+            }
+            pathOptions.push({ flag: "-f", value: val, scope: "run" });
+          }
+          seenShort.add(ch);
           break;
         }
+
+        return {
+          kind: "refuse",
+          code: "disallowed-option",
+          reason: `option "-${ch}" is not on the allow-list for "${cmd}"`,
+        };
       }
+      continue;
     }
+
+    positionals.push(tok);
   }
-  return null;
+
+  return {
+    kind: "ok",
+    positionals,
+    configPaths,
+    pathOptions,
+    layoutNames,
+    seenLong,
+    seenShort,
+    sepIdx,
+    afterSep: sepIdx === -1 ? [] : rest.slice(sepIdx + 1),
+  };
 }
 
-function hasShortForceFlag(token) {
-  return /^-[A-Za-z]+$/.test(token) && token.includes("f");
+function validateRunCommandAfterSep(afterSep, { nodePath, stubPath } = {}) {
+  if (!Array.isArray(afterSep) || afterSep.length === 0) {
+    return {
+      kind: "refuse",
+      code: "disallowed-run-command",
+      reason: "run requires -- followed by the parity test program ({stub})",
+    };
+  }
+
+  let stubArgs = null;
+  if (afterSep[0] === "{stub}") {
+    stubArgs = afterSep.slice(1);
+  } else if (nodePath && stubPath && afterSep[0] === nodePath && afterSep[1] === stubPath) {
+    stubArgs = afterSep.slice(2);
+  } else if (stubPath && afterSep[0] === stubPath) {
+    stubArgs = afterSep.slice(1);
+  } else {
+    return {
+      kind: "refuse",
+      code: "disallowed-run-command",
+      reason: `run command after -- must invoke only the parity test program ({stub}), got "${afterSep[0]}"`,
+    };
+  }
+
+  const argCheck = validateTestProgramArgs(stubArgs, { forShellString: false });
+  if (!argCheck.ok) {
+    return {
+      kind: "refuse",
+      code: "disallowed-run-command",
+      reason: `run test program args refused: ${argCheck.reason}`,
+    };
+  }
+  return null;
 }
 
 export function classifyInvocation(argv, opts = {}) {
@@ -193,159 +928,193 @@ export function classifyInvocation(argv, opts = {}) {
 
   const rest = argv.slice(1);
   const allowedSet = new Set(opts.allowedAgents ?? ALLOWED_STUB_AGENTS);
-  const agentRefusal = checkAgentFlags(cmd, rest, allowedSet);
-  if (agentRefusal) return agentRefusal;
+  const programHooks = opts.programHooks ?? {};
+
+  if (cmd === "config") {
+    const sub = rest[0];
+    if (!sub || sub.startsWith("-")) {
+      return {
+        kind: "refuse",
+        code: "disallowed-subcommand",
+        reason: `config requires an allow-listed subcommand (path, reference), got "${sub ?? ""}"`,
+      };
+    }
+    if (sub === "edit") {
+      if (programHooks.configEdit !== true) {
+        return {
+          kind: "refuse",
+          code: "program-option-refused",
+          reason: "config edit is refused unless EDITOR points at the test program",
+        };
+      }
+    } else if (sub !== "path" && sub !== "reference") {
+      return {
+        kind: "refuse",
+        code: "disallowed-subcommand",
+        reason: `config subcommand "${sub}" is not on the allow-list`,
+      };
+    }
+    const parsed = parseCommandOptions(`config ${sub}`, rest.slice(1), EMPTY_SPEC, {
+      allowedSet,
+      programHooks,
+    });
+    if (parsed.kind === "refuse") return parsed;
+    return { kind: "both", configPaths: [], pathOptions: [], layoutNames: [] };
+  }
 
   if (cmd === "remote") {
-    let subIndex = -1;
-    for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i];
-      if (tok === "--") break;
-      if (!tok.startsWith("-")) {
-        subIndex = i;
-        break;
+    if (rest.length === 0) {
+      return { kind: "both", configPaths: [], pathOptions: [], layoutNames: [] };
+    }
+    const sub = rest[0];
+    if (!Object.hasOwn(REMOTE_SUBCOMMAND_SPECS, sub)) {
+      return {
+        kind: "refuse",
+        code: "disallowed-remote-subcommand",
+        reason: `remote subcommand "remote ${sub}" is not on the allow-list`,
+      };
+    }
+    const parsed = parseCommandOptions(`remote ${sub}`, rest.slice(1), REMOTE_SUBCOMMAND_SPECS[sub], {
+      allowedSet,
+      programHooks,
+    });
+    if (parsed.kind === "refuse") return parsed;
+
+    for (const pos of [...parsed.positionals, ...parsed.afterSep]) {
+      if (pos !== "{host}" && !isSafeName(pos)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `remote ${sub} argument "${pos}" must start with a letter or digit`,
+        };
       }
     }
-    if (subIndex !== -1) {
-      const sub = rest[subIndex];
-      if (sub.startsWith("_") || HIDDEN_REMOTE_SUBCOMMANDS.has(sub)) {
+
+    if (sub === "gc" && !parsed.seenLong.has("--dry-run")) {
+      return {
+        kind: "lane-only",
+        reason: "remote gc without --dry-run must never run through workrex",
+        configPaths: [],
+        pathOptions: [],
+        layoutNames: [],
+      };
+    }
+    return { kind: "both", configPaths: [], pathOptions: [], layoutNames: [] };
+  }
+
+  const spec = COMMAND_OPTION_SPECS[cmd] ?? EMPTY_SPEC;
+  const parsed = parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks });
+  if (parsed.kind === "refuse") return parsed;
+
+  if (cmd === "completions") {
+    const allPos = [...parsed.positionals, ...parsed.afterSep];
+    if (allPos.length !== 1 || !COMPLETION_SHELLS.has(allPos[0])) {
+      return {
+        kind: "refuse",
+        code: "disallowed-completions-shell",
+        reason: `completions requires a shell from ${[...COMPLETION_SHELLS].join(", ")}`,
+      };
+    }
+  }
+
+  if (cmd === "send") {
+    const target = parsed.positionals[0] ?? parsed.afterSep[0];
+    if (typeof target === "string") {
+      if (target.startsWith("block:")) {
         return {
           kind: "refuse",
-          code: "hidden-remote-subcommand",
-          reason: `hidden remote subcommand "remote ${sub}" is refused`,
+          code: "disallowed-block-target",
+          reason: `send refuses raw block target "${target}"`,
         };
       }
-      if (FORBIDDEN_REMOTE_SUBCOMMANDS.has(sub)) {
+      if (!isSafeName(target)) {
         return {
           kind: "refuse",
-          code: "forbidden-remote-subcommand",
-          reason: `remote subcommand "remote ${sub}" is refused through both tools`,
+          code: "invalid-name",
+          reason: `send target "${target}" must start with a letter or digit`,
         };
       }
-      if (sub === "gc") {
-        const gcArgs = rest.slice(subIndex + 1);
-        const beforeSep = [];
-        for (const tok of gcArgs) {
-          if (tok === "--") break;
-          beforeSep.push(tok);
-        }
-        const isDryRun = beforeSep.includes("--dry-run");
-        if (!isDryRun) {
-          return {
-            kind: "lane-only",
-            reason: "remote gc without --dry-run must never run through workrex",
-          };
-        }
+    }
+  }
+
+  if (cmd === "capture") {
+    for (const pos of [...parsed.positionals, ...parsed.afterSep]) {
+      if (pos.startsWith("block:")) {
+        return {
+          kind: "refuse",
+          code: "disallowed-block-target",
+          reason: `capture refuses raw block target "${pos}"`,
+        };
+      }
+    }
+  }
+
+  if (cmd === "run") {
+    for (const pos of parsed.positionals) {
+      if (pos.startsWith("block:")) {
+        return {
+          kind: "refuse",
+          code: "disallowed-block-target",
+          reason: `run refuses raw block target "${pos}"`,
+        };
+      }
+    }
+    if (parsed.sepIdx === -1) {
+      return {
+        kind: "refuse",
+        code: "disallowed-run-command",
+        reason: "run requires -- followed by the parity test program ({stub})",
+      };
+    }
+    const runRefusal = validateRunCommandAfterSep(parsed.afterSep, opts);
+    if (runRefusal) return runRefusal;
+  }
+
+  if (HANDLE_POSITIONAL_COMMANDS.has(cmd)) {
+    const targetPositionals =
+      cmd === "run" ? parsed.positionals : [...parsed.positionals, ...parsed.afterSep];
+    for (const pos of targetPositionals) {
+      if (pos !== "{host}" && !isSafeName(pos)) {
+        return {
+          kind: "refuse",
+          code: "invalid-name",
+          reason: `${cmd} argument "${pos}" must start with a letter or digit`,
+        };
       }
     }
   }
 
   if (cmd === "reap-agents") {
-    for (const tok of rest) {
-      if (tok === "--") break;
-      if (tok === "--force" || hasShortForceFlag(tok)) {
-        return {
-          kind: "lane-only",
-          reason: "reap-agents --force must never run through workrex",
-        };
-      }
+    if (parsed.seenLong.has("--force") || parsed.seenShort.has("f")) {
+      return {
+        kind: "lane-only",
+        reason: "reap-agents --force must never run through workrex",
+        configPaths: [],
+        pathOptions: [],
+        layoutNames: [],
+      };
     }
   }
 
-  return { kind: "both" };
-}
-
-const SHELL_WORKREX_RE =
-  /(?:^|[\\/;\s|&`$(!])workrex(?:\.(?:exe|cmd|bat|ps1))?(?:$|[\s;|&`)'"])/i;
-
-function stepInvokesWorkrex(step) {
-  let idx = 0;
-  while (idx < step.length) {
-    const tok = step[idx];
-    if (isWorkrexExecutable(tok)) return true;
-
-    const base = executableBaseName(tok);
-    if (Object.hasOwn(WRAPPER_VALUE_FLAGS, base)) {
-      const valueFlags = WRAPPER_VALUE_FLAGS[base];
-      idx += 1;
-      while (idx < step.length) {
-        const next = step[idx];
-        if (next === "--") {
-          idx += 1;
-          break;
-        }
-        if (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
-          idx += 1;
-          continue;
-        }
-        if (base === "env" && (next === "-S" || next === "--split-string")) {
-          const splitArg = step[idx + 1] ?? "";
-          if (SHELL_WORKREX_RE.test(splitArg)) return true;
-          const splitTokens = splitArg.trim().split(/\s+/).filter(Boolean);
-          if (splitTokens.length > 0 && stepInvokesWorkrex(splitTokens)) return true;
-          idx += 2;
-          continue;
-        }
-        if (base === "env" && (next.startsWith("-S") || next.startsWith("--split-string="))) {
-          const splitArg = next.startsWith("-S")
-            ? next.slice(2)
-            : next.slice("--split-string=".length);
-          if (SHELL_WORKREX_RE.test(splitArg)) return true;
-          const splitTokens = splitArg.trim().split(/\s+/).filter(Boolean);
-          if (splitTokens.length > 0 && stepInvokesWorkrex(splitTokens)) return true;
-          idx += 1;
-          continue;
-        }
-        if (next.startsWith("-")) {
-          const eqIdx = next.indexOf("=");
-          if (eqIdx === -1 && valueFlags.has(next)) {
-            idx += 2;
-            continue;
-          }
-          idx += 1;
-          continue;
-        }
-        break;
-      }
-      if (base === "timeout" && idx < step.length && /^\d/.test(step[idx])) {
-        idx += 1;
-      }
-      continue;
-    }
-
-    if (SHELL_WRAPPERS.has(base)) {
-      for (let j = idx + 1; j < step.length; j += 1) {
-        if (SHELL_WORKREX_RE.test(step[j])) return true;
-      }
-      return false;
-    }
-
-    if (base === "git") {
-      for (let j = idx + 1; j < step.length; j += 1) {
-        if ((step[j] === "-c" || step[j] === "--config-env") && step[j + 1]) {
-          const cfgVal = step[j + 1];
-          if (/^alias\.[^=]+=!/i.test(cfgVal) && SHELL_WORKREX_RE.test(cfgVal)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
-    return false;
-  }
-  return false;
+  return {
+    kind: "both",
+    configPaths: parsed.configPaths,
+    pathOptions: parsed.pathOptions,
+    layoutNames: parsed.layoutNames,
+  };
 }
 
 export function validateSetupStep(step, opts = {}) {
-  if (!Array.isArray(step) || step.length === 0 || !step.every((s) => typeof s === "string" && s.length > 0)) {
+  if (!Array.isArray(step) || step.length === 0 || !step.every((s) => typeof s === "string")) {
     throw new ParityRefusalError(
       "invalid-setup-step",
-      "each setup step must be a non-empty array of non-empty strings",
+      "each setup step must be a non-empty array of strings",
     );
   }
 
-  if (step[0] === "{tool}") {
+  const kind = step[0];
+
+  if (kind === "{tool}") {
     const classification = classifyInvocation(step.slice(1), opts);
     if (classification.kind === "refuse") {
       throw new ParityRefusalError(
@@ -356,14 +1125,56 @@ export function validateSetupStep(step, opts = {}) {
     return classification;
   }
 
-  if (stepInvokesWorkrex(step)) {
-    throw new ParityRefusalError(
-      "direct-workrex-setup",
-      "setup step must use {tool}, never invoke workrex directly",
-    );
+  if (kind === "write") {
+    if (step.length !== 3) {
+      throw new ParityRefusalError(
+        "invalid-setup-step",
+        `write setup step must be ["write", relPath, content], got ${step.length} items`,
+      );
+    }
+    validateWrittenRelPath(step[1]);
+    return { kind: "write" };
   }
 
-  return { kind: "command" };
+  if (kind === "commit") {
+    if (step.length !== 2 || step[1].trim().length === 0) {
+      throw new ParityRefusalError(
+        "invalid-setup-step",
+        'commit setup step must be ["commit", nonEmptyMessage]',
+      );
+    }
+    return { kind: "commit" };
+  }
+
+  if (kind === "branch") {
+    if (step.length !== 2 && step.length !== 3) {
+      throw new ParityRefusalError(
+        "invalid-setup-step",
+        'branch setup step must be ["branch", name] or ["branch", name, startPoint]',
+      );
+    }
+    validateSafeName(step[1], "branch name");
+    if (step.length === 3) {
+      validateSafeName(step[2], "branch startPoint");
+    }
+    return { kind: "branch" };
+  }
+
+  if (kind === "checkout") {
+    if (step.length !== 2) {
+      throw new ParityRefusalError(
+        "invalid-setup-step",
+        'checkout setup step must be ["checkout", name]',
+      );
+    }
+    validateSafeName(step[1], "checkout target");
+    return { kind: "checkout" };
+  }
+
+  throw new ParityRefusalError(
+    "disallowed-setup-step",
+    `setup step "${kind}" is not on the closed allow-list ({tool}, write, commit, branch, checkout)`,
+  );
 }
 
 export function validateCase(parityCase, opts = {}) {
@@ -442,11 +1253,491 @@ export function validateCase(parityCase, opts = {}) {
 
 function isRelativeSafePath(value) {
   if (typeof value !== "string" || value.trim().length === 0) return false;
+  if (value.includes("\0")) return false;
   if (isAbsolute(value)) return false;
   if (value.startsWith("/") || value.startsWith("\\") || value.startsWith("~")) return false;
   if (/^[A-Za-z]:/.test(value)) return false;
   const segments = value.split(/[\\/]/);
   return !segments.some((seg) => seg === "..");
+}
+
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function shellQuoteIfNeeded(value) {
+  if (typeof value !== "string") return "";
+  if (value.length === 0) return "''";
+  if (/[\s"'\\$`!&|;()<>?*~#]/.test(value)) {
+    return `'${value.replace(/'/g, "'\\''")}'`;
+  }
+  return value;
+}
+
+function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label }) {
+  if (typeof rawCmd !== "string" || rawCmd.trim().length === 0) {
+    throw new ParityRefusalError(
+      "disallowed-project-command",
+      `${filePath}: ${label} must be a non-empty command invoking the parity test program`,
+    );
+  }
+  const trimmed = rawCmd.trim();
+  const prefixes = ["{stub}"];
+  if (nodePath && stubPath) {
+    prefixes.push(`${nodePath} ${stubPath}`);
+    prefixes.push(`${shellQuoteIfNeeded(nodePath)} ${shellQuoteIfNeeded(stubPath)}`);
+  }
+  if (stubPath) {
+    prefixes.push(stubPath);
+    prefixes.push(shellQuoteIfNeeded(stubPath));
+  }
+  prefixes.sort((a, b) => b.length - a.length);
+
+  let matchedRest = null;
+  for (const pref of prefixes) {
+    if (trimmed === pref) {
+      matchedRest = "";
+      break;
+    }
+    if (trimmed.startsWith(pref) && /\s/.test(trimmed[pref.length])) {
+      matchedRest = trimmed.slice(pref.length).trim();
+      break;
+    }
+  }
+
+  if (matchedRest === null) {
+    throw new ParityRefusalError(
+      "disallowed-project-command",
+      `${filePath}: ${label} command "${rawCmd}" must invoke only the parity test program`,
+    );
+  }
+
+  if (matchedRest.length === 0) return;
+
+  if (SHELL_METACHAR_RE.test(matchedRest)) {
+    throw new ParityRefusalError(
+      "disallowed-project-command",
+      `${filePath}: ${label} command contains shell metacharacters`,
+    );
+  }
+
+  const args = matchedRest.split(/\s+/).filter(Boolean);
+  const check = validateTestProgramArgs(args, { forShellString: true });
+  if (!check.ok) {
+    throw new ParityRefusalError(
+      "disallowed-project-command",
+      `${filePath}: ${label} command refused: ${check.reason}`,
+    );
+  }
+}
+
+function validatePaneObject(pane, { allowedSet, nodePath, stubPath, filePath, label }) {
+  if (!isPlainObject(pane)) {
+    throw new ParityRefusalError(
+      "invalid-project-config",
+      `${filePath}: ${label} must be an object`,
+    );
+  }
+  for (const key of Object.keys(pane)) {
+    if (!PANE_ALLOWED_KEYS.has(key)) {
+      throw new ParityRefusalError(
+        "disallowed-project-config-key",
+        `${filePath}: ${label} contains disallowed key "${key}"`,
+      );
+    }
+  }
+  if (pane.name !== undefined && pane.name !== null) {
+    if (typeof pane.name !== "string" || !isSafeName(pane.name)) {
+      throw new ParityRefusalError(
+        "invalid-name",
+        `${filePath}: ${label}.name "${pane.name ?? ""}" must start with a letter or digit`,
+      );
+    }
+  }
+  if (typeof pane.command !== "string" || pane.command.trim().length === 0) {
+    throw new ParityRefusalError(
+      "disallowed-project-command",
+      `${filePath}: ${label} must specify a non-empty command (bare shell panes are refused)`,
+    );
+  }
+
+  const trimmed = pane.command.trim();
+  if (trimmed === "<agent>") return;
+
+  const agentMatch = trimmed.match(/^<agent:([A-Za-z0-9._-]+)>$/);
+  if (agentMatch) {
+    if (!allowedSet.has(agentMatch[1])) {
+      throw new ParityRefusalError(
+        "disallowed-agent",
+        `${filePath}: ${label} references disallowed agent "${agentMatch[1]}"`,
+      );
+    }
+    return;
+  }
+
+  validateStubCommandString(trimmed, { nodePath, stubPath, filePath, label });
+}
+
+function validatePanesArray(panes, ctx) {
+  if (!Array.isArray(panes) || panes.length === 0) {
+    throw new ParityRefusalError(
+      "invalid-project-config",
+      `${ctx.filePath}: ${ctx.label} must be a non-empty array of pane objects`,
+    );
+  }
+  for (let i = 0; i < panes.length; i += 1) {
+    validatePaneObject(panes[i], { ...ctx, label: `${ctx.label}[${i}]` });
+  }
+}
+
+function validateFileListObject(val, filePath, keyName) {
+  if (val === null || val === undefined) return;
+  if (!isPlainObject(val)) {
+    throw new ParityRefusalError(
+      "invalid-project-config",
+      `${filePath}: "${keyName}" must be an object`,
+    );
+  }
+  for (const [subKey, list] of Object.entries(val)) {
+    if (!FILES_ALLOWED_KEYS.has(subKey)) {
+      throw new ParityRefusalError(
+        "disallowed-project-config-key",
+        `${filePath}: "${keyName}.${subKey}" is not allowed`,
+      );
+    }
+    if (list === null || list === undefined) continue;
+    if (!Array.isArray(list) || !list.every((item) => typeof item === "string")) {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: "${keyName}.${subKey}" must be an array of relative paths`,
+      );
+    }
+    for (const item of list) {
+      if (!isRelativeSafePath(item)) {
+        throw new ParityRefusalError(
+          "unsafe-project-path",
+          `${filePath}: "${keyName}.${subKey}" contains path leaving the run directory: "${item}"`,
+        );
+      }
+    }
+  }
+}
+
+function validateHookList(val, { nodePath, stubPath, filePath, keyName }) {
+  if (val === null || val === undefined) return;
+  if (!Array.isArray(val)) {
+    throw new ParityRefusalError(
+      "invalid-project-config",
+      `${filePath}: "${keyName}" must be an array of commands`,
+    );
+  }
+  for (let i = 0; i < val.length; i += 1) {
+    if (typeof val[i] !== "string") {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: "${keyName}[${i}]" must be a string`,
+      );
+    }
+    validateStubCommandString(val[i], {
+      nodePath,
+      stubPath,
+      filePath,
+      label: `${keyName}[${i}]`,
+    });
+  }
+}
+
+function isInsideOrEqualPosix(child, parent) {
+  const normChild = posix.normalize(child.replace(/\\/g, "/")).replace(/\/+$/, "");
+  const normParent = posix.normalize(parent.replace(/\\/g, "/")).replace(/\/+$/, "");
+  return normChild === normParent || normChild.startsWith(`${normParent}/`);
+}
+
+export function validateProjectConfigObject(
+  parsed,
+  {
+    allowedAgents = ALLOWED_STUB_AGENTS,
+    nodePath = null,
+    stubPath = null,
+    worktreeDir = null,
+    filePath = "<project-config>",
+  } = {},
+) {
+  const layouts = new Set();
+  if (parsed === null || parsed === undefined) {
+    return { layouts };
+  }
+  if (!isPlainObject(parsed)) {
+    throw new ParityRefusalError(
+      "invalid-project-config",
+      `${filePath}: project config must be a YAML mapping`,
+    );
+  }
+
+  const allowedSet = new Set(allowedAgents);
+
+  for (const key of Object.keys(parsed)) {
+    if (!PROJECT_CONFIG_ALLOWED_KEYS.has(key)) {
+      throw new ParityRefusalError(
+        "disallowed-project-config-key",
+        `${filePath}: key "${key}" is not on the project config allow-list`,
+      );
+    }
+  }
+
+  for (const nameKey of [
+    "main_branch",
+    "base_branch",
+    "worktree_prefix",
+    "window_prefix",
+    "default_session",
+  ]) {
+    if (parsed[nameKey] !== undefined && parsed[nameKey] !== null) {
+      if (typeof parsed[nameKey] !== "string" || !isSafeName(parsed[nameKey])) {
+        throw new ParityRefusalError(
+          "invalid-name",
+          `${filePath}: ${nameKey} "${parsed[nameKey] ?? ""}" must start with a letter or digit`,
+        );
+      }
+    }
+  }
+
+  if (parsed.worktree_dir !== undefined && parsed.worktree_dir !== null) {
+    if (typeof parsed.worktree_dir !== "string" || parsed.worktree_dir.trim().length === 0) {
+      throw new ParityRefusalError(
+        "unsafe-project-path",
+        `${filePath}: worktree_dir must be a non-empty string`,
+      );
+    }
+    const wtVal = parsed.worktree_dir;
+    if (wtVal.includes("\0") || wtVal.startsWith("~")) {
+      throw new ParityRefusalError(
+        "unsafe-project-path",
+        `${filePath}: worktree_dir "${wtVal}" leaves the run's directories`,
+      );
+    }
+    if (isAbsolute(wtVal) || wtVal.startsWith("/") || /^[A-Za-z]:/.test(wtVal)) {
+      if (!worktreeDir) {
+        throw new ParityRefusalError(
+          "unsafe-project-path",
+          `${filePath}: absolute worktree_dir "${wtVal}" is refused without a run worktreeDir`,
+        );
+      }
+      const resolvedWt = resolve(wtVal);
+      const resolvedBase = resolve(worktreeDir);
+      if (
+        !(resolvedWt === resolvedBase || resolvedWt.startsWith(`${resolvedBase}${sep}`)) &&
+        !isInsideOrEqualPosix(resolvedWt, resolvedBase)
+      ) {
+        throw new ParityRefusalError(
+          "unsafe-project-path",
+          `${filePath}: worktree_dir "${wtVal}" escapes the run's worktree directory`,
+        );
+      }
+    } else if (!isRelativeSafePath(wtVal)) {
+      throw new ParityRefusalError(
+        "unsafe-project-path",
+        `${filePath}: worktree_dir "${wtVal}" leaves the run's directories`,
+      );
+    }
+  }
+
+  if (parsed.worktree_naming !== undefined && parsed.worktree_naming !== null) {
+    if (parsed.worktree_naming !== "full" && parsed.worktree_naming !== "basename") {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: worktree_naming must be "full" or "basename"`,
+      );
+    }
+  }
+
+  if (parsed.merge_strategy !== undefined && parsed.merge_strategy !== null) {
+    if (!["merge", "rebase", "squash"].includes(parsed.merge_strategy)) {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: invalid merge_strategy "${parsed.merge_strategy}"`,
+      );
+    }
+  }
+
+  if (parsed.mode !== undefined && parsed.mode !== null) {
+    if (parsed.mode !== "window" && parsed.mode !== "session") {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: mode must be "window" or "session"`,
+      );
+    }
+  }
+
+  if (parsed.session_grouping !== undefined && parsed.session_grouping !== null) {
+    if (parsed.session_grouping !== "none" && parsed.session_grouping !== "source_tab") {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: session_grouping must be "none" or "source_tab"`,
+      );
+    }
+  }
+
+  if (parsed.window_placement !== undefined && parsed.window_placement !== null) {
+    if (parsed.window_placement !== "after_current" && parsed.window_placement !== "rightmost") {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: window_placement must be "after_current" or "rightmost"`,
+      );
+    }
+  }
+
+  if (parsed.placement !== undefined && parsed.placement !== null) {
+    if (parsed.placement !== "local") {
+      throw new ParityRefusalError(
+        "disallowed-project-config-value",
+        `${filePath}: placement "${parsed.placement}" is refused; only "local" is allowed`,
+      );
+    }
+  }
+
+  if (parsed.auto_update_check !== undefined && parsed.auto_update_check !== null) {
+    if (parsed.auto_update_check !== false) {
+      throw new ParityRefusalError(
+        "disallowed-project-config-value",
+        `${filePath}: auto_update_check must be false`,
+      );
+    }
+  }
+
+  for (const boolKey of [
+    "merge_keep",
+    "confirm_unmerged_removal",
+    "status_format",
+    "nerdfont",
+    "prompt_file_only",
+  ]) {
+    if (parsed[boolKey] !== undefined && parsed[boolKey] !== null && typeof parsed[boolKey] !== "boolean") {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: "${boolKey}" must be a boolean`,
+      );
+    }
+  }
+
+  if (parsed.status_icons !== undefined && parsed.status_icons !== null) {
+    if (!isPlainObject(parsed.status_icons)) {
+      throw new ParityRefusalError("invalid-project-config", `${filePath}: status_icons must be an object`);
+    }
+    for (const k of Object.keys(parsed.status_icons)) {
+      if (!STATUS_ICONS_ALLOWED_KEYS.has(k)) {
+        throw new ParityRefusalError(
+          "disallowed-project-config-key",
+          `${filePath}: status_icons.${k} is not allowed`,
+        );
+      }
+    }
+  }
+
+  validateFileListObject(parsed.files, filePath, "files");
+  validateFileListObject(parsed.remote_files, filePath, "remote_files");
+
+  if (parsed.agent !== undefined && parsed.agent !== null) {
+    if (typeof parsed.agent !== "string" || !allowedSet.has(parsed.agent)) {
+      throw new ParityRefusalError(
+        "disallowed-agent",
+        `${filePath}: agent "${parsed.agent}" is not in allowed stub agents`,
+      );
+    }
+  }
+
+  if (parsed.panes !== undefined && parsed.panes !== null) {
+    validatePanesArray(parsed.panes, {
+      allowedSet,
+      nodePath,
+      stubPath,
+      filePath,
+      label: "panes",
+    });
+  }
+
+  if (parsed.windows !== undefined && parsed.windows !== null) {
+    if (!Array.isArray(parsed.windows) || parsed.windows.length === 0) {
+      throw new ParityRefusalError(
+        "invalid-project-config",
+        `${filePath}: windows must be a non-empty array`,
+      );
+    }
+    for (let i = 0; i < parsed.windows.length; i += 1) {
+      const win = parsed.windows[i];
+      if (!isPlainObject(win)) {
+        throw new ParityRefusalError(
+          "invalid-project-config",
+          `${filePath}: windows[${i}] must be an object`,
+        );
+      }
+      for (const k of Object.keys(win)) {
+        if (!WINDOW_ALLOWED_KEYS.has(k)) {
+          throw new ParityRefusalError(
+            "disallowed-project-config-key",
+            `${filePath}: windows[${i}].${k} is not allowed`,
+          );
+        }
+      }
+      if (win.name !== undefined && win.name !== null) {
+        if (typeof win.name !== "string" || !isSafeName(win.name)) {
+          throw new ParityRefusalError(
+            "invalid-name",
+            `${filePath}: windows[${i}].name "${win.name ?? ""}" must start with a letter or digit`,
+          );
+        }
+      }
+      validatePanesArray(win.panes, {
+        allowedSet,
+        nodePath,
+        stubPath,
+        filePath,
+        label: `windows[${i}].panes`,
+      });
+    }
+  }
+
+  if (parsed.layouts !== undefined && parsed.layouts !== null) {
+    if (!isPlainObject(parsed.layouts)) {
+      throw new ParityRefusalError("invalid-project-config", `${filePath}: layouts must be an object`);
+    }
+    for (const [layoutName, layoutVal] of Object.entries(parsed.layouts)) {
+      if (!isSafeName(layoutName)) {
+        throw new ParityRefusalError(
+          "invalid-name",
+          `${filePath}: layouts key "${layoutName}" must start with a letter or digit`,
+        );
+      }
+      if (!isPlainObject(layoutVal)) {
+        throw new ParityRefusalError(
+          "invalid-project-config",
+          `${filePath}: layouts.${layoutName} must be an object`,
+        );
+      }
+      for (const k of Object.keys(layoutVal)) {
+        if (!LAYOUT_ALLOWED_KEYS.has(k)) {
+          throw new ParityRefusalError(
+            "disallowed-project-config-key",
+            `${filePath}: layouts.${layoutName}.${k} is not allowed`,
+          );
+        }
+      }
+      validatePanesArray(layoutVal.panes, {
+        allowedSet,
+        nodePath,
+        stubPath,
+        filePath,
+        label: `layouts.${layoutName}.panes`,
+      });
+      layouts.add(layoutName);
+    }
+  }
+
+  validateHookList(parsed.post_create, { nodePath, stubPath, filePath, keyName: "post_create" });
+  validateHookList(parsed.pre_merge, { nodePath, stubPath, filePath, keyName: "pre_merge" });
+  validateHookList(parsed.pre_remove, { nodePath, stubPath, filePath, keyName: "pre_remove" });
+
+  return { layouts };
 }
 
 export function validateAgentConfigs(agents, { stubPath, nodePath }) {

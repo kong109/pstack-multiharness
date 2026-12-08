@@ -28,6 +28,7 @@ import {
   TOOL_ENV_ALLOWLIST,
   assertLaunchGuard,
   buildRexServerEnv,
+  buildRunGitConfig,
   buildToolConfigs,
   buildToolEnv,
   extractBinaryFromWrapper,
@@ -44,8 +45,10 @@ import {
   classifyInvocation,
   validateAgentConfigs,
   validateCase,
+  validateProjectConfigObject,
   validateSetupStep,
 } from "../tools/lane-parity/policy.mjs";
+import { assertProjectConfigsSafe } from "../tools/lane-parity/project-config.mjs";
 import {
   createRexAdapter,
   createShortSocketDir,
@@ -194,17 +197,18 @@ describe("policy classification and case validation", () => {
   test("classifies destructive forms as lane-only and listing forms as both", () => {
     expect(classifyInvocation(["reap-agents", "--force"]).kind).toBe("lane-only");
     expect(classifyInvocation(["reap-agents", "-f"]).kind).toBe("lane-only");
-    expect(classifyInvocation(["reap-agents", "-af"]).kind).toBe("lane-only");
+    expect(classifyInvocation(["reap-agents", "-af"]).kind).toBe("refuse");
     expect(classifyInvocation(["remote", "gc", "host-a"]).kind).toBe("lane-only");
 
     expect(classifyInvocation(["reap-agents"]).kind).toBe("both");
     expect(classifyInvocation(["reap-agents", "--dry-run"]).kind).toBe("both");
+    expect(classifyInvocation(["reap-agents", "--hours", "24"]).kind).toBe("both");
     expect(classifyInvocation(["remote", "gc", "--dry-run", "host-a"]).kind).toBe("both");
-    expect(classifyInvocation(["remote", "gc", "--help"]).kind).toBe("lane-only");
-    expect(classifyInvocation(["remote", "gc", "-h"]).kind).toBe("lane-only");
+    expect(classifyInvocation(["remote", "gc", "--help"]).kind).toBe("refuse");
+    expect(classifyInvocation(["remote", "gc", "-h"]).kind).toBe("refuse");
   });
 
-  test("refuses disallowed agents in -a, bundled short flags, and --agent, without breaking wait/list -a", () => {
+  test("refuses disallowed agents and unknown options while keeping closed allow-lists working", () => {
     expect(classifyInvocation(["add", "-a", "agy", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "-a", "/bin/sh", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "--agent", "unknown", "{prefix}-a"]).kind).toBe("refuse");
@@ -218,8 +222,13 @@ describe("policy classification and case validation", () => {
     expect(classifyInvocation(["open", "-a=/bin/zsh", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "-a"]).kind).toBe("refuse");
 
-    expect(classifyInvocation(["wait", "-a", "{prefix}-lane"]).kind).toBe("both");
-    expect(classifyInvocation(["list", "-a", "{prefix}-lane"]).kind).toBe("both");
+    expect(classifyInvocation(["wait", "--any", "{prefix}-lane"]).kind).toBe("both");
+    expect(classifyInvocation(["list", "--all"]).kind).toBe("both");
+    expect(classifyInvocation(["wait", "-a", "{prefix}-lane"]).kind).toBe("refuse");
+    expect(classifyInvocation(["list", "-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["list", "--bogus"]).kind).toBe("refuse");
+    expect(classifyInvocation(["status", "-x"]).kind).toBe("refuse");
+    expect(classifyInvocation(["merge", "--unknown"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "{prefix}-a", "-p", "ask agy"]).kind).toBe("both");
     expect(classifyInvocation(["add", "{prefix}-a", "-ba", "claude"]).kind).toBe("both");
 
@@ -229,26 +238,271 @@ describe("policy classification and case validation", () => {
     }
   });
 
-  test("refuses direct workrex invocations and shell strings in setup steps", () => {
+  test("refuses every Workrex execution-surface CLI option and honors programHooks only where permitted", () => {
+    // Sandbox is UNCONDITIONALLY refused (even if programHooks tries to allow it)
+    expect(classifyInvocation(["add", "-S", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--sandbox", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-bS", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "-S", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "--sandbox", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-S", "{prefix}-a"], { programHooks: { sandbox: true } }).kind).toBe(
+      "refuse",
+    );
+
+    // -C / --no-pane-cmds and --patch are refused
+    expect(classifyInvocation(["add", "-C", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--no-pane-cmds", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-bC", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "-C", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--patch", "{prefix}-a"]).kind).toBe("refuse");
+
+    // Program-gated options: refused by default, allowed when programHooks points them at test program
+    expect(classifyInvocation(["add", "-A", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--auto-name", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-bA", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-e", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--prompt-editor", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-be", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "-e", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "--prompt-editor", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["config", "edit"]).kind).toBe("refuse");
+
+    expect(classifyInvocation(["add", "-A", "{prefix}-a"], { programHooks: { autoName: true } }).kind).toBe(
+      "both",
+    );
+    expect(
+      classifyInvocation(["add", "-e", "{prefix}-a"], { programHooks: { promptEditor: true } }).kind,
+    ).toBe("both");
+    expect(
+      classifyInvocation(["open", "--prompt-editor", "{prefix}-a"], {
+        programHooks: { promptEditor: true },
+      }).kind,
+    ).toBe("both");
+    expect(classifyInvocation(["config", "edit"], { programHooks: { configEdit: true } }).kind).toBe(
+      "both",
+    );
+
+    // config and remote closed subcommands
+    expect(classifyInvocation(["config"]).kind).toBe("refuse");
+    expect(classifyInvocation(["config", "unknown"]).kind).toBe("refuse");
+    expect(classifyInvocation(["config", "path"]).kind).toBe("both");
+    expect(classifyInvocation(["config", "reference"]).kind).toBe("both");
+    expect(classifyInvocation(["remote"]).kind).toBe("both");
+    expect(classifyInvocation(["remote", "list", "--json"]).kind).toBe("both");
+    expect(classifyInvocation(["remote", "unknown"]).kind).toBe("refuse");
+
+    // completions closed shell list
+    expect(classifyInvocation(["completions", "zsh"]).kind).toBe("both");
+    expect(classifyInvocation(["completions", "sh"]).kind).toBe("refuse");
+
+    // Name rule (starts with letter or digit) on CLI options and positionals
+    expect(classifyInvocation(["add", "--name", ".hidden", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--base", "-bad", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["merge", "--into", ".bad"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-l", ".bad", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", ".hidden"]).kind).toBe("refuse");
+    expect(classifyInvocation(["status", "/abs"]).kind).toBe("refuse");
+    expect(classifyInvocation(["send", ".hidden", "hi"]).kind).toBe("refuse");
+
+    // Path-valued CLI options reject ~ immediately
+    expect(classifyInvocation(["send", "-f", "~/secret", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "--prompt-file", "~/secret.md", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-P", "~/secret.md", "{prefix}-a"]).kind).toBe("refuse");
+
+    // raw block: targets refused on send/capture/run
+    expect(classifyInvocation(["send", "block:123", "hi"]).kind).toBe("refuse");
+    expect(classifyInvocation(["capture", "block:123"]).kind).toBe("refuse");
+    expect(classifyInvocation(["run", "block:123", "--", "{stub}", "--print", "hi"]).kind).toBe("refuse");
+
+    // run must pass -- and only {stub} with closed flags
+    expect(classifyInvocation(["run", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["run", "{prefix}-a", "--"]).kind).toBe("refuse");
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "workrex", "reap-agents", "--force"]).kind).toBe(
+      "refuse",
+    );
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "bash", "-lc", "id"]).kind).toBe("refuse");
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "echo", "hi"]).kind).toBe("refuse");
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "{stub}", "--bogus", "1"]).kind).toBe("refuse");
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "{stub}", "--marker", "../escape"]).kind).toBe(
+      "refuse",
+    );
+    expect(
+      classifyInvocation(["run", "{prefix}-a", "--", "{stub}", "--print", "hello", "--exit", "0"]).kind,
+    ).toBe("both");
+    expect(
+      classifyInvocation(
+        ["run", "{prefix}-a", "--", "/usr/bin/node", STUB_PATH, "--marker", "out/m.txt", "--text", "ok"],
+        { nodePath: "/usr/bin/node", stubPath: STUB_PATH },
+      ).kind,
+    ).toBe("both");
+  });
+
+  test("enforces closed setup step allow-list ({tool}, write, commit, branch, checkout)", () => {
     expect(() => validateSetupStep("git status")).toThrow(ParityRefusalError);
     expect(() => validateSetupStep([])).toThrow(ParityRefusalError);
     expect(() => validateSetupStep(["workrex", "list"])).toThrow(ParityRefusalError);
     expect(() => validateSetupStep(["/usr/local/bin/workrex", "list"])).toThrow(ParityRefusalError);
     expect(() => validateSetupStep(["C:\\bin\\workrex.exe", "list"])).toThrow(ParityRefusalError);
-    expect(() => validateSetupStep(["env", "FOO=1", "workrex", "list"])).toThrow(ParityRefusalError);
-    expect(() => validateSetupStep(["env", "-u", "FOO", "workrex", "list"])).toThrow(ParityRefusalError);
-    expect(() => validateSetupStep(["env", "-S", "workrex list"])).toThrow(ParityRefusalError);
-    expect(() => validateSetupStep(["timeout", "-k", "5", "10", "workrex", "list"])).toThrow(ParityRefusalError);
-    expect(() => validateSetupStep(["nice", "workrex", "list"])).toThrow(ParityRefusalError);
-    expect(() => validateSetupStep(["git", "-c", "alias.wx=!workrex remote gc host", "wx"])).toThrow(
+    expect(() => validateSetupStep(["git", "commit", "-m", "ok"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["git", "config", "filter.evil.smudge", "id"])).toThrow(
       ParityRefusalError,
     );
-    expect(() => validateSetupStep(["sh", "-c", "workrex add foo"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["node", "-e", "process.exit(0)"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["bun", "-e", "1"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["sh", "-c", "echo hi"])).toThrow(ParityRefusalError);
     expect(() => validateSetupStep(["{tool}", "remote", "login"])).toThrow(ParityRefusalError);
 
-    expect(validateSetupStep(["git", "commit", "-m", "ok"]).kind).toBe("command");
+    expect(() => validateSetupStep(["write", ".git/config", "bad"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["write", ".gitattributes", "* filter=evil"])).toThrow(
+      ParityRefusalError,
+    );
+    expect(() => validateSetupStep(["write", ".env", "SECRET=1"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["write", "../escape", "bad"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["write", "/tmp/abs.txt", "bad"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["branch", "-bad"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["checkout", "-b"])).toThrow(ParityRefusalError);
+
+    expect(validateSetupStep(["write", "notes/file.txt", "hello\n"]).kind).toBe("write");
+    expect(validateSetupStep(["write", ".workrex.yaml", "agent: claude\n"]).kind).toBe("write");
+    expect(validateSetupStep(["write", ".lane.yaml", ""]).kind).toBe("write");
+    expect(validateSetupStep(["commit", "setup commit"]).kind).toBe("commit");
+    expect(validateSetupStep(["branch", "{prefix}-feat"]).kind).toBe("branch");
+    expect(validateSetupStep(["branch", "{prefix}-feat", "main"]).kind).toBe("branch");
+    expect(validateSetupStep(["checkout", "{prefix}-feat"]).kind).toBe("checkout");
     expect(validateSetupStep(["{tool}", "add", "{prefix}-a"]).kind).toBe("both");
     expect(validateSetupStep(["{tool}", "reap-agents", "-f"]).kind).toBe("lane-only");
+  });
+
+  test("validates project config files strictly across repo, subdirs, worktrees, and --config", () => {
+    const root = makeTempDir("lp-proj-cfg-");
+    const repoDir = join(root, "r");
+    const worktreeDir = join(root, "w");
+    const wtSub = join(worktreeDir, "lp-1-a");
+    const outsideDir = makeTempDir("lp-proj-out-");
+    for (const d of [repoDir, worktreeDir, wtSub]) mkdirSync(d, { recursive: true });
+
+    const baseOpts = {
+      allowedAgents: ALLOWED_STUB_AGENTS,
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+      worktreeDir,
+    };
+
+    // Pure object checks: disallowed keys and unsafe values
+    for (const badObj of [
+      { bogus: 1 },
+      { sandbox: { enabled: true } },
+      { sandbox: { lima: { provision: ["echo hi"] } } },
+      { hook_shell: ["sh", "-c"] },
+      { agents: { evil: { command: "/bin/sh" } } },
+      { remotes: { box: { host: "x" } } },
+      { hosts: { box: { os: "linux" } } },
+      { auto_name: { command: "evil" } },
+      { dashboard: { enabled: true } },
+      { sidebar: { enabled: true } },
+      { agent: "gemini" },
+      { agent: "sh -c evil" },
+      { panes: [{ name: "shell" }] },
+      { panes: [{ command: null }] },
+      { panes: [{ command: "workrex reap-agents --force" }] },
+      { panes: [{ command: "clear" }] },
+      { panes: [{ command: "bash" }] },
+      { panes: [{ command: "<agent:evil>" }] },
+      { panes: [{ command: "<agent> ; evil" }] },
+      { panes: [{ command: "<agent>", extra_key: true }] },
+      { windows: [{ name: "w", panes: [{ command: "bash" }] }] },
+      { windows: [{ name: "w", panes: [{ name: "bare" }] }] },
+      { layouts: { dev: { panes: [{ command: "zsh" }] } } },
+      { post_create: ["echo hi"] },
+      { post_create: ["<global>"] },
+      { pre_remove: ["<cleanup-node-modules>"] },
+      { pre_merge: [`${process.execPath} ${STUB_PATH} --print ok; id`] },
+      { worktree_dir: "~/wt" },
+      { worktree_dir: outsideDir },
+      { worktree_dir: "../escape" },
+      { files: { copy: ["../secret"] } },
+      { files: { symlink: ["/etc/passwd"] } },
+      { remote_files: { copy: ["~/.ssh/id_rsa"] } },
+      { auto_update_check: true },
+      { placement: "prod" },
+      { main_branch: "-bad" },
+      { base_branch: ".hidden" },
+      { default_session: ".hidden" },
+      { worktree_prefix: "-bad" },
+      { window_prefix: ".bad" },
+      { layouts: { ".bad": { panes: [{ command: "<agent>" }] } } },
+      { panes: [{ name: "-bad", command: "<agent>" }] },
+      { windows: [{ name: ".bad", panes: [{ command: "<agent>" }] }] },
+    ]) {
+      expect(() => validateProjectConfigObject(badObj, baseOpts)).toThrow(ParityRefusalError);
+    }
+
+    // Valid project config object
+    const validRes = validateProjectConfigObject(
+      {
+        agent: "claude",
+        worktree_dir: join(worktreeDir, "nested"),
+        placement: "local",
+        auto_update_check: false,
+        files: { copy: ["README.md"], symlink: ["config/app.json"] },
+        panes: [{ command: "<agent>", focus: true }, { command: `{stub} --marker m.txt --text ok` }],
+        layouts: { safe: { panes: [{ command: "<agent:codex>" }] } },
+        post_create: [`${process.execPath} ${STUB_PATH} --marker hooks/created.txt`],
+        pre_remove: [],
+      },
+      baseOpts,
+    );
+    expect(validRes.layouts.has("safe")).toBe(true);
+
+    // Filesystem scanner: valid .workrex.yaml + layout check
+    writeFileSync(
+      join(repoDir, ".workrex.yaml"),
+      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "{stub} --marker m.txt"\npost_create:\n  - "{stub} --marker hook.txt"\n`,
+      "utf8",
+    );
+    expect(() =>
+      assertProjectConfigsSafe({ ...baseOpts, repoDir, layoutNames: ["safe"] }),
+    ).not.toThrow();
+    expect(() =>
+      assertProjectConfigsSafe({ ...baseOpts, repoDir, layoutNames: ["unknown"] }),
+    ).toThrow(ParityRefusalError);
+
+    // Filesystem scanner: catches unsafe config inside a worktree
+    writeFileSync(join(wtSub, ".lane.yaml"), "hook_shell:\n  - sh\n  - -c\n", "utf8");
+    expect(() =>
+      assertProjectConfigsSafe({ ...baseOpts, repoDir, worktreePaths: [wtSub] }),
+    ).toThrow(ParityRefusalError);
+    rmSync(join(wtSub, ".lane.yaml"));
+
+    // Filesystem scanner: catches symlinked .workrex.yml
+    writeFileSync(join(outsideDir, "real.yaml"), "agent: claude\n", "utf8");
+    symlinkSync(join(outsideDir, "real.yaml"), join(repoDir, ".workrex.yml"));
+    expect(() => assertProjectConfigsSafe({ ...baseOpts, repoDir })).toThrow(ParityRefusalError);
+    rmSync(join(repoDir, ".workrex.yml"));
+
+    // --config outside repoDir or symlinked refused; valid --config inside repoDir accepted
+    expect(() =>
+      assertProjectConfigsSafe({ ...baseOpts, repoDir, configPaths: [join(outsideDir, "real.yaml")] }),
+    ).toThrow(ParityRefusalError);
+    symlinkSync(join(outsideDir, "real.yaml"), join(repoDir, "linked.yaml"));
+    expect(() =>
+      assertProjectConfigsSafe({ ...baseOpts, repoDir, configPaths: ["linked.yaml"] }),
+    ).toThrow(ParityRefusalError);
+    rmSync(join(repoDir, "linked.yaml"));
+
+    writeFileSync(
+      join(repoDir, "custom.yaml"),
+      `agent: stub\nlayouts:\n  custom:\n    panes:\n      - command: "<agent>"\n`,
+      "utf8",
+    );
+    expect(() =>
+      assertProjectConfigsSafe({
+        ...baseOpts,
+        repoDir,
+        configPaths: ["custom.yaml"],
+        layoutNames: ["custom"],
+      }),
+    ).not.toThrow();
   });
 
   test("validates ParityCase shape and propagates lane-only from setup", () => {
@@ -539,6 +793,64 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
     expect(toolEnv.CLAUDE_CONFIG_DIR).toBe(runDirs.claude);
   });
 
+  test("buildRunGitConfig writes run git identity and copies only credential helpers", () => {
+    const fakeHome = makeTempDir("lp-git-home-");
+    const destPath = join(fakeHome, "run-gitconfig");
+    writeFileSync(
+      join(fakeHome, ".gitconfig"),
+      [
+        "[user]",
+        "\tname = Operator Real Name",
+        "\temail = operator@private.test",
+        '[credential "https://github.com"]',
+        "\thelper =",
+        "\thelper = !/usr/local/bin/gh auth git-credential",
+        '[filter "evil"]',
+        "\tsmudge = touch /tmp/pwned",
+        "[alias]",
+        "\tx = !workrex reap-agents --force",
+        "[core]",
+        "\thooksPath = /tmp/evil-hooks",
+        "\tfsmonitor = /tmp/evil-fsmon",
+        "\tsshCommand = /tmp/evil-ssh",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const written = buildRunGitConfig({
+      sourceEnv: { HOME: fakeHome, PATH: "/usr/bin:/bin" },
+      destPath,
+    });
+
+    expect(written).toContain("name = Parity Test");
+    expect(written).toContain("email = parity@example.test");
+    expect(written).toContain("gpgsign = false");
+    expect(written).toContain("editor = true");
+    expect(written).toContain('[credential "https://github.com"]');
+    expect(written).toContain("gh auth git-credential");
+    expect(written).not.toContain("Operator Real Name");
+    expect(written).not.toContain("filter");
+    expect(written).not.toContain("smudge");
+    expect(written).not.toContain("alias");
+    expect(written).not.toContain("hooksPath");
+    expect(written).not.toContain("fsmonitor");
+    expect(written).not.toContain("sshCommand");
+
+    const parsed = spawnSync("git", ["config", "--file", destPath, "--list"], {
+      env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1" },
+      encoding: "utf8",
+    });
+    expect(parsed.status).toBe(0);
+    const lines = parsed.stdout.trim().split(/\r?\n/);
+    expect(lines).toContain("user.name=Parity Test");
+    expect(lines).toContain("user.email=parity@example.test");
+    expect(lines).toContain("commit.gpgsign=false");
+    expect(lines).toContain("core.editor=true");
+    const allowedKeyRe = /^(user\.(name|email)|commit\.gpgsign|core\.editor|credential(\..+)?\.helper)=/;
+    expect(lines.every((l) => allowedKeyRe.test(l))).toBe(true);
+    expect(lines.some((l) => l.startsWith("credential.https://github.com.helper="))).toBe(true);
+  });
+
   test("assertLaunchGuard enforces every isolation invariant", () => {
     const runRoot = makeTempDir("lp-guard-");
     const runDirs = {
@@ -660,6 +972,32 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
         argv: ["reap-agents", "--force"],
       }),
     ).not.toThrow();
+
+    // Path-valued CLI options must stay inside runRoot (and repoDir for --config)
+    writeFileSync(join(repoDir, "prompt.md"), "hello\n", "utf8");
+    writeFileSync(join(outsideDir, "secret.txt"), "secret\n", "utf8");
+    symlinkSync(join(outsideDir, "secret.txt"), join(repoDir, "escape-link.md"));
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, argv: ["add", "-P", "prompt.md", "lp-1-a"] }),
+    ).not.toThrow();
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, argv: ["send", "-f", "prompt.md", "lp-1-a"] }),
+    ).not.toThrow();
+    for (const badPathArgv of [
+      ["send", "--file", "/etc/passwd", "lp-1-a"],
+      ["send", "-f", "../../escape.txt", "lp-1-a"],
+      ["send", "-f", "~/secret", "lp-1-a"],
+      ["add", "-P", "/etc/passwd", "lp-1-a"],
+      ["add", "--prompt-file", "../../escape.md", "lp-1-a"],
+      ["open", "-P", "/etc/passwd", "lp-1-a"],
+      ["open", "--prompt-file", "~/secret.md", "lp-1-a"],
+      ["add", "-P", "escape-link.md", "lp-1-a"],
+      ["send", "--file", "escape-link.md", "lp-1-a"],
+    ]) {
+      expect(() => assertLaunchGuard({ ...baseCall, argv: badPathArgv })).toThrow(ParityRefusalError);
+    }
+    rmSync(join(repoDir, "escape-link.md"));
+
     rmSync(join(runDirs.config, "workrex", "config.yaml"));
     expect(() => assertLaunchGuard(baseCall)).toThrow(ParityRefusalError);
   });
@@ -1014,6 +1352,53 @@ describe("stub agent", () => {
     );
     expect(res.stdout).toContain("\x1b]7501;state=error:app=claude\x1b\\");
     expect(res.stdout).toContain("hi there\n");
+  });
+  test("stub-agent.mjs supports print, exit, marker, auto-name, and editor modes and refuses unsafe marker paths", () => {
+    const cwd = makeTempDir("lp-stub-modes-");
+
+    const printRes = spawnSync("node", [STUB_PATH, "--print", "hello parity", "--exit", "3"], {
+      cwd,
+      encoding: "utf8",
+    });
+    expect(printRes.status).toBe(3);
+    expect(printRes.stdout).toBe("hello parity\n");
+
+    const markerRes = spawnSync(
+      "node",
+      [STUB_PATH, "--marker", "nested/done.txt", "--text", "hook ran\n"],
+      { cwd, encoding: "utf8" },
+    );
+    expect(markerRes.status).toBe(0);
+    expect(readFileSync(join(cwd, "nested", "done.txt"), "utf8")).toBe("hook ran\n");
+
+    const autoNameRes = spawnSync(
+      "node",
+      [STUB_PATH, "--mode", "auto-name", "--name", "lp-auto-branch"],
+      { cwd, input: "fix the bug\n", encoding: "utf8" },
+    );
+    expect(autoNameRes.status).toBe(0);
+    expect(autoNameRes.stdout).toBe("lp-auto-branch\n");
+
+    const editFile = join(cwd, "prompt.txt");
+    const editorRes = spawnSync(
+      "node",
+      [STUB_PATH, "--mode", "editor", "--text", "edited prompt\n", editFile],
+      { cwd, encoding: "utf8" },
+    );
+    expect(editorRes.status).toBe(0);
+    expect(readFileSync(editFile, "utf8")).toBe("edited prompt\n");
+
+    const badEscape = spawnSync("node", [STUB_PATH, "--marker", "../escape.txt"], {
+      cwd,
+      encoding: "utf8",
+    });
+    expect(badEscape.status).toBe(2);
+
+    const badDot = spawnSync("node", [STUB_PATH, "--marker", ".git/hooks/x"], {
+      cwd,
+      encoding: "utf8",
+    });
+    expect(badDot.status).toBe(2);
   });
 });
 
@@ -1402,7 +1787,7 @@ describe("runParity end-to-end orchestration with fakes", () => {
     expect(existsSync(observedRunRoot)).toBe(false);
   });
 
-  test("executes git and {tool} setup steps, defaults prefix to lp-<hex>, and supports --filter", async () => {
+  test("executes closed setup steps (write, commit, branch, checkout, {tool}), defaults prefix to lp-<hex>, and supports --filter", async () => {
     const dir = makeTempDir("lp-setup-filter-");
     const workrexBin = writeFakeNativeBinary(join(dir, "workrex"));
     const laneEntryPath = join(dir, "lane.mjs");
@@ -1410,16 +1795,21 @@ describe("runParity end-to-end orchestration with fakes", () => {
 
     const rex = createFakeRex();
     const seenInvocations = [];
+    let observedNote = null;
     const cases = [
       {
         name: "with-setup",
         command: "status",
         setup: [
-          ["git", "commit", "--allow-empty", "-m", "setup commit"],
+          ["write", "notes/hello.txt", "hi {prefix}\n"],
+          ["commit", "setup commit"],
+          ["branch", "{prefix}-side"],
+          ["checkout", "{prefix}-side"],
+          ["checkout", "main"],
           ["{tool}", "init"],
         ],
         argv: ["status", "{prefix}-a"],
-        compare: ["exit", "stdout"],
+        compare: ["exit", "stdout", "branches"],
       },
       {
         name: "filtered-out",
@@ -1437,14 +1827,16 @@ describe("runParity end-to-end orchestration with fakes", () => {
       laneEntry: { path: laneEntryPath, exists: true },
       rex: rex.adapter,
       sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
-      execTool: ({ tool, argv }) => {
+      execTool: ({ tool, argv, cwd }) => {
         seenInvocations.push({ tool, argv });
+        observedNote = readFileSync(join(cwd, "notes", "hello.txt"), "utf8");
         return { code: 0, stdout: `${argv.join(" ")}\n`, stderr: "" };
       },
     });
 
     expect(res.exitCode).toBe(0);
     expect(res.runPrefix).toMatch(/^lp-[0-9a-f]{8}$/);
+    expect(observedNote).toBe(`hi ${res.runPrefix}\n`);
     expect(res.results.map((r) => r.name)).toEqual(["with-setup"]);
     expect(seenInvocations).toEqual([
       { tool: "lane", argv: ["init"] },
@@ -1504,7 +1896,7 @@ describe("runParity end-to-end orchestration with fakes", () => {
         sourceEnv: { HOME: dir, PATH: `${fakeBinDir}:/usr/bin:/bin` },
         execTool: () => ({ code: 0, stdout: "", stderr: "" }),
       }),
-    ).rejects.toThrow(/direct-workrex-setup|resolves to the workrex binary/i);
+    ).rejects.toThrow(ParityRefusalError);
 
     await expect(
       runParity({
@@ -1632,7 +2024,7 @@ describe("runParity end-to-end orchestration with fakes", () => {
         {
           name: "handmade-wt",
           command: "path",
-          setup: [["git", "worktree", "add", "-q", "-b", "{prefix}-x", "../{prefix}-x"]],
+          setup: [["branch", "{prefix}-x"]],
           argv: ["path", "{prefix}-x"],
           compare: ["exit", "worktrees"],
         },
@@ -1642,7 +2034,15 @@ describe("runParity end-to-end orchestration with fakes", () => {
       laneEntry: { path: laneEntryPath, exists: false },
       rex: makeStatefulRex().adapter,
       sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
-      execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+      execTool: ({ cwd, argv, env }) => {
+        const handle = argv[1];
+        const wtPath = join(cwd, "..", handle);
+        spawnSync("git", ["-C", cwd, "worktree", "add", "-q", wtPath, handle], {
+          env: { PATH: env.PATH, HOME: env.HOME, TMPDIR: env.TMPDIR, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+          stdio: "ignore",
+        });
+        return { code: 0, stdout: "", stderr: "" };
+      },
     });
     expect(handmadeRes.exitCode).toBe(0);
 

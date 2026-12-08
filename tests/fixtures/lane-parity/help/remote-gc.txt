@@ -1,0 +1,11 @@
+List what a remote holds that no workspace uses, and remove it
+
+Usage: workrex-0.1.284-rex.2 remote gc [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Remote name from `remotes:` in the global config
+
+Options:
+      --dry-run  Only list what would be removed
+      --force    Remove without asking, including workspaces whose work exists only on the remote
+  -h, --help     Print help

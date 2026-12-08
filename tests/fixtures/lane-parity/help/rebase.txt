@@ -1,0 +1,9 @@
+Rebase a worktree branch onto its base branch
+
+Usage: workrex-0.1.284-rex.2 rebase [NAME]
+
+Arguments:
+  [NAME]  Worktree name or branch (defaults to current directory)
+
+Options:
+  -h, --help  Print help

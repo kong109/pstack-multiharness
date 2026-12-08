@@ -1,0 +1,8 @@
+Set up agent status tracking hooks and install skills
+
+Usage: workrex-0.1.284-rex.2 setup [OPTIONS]
+
+Options:
+      --hooks   Only set up status tracking hooks
+      --skills  Only install skills
+  -h, --help    Print help

@@ -1,0 +1,8 @@
+Exit tracked agent processes older than a configured age
+
+Usage: workrex-0.1.284-rex.2 reap-agents [OPTIONS]
+
+Options:
+      --hours <HOURS>  Age threshold in hours [default: 24]
+  -f, --force          Actually exit matching agents instead of showing what would happen
+  -h, --help           Print help

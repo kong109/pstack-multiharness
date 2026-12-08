@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { bundledPluginSource, stableDir, stagePlugin } from "./bundle.mjs";
 import { detect } from "./detect.mjs";
 import { HARNESSES } from "./harnesses.mjs";
+import { ensureLaneLauncher, launcherBinDir } from "./lane-launcher.mjs";
 import { describeStep, execute } from "./steps.mjs";
 
 const USAGE = `Usage: open-pstack [options]
@@ -83,6 +84,22 @@ async function chooseInteractively(detected, rl) {
   if (answer === "a") return HARNESSES;
   const tokens = answer.split(/[,\s]+/).filter(Boolean);
   return pickByIds(tokens.map((t) => HARNESSES[Number(t) - 1]?.id ?? t));
+}
+
+export function laneLauncherDest(ctx) {
+  const platform = ctx.platform ?? process.platform;
+  return join(launcherBinDir(ctx), platform === "win32" ? "lane.cmd" : "lane");
+}
+
+export function formatPlan(selected, ctx, { dryRun = false, source = null } = {}) {
+  const lines = [dryRun ? "\nPlanned steps (dry run, nothing will change):" : "\nPlanned steps:"];
+  if (source) lines.push(`\nstage the bundled plugin: ${source} -> ${ctx.pluginDir}`);
+  for (const h of selected) {
+    lines.push(`\n${h.id} (${h.name})`);
+    for (const step of h.steps(ctx)) lines.push(`  ${describeStep(step)}`);
+  }
+  lines.push(`\nwrite the lane launcher: ${laneLauncherDest(ctx)}`);
+  return lines;
 }
 
 // Runs one harness's steps, stopping at its first failure.
@@ -167,11 +184,8 @@ export async function main(argv) {
 
   const needsBundle = selected.some((h) => h.needsBundle);
   const source = needsBundle ? bundledPluginSource() : null;
-  console.log(opts.dryRun ? "\nPlanned steps (dry run, nothing will change):" : "\nPlanned steps:");
-  if (needsBundle) console.log(`\nstage the bundled plugin: ${source} -> ${ctx.pluginDir}`);
-  for (const h of selected) {
-    console.log(`\n${h.id} (${h.name})`);
-    for (const step of h.steps(ctx)) console.log(`  ${describeStep(step)}`);
+  for (const line of formatPlan(selected, ctx, { dryRun: opts.dryRun, source })) {
+    console.log(line);
   }
 
   if (opts.dryRun) {
@@ -201,6 +215,11 @@ export async function main(argv) {
   for (const h of selected) {
     console.log(`\n== ${h.id} ==`);
     results.push([h, installHarness(h, ctx, detected)]);
+  }
+
+  if (results.some(([, r]) => r.status !== "failed")) {
+    console.log("\n== lane launcher ==");
+    ensureLaneLauncher(ctx);
   }
 
   console.log("\nSummary");

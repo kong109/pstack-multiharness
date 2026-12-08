@@ -748,13 +748,14 @@ describe("installer lane launcher support", () => {
     expect(readlinkSync(symlinkDest)).toBe(customTarget);
   });
 
-  test("execute skips launcher when ctx has no home and installs on manual steps when home is set", () => {
+  test("ensureLaneLauncher skips when ctx has no home and execute runs steps without writing the launcher", () => {
     const dir = makeTempDir();
     const src = join(dir, "src");
     const dst = join(dir, "dst");
     mkdirSync(src);
     writeFileSync(join(src, "a.txt"), "ok");
 
+    expect(ensureLaneLauncher({})).toBeNull();
     expect(execute({ kind: "copy", from: src, to: dst }, {})).toEqual({ ok: true });
 
     const home = makeTempDir();
@@ -762,7 +763,7 @@ describe("installer lane launcher support", () => {
       ok: true,
       manual: true,
     });
-    expect(existsSync(join(home, ".local", "bin", "lane"))).toBe(true);
+    expect(existsSync(join(home, ".local", "bin", "lane"))).toBe(false);
   });
 
   test("formatLauncherReport and ensureLaneLauncher report status, PATH guidance, and write failures without throwing", () => {

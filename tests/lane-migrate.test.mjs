@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -21,7 +22,13 @@ import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/contex
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { EXIT } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import { normalizeGitPath } from "../plugins/pstack/skills/lane/scripts/lib/git.mjs";
-import { listPointers, readLane, removePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+import {
+  listPointers,
+  readLane,
+  removePointer,
+  writeLane,
+  writePointer,
+} from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 import { parseYaml } from "../plugins/pstack/skills/lane/scripts/lib/yaml.mjs";
 
 const FIXED_NOW = new Date("2026-06-15T12:00:00.000Z");
@@ -1277,19 +1284,32 @@ describe("lane migrate", () => {
     git(repo, ["config", "--local", "workrex.worktree.win-mismatch.mode", "window"]);
     git(repo, ["config", "--local", "workrex.worktree.win-mismatch.target-session", "wrong-sess-target"]);
 
-    let driverCalls = 0;
-    const { context, err } = makeTestContext({
-      cwd: repo,
-      home,
-      driverFor: async () => {
-        driverCalls++;
-        throw new Error("driver should not be called when active-mode target and token are absent");
-      },
+    const driver = createTestDriver({ id: "rex", epoch: "ep-isolation" });
+    const wrongWinRef = await createSimulatedPane(driver, "wrong-win-target");
+    const wrongSessRef = await createSimulatedPane(driver, "wrong-sess-target");
+    driver.setStatus(wrongWinRef, { state: "done" });
+    driver.setStatus(wrongSessRef, { state: "done" });
+
+    /** @type {string[]} */
+    const findQueries = [];
+    driver.setFind((_host, name) => {
+      findQueries.push(name);
+      return undefined;
     });
+
+    const { context, err } = makeTestContext({ cwd: repo, home, driver });
     const code = await main(["migrate"], context);
     expect(code).toBe(0);
     expect(err()).toBe("");
-    expect(driverCalls).toBe(0);
+
+    expect(findQueries).not.toContain("wrong-win-target");
+    expect(findQueries).not.toContain("wr-wrong-win-target");
+    expect(findQueries).not.toContain("wrong-sess-target");
+    expect(findQueries).not.toContain("wr-wrong-sess-target");
+    expect(findQueries).toContain("wr-sess-mismatch");
+    expect(findQueries).toContain("sess-mismatch");
+    expect(findQueries).toContain("wr-win-mismatch");
+    expect(findQueries).toContain("win-mismatch");
 
     const laneSess = await readLane(context.local, wtSessionOnlyWinTarget);
     expect(laneSess?.mode).toBe("session");
@@ -1617,5 +1637,508 @@ describe("lane migrate", () => {
     const run2 = makeTestContext({ cwd: repo, home });
     expect(await main(["migrate"], run2.context)).toBe(0);
     expect(statSync(targetPath).mode & 0o777).toBe(0o600);
+  });
+
+  test("matches bare project.git and demo/.git worktrees, prioritizes Workrex worktree_dir over Lane, and adopts renamed worktrees with workrex-base", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const seedRepo = initRepo(root, "seed");
+
+    const bareDotGit = join(root, "project.git");
+    git(root, ["clone", "--bare", seedRepo, bareDotGit]);
+    const wtBareDotGit = addWorktree(
+      bareDotGit,
+      join(root, "project.git__worktrees", "bare-dotgit"),
+      "bare-dotgit",
+    );
+    git(bareDotGit, ["config", "--local", "workrex.worktree.bare-dotgit.attachment", "headless"]);
+
+    const bareDotGitRun = makeTestContext({ cwd: wtBareDotGit, home });
+    expect(await main(["migrate"], bareDotGitRun.context)).toBe(0);
+    expect(bareDotGitRun.err()).toBe("");
+    expect((await readLane(bareDotGitRun.context.local, wtBareDotGit))?.handle).toBe("bare-dotgit");
+
+    const demoContainer = join(root, "demo");
+    const demoBareGit = join(demoContainer, ".git");
+    mkdirSync(demoContainer, { recursive: true });
+    git(root, ["clone", "--bare", seedRepo, demoBareGit]);
+    const wtDemoDefault = addWorktree(
+      demoBareGit,
+      join(root, "demo__worktrees", "bare-default"),
+      "bare-default",
+    );
+    const wtDemoRel = addWorktree(
+      demoBareGit,
+      join(demoContainer, "rel-wts", "bare-rel"),
+      "bare-rel",
+    );
+    writeFileSync(join(wtDemoDefault, ".workrex.yaml"), "worktree_dir: rel-wts\n", "utf8");
+    git(demoBareGit, ["config", "--local", "workrex.worktree.bare-default.attachment", "headless"]);
+    git(demoBareGit, ["config", "--local", "workrex.worktree.bare-rel.attachment", "headless"]);
+
+    const demoBareRun = makeTestContext({ cwd: wtDemoDefault, home });
+    expect(await main(["migrate"], demoBareRun.context)).toBe(0);
+    expect(demoBareRun.err()).toBe("");
+    expect((await readLane(demoBareRun.context.local, wtDemoDefault))?.handle).toBe("bare-default");
+    expect((await readLane(demoBareRun.context.local, wtDemoRel))?.handle).toBe("bare-rel");
+
+    const prioRepo = initRepo(root, "prio-repo");
+    writeFileSync(join(prioRepo, ".workrex.yaml"), "worktree_dir: ~/wr-wts/{project}\n", "utf8");
+    writeFileSync(join(prioRepo, ".lane.yaml"), "worktree_dir: ~/lane-wts/{project}\n", "utf8");
+    const wtFromWorkrex = addWorktree(
+      prioRepo,
+      join(home, "wr-wts", "prio-repo", "shared-handle"),
+      "branch-wr-prio",
+    );
+    const wtFromLane = addWorktree(
+      prioRepo,
+      join(home, "lane-wts", "prio-repo", "shared-handle"),
+      "branch-lane-prio",
+    );
+    git(prioRepo, ["config", "--local", "workrex.worktree.shared-handle.attachment", "headless"]);
+
+    const wtRenamed = addWorktree(
+      prioRepo,
+      join(root, "elsewhere", "renamed-wt"),
+      "feat/renamed",
+    );
+    git(prioRepo, ["config", "--local", "workrex.worktree.renamed-wt.attachment", "headless"]);
+    git(prioRepo, ["config", "--local", "branch.feat/renamed.workrex-base", "main"]);
+
+    const wtHandmade = addWorktree(
+      prioRepo,
+      join(root, "scratch", "unmanaged-wt"),
+      "feat/unmanaged",
+    );
+    git(prioRepo, ["config", "--local", "workrex.worktree.unmanaged-wt.attachment", "headless"]);
+
+    const prioRun = makeTestContext({ cwd: prioRepo, home });
+    expect(await main(["migrate"], prioRun.context)).toBe(0);
+    expect(prioRun.err()).toBe("");
+    expect((await readLane(prioRun.context.local, wtFromWorkrex))?.handle).toBe("shared-handle");
+    expect(await readLane(prioRun.context.local, wtFromLane)).toBeNull();
+    expect((await readLane(prioRun.context.local, wtRenamed))?.handle).toBe("renamed-wt");
+    expect(await readLane(prioRun.context.local, wtHandmade)).toBeNull();
+  });
+
+  test("skips adopting or overwriting when a live local pointer for the handle already points to another worktree", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const repo = initRepo(root);
+    const wtRoot = join(root, "demo-repo__worktrees");
+
+    const wtExisting = addWorktree(repo, join(root, "existing-lanes", "dup-handle"), "branch-existing");
+    const wtWorkrex = addWorktree(repo, join(wtRoot, "dup-handle"), "branch-workrex");
+    git(repo, ["config", "--local", "workrex.worktree.dup-handle.attachment", "headless"]);
+
+    const setup = makeTestContext({ cwd: repo, home });
+    /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Lane} */
+    const existingLane = {
+      handle: "dup-handle",
+      project: "example/demo-repo",
+      host: "local",
+      mux: "rex",
+      worktree: wtExisting,
+      branch: "branch-existing",
+      base: "main",
+      agent: null,
+      session: null,
+      launch: null,
+      epoch: null,
+      extraWindows: [],
+      mode: "window",
+      target: null,
+      parentSession: null,
+      headless: true,
+      homecoming: null,
+      createdAt: FIXED_NOW.toISOString(),
+    };
+    await writeLane(setup.context.local, existingLane);
+    await writePointer(setup.context, existingLane);
+
+    const run1 = makeTestContext({ cwd: repo, home });
+    expect(await main(["migrate"], run1.context)).toBe(0);
+    expect(run1.err()).toBe("");
+    expect(run1.out()).toContain(
+      `Worktree dup-handle: skipped (pointer conflict: handle already points to ${wtExisting})`,
+    );
+    expect(await readLane(run1.context.local, wtWorkrex)).toBeNull();
+
+    const pointersAfter = await listPointers(run1.context);
+    expect(pointersAfter).toHaveLength(1);
+    expect(pointersAfter[0].worktree).toBe(wtExisting);
+  });
+
+  test("checks driver.available and resolves default wr-<handle> / <handle> when non-headless lane lacks window-token and target", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const repo = initRepo(root);
+    const wtRoot = join(root, "demo-repo__worktrees");
+
+    const wtDefault = addWorktree(repo, join(wtRoot, "no-meta"), "branch-no-meta");
+    git(repo, ["config", "--local", "workrex.worktree.no-meta.mode", "window"]);
+
+    const unavailDriver = createTestDriver({ id: "rex", available: false, epoch: "ep-unused" });
+    const runUnavail = makeTestContext({ cwd: repo, home, driver: unavailDriver });
+    expect(await main(["migrate"], runUnavail.context)).toBe(EXIT.error);
+    expect(runUnavail.out()).toContain("no-meta: refused (Rex driver unavailable");
+    expect(await readLane(runUnavail.context.local, wtDefault)).toBeNull();
+    expect(await listPointers(runUnavail.context)).toEqual([]);
+
+    const driver = createTestDriver({ id: "rex", epoch: "ep-default-find" });
+    const refDefault = await createSimulatedPane(driver, "wr-no-meta");
+    driver.setStatus(refDefault, { state: "working" });
+
+    const runWorking = makeTestContext({ cwd: repo, home, driver });
+    expect(await main(["migrate"], runWorking.context)).toBe(EXIT.error);
+    expect(runWorking.out()).toContain("no-meta: refused (working; mid-run");
+    expect(await readLane(runWorking.context.local, wtDefault)).toBeNull();
+
+    driver.setStatus(refDefault, { state: "done" });
+    const wtBareHandle = addWorktree(repo, join(wtRoot, "bare-handle"), "branch-bare-handle");
+    git(repo, ["config", "--local", "workrex.worktree.bare-handle.mode", "session"]);
+    const refBare = await createSimulatedPane(driver, "bare-handle");
+    driver.setStatus(refBare, { state: "done" });
+
+    const runDone = makeTestContext({ cwd: repo, home, driver });
+    expect(await main(["migrate"], runDone.context)).toBe(0);
+    expect(runDone.err()).toBe("");
+    expect((await readLane(runDone.context.local, wtDefault))?.session).toBe(refDefault);
+    expect((await readLane(runDone.context.local, wtDefault))?.epoch).toBe("ep-default-find");
+    expect((await readLane(runDone.context.local, wtBareHandle))?.session).toBe(refBare);
+  });
+
+  test("prefers primary: true in home rex-windows over primary: false in XDG state dir while keeping XDG first on ties", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const customState = join(root, "custom-state");
+    const repo = initRepo(root);
+    const wtRoot = join(root, "demo-repo__worktrees");
+
+    const wtCross = addWorktree(repo, join(wtRoot, "wt-cross"), "branch-cross");
+    const wtTie = addWorktree(repo, join(wtRoot, "wt-tie"), "branch-tie");
+    git(repo, ["config", "--local", "workrex.worktree.wt-cross.window-token", "tok-cross"]);
+    git(repo, ["config", "--local", "workrex.worktree.wt-tie.window-token", "tok-tie"]);
+
+    const xdgRexDir = join(customState, "workrex", "rex-windows");
+    const homeRexDir = join(home, ".local", "state", "workrex", "rex-windows");
+    mkdirSync(xdgRexDir, { recursive: true });
+    mkdirSync(homeRexDir, { recursive: true });
+
+    writeFileSync(
+      join(xdgRexDir, "cross.json"),
+      JSON.stringify({ token: "tok-cross", primary: false, window_id: "win-xdg-secondary" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(homeRexDir, "cross.json"),
+      JSON.stringify({ token: "tok-cross", primary: true, window_id: "win-home-primary" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(xdgRexDir, "tie.json"),
+      JSON.stringify({ token: "tok-tie", primary: true, window_id: "win-xdg-primary" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(homeRexDir, "tie.json"),
+      JSON.stringify({ token: "tok-tie", primary: true, window_id: "win-home-tie" }),
+      "utf8",
+    );
+
+    const driver = createTestDriver({ id: "rex", epoch: "ep-cross-dir" });
+    const refHomePrimary = await createSimulatedPane(driver, "p-home");
+    const refXdgPrimary = await createSimulatedPane(driver, "p-xdg");
+    driver.setStatus(refHomePrimary, { state: "done" });
+    driver.setStatus(refXdgPrimary, { state: "done" });
+    driver.setAdopt({
+      "win-home-primary": refHomePrimary,
+      "win-xdg-primary": refXdgPrimary,
+    });
+
+    const { context, err } = makeTestContext({ cwd: repo, home, xdgState: customState, driver });
+    expect(await main(["migrate"], context)).toBe(0);
+    expect(err()).toBe("");
+    expect((await readLane(context.local, wtCross))?.session).toBe(refHomePrimary);
+    expect((await readLane(context.local, wtTie))?.session).toBe(refXdgPrimary);
+  });
+
+  test("treats panes and windows as mutually exclusive during user config merge and stays idempotent", async () => {
+    const rootA = makeTempDir();
+    const homeA = join(rootA, "home");
+    const repoA = initRepo(rootA);
+    const wrDirA = join(homeA, ".config", "workrex");
+    const laneDirA = join(homeA, ".config", "lane");
+    mkdirSync(wrDirA, { recursive: true });
+    mkdirSync(laneDirA, { recursive: true });
+
+    writeFileSync(
+      join(wrDirA, "config.yaml"),
+      ["agent: codex", "panes:", '  - command: "<agent>"', ""].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(laneDirA, "config.yaml"),
+      ["windows:", "  - name: main", "    panes:", '      - command: "<agent>"', ""].join("\n"),
+      "utf8",
+    );
+
+    const runA1 = makeTestContext({ cwd: repoA, home: homeA });
+    expect(await main(["migrate"], runA1.context)).toBe(0);
+    const cfgPathA = join(laneDirA, "config.yaml");
+    const parsedA = /** @type {Record<string, unknown>} */ (parseYaml(readFileSync(cfgPathA, "utf8")));
+    expect(parsedA.agent).toBe("codex");
+    expect(parsedA.windows).toBeDefined();
+    expect(parsedA.panes).toBeUndefined();
+    const loadedA = await loadConfig(runA1.context.local, { configDir: laneDirA, cwd: repoA });
+    expect(loadedA.layout.fromWindowsKey).toBe(true);
+
+    const pastA = new Date("2025-03-03T00:00:00.000Z");
+    utimesSync(cfgPathA, pastA, pastA);
+    const runA2 = makeTestContext({ cwd: repoA, home: homeA });
+    expect(await main(["migrate"], runA2.context)).toBe(0);
+    expect(statSync(cfgPathA).mtimeMs).toBe(pastA.getTime());
+
+    const rootB = makeTempDir();
+    const homeB = join(rootB, "home");
+    const repoB = initRepo(rootB);
+    const wrDirB = join(homeB, ".config", "workrex");
+    const laneDirB = join(homeB, ".config", "lane");
+    mkdirSync(wrDirB, { recursive: true });
+    mkdirSync(laneDirB, { recursive: true });
+
+    writeFileSync(
+      join(wrDirB, "config.yaml"),
+      [
+        "merge_strategy: squash",
+        "windows:",
+        "  - name: dev",
+        "    panes:",
+        '      - command: "<agent>"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(laneDirB, "config.yaml"),
+      ["panes:", '  - command: "<agent>"', ""].join("\n"),
+      "utf8",
+    );
+
+    const runB1 = makeTestContext({ cwd: repoB, home: homeB });
+    expect(await main(["migrate"], runB1.context)).toBe(0);
+    const cfgPathB = join(laneDirB, "config.yaml");
+    const parsedB = /** @type {Record<string, unknown>} */ (parseYaml(readFileSync(cfgPathB, "utf8")));
+    expect(parsedB.merge_strategy).toBe("squash");
+    expect(parsedB.panes).toBeDefined();
+    expect(parsedB.windows).toBeUndefined();
+    const loadedB = await loadConfig(runB1.context.local, { configDir: laneDirB, cwd: repoB });
+    expect(loadedB.layout.fromWindowsKey).toBe(false);
+
+    const pastB = new Date("2025-03-04T00:00:00.000Z");
+    utimesSync(cfgPathB, pastB, pastB);
+    const runB2 = makeTestContext({ cwd: repoB, home: homeB });
+    expect(await main(["migrate"], runB2.context)).toBe(0);
+    expect(statSync(cfgPathB).mtimeMs).toBe(pastB.getTime());
+  });
+
+  test("handles explicit YAML 1.2 tags without crashing and preserves numeric-looking dynamic map keys", async () => {
+    const rootA = makeTempDir();
+    const homeA = join(rootA, "home");
+    const repoA = initRepo(rootA);
+    const wrDirA = join(homeA, ".config", "workrex");
+    mkdirSync(wrDirA, { recursive: true });
+
+    writeFileSync(
+      join(wrDirA, "config.yaml"),
+      [
+        "merge_keep: !!bool true",
+        "base_branch: !!str 1.10",
+        "panes:",
+        '  - command: "<agent>"',
+        "    percentage: !!int 40",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const runA = makeTestContext({ cwd: repoA, home: homeA });
+    expect(await main(["migrate"], runA.context)).toBe(0);
+    expect(runA.err()).toBe("");
+    const loadedA = await loadConfig(runA.context.local, {
+      configDir: runA.laneConfigDir,
+      cwd: repoA,
+    });
+    expect(loadedA.merge_keep).toBe(true);
+    expect(loadedA.base_branch).toBe("1.10");
+    expect(loadedA.layout.windows[0].panes[0].percentage).toBe(40);
+
+    const rootB = makeTempDir();
+    const homeB = join(rootB, "home");
+    const repoB = initRepo(rootB);
+    const wrDirB = join(homeB, ".config", "workrex");
+    mkdirSync(wrDirB, { recursive: true });
+
+    writeFileSync(
+      join(wrDirB, "config.yaml"),
+      [
+        "agent: 1.10",
+        "agents:",
+        "  1.10:",
+        "    command: claude",
+        "    args:",
+        "      - 007",
+        "  007:",
+        "    command: codex",
+        "layouts:",
+        "  1.10:",
+        "    panes:",
+        '      - command: "<agent>"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const runB = makeTestContext({ cwd: repoB, home: homeB });
+    expect(await main(["migrate"], runB.context)).toBe(0);
+    expect(runB.err()).toBe("");
+    const rawB = readFileSync(join(runB.laneConfigDir, "config.yaml"), "utf8");
+    expect(rawB).toContain('"1.10":');
+    expect(rawB).toContain('"007":');
+
+    const loadedB = await loadConfig(runB.context.local, {
+      configDir: runB.laneConfigDir,
+      cwd: repoB,
+      layout: "1.10",
+    });
+    expect(loadedB.agent).toBe("1.10");
+    expect(loadedB.agents["1.10"]?.command).toBe("claude");
+    expect(loadedB.agents["1.10"]?.args).toEqual(["007"]);
+    expect(loadedB.agents["007"]?.command).toBe("codex");
+    expect(loadedB.layout.windows[0].panes[0].command).toBe("<agent>");
+  });
+
+  test("preserves symlinked lane/config.yaml and never strips owner write permission from 0444 Workrex config", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const repo = initRepo(root);
+    const wrDir = join(home, ".config", "workrex");
+    const laneDir = join(home, ".config", "lane");
+    const dotfilesDir = join(root, "dotfiles");
+    mkdirSync(wrDir, { recursive: true });
+    mkdirSync(laneDir, { recursive: true });
+    mkdirSync(dotfilesDir, { recursive: true });
+
+    const dotfilesTarget = join(dotfilesDir, "lane-config.yaml");
+    const laneConfigLink = join(laneDir, "config.yaml");
+    writeFileSync(dotfilesTarget, "agent: custom\n", "utf8");
+    symlinkSync(dotfilesTarget, laneConfigLink);
+
+    const wrConfig = join(wrDir, "config.yaml");
+    writeFileSync(wrConfig, "worktree_dir: ~/wt/{project}\n", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(dotfilesTarget, 0o600);
+      chmodSync(wrConfig, 0o444);
+    }
+
+    const runMerge = makeTestContext({ cwd: repo, home });
+    expect(await main(["migrate"], runMerge.context)).toBe(0);
+    expect(runMerge.err()).toBe("");
+    expect(lstatSync(laneConfigLink).isSymbolicLink()).toBe(true);
+    const mergedContent = /** @type {Record<string, unknown>} */ (
+      parseYaml(readFileSync(dotfilesTarget, "utf8"))
+    );
+    expect(mergedContent).toEqual({
+      agent: "custom",
+      worktree_dir: "~/wt/{project}",
+    });
+    if (process.platform !== "win32") {
+      expect(statSync(dotfilesTarget).mode & 0o777).toBe(0o600);
+    }
+
+    const rootNew = makeTempDir();
+    const homeNew = join(rootNew, "home");
+    const repoNew = initRepo(rootNew);
+    const wrDirNew = join(homeNew, ".config", "workrex");
+    mkdirSync(wrDirNew, { recursive: true });
+    const wrReadOnly = join(wrDirNew, "config.yaml");
+    writeFileSync(wrReadOnly, "agent: claude\n", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(wrReadOnly, 0o444);
+    }
+
+    const runNew = makeTestContext({ cwd: repoNew, home: homeNew });
+    expect(await main(["migrate"], runNew.context)).toBe(0);
+    if (process.platform !== "win32") {
+      expect(statSync(join(runNew.laneConfigDir, "config.yaml")).mode & 0o777).toBe(0o644);
+    }
+  });
+
+  test("skips canonical gitCommonDir inside active working tree while still scanning its config and info/exclude", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const active = join(root, "active");
+    const bareDir = join(active, ".bare");
+    mkdirSync(active, { recursive: true });
+    git(root, ["init", "-b", "main", `--separate-git-dir=${bareDir}`, active]);
+    git(active, ["config", "user.name", "Test Author"]);
+    git(active, ["config", "user.email", "test@example.com"]);
+    writeFileSync(join(active, "README.md"), "# Active\n", "utf8");
+    git(active, ["add", "README.md"]);
+    git(active, ["commit", "-m", "initial"]);
+
+    writeFileSync(join(active, ".workrex.yaml"), "agent: claude\n", "utf8");
+    writeFileSync(join(bareDir, ".workrex.yaml"), "agent: ignored-inside-bare\n", "utf8");
+    mkdirSync(join(bareDir, "objects", "extra"), { recursive: true });
+    writeFileSync(join(bareDir, "objects", "extra", "workrex-obj"), "workrex object text\n", "utf8");
+    mkdirSync(join(bareDir, "info"), { recursive: true });
+    writeFileSync(join(bareDir, "info", "exclude"), ".workrex.yaml\n", "utf8");
+    git(active, ["config", "--local", "workrex.worktree.old.mode", "window"]);
+
+    const { context, out, err } = makeTestContext({ cwd: active, home });
+    expect(await main(["migrate"], context)).toBe(0);
+    expect(err()).toBe("");
+    expect(existsSync(join(active, ".lane.yaml"))).toBe(true);
+    expect(existsSync(join(bareDir, ".lane.yaml"))).toBe(false);
+
+    const output = out();
+    expect(output).not.toContain("workrex-obj");
+    expect(output).not.toContain("workrex object text");
+    expect(output).not.toContain(`${join(bareDir, ".workrex.yaml")}`);
+    expect(output).toContain(`${join(bareDir, "config")}:`);
+    expect(output).toContain(`${join(bareDir, "info", "exclude")}:1: .workrex.yaml`);
+  });
+
+  test("re-resolves session before writeLane when planned session was null and refuses newly appearing working window", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const repo = initRepo(root);
+    const wtRoot = join(root, "demo-repo__worktrees");
+
+    const wtRaceNull = addWorktree(repo, join(wtRoot, "race-null"), "branch-race-null");
+    git(repo, ["config", "--local", "workrex.worktree.race-null.mode", "window"]);
+
+    const driver = createTestDriver({ id: "rex", epoch: "ep-race-null" });
+    const refLate = await createSimulatedPane(driver, "late-pane");
+    driver.setStatus(refLate, { state: "working" });
+
+    let wrLookupCount = 0;
+    driver.setFind((_host, name) => {
+      if (name === "wr-race-null") {
+        wrLookupCount++;
+        return wrLookupCount >= 2 ? refLate : null;
+      }
+      return null;
+    });
+
+    const { context, out, err } = makeTestContext({ cwd: repo, home, driver });
+    const code = await main(["migrate"], context);
+
+    expect(code).toBe(EXIT.error);
+    expect(wrLookupCount).toBe(2);
+    expect(out()).toContain("race-null: refused (working; mid-run");
+    expect(err()).toContain("race-null (working)");
+    expect(await readLane(context.local, wtRaceNull)).toBeNull();
+    expect(await listPointers(context)).toEqual([]);
   });
 });

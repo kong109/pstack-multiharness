@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { chmod, lstat, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, readdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { EXIT, LaneError } from "../errors.mjs";
@@ -17,6 +17,7 @@ import {
   listPointers,
   projectOf,
   readLane,
+  sessionName,
   worktreePath,
   writeLane,
   writePointer,
@@ -64,6 +65,7 @@ import { parseYaml } from "../yaml.mjs";
  * @typedef {{
  *   kind: "adopt",
  *   lane: Lane,
+ *   lookup: { windowToken: string, windowPrefix: string },
  * } | {
  *   kind: "pointer-only",
  *   lane: Lane,
@@ -71,6 +73,11 @@ import { parseYaml } from "../yaml.mjs";
  *   kind: "already-migrated",
  *   handle: string,
  *   worktree: string,
+ * } | {
+ *   kind: "conflict-pointer",
+ *   handle: string,
+ *   worktree: string,
+ *   existingWorktree: string,
  * } | {
  *   kind: "refuse-mid-run",
  *   handle: string,
@@ -458,6 +465,45 @@ function coercePaneList(panes, textPanes) {
 
 /**
  * @param {Record<string, unknown>} obj
+ * @param {Record<string, unknown>} textObj
+ * @returns {Record<string, unknown>}
+ */
+function rekeyDynamicMap(obj, textObj) {
+  /** @type {Record<string, unknown>} */
+  const rekeyed = {};
+  /** @type {Set<string>} */
+  const usedSourceKeys = new Set();
+
+  for (const textKey of Object.keys(textObj)) {
+    /** @type {string | null} */
+    let sourceKey = null;
+    if (Object.hasOwn(obj, textKey)) {
+      sourceKey = textKey;
+    } else if (textKey.length > 0) {
+      try {
+        const coercedKey = String(parseYaml(textKey));
+        if (Object.hasOwn(obj, coercedKey)) {
+          sourceKey = coercedKey;
+        }
+      } catch {}
+    }
+    if (sourceKey !== null) {
+      defineOwn(rekeyed, textKey, obj[sourceKey]);
+      usedSourceKeys.add(sourceKey);
+    }
+  }
+
+  for (const [key, value] of Object.entries(obj)) {
+    if (!usedSourceKeys.has(key) && !Object.hasOwn(rekeyed, key)) {
+      defineOwn(rekeyed, key, value);
+    }
+  }
+
+  return rekeyed;
+}
+
+/**
+ * @param {Record<string, unknown>} obj
  * @param {unknown} textObj
  */
 function preserveSchemaStringScalars(obj, textObj) {
@@ -510,7 +556,10 @@ function preserveSchemaStringScalars(obj, textObj) {
   }
 
   if (isPlainObject(obj.layouts) && isPlainObject(textObj.layouts)) {
-    for (const [name, layout] of Object.entries(obj.layouts)) {
+    const layouts = rekeyDynamicMap(obj.layouts, textObj.layouts);
+    defineOwn(obj, "layouts", layouts);
+    for (const [name, layout] of Object.entries(layouts)) {
+      if (!Object.hasOwn(textObj.layouts, name)) continue;
       const textLayout = textObj.layouts[name];
       if (isPlainObject(layout) && isPlainObject(textLayout)) {
         coercePaneList(layout.panes, textLayout.panes);
@@ -519,7 +568,9 @@ function preserveSchemaStringScalars(obj, textObj) {
   }
 
   if (isPlainObject(obj.agents) && isPlainObject(textObj.agents)) {
-    for (const [agentName, entry] of Object.entries(obj.agents)) {
+    const agents = rekeyDynamicMap(obj.agents, textObj.agents);
+    defineOwn(obj, "agents", agents);
+    for (const [agentName, entry] of Object.entries(agents)) {
       if (!Object.hasOwn(textObj.agents, agentName)) continue;
       const textEntry = textObj.agents[agentName];
       if (isPlainObject(entry) && isPlainObject(textEntry)) {
@@ -539,13 +590,15 @@ function preserveSchemaStringScalars(obj, textObj) {
           }
         }
       } else {
-        defineOwn(obj.agents, agentName, coerceTextScalar(entry, textEntry));
+        defineOwn(agents, agentName, coerceTextScalar(entry, textEntry));
       }
     }
   }
 
   if (isPlainObject(obj.hosts) && isPlainObject(textObj.hosts)) {
-    for (const [hostName, hostVal] of Object.entries(obj.hosts)) {
+    const hosts = rekeyDynamicMap(obj.hosts, textObj.hosts);
+    defineOwn(obj, "hosts", hosts);
+    for (const [hostName, hostVal] of Object.entries(hosts)) {
       if (!Object.hasOwn(textObj.hosts, hostName)) continue;
       coerceObjectStringFields(hostVal, textObj.hosts[hostName], HOST_STRING_FIELDS);
     }
@@ -559,10 +612,8 @@ function preserveSchemaStringScalars(obj, textObj) {
  */
 function parseYamlMapping(text, filePath) {
   let parsed;
-  let parsedText;
   try {
     parsed = parseYaml(text);
-    parsedText = parseYaml(text, { scalars: "text" });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new LaneError("error", `${filePath}: ${msg}`);
@@ -570,6 +621,12 @@ function parseYamlMapping(text, filePath) {
   if (parsed === null || parsed === undefined) return null;
   if (!isPlainObject(parsed)) {
     throw new LaneError("error", `${filePath}: config root must be a YAML mapping`);
+  }
+  let parsedText = null;
+  try {
+    parsedText = parseYaml(text, { scalars: "text" });
+  } catch {
+    parsedText = null;
   }
   preserveSchemaStringScalars(parsed, parsedText);
   return parsed;
@@ -752,8 +809,6 @@ async function loadRexWindowsMap(stateDirs) {
       continue;
     }
 
-    /** @type {Map<string, { windowId: string, primary: boolean }>} */
-    const dirMap = new Map();
     for (const name of names) {
       let raw;
       try {
@@ -773,15 +828,9 @@ async function loadRexWindowsMap(stateDirs) {
       if (token.length === 0 || windowId.length === 0) continue;
 
       const primary = parsed.primary !== false;
-      const existing = dirMap.get(token);
+      const existing = map.get(token);
       if (!existing || (!existing.primary && primary)) {
-        dirMap.set(token, { windowId, primary });
-      }
-    }
-
-    for (const [token, entry] of dirMap.entries()) {
-      if (!map.has(token)) {
-        map.set(token, entry);
+        map.set(token, { windowId, primary });
       }
     }
   }
@@ -859,10 +908,14 @@ async function isRegularFileEntry(dir, entry) {
 /**
  * @param {string} rootDir
  * @param {(dir: string, entries: import("node:fs").Dirent[]) => Promise<void>} onDir
- * @param {{ skipStandardDirs?: boolean }} [opts]
+ * @param {{ skipStandardDirs?: boolean, skipCanonDirs?: Set<string> }} [opts]
  */
 async function walkDirsSorted(rootDir, onDir, opts = {}) {
   const skipStandardDirs = opts.skipStandardDirs ?? true;
+  const skipCanonDirs = opts.skipCanonDirs ?? null;
+  if (skipCanonDirs && skipCanonDirs.has(canonOrSelf(rootDir))) {
+    return;
+  }
   let entries;
   try {
     entries = await readdir(rootDir, { withFileTypes: true });
@@ -883,6 +936,7 @@ async function walkDirsSorted(rootDir, onDir, opts = {}) {
     if (!entry.isDirectory()) continue;
     if (skipStandardDirs && SKIP_WALK_DIRS.has(entry.name)) continue;
     const childPath = join(rootDir, entry.name);
+    if (skipCanonDirs && skipCanonDirs.has(canonOrSelf(childPath))) continue;
     if (skipStandardDirs && (await hasDotGit(childPath))) continue;
     await walkDirsSorted(childPath, onDir, opts);
   }
@@ -1007,12 +1061,24 @@ async function readWorkrexGitMetadata(io, mainRoot) {
  * @param {string} project
  * @param {string} handle
  * @param {string} host
- * @returns {boolean}
+ * @param {string} canonWtPath
+ * @returns {{ same: boolean, conflict: Pointer | null }}
  */
-function hasLivePointer(pointers, project, handle, host) {
-  return pointers.some(
-    (p) => !p.forgotten && p.project === project && p.handle === handle && p.host === host,
-  );
+function inspectLivePointers(pointers, project, handle, host, canonWtPath) {
+  let same = false;
+  /** @type {Pointer | null} */
+  let conflict = null;
+  for (const p of pointers) {
+    if (p.forgotten || p.project !== project || p.handle !== handle || p.host !== host) {
+      continue;
+    }
+    if (canonOrSelf(p.worktree) === canonWtPath) {
+      same = true;
+    } else if (conflict === null) {
+      conflict = p;
+    }
+  }
+  return { same, conflict };
 }
 
 /**
@@ -1023,6 +1089,14 @@ function hasLivePointer(pointers, project, handle, host) {
  * @returns {Promise<void>}
  */
 async function atomicWriteText(io, targetPath, content, mode = null) {
+  let writeTarget = targetPath;
+  try {
+    const info = await lstat(targetPath);
+    if (info.isSymbolicLink()) {
+      writeTarget = await realpath(targetPath);
+    }
+  } catch {}
+
   const tmpPath = join(
     tmpdir(),
     `lane-migrate-${process.pid}-${randomBytes(6).toString("hex")}.tmp`,
@@ -1034,9 +1108,140 @@ async function atomicWriteText(io, targetPath, content, mode = null) {
         await chmod(tmpPath, mode & 0o777);
       } catch {}
     }
-    await io.put(tmpPath, targetPath);
+    await io.put(tmpPath, writeTarget);
   } finally {
     await unlink(tmpPath).catch(() => {});
+  }
+}
+
+/**
+ * @param {Context} context
+ */
+function createRexInspectDeps(context) {
+  /** @type {LaneDriver | null} */
+  let cachedRexDriver = null;
+  /** @type {boolean | null} */
+  let cachedRexAvailable = null;
+  /** @type {string | null} */
+  let cachedRexUnavailableReason = null;
+  /** @type {Map<string, { windowId: string, primary: boolean }> | null} */
+  let cachedRexWindows = null;
+
+  return {
+    async getRexDriver() {
+      if (cachedRexAvailable === null) {
+        try {
+          if (cachedRexDriver === null) {
+            cachedRexDriver = await context.driverFor("rex");
+          }
+          cachedRexAvailable = await cachedRexDriver.available(null);
+          if (!cachedRexAvailable) {
+            cachedRexUnavailableReason = "Rex driver unavailable";
+          }
+        } catch (err) {
+          cachedRexAvailable = false;
+          cachedRexUnavailableReason = err instanceof Error ? err.message : String(err);
+        }
+      }
+      return {
+        driver: cachedRexDriver,
+        available: cachedRexAvailable,
+        reason: cachedRexUnavailableReason ?? "Rex driver unavailable",
+      };
+    },
+    async getRexWindows() {
+      if (cachedRexWindows === null) {
+        cachedRexWindows = await loadRexWindowsMap(resolveWorkrexStateDirs(context));
+      }
+      return cachedRexWindows;
+    },
+  };
+}
+
+/**
+ * @param {Context} context
+ * @param {{
+ *   handle: string,
+ *   target: string | null,
+ *   windowToken: string,
+ *   windowPrefix: string,
+ *   existingSession?: string | null,
+ *   existingEpoch?: string | null,
+ * }} input
+ * @param {ReturnType<typeof createRexInspectDeps>} deps
+ * @returns {Promise<
+ *   | { kind: "ok", session: string | null, epoch: string | null }
+ *   | { kind: "refuse-mid-run", status: "working" | "waiting" }
+ *   | { kind: "refuse-unavailable", reason: string }
+ * >}
+ */
+async function inspectWorktreeSession(context, input, deps) {
+  const { driver, available, reason } = await deps.getRexDriver();
+  if (!available || driver === null) {
+    return { kind: "refuse-unavailable", reason };
+  }
+
+  try {
+    /** @type {string | null} */
+    let ref = input.existingSession ?? null;
+    if (ref === null) {
+      if (input.windowToken.length > 0) {
+        const rexWindows = await deps.getRexWindows();
+        const nativeId = rexWindows.get(input.windowToken)?.windowId ?? input.windowToken;
+        ref = await driver.adopt(null, nativeId);
+      } else {
+        /** @type {string[]} */
+        const rawCandidates =
+          input.target !== null
+            ? [
+                input.target,
+                ...(input.windowPrefix && !input.target.startsWith(input.windowPrefix)
+                  ? [sessionName(input.windowPrefix, input.target)]
+                  : []),
+              ]
+            : [sessionName(input.windowPrefix, input.handle), input.handle];
+        const candidates = [...new Set(rawCandidates.filter((name) => name.length > 0))];
+        for (const name of candidates) {
+          const found = await driver.find(null, name);
+          if (found !== null) {
+            ref = found;
+            break;
+          }
+        }
+      }
+    }
+
+    if (ref === null) {
+      return { kind: "ok", session: null, epoch: null };
+    }
+
+    const obs = await driver.status(ref);
+    if (obs !== null) {
+      const st = laneStatus(obs, null, context.now());
+      if (st === "working" || st === "waiting") {
+        return { kind: "refuse-mid-run", status: st };
+      }
+      const epoch =
+        input.existingSession && input.existingEpoch !== undefined
+          ? input.existingEpoch
+          : await driver.epoch(null);
+      return { kind: "ok", session: ref, epoch };
+    }
+
+    const isAlive = await driver.alive(ref);
+    if (isAlive) {
+      const epoch =
+        input.existingSession && input.existingEpoch !== undefined
+          ? input.existingEpoch
+          : await driver.epoch(null);
+      return { kind: "ok", session: ref, epoch };
+    }
+    return { kind: "ok", session: null, epoch: null };
+  } catch (err) {
+    return {
+      kind: "refuse-unavailable",
+      reason: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -1068,11 +1273,16 @@ async function buildMigrationPlan(context) {
   /** @type {string[]} */
   let workrexRemoteNames = [];
   /** @type {string[]} */
-  const userWorktreeDirs = [];
+  const workrexUserDirs = [];
+  /** @type {string[]} */
+  const laneUserDirs = [];
+  /** @type {Record<string, unknown>} */
+  let effectiveUserConfig = {};
 
   if (existingLaneUser !== null) {
     const existingObj = parseYamlMapping(existingLaneUser.text, existingLaneUser.path) ?? {};
-    collectWorktreeDir(existingObj, userWorktreeDirs);
+    collectWorktreeDir(existingObj, laneUserDirs);
+    effectiveUserConfig = existingObj;
     if (isPlainObject(existingObj.hosts)) {
       for (const name of Object.keys(existingObj.hosts)) {
         laneHostNames.add(name);
@@ -1082,7 +1292,7 @@ async function buildMigrationPlan(context) {
     if (workrexUser !== null) {
       const converted = convertWorkrexConfig(workrexUser.text, workrexUser.path);
       workrexRemoteNames = converted.remoteNames;
-      collectWorktreeDir(converted.converted, userWorktreeDirs);
+      collectWorktreeDir(converted.converted, workrexUserDirs);
 
       /** @type {Record<string, unknown>} */
       const merged = {};
@@ -1092,11 +1302,13 @@ async function buildMigrationPlan(context) {
       /** @type {string[]} */
       const addedKeys = [];
       for (const [key, value] of Object.entries(converted.converted)) {
-        if (!Object.hasOwn(existingObj, key)) {
-          defineOwn(merged, key, value);
-          addedKeys.push(key);
-        }
+        if (Object.hasOwn(existingObj, key)) continue;
+        if (key === "panes" && Object.hasOwn(existingObj, "windows")) continue;
+        if (key === "windows" && Object.hasOwn(existingObj, "panes")) continue;
+        defineOwn(merged, key, value);
+        addedKeys.push(key);
       }
+      effectiveUserConfig = merged;
 
       if (isPlainObject(merged.hosts)) {
         for (const name of Object.keys(merged.hosts)) {
@@ -1109,10 +1321,14 @@ async function buildMigrationPlan(context) {
           readFileMode(existingLaneUser.path),
           readFileMode(workrexUser.path),
         ]);
-        const mode =
-          existingMode !== null && sourceMode !== null
-            ? existingMode & sourceMode
-            : (existingMode ?? sourceMode);
+        /** @type {number | null} */
+        let mode = null;
+        if (existingMode !== null && sourceMode !== null) {
+          mode = ((existingMode & 0o700) | 0o600) | (existingMode & sourceMode & 0o077);
+        } else if (existingMode !== null || sourceMode !== null) {
+          const knownMode = /** @type {number} */ (existingMode ?? sourceMode);
+          mode = ((knownMode & 0o700) | 0o600) | (knownMode & 0o077);
+        }
         userConfig = {
           kind: "merge",
           sourcePath: workrexUser.path,
@@ -1141,13 +1357,15 @@ async function buildMigrationPlan(context) {
   } else if (workrexUser !== null) {
     const converted = convertWorkrexConfig(workrexUser.text, workrexUser.path);
     workrexRemoteNames = converted.remoteNames;
-    collectWorktreeDir(converted.converted, userWorktreeDirs);
+    collectWorktreeDir(converted.converted, workrexUserDirs);
+    effectiveUserConfig = converted.converted;
     if (isPlainObject(converted.converted.hosts)) {
       for (const name of Object.keys(converted.converted.hosts)) {
         laneHostNames.add(name);
       }
     }
-    const mode = await readFileMode(workrexUser.path);
+    const sourceMode = await readFileMode(workrexUser.path);
+    const mode = sourceMode !== null ? (sourceMode & 0o077) | 0o600 : null;
     userConfig = {
       kind: "create",
       sourcePath: workrexUser.path,
@@ -1211,72 +1429,103 @@ async function buildMigrationPlan(context) {
     seenWalkRoots.add(canon);
     walkRoots.push(dir);
   };
-  if (!isBare) {
+  if (!isBare && canonOrSelf(mainRoot) !== canonOrSelf(commonDir)) {
     addWalkRoot(mainRoot);
   }
   addWalkRoot(activeRoot);
 
   /** @type {string[]} */
-  const projectWorktreeDirs = [];
+  const workrexProjectDirs = [];
+  /** @type {string[]} */
+  const laneProjectDirs = [];
+  /** @type {Record<string, unknown> | null} */
+  let rootProjectConfig = null;
+  const skipCommonCanonDirs = new Set([canonOrSelf(commonDir)]);
 
   for (const walkRoot of walkRoots) {
-    await walkDirsSorted(walkRoot, async (dir, entries) => {
-      /** @type {Set<string>} */
-      const fileNames = new Set();
-      for (const entry of entries) {
-        if (await isRegularFileEntry(dir, entry)) {
-          fileNames.add(entry.name);
-        }
-      }
-      const sourceName = WORKREX_PROJECT_CONFIG_NAMES.find((name) => fileNames.has(name));
-      if (!sourceName) {
-        if (dir === walkRoot) {
-          const existingOnly = await findFirstReadable(context.local, dir, LANE_PROJECT_CONFIG_NAMES);
-          if (existingOnly !== null) {
-            try {
-              collectWorktreeDir(parseYamlMapping(existingOnly.text, existingOnly.path), projectWorktreeDirs);
-            } catch {}
+    await walkDirsSorted(
+      walkRoot,
+      async (dir, entries) => {
+        /** @type {Set<string>} */
+        const fileNames = new Set();
+        for (const entry of entries) {
+          if (await isRegularFileEntry(dir, entry)) {
+            fileNames.add(entry.name);
           }
         }
-        return;
-      }
+        const sourceName = WORKREX_PROJECT_CONFIG_NAMES.find((name) => fileNames.has(name));
+        if (!sourceName) {
+          if (dir === walkRoot) {
+            const existingOnly = await findFirstReadable(
+              context.local,
+              dir,
+              LANE_PROJECT_CONFIG_NAMES,
+            );
+            if (existingOnly !== null) {
+              try {
+                const parsedOnly = parseYamlMapping(existingOnly.text, existingOnly.path);
+                collectWorktreeDir(parsedOnly, laneProjectDirs);
+                if (rootProjectConfig === null && parsedOnly !== null) {
+                  rootProjectConfig = parsedOnly;
+                }
+              } catch {}
+            }
+          }
+          return;
+        }
 
-      const sourcePath = join(dir, sourceName);
-      const existingLane = await findFirstReadable(context.local, dir, LANE_PROJECT_CONFIG_NAMES);
-      if (existingLane !== null) {
-        try {
-          collectWorktreeDir(parseYamlMapping(existingLane.text, existingLane.path), projectWorktreeDirs);
-        } catch {}
-        try {
-          const peekSource = await context.local.read(sourcePath);
-          if (peekSource !== null) {
-            collectWorktreeDir(parseYamlMapping(peekSource, sourcePath), projectWorktreeDirs);
+        const sourcePath = join(dir, sourceName);
+        const existingLane = await findFirstReadable(context.local, dir, LANE_PROJECT_CONFIG_NAMES);
+        if (existingLane !== null) {
+          /** @type {Record<string, unknown> | null} */
+          let existingProjObj = null;
+          /** @type {Record<string, unknown> | null} */
+          let workrexProjObj = null;
+          try {
+            existingProjObj = parseYamlMapping(existingLane.text, existingLane.path);
+            collectWorktreeDir(existingProjObj, laneProjectDirs);
+          } catch {}
+          try {
+            const peekSource = await context.local.read(sourcePath);
+            if (peekSource !== null) {
+              workrexProjObj = parseYamlMapping(peekSource, sourcePath);
+              collectWorktreeDir(workrexProjObj, workrexProjectDirs);
+            }
+          } catch {}
+          if (dir === walkRoot && rootProjectConfig === null) {
+            if (existingProjObj !== null || workrexProjObj !== null) {
+              rootProjectConfig = { ...(workrexProjObj ?? {}), ...(existingProjObj ?? {}) };
+            }
           }
-        } catch {}
+          projectConfigs.push({
+            kind: "already-exists",
+            sourcePath,
+            existingPath: existingLane.path,
+          });
+          return;
+        }
+
+        const sourceText = await context.local.read(sourcePath);
+        if (sourceText === null) return;
+        const targetName = sourceName === ".workrex.yaml" ? ".lane.yaml" : ".lane.yml";
+        const converted = convertWorkrexConfig(sourceText, sourcePath);
+        collectWorktreeDir(converted.converted, workrexProjectDirs);
+        if (dir === walkRoot && rootProjectConfig === null) {
+          rootProjectConfig = converted.converted;
+        }
         projectConfigs.push({
-          kind: "already-exists",
+          kind: "create",
           sourcePath,
-          existingPath: existingLane.path,
+          targetPath: join(dir, targetName),
+          yamlText: converted.yamlText,
+          droppedKeys: converted.droppedKeys,
+          replacedKeys: converted.replacedKeys,
+          renamedVars: converted.renamedVars,
+          mode: null,
         });
-        return;
-      }
-
-      const sourceText = await context.local.read(sourcePath);
-      if (sourceText === null) return;
-      const targetName = sourceName === ".workrex.yaml" ? ".lane.yaml" : ".lane.yml";
-      const converted = convertWorkrexConfig(sourceText, sourcePath);
-      collectWorktreeDir(converted.converted, projectWorktreeDirs);
-      projectConfigs.push({
-        kind: "create",
-        sourcePath,
-        targetPath: join(dir, targetName),
-        yamlText: converted.yamlText,
-        droppedKeys: converted.droppedKeys,
-        replacedKeys: converted.replacedKeys,
-        renamedVars: converted.renamedVars,
-        mode: null,
-      });
-    });
+      },
+      { skipCanonDirs: skipCommonCanonDirs },
+    );
   }
 
   const { worktrees: workrexMeta, branchBases } = await readWorkrexGitMetadata(
@@ -1286,19 +1535,42 @@ async function buildMigrationPlan(context) {
   const pointers = await listPointers(context);
 
   const projectNameForWorktrees = projectDirName(isBare ? commonDir : mainRoot, isBare);
-  const mainRootForWorktrees = isBare ? commonDir : mainRoot;
+  const normCommonDir = normalizeGitPath(commonDir);
+  const commonBase = basename(normCommonDir);
+  const rawBareNameIfDotGit =
+    isBare && commonBase.endsWith(".git") && commonBase.length > 4 ? commonBase : null;
+
+  /** @type {string[]} */
+  const anchors = isBare
+    ? dedupePaths([commonBase.startsWith(".") ? dirname(normCommonDir) : commonDir, commonDir])
+    : [mainRoot];
+
+  /** @type {string[]} */
+  const defaultProjectNames = isBare
+    ? [...new Set([rawBareNameIfDotGit, projectNameForWorktrees].filter(/** @type {(v: string | null) => v is string} */ ((v) => Boolean(v))))]
+    : [projectNameForWorktrees];
+
+  /** @type {string[]} */
+  const templateProjectNames = isBare
+    ? [...new Set([projectNameForWorktrees, rawBareNameIfDotGit].filter(/** @type {(v: string | null) => v is string} */ ((v) => Boolean(v))))]
+    : [projectNameForWorktrees];
 
   /** @type {Array<string | null>} */
   const worktreeDirTemplates = [];
-  /** @type {Set<string>} */
+  /** @type {Set<string | null>} */
   const seenTemplates = new Set();
-  for (const tpl of [...projectWorktreeDirs, ...userWorktreeDirs]) {
+  for (const tpl of [
+    ...workrexProjectDirs,
+    ...workrexUserDirs,
+    null,
+    ...laneProjectDirs,
+    ...laneUserDirs,
+  ]) {
     if (!seenTemplates.has(tpl)) {
       seenTemplates.add(tpl);
       worktreeDirTemplates.push(tpl);
     }
   }
-  worktreeDirTemplates.push(null);
 
   /** @type {Map<string, import("../git.mjs").WorktreeEntry>} */
   const linkedByCanonPath = new Map();
@@ -1309,38 +1581,77 @@ async function buildMigrationPlan(context) {
 
   /** @type {Map<string, { handle: string, meta: Record<string, string> }>} */
   const matchedByCanonPath = new Map();
+  /** @type {Set<string>} */
+  const claimedHandles = new Set();
+
   for (const [handle, meta] of workrexMeta.entries()) {
+    let matched = false;
     for (const tpl of worktreeDirTemplates) {
-      let expected;
-      try {
-        expected = worktreePath(mainRootForWorktrees, handle, {
-          worktreeDir: tpl,
-          home: context.home,
-          projectName: projectNameForWorktrees,
-        });
-      } catch {
-        continue;
+      const projNames = tpl === null ? defaultProjectNames : templateProjectNames;
+      for (const anchor of anchors) {
+        for (const projName of projNames) {
+          let expected;
+          try {
+            expected = worktreePath(anchor, handle, {
+              worktreeDir: tpl,
+              home: context.home,
+              projectName: projName,
+            });
+          } catch {
+            continue;
+          }
+          const canonExpected = canonOrSelf(expected);
+          if (linkedByCanonPath.has(canonExpected) && !matchedByCanonPath.has(canonExpected)) {
+            matchedByCanonPath.set(canonExpected, { handle, meta });
+            claimedHandles.add(handle);
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
       }
-      const canonExpected = canonOrSelf(expected);
-      if (linkedByCanonPath.has(canonExpected) && !matchedByCanonPath.has(canonExpected)) {
-        matchedByCanonPath.set(canonExpected, { handle, meta });
-        break;
-      }
+      if (matched) break;
     }
   }
+
+  for (const [handle, meta] of workrexMeta.entries()) {
+    if (claimedHandles.has(handle)) continue;
+    /** @type {string[]} */
+    const candidates = [];
+    for (const [canonPath, wt] of linkedByCanonPath.entries()) {
+      if (matchedByCanonPath.has(canonPath)) continue;
+      if (basename(normalizeGitPath(wt.path)) !== handle) continue;
+      if (!wt.branch || !branchBases.has(wt.branch)) continue;
+      candidates.push(canonPath);
+    }
+    if (candidates.length === 1) {
+      matchedByCanonPath.set(candidates[0], { handle, meta });
+      claimedHandles.add(handle);
+    }
+  }
+
+  const projectWindowPrefix =
+    typeof rootProjectConfig?.window_prefix === "string"
+      ? rootProjectConfig.window_prefix
+      : undefined;
+  const userWindowPrefix =
+    typeof effectiveUserConfig.window_prefix === "string"
+      ? effectiveUserConfig.window_prefix
+      : undefined;
+  const projectNerdfont =
+    typeof rootProjectConfig?.nerdfont === "boolean" ? rootProjectConfig.nerdfont : undefined;
+  const userNerdfont =
+    typeof effectiveUserConfig.nerdfont === "boolean" ? effectiveUserConfig.nerdfont : undefined;
+  const effectiveNerdfont = projectNerdfont ?? userNerdfont ?? false;
+  const rawWindowPrefix =
+    projectWindowPrefix ?? userWindowPrefix ?? (effectiveNerdfont ? "\u{f418} " : "wr-");
+  const windowPrefix = rawWindowPrefix.replaceAll("{project}", projectNameForWorktrees);
 
   /** @type {string | null} */
   let cachedProject = null;
   /** @type {string | undefined} */
   let cachedDefaultBranch;
-  /** @type {LaneDriver | null} */
-  let cachedRexDriver = null;
-  /** @type {boolean | null} */
-  let cachedRexAvailable = null;
-  /** @type {string | null} */
-  let cachedRexUnavailableReason = null;
-  /** @type {Map<string, { windowId: string, primary: boolean }> | null} */
-  let cachedRexWindows = null;
+  const rexDeps = createRexInspectDeps(context);
 
   const getProject = async () => {
     if (cachedProject === null) {
@@ -1360,35 +1671,6 @@ async function buildMigrationPlan(context) {
     return cachedDefaultBranch;
   };
 
-  const getRexDriver = async () => {
-    if (cachedRexAvailable === null) {
-      try {
-        if (cachedRexDriver === null) {
-          cachedRexDriver = await context.driverFor("rex");
-        }
-        cachedRexAvailable = await cachedRexDriver.available(null);
-        if (!cachedRexAvailable) {
-          cachedRexUnavailableReason = "Rex driver unavailable";
-        }
-      } catch (err) {
-        cachedRexAvailable = false;
-        cachedRexUnavailableReason = err instanceof Error ? err.message : String(err);
-      }
-    }
-    return {
-      driver: cachedRexDriver,
-      available: cachedRexAvailable,
-      reason: cachedRexUnavailableReason ?? "Rex driver unavailable",
-    };
-  };
-
-  const getRexWindows = async () => {
-    if (cachedRexWindows === null) {
-      cachedRexWindows = await loadRexWindowsMap(resolveWorkrexStateDirs(context));
-    }
-    return cachedRexWindows;
-  };
-
   for (const wt of wtEntries) {
     if (wt.isMain || wt.bare || wt.prunable) continue;
 
@@ -1402,11 +1684,37 @@ async function buildMigrationPlan(context) {
     const existingLane = await readLane(context.local, wt.path);
     if (existingLane !== null) {
       if (existingLane.host !== "local") continue;
-      if (hasLivePointer(pointers, existingLane.project, existingLane.handle, existingLane.host)) {
+      const ptrState = inspectLivePointers(
+        pointers,
+        existingLane.project,
+        existingLane.handle,
+        existingLane.host,
+        canonWtPath,
+      );
+      if (ptrState.conflict !== null) {
+        worktrees.push({
+          kind: "conflict-pointer",
+          handle: existingLane.handle,
+          worktree: normPath,
+          existingWorktree: normalizeGitPath(ptrState.conflict.worktree),
+        });
+      } else if (ptrState.same) {
         worktrees.push({ kind: "already-migrated", handle, worktree: normPath });
       } else {
         worktrees.push({ kind: "pointer-only", lane: existingLane });
       }
+      continue;
+    }
+
+    const project = await getProject();
+    const ptrState = inspectLivePointers(pointers, project, handle, "local", canonWtPath);
+    if (ptrState.conflict !== null) {
+      worktrees.push({
+        kind: "conflict-pointer",
+        handle,
+        worktree: normPath,
+        existingWorktree: normalizeGitPath(ptrState.conflict.worktree),
+      });
       continue;
     }
 
@@ -1420,7 +1728,6 @@ async function buildMigrationPlan(context) {
     const parentSession = (meta["window-session"] || "").trim() || null;
     const base = (wt.branch && branchBases.get(wt.branch)) || (await getDefaultBranch());
     const agent = (meta.agent || "").trim() || null;
-
     const windowToken = (meta["window-token"] ?? "").trim();
 
     /** @type {string | null} */
@@ -1428,73 +1735,45 @@ async function buildMigrationPlan(context) {
     /** @type {string | null} */
     let epoch = null;
 
-    if (!headless && (windowToken.length > 0 || target !== null)) {
-      const { driver, available, reason } = await getRexDriver();
-      if (!available || driver === null) {
-        /** @type {Extract<WorktreeAction, { kind: "refuse-unavailable" }>} */
+    if (!headless) {
+      const inspected = await inspectWorktreeSession(
+        context,
+        {
+          handle,
+          target,
+          windowToken,
+          windowPrefix,
+        },
+        rexDeps,
+      );
+      if (inspected.kind === "refuse-mid-run") {
+        /** @type {Extract<WorktreeAction, { kind: "refuse-mid-run" }>} */
         const refusedEntry = {
-          kind: "refuse-unavailable",
+          kind: "refuse-mid-run",
           handle,
           worktree: normPath,
-          reason,
+          status: inspected.status,
         };
         worktrees.push(refusedEntry);
         refused.push(refusedEntry);
         continue;
       }
-
-      try {
-        /** @type {string | null} */
-        let ref = null;
-        if (windowToken.length > 0) {
-          const rexWindows = await getRexWindows();
-          const nativeId = rexWindows.get(windowToken)?.windowId ?? windowToken;
-          ref = await driver.adopt(null, nativeId);
-        } else if (target !== null) {
-          ref = await driver.find(null, target);
-        }
-
-        if (ref !== null) {
-          const obs = await driver.status(ref);
-          if (obs !== null) {
-            const st = laneStatus(obs, null, context.now());
-            if (st === "working" || st === "waiting") {
-              /** @type {Extract<WorktreeAction, { kind: "refuse-mid-run" }>} */
-              const refusedEntry = {
-                kind: "refuse-mid-run",
-                handle,
-                worktree: normPath,
-                status: st,
-              };
-              worktrees.push(refusedEntry);
-              refused.push(refusedEntry);
-              continue;
-            }
-            session = ref;
-            epoch = await driver.epoch(null);
-          } else {
-            const isAlive = await driver.alive(ref);
-            if (isAlive) {
-              session = ref;
-              epoch = await driver.epoch(null);
-            }
-          }
-        }
-      } catch (err) {
+      if (inspected.kind === "refuse-unavailable") {
         /** @type {Extract<WorktreeAction, { kind: "refuse-unavailable" }>} */
         const refusedEntry = {
           kind: "refuse-unavailable",
           handle,
           worktree: normPath,
-          reason: err instanceof Error ? err.message : String(err),
+          reason: inspected.reason,
         };
         worktrees.push(refusedEntry);
         refused.push(refusedEntry);
         continue;
       }
+      session = inspected.session;
+      epoch = inspected.epoch;
     }
 
-    const project = await getProject();
     /** @type {Lane} */
     const lane = {
       handle,
@@ -1516,7 +1795,7 @@ async function buildMigrationPlan(context) {
       homecoming: null,
       createdAt: context.now().toISOString(),
     };
-    worktrees.push({ kind: "adopt", lane });
+    worktrees.push({ kind: "adopt", lane, lookup: { windowToken, windowPrefix } });
   }
 
   return {
@@ -1557,51 +1836,50 @@ async function applyMigrationPlan(context, plan) {
 
   const needsLaneWrite = plan.worktrees.some((wt) => wt.kind === "adopt");
   const localIo = needsLaneWrite ? await context.ioFor("local", "rex") : null;
-  /** @type {LaneDriver | null} */
-  let rexDriver = null;
+  const rexDeps = createRexInspectDeps(context);
 
   for (let i = 0; i < plan.worktrees.length; i++) {
     const wt = plan.worktrees[i];
     if (wt.kind === "adopt") {
-      if (wt.lane.session !== null) {
-        try {
-          if (rexDriver === null) {
-            rexDriver = await context.driverFor("rex");
-          }
-          const obs = await rexDriver.status(wt.lane.session);
-          if (obs !== null) {
-            const st = laneStatus(obs, null, context.now());
-            if (st === "working" || st === "waiting") {
-              /** @type {Extract<WorktreeAction, { kind: "refuse-mid-run" }>} */
-              const refusedEntry = {
-                kind: "refuse-mid-run",
-                handle: wt.lane.handle,
-                worktree: wt.lane.worktree,
-                status: st,
-              };
-              plan.worktrees[i] = refusedEntry;
-              plan.refused.push(refusedEntry);
-              continue;
-            }
-          } else {
-            const isAlive = await rexDriver.alive(wt.lane.session);
-            if (!isAlive) {
-              wt.lane.session = null;
-              wt.lane.epoch = null;
-            }
-          }
-        } catch (err) {
-          /** @type {Extract<WorktreeAction, { kind: "refuse-unavailable" }>} */
+      if (!wt.lane.headless) {
+        const inspected = await inspectWorktreeSession(
+          context,
+          {
+            handle: wt.lane.handle,
+            target: wt.lane.target,
+            windowToken: wt.lookup.windowToken,
+            windowPrefix: wt.lookup.windowPrefix,
+            existingSession: wt.lane.session,
+            existingEpoch: wt.lane.epoch,
+          },
+          rexDeps,
+        );
+        if (inspected.kind === "refuse-mid-run") {
+          /** @type {Extract<WorktreeAction, { kind: "refuse-mid-run" }>} */
           const refusedEntry = {
-            kind: "refuse-unavailable",
+            kind: "refuse-mid-run",
             handle: wt.lane.handle,
             worktree: wt.lane.worktree,
-            reason: err instanceof Error ? err.message : String(err),
+            status: inspected.status,
           };
           plan.worktrees[i] = refusedEntry;
           plan.refused.push(refusedEntry);
           continue;
         }
+        if (inspected.kind === "refuse-unavailable") {
+          /** @type {Extract<WorktreeAction, { kind: "refuse-unavailable" }>} */
+          const refusedEntry = {
+            kind: "refuse-unavailable",
+            handle: wt.lane.handle,
+            worktree: wt.lane.worktree,
+            reason: inspected.reason,
+          };
+          plan.worktrees[i] = refusedEntry;
+          plan.refused.push(refusedEntry);
+          continue;
+        }
+        wt.lane.session = inspected.session;
+        wt.lane.epoch = inspected.epoch;
       }
       await writeLane(/** @type {Io} */ (localIo), wt.lane);
       await writePointer(context, wt.lane);
@@ -1632,13 +1910,14 @@ function scanTextForWorkrex(filePath, text, record) {
 
 /**
  * @param {string} rootDir
- * @param {{ allFilesAsLegacy?: boolean, skipStandardDirs?: boolean, skipCanonFiles?: Set<string> }} opts
+ * @param {{ allFilesAsLegacy?: boolean, skipStandardDirs?: boolean, skipCanonFiles?: Set<string>, skipCanonDirs?: Set<string> }} opts
  * @param {(finding: ResidualFinding) => void} record
  */
 async function scanTreeForWorkrex(rootDir, opts, record) {
   const allFilesAsLegacy = opts.allFilesAsLegacy ?? false;
   const skipStandardDirs = opts.skipStandardDirs ?? true;
   const skipCanonFiles = opts.skipCanonFiles ?? null;
+  const skipCanonDirs = opts.skipCanonDirs ?? null;
   /** @type {Set<string>} */
   const legacyDirPaths = new Set();
 
@@ -1650,6 +1929,7 @@ async function scanTreeForWorkrex(rootDir, opts, record) {
         const fullPath = join(dir, entry.name);
         if (!entry.isSymbolicLink() && entry.isDirectory()) {
           if (skipStandardDirs && SKIP_WALK_DIRS.has(entry.name)) continue;
+          if (skipCanonDirs && skipCanonDirs.has(canonOrSelf(fullPath))) continue;
           if (parentIsLegacy || WORKREX_TEXT_RE.test(entry.name)) {
             legacyDirPaths.add(fullPath);
           }
@@ -1673,7 +1953,7 @@ async function scanTreeForWorkrex(rootDir, opts, record) {
         scanTextForWorkrex(fullPath, buf.toString("utf8"), record);
       }
     },
-    { skipStandardDirs },
+    { skipStandardDirs, skipCanonDirs: skipCanonDirs ?? undefined },
   );
 }
 
@@ -1723,8 +2003,10 @@ async function findResidualWorkrexReferences(context, plan, dryRun) {
   }
 
   if (plan.inRepo) {
+    const skipCanonDirs =
+      plan.commonDir !== null ? new Set([canonOrSelf(plan.commonDir)]) : undefined;
     for (const walkRoot of plan.walkRoots) {
-      await scanTreeForWorkrex(walkRoot, { skipStandardDirs: true }, record);
+      await scanTreeForWorkrex(walkRoot, { skipStandardDirs: true, skipCanonDirs }, record);
     }
     if (dryRun) {
       for (const cfg of plan.projectConfigs) {
@@ -1852,6 +2134,10 @@ function formatReport(plan, residuals, dryRun) {
           lines.push(`Worktree ${wt.lane.handle}: ${verb} (${wt.lane.worktree})`);
         } else if (wt.kind === "already-migrated") {
           lines.push(`Worktree ${wt.handle}: already migrated (${wt.worktree})`);
+        } else if (wt.kind === "conflict-pointer") {
+          lines.push(
+            `Worktree ${wt.handle}: skipped (pointer conflict: handle already points to ${wt.existingWorktree})`,
+          );
         } else if (wt.kind === "refuse-mid-run") {
           lines.push(`Worktree ${wt.handle}: refused (${wt.status}; mid-run at ${wt.worktree})`);
         } else {

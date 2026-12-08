@@ -28,7 +28,25 @@ function isInsideOrEqual(child, parent) {
   return child === parent || child.startsWith(`${parent}/`);
 }
 
+function isAllowedPath(candidateCanon, ctx) {
+  if (!candidateCanon) return false;
+  if (candidateCanon === ctx.repoCanon) return true;
+  if (isInsideOrEqual(candidateCanon, ctx.worktreeCanon)) return true;
+  if (ctx.slotCanon && isInsideOrEqual(candidateCanon, ctx.slotCanon)) return true;
+  return false;
+}
+
 function isMainEntry(entry, repoCanon, repoName) {
+  if (typeof entry.worktree === "string" && entry.worktree.length > 0) {
+    if (canonPosix(entry.worktree) !== repoCanon) return false;
+  }
+  if (typeof entry.path === "string" && isAbsolute(entry.path)) {
+    if (canonPosix(entry.path) !== repoCanon) return false;
+  }
+  if (typeof entry.project_path === "string" && isAbsolute(entry.project_path)) {
+    if (canonPosix(entry.project_path) !== repoCanon) return false;
+  }
+
   if (entry.is_main === true || entry.isMain === true) return true;
   if (entry.branch === "main" && !entry.handle) return true;
   if (entry.handle === "main") return true;
@@ -49,16 +67,46 @@ function inspectJsonForLeakage(value, ctx, rawJson) {
     return;
   }
 
-  const { prefix, repoCanon, worktreeCanon, repoName } = ctx;
+  const { prefix, repoCanon, repoName } = ctx;
   const looksLikeLaneRecord =
     "handle" in value ||
     "worktree" in value ||
     "branch" in value ||
     "status" in value ||
     "agent" in value ||
+    "is_main" in value ||
+    "isMain" in value ||
+    ("project_path" in value && typeof value.project_path === "string" && isAbsolute(value.project_path)) ||
     ("path" in value && typeof value.path === "string" && isAbsolute(value.path));
 
   if (looksLikeLaneRecord && !isMainEntry(value, repoCanon, repoName)) {
+    if (typeof value.worktree === "string" && value.worktree.length > 0) {
+      const wtCanon = canonPosix(value.worktree);
+      if (!isAllowedPath(wtCanon, ctx)) {
+        throw new ParityLeakError(
+          `parity leakage detected: foreign worktree path "${value.worktree}" outside run worktree dir`,
+          rawJson,
+        );
+      }
+    }
+    if (typeof value.path === "string" && isAbsolute(value.path)) {
+      const pCanon = canonPosix(value.path);
+      if (!isAllowedPath(pCanon, ctx)) {
+        throw new ParityLeakError(
+          `parity leakage detected: foreign path "${value.path}" outside run directories`,
+          rawJson,
+        );
+      }
+    }
+    if (typeof value.project_path === "string" && isAbsolute(value.project_path)) {
+      const pCanon = canonPosix(value.project_path);
+      if (!isAllowedPath(pCanon, ctx)) {
+        throw new ParityLeakError(
+          `parity leakage detected: foreign project_path "${value.project_path}" outside run directories`,
+          rawJson,
+        );
+      }
+    }
     if (typeof value.handle === "string" && value.handle.length > 0 && !value.handle.startsWith(prefix)) {
       throw new ParityLeakError(
         `parity leakage detected: foreign handle "${value.handle}" does not start with "${prefix}"`,
@@ -88,24 +136,6 @@ function inspectJsonForLeakage(value, ctx, rawJson) {
         rawJson,
       );
     }
-    if (typeof value.worktree === "string" && value.worktree.length > 0) {
-      const wtCanon = canonPosix(value.worktree);
-      if (wtCanon !== repoCanon && !isInsideOrEqual(wtCanon, worktreeCanon)) {
-        throw new ParityLeakError(
-          `parity leakage detected: foreign worktree path "${value.worktree}" outside run worktree dir`,
-          rawJson,
-        );
-      }
-    }
-    if (typeof value.path === "string" && isAbsolute(value.path)) {
-      const pCanon = canonPosix(value.path);
-      if (pCanon !== repoCanon && !isInsideOrEqual(pCanon, worktreeCanon)) {
-        throw new ParityLeakError(
-          `parity leakage detected: foreign path "${value.path}" outside run directories`,
-          rawJson,
-        );
-      }
-    }
   }
 
   for (const child of Object.values(value)) {
@@ -115,10 +145,39 @@ function inspectJsonForLeakage(value, ctx, rawJson) {
   }
 }
 
-export function detectLeakage(rawFacts, { prefix, repoDir, worktreeDir }) {
+function inspectStdoutForLeakage(stdout, ctx) {
+  if (typeof stdout !== "string" || stdout.trim().length === 0) return;
+  const lines = stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length === 0) return;
+
+  const isListTable = lines.some((l) => /\b(BRANCH|HANDLE|PROJECT)\b.*\bPATH\b/i.test(l));
+  const checkAllPaths = isListTable || ctx.command === "list" || ctx.command === "ls" || ctx.command === "status";
+  if (!checkAllPaths) return;
+
+  for (const line of lines) {
+    const posixMatches = line.matchAll(/(?:^|[\s"'=:(])(\/[^\s"'`):,;]+)/g);
+    for (const match of posixMatches) {
+      const candidate = match[1];
+      const idx = match.index ?? 0;
+      const before = line.slice(Math.max(0, idx - 3), idx + 1);
+      if (before.includes("://") || candidate === "/dev/null") continue;
+      const pCanon = canonPosix(candidate);
+      if (!isAllowedPath(pCanon, ctx)) {
+        throw new ParityLeakError(
+          `parity leakage detected: foreign path "${candidate}" in stdout`,
+          stdout,
+        );
+      }
+    }
+  }
+}
+
+export function detectLeakage(rawFacts, { prefix, repoDir, worktreeDir, slotRoot, command }) {
   const repoCanon = canonPosix(repoDir);
   const worktreeCanon = canonPosix(worktreeDir);
+  const slotCanon = slotRoot ? canonPosix(slotRoot) : "";
   const repoName = repoCanon ? basename(repoCanon) : "";
+  const ctx = { prefix, repoCanon, worktreeCanon, slotCanon, repoName, command };
 
   if (Array.isArray(rawFacts?.worktrees)) {
     for (const wt of rawFacts.worktrees) {
@@ -126,7 +185,7 @@ export function detectLeakage(rawFacts, { prefix, repoDir, worktreeDir }) {
       const wtCanon = canonPosix(wtPath);
       if (wtCanon === repoCanon) continue;
 
-      if (!isInsideOrEqual(wtCanon, worktreeCanon)) {
+      if (!isAllowedPath(wtCanon, ctx)) {
         throw new ParityLeakError(
           `parity leakage detected: foreign worktree "${wtPath}" is outside run worktree dir`,
           rawFacts.worktrees,
@@ -156,8 +215,9 @@ export function detectLeakage(rawFacts, { prefix, repoDir, worktreeDir }) {
 
   if (Array.isArray(rawFacts?.branches)) {
     for (const rawBranch of rawFacts.branches) {
-      if (typeof rawBranch !== "string" || rawBranch.length === 0) continue;
-      const branch = rawBranch.replace(/^refs\/heads\//, "");
+      const branchName = typeof rawBranch === "string" ? rawBranch : rawBranch?.name;
+      if (typeof branchName !== "string" || branchName.length === 0) continue;
+      const branch = branchName.replace(/^refs\/heads\//, "");
       if (branch === "main") continue;
       if (!branch.startsWith(prefix)) {
         throw new ParityLeakError(
@@ -169,11 +229,9 @@ export function detectLeakage(rawFacts, { prefix, repoDir, worktreeDir }) {
   }
 
   if (rawFacts?.json !== undefined && rawFacts.json !== null) {
-    inspectJsonForLeakage(
-      rawFacts.json,
-      { prefix, repoCanon, worktreeCanon, repoName },
-      rawFacts.json,
-    );
+    inspectJsonForLeakage(rawFacts.json, ctx, rawFacts.json);
+  } else if (typeof rawFacts?.stdout === "string") {
+    inspectStdoutForLeakage(rawFacts.stdout, ctx);
   }
 
   if (Array.isArray(rawFacts?.session)) {
@@ -264,6 +322,9 @@ export function formatCaseLine(result) {
     case "skip":
       return result.reason ? `skip ${result.name} (${result.reason})` : `skip ${result.name}`;
     case "workrex":
+      if (result.setupFailed) {
+        return `workrex ${result.name} (setup exit ${result.facts?.setup?.exit ?? "?"})`;
+      }
       return `workrex ${result.name} (exit ${result.facts?.exit ?? "?"})`;
     default:
       return `${result.status} ${result.name}`;

@@ -48,6 +48,7 @@ function buildPathReplacements(ctx) {
   const specs = [
     [ctx.worktreeDir, "<WORKTREES>"],
     [ctx.repoDir, "<REPO>"],
+    [ctx.slotRoot, "<SLOT>"],
     [ctx.runRoot, "<RUN_DIR>"],
     [ctx.home, "<HOME>"],
   ];
@@ -72,7 +73,7 @@ export function normalizeString(text, ctx = {}) {
     }
   }
 
-  out = out.replace(/<(WORKTREES|REPO|RUN_DIR|HOME)>((?:\\[^\s"'`<>|]+)+)/g, (_, root, rest) => {
+  out = out.replace(/<(WORKTREES|REPO|SLOT|RUN_DIR|HOME)>((?:\\[^\s"'`<>|]+)+)/g, (_, root, rest) => {
     return `<${root}>${rest.replace(/\\/g, "/")}`;
   });
 
@@ -81,7 +82,9 @@ export function normalizeString(text, ctx = {}) {
   }
 
   out = out.replace(REX_ID_RE, (_, kind) => REX_TOKEN_MAP[kind]);
-  out = out.replace(BARE_UUID_RE, "<UUID>");
+  if (ctx.normalizeBareUuids !== false) {
+    out = out.replace(BARE_UUID_RE, "<UUID>");
+  }
   out = out.replace(TIMESTAMP_RE, "<TIMESTAMP>");
   out = out.replace(JSON_EPOCH_FIELD_RE, '$1"<TIMESTAMP>"');
 

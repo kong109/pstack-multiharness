@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -190,18 +191,28 @@ describe("policy classification and case validation", () => {
     expect(classifyInvocation(["reap-agents"]).kind).toBe("both");
     expect(classifyInvocation(["reap-agents", "--dry-run"]).kind).toBe("both");
     expect(classifyInvocation(["remote", "gc", "--dry-run", "host-a"]).kind).toBe("both");
-    expect(classifyInvocation(["remote", "gc", "--help"]).kind).toBe("both");
-    expect(classifyInvocation(["remote", "gc", "-h"]).kind).toBe("both");
+    expect(classifyInvocation(["remote", "gc", "--help"]).kind).toBe("lane-only");
+    expect(classifyInvocation(["remote", "gc", "-h"]).kind).toBe("lane-only");
   });
 
-  test("refuses disallowed agents in -a and --agent flags", () => {
+  test("refuses disallowed agents in -a, bundled short flags, and --agent, without breaking wait/list -a", () => {
     expect(classifyInvocation(["add", "-a", "agy", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "-a", "/bin/sh", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "--agent", "unknown", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "--agent=agy", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "-aagy", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "{prefix}-a", "-ba", "gemini"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "{prefix}-a", "-Ca", "agy"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "{prefix}-a", "-Wa", "gemini"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "{prefix}-a", "-bagemini"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "{prefix}-a", "-Ca", "agy"]).kind).toBe("refuse");
     expect(classifyInvocation(["open", "-a=/bin/zsh", "{prefix}-a"]).kind).toBe("refuse");
     expect(classifyInvocation(["add", "-a"]).kind).toBe("refuse");
+
+    expect(classifyInvocation(["wait", "-a", "{prefix}-lane"]).kind).toBe("both");
+    expect(classifyInvocation(["list", "-a", "{prefix}-lane"]).kind).toBe("both");
+    expect(classifyInvocation(["add", "{prefix}-a", "-p", "ask agy"]).kind).toBe("both");
+    expect(classifyInvocation(["add", "{prefix}-a", "-ba", "claude"]).kind).toBe("both");
 
     for (const allowed of ALLOWED_STUB_AGENTS) {
       expect(classifyInvocation(["add", "-a", allowed, "{prefix}-a"]).kind).toBe("both");
@@ -216,6 +227,13 @@ describe("policy classification and case validation", () => {
     expect(() => validateSetupStep(["/usr/local/bin/workrex", "list"])).toThrow(ParityRefusalError);
     expect(() => validateSetupStep(["C:\\bin\\workrex.exe", "list"])).toThrow(ParityRefusalError);
     expect(() => validateSetupStep(["env", "FOO=1", "workrex", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["env", "-u", "FOO", "workrex", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["env", "-S", "workrex list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["timeout", "-k", "5", "10", "workrex", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["nice", "workrex", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["git", "-c", "alias.wx=!workrex remote gc host", "wx"])).toThrow(
+      ParityRefusalError,
+    );
     expect(() => validateSetupStep(["sh", "-c", "workrex add foo"])).toThrow(ParityRefusalError);
     expect(() => validateSetupStep(["{tool}", "remote", "login"])).toThrow(ParityRefusalError);
 
@@ -375,27 +393,36 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
     expect(resolveWorkrexBinary({ rawPath: `${shimDir}:/usr/bin` })).toBe(realBin);
 
     expect(() => resolveWorkrexBinary({ rawPath: `${badDir}:/usr/bin` })).toThrow(ParityRefusalError);
+
+    const spacedDir = join(dir, "with space");
+    mkdirSync(spacedDir, { recursive: true });
+    const spacedBin = writeFakeNativeBinary(join(spacedDir, "workrex-real"));
+    const spacedShimDir = join(dir, "spaced-shim");
+    mkdirSync(spacedShimDir, { recursive: true });
+    writeWrapperScript(join(spacedShimDir, "workrex"), `#!/bin/sh\nTOOL="${spacedBin}"\nexec "$TOOL" "$@"\n`);
+    expect(resolveWorkrexBinary({ rawPath: spacedShimDir })).toBe(spacedBin);
   });
 
-  test("scrubPath strips Workrex node roots and wrapper directories", () => {
+  test("scrubPath strips Workrex node roots while keeping general bin directories", () => {
     const dir = makeTempDir("lp-path-");
     const nodeRoot = join(dir, "node-root");
     const nodeBin = join(nodeRoot, "bin");
     const dotWorkrexBin = join(dir, ".workrex", "bin");
-    const wrapperDir = join(dir, "status-shim");
+    const dotWorkrexNodeBin = join(dir, ".workrex-node", "bin");
+    const localBin = join(dir, ".local", "bin");
     const cleanDir = join(dir, "clean-bin");
-    for (const d of [nodeBin, dotWorkrexBin, wrapperDir, cleanDir]) {
+    for (const d of [nodeBin, dotWorkrexBin, dotWorkrexNodeBin, localBin, cleanDir]) {
       mkdirSync(d, { recursive: true });
     }
     writeWrapperScript(
-      join(wrapperDir, "workrex"),
-      `#!/bin/sh\nexport WORKREX_STATE_DIR=/real/state\nexec /usr/local/bin/workrex "$@"\n`,
+      join(localBin, "workrex"),
+      `#!/bin/sh\n[ -n "$WORKREX_NODE_ROOT" ] && exec "$WORKREX_NODE_ROOT/bin/workrex" "$@"\nexec /usr/local/bin/workrex "$@"\n`,
     );
 
-    const scrubbed = scrubPath([nodeBin, dotWorkrexBin, wrapperDir, cleanDir].join(":"), {
+    const scrubbed = scrubPath([nodeBin, dotWorkrexBin, dotWorkrexNodeBin, localBin, cleanDir].join(":"), {
       nodeRoots: [nodeRoot],
     });
-    expect(scrubbed).toBe(cleanDir);
+    expect(scrubbed).toBe([localBin, cleanDir].join(":"));
   });
 
   test("buildToolEnv emits only allowlisted keys with explicit GH_CONFIG_DIR and REX_SERVER", () => {
@@ -540,23 +567,14 @@ describe("rex adapter", () => {
     const calls = [];
     let sessions = [
       {
-        id: "session:run-1",
-        label: "lp-abcd",
-        windows: [
-          { id: "window:init", label: "init", block_ids: ["block:init"] },
-          { id: "window:c0", label: "case-0-workrex", block_ids: ["block:c0"] },
-          { id: "window:lane", label: "lp-abcd-feat", block_ids: ["block:l1", "block:l2"] },
-        ],
-      },
-      {
-        id: "session:other-1",
-        label: "lp-abcd-sess",
-        windows: [{ id: "window:o1", label: "main", block_ids: ["block:o1"] }],
-      },
-      {
         id: "session:real-work",
         label: "real-user-session",
         windows: [{ id: "window:r1", label: "editor", block_ids: ["block:r1"] }],
+      },
+      {
+        id: "session:preexisting-match",
+        label: "other-lp-abcd-notes",
+        windows: [{ id: "window:p1", label: "notes", block_ids: ["block:p1"] }],
       },
     ];
 
@@ -566,6 +584,22 @@ describe("rex adapter", () => {
         return { code: 0, stdout: JSON.stringify({ endpoint: "unix:///tmp/rex.sock" }), stderr: "" };
       }
       if (args.includes("new") && !args.includes("window")) {
+        sessions.push(
+          {
+            id: "session:run-1",
+            label: "lp-abcd",
+            windows: [
+              { id: "window:init", label: "init", block_ids: ["block:init"] },
+              { id: "window:c0", label: "case-0-workrex", block_ids: ["block:c0"] },
+              { id: "window:lane", label: "lp-abcd-feat", block_ids: ["block:l1", "block:l2"] },
+            ],
+          },
+          {
+            id: "session:other-1",
+            label: "lp-abcd-sess",
+            windows: [{ id: "window:o1", label: "main", block_ids: ["block:o1"] }],
+          },
+        );
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -595,15 +629,26 @@ describe("rex adapter", () => {
     };
 
     const server = discoverRexServer({
-      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin", REX_SESSION: "session:caller" },
+      sourceEnv: {
+        HOME: "/home/tester",
+        PATH: "/opt/node/bin:/usr/bin",
+        WORKREX_NODE_ROOT: "/opt/node",
+        REX_SESSION: "session:caller",
+      },
       exec: fakeExec,
     });
     expect(server).toBe("unix:///tmp/rex.sock");
     expect(calls[0].env.REX_SESSION).toBeUndefined();
+    expect(calls[0].env.PATH).toBe("/usr/bin");
 
     const rex = createRexAdapter({
       server,
-      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin", REX_BLOCK: "block:caller" },
+      sourceEnv: {
+        HOME: "/home/tester",
+        PATH: "/opt/node/bin:/usr/bin",
+        WORKREX_NODE_ROOT: "/opt/node",
+        REX_BLOCK: "block:caller",
+      },
       exec: fakeExec,
     });
     const sess = rex.createSession("lp-abcd", "/tmp/r");
@@ -619,12 +664,14 @@ describe("rex adapter", () => {
     const collected = rex.collectSessions(sess.sessionId, "lp-abcd");
     expect(collected).toEqual([
       { kind: "session", label: "lp-abcd-sess", windowCount: 1, blockCount: 1 },
+      { kind: "session", label: "other-lp-abcd-notes", windowCount: 1, blockCount: 1 },
       { kind: "window", label: "lp-abcd-feat", windowCount: 1, blockCount: 2 },
     ]);
 
     rex.cleanup(sess.sessionId, "lp-abcd");
-    expect(sessions.map((s) => s.id)).toEqual(["session:real-work"]);
+    expect(sessions.map((s) => s.id)).toEqual(["session:real-work", "session:preexisting-match"]);
     expect(calls.every((c) => c.env.REX_BLOCK === undefined)).toBe(true);
+    expect(calls.every((c) => c.env.PATH === "/usr/bin")).toBe(true);
   });
 
   test("rex adapter inspects sessions when ls omits windows and parses initial_windows/layers", () => {
@@ -1017,7 +1064,7 @@ describe("runParity end-to-end orchestration with fakes", () => {
     }
 
     expect(rexState.createdPanes.length).toBe(calls.length);
-    expect(rexState.cleanedUp.length).toBe(1);
+    expect(rexState.cleanedUp.length).toBe(calls.length);
     expect(rexState.cleanedUp[0].prefix).toBe(res.runPrefix);
 
     expect(res.lines[0]).toStartWith("lane only reap-force");
@@ -1290,5 +1337,248 @@ describe("runParity end-to-end orchestration with fakes", () => {
       { tool: "workrex", argv: ["init"] },
       { tool: "workrex", argv: ["status", `${res.runPrefix}-a`] },
     ]);
+  });
+
+  test("round 2 regressions: setup isolation, session isolation, symlinks, setup failure, leakage, branch tips, and baseline order", async () => {
+    const dir = makeTempDir("lp-r2-");
+    const workrexBin = writeFakeNativeBinary(join(dir, "fixture-tool"));
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n");
+
+    const fakeBinDir = join(dir, "fake-bin");
+    mkdirSync(fakeBinDir);
+    const workrexLog = join(dir, "wx.log");
+    writeWrapperScript(join(fakeBinDir, "workrex"), `#!/bin/sh\necho LEAK >> "${workrexLog}"\n`);
+
+    const makeStatefulRex = () => {
+      const windowsBySession = new Map();
+      let seq = 0;
+      return {
+        windowsBySession,
+        adapter: {
+          createSession(label) {
+            const sessionId = `session:00000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
+            windowsBySession.set(sessionId, [{ label: "init", blockCount: 1 }]);
+            return { sessionId, label, initWindowId: "w", initBlockId: "b" };
+          },
+          createCasePane(sessionId, label) {
+            const blockId = `block:00000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
+            windowsBySession.get(sessionId).push({ label, blockCount: 1 });
+            return { sessionId, windowId: `w-${seq}`, blockId };
+          },
+          collectSessions(callerSessionId, prefix) {
+            return (windowsBySession.get(callerSessionId) ?? [])
+              .filter((w) => w.label !== "init" && !w.label.startsWith("case-") && w.label.includes(prefix))
+              .map((w) => ({ kind: "window", label: w.label, windowCount: 1, blockCount: w.blockCount }));
+          },
+          cleanup(callerSessionId) {
+            windowsBySession.delete(callerSessionId);
+          },
+        },
+      };
+    };
+
+    const aliasRex = makeStatefulRex();
+    await expect(
+      runParity({
+        cases: [{ name: "alias-setup", command: "list", setup: [[workrexBin, "list"]], argv: ["list"], compare: ["exit"] }],
+        only: "workrex",
+        workrexPath: workrexBin,
+        laneEntry: { path: laneEntryPath, exists: true },
+        rex: aliasRex.adapter,
+        sourceEnv: { HOME: dir, PATH: `${fakeBinDir}:/usr/bin:/bin` },
+        execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+      }),
+    ).rejects.toThrow(/direct-workrex-setup|resolves to the workrex binary/i);
+
+    await expect(
+      runParity({
+        cases: [
+          {
+            name: "sh-split",
+            command: "list",
+            setup: [["sh", "-c", "w=work; ${w}rex list"]],
+            argv: ["list"],
+            compare: ["exit"],
+          },
+        ],
+        only: "workrex",
+        workrexPath: workrexBin,
+        laneEntry: { path: laneEntryPath, exists: true },
+        rex: makeStatefulRex().adapter,
+        sourceEnv: { HOME: dir, PATH: `${fakeBinDir}:/usr/bin:/bin` },
+        execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+    expect(existsSync(workrexLog)).toBe(false);
+
+    const sameSessionRex = makeStatefulRex();
+    const sameSessionRes = await runParity({
+      cases: [
+        { name: "add-a", command: "add", setup: [], argv: ["add", "{prefix}-a"], compare: ["exit", "session"] },
+        { name: "add-b", command: "add", setup: [], argv: ["add", "{prefix}-b"], compare: ["exit", "session"] },
+      ],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: sameSessionRex.adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      execTool: ({ argv, env }) => {
+        sameSessionRex.windowsBySession.get(env.REX_SESSION).push({ label: argv[1], blockCount: 1 });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(sameSessionRes.exitCode).toBe(0);
+    expect(sameSessionRes.lines).toEqual(["same add-a", "same add-b"]);
+    expect(sameSessionRex.windowsBySession.size).toBe(0);
+
+    const diffSessionRex = makeStatefulRex();
+    const diffSessionRes = await runParity({
+      cases: [{ name: "one-side-win", command: "add", setup: [], argv: ["add", "{prefix}-w"], compare: ["exit", "session"] }],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: diffSessionRex.adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      execTool: ({ tool, argv, env }) => {
+        if (tool === "lane") {
+          diffSessionRex.windowsBySession.get(env.REX_SESSION).push({ label: argv[1], blockCount: 1 });
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(diffSessionRes.exitCode).toBe(1);
+    expect(diffSessionRes.lines[0]).toContain("differs one-side-win (session:");
+
+    const symlinkRes = await runParity({
+      cases: [{ name: "symlink-case", command: "sync-files", setup: [], argv: ["sync-files"], compare: ["exit", "files"] }],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: makeStatefulRex().adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      execTool: ({ tool, cwd }) => {
+        if (tool === "workrex") symlinkSync("README.md", join(cwd, "link.md"));
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(symlinkRes.exitCode).toBe(1);
+    expect(symlinkRes.lines[0]).toContain("differs symlink-case (files:");
+
+    const uuidFileRes = await runParity({
+      cases: [{ name: "uuid-file", command: "sync-files", setup: [], argv: ["sync-files"], compare: ["exit", "files"] }],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: makeStatefulRex().adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      execTool: ({ tool, cwd }) => {
+        const id = tool === "workrex" ? "10000000-0000-4000-8000-000000000001" : "10000000-0000-4000-8000-000000000002";
+        writeFileSync(join(cwd, "id.txt"), `${id}\n`);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(uuidFileRes.exitCode).toBe(1);
+    expect(uuidFileRes.lines[0]).toContain("differs uuid-file (files:");
+
+    const setupFailRes = await runParity({
+      cases: [
+        { name: "remove-a", command: "remove", setup: [["{tool}", "add", "{prefix}-a"]], argv: ["remove", "{prefix}-a"], compare: ["exit"] },
+        { name: "list-b", command: "list", setup: [], argv: ["list"], compare: ["exit"] },
+      ],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: makeStatefulRex().adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      execTool: ({ tool, argv }) => {
+        if (tool === "lane" && argv[0] === "add") return { code: 1, stdout: "", stderr: "boom" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(setupFailRes.exitCode).toBe(1);
+    expect(setupFailRes.lines).toHaveLength(2);
+    expect(setupFailRes.lines[0]).toContain("differs remove-a (setup:");
+    expect(setupFailRes.lines[1]).toBe("same list-b");
+
+    const branchTipRes = await runParity({
+      cases: [{ name: "branch-tip", command: "rebase", setup: [], argv: ["rebase"], compare: ["exit", "branches"] }],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: makeStatefulRex().adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      execTool: ({ tool, cwd, env }) => {
+        if (tool === "workrex") {
+          spawnSync("git", ["commit", "--allow-empty", "-m", "extra"], { cwd, env, encoding: "utf8" });
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(branchTipRes.exitCode).toBe(1);
+    expect(branchTipRes.lines[0]).toContain("differs branch-tip (branches:");
+
+    const handmadeRes = await runParity({
+      cases: [
+        {
+          name: "handmade-wt",
+          command: "path",
+          setup: [["git", "worktree", "add", "-q", "-b", "{prefix}-x", "../{prefix}-x"]],
+          argv: ["path", "{prefix}-x"],
+          compare: ["exit", "worktrees"],
+        },
+      ],
+      only: "workrex",
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: false },
+      rex: makeStatefulRex().adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    expect(handmadeRes.exitCode).toBe(0);
+
+    expect(() =>
+      detectLeakage(
+        { json: [{ handle: "main", path: "/unrelated/repo", is_main: true }] },
+        { prefix: "lp-1", repoDir: "/tmp/run/r", worktreeDir: "/tmp/run/w" },
+      ),
+    ).toThrow(ParityLeakError);
+    expect(() =>
+      detectLeakage(
+        { stdout: "PROJECT BRANCH PATH\nproj main /unrelated/repo\n" },
+        { prefix: "lp-1", repoDir: "/tmp/run/r", worktreeDir: "/tmp/run/w" },
+      ),
+    ).toThrow(ParityLeakError);
+
+    const emptyBaseline = join(dir, "empty-baseline.json");
+    writeFileSync(emptyBaseline, JSON.stringify({ version: 1, cases: {} }));
+    const missingOrderRes = await runParity({
+      cases: [{ name: "uncaptured", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+      baseline: emptyBaseline,
+      laneEntry: { path: join(dir, "absent.mjs"), exists: false },
+      rex: makeStatefulRex().adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+    });
+    expect(missingOrderRes.exitCode).toBe(0);
+    expect(missingOrderRes.lines[0]).toStartWith("missing uncaptured");
+
+    const cfgDir = join(dir, "cfg-dir-check");
+    const runDirs = {
+      config: join(cfgDir, "c"),
+      state: join(cfgDir, "s"),
+      cache: join(cfgDir, "k"),
+      claude: join(cfgDir, "cl"),
+      tmp: join(cfgDir, "t"),
+    };
+    const repoDir = join(cfgDir, "r");
+    for (const d of [...Object.values(runDirs), repoDir]) mkdirSync(d, { recursive: true });
+    const built = buildToolConfigs({ xdgConfigHome: runDirs.config, stubPath: STUB_PATH, nodePath: process.execPath, worktreeDir: join(cfgDir, "w") });
+    unlinkSync(built.workrexConfig);
+    mkdirSync(built.workrexConfig);
+    const guardEnv = buildToolEnv({ runDirs, sourceEnv: { HOME: dir, PATH: "/usr/bin" }, rexServer: "s", rexSession: "s1", rexBlock: "b1" });
+    expect(() =>
+      assertLaunchGuard({
+        tool: "workrex",
+        binaryPath: workrexBin,
+        argv: ["list"],
+        cwd: repoDir,
+        env: guardEnv,
+        runCtx: { runRoot: cfgDir, repoDir, ownedDirs: [...Object.values(runDirs), repoDir], activeRexSession: "s1", activeRexBlock: "b1" },
+      }),
+    ).toThrow(ParityRefusalError);
   });
 });

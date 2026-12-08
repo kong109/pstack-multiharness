@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
@@ -11,7 +12,12 @@ import { createDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 
 const HAS_TMUX = spawnSync("tmux", ["-V"], { encoding: "utf8" }).status === 0;
+const HAS_NODE = spawnSync("node", ["-v"], { encoding: "utf8" }).status === 0;
 const REAL_TMUX_SKIP_REASON = "tmux binary is not installed on PATH";
+const DRIVER_MODULE_URL = pathToFileURL(
+  join(import.meta.dir, "../plugins/pstack/skills/lane/scripts/lib/drivers/tmux.mjs"),
+).href;
+const E = "4210-1700000123";
 
 /** @type {string[]} */
 const tempDirs = [];
@@ -59,6 +65,19 @@ function killAndVerifyProbeSocket(socket) {
     const baseDir = process.env.TMUX_TMPDIR || "/tmp";
     rmSync(join(baseDir, `tmux-${process.getuid()}`, socket), { force: true });
   }
+}
+
+/**
+ * @param {() => boolean | Promise<boolean>} pred
+ * @param {number} [timeoutMs]
+ */
+async function waitUntil(pred, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await pred()) return true;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  return Boolean(await pred());
 }
 
 describe("tmux driver: contract loading and local-only boundary", () => {
@@ -224,13 +243,13 @@ describe("tmux driver: epoch, find, and adopt", () => {
 
   test("find matches exact session name, exact window name (preferring caller session), rejects prefix matches", async () => {
     const listing = [
-      "$1\twr-alpha\t@1\tmain\t%1\t0\t1",
-      "$1\twr-alpha\t@2\twork\t%2\t1\t0",
-      "$1\twr-alpha\t@2\twork\t%3\t1\t1",
-      "$2\tother\t@3\tshared\t%4\t1\t1",
-      "$3\tcaller-sess\t@4\tshared\t%5\t0\t0",
-      "$3\tcaller-sess\t@4\tshared\t%6\t0\t1",
-      "$4\tdot_name\t@5\twin\t%7\t1\t1",
+      `${E}\t$1\twr-alpha\t@1\tmain\t%1\t0\t1`,
+      `${E}\t$1\twr-alpha\t@2\twork\t%2\t1\t0`,
+      `${E}\t$1\twr-alpha\t@2\twork\t%3\t1\t1`,
+      `${E}\t$2\tother\t@3\tshared\t%4\t1\t1`,
+      `${E}\t$3\tcaller-sess\t@4\tshared\t%5\t0\t0`,
+      `${E}\t$3\tcaller-sess\t@4\tshared\t%6\t0\t1`,
+      `${E}\t$4\tdot_name\t@5\twin\t%7\t1\t1`,
     ].join("\n");
 
     const fake = makeFakeRunner((argv) => {
@@ -245,42 +264,42 @@ describe("tmux driver: epoch, find, and adopt", () => {
       env: { TMUX: "/tmp/tmux-1000/default,1,0", TMUX_PANE: "%9" },
     });
 
-    expect(await driver.find(null, "wr-alpha")).toBe("tmux:session:$1:%3");
+    expect(await driver.find(null, "wr-alpha")).toBe(`tmux:session:$1:%3:${E}`);
     expect(fake.calls[0].argv).toEqual([
       "tmux",
       "list-panes",
       "-a",
       "-F",
-      "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{window_active}\t#{pane_active}",
+      "#{pid}-#{start_time}\t#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{window_active}\t#{pane_active}",
     ]);
 
-    expect(await driver.find(null, "shared")).toBe("tmux:window:@4:%6");
-    expect(await driver.find(null, "dot.name")).toBe("tmux:session:$4:%7");
+    expect(await driver.find(null, "shared")).toBe(`tmux:window:@4:%6:${E}`);
+    expect(await driver.find(null, "dot.name")).toBe(`tmux:session:$4:%7:${E}`);
     expect(await driver.find(null, "wr-alp")).toBeNull();
     expect(await driver.find(null, "shar")).toBeNull();
     expect(await driver.find(null, "")).toBeNull();
     expect(await driver.find(null, "nonexistent")).toBeNull();
   });
 
-  test("adopt resolves %N, @N, $N and returns null for invalid or missing ids", async () => {
+  test("adopt resolves %N, @N, $N with server epoch and returns null for invalid or missing ids", async () => {
     const listing = [
-      "$1\t@1\t%1\t0\t1",
-      "$1\t@2\t%2\t1\t0",
-      "$1\t@2\t%3\t1\t1",
+      `${E}\t$1\t@1\t%1\t0\t1`,
+      `${E}\t$1\t@2\t%2\t1\t0`,
+      `${E}\t$1\t@2\t%3\t1\t1`,
     ].join("\n");
     const fake = makeFakeRunner(() => ({ code: 0, stdout: `${listing}\n` }));
     const driver = createDriver({ run: fake.run });
 
-    expect(await driver.adopt(null, "%2")).toBe("tmux:window:@2:%2");
+    expect(await driver.adopt(null, "%2")).toBe(`tmux:window:@2:%2:${E}`);
     expect(fake.calls[0].argv).toEqual([
       "tmux",
       "list-panes",
       "-a",
       "-F",
-      "#{session_id}\t#{window_id}\t#{pane_id}\t#{window_active}\t#{pane_active}",
+      "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{window_active}\t#{pane_active}",
     ]);
-    expect(await driver.adopt(null, "@2")).toBe("tmux:window:@2:%3");
-    expect(await driver.adopt(null, "$1")).toBe("tmux:session:$1:%3");
+    expect(await driver.adopt(null, "@2")).toBe(`tmux:window:@2:%3:${E}`);
+    expect(await driver.adopt(null, "$1")).toBe(`tmux:session:$1:%3:${E}`);
     expect(await driver.adopt(null, "%99")).toBeNull();
     expect(await driver.adopt(null, "@99")).toBeNull();
     expect(await driver.adopt(null, "$99")).toBeNull();
@@ -288,17 +307,18 @@ describe("tmux driver: epoch, find, and adopt", () => {
   });
 });
 
-describe("tmux driver: open variants", () => {
-  test("window mode inside tmux with after: 'current' (-a), after: 'last', focus true/false", async () => {
+describe("tmux driver: open variants, escaping, env isolation, and retries", () => {
+  test("window mode inside tmux with after: 'current' (-a), after: 'last' (rightmost), focus true/false", async () => {
     const makeEnvDriver = () => {
       const fake = makeFakeRunner((argv) => {
         if (argv[1] === "display-message" && argv.some((a) => a.includes("#{automatic-rename}"))) {
           return { code: 0, stdout: "$1\tdev\t@2\teditor\t0\n" };
         }
-        if (argv[1] === "new-window") return { code: 0, stdout: "$1\t@5\t%10\n" };
+        if (argv[1] === "list-windows") return { code: 0, stdout: "0\n8\n" };
+        if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$1\t@5\t%10\n` };
         if (argv[1] === "capture-pane") return { code: 0, stdout: "$ \n" };
         if (argv[1] === "display-message" && argv.some((a) => a.includes("#{pane_current_command}"))) {
-          return { code: 0, stdout: "bash\n" };
+          return { code: 0, stdout: "99999999\tbash\n" };
         }
         return { code: 0 };
       });
@@ -318,7 +338,7 @@ describe("tmux driver: open variants", () => {
       focus: true,
       windows: [{ panes: [{ run: "echo hi", agent: true }] }],
     });
-    expect(refCurrent).toBe("tmux:window:@5:%10");
+    expect(refCurrent).toBe(`tmux:window:@5:%10:${E}`);
     expect(a.fake.calls.map((c) => c.argv)).toEqual([
       [
         "tmux",
@@ -341,12 +361,14 @@ describe("tmux driver: open variants", () => {
         "/work/feat",
         "-P",
         "-F",
-        "#{session_id}\t#{window_id}\t#{pane_id}",
+        "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
+        "--",
+        "env",
         "--",
         "/bin/bash",
       ],
       ["tmux", "capture-pane", "-p", "-t", "%10"],
-      ["tmux", "display-message", "-p", "-t", "%10", "#{pane_current_command}"],
+      ["tmux", "display-message", "-p", "-t", "%10", "#{pane_pid}\t#{pane_current_command}"],
       ["tmux", "send-keys", "-t", "%10", "-l", "--", "echo hi"],
       ["tmux", "send-keys", "-t", "%10", "Enter"],
       ["tmux", "select-window", "-t", "@5"],
@@ -362,7 +384,7 @@ describe("tmux driver: open variants", () => {
       focus: false,
       windows: [{ panes: [{ argv: ["claude", "--continue"], agent: true }] }],
     });
-    expect(refLast).toBe("tmux:window:@5:%10");
+    expect(refLast).toBe(`tmux:window:@5:%10:${E}`);
     expect(b.fake.calls.map((c) => c.argv)).toEqual([
       [
         "tmux",
@@ -372,19 +394,21 @@ describe("tmux driver: open variants", () => {
         "%2",
         "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{automatic-rename}",
       ],
+      ["tmux", "list-windows", "-t", "$1", "-F", "#{window_index}"],
       [
         "tmux",
         "new-window",
         "-d",
+        "-a",
         "-t",
-        "$1:",
+        "$1:8",
         "-n",
         "wr-bg",
         "-c",
         "/work/bg",
         "-P",
         "-F",
-        "#{session_id}\t#{window_id}\t#{pane_id}",
+        "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
         "--",
         "claude",
         "--continue",
@@ -394,7 +418,7 @@ describe("tmux driver: open variants", () => {
 
   test("window mode outside tmux falls back to detached session and skips caller focus even when focus: true", async () => {
     const fake = makeFakeRunner((argv) => {
-      if (argv[1] === "new-session") return { code: 0, stdout: "$7\t@8\t%9\n" };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$7\t@8\t%9\n` };
       return { code: 0 };
     });
     const driver = createDriver({ run: fake.run, env: { SHELL: "/bin/zsh" } });
@@ -407,7 +431,7 @@ describe("tmux driver: open variants", () => {
       windows: [{ panes: [{ argv: ["node", "-v"] }] }],
     });
 
-    expect(ref).toBe("tmux:session:$7:%9");
+    expect(ref).toBe(`tmux:session:$7:%9:${E}`);
     expect(fake.calls.map((c) => c.argv)).toEqual([
       [
         "tmux",
@@ -419,7 +443,7 @@ describe("tmux driver: open variants", () => {
         "/work/det",
         "-P",
         "-F",
-        "#{session_id}\t#{window_id}\t#{pane_id}",
+        "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
         "--",
         "node",
         "-v",
@@ -427,17 +451,17 @@ describe("tmux driver: open variants", () => {
     ]);
   });
 
-  test("session mode multi-window with splits, target, size, percentage, zoom, name, env, skipped pane, agent pick, and switch-client", async () => {
+  test("session mode passes per-pane env via env -- (never new-session -e), wraps single-element argv, escapes trailing ';', handles splits, zoom, and switch-client", async () => {
     let splitSeq = 0;
     const fake = makeFakeRunner((argv) => {
       if (argv[1] === "display-message" && argv.some((a) => a.includes("#{automatic-rename}"))) {
         return { code: 0, stdout: "$0\torigin\t@0\tctrl\t1\n" };
       }
-      if (argv[1] === "new-session") return { code: 0, stdout: "$2\t@10\t%20\n" };
-      if (argv[1] === "new-window") return { code: 0, stdout: "$2\t@11\t%23\n" };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$2\t@10\t%20\n` };
+      if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$2\t@11\t%23\n` };
       if (argv[1] === "split-window") {
         splitSeq++;
-        return { code: 0, stdout: `%${20 + splitSeq}\n` };
+        return { code: 0, stdout: `${E}\t%${20 + splitSeq}\n` };
       }
       return { code: 0 };
     });
@@ -456,9 +480,9 @@ describe("tmux driver: open variants", () => {
         {
           name: "code",
           panes: [
-            { argv: ["vim"], name: "editor", env: { OVERRIDE: "pane0" } },
+            { argv: ["/path/with space/vim"], name: "editor", env: { OVERRIDE: "pane0;", ONLY0: "x" } },
             { argv: ["ignored-no-split"] },
-            { argv: ["tail", "-f", "log"], split: "horizontal", percentage: 40, name: "logs" },
+            { argv: ["tail", "-f", "log;"], split: "horizontal", percentage: 40, name: "logs" },
             { argv: ["htop"], split: "vertical", size: 15, target: 0, zoom: true },
           ],
         },
@@ -469,7 +493,7 @@ describe("tmux driver: open variants", () => {
       ],
     });
 
-    expect(ref).toBe("tmux:session:$2:%23");
+    expect(ref).toBe(`tmux:session:$2:%23:${E}`);
     expect(fake.calls.map((c) => c.argv)).toEqual([
       [
         "tmux",
@@ -489,15 +513,16 @@ describe("tmux driver: open variants", () => {
         "code",
         "-c",
         "/work/s",
-        "-e",
-        "SHARED=1",
-        "-e",
-        "OVERRIDE=pane0",
         "-P",
         "-F",
-        "#{session_id}\t#{window_id}\t#{pane_id}",
+        "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
         "--",
-        "vim",
+        "env",
+        "--",
+        "SHARED=1",
+        "OVERRIDE=pane0\\;",
+        "ONLY0=x",
+        "/path/with space/vim",
       ],
       ["tmux", "select-pane", "-t", "%20", "-T", "editor"],
       [
@@ -511,17 +536,17 @@ describe("tmux driver: open variants", () => {
         "%20",
         "-c",
         "/work/s",
-        "-e",
-        "SHARED=1",
-        "-e",
-        "OVERRIDE=base",
         "-P",
         "-F",
-        "#{pane_id}",
+        "#{pid}-#{start_time}\t#{pane_id}",
         "--",
+        "env",
+        "--",
+        "SHARED=1",
+        "OVERRIDE=base",
         "tail",
         "-f",
-        "log",
+        "log\\;",
       ],
       ["tmux", "select-pane", "-t", "%21", "-T", "logs"],
       [
@@ -535,14 +560,14 @@ describe("tmux driver: open variants", () => {
         "%20",
         "-c",
         "/work/s",
-        "-e",
-        "SHARED=1",
-        "-e",
-        "OVERRIDE=base",
         "-P",
         "-F",
-        "#{pane_id}",
+        "#{pid}-#{start_time}\t#{pane_id}",
         "--",
+        "env",
+        "--",
+        "SHARED=1",
+        "OVERRIDE=base",
         "htop",
       ],
       ["tmux", "select-pane", "-t", "%22"],
@@ -557,14 +582,14 @@ describe("tmux driver: open variants", () => {
         "agent",
         "-c",
         "/work/s",
-        "-e",
-        "SHARED=1",
-        "-e",
-        "OVERRIDE=base",
         "-P",
         "-F",
-        "#{session_id}\t#{window_id}\t#{pane_id}",
+        "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
         "--",
+        "env",
+        "--",
+        "SHARED=1",
+        "OVERRIDE=base",
         "claude",
       ],
       ["tmux", "select-window", "-t", "@11"],
@@ -573,13 +598,71 @@ describe("tmux driver: open variants", () => {
     ]);
   });
 
+  test("later focus pane beats earlier zoom pane so zoom does not steal focus", async () => {
+    const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$1\t@1\t%1\n` };
+      if (argv[1] === "split-window") return { code: 0, stdout: `${E}\t%2\n` };
+      return { code: 0 };
+    });
+    const driver = createDriver({ run: fake.run, env: {} });
+    await driver.open(null, {
+      name: "zoom-then-focus",
+      cwd: "/tmp",
+      mode: "session",
+      focus: false,
+      windows: [
+        {
+          panes: [
+            { argv: ["/bin/sleep", "10"], zoom: true },
+            { argv: ["/bin/sleep", "10"], focus: true, split: "horizontal" },
+          ],
+        },
+      ],
+    });
+    expect(fake.calls.some((c) => c.argv[1] === "resize-pane")).toBe(false);
+    expect(fake.calls.at(-1)?.argv).toEqual(["tmux", "select-pane", "-t", "%2"]);
+  });
+
+  test("new-session retries transient server-exit race and succeeds on retry", async () => {
+    let attempts = 0;
+    const sleeps = [];
+    const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "new-session") {
+        attempts++;
+        if (attempts < 3) return { code: 1, stderr: "server exited unexpectedly\n" };
+        return { code: 0, stdout: `${E}\t$1\t@1\t%1\n` };
+      }
+      return { code: 0 };
+    });
+    const driver = createDriver({
+      run: fake.run,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      env: {},
+    });
+    const ref = await driver.open(null, {
+      name: "retry-ok",
+      cwd: "/tmp",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "5"] }] }],
+    });
+    expect(ref).toBe(`tmux:session:$1:%1:${E}`);
+    expect(attempts).toBe(3);
+    expect(sleeps).toEqual([50, 100]);
+  });
+
   test("group uses user-set window name, falls back to project on auto-rename, avoids session collision, reuses existing group session, and close kills only window", async () => {
     const runGroupCase = async ({ callerLine, hasSessionCode, project }) => {
       const fake = makeFakeRunner((argv) => {
+        if (argv[1] === "display-message" && argv.includes("#{pid}-#{start_time}")) {
+          return { code: 0, stdout: `${E}\n` };
+        }
         if (argv[1] === "display-message") return { code: 0, stdout: `${callerLine}\n` };
         if (argv[1] === "has-session") return { code: hasSessionCode };
-        if (argv[1] === "new-session") return { code: 0, stdout: "$9\t@20\t%30\n" };
-        if (argv[1] === "new-window") return { code: 0, stdout: "$9\t@21\t%31\n" };
+        if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$9\t@20\t%30\n` };
+        if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$9\t@21\t%31\n` };
         return { code: 0 };
       });
       const driver = createDriver({
@@ -603,10 +686,10 @@ describe("tmux driver: open variants", () => {
       hasSessionCode: 1,
       project: "myrepo",
     });
-    expect(userNamed.ref).toBe("tmux:window:@20:%30");
+    expect(userNamed.ref).toBe(`tmux:window:@20:%30:${E}`);
     expect(userNamed.argvs[1]).toEqual(["tmux", "has-session", "-t", "=feature-tab"]);
     expect(userNamed.argvs[2].slice(0, 7)).toEqual(["tmux", "new-session", "-d", "-s", "feature-tab", "-n", "wr-task"]);
-    expect(userNamed.argvs[3]).toEqual(["tmux", "kill-window", "-t", "@20"]);
+    expect(userNamed.argvs.at(-1)).toEqual(["tmux", "kill-window", "-t", "@20"]);
 
     const autoNamedCollision = await runGroupCase({
       callerLine: "$1\tmyrepo\t@1\tbash\t1",
@@ -629,17 +712,17 @@ describe("tmux driver: open variants", () => {
       hasSessionCode: 0,
       project: "myrepo",
     });
-    expect(existingGroup.ref).toBe("tmux:window:@21:%31");
+    expect(existingGroup.ref).toBe(`tmux:window:@21:%31:${E}`);
     expect(existingGroup.argvs[1]).toEqual(["tmux", "has-session", "-t", "=feature-tab"]);
     expect(existingGroup.argvs[2].slice(0, 7)).toEqual(["tmux", "new-window", "-d", "-t", "=feature-tab:", "-n", "wr-task"]);
-    expect(existingGroup.argvs[3]).toEqual(["tmux", "kill-window", "-t", "@21"]);
+    expect(existingGroup.argvs.at(-1)).toEqual(["tmux", "kill-window", "-t", "@21"]);
   });
 
-  test("Pane.run wraps commands with sh -c for non-POSIX shells like fish and types verbatim for POSIX shells", async () => {
+  test("Pane.run wraps commands with sh -c for non-POSIX shells and escapes trailing semicolons", async () => {
     const fakeFish = makeFakeRunner((argv) => {
-      if (argv[1] === "new-session") return { code: 0, stdout: "$1\t@1\t%1\n" };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$1\t@1\t%1\n` };
       if (argv[1] === "capture-pane") return { code: 0, stdout: "> \n" };
-      if (argv[1] === "display-message") return { code: 0, stdout: "fish\n" };
+      if (argv[1] === "display-message") return { code: 0, stdout: "99999999\tfish\n" };
       return { code: 0 };
     });
     const fishDriver = createDriver({ run: fakeFish.run, env: { SHELL: "/usr/bin/fish" } });
@@ -656,13 +739,37 @@ describe("tmux driver: open variants", () => {
       ["tmux", "send-keys", "-t", "%1", "-l", "--", "sh -c 'echo '\\''a b'\\'' && true'"],
       ["tmux", "send-keys", "-t", "%1", "Enter"],
     ]);
+
+    const fakeBash = makeFakeRunner((argv) => {
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$1\t@1\t%1\n` };
+      if (argv[1] === "capture-pane") return { code: 0, stdout: "$ \n" };
+      if (argv[1] === "display-message") return { code: 0, stdout: "99999999\tbash\n" };
+      return { code: 0 };
+    });
+    const bashDriver = createDriver({ run: fakeBash.run, env: { SHELL: "/bin/bash" } });
+    await bashDriver.open(null, {
+      name: "semi-run",
+      cwd: "/work",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ run: "find . -exec true {} \\;" }] }],
+    });
+    expect(fakeBash.calls.filter((c) => c.argv[1] === "send-keys").map((c) => c.argv)).toEqual([
+      ["tmux", "send-keys", "-t", "%1", "-l", "--", "find . -exec true {} \\\\;"],
+      ["tmux", "send-keys", "-t", "%1", "Enter"],
+    ]);
   });
 });
 
 describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus, close, isCurrent, split", () => {
-  test("send handles typed and bracketed paste modes with and without submit and cleans up buffer on failure", async () => {
+  test("send escapes trailing semicolons in typed and pasted modes, settles before submit, and cleans up buffer on failure", async () => {
     const sleeps = [];
-    const fake = makeFakeRunner(() => ({ code: 0 }));
+    const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "display-message" && argv.includes("#{pid}-#{start_time}")) {
+        return { code: 0, stdout: `${E}\n` };
+      }
+      return { code: 0 };
+    });
     const driver = createDriver({
       run: fake.run,
       pasteSettleMs: 75,
@@ -670,83 +777,97 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
         sleeps.push(ms);
       },
     });
+    const ref = `tmux:window:@1:%5:${E}`;
 
-    await driver.send("tmux:window:@1:%5", "hello", { submit: false, paste: false });
-    await driver.send("tmux:window:@1:%5", "world", { submit: true, paste: false });
-    await driver.send("tmux:window:@1:%5", "line1\nline2", { submit: true, paste: true });
+    await driver.send(ref, "hello;", { submit: false, paste: false });
+    await driver.send(ref, "world", { submit: true, paste: false });
+    await driver.send(ref, "line1\nline2;", { submit: true, paste: true });
+    await driver.send(ref, ";", { submit: false, paste: true });
 
-    expect(fake.calls[0].argv).toEqual(["tmux", "send-keys", "-t", "%5", "-l", "--", "hello"]);
-    expect(fake.calls[1].argv).toEqual(["tmux", "send-keys", "-t", "%5", "-l", "--", "world"]);
-    expect(fake.calls[2].argv).toEqual(["tmux", "send-keys", "-t", "%5", "Enter"]);
-    expect(fake.calls[3].argv.slice(0, 3)).toEqual(["tmux", "set-buffer", "-b"]);
-    const bufName = fake.calls[3].argv[3];
-    expect(fake.calls[3].argv.slice(4)).toEqual(["--", "line1\nline2"]);
-    expect(fake.calls[4].argv).toEqual(["tmux", "paste-buffer", "-p", "-d", "-b", bufName, "-t", "%5"]);
-    expect(fake.calls[5].argv).toEqual(["tmux", "send-keys", "-t", "%5", "Enter"]);
+    const nonEpochCalls = fake.calls.filter((c) => c.argv[1] !== "display-message").map((c) => c.argv);
+    expect(nonEpochCalls[0]).toEqual(["tmux", "send-keys", "-t", "%5", "-l", "--", "hello\\;"]);
+    expect(nonEpochCalls[1]).toEqual(["tmux", "send-keys", "-t", "%5", "-l", "--", "world"]);
+    expect(nonEpochCalls[2]).toEqual(["tmux", "send-keys", "-t", "%5", "Enter"]);
+    expect(nonEpochCalls[3].slice(0, 3)).toEqual(["tmux", "set-buffer", "-b"]);
+    const buf1 = nonEpochCalls[3][3];
+    expect(nonEpochCalls[3].slice(4)).toEqual(["--", "line1\nline2\\;"]);
+    expect(nonEpochCalls[4]).toEqual(["tmux", "paste-buffer", "-p", "-d", "-b", buf1, "-t", "%5"]);
+    expect(nonEpochCalls[5]).toEqual(["tmux", "send-keys", "-t", "%5", "Enter"]);
+    expect(nonEpochCalls[6].slice(4)).toEqual(["--", "\\;"]);
     expect(sleeps).toEqual([75]);
 
     const failPaste = makeFakeRunner((argv) => {
+      if (argv[1] === "display-message") return { code: 0, stdout: `${E}\n` };
       if (argv[1] === "paste-buffer") return { code: 1, stderr: "can't find pane: %5" };
       return { code: 0 };
     });
     const failDriver = createDriver({ run: failPaste.run });
     let caught = null;
     try {
-      await failDriver.send("tmux:window:@1:%5", "text", { submit: true, paste: true });
+      await failDriver.send(ref, "text", { submit: true, paste: true });
     } catch (err) {
       caught = err;
     }
     expect(caught).toBeInstanceOf(LaneError);
     expect(caught.kind).toBe("notFound");
-    expect(failPaste.calls[2].argv.slice(0, 3)).toEqual(["tmux", "delete-buffer", "-b"]);
+    expect(failPaste.calls.some((c) => c.argv[1] === "delete-buffer")).toBe(true);
   });
 
-  test("keys passes tmux key names verbatim and ignores empty list", async () => {
-    const fake = makeFakeRunner(() => ({ code: 0 }));
+  test("keys passes tmux key names verbatim (escaping ';') and ignores empty list", async () => {
+    const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "display-message") return { code: 0, stdout: `${E}\n` };
+      return { code: 0 };
+    });
     const driver = createDriver({ run: fake.run });
-    await driver.keys("tmux:pane:%4:%4", []);
+    const ref = `tmux:pane:%4:%4:${E}`;
+    await driver.keys(ref, []);
     expect(fake.calls).toEqual([]);
-    await driver.keys("tmux:pane:%4:%4", ["C-c", "Escape", "Enter"]);
-    expect(fake.calls[0].argv).toEqual(["tmux", "send-keys", "-t", "%4", "C-c", "Escape", "Enter"]);
+    await driver.keys(ref, ["C-c", "Escape", ";", "Enter"]);
+    expect(fake.calls.at(-1)?.argv).toEqual(["tmux", "send-keys", "-t", "%4", "C-c", "Escape", "\\;", "Enter"]);
   });
 
   test("capture returns raw output without lines and trims only trailing blank padding with lines without stripping ANSI", async () => {
     const ansiRaw = "\x1b[31mred\x1b[0m\nline2\n\x1b[32mgreen\x1b[0m\n\n\n";
-    const fake = makeFakeRunner(() => ({ code: 0, stdout: ansiRaw }));
+    const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "display-message") return { code: 0, stdout: `${E}\n` };
+      return { code: 0, stdout: ansiRaw };
+    });
     const driver = createDriver({ run: fake.run });
+    const ref = `tmux:window:@1:%2:${E}`;
 
-    expect(await driver.capture("tmux:window:@1:%2", {})).toBe(ansiRaw);
-    expect(fake.calls[0].argv).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", "%2", "-S", "-"]);
+    expect(await driver.capture(ref, {})).toBe(ansiRaw);
+    expect(fake.calls[1].argv).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", "%2", "-S", "-"]);
 
-    expect(await driver.capture("tmux:window:@1:%2", { lines: 2 })).toBe("line2\n\x1b[32mgreen\x1b[0m");
-    expect(fake.calls[1].argv).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", "%2", "-S", "-2"]);
+    expect(await driver.capture(ref, { lines: 2 })).toBe("line2\n\x1b[32mgreen\x1b[0m");
+    expect(fake.calls[3].argv).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", "%2", "-S", "-2"]);
 
-    expect(await driver.capture("tmux:window:@1:%2", { lines: 0 })).toBe("");
+    expect(await driver.capture(ref, { lines: 0 })).toBe("");
   });
 
-  test("status returns unknown observation with activeAt from window_activity and null when shell is foreground, dead, or gone", async () => {
+  test("status returns unknown observation with activeAt from window_activity and null when shell is foreground, dead, stale epoch, or gone", async () => {
     const fixedNow = new Date("2026-12-08T12:00:00.000Z");
     const responses = [
-      { code: 0, stdout: "%5\t0\tclaude\t/bin/bash\t1700000000\tClaude Code\n" },
-      { code: 0, stdout: "%5\t0\t-bash\t/bin/bash\t1700000000\tbash\n" },
-      { code: 0, stdout: "%5\t0\tzsh\t\t1700000000\tzsh\n" },
-      { code: 0, stdout: "%5\t1\tclaude\tclaude\t1700000000\tdead\n" },
-      { code: 0, stdout: "\t\t\t\t\t\n" },
+      { code: 0, stdout: `${E}\t%5\t0\t99999999\tclaude\tenv -- /bin/bash\t1700000000\tClaude Code\n` },
+      { code: 0, stdout: `${E}\t%5\t0\t99999999\t-bash\tenv -- FOO=1 /bin/bash\t1700000000\tbash\n` },
+      { code: 0, stdout: `${E}\t%5\t0\t99999999\tzsh\t\t1700000000\tzsh\n` },
+      { code: 0, stdout: `${E}\t%5\t1\t99999999\tclaude\tclaude\t1700000000\tdead\n` },
+      { code: 0, stdout: `9999-1700000999\t%5\t0\t99999999\tclaude\tclaude\t1700000000\tother-server\n` },
       { code: 1, stderr: "can't find pane: %5" },
-      { code: 0, stdout: "%5\t0\tsh\tsh -c \"sleep 10\"\t1700000000\t\n" },
+      { code: 0, stdout: `${E}\t%5\t0\t99999999\tsh\tenv -- /bin/sh -c "sleep 10"\t1700000000\t\n` },
     ];
     let i = 0;
     const fake = makeFakeRunner(() => responses[i++]);
     const driver = createDriver({ run: fake.run, now: () => fixedNow });
+    const ref = `tmux:window:@1:%5:${E}`;
 
-    const obs = await driver.status("tmux:window:@1:%5");
+    const obs = await driver.status(ref);
     expect(fake.calls[0].argv).toEqual([
       "tmux",
       "display-message",
       "-p",
       "-t",
       "%5",
-      "#{pane_id}\t#{pane_dead}\t#{pane_current_command}\t#{pane_start_command}\t#{window_activity}\t#{pane_title}",
+      "#{pid}-#{start_time}\t#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_start_command}\t#{window_activity}\t#{pane_title}",
     ]);
     expect(obs).toEqual({
       state: "unknown",
@@ -757,13 +878,13 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
       app: "claude",
     });
 
-    expect(await driver.status("tmux:window:@1:%5")).toBeNull();
-    expect(await driver.status("tmux:window:@1:%5")).toBeNull();
-    expect(await driver.status("tmux:window:@1:%5")).toBeNull();
-    expect(await driver.status("tmux:window:@1:%5")).toBeNull();
-    expect(await driver.status("tmux:window:@1:%5")).toBeNull();
+    expect(await driver.status(ref)).toBeNull();
+    expect(await driver.status(ref)).toBeNull();
+    expect(await driver.status(ref)).toBeNull();
+    expect(await driver.status(ref)).toBeNull();
+    expect(await driver.status(ref)).toBeNull();
 
-    const shCmd = await driver.status("tmux:window:@1:%5");
+    const shCmd = await driver.status(ref);
     expect(shCmd?.state).toBe("unknown");
     expect(shCmd?.app).toBe("sh");
     expect(await driver.status("invalid-ref")).toBeNull();
@@ -771,9 +892,9 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
 
   test("watch emits initial, changes, null on gone, and stops immediately on AbortSignal", async () => {
     const seq = [
-      { code: 0, stdout: "%5\t0\tnode\t/bin/bash\t1700000001\tt1\n" },
-      { code: 0, stdout: "%5\t0\tnode\t/bin/bash\t1700000001\tt1\n" },
-      { code: 0, stdout: "%5\t0\tnode\t/bin/bash\t1700000005\tt2\n" },
+      { code: 0, stdout: `${E}\t%5\t0\t99999999\tnode\tenv -- /bin/bash\t1700000001\tt1\n` },
+      { code: 0, stdout: `${E}\t%5\t0\t99999999\tnode\tenv -- /bin/bash\t1700000001\tt1\n` },
+      { code: 0, stdout: `${E}\t%5\t0\t99999999\tnode\tenv -- /bin/bash\t1700000005\tt2\n` },
       { code: 1, stderr: "can't find pane: %5" },
     ];
     let idx = 0;
@@ -783,10 +904,11 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
       pollIntervalMs: 10,
       now: () => new Date("2026-12-08T12:00:00.000Z"),
     });
+    const ref = `tmux:window:@1:%5:${E}`;
 
     const seen = [];
     const ac = new AbortController();
-    await driver.watch("tmux:window:@1:%5", (o) => seen.push(o), ac.signal);
+    await driver.watch(ref, (o) => seen.push(o), ac.signal);
     expect(seen.length).toBe(3);
     expect(seen[0]?.title).toBe("t1");
     expect(seen[1]?.title).toBe("t2");
@@ -794,30 +916,39 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
 
     const ac2 = new AbortController();
     const slowDriver = createDriver({
-      run: async () => ({ code: 0, stdout: "%5\t0\tnode\t/bin/bash\t1700000001\tt1\n" }),
+      run: async () => ({ code: 0, stdout: `${E}\t%5\t0\t99999999\tnode\tenv -- /bin/bash\t1700000001\tt1\n` }),
       pollIntervalMs: 60000,
     });
     const seen2 = [];
-    const p = slowDriver.watch("tmux:window:@1:%5", (o) => seen2.push(o), ac2.signal);
+    const p = slowDriver.watch(ref, (o) => seen2.push(o), ac2.signal);
     await new Promise((r) => setTimeout(r, 15));
     ac2.abort();
     await p;
     expect(seen2.length).toBe(1);
   });
 
-  test("alive, rename, focus, close, isCurrent, and split build exact tmux arguments", async () => {
+  test("alive, rename, focus, close, isCurrent, and split build exact tmux arguments and enforce epoch", async () => {
     const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "display-message" && argv.includes("#{pid}-#{start_time}")) {
+        return { code: 0, stdout: `${E}\n` };
+      }
+      if (argv[1] === "list-panes" && argv.includes("-s")) {
+        return { code: 0, stdout: `${E}\t$2\t0\n` };
+      }
+      if (argv[1] === "list-panes") {
+        return { code: 0, stdout: `${E}\t@3\t0\n` };
+      }
       if (argv[1] === "display-message" && argv.some((a) => a.includes("#{pane_dead}"))) {
-        return { code: 0, stdout: "%5\t0\n" };
+        return { code: 0, stdout: `${E}\t%5\t0\n` };
       }
       if (argv[1] === "display-message" && argv.some((a) => a.includes("#{window_id}\t#{pane_id}"))) {
-        if (argv.includes("%5")) return { code: 0, stdout: "$2\t@3\t%5\n" };
-        return { code: 0, stdout: "$1\t@1\t%1\n" };
+        if (argv.includes("%5")) return { code: 0, stdout: `${E}\t$2\t@3\t%5\n` };
+        return { code: 0, stdout: `${E}\t$1\t@1\t%1\n` };
       }
       if (argv[1] === "display-message" && argv.some((a) => a === "#{session_id}")) {
         return { code: 0, stdout: "$1\n" };
       }
-      if (argv[1] === "split-window") return { code: 0, stdout: "%8\n" };
+      if (argv[1] === "split-window") return { code: 0, stdout: `${E}\t%8\n` };
       if (argv[1] === "kill-pane") return { code: 1, stderr: "can't find pane: %8" };
       return { code: 0 };
     });
@@ -827,32 +958,36 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
       env: { TMUX: "/tmp/tmux,1,0", TMUX_PANE: "%1", SHELL: "/bin/bash" },
     });
 
-    expect(await driver.alive("tmux:window:@3:%5")).toBe(true);
+    expect(await driver.alive(`tmux:session:$2:%5:${E}`)).toBe(true);
+    expect(await driver.alive(`tmux:window:@3:%5:${E}`)).toBe(true);
+    expect(await driver.alive(`tmux:pane:%5:%5:${E}`)).toBe(true);
     expect(await driver.alive("bad-ref")).toBe(false);
 
-    await driver.rename("tmux:session:$2:%5", "new.name");
-    await driver.rename("tmux:window:@3:%5", "new.win");
-    expect(fake.calls[1].argv).toEqual(["tmux", "rename-session", "-t", "$2", "--", "new_name"]);
-    expect(fake.calls[2].argv).toEqual(["tmux", "rename-window", "-t", "@3", "--", "new.win"]);
+    await driver.rename(`tmux:session:$2:%5:${E}`, "new.name");
+    await driver.rename(`tmux:window:@3:%5:${E}`, "new.win");
+    expect(fake.calls.some((c) => JSON.stringify(c.argv) === JSON.stringify(["tmux", "rename-session", "-t", "$2", "--", "new_name"]))).toBe(true);
+    expect(fake.calls.some((c) => JSON.stringify(c.argv) === JSON.stringify(["tmux", "rename-window", "-t", "@3", "--", "new.win"]))).toBe(true);
 
-    await driver.focus("tmux:window:@3:%5");
-    expect(fake.calls.slice(3, 8).map((c) => c.argv)).toEqual([
-      ["tmux", "display-message", "-p", "-t", "%5", "#{session_id}\t#{window_id}\t#{pane_id}"],
+    const beforeFocus = fake.calls.length;
+    await driver.focus(`tmux:window:@3:%5:${E}`);
+    expect(fake.calls.slice(beforeFocus).map((c) => c.argv)).toEqual([
+      ["tmux", "display-message", "-p", "-t", "%5", "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}"],
       ["tmux", "display-message", "-p", "-t", "%1", "#{session_id}"],
       ["tmux", "select-window", "-t", "@3"],
       ["tmux", "select-pane", "-t", "%5"],
       ["tmux", "switch-client", "-t", "$2"],
     ]);
 
-    expect(await driver.isCurrent("tmux:session:$1:%1")).toBe(true);
-    expect(await driver.isCurrent("tmux:window:@1:%1")).toBe(true);
-    expect(await driver.isCurrent("tmux:pane:%1:%1")).toBe(true);
-    expect(await driver.isCurrent("tmux:window:@3:%5")).toBe(false);
+    expect(await driver.isCurrent(`tmux:session:$1:%1:${E}`)).toBe(true);
+    expect(await driver.isCurrent(`tmux:window:@1:%1:${E}`)).toBe(true);
+    expect(await driver.isCurrent(`tmux:pane:%1:%1:${E}`)).toBe(true);
+    expect(await driver.isCurrent(`tmux:window:@3:%5:${E}`)).toBe(false);
+    expect(await driver.isCurrent("tmux:session:$1:%1:9999-1700000999")).toBe(false);
 
     const outside = createDriver({ run: fake.run, env: {} });
-    expect(await outside.isCurrent("tmux:pane:%1:%1")).toBe(false);
+    expect(await outside.isCurrent(`tmux:pane:%1:%1:${E}`)).toBe(false);
 
-    const splitRef = await driver.split("tmux:window:@3:%5", {
+    const splitRef = await driver.split(`tmux:window:@3:%5:${E}`, {
       cwd: "/work",
       split: "vertical",
       percentage: 30,
@@ -862,7 +997,7 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
       focus: true,
       zoom: true,
     });
-    expect(splitRef).toBe("tmux:pane:%8:%8");
+    expect(splitRef).toBe(`tmux:pane:%8:%8:${E}`);
     const splitStart = fake.calls.findIndex((c) => c.argv[1] === "split-window");
     expect(fake.calls.slice(splitStart, splitStart + 4).map((c) => c.argv)).toEqual([
       [
@@ -876,12 +1011,13 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
         "%5",
         "-c",
         "/work",
-        "-e",
-        "K=V",
         "-P",
         "-F",
-        "#{pane_id}",
+        "#{pid}-#{start_time}\t#{pane_id}",
         "--",
+        "env",
+        "--",
+        "K=V",
         "top",
       ],
       ["tmux", "select-pane", "-t", "%8", "-T", "monitor"],
@@ -889,15 +1025,19 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
       ["tmux", "resize-pane", "-Z", "-t", "%8"],
     ]);
 
-    await driver.close("tmux:pane:%8:%8");
-    await driver.close("tmux:session:$2:%5");
-    await driver.close("tmux:window:@3:%5");
+    await driver.close(`tmux:pane:%8:%8:${E}`);
+    await driver.close(`tmux:session:$2:%5:${E}`);
+    await driver.close(`tmux:window:@3:%5:${E}`);
     await driver.close("not-a-ref");
+
+    const beforeStaleClose = fake.calls.length;
+    await driver.close("tmux:window:@3:%5:9999-1700000999");
+    expect(fake.calls.slice(beforeStaleClose).some((c) => c.argv[1].startsWith("kill-"))).toBe(false);
   });
 
   test("open validates options and rolls back created session on split failure", async () => {
     const fake = makeFakeRunner((argv) => {
-      if (argv[1] === "new-session") return { code: 0, stdout: "$4\t@4\t%4\n" };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$4\t@4\t%4\n` };
       if (argv[1] === "split-window") return { code: 1, stderr: "size too small" };
       return { code: 0 };
     });
@@ -942,16 +1082,23 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
 
   test("focus outside tmux verifies pane exists and performs no client focus calls; invalid refs throw LaneError('notFound')", async () => {
     const fake = makeFakeRunner((argv) => {
-      if (argv[1] === "display-message") return { code: 0, stdout: "$1\t@2\t%3\n" };
+      if (argv[1] === "display-message") return { code: 0, stdout: `${E}\t$1\t@2\t%3\n` };
       return { code: 0 };
     });
     const outside = createDriver({ run: fake.run, env: {} });
-    await outside.focus("tmux:window:@2:%3");
+    await outside.focus(`tmux:window:@2:%3:${E}`);
     expect(fake.calls.map((c) => c.argv)).toEqual([
-      ["tmux", "display-message", "-p", "-t", "%3", "#{session_id}\t#{window_id}\t#{pane_id}"],
+      ["tmux", "display-message", "-p", "-t", "%3", "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}"],
     ]);
 
-    const invalidRefs = ["", "tmux:session:@1:%1", "tmux:window:$1:%1", "tmux:pane:@1:%1", "tmux:other:%1:%1"];
+    const invalidRefs = [
+      "",
+      "tmux:window:@1:%1",
+      `tmux:session:@1:%1:${E}`,
+      `tmux:window:$1:%1:${E}`,
+      `tmux:pane:@1:%1:${E}`,
+      `tmux:other:%1:%1:${E}`,
+    ];
     for (const bad of invalidRefs) {
       for (const op of [
         () => outside.send(bad, "x", { submit: false, paste: false }),
@@ -975,20 +1122,23 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
 
   test("split supports size and non-POSIX run wrapping, and tmux driver never imports screen-classifier", async () => {
     const fake = makeFakeRunner((argv) => {
-      if (argv[1] === "split-window") return { code: 0, stdout: "%12\n" };
+      if (argv[1] === "display-message" && argv.includes("#{pid}-#{start_time}")) {
+        return { code: 0, stdout: `${E}\n` };
+      }
+      if (argv[1] === "split-window") return { code: 0, stdout: `${E}\t%12\n` };
       if (argv[1] === "capture-pane") return { code: 0, stdout: "> \n" };
-      if (argv[1] === "display-message") return { code: 0, stdout: "fish\n" };
+      if (argv[1] === "display-message") return { code: 0, stdout: "99999999\tfish\n" };
       return { code: 0 };
     });
     const driver = createDriver({ run: fake.run, env: { SHELL: "/usr/bin/fish" } });
-    const ref = await driver.split("tmux:window:@1:%2", {
+    const ref = await driver.split(`tmux:window:@1:%2:${E}`, {
       cwd: "/work",
       split: "horizontal",
       size: 40,
       run: "echo hi",
     });
-    expect(ref).toBe("tmux:pane:%12:%12");
-    expect(fake.calls[0].argv).toEqual([
+    expect(ref).toBe(`tmux:pane:%12:%12:${E}`);
+    expect(fake.calls[1].argv).toEqual([
       "tmux",
       "split-window",
       "-d",
@@ -1001,7 +1151,9 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
       "/work",
       "-P",
       "-F",
-      "#{pane_id}",
+      "#{pid}-#{start_time}\t#{pane_id}",
+      "--",
+      "env",
       "--",
       "/usr/bin/fish",
     ]);
@@ -1019,8 +1171,11 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
 
   test("focus and open tolerate detached tmux servers with no attached client, and split zoom implies select-pane", async () => {
     const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "display-message" && argv.includes("#{pid}-#{start_time}")) {
+        return { code: 0, stdout: `${E}\n` };
+      }
       if (argv[1] === "display-message" && argv.some((a) => a.includes("#{window_id}\t#{pane_id}"))) {
-        return { code: 0, stdout: "$2\t@3\t%5\n" };
+        return { code: 0, stdout: `${E}\t$2\t@3\t%5\n` };
       }
       if (argv[1] === "display-message" && argv.some((a) => a === "#{session_id}")) {
         return { code: 0, stdout: "$1\n" };
@@ -1028,26 +1183,27 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
       if (argv[1] === "switch-client") {
         return { code: 1, stderr: "no current client\n" };
       }
-      if (argv[1] === "split-window") return { code: 0, stdout: "%15\n" };
+      if (argv[1] === "split-window") return { code: 0, stdout: `${E}\t%15\n` };
       return { code: 0 };
     });
     const detachedInside = createDriver({
       run: fake.run,
       env: { TMUX: "/tmp/tmux,1,0", TMUX_PANE: "%1" },
     });
-    await detachedInside.focus("tmux:session:$2:%5");
+    await detachedInside.focus(`tmux:session:$2:%5:${E}`);
     expect(fake.calls.some((c) => c.argv[1] === "switch-client" && c.argv[3] === "$2")).toBe(true);
 
     const outside = createDriver({ run: fake.run, env: {} });
-    await outside.split("tmux:window:@3:%5", { cwd: "/work", argv: ["top"], zoom: true });
+    await outside.split(`tmux:window:@3:%5:${E}`, { cwd: "/work", argv: ["top"], zoom: true });
     const splitCalls = fake.calls.slice(-3).map((c) => c.argv);
     expect(splitCalls[1]).toEqual(["tmux", "select-pane", "-t", "%15"]);
     expect(splitCalls[2]).toEqual(["tmux", "resize-pane", "-Z", "-t", "%15"]);
   });
 });
 
-describe("tmux driver: real tmux conformance and integration", () => {
+describe("tmux driver: real tmux conformance, Node lifecycle, and adversarial regressions", () => {
   const realTest = HAS_TMUX ? test : test.skip;
+  const realNodeTest = HAS_TMUX && HAS_NODE ? test : test.skip;
 
   realTest(
     HAS_TMUX
@@ -1079,111 +1235,347 @@ describe("tmux driver: real tmux conformance and integration", () => {
     60000,
   );
 
-  realTest(
-    HAS_TMUX
-      ? "real tmux handles inside-tmux window mode, group session lifecycle, isCurrent, adopt, focus, and dot/colon sanitization"
-      : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+  realNodeTest(
+    HAS_TMUX && HAS_NODE
+      ? "real Node child process completes open(run), send(paste+submit), and watch without exiting code 13"
+      : `skipped: requires tmux and node on PATH`,
     async () => {
-      const socket = `probe-64-int-${process.pid}`;
-      const workDir = await makeTempDir("lane-tmux-int-");
+      const socket = `probe-64-node-${process.pid}`;
+      const dir = await makeTempDir("lane-tmux-node-");
+      const script = join(dir, "driver-check.mjs");
+      const submittedFile = join(dir, "submitted.txt");
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k, v]) => typeof v === "string" && k !== "TMUX" && k !== "TMUX_PANE"),
+      );
+
+      const receiver = join(dir, "receiver.cjs");
+      writeFileSync(
+        receiver,
+        `const fs = require("node:fs");
+process.stdout.write("NODE_READY\\n");
+process.stdin.once("data", (b) => {
+  fs.writeFileSync(${JSON.stringify(submittedFile)}, b);
+  process.exit(0);
+});
+`,
+        "utf8",
+      );
+
+      writeFileSync(
+        script,
+        `import { createDriver } from ${JSON.stringify(DRIVER_MODULE_URL)};
+import { existsSync, readFileSync } from "node:fs";
+
+const driver = createDriver({ socket: ${JSON.stringify(socket)}, pollIntervalMs: 50, pasteSettleMs: 80 });
+const ref = await driver.open(null, {
+  name: "probe-64-node-lane",
+  cwd: ${JSON.stringify(dir)},
+  mode: "session",
+  focus: false,
+  windows: [{ panes: [{ run: ${JSON.stringify(`node ${JSON.stringify(receiver)}`)}, agent: true }] }],
+});
+const deadline = Date.now() + 5000;
+while (Date.now() < deadline && !(await driver.capture(ref, {})).includes("NODE_READY")) {
+  await new Promise((r) => setTimeout(r, 30));
+}
+const seen = [];
+const ac = new AbortController();
+const watching = driver.watch(ref, (obs) => seen.push(obs ? obs.state : null), ac.signal);
+await driver.send(ref, "hello-from-node;", { paste: true, submit: true });
+await watching;
+ac.abort();
+const payload = existsSync(${JSON.stringify(submittedFile)}) ? readFileSync(${JSON.stringify(submittedFile)}, "utf8") : "";
+await driver.close(ref);
+process.stdout.write(JSON.stringify({ seen, payload }));
+`,
+        "utf8",
+      );
+
       try {
-        const seed = spawnSync(
-          "tmux",
-          [
-            "-L",
-            socket,
-            "new-session",
-            "-d",
-            "-s",
-            "seed-proj",
-            "-n",
-            "control",
-            "-c",
-            workDir,
-            "-P",
-            "-F",
-            "#{session_id}\t#{window_id}\t#{pane_id}",
-            "--",
-            "/bin/bash",
-          ],
-          { encoding: "utf8" },
-        );
-        expect(seed.status).toBe(0);
-        const [seedSess, seedWin, seedPane] = seed.stdout.trim().split("\t");
-        const baseEnv = Object.fromEntries(
-          Object.entries(process.env).filter(([k, v]) => typeof v === "string" && k !== "TMUX" && k !== "TMUX_PANE"),
-        );
-        const insideDriver = createDriver({
-          socket,
-          env: {
-            ...baseEnv,
-            TMUX: `/tmp/tmux-probe/${socket},1,0`,
-            TMUX_PANE: seedPane,
-          },
-          pollIntervalMs: 50,
+        const res = spawnSync("node", [script], {
+          cwd: dir,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 20000,
         });
+        expect(res.status).toBe(0);
+        expect(res.stderr).not.toContain("Detected unsettled top-level await");
+        const parsed = JSON.parse(res.stdout);
+        expect(parsed.payload.trim()).toBe("hello-from-node;");
+        expect(parsed.seen[0]).toBe("unknown");
+        expect(parsed.seen.at(-1)).toBeNull();
+      } finally {
+        killAndVerifyProbeSocket(socket);
+      }
+    },
+    30000,
+  );
 
-        expect(await insideDriver.isCurrent(`tmux:session:${seedSess}:${seedPane}`)).toBe(true);
-        expect(await insideDriver.isCurrent(`tmux:window:${seedWin}:${seedPane}`)).toBe(true);
-        expect(await insideDriver.isCurrent(`tmux:pane:${seedPane}:${seedPane}`)).toBe(true);
+  /**
+   * @param {string} tag
+   * @param {(ctx: { socket: string, workDir: string, seedEpoch: string, seedSess: string, seedWin: string, seedPane: string, driver: import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").LaneDriver }) => Promise<void>} fn
+   */
+  async function withSeededTmux(tag, fn) {
+    const socket = `probe-64-${tag}-${process.pid}`;
+    const workDir = await makeTempDir(`lane-tmux-${tag}-`);
+    const baseEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([k, v]) => typeof v === "string" && k !== "TMUX" && k !== "TMUX_PANE"),
+    );
+    try {
+      const seed = spawnSync(
+        "tmux",
+        [
+          "-L",
+          socket,
+          "new-session",
+          "-d",
+          "-s",
+          "seed-proj",
+          "-n",
+          "control",
+          "-c",
+          workDir,
+          "-P",
+          "-F",
+          "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
+          "--",
+          "/bin/sleep",
+          "120",
+        ],
+        { encoding: "utf8" },
+      );
+      expect(seed.status).toBe(0);
+      const [seedEpoch, seedSess, seedWin, seedPane] = seed.stdout.trim().split("\t");
+      const driver = createDriver({
+        socket,
+        env: { ...baseEnv, TMUX: `/tmp/tmux-probe/${socket},1,0`, TMUX_PANE: seedPane },
+        pollIntervalMs: 50,
+      });
+      await fn({ socket, workDir, seedEpoch, seedSess, seedWin, seedPane, driver });
+    } finally {
+      killAndVerifyProbeSocket(socket);
+    }
+  }
 
-        const winRef = await insideDriver.open(null, {
-          name: "wr-inside-win",
+  realTest(
+    HAS_TMUX ? "real tmux enforces isCurrent and places after: 'last' rightmost past window gaps" : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    () =>
+      withSeededTmux("place", async ({ socket, workDir, seedEpoch, seedSess, seedWin, seedPane, driver }) => {
+        expect(await driver.isCurrent(`tmux:session:${seedSess}:${seedPane}:${seedEpoch}`)).toBe(true);
+        expect(await driver.isCurrent(`tmux:window:${seedWin}:${seedPane}:${seedEpoch}`)).toBe(true);
+        expect(await driver.isCurrent(`tmux:pane:${seedPane}:${seedPane}:${seedEpoch}`)).toBe(true);
+
+        spawnSync("tmux", ["-L", socket, "new-window", "-d", "-t", `${seedSess}:8`, "-n", "tail", "--", "/bin/sleep", "60"]);
+        const placedRef = await driver.open(null, {
+          name: "wr-rightmost",
           cwd: workDir,
           mode: "window",
-          after: "current",
+          after: "last",
           focus: false,
-          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(()=>{}, 60000)"], agent: true }] }],
+          windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
         });
-        expect(winRef.startsWith("tmux:window:@")).toBe(true);
-        expect(await insideDriver.find(null, "wr-inside-win")).toBe(winRef);
-        expect(await insideDriver.isCurrent(winRef)).toBe(false);
+        const winList = spawnSync("tmux", ["-L", socket, "list-windows", "-t", seedSess, "-F", "#{window_index}:#{window_name}"], {
+          encoding: "utf8",
+        }).stdout.trim().split("\n");
+        expect(winList).toContain("9:wr-rightmost");
+        await driver.close(placedRef);
+      }),
+    30000,
+  );
 
-        const paneId = winRef.split(":")[3];
-        const winId = winRef.split(":")[2];
-        expect(await insideDriver.adopt(null, paneId)).toBe(winRef);
-        expect(await insideDriver.adopt(null, winId)).toBe(winRef);
-        expect(await insideDriver.adopt(null, seedSess)).toBe(`tmux:session:${seedSess}:${seedPane}`);
+  realTest(
+    HAS_TMUX ? "real tmux passes trailing semicolons and single-element argv with spaces without tmux reparsing" : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    () =>
+      withSeededTmux("semi", async ({ socket, workDir, driver }) => {
+        const spacedExe = join(workDir, "record argv");
+        const argvOut = join(workDir, "argv-out.txt");
+        writeFileSync(spacedExe, `#!/bin/sh\nprintf '%s|%s\\n' "$#" "$LIST" > ${JSON.stringify(argvOut)}\n`, { mode: 0o700 });
+        await driver.open(null, {
+          name: "wr-spaced-argv",
+          cwd: workDir,
+          mode: "window",
+          focus: false,
+          windows: [{ panes: [{ argv: [spacedExe], env: { LIST: "a;b;" } }] }],
+        });
+        expect(await waitUntil(() => existsSync(argvOut))).toBe(true);
+        expect(readFileSync(argvOut, "utf8").trim()).toBe("0|a;b;");
 
-        const g1 = await insideDriver.open(null, {
+        const injRef = await driver.open(null, {
+          name: "wr-inj",
+          cwd: workDir,
+          mode: "window",
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sh", "-c", "sleep 60;", "set-option", "-g", "@probe_injected", "yes"], agent: true }] }],
+        });
+        const optCheck = spawnSync("tmux", ["-L", socket, "show-options", "-gv", "@probe_injected"], { encoding: "utf8" });
+        expect(optCheck.stdout.trim()).toBe("");
+        await driver.close(injRef);
+
+        const catRef = await driver.open(null, {
+          name: "wr-semi-send",
+          cwd: workDir,
+          mode: "window",
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/cat"], agent: true }] }],
+        });
+        await driver.send(catRef, "typed: x = 1;", { submit: true, paste: false });
+        await driver.send(catRef, ";", { submit: true, paste: true });
+        expect(
+          await waitUntil(async () => {
+            const cap = await driver.capture(catRef, {});
+            return cap.includes("typed: x = 1;") && cap.split("\n").some((l) => l.trim() === ";");
+          }),
+        ).toBe(true);
+        await driver.close(catRef);
+      }),
+    30000,
+  );
+
+  realTest(
+    HAS_TMUX ? "real tmux isolates Pane.env across panes/windows and isolates OpenOpts.env across grouped lanes" : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    () =>
+      withSeededTmux("env", async ({ workDir, driver }) => {
+        const envProbe = (file) => ["/bin/sh", "-c", `printf '%s:%s' "\${A-unset}" "\${B-unset}" > ${JSON.stringify(file)}; sleep 60`];
+        const [fW0P0, fW0P1, fW1P0, fG1, fG2] = ["w0p0.txt", "w0p1.txt", "w1p0.txt", "g1.txt", "g2.txt"].map((f) => join(workDir, f));
+
+        const envSessRef = await driver.open(null, {
+          name: "wr-env-iso",
+          cwd: workDir,
+          mode: "session",
+          focus: false,
+          windows: [
+            {
+              name: "w0",
+              panes: [
+                { argv: envProbe(fW0P0), env: { A: "pane0-only" }, agent: true },
+                { argv: envProbe(fW0P1), split: "horizontal" },
+              ],
+            },
+            { name: "w1", panes: [{ argv: envProbe(fW1P0) }] },
+          ],
+        });
+        expect(await waitUntil(() => existsSync(fW0P0) && existsSync(fW0P1) && existsSync(fW1P0))).toBe(true);
+        expect(readFileSync(fW0P0, "utf8")).toBe("pane0-only:unset");
+        expect(readFileSync(fW0P1, "utf8")).toBe("unset:unset");
+        expect(readFileSync(fW1P0, "utf8")).toBe("unset:unset");
+        await driver.close(envSessRef);
+
+        const g1 = await driver.open(null, {
           name: "wr-g1",
           cwd: workDir,
           mode: "window",
           group: { project: "seed-proj" },
+          env: { B: "lane1-only" },
           focus: false,
-          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(()=>{}, 60000)"], agent: true }] }],
+          windows: [{ panes: [{ argv: envProbe(fG1), agent: true }] }],
         });
-        const g2 = await insideDriver.open(null, {
+        const g2 = await driver.open(null, {
           name: "wr-g2",
           cwd: workDir,
           mode: "window",
           group: { project: "seed-proj" },
           focus: false,
-          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(()=>{}, 60000)"], agent: true }] }],
+          windows: [{ panes: [{ argv: envProbe(fG2), agent: true }] }],
         });
-        expect(g1.startsWith("tmux:window:@")).toBe(true);
-        expect(g2.startsWith("tmux:window:@")).toBe(true);
-        await insideDriver.close(g1);
-        expect(await insideDriver.alive(g1)).toBe(false);
-        expect(await insideDriver.alive(g2)).toBe(true);
-        await insideDriver.close(g2);
+        expect(await waitUntil(() => existsSync(fG1) && existsSync(fG2))).toBe(true);
+        expect(readFileSync(fG1, "utf8")).toBe("unset:lane1-only");
+        expect(readFileSync(fG2, "utf8")).toBe("unset:unset");
+        await driver.close(g1);
+        expect(await driver.alive(g1)).toBe(false);
+        expect(await driver.alive(g2)).toBe(true);
+        await driver.close(g2);
+      }),
+    30000,
+  );
 
-        const dotRef = await insideDriver.open(null, {
-          name: "v1.2:test",
+  realTest(
+    HAS_TMUX ? "real tmux keeps surviving session alive/focusable after agent pane exits and detects foreground bash child" : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    () =>
+      withSeededTmux("alive", async ({ workDir, driver }) => {
+        const aliveRef = await driver.open(null, {
+          name: "wr-surviving",
           cwd: workDir,
           mode: "session",
           focus: true,
-          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(()=>{}, 60000)"], agent: true }] }],
+          windows: [
+            {
+              panes: [
+                { argv: ["/bin/sleep", "60"] },
+                { argv: ["/bin/sleep", "60"], split: "horizontal", agent: true },
+              ],
+            },
+          ],
         });
-        expect(dotRef.startsWith("tmux:session:$")).toBe(true);
-        expect(await insideDriver.find(null, "v1.2:test")).toBe(dotRef);
-        await insideDriver.focus(dotRef);
-        await insideDriver.close(dotRef);
-        await insideDriver.close(winRef);
-      } finally {
-        killAndVerifyProbeSocket(socket);
-      }
-    },
+        expect(await driver.alive(aliveRef)).toBe(true);
+        await driver.keys(aliveRef, ["C-c"]);
+        expect(await waitUntil(async () => (await driver.status(aliveRef)) === null)).toBe(true);
+        expect(await driver.alive(aliveRef)).toBe(true);
+        await driver.focus(aliveRef);
+        await driver.close(aliveRef);
+
+        const fgRef = await driver.open(null, {
+          name: "wr-fg-bash",
+          cwd: workDir,
+          mode: "window",
+          focus: false,
+          windows: [
+            {
+              panes: [
+                {
+                  run: `bash -c 'printf "FG_READY\\n"; IFS= read -r line; printf "FG_DONE:%s\\n" "$line"'`,
+                  agent: true,
+                },
+              ],
+            },
+          ],
+        });
+        expect(await waitUntil(async () => (await driver.capture(fgRef, {})).includes("\nFG_READY\n"))).toBe(true);
+        expect((await driver.status(fgRef))?.state).toBe("unknown");
+        await driver.send(fgRef, "go", { submit: true, paste: false });
+        expect(await waitUntil(async () => (await driver.status(fgRef)) === null)).toBe(true);
+        expect(await driver.alive(fgRef)).toBe(true);
+        await driver.close(fgRef);
+      }),
+    30000,
+  );
+
+  realTest(
+    HAS_TMUX ? "real tmux binds references to server epoch so a restart cannot match or kill a new server's windows" : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    () =>
+      withSeededTmux("epoch", async ({ socket, workDir, seedEpoch, driver }) => {
+        const dotRef = await driver.open(null, {
+          name: "v1.2:test",
+          cwd: workDir,
+          mode: "session",
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
+        });
+        expect(await driver.find(null, "v1.2:test")).toBe(dotRef);
+        const dotPaneId = dotRef.split(":")[3];
+        expect(await driver.adopt(null, dotPaneId)).toContain(`:${dotPaneId}:${seedEpoch}`);
+
+        spawnSync("tmux", ["-L", socket, "kill-server"]);
+        await new Promise((r) => setTimeout(r, 150));
+        spawnSync("tmux", ["-L", socket, "new-session", "-d", "-s", "user-sess", "-n", "editor", "--", "/bin/sleep", "60"]);
+        spawnSync("tmux", ["-L", socket, "new-window", "-d", "-t", "user-sess:", "-n", "user-build", "--", "/bin/sleep", "60"]);
+
+        expect(await driver.alive(dotRef)).toBe(false);
+        expect(await driver.status(dotRef)).toBeNull();
+        await driver.close(dotRef);
+        const remainingWins = spawnSync("tmux", ["-L", socket, "list-windows", "-a", "-F", "#{window_name}"], {
+          encoding: "utf8",
+        }).stdout.trim().split("\n");
+        expect(remainingWins).toEqual(["editor", "user-build"]);
+
+        let staleErr = null;
+        try {
+          await driver.focus(dotRef);
+        } catch (err) {
+          staleErr = err;
+        }
+        expect(staleErr).toBeInstanceOf(LaneError);
+        expect(staleErr.kind).toBe("notFound");
+      }),
     30000,
   );
 });

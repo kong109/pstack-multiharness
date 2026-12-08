@@ -5,6 +5,80 @@ import { dirname, join } from "node:path";
 import { conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 
+test("find can issue a focus-only window reference", async () => {
+  const summary = await conformance(() => {
+    const driver = createTestDriver();
+    const aliases = new Map();
+    return {
+      ...driver,
+      async find(host, name) {
+        const pane = await driver.find(host, name);
+        if (pane === null) return null;
+        const window = `window/${pane}`;
+        aliases.set(window, pane);
+        return window;
+      },
+      focus: (ref) => driver.focus(aliases.get(ref) ?? ref),
+      close(ref) {
+        if (aliases.has(ref)) throw new Error("close requires an opened or split pane");
+        return driver.close(ref);
+      },
+    };
+  });
+  expect(summary.failed).toBe(0);
+  expect(summary.skipped.some((item) => item.includes("focus:false"))).toBe(false);
+});
+
+test.each(["unrelated", "missing"])("rename rejects a lookup pointing at a %s window", async (target) => {
+  await expect(conformance(async () => {
+    const driver = createTestDriver();
+    const unrelated = await driver.open(null, {
+      name: "existing", cwd: process.cwd(), mode: "window", focus: true,
+      windows: [{ panes: [{}] }],
+    });
+    let renamed;
+    return {
+      ...driver,
+      async rename(ref, name) {
+        await driver.rename(ref, name);
+        renamed = name;
+      },
+      async find(host, name) {
+        const ref = await driver.find(host, name);
+        if (ref === null || name !== renamed) return ref;
+        return target === "unrelated" ? unrelated : "missing-window";
+      },
+    };
+  })).rejects.toThrow(/rename updates name discoverable by find/);
+});
+
+test("a newly opened window is outside the caller's session", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return { ...driver, isCurrent: (ref) => driver.alive(ref) };
+  })).rejects.toThrow(/isCurrent returns boolean/);
+});
+
+test("a background session preserves focus in session mode", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    let view = null;
+    return {
+      ...driver,
+      currentView: () => view,
+      async open(host, opts) {
+        const ref = await driver.open(host, opts);
+        if (opts.mode === "session" || opts.focus) view = ref;
+        return ref;
+      },
+      async focus(ref) {
+        await driver.focus(ref);
+        view = ref;
+      },
+    };
+  }, { readFocus: (d) => d.currentView() })).rejects.toThrow(/focus:false/);
+});
+
 test("a simulated pane cannot overwrite a file named in its run text", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "lane-pane-run-"));
   try {
@@ -51,6 +125,55 @@ test("conformance reports a watch that never settles", async () => {
   }, { timeoutMs: 500, caseTimeoutMs: 1500 })).rejects.toThrow(/watch.*timed out/);
   expect(sawNull).toBe(true);
 }, 10000);
+
+test("send waits for pane startup and capture waits for submitted text", async () => {
+  const summary = await conformance(() => {
+    const driver = createTestDriver();
+    let started = false;
+    let statusPolled = false;
+    let outputReadyAt = 0;
+    return {
+      ...driver,
+      async status(ref) {
+        const obs = await driver.status(ref);
+        if (obs && !started) {
+          started = statusPolled;
+          statusPolled = true;
+          if (!started) return null;
+        }
+        return obs;
+      },
+      async send(ref, text, opts) {
+        if (!started) throw new Error("pane still starting");
+        outputReadyAt = Date.now() + 50;
+        return driver.send(ref, text, opts);
+      },
+      async capture(ref, opts) {
+        return Date.now() < outputReadyAt ? "" : driver.capture(ref, opts);
+      },
+    };
+  });
+  expect(summary.failed).toBe(0);
+});
+
+test("a live observation arriving after the startup deadline fails its case", async () => {
+  let delayed = false;
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async status(ref) {
+        const obs = await driver.status(ref);
+        if (obs && !delayed) {
+          delayed = true;
+          await new Promise((resolve) => setTimeout(resolve, 600));
+        }
+        return obs;
+      },
+    };
+  }, { timeoutMs: 300, caseTimeoutMs: 3000 })).rejects.toThrow(/status handles gone/);
+  expect(delayed).toBe(true);
+});
 
 test("opaque window refs, delayed startup and watch lasting until abort satisfy the contract", async () => {
   let checkedWindowFocus = false;
@@ -149,6 +272,40 @@ exec node "$@"
   }
 }, 20000);
 
+test("exec timeout may reject with an ordinary command failure", async () => {
+  const summary = await conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async exec(host, argv, opts) {
+        if (opts?.timeoutMs) throw new Error("command timed out");
+        return driver.exec(host, argv, opts);
+      },
+    };
+  });
+  expect(summary.failed).toBe(0);
+});
+
+test.each(["argv", "split"])("dropping %s pane environment fails conformance", async (mode) => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      open(host, opts) {
+        if (mode !== "argv") return driver.open(host, opts);
+        const windows = opts.windows.map((win) => ({
+          ...win,
+          panes: win.panes.map((pane) => pane.argv ? { ...pane, env: {} } : pane),
+        }));
+        return driver.open(host, { ...opts, windows });
+      },
+      split(ref, pane) {
+        return driver.split(ref, mode === "split" ? { ...pane, env: {} } : pane);
+      },
+    };
+  }, { timeoutMs: 500 })).rejects.toThrow(/pane environment/);
+});
+
 test("focus:false preserves the view that the caller can observe", async () => {
   await expect(conformance(() => {
     const driver = createTestDriver();
@@ -180,4 +337,41 @@ test.each(["open", "pane"])("ignoring the %s environment fails the marker cases"
       },
     };
   }, { timeoutMs: 500 })).rejects.toThrow(/open selects first agent|open two windows/);
+});
+
+test.skipIf(process.platform === "win32")("a Windows controller runs POSIX commands on a remote host with no hostOs override", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  try {
+    const summary = await conformance(() => {
+      const driver = createTestDriver();
+      return {
+        ...driver,
+        async open(host, opts) {
+          for (const pane of opts.windows.flatMap((win) => win.panes)) {
+            if (pane.run) {
+              const parsed = await driver.exec(host, ["sh", "-n", "-c", pane.run], {});
+              expect(parsed.code, parsed.stderr).toBe(0);
+            }
+          }
+          return driver.open(host, opts);
+        },
+      };
+    }, { host: "remote" });
+    expect(summary.failed).toBe(0);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a remote host can run panes in a read-only cwd", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lane-host-cwd-"));
+  const cwd = join(root, "read-only");
+  try {
+    await mkdir(cwd, { mode: 0o555 });
+    const result = await conformance(() => createTestDriver(), { host: "remote", cwd });
+    expect(result.failed).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

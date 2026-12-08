@@ -191,6 +191,7 @@ async function runLocalPut(localPath, hostPath) {
  *   setFind: (rule: Map<string, string | null> | Record<string, string | null> | ((host: string | null, name: string) => string | null | undefined) | null) => void,
  *   setEpoch: (valOrFn: string | null | ((host: string | null) => string | null)) => void,
  *   setReportsState: (rule: boolean | Set<string> | ((kind: string) => boolean)) => void,
+ *   readFocus: (host: string | null) => string | null,
  *   readPaneMarker: (path: string) => string | null,
  *   paneInfo: (session: string) => { windowIndex: number, paneIndex: number, isSplit: boolean, spec: Pane, host: string | null } | null,
  * }}
@@ -241,6 +242,8 @@ export function createTestDriver(options = {}) {
 
   /** @type {Map<string, SessionRecord>} */
   const sessions = new Map();
+  /** @type {Map<string | null, string>} */
+  const focusedSessions = new Map();
   /** @type {Map<string, string>} */
   const paneMarkers = new Map();
   /** @type {Map<string, PaneRecord>} */
@@ -384,13 +387,14 @@ export function createTestDriver(options = {}) {
     if (spec.run === undefined && spec.argv === undefined) {
       return { output: "", atShell: true };
     }
+    if (spec.run?.endsWith(` -e '${PANE_MARKER_PROGRAM}'`) ||
+        (spec.argv?.[1] === "-e" && spec.argv[2] === PANE_MARKER_PROGRAM)) {
+      const env = { ...baseEnv, ...openEnv, ...spec.env };
+      const text = env.LANE_CONF_PREFIX + env.LANE_CONF_SUFFIX;
+      if (env.LANE_CONF_PATH) paneMarkers.set(env.LANE_CONF_PATH, text);
+      return { output: `${text}\n`, atShell: false };
+    }
     if (typeof spec.run === "string") {
-      if (spec.run.endsWith(` -e '${PANE_MARKER_PROGRAM}'`)) {
-        const env = { ...baseEnv, ...openEnv, ...spec.env };
-        const text = env.LANE_CONF_PREFIX + env.LANE_CONF_SUFFIX;
-        if (env.LANE_CONF_PATH) paneMarkers.set(env.LANE_CONF_PATH, text);
-        return { output: `${text}\n`, atShell: false };
-      }
       return { output: `${spec.run}\n`, atShell: false };
     }
     if (Array.isArray(spec.argv)) {
@@ -423,6 +427,10 @@ export function createTestDriver(options = {}) {
     },
     setReportsState(rule) {
       reportsStateRule = rule;
+    },
+    readFocus(host) {
+      const session = sessions.get(focusedSessions.get(host));
+      return session && !session.closed ? session.id : null;
     },
     readPaneMarker(path) {
       return paneMarkers.get(path) ?? null;
@@ -545,6 +553,7 @@ export function createTestDriver(options = {}) {
         closed: false,
       });
 
+      if (opts.focus) focusedSessions.set(host, sessionId);
       calls.open.push({ host, opts, session: chosen.ref });
       return chosen.ref;
     },
@@ -681,7 +690,10 @@ export function createTestDriver(options = {}) {
 
     async focus(sessionRef) {
       const pane = panes.get(sessionRef);
-      if (pane) assertReachable(pane.host);
+      if (pane) {
+        assertReachable(pane.host);
+        if (!pane.closed) focusedSessions.set(pane.host, pane.sessionId);
+      }
       calls.focus.push({ session: sessionRef });
     },
 

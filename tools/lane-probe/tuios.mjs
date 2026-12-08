@@ -122,7 +122,7 @@ function parseInlineYamlMapping(text) {
       }
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if ((ch === "'" || ch === '"') && (part.trim() === "" || /:\s*$/.test(part))) {
       quote = ch;
       part += ch;
     } else if (ch === "{" || ch === "[") {
@@ -752,7 +752,6 @@ async function ensureMainSession(ctx) {
     return { session: ctx.state.mainSession, windowId: ctx.state.mainWindowId };
   }
   const name = `${ctx.prefix}-main`;
-  ctx.cleanup.sessions.add(name);
   const params = { name, window_name: "shell", width: 120, height: 40 };
   if (ctx.probeCwd) params.cwd = ctx.probeCwd;
   const created = await ctx.transport.call(ctx.tuiosHost, "new-session", params);
@@ -938,6 +937,14 @@ function toWindowsPath(remotePath) {
   return remotePath.replace(/\//g, "\\");
 }
 
+function toPowerShellPathExpr(remotePath) {
+  if (remotePath.startsWith("~/") || remotePath.startsWith("~\\")) {
+    const rel = remotePath.slice(2).replace(/\//g, "\\");
+    return `(Join-Path $env:USERPROFILE ${quotePowerShellSingle(rel)})`;
+  }
+  return quotePowerShellSingle(remotePath.replace(/\//g, "\\"));
+}
+
 async function readRemoteFileViaExec(ctx, remotePath) {
   const osKind = ctx.hostSpec.os;
   if (osKind === "windows") {
@@ -1011,10 +1018,7 @@ async function opPut(ctx) {
   ]);
   const directEvents = parseJsonLines(directRes.stdout);
   const directFail = directEvents.find((e) => e.event === "failed");
-  const directRefused =
-    directRes.code === 4 ||
-    directFail?.code === "forbidden" ||
-    /forbidden|files_roots/i.test(`${directRes.stdout}\n${directRes.stderr}`);
+  const directRefused = directRes.code === 4 || directFail?.code === "forbidden";
   if (!directRefused) {
     ctx.cleanup.remoteFiles.add(outsideTarget);
     await removeRemoteFile(ctx, outsideTarget);
@@ -1053,7 +1057,7 @@ async function opPut(ctx) {
               "-NoProfile",
               "-NonInteractive",
               "-Command",
-              `Move-Item -Force -LiteralPath ${quotePowerShellSingle(toWindowsPath(remoteDst))} -Destination ${quotePowerShellSingle(toWindowsPath(movedTarget))}`,
+              `Move-Item -Force -LiteralPath ${toPowerShellPathExpr(remoteDst)} -Destination ${toPowerShellPathExpr(movedTarget)}`,
             ])
           : await execOnHost(ctx, ["mv", "-f", remoteDst, movedTarget]);
       if (moveRes.exit === 0) {
@@ -1102,7 +1106,6 @@ async function opPut(ctx) {
 
 async function opOpen(ctx) {
   const sessName = `${ctx.prefix}-open`;
-  ctx.cleanup.sessions.add(sessName);
   const sessionParams = {
     name: sessName,
     window_name: "win-1",
@@ -1112,6 +1115,7 @@ async function opOpen(ctx) {
   if (ctx.probeCwd) sessionParams.cwd = ctx.probeCwd;
 
   const sess = await ctx.transport.call(ctx.tuiosHost, "new-session", sessionParams);
+  ctx.cleanup.sessions.add(sess.session ?? sessName);
   const win1Id = sess.window_id;
   if (!win1Id) {
     return {
@@ -1588,8 +1592,6 @@ async function opAlive(ctx) {
 async function opRename(ctx) {
   const oldSess = `${ctx.prefix}-rename-old`;
   const newSess = `${ctx.prefix}-rename-new`;
-  ctx.cleanup.sessions.add(oldSess);
-  ctx.cleanup.sessions.add(newSess);
 
   const created = await ctx.transport.call(ctx.tuiosHost, "new-session", {
     name: oldSess,
@@ -1597,6 +1599,7 @@ async function opRename(ctx) {
     width: 120,
     height: 40,
   });
+  ctx.cleanup.sessions.add(created.session ?? oldSess);
   const winId = created.window_id;
 
   await ctx.transport.call(ctx.tuiosHost, "set-window", {
@@ -1614,6 +1617,7 @@ async function opRename(ctx) {
     session: oldSess,
     name: newSess,
   });
+  ctx.cleanup.sessions.add(newSess);
   const sessionsAfter = extractSessionNames(
     await ctx.transport.call(ctx.tuiosHost, "list-sessions"),
   );
@@ -1665,7 +1669,6 @@ async function opFocus(ctx) {
 
 async function opClose(ctx) {
   const closeSess = `${ctx.prefix}-close`;
-  ctx.cleanup.sessions.add(closeSess);
 
   const created = await ctx.transport.call(ctx.tuiosHost, "new-session", {
     name: closeSess,
@@ -1673,6 +1676,7 @@ async function opClose(ctx) {
     width: 120,
     height: 40,
   });
+  ctx.cleanup.sessions.add(created.session ?? closeSess);
   const w1 = created.window_id;
   const split = await ctx.transport.call(ctx.tuiosHost, "split-window", {
     session: closeSess,
@@ -1866,14 +1870,14 @@ async function opSplit(ctx) {
 
 async function opAdopt(ctx) {
   const adoptSess = `${ctx.prefix}-adopt`;
-  ctx.cleanup.sessions.add(adoptSess);
 
-  await ctx.transport.call(ctx.tuiosHost, "new-session", {
+  const created = await ctx.transport.call(ctx.tuiosHost, "new-session", {
     name: adoptSess,
     window_name: "adopt-target",
     width: 120,
     height: 40,
   });
+  ctx.cleanup.sessions.add(created.session ?? adoptSess);
 
   const listed = extractWindows(
     await ctx.transport.call(ctx.tuiosHost, "list-windows", { session: adoptSess }),
@@ -1922,14 +1926,14 @@ async function opFind(ctx) {
   const { session: ownSession } = await ensureMainSession(ctx);
   const extSession = `${ctx.prefix}-ext`;
   const extWinName = `${ctx.prefix}-ext-win`;
-  ctx.cleanup.sessions.add(extSession);
 
-  await ctx.transport.call(ctx.tuiosHost, "new-session", {
+  const created = await ctx.transport.call(ctx.tuiosHost, "new-session", {
     name: extSession,
     window_name: extWinName,
     width: 120,
     height: 40,
   });
+  ctx.cleanup.sessions.add(created.session ?? extSession);
 
   const sessions = extractSessionNames(await ctx.transport.call(ctx.tuiosHost, "list-sessions"));
   const foundOwnSession = sessions.includes(ownSession);
@@ -2150,13 +2154,12 @@ async function remoteFileExists(ctx, remotePath) {
 
   try {
     if (ctx.hostSpec.os === "windows") {
-      const target = toWindowsPath(remotePath);
       const res = await execOnHost(ctx, [
         "powershell",
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        `if (Test-Path -LiteralPath ${quotePowerShellSingle(target)}) { Write-Output 'EXISTS' } else { Write-Output 'ABSENT' }`,
+        `if (Test-Path -LiteralPath ${toPowerShellPathExpr(remotePath)}) { Write-Output 'EXISTS' } else { Write-Output 'ABSENT' }`,
       ]);
       if (res.exit !== 0 || res.timedOut) return "unverified";
       if (res.stdout.includes("EXISTS")) return "exists";
@@ -2573,6 +2576,7 @@ function createFakeHostState({
   refuseRemoteEnv = false,
   refuseDirectCp = false,
   timeoutDirectCpAfterWrite = false,
+  timeoutReceiveCpAfterWrite = false,
   failFileRemove = false,
   failFileStat = false,
   timeoutFileExistExec = false,
@@ -2649,6 +2653,7 @@ function createFakeHostState({
     reachable,
     refuseDirectCp,
     timeoutDirectCpAfterWrite,
+    timeoutReceiveCpAfterWrite,
     sessions,
     files,
     nextSeq: () => ++seq,
@@ -2722,15 +2727,28 @@ function createFakeHostState({
               duration_ms: 2,
             };
           }
-          if (line.includes("Test-Path") || line.includes("test -e")) {
+          const psCmdMatch = line.match(/'-Command'\s+'((?:[^']|'')*)'/);
+          const psCmd = psCmdMatch ? psCmdMatch[1].replace(/''/g, "'") : line;
+          const resolveFakePsPath = (expr) => {
+            const clean = expr.trim();
+            const jp = clean.match(/^\(Join-Path\s+\$env:USERPROFILE\s+'((?:[^']|'')*)'\)$/i);
+            if (jp) return `~/${jp[1].replace(/''/g, "'").replace(/\\/g, "/")}`;
+            const lit = clean.match(/^'((?:[^']|'')*)'$/);
+            if (lit) return lit[1].replace(/''/g, "'").replace(/\\/g, "/");
+            return clean.replace(/\\/g, "/");
+          };
+          if (psCmd.includes("Test-Path") || line.includes("test -e")) {
             if (timeoutFileExistExec) {
               return { exit: 124, stdout: "", stderr: "timed out", timed_out: true, duration_ms: 5 };
             }
-            const normLine = line.replace(/\\/g, "/").toLowerCase();
-            const matched = [...files.keys()].some((k) =>
-              normLine.includes(k.replace(/^~\//, "").replace(/\\/g, "/").toLowerCase()),
-            );
-            if (line.includes("Test-Path")) {
+            if (psCmd.includes("Test-Path")) {
+              const m = psCmd.match(
+                /Test-Path\s+-LiteralPath\s+(\(Join-Path\s+\$env:USERPROFILE\s+'(?:[^']|'')*'\)|'(?:[^']|'')*')/,
+              );
+              const resolved = m ? resolveFakePsPath(m[1]).toLowerCase() : "";
+              const matched = Boolean(resolved) && !resolved.includes("%") && [...files.keys()].some(
+                (k) => k.replace(/\\/g, "/").toLowerCase() === resolved,
+              );
               return {
                 exit: 0,
                 stdout: Buffer.from(matched ? "EXISTS\r\n" : "ABSENT\r\n").toString("base64"),
@@ -2739,9 +2757,13 @@ function createFakeHostState({
                 duration_ms: 2,
               };
             }
+            const normLine = line.replace(/\\/g, "/").toLowerCase();
+            const matched = [...files.keys()].some((k) =>
+              normLine.includes(k.replace(/^~\//, "").replace(/\\/g, "/").toLowerCase()),
+            );
             return { exit: matched ? 0 : 1, stdout: "", stderr: "", timed_out: false, duration_ms: 2 };
           }
-          if (line.startsWith("mv -f ") || line.includes("Move-Item")) {
+          if (line.startsWith("mv -f ") || psCmd.includes("Move-Item")) {
             let srcPath = null;
             let dstPath = null;
             if (line.startsWith("mv -f ")) {
@@ -2749,15 +2771,17 @@ function createFakeHostState({
               srcPath = tokens[0];
               dstPath = tokens[1];
             } else {
-              const m = line.match(/-LiteralPath\s+'+([^']+)'+\s+-Destination\s+'+([^']+)'+/);
+              const m = psCmd.match(
+                /-LiteralPath\s+(\(Join-Path\s+\$env:USERPROFILE\s+'(?:[^']|'')*'\)|'(?:[^']|'')*')\s+-Destination\s+(\(Join-Path\s+\$env:USERPROFILE\s+'(?:[^']|'')*'\)|'(?:[^']|'')*')/,
+              );
               if (m) {
-                srcPath = m[1];
-                dstPath = m[2];
+                srcPath = resolveFakePsPath(m[1]);
+                dstPath = resolveFakePsPath(m[2]);
               }
             }
-            if (srcPath && dstPath) {
-              const normSrc = srcPath.replace(/^%USERPROFILE%[\\/]/i, "~/").replace(/\\/g, "/");
-              const normDst = dstPath.replace(/^%USERPROFILE%[\\/]/i, "~/").replace(/\\/g, "/");
+            if (srcPath && dstPath && !srcPath.includes("%") && !dstPath.includes("%")) {
+              const normSrc = srcPath.replace(/\\/g, "/");
+              const normDst = dstPath.replace(/\\/g, "/");
               const entry = [...files.entries()].find(
                 ([k]) => k.replace(/\\/g, "/").toLowerCase() === normSrc.toLowerCase(),
               );
@@ -2875,6 +2899,9 @@ function createFakeHostState({
         }
         case "rename-session": {
           const s = getSession(params.session);
+          if (sessions.has(params.name)) {
+            throw new TuiosRpcError("session_exists", `session ${params.name} exists`);
+          }
           sessions.delete(params.session);
           s.name = params.name;
           sessions.set(params.name, s);
@@ -3084,6 +3111,16 @@ function createFakeTransport(hostStates, virtualFs) {
               code: 4,
               stdout: `${JSON.stringify({ event: "failed", code: "forbidden", message: "outside files_roots", exit: 4 })}\n`,
               stderr: "forbidden: files_roots",
+              ms: 2,
+            };
+          }
+          if (!remotePath && state.timeoutReceiveCpAfterWrite) {
+            const recvPath = `~/Downloads/tuios/${path.basename(src)}`;
+            state.files.set(recvPath, content);
+            return {
+              code: 124,
+              stdout: "",
+              stderr: "Timed out after 30000ms",
               ms: 2,
             };
           }
@@ -3637,6 +3674,79 @@ hosts:
       await new Promise((resolve) => server.close(resolve));
       rmSync(sockPath, { force: true });
     }
+  });
+
+  check("Windows receive cp timeout with failing file-remove and file-stat detects leftover via $env:USERPROFILE", async () => {
+    const virtualFs = createVirtualFs();
+    const winState = createFakeHostState({
+      osKind: "windows",
+      version: "0.13.3",
+      instance: "inst-win-leftover",
+      bootId: "boot-win-leftover",
+      refuseDirectCp: true,
+      timeoutReceiveCpAfterWrite: true,
+      failFileRemove: true,
+      failFileStat: true,
+    });
+    const transport = createFakeTransport({ "win-box": winState }, virtualFs);
+    const report = await runHostProbe(
+      { key: "win-box", role: "Windows host", os: "windows", tuiosHost: "win-box", projects: "C:/Users/u/projects" },
+      {
+        issue: "54",
+        runId: "winlo",
+        transport,
+        fs: virtualFs,
+        localTmpDir: "/tmp/lane-probe-winlo",
+        sleep: async () => {},
+        statusWaitMs: 0,
+        shortWaitMs: 0,
+        pollIntervalMs: 0,
+      },
+    );
+    assert.equal(report.cleanup.ok, false, "leftover ~/Downloads/tuios file on Windows must fail cleanup.ok");
+    assert.ok(
+      report.cleanup.leftoverFiles.some((f) => f === "~/Downloads/tuios/probe-54-winlo-put.txt"),
+      `expected leftover path in leftoverFiles, got: ${JSON.stringify(report.cleanup.leftoverFiles)}`,
+    );
+    assert.equal(computeExitCode({ hosts: [report] }), 1);
+  });
+
+  check("pre-existing session with exact generated name or rename destination is not killed on creation failure", async () => {
+    const virtualFs = createVirtualFs();
+    const state = createFakeHostState({
+      osKind: "linux",
+      version: "0.13.3",
+      instance: "inst-coll",
+      bootId: "boot-coll",
+      initialSessions: ["probe-54-coll1-open", "probe-54-coll1-rename-new"],
+    });
+    const transport = createFakeTransport({ local: state }, virtualFs);
+    await runHostProbe(
+      { key: "local", role: "controller", os: "linux", tuiosHost: null, projects: null },
+      {
+        issue: "54",
+        runId: "coll1",
+        transport,
+        fs: virtualFs,
+        localTmpDir: "/tmp/lane-probe-coll",
+        sleep: async () => {},
+        statusWaitMs: 0,
+        shortWaitMs: 0,
+        pollIntervalMs: 0,
+      },
+    );
+    assert.equal(state.sessions.has("probe-54-coll1-open"), true, "pre-existing colliding open session must survive");
+    assert.equal(state.sessions.has("probe-54-coll1-rename-new"), true, "pre-existing colliding rename target must survive");
+  });
+
+  check("inline YAML mapping preserves fields after an apostrophe inside a plain scalar", () => {
+    const yaml = `
+hosts:
+  lab: { os: linux, projects: /home/o'brien/projects, tuios: lab-box }
+`;
+    const parsed = parseHostsConfig(yaml, "macos");
+    assert.equal(parsed.hosts[1].projects, "/home/o'brien/projects");
+    assert.equal(parsed.hosts[1].tuiosHost, "lab-box");
   });
 
   let passed = 0;

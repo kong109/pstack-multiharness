@@ -37,7 +37,26 @@ import {
   validateCase,
   validateSetupStep,
 } from "./policy.mjs";
-import { createRexAdapter, resolveRexBinary, startRexServer } from "./rex.mjs";
+import {
+  assertPaneIsolationReport,
+  createRexAdapter,
+  resolveRexBinary,
+  startRexServer,
+  verifyRexPaneIsolation,
+} from "./rex.mjs";
+
+export const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
+
+export class ParityTimeoutError extends Error {
+  constructor(tool, argv, timeoutMs) {
+    const cmdText = Array.isArray(argv) ? argv.join(" ") : String(argv ?? "");
+    super(`parity tool "${tool}" timed out after ${timeoutMs}ms: ${cmdText}`);
+    this.name = "ParityTimeoutError";
+    this.tool = tool;
+    this.argv = argv;
+    this.timeoutMs = timeoutMs;
+  }
+}
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, "../..");
@@ -75,6 +94,8 @@ function defaultExecCommand(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, {
     cwd: opts.cwd,
     env: opts.env,
+    timeout: opts.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+    killSignal: "SIGKILL",
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -86,16 +107,23 @@ function defaultExecCommand(cmd, args, opts = {}) {
   };
 }
 
-function defaultExecTool({ tool, binaryPath, nodePath, argv, cwd, env }) {
+function defaultExecTool({ tool, binaryPath, nodePath, argv, cwd, env, timeoutMs = DEFAULT_TOOL_TIMEOUT_MS }) {
   const execCmd = tool === "lane" ? nodePath : binaryPath;
   const execArgs = tool === "lane" ? [binaryPath, ...argv] : argv;
   const res = spawnSync(execCmd, execArgs, {
     cwd,
     env,
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  if (res.error) throw res.error;
+  if (res.error) {
+    if (res.error.code === "ETIMEDOUT") {
+      throw new ParityTimeoutError(tool, argv, timeoutMs);
+    }
+    throw res.error;
+  }
   return {
     code: res.status ?? 1,
     stdout: res.stdout ?? "",
@@ -372,6 +400,13 @@ export async function runParity(options = {}) {
   const execCommand = options.execCommand ?? defaultExecCommand;
   const execTool = options.execTool ?? defaultExecTool;
   const skipBinaryCheck = Boolean(options.skipBinaryCheck);
+  const toolTimeoutMs = options.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
+  if (!Number.isFinite(toolTimeoutMs) || toolTimeoutMs <= 0) {
+    throw new ParityRefusalError(
+      "invalid-timeout",
+      `toolTimeoutMs must be a positive number, got "${toolTimeoutMs}"`,
+    );
+  }
 
   if (only && only !== "workrex") {
     throw new ParityRefusalError("invalid-only", `unsupported --only value "${only}" (expected "workrex")`);
@@ -534,6 +569,26 @@ export async function runParity(options = {}) {
         });
       }
 
+      const probeDir = join(runRoot, "_probe");
+      if (typeof options.verifyPaneIsolation === "function") {
+        const probeReport = await options.verifyPaneIsolation({
+          rexAdapter,
+          serverEnv: rexServerHandle?.env ?? {},
+          probeDir,
+          prefix: runPrefix,
+        });
+        if (probeReport !== undefined) {
+          assertPaneIsolationReport(probeReport, rexServerHandle?.env ?? {});
+        }
+      } else if (!options.rex) {
+        await verifyRexPaneIsolation({
+          rexAdapter,
+          serverEnv: rexServerHandle?.env ?? {},
+          probeDir,
+          prefix: runPrefix,
+        });
+      }
+
       templateRepoDir = join(runRoot, "_tpl");
       const tplTmp = join(runRoot, "_tmp");
       const tplHome = join(runRoot, "_home");
@@ -649,6 +704,7 @@ export async function runParity(options = {}) {
               cwd: repoDir,
               env: toolEnv,
               stdin: "ignore",
+              timeoutMs: toolTimeoutMs,
             });
             if (tool === "lane" && res.code === 70) {
               slotResult = { missing: true, reason: "not implemented (exit 70 in setup)" };
@@ -704,6 +760,7 @@ export async function runParity(options = {}) {
           cwd: repoDir,
           env: toolEnv,
           stdin: "ignore",
+          timeoutMs: toolTimeoutMs,
         });
 
         if (tool === "lane" && mainRes.code === 70) {

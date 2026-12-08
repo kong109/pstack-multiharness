@@ -613,3 +613,108 @@ export function createRexAdapter({
     },
   };
 }
+
+function canonComparePath(p) {
+  if (typeof p !== "string" || p.length === 0) return "";
+  return canonicalPathWithParent(p);
+}
+
+export function assertPaneIsolationReport(report, expectedEnv = {}) {
+  if (!report || typeof report !== "object") {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      "Rex pane isolation probe returned no report",
+    );
+  }
+
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
+    if (!expectedEnv[key]) continue;
+    const actual = canonComparePath(report[key]);
+    const expected = canonComparePath(expectedEnv[key]);
+    if (!actual || actual !== expected) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `Rex pane login shell received wrong ${key}: expected "${expectedEnv[key]}", got "${report[key] ?? ""}"`,
+      );
+    }
+  }
+
+  if (expectedEnv.REX_SERVER && report.REX_SERVER !== expectedEnv.REX_SERVER) {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      `Rex pane login shell received wrong REX_SERVER: expected "${expectedEnv.REX_SERVER}", got "${report.REX_SERVER ?? ""}"`,
+    );
+  }
+
+  if (typeof report.WORKREX === "string" && report.WORKREX.trim().length > 0) {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      `Rex pane login shell found workrex on PATH: "${report.WORKREX.trim()}"`,
+    );
+  }
+
+  if (typeof report.LANE === "string" && report.LANE.trim().length > 0) {
+    throw new ParityRefusalError(
+      "rex-pane-isolation-failed",
+      `Rex pane login shell found lane on PATH: "${report.LANE.trim()}"`,
+    );
+  }
+}
+
+export async function verifyRexPaneIsolation({
+  rexAdapter,
+  serverEnv = {},
+  probeDir,
+  prefix = "lp-probe",
+  timeoutMs = 10_000,
+} = {}) {
+  mkdirSync(probeDir, { recursive: true });
+  const outFile = join(probeDir, "pane-isolation.env");
+  const tmpFile = `${outFile}.tmp`;
+  rmSync(outFile, { force: true });
+  rmSync(tmpFile, { force: true });
+
+  const session = rexAdapter.createSession(`${prefix}-probe`, probeDir);
+  try {
+    const pane = rexAdapter.createCasePane(session.sessionId, "probe-0", probeDir);
+    const quoteSingle = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+    const cmd = [
+      `printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_STATE_HOME=%s\\nXDG_CACHE_HOME=%s\\nREX_SERVER=%s\\nWORKREX=%s\\nLANE=%s\\n'`,
+      `"$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$REX_SERVER"`,
+      `"$(command -v workrex 2>/dev/null || true)"`,
+      `"$(command -v lane 2>/dev/null || true)"`,
+      `> ${quoteSingle(tmpFile)} && mv ${quoteSingle(tmpFile)} ${quoteSingle(outFile)}`,
+    ].join(" ");
+
+    rexAdapter.blockCall(pane.blockId, "write", { data: `${cmd}\n` });
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !existsSync(outFile)) {
+      await sleep(50);
+    }
+
+    if (!existsSync(outFile)) {
+      throw new ParityRefusalError(
+        "rex-pane-isolation-failed",
+        `timed out after ${timeoutMs}ms waiting for Rex pane login shell isolation probe`,
+      );
+    }
+
+    const raw = readFileSync(outFile, "utf8");
+    const report = {};
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf("=");
+      if (idx === -1) continue;
+      report[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+
+    assertPaneIsolationReport(report, serverEnv);
+    return report;
+  } finally {
+    rmSync(outFile, { force: true });
+    rmSync(tmpFile, { force: true });
+    if (typeof rexAdapter.resetSessions === "function") {
+      rexAdapter.resetSessions();
+    }
+  }
+}

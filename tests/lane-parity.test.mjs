@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseCliArgs, runParity } from "../tools/lane-parity.mjs";
+import { ParityTimeoutError, parseCliArgs, runParity } from "../tools/lane-parity.mjs";
 import { expandCase, loadCases } from "../tools/lane-parity/cases.mjs";
 import {
   ParityLeakError,
@@ -50,13 +50,16 @@ import {
 } from "../tools/lane-parity/policy.mjs";
 import { assertProjectConfigsSafe } from "../tools/lane-parity/project-config.mjs";
 import {
+  assertPaneIsolationReport,
   createRexAdapter,
   createShortSocketDir,
   isPidAlive,
   resolveRexBinary,
   startRexServer,
   stopRexServer,
+  verifyRexPaneIsolation,
 } from "../tools/lane-parity/rex.mjs";
+import { DEFAULT_TOOL_TIMEOUT_MS } from "../tools/lane-parity/runner.mjs";
 import { formatProgramStatus } from "../tools/lane-parity/stub-agent.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -2107,5 +2110,487 @@ describe("runParity end-to-end orchestration with fakes", () => {
         },
       }),
     ).toThrow(ParityRefusalError);
+  });
+});
+
+describe("isolated Rex server child process, startup pane check, N5 real child env/stdin/git, and N6 timeout", () => {
+  test("startRexServer/stopRexServer run isolated server env, isolate login shell, escalate SIGTERM->SIGKILL, and never call rex server stop", async () => {
+    const dir = makeTempDir("lp-fake-rex-srv-");
+    const serverRecordPath = join(dir, "server-record.json");
+    const loginReportPath = join(dir, "login-shell.env");
+    const forbiddenStopMarker = join(dir, "forbidden-stop.txt");
+    const ignoreTermFlag = join(dir, "ignore-term.flag");
+
+    const fakeRexPath = join(dir, "fake-rex");
+    writeWrapperScript(
+      fakeRexPath,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+
+const args = process.argv.slice(2);
+if (args[0] === "server" && args[1] === "stop") {
+  fs.writeFileSync(${JSON.stringify(forbiddenStopMarker)}, "CALLED\\n");
+  process.exit(0);
+}
+if (args[0] === "server" && args[1] === "run") {
+  const listenIdx = args.indexOf("--listen");
+  const listenAddr = listenIdx !== -1 ? args[listenIdx + 1] : "";
+  const sockPath = listenAddr.replace(/^unix:\\/\\//, "");
+  fs.writeFileSync(
+    ${JSON.stringify(serverRecordPath)},
+    JSON.stringify({ argv: args, env: process.env, pid: process.pid }),
+  );
+  const sh = spawnSync(
+    "/bin/sh",
+    [
+      "-l",
+      "-c",
+      'printf "HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_STATE_HOME=%s\\nXDG_CACHE_HOME=%s\\nREX_SERVER=%s\\nWORKREX=%s\\nLANE=%s\\n" "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$REX_SERVER" "$(command -v workrex 2>/dev/null || true)" "$(command -v lane 2>/dev/null || true)"',
+    ],
+    { env: process.env, encoding: "utf8" },
+  );
+  fs.writeFileSync(${JSON.stringify(loginReportPath)}, sh.stdout || "");
+  fs.writeFileSync(sockPath, "ready\\n");
+
+  if (fs.existsSync(${JSON.stringify(ignoreTermFlag)})) {
+    process.on("SIGTERM", () => {});
+  } else {
+    process.on("SIGTERM", () => process.exit(0));
+  }
+  setInterval(() => {}, 1000);
+  return;
+}
+if (args.includes("whoami")) {
+  const sIdx = args.indexOf("-S");
+  const addr = sIdx !== -1 ? args[sIdx + 1] : "";
+  const sockPath = addr.replace(/^unix:\\/\\//, "");
+  if (args.includes("--autostart=false") && fs.existsSync(sockPath)) {
+    process.stdout.write(JSON.stringify({ endpoint: addr }));
+    process.exit(0);
+  }
+  process.exit(1);
+}
+process.exit(1);
+`,
+    );
+
+    const makeServerDirs = (tag) => ({
+      home: join(dir, tag, "home"),
+      config: join(dir, tag, "config"),
+      state: join(dir, tag, "state"),
+      cache: join(dir, tag, "cache"),
+      claude: join(dir, tag, "claude"),
+      tmp: join(dir, tag, "tmp"),
+    });
+
+    // Run 1: clean SIGTERM stop
+    const dirs1 = makeServerDirs("s1");
+    const handle1 = await startRexServer({
+      rexBin: fakeRexPath,
+      serverDirs: dirs1,
+      sourceEnv: {
+        HOME: "/home/operator",
+        USER: "operator",
+        SHELL: "/bin/sh",
+        PATH: "/opt/evil/bin:/usr/bin:/bin",
+        SSH_AUTH_SOCK: "/tmp/ssh.sock",
+        GH_TOKEN: "ghp_secret",
+        REX_SESSION: "session:caller",
+        REX_BLOCK: "block:caller",
+        WORKREX_STATUS_FILE: "/tmp/wx",
+      },
+      readyTimeoutMs: 5000,
+    });
+    tempDirs.push(handle1.socketDir);
+
+    try {
+      expect(handle1.isAlive()).toBe(true);
+      expect(isPidAlive(handle1.pid)).toBe(true);
+      const rec = JSON.parse(readFileSync(serverRecordPath, "utf8"));
+      expect(rec.argv).toEqual([
+        "server",
+        "run",
+        "--listen",
+        handle1.address,
+        "--state-dir",
+        handle1.stateDir,
+        "--restore=false",
+        "--config",
+        handle1.emptyConfigPath,
+      ]);
+      for (const k of Object.keys(rec.env)) {
+        expect(REX_SERVER_ENV_ALLOWLIST.has(k)).toBe(true);
+        expect(k.startsWith("WORKREX_")).toBe(false);
+      }
+      expect(rec.env.HOME).toBe(dirs1.home);
+      expect(rec.env.XDG_CONFIG_HOME).toBe(dirs1.config);
+      expect(rec.env.XDG_STATE_HOME).toBe(dirs1.state);
+      expect(rec.env.XDG_CACHE_HOME).toBe(dirs1.cache);
+      expect(rec.env.CLAUDE_CONFIG_DIR).toBe(dirs1.claude);
+      expect(rec.env.TMPDIR).toBe(dirs1.tmp);
+      expect(rec.env.REX_SERVER).toBe(handle1.address);
+      expect(rec.env.SSH_AUTH_SOCK).toBeUndefined();
+      expect(rec.env.GH_TOKEN).toBeUndefined();
+      expect(rec.env.REX_SESSION).toBeUndefined();
+      expect(rec.env.REX_BLOCK).toBeUndefined();
+      expect(rec.env.USER).toBeUndefined();
+      expect(rec.env.PATH).not.toContain("/opt/evil/bin");
+
+      const loginRaw = readFileSync(loginReportPath, "utf8");
+      const loginReport = {};
+      for (const line of loginRaw.split(/\r?\n/)) {
+        const idx = line.indexOf("=");
+        if (idx !== -1) loginReport[line.slice(0, idx)] = line.slice(idx + 1);
+      }
+      expect(() => assertPaneIsolationReport(loginReport, handle1.env)).not.toThrow();
+      expect(loginReport.WORKREX).toBe("");
+      expect(loginReport.LANE).toBe("");
+    } finally {
+      await handle1.stop();
+    }
+    expect(handle1.isAlive()).toBe(false);
+    expect(isPidAlive(handle1.pid)).toBe(false);
+    expect(existsSync(forbiddenStopMarker)).toBe(false);
+
+    // Run 2: child ignores SIGTERM -> stopRexServer escalates to SIGKILL
+    writeFileSync(ignoreTermFlag, "1\n");
+    const dirs2 = makeServerDirs("s2");
+    const handle2 = await startRexServer({
+      rexBin: fakeRexPath,
+      serverDirs: dirs2,
+      sourceEnv: { SHELL: "/bin/sh" },
+      readyTimeoutMs: 5000,
+    });
+    tempDirs.push(handle2.socketDir);
+
+    await stopRexServer(handle2, { sigtermTimeoutMs: 200, sigkillTimeoutMs: 2000 });
+    expect(handle2.isAlive()).toBe(false);
+    expect(isPidAlive(handle2.pid)).toBe(false);
+    expect(existsSync(forbiddenStopMarker)).toBe(false);
+  });
+
+  const realRexBin = resolveRexBinary({ sourceEnv: process.env });
+  test.skipIf(!realRexBin)(
+    "real isolated Rex server pane login shell receives run HOME/XDG/REX_SERVER and finds no workrex or lane",
+    async () => {
+      const root = makeTempDir("lp-real-rex-");
+      const serverDirs = {
+        home: join(root, "home"),
+        config: join(root, "config"),
+        state: join(root, "state"),
+        cache: join(root, "cache"),
+        claude: join(root, "claude"),
+        tmp: join(root, "tmp"),
+      };
+
+      const handle = await startRexServer({
+        rexBin: realRexBin,
+        serverDirs,
+        sourceEnv: process.env,
+        readyTimeoutMs: 15_000,
+      });
+
+      const sockDir = handle.socketDir;
+      const pid = handle.pid;
+      try {
+        expect(handle.isAlive()).toBe(true);
+        expect(Buffer.byteLength(handle.socketPath)).toBeLessThan(104);
+
+        const adapter = createRexAdapter({
+          rexBin: realRexBin,
+          server: handle.address,
+          socketDir: handle.socketDir,
+          serverEnv: handle.env,
+        });
+
+        const report = await verifyRexPaneIsolation({
+          rexAdapter: adapter,
+          serverEnv: handle.env,
+          probeDir: join(root, "probe"),
+          prefix: "lp-real-pane",
+          timeoutMs: 10_000,
+        });
+
+        expect(report.WORKREX).toBe("");
+        expect(report.LANE).toBe("");
+        expect(report.REX_SERVER).toBe(handle.address);
+      } finally {
+        await handle.stop();
+        rmSync(sockDir, { recursive: true, force: true });
+      }
+
+      expect(handle.isAlive()).toBe(false);
+      expect(isPidAlive(pid)).toBe(false);
+      expect(existsSync(sockDir)).toBe(false);
+    },
+  );
+
+  test("runParity refuses startup when pane isolation check fails and cleans up server and dirs", async () => {
+    const dir = makeTempDir("lp-startup-probe-");
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake\n");
+    const baselineFile = join(dir, "base.json");
+    writeFileSync(baselineFile, JSON.stringify({ version: 1, cases: { "list-1": { exit: 0 } } }));
+
+    const badReports = [
+      { WORKREX: "/usr/bin/workrex", LANE: "" },
+      { WORKREX: "", LANE: "/usr/bin/lane" },
+      { HOME: "/home/operator", WORKREX: "", LANE: "" },
+      { XDG_CONFIG_HOME: "/home/operator/.config", WORKREX: "", LANE: "" },
+    ];
+
+    for (const bad of badReports) {
+      let stopped = false;
+      let capturedSockDir = null;
+      let toolCalls = 0;
+      const rex = createFakeRex();
+
+      await expect(
+        runParity({
+          cases: [{ name: "list-1", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+          baseline: baselineFile,
+          laneEntry: { path: laneEntryPath, exists: true },
+          rex: rex.adapter,
+          startRexServer: async ({ serverDirs }) => {
+            capturedSockDir = makeTempDir("lp-probe-sock-");
+            const address = `unix://${join(capturedSockDir, "s.sock")}`;
+            const env = buildRexServerEnv({ serverDirs, rexServer: address });
+            return {
+              address,
+              socketDir: capturedSockDir,
+              env,
+              isAlive: () => !stopped,
+              async stop() {
+                stopped = true;
+              },
+            };
+          },
+          verifyPaneIsolation: async ({ serverEnv }) => ({
+            HOME: serverEnv.HOME,
+            XDG_CONFIG_HOME: serverEnv.XDG_CONFIG_HOME,
+            XDG_STATE_HOME: serverEnv.XDG_STATE_HOME,
+            XDG_CACHE_HOME: serverEnv.XDG_CACHE_HOME,
+            REX_SERVER: serverEnv.REX_SERVER,
+            WORKREX: "",
+            LANE: "",
+            ...bad,
+          }),
+          execTool: () => {
+            toolCalls += 1;
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toThrow(ParityRefusalError);
+
+      expect(toolCalls).toBe(0);
+      expect(stopped).toBe(true);
+      expect(existsSync(capturedSockDir)).toBe(false);
+    }
+
+    // Passing startup pane isolation check lets runParity execute normally
+    let okStopped = false;
+    let okSockDir = null;
+    const okRes = await runParity({
+      cases: [{ name: "list-1", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+      baseline: baselineFile,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: createFakeRex().adapter,
+      startRexServer: async ({ serverDirs }) => {
+        okSockDir = makeTempDir("lp-probe-ok-sock-");
+        const address = `unix://${join(okSockDir, "s.sock")}`;
+        const env = buildRexServerEnv({ serverDirs, rexServer: address });
+        return {
+          address,
+          socketDir: okSockDir,
+          env,
+          isAlive: () => !okStopped,
+          async stop() {
+            okStopped = true;
+          },
+        };
+      },
+      verifyPaneIsolation: async ({ serverEnv }) => ({
+        HOME: serverEnv.HOME,
+        XDG_CONFIG_HOME: serverEnv.XDG_CONFIG_HOME,
+        XDG_STATE_HOME: serverEnv.XDG_STATE_HOME,
+        XDG_CACHE_HOME: serverEnv.XDG_CACHE_HOME,
+        REX_SERVER: serverEnv.REX_SERVER,
+        WORKREX: "",
+        LANE: "",
+      }),
+      execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    expect(okRes.exitCode).toBe(0);
+    expect(okStopped).toBe(true);
+    expect(existsSync(okSockDir)).toBe(false);
+  });
+
+  test("N5: real child process receives only allowlisted env, scrubbed PATH, non-TTY EOF stdin, and run git identity", async () => {
+    const dir = makeTempDir("lp-n5-real-child-");
+    const reportPath = join(dir, "child-report.json");
+    const nodeRoot = join(dir, "wx-node-root");
+    const nodeBin = join(nodeRoot, "bin");
+    const wxInstalledDir = join(dir, "installed-wx");
+    const laneInstalledDir = join(dir, "installed-lane");
+    for (const d of [nodeBin, wxInstalledDir, laneInstalledDir]) mkdirSync(d, { recursive: true });
+    writeWrapperScript(join(wxInstalledDir, "workrex"), "#!/bin/sh\nexit 0\n");
+    writeWrapperScript(join(laneInstalledDir, "lane"), "#!/bin/sh\nexit 0\n");
+
+    const laneScript = join(dir, "lane.mjs");
+    writeFileSync(
+      laneScript,
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+
+const stdinData = readFileSync(0, "utf8");
+const gitUser = spawnSync("git", ["config", "user.name"], { encoding: "utf8" }).stdout.trim();
+const gitEmail = spawnSync("git", ["config", "user.email"], { encoding: "utf8" }).stdout.trim();
+const gitGpg = spawnSync("git", ["config", "commit.gpgsign"], { encoding: "utf8" }).stdout.trim();
+
+writeFileSync(
+  ${JSON.stringify(reportPath)},
+  JSON.stringify({
+    env: process.env,
+    isTTY: Boolean(process.stdin.isTTY),
+    stdinData,
+    gitUser,
+    gitEmail,
+    gitGpg,
+    cwd: process.cwd(),
+  }),
+);
+process.stdout.write("ok\\n");
+`,
+      "utf8",
+    );
+
+    const baselineFile = join(dir, "baseline.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({ version: 1, cases: { "n5-check": { exit: 0, stdout: "ok\n" } } }),
+      "utf8",
+    );
+
+    const rex = createFakeRex();
+    const res = await runParity({
+      cases: [{ name: "n5-check", command: "list", setup: [], argv: ["list"], compare: ["exit", "stdout"] }],
+      baseline: baselineFile,
+      laneEntry: { path: laneScript, exists: true },
+      nodePath: process.execPath,
+      rex: rex.adapter,
+      sourceEnv: {
+        HOME: dir,
+        USER: "tester",
+        PATH: `${nodeBin}:${wxInstalledDir}:${laneInstalledDir}:/usr/bin:/bin`,
+        WORKREX_NODE_ROOT: nodeRoot,
+        WORKREX_STATUS_FILE: "/tmp/should-not-leak",
+        SECRET_TOKEN: "top-secret-must-not-appear",
+        REX_SESSION: "session:caller-must-not-leak",
+        REX_BLOCK: "block:caller-must-not-leak",
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    const report = JSON.parse(readFileSync(reportPath, "utf8"));
+
+    for (const key of Object.keys(report.env)) {
+      expect(TOOL_ENV_ALLOWLIST.has(key)).toBe(true);
+      expect(key.startsWith("WORKREX_")).toBe(false);
+    }
+    expect(report.env.SECRET_TOKEN).toBeUndefined();
+    expect(report.env.WORKREX_STATUS_FILE).toBeUndefined();
+    expect(report.env.WORKREX_NODE_ROOT).toBeUndefined();
+    expect(report.env.REX_SERVER).toStartWith("unix://");
+    expect(report.env.REX_SESSION).not.toBe("session:caller-must-not-leak");
+    expect(report.env.REX_BLOCK).not.toBe("block:caller-must-not-leak");
+    expect(report.env.PATH).not.toContain(nodeBin);
+    expect(report.env.PATH).not.toContain(wxInstalledDir);
+    expect(report.env.PATH).not.toContain(laneInstalledDir);
+    expect(report.env.XDG_CONFIG_HOME).toBeTruthy();
+    expect(report.env.XDG_STATE_HOME).toBeTruthy();
+    expect(report.env.XDG_CACHE_HOME).toBeTruthy();
+    expect(report.env.CLAUDE_CONFIG_DIR).toBeTruthy();
+    expect(report.env.TMPDIR).toBeTruthy();
+    expect(report.env.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(report.env.GIT_CONFIG_GLOBAL).toBe(join(report.env.XDG_CONFIG_HOME, "gitconfig"));
+
+    expect(report.isTTY).toBe(false);
+    expect(report.stdinData).toBe("");
+    expect(report.gitUser).toBe("Parity Test");
+    expect(report.gitEmail).toBe("parity@example.test");
+    expect(report.gitGpg).toBe("false");
+  });
+
+  test("N6: tool call timeout throws ParityTimeoutError, kills SIGTERM-ignoring child, stops server, and cleans up", async () => {
+    expect(DEFAULT_TOOL_TIMEOUT_MS).toBe(30_000);
+
+    const dir = makeTempDir("lp-n6-timeout-");
+    const pidFile = join(dir, "child.pid");
+    const runRootFile = join(dir, "runroot.txt");
+
+    const hangingLane = join(dir, "lane.mjs");
+    writeFileSync(
+      hangingLane,
+      `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+process.on("SIGTERM", () => {});
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+writeFileSync(${JSON.stringify(runRootFile)}, join(process.env.TMPDIR, "..", ".."));
+setTimeout(() => {}, 10_000);
+`,
+      "utf8",
+    );
+
+    const baselineFile = join(dir, "baseline.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({ version: 1, cases: { "hang-case": { exit: 0 } } }),
+      "utf8",
+    );
+
+    let serverStopped = false;
+    let sockDir = null;
+    const rex = createFakeRex();
+    const startedAt = Date.now();
+
+    await expect(
+      runParity({
+        cases: [{ name: "hang-case", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+        baseline: baselineFile,
+        laneEntry: { path: hangingLane, exists: true },
+        nodePath: process.execPath,
+        toolTimeoutMs: 250,
+        rex: rex.adapter,
+        startRexServer: async ({ serverDirs }) => {
+          sockDir = makeTempDir("lp-n6-sock-");
+          const address = `unix://${join(sockDir, "s.sock")}`;
+          const env = buildRexServerEnv({ serverDirs, rexServer: address });
+          return {
+            address,
+            socketDir: sockDir,
+            env,
+            isAlive: () => !serverStopped,
+            async stop() {
+              serverStopped = true;
+            },
+          };
+        },
+        sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+      }),
+    ).rejects.toThrow(ParityTimeoutError);
+
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(5000);
+
+    const childPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(childPid).toBeGreaterThan(0);
+    expect(isPidAlive(childPid)).toBe(false);
+    expect(serverStopped).toBe(true);
+    expect(existsSync(sockDir)).toBe(false);
+
+    const observedRunRoot = readFileSync(runRootFile, "utf8").trim();
+    expect(existsSync(observedRunRoot)).toBe(false);
   });
 });

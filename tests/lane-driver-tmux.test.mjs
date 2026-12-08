@@ -177,7 +177,7 @@ describe("tmux driver: exec and put", () => {
     }
   });
 
-  test("real exec throws LaneError('timeout') on timeoutMs and merges env", async () => {
+  test("real exec returns failure code 1 (not 124) on timeoutMs and merges env", async () => {
     const driver = createDriver({ env: { ...process.env, BASE_VAR: "from-base" } });
     const res = await driver.exec(
       null,
@@ -187,14 +187,9 @@ describe("tmux driver: exec and put", () => {
     expect(res.code).toBe(0);
     expect(res.stdout).toBe("from-base:from-call");
 
-    let caught = null;
-    try {
-      await driver.exec(null, [process.execPath, "-e", "setTimeout(() => {}, 5000)"], { timeoutMs: 50 });
-    } catch (err) {
-      caught = err;
-    }
-    expect(caught).toBeInstanceOf(LaneError);
-    expect(caught.kind).toBe("timeout");
+    const timed = await driver.exec(null, [process.execPath, "-e", "setTimeout(() => {}, 5000)"], { timeoutMs: 50 });
+    expect(timed.code).toBe(1);
+    expect(timed.stderr).toContain("timed out after 50ms");
   });
 
   test("put atomically copies local file, creates parent dirs, preserves mode, and replaces existing file", async () => {

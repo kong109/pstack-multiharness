@@ -637,7 +637,13 @@ function spawnLocal(argv, opts, baseEnv) {
         child.kill("SIGTERM");
         hardKill = setTimeout(() => child.kill("SIGKILL"), 250);
         hardKill.unref?.();
-        reject(new LaneError("timeout", `command timed out after ${timeoutMs}ms: ${argv[0]}`));
+        const stderr = Buffer.concat(stderrChunks).toString("utf8");
+        const diagnostic = `command timed out after ${timeoutMs}ms: ${argv[0]}`;
+        resolve({
+          code: 1,
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: stderr ? `${stderr}\n${diagnostic}` : diagnostic,
+        });
       }, timeoutMs);
     }
 

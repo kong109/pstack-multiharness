@@ -8,7 +8,7 @@ tmux has no remote transport. Under [decision 0001](../../decisions/0001-one-lan
 
 - `available(host)` returns `false` without spawning a subprocess whenever `host` is not `null`. For `host === null`, it runs `tmux -V` and returns `true` when exit status is `0`.
 - `exec`, `put`, `open`, `find`, `epoch`, and `adopt` refuse any non-null `host` with `LaneError("error", ...)` stating that tmux hosts local lanes only and instructing the caller to pass `--mux` to choose a remote-capable multiplexer.
-- `exec` runs `argv` directly with `spawn(argv[0], argv.slice(1), { shell: false })`. On `timeoutMs`, it terminates the child and throws `LaneError("timeout", ...)`.
+- `exec` runs `argv` directly with `spawn(argv[0], argv.slice(1), { shell: false })`. On `timeoutMs`, it terminates the child and returns exit code `1` with a timeout diagnostic in `stderr` (never surfacing as exit `124`).
 - `put` writes a temporary file in the destination directory, copies the file mode, and renames it into place atomically.
 
 ## Agent state reporting

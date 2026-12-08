@@ -1162,6 +1162,207 @@ describe("waitFor", () => {
       }),
     );
   });
+
+  test("regression(F1): never decides reached on fence lapse from stale cached status", async () => {
+    const startMs = Date.now();
+    const fence = {
+      at: new Date(startMs - 119_800).toISOString(),
+      state: /** @type {const} */ ("done"),
+      changedAt: new Date(startMs - 120_000).toISOString(),
+    };
+    let currentObs = obs({
+      state: "done",
+      changedAt: new Date(startMs - 120_000).toISOString(),
+      now: new Date(startMs).toISOString(),
+    });
+    let statusCalls = 0;
+
+    const pollOnlyDriver = stubDriver({
+      async status() {
+        statusCalls++;
+        return { ...currentObs, now: new Date().toISOString() };
+      },
+    });
+
+    setTimeout(() => {
+      const nowIso = new Date().toISOString();
+      currentObs = obs({ state: "working", changedAt: nowIso, now: nowIso });
+    }, 50);
+
+    const result = await waitFor(pollOnlyDriver, "s-f1-lapse", {
+      until: ["done"],
+      fence,
+      mode: "wait",
+      launch: null,
+      timeoutMs: 2_500,
+    });
+
+    expect(result).toEqual({ outcome: "timeout" });
+    expect(statusCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("regression(F1): never decides stalled on 30s launch grace from stale cached status", async () => {
+    const startMs = Date.now();
+    const launch = { at: new Date(startMs - 29_800).toISOString(), prompted: true };
+    let currentObs = obs({
+      state: "unknown",
+      changedAt: null,
+      now: new Date(startMs).toISOString(),
+    });
+    let statusCalls = 0;
+
+    const pollOnlyDriver = stubDriver({
+      async status() {
+        statusCalls++;
+        return { ...currentObs, now: new Date().toISOString() };
+      },
+    });
+
+    setTimeout(() => {
+      const nowIso = new Date().toISOString();
+      currentObs = obs({ state: "working", changedAt: nowIso, now: nowIso });
+    }, 50);
+
+    const result = await waitFor(pollOnlyDriver, "s-f1-grace", {
+      until: ["done"],
+      fence: null,
+      mode: "wait",
+      launch,
+      pollIntervalMs: 350,
+      timeoutMs: 600,
+    });
+
+    expect(result).toEqual({ outcome: "timeout" });
+    expect(statusCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("regression(F1): never decides 5s send stall from stale cached observation without fresh read", async () => {
+    let clockOffsetMs = 0;
+    const now = () => dateAt(clockOffsetMs);
+    const fence = { at: isoAt(0), state: /** @type {const} */ ("done"), changedAt: isoAt(-5_000) };
+    let currentObs = obs({ state: "done", changedAt: isoAt(-5_000), now: isoAt(0) });
+    let statusCalls = 0;
+
+    const pollOnlyDriver = stubDriver({
+      async status() {
+        statusCalls++;
+        if (statusCalls === 2) {
+          clockOffsetMs = 4_900;
+          setTimeout(() => {
+            clockOffsetMs = 5_050;
+            currentObs = obs({ state: "working", changedAt: isoAt(4_950), now: isoAt(5_050) });
+          }, 30);
+          return obs({ state: "done", changedAt: isoAt(-5_000), now: isoAt(4_900) });
+        }
+        if (statusCalls === 4) {
+          clockOffsetMs = 5_200;
+          return obs({ state: "done", changedAt: isoAt(5_200), now: isoAt(5_200) });
+        }
+        return { ...currentObs, now: isoAt(clockOffsetMs) };
+      },
+    });
+
+    const result = await waitFor(pollOnlyDriver, "s-f1-send-stall", {
+      until: ["done"],
+      fence,
+      mode: "send",
+      launch: null,
+      now,
+      pollIntervalMs: 300,
+      timeoutMs: 10_000,
+    });
+
+    expect(result).toEqual({ outcome: "reached", status: "done" });
+    expect(statusCalls).toBe(4);
+  });
+
+  test("regression(F2): discards stale in-flight status null when watch delivered newer observation", async () => {
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitWatch = null;
+
+    const raceDriver = stubDriver({
+      status() {
+        return new Promise((resolve) => {
+          setTimeout(() => resolve(null), 60);
+        });
+      },
+      watch(_session, onChange, signal) {
+        emitWatch = onChange;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+    });
+
+    const waitPromise = waitFor(raceDriver, "s-f2-race", {
+      until: ["done"],
+      fence: null,
+      mode: "wait",
+      launch: null,
+      pollIntervalMs: 500,
+      timeoutMs: 1_000,
+    });
+
+    setTimeout(() => {
+      emitWatch?.(obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+    }, 20);
+    setTimeout(() => {
+      emitWatch?.(obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) }));
+    }, 90);
+
+    expect(await waitPromise).toEqual({ outcome: "reached", status: "done" });
+  });
+
+  test("regression(F3): honors timeoutMs while driver.status is slow or hung in wait and send modes", async () => {
+    const slowDoneDriver = stubDriver({
+      status() {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+          }, 150);
+        });
+      },
+    });
+
+    const hungDriver = stubDriver({
+      status() {
+        return new Promise(() => {});
+      },
+    });
+
+    const tWait = Date.now();
+    const waitResult = await waitFor(slowDoneDriver, "s-f3-wait", {
+      until: ["done"],
+      fence: null,
+      mode: "wait",
+      launch: null,
+      timeoutMs: 40,
+    });
+    expect(waitResult).toEqual({ outcome: "timeout" });
+    expect(Date.now() - tWait).toBeLessThan(120);
+
+    const tSend = Date.now();
+    const sendResult = await waitFor(slowDoneDriver, "s-f3-send", {
+      until: ["done"],
+      fence: null,
+      mode: "send",
+      launch: null,
+      timeoutMs: 40,
+    });
+    expect(sendResult).toEqual({ outcome: "timeout" });
+    expect(Date.now() - tSend).toBeLessThan(120);
+
+    const tHung = Date.now();
+    const hungResult = await waitFor(hungDriver, "s-f3-hung", {
+      until: ["done"],
+      fence: null,
+      mode: "wait",
+      launch: null,
+      timeoutMs: 40,
+    });
+    expect(hungResult).toEqual({ outcome: "timeout" });
+    expect(Date.now() - tHung).toBeLessThan(120);
+  });
 });
 
 /**
@@ -1854,5 +2055,320 @@ describe("waitForMany", () => {
     await expectAsyncLaneError(() =>
       waitForMany([validTarget], { until: ["done"], onTargetOutcome: /** @type {any} */ ("cb") }),
     );
+  });
+
+  test("regression(F1): waitForMany never decides fence lapse or launch grace from stale lastSeen", async () => {
+    const lapseStartMs = Date.now();
+    const lapseFence = {
+      at: new Date(lapseStartMs - 119_800).toISOString(),
+      state: /** @type {const} */ ("done"),
+      changedAt: new Date(lapseStartMs - 120_000).toISOString(),
+    };
+    let lapseObs = obs({
+      state: "done",
+      changedAt: new Date(lapseStartMs - 120_000).toISOString(),
+      now: new Date(lapseStartMs).toISOString(),
+    });
+    let lapsePolls = 0;
+
+    const lapseDriver = stubDriver({
+      async status() {
+        lapsePolls++;
+        return { ...lapseObs, now: new Date().toISOString() };
+      },
+    });
+
+    setTimeout(() => {
+      const nowIso = new Date().toISOString();
+      lapseObs = obs({ state: "working", changedAt: nowIso, now: nowIso });
+    }, 50);
+
+    const lapseResult = await waitForMany(
+      [{ key: "k-lapse", driver: lapseDriver, session: "s-lapse", fence: lapseFence, launch: null }],
+      {
+        until: ["done"],
+        mode: "wait",
+        pollIntervalMs: 350,
+        timeoutMs: 600,
+      },
+    );
+    expect(lapseResult.outcome).toBe("timeout");
+    expect(lapsePolls).toBeGreaterThanOrEqual(2);
+
+    const graceStartMs = Date.now();
+    const graceLaunch = { at: new Date(graceStartMs - 29_800).toISOString(), prompted: true };
+    let graceObs = obs({
+      state: "unknown",
+      changedAt: null,
+      now: new Date(graceStartMs).toISOString(),
+    });
+    let gracePolls = 0;
+
+    const graceDriver = stubDriver({
+      async status() {
+        gracePolls++;
+        return { ...graceObs, now: new Date().toISOString() };
+      },
+    });
+
+    setTimeout(() => {
+      const nowIso = new Date().toISOString();
+      graceObs = obs({ state: "working", changedAt: nowIso, now: nowIso });
+    }, 50);
+
+    const graceResult = await waitForMany(
+      [{ key: "k-grace", driver: graceDriver, session: "s-grace", fence: null, launch: graceLaunch }],
+      {
+        until: ["done"],
+        mode: "wait",
+        pollIntervalMs: 350,
+        timeoutMs: 600,
+      },
+    );
+    expect(graceResult.outcome).toBe("timeout");
+    expect(gracePolls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("regression(F2): waitForMany discards stale in-flight status and statusMany nulls after newer watch event", async () => {
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitPerLane = null;
+    const perLaneDriver = stubDriver({
+      status() {
+        return new Promise((resolve) => {
+          setTimeout(() => resolve(null), 60);
+        });
+      },
+      watch(_session, onChange, signal) {
+        emitPerLane = onChange;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+    });
+
+    const perLanePromise = waitForMany(
+      [{ key: "k-per-lane", driver: perLaneDriver, session: "s-per-lane", fence: null, launch: null }],
+      {
+        until: ["done"],
+        mode: "wait",
+        pollIntervalMs: 500,
+        timeoutMs: 1_000,
+      },
+    );
+
+    setTimeout(() => {
+      emitPerLane?.(obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+    }, 20);
+    setTimeout(() => {
+      emitPerLane?.(obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) }));
+    }, 90);
+
+    const perLaneResult = await perLanePromise;
+    expect(perLaneResult.outcome).toBe("reached");
+    expect(perLaneResult.results.get("k-per-lane")).toEqual({ outcome: "reached", status: "done" });
+
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitBatch = null;
+    const batchDriver = stubDriver({
+      statusMany(sessions) {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            /** @type {Record<string, AgentObservation | null>} */
+            const out = {};
+            for (const session of sessions) out[session] = null;
+            resolve(out);
+          }, 60);
+        });
+      },
+      watch(_session, onChange, signal) {
+        emitBatch = onChange;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+    });
+
+    const batchPromise = waitForMany(
+      [{ key: "k-batch", driver: batchDriver, session: "s-batch", fence: null, launch: null }],
+      {
+        until: ["done"],
+        mode: "wait",
+        pollIntervalMs: 500,
+        timeoutMs: 1_000,
+      },
+    );
+
+    setTimeout(() => {
+      emitBatch?.(obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+    }, 20);
+    setTimeout(() => {
+      emitBatch?.(obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) }));
+    }, 90);
+
+    const batchResult = await batchPromise;
+    expect(batchResult.outcome).toBe("reached");
+    expect(batchResult.results.get("k-batch")).toEqual({ outcome: "reached", status: "done" });
+  });
+
+  test("regression(F3): waitForMany honors timeoutMs while status or statusMany is in flight", async () => {
+    const slowStatusDriver = stubDriver({
+      status() {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+          }, 150);
+        });
+      },
+    });
+
+    const tStatus = Date.now();
+    const statusResult = await waitForMany(
+      [{ key: "k-status", driver: slowStatusDriver, session: "s-status", fence: null, launch: null }],
+      {
+        until: ["done"],
+        mode: "wait",
+        timeoutMs: 40,
+      },
+    );
+    expect(statusResult.outcome).toBe("timeout");
+    expect(statusResult.results.get("k-status")).toEqual({ outcome: "timeout" });
+    expect(Date.now() - tStatus).toBeLessThan(120);
+
+    const slowBatchDriver = stubDriver({
+      statusMany() {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve({ "s-batch": obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) }) });
+          }, 150);
+        });
+      },
+    });
+
+    const tBatch = Date.now();
+    const batchResult = await waitForMany(
+      [{ key: "k-batch", driver: slowBatchDriver, session: "s-batch", fence: null, launch: null }],
+      {
+        until: ["done"],
+        mode: "send",
+        timeoutMs: 40,
+      },
+    );
+    expect(batchResult.outcome).toBe("timeout");
+    expect(batchResult.results.get("k-batch")).toEqual({ outcome: "timeout" });
+    expect(Date.now() - tBatch).toBeLessThan(120);
+  });
+
+  test("regression(F4): waitForMany any: true resolves fast reached lane without waiting for slow sibling driver", async () => {
+    const fastDriver = stubDriver({
+      async status() {
+        return obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) });
+      },
+    });
+    const slowDriver = stubDriver({
+      status() {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(obs({ state: "working", changedAt: isoAt(0), now: isoAt(1_000) }));
+          }, 200);
+        });
+      },
+    });
+
+    const tTwoDrivers = Date.now();
+    const twoDriverResult = await waitForMany(
+      [
+        { key: "ready", driver: fastDriver, session: "s-ready", fence: null, launch: null },
+        { key: "slow", driver: slowDriver, session: "s-slow", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        any: true,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(twoDriverResult.outcome).toBe("reached");
+    expect(twoDriverResult.key).toBe("ready");
+    expect(twoDriverResult.results.get("ready")).toEqual({ outcome: "reached", status: "done" });
+    expect(Date.now() - tTwoDrivers).toBeLessThan(50);
+
+    const sharedDriver = stubDriver({
+      status(session) {
+        if (session === "s-ready") {
+          return Promise.resolve(obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+        }
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(obs({ state: "working", changedAt: isoAt(0), now: isoAt(1_000) }));
+          }, 200);
+        });
+      },
+    });
+
+    const tSharedDriver = Date.now();
+    const sharedDriverResult = await waitForMany(
+      [
+        { key: "slow", driver: sharedDriver, session: "s-slow", fence: null, launch: null },
+        { key: "ready", driver: sharedDriver, session: "s-ready", fence: null, launch: null },
+      ],
+      {
+        until: ["done"],
+        any: true,
+        timeoutMs: 1_000,
+      },
+    );
+    expect(sharedDriverResult.outcome).toBe("reached");
+    expect(sharedDriverResult.key).toBe("ready");
+    expect(sharedDriverResult.results.get("ready")).toEqual({ outcome: "reached", status: "done" });
+    expect(Date.now() - tSharedDriver).toBeLessThan(50);
+  });
+
+  test("regression(F5): waitForMany send mode any: true prefers already-done lane over sync watch null in either order", async () => {
+    const runOrder = async (/** @type {boolean} */ goneFirst) => {
+      const inner = createTestDriver({ now: () => dateAt(0) });
+      const doneSession = await openAgentSession(inner);
+      inner.setStatus(doneSession, { state: "done", changedAt: isoAt(1_000), now: isoAt(1_000) });
+      const goneSession = await openAgentSession(inner, { atShell: true });
+
+      /** @type {Record<string, number>} */
+      const watchCalls = {};
+      /** @type {Record<string, boolean>} */
+      const abortedSync = {};
+      const spiedDriver = stubDriver({
+        status: (session) => inner.status(session),
+        watch(session, onChange, signal) {
+          watchCalls[session] = (watchCalls[session] ?? 0) + 1;
+          return inner.watch(
+            session,
+            (seen) => {
+              onChange(seen);
+              if (seen === null) {
+                abortedSync[session] = signal.aborted;
+              }
+            },
+            signal,
+          );
+        },
+      });
+
+      const doneTarget = { key: "done-lane", driver: spiedDriver, session: doneSession, fence: null, launch: null };
+      const goneTarget = { key: "gone-lane", driver: spiedDriver, session: goneSession, fence: null, launch: null };
+      const ordered = goneFirst ? [goneTarget, doneTarget] : [doneTarget, goneTarget];
+
+      const result = await waitForMany(ordered, {
+        until: ["done"],
+        mode: "send",
+        any: true,
+        timeoutMs: 1_000,
+      });
+
+      expect(result.outcome).toBe("reached");
+      expect(result.key).toBe("done-lane");
+      expect(result.results.get("done-lane")).toEqual({ outcome: "reached", status: "done" });
+      expect(abortedSync[goneSession]).toBe(true);
+      expect(watchCalls[goneSession]).toBe(1);
+    };
+
+    await runOrder(false);
+    await runOrder(true);
   });
 });

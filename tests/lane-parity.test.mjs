@@ -1,0 +1,1294 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { parseCliArgs, runParity } from "../tools/lane-parity.mjs";
+import { expandCase, loadCases } from "../tools/lane-parity/cases.mjs";
+import {
+  ParityLeakError,
+  compareFacts,
+  detectLeakage,
+  formatCaseLine,
+} from "../tools/lane-parity/compare.mjs";
+import {
+  TOOL_ENV_ALLOWLIST,
+  assertLaunchGuard,
+  buildToolConfigs,
+  buildToolEnv,
+  extractBinaryFromWrapper,
+  isWrapperScript,
+  readSourceEnv,
+  resolveWorkrexBinary,
+  scrubPath,
+} from "../tools/lane-parity/env.mjs";
+import { normalizeString, normalizeValue } from "../tools/lane-parity/normalize.mjs";
+import {
+  AGENT_DIR_ENV,
+  ALLOWED_STUB_AGENTS,
+  ParityRefusalError,
+  classifyInvocation,
+  validateAgentConfigs,
+  validateCase,
+  validateSetupStep,
+} from "../tools/lane-parity/policy.mjs";
+import { createRexAdapter, discoverRexServer } from "../tools/lane-parity/rex.mjs";
+import { formatProgramStatus } from "../tools/lane-parity/stub-agent.mjs";
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const STUB_PATH = join(REPO_ROOT, "tools", "lane-parity", "stub-agent.mjs");
+const CLI_PATH = join(REPO_ROOT, "tools", "lane-parity.mjs");
+
+const tempDirs = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix = "lane-parity-test-") {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const MACHO_64_LE_HEADER = [0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00, 0x00, 0x00];
+
+function writeFakeNativeBinary(filePath) {
+  writeFileSync(filePath, Buffer.from(MACHO_64_LE_HEADER));
+  chmodSync(filePath, 0o755);
+  return filePath;
+}
+
+function writeWrapperScript(filePath, body) {
+  writeFileSync(filePath, body, "utf8");
+  chmodSync(filePath, 0o755);
+  return filePath;
+}
+
+function createFakeRex() {
+  let paneCounter = 0;
+  const state = {
+    createdSessions: [],
+    createdPanes: [],
+    cleanedUp: [],
+    extraWindows: [],
+    extraSessions: [],
+  };
+
+  const adapter = {
+    createSession(label, cwd) {
+      const sessionId = "session:11111111-1111-1111-1111-111111111111";
+      const record = {
+        sessionId,
+        label,
+        cwd,
+        initWindowId: "window:22222222-2222-2222-2222-222222222222",
+        initBlockId: "block:33333333-3333-3333-3333-333333333333",
+      };
+      state.createdSessions.push(record);
+      return record;
+    },
+    createCasePane(sessionId, label, cwd) {
+      paneCounter += 1;
+      const hex = String(paneCounter).padStart(12, "0");
+      const pane = {
+        sessionId,
+        label,
+        cwd,
+        windowId: `window:44444444-4444-4444-4444-${hex}`,
+        blockId: `block:55555555-5555-5555-5555-${hex}`,
+      };
+      state.createdPanes.push(pane);
+      return pane;
+    },
+    collectSessions(_callerSessionId, prefix) {
+      const descriptors = [];
+      for (const w of state.extraWindows) {
+        if (w.label.includes(prefix)) {
+          descriptors.push({ kind: "window", label: w.label, windowCount: 1, blockCount: w.blockCount ?? 1 });
+        }
+      }
+      for (const s of state.extraSessions) {
+        if (s.label.includes(prefix)) {
+          descriptors.push({
+            kind: "session",
+            label: s.label,
+            windowCount: s.windowCount ?? 1,
+            blockCount: s.blockCount ?? 1,
+          });
+        }
+      }
+      return descriptors.sort((a, b) => a.kind.localeCompare(b.kind) || a.label.localeCompare(b.label));
+    },
+    cleanup(callerSessionId, prefix) {
+      state.cleanedUp.push({ callerSessionId, prefix });
+      state.extraWindows = [];
+      state.extraSessions = [];
+    },
+  };
+
+  return { adapter, state };
+}
+
+describe("policy classification and case validation", () => {
+  test.each([
+    ["setup"],
+    ["update"],
+    ["uninstall"],
+    ["sandbox"],
+    ["dashboard"],
+    ["sidebar"],
+    ["set-window-status"],
+    ["_exec"],
+    ["_teardown"],
+    ["--version"],
+  ])("refuses non-carried or hidden command %s", (cmd) => {
+    const cls = classifyInvocation([cmd]);
+    expect(cls.kind).toBe("refuse");
+  });
+
+  test("refuses empty or non-array argv", () => {
+    expect(classifyInvocation([]).kind).toBe("refuse");
+    expect(classifyInvocation("list").kind).toBe("refuse");
+  });
+
+  test.each([
+    [["remote", "login"]],
+    [["remote", "login", "--import"]],
+    [["remote", "setup", "host-a"]],
+    [["remote", "attach", "lane-1"]],
+    [["remote", "git-ssh", "host-a"]],
+    [["remote", "node"]],
+    [["remote", "observer"]],
+    [["remote", "exec"]],
+    [["remote", "hydrate"]],
+    [["remote", "export"]],
+    [["remote", "_internal"]],
+  ])("refuses forbidden or hidden remote subcommand %j", (argv) => {
+    const cls = classifyInvocation(argv);
+    expect(cls.kind).toBe("refuse");
+  });
+
+  test("classifies destructive forms as lane-only and listing forms as both", () => {
+    expect(classifyInvocation(["reap-agents", "--force"]).kind).toBe("lane-only");
+    expect(classifyInvocation(["reap-agents", "-f"]).kind).toBe("lane-only");
+    expect(classifyInvocation(["reap-agents", "-af"]).kind).toBe("lane-only");
+    expect(classifyInvocation(["remote", "gc", "host-a"]).kind).toBe("lane-only");
+
+    expect(classifyInvocation(["reap-agents"]).kind).toBe("both");
+    expect(classifyInvocation(["reap-agents", "--dry-run"]).kind).toBe("both");
+    expect(classifyInvocation(["remote", "gc", "--dry-run", "host-a"]).kind).toBe("both");
+    expect(classifyInvocation(["remote", "gc", "--help"]).kind).toBe("both");
+    expect(classifyInvocation(["remote", "gc", "-h"]).kind).toBe("both");
+  });
+
+  test("refuses disallowed agents in -a and --agent flags", () => {
+    expect(classifyInvocation(["add", "-a", "agy", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-a", "/bin/sh", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--agent", "unknown", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "--agent=agy", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-aagy", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["open", "-a=/bin/zsh", "{prefix}-a"]).kind).toBe("refuse");
+    expect(classifyInvocation(["add", "-a"]).kind).toBe("refuse");
+
+    for (const allowed of ALLOWED_STUB_AGENTS) {
+      expect(classifyInvocation(["add", "-a", allowed, "{prefix}-a"]).kind).toBe("both");
+      expect(classifyInvocation(["add", `--agent=${allowed}`, "{prefix}-a"]).kind).toBe("both");
+    }
+  });
+
+  test("refuses direct workrex invocations and shell strings in setup steps", () => {
+    expect(() => validateSetupStep("git status")).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep([])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["workrex", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["/usr/local/bin/workrex", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["C:\\bin\\workrex.exe", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["env", "FOO=1", "workrex", "list"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["sh", "-c", "workrex add foo"])).toThrow(ParityRefusalError);
+    expect(() => validateSetupStep(["{tool}", "remote", "login"])).toThrow(ParityRefusalError);
+
+    expect(validateSetupStep(["git", "commit", "-m", "ok"]).kind).toBe("command");
+    expect(validateSetupStep(["{tool}", "add", "{prefix}-a"]).kind).toBe("both");
+    expect(validateSetupStep(["{tool}", "reap-agents", "-f"]).kind).toBe("lane-only");
+  });
+
+  test("validates ParityCase shape and propagates lane-only from setup", () => {
+    expect(() =>
+      validateCase({
+        name: "bad-compare",
+        command: "list",
+        setup: [],
+        argv: ["list"],
+        compare: ["unknown-field"],
+      }),
+    ).toThrow(ParityRefusalError);
+
+    expect(() =>
+      validateCase({
+        name: "bad-expected-diff",
+        command: "list",
+        setup: [],
+        argv: ["list"],
+        compare: ["exit"],
+        expectedDifference: "",
+      }),
+    ).toThrow(ParityRefusalError);
+
+    const meta = validateCase({
+      name: "setup-reap-force",
+      command: "list",
+      setup: [["{tool}", "reap-agents", "--force"]],
+      argv: ["list"],
+      compare: ["exit"],
+    });
+    expect(meta.mode).toBe("lane-only");
+    expect(meta.hasHost).toBe(false);
+
+    const hostMeta = validateCase({
+      name: "remote-case",
+      command: "add",
+      setup: [],
+      argv: ["add", "--remote", "{host}", "{prefix}-a"],
+      compare: ["exit"],
+    });
+    expect(hostMeta.hasHost).toBe(true);
+  });
+
+  test("validates agent configs and refuses agy, non-stub commands, and unsafe dirs", () => {
+    const nodePath = "/usr/bin/node";
+    const stubPath = "/opt/parity/stub-agent.mjs";
+
+    expect(Object.hasOwn(AGENT_DIR_ENV, "agy")).toBe(false);
+
+    expect(() =>
+      validateAgentConfigs(
+        {
+          agy: {
+            type: "agy",
+            command: nodePath,
+            args: [stubPath],
+            env: { AGY_HOME: ".agent/agy" },
+          },
+        },
+        { stubPath, nodePath },
+      ),
+    ).toThrow(ParityRefusalError);
+
+    expect(() =>
+      validateAgentConfigs(
+        {
+          claude: {
+            type: "claude",
+            command: "/usr/bin/claude",
+            args: ["--print"],
+            env: { CLAUDE_CONFIG_DIR: ".agent/claude" },
+          },
+        },
+        { stubPath, nodePath },
+      ),
+    ).toThrow(ParityRefusalError);
+
+    expect(() =>
+      validateAgentConfigs(
+        {
+          claude: {
+            type: "claude",
+            command: nodePath,
+            args: [stubPath],
+            env: { CLAUDE_CONFIG_DIR: "/home/tester/.claude" },
+          },
+        },
+        { stubPath, nodePath },
+      ),
+    ).toThrow(ParityRefusalError);
+
+    expect(() =>
+      validateAgentConfigs(
+        {
+          claude: {
+            type: "claude",
+            command: nodePath,
+            args: [stubPath],
+            env: { CLAUDE_CONFIG_DIR: "../escape" },
+          },
+        },
+        { stubPath, nodePath },
+      ),
+    ).toThrow(ParityRefusalError);
+
+    expect(() =>
+      validateAgentConfigs(
+        {
+          claude: {
+            type: "claude",
+            command: nodePath,
+            args: [stubPath],
+            env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+          },
+        },
+        { stubPath, nodePath },
+      ),
+    ).not.toThrow();
+  });
+});
+
+describe("environment isolation, wrapper handling, and launch guard", () => {
+  test("detects wrapper scripts, refuses --workrex wrapper, and unwraps PATH wrapper", () => {
+    const dir = makeTempDir("lp-bin-");
+    const realDir = join(dir, "real");
+    const shimDir = join(dir, "shim");
+    const badDir = join(dir, "bad");
+    mkdirSync(realDir, { recursive: true });
+    mkdirSync(shimDir, { recursive: true });
+    mkdirSync(badDir, { recursive: true });
+
+    const realBin = writeFakeNativeBinary(join(realDir, "workrex"));
+    const goodWrapper = writeWrapperScript(
+      join(shimDir, "workrex"),
+      `#!/bin/sh\nREAL="${realBin}"\nexec "$REAL" "$@"\n`,
+    );
+    const badWrapper = writeWrapperScript(
+      join(badDir, "workrex"),
+      `#!/bin/sh\necho "not an exec wrapper"\n`,
+    );
+
+    expect(isWrapperScript(realBin)).toBe(false);
+    expect(isWrapperScript(goodWrapper)).toBe(true);
+    expect(extractBinaryFromWrapper(goodWrapper)).toBe(realBin);
+    expect(extractBinaryFromWrapper(badWrapper)).toBeNull();
+
+    expect(() => resolveWorkrexBinary({ explicitPath: goodWrapper })).toThrow(ParityRefusalError);
+    expect(resolveWorkrexBinary({ explicitPath: realBin })).toBe(realBin);
+
+    expect(resolveWorkrexBinary({ rawPath: `${shimDir}:/usr/bin` })).toBe(realBin);
+
+    expect(() => resolveWorkrexBinary({ rawPath: `${badDir}:/usr/bin` })).toThrow(ParityRefusalError);
+  });
+
+  test("scrubPath strips Workrex node roots and wrapper directories", () => {
+    const dir = makeTempDir("lp-path-");
+    const nodeRoot = join(dir, "node-root");
+    const nodeBin = join(nodeRoot, "bin");
+    const dotWorkrexBin = join(dir, ".workrex", "bin");
+    const wrapperDir = join(dir, "status-shim");
+    const cleanDir = join(dir, "clean-bin");
+    for (const d of [nodeBin, dotWorkrexBin, wrapperDir, cleanDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    writeWrapperScript(
+      join(wrapperDir, "workrex"),
+      `#!/bin/sh\nexport WORKREX_STATE_DIR=/real/state\nexec /usr/local/bin/workrex "$@"\n`,
+    );
+
+    const scrubbed = scrubPath([nodeBin, dotWorkrexBin, wrapperDir, cleanDir].join(":"), {
+      nodeRoots: [nodeRoot],
+    });
+    expect(scrubbed).toBe(cleanDir);
+  });
+
+  test("buildToolEnv emits only allowlisted keys with explicit GH_CONFIG_DIR and REX_SERVER", () => {
+    const dir = makeTempDir("lp-env-");
+    const runDirs = {
+      config: join(dir, "c"),
+      state: join(dir, "s"),
+      cache: join(dir, "k"),
+      claude: join(dir, "cl"),
+      tmp: join(dir, "t"),
+    };
+    const pollutedSource = readSourceEnv({
+      HOME: "/home/tester",
+      USER: "tester",
+      PATH: "/opt/node-root/bin:/usr/bin",
+      WORKREX_NODE_ROOT: "/opt/node-root",
+      WORKREX_STATUS_FILE: "/tmp/real-status",
+      WORKREX_FROZEN_CONFIG: "/tmp/real-frozen",
+      SECRET_TOKEN: "must-not-leak",
+      REX_SESSION: "session:caller",
+      REX_BLOCK: "block:caller",
+    });
+
+    const toolEnv = buildToolEnv({
+      runDirs,
+      sourceEnv: pollutedSource,
+      rexServer: "tcp://127.0.0.1:9999",
+      rexSession: "session:parity",
+      rexBlock: "block:parity",
+    });
+
+    for (const key of Object.keys(toolEnv)) {
+      expect(TOOL_ENV_ALLOWLIST.has(key)).toBe(true);
+      expect(key.startsWith("WORKREX_")).toBe(false);
+    }
+    expect(toolEnv.SECRET_TOKEN).toBeUndefined();
+    expect(toolEnv.PATH).toBe("/usr/bin");
+    expect(toolEnv.GH_CONFIG_DIR).toBe("/home/tester/.config/gh");
+    expect(toolEnv.REX_SERVER).toBe("tcp://127.0.0.1:9999");
+    expect(toolEnv.REX_SESSION).toBe("session:parity");
+    expect(toolEnv.REX_BLOCK).toBe("block:parity");
+    expect(toolEnv.CLAUDE_CONFIG_DIR).toBe(runDirs.claude);
+  });
+
+  test("assertLaunchGuard enforces every isolation invariant", () => {
+    const runRoot = makeTempDir("lp-guard-");
+    const runDirs = {
+      config: join(runRoot, "c"),
+      state: join(runRoot, "s"),
+      cache: join(runRoot, "k"),
+      claude: join(runRoot, "cl"),
+      tmp: join(runRoot, "t"),
+    };
+    const repoDir = join(runRoot, "r");
+    const worktreeDir = join(runRoot, "w");
+    for (const d of [...Object.values(runDirs), repoDir, worktreeDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    const realWorkrex = writeFakeNativeBinary(join(runRoot, "workrex-bin"));
+    const wrapperWorkrex = writeWrapperScript(join(runRoot, "workrex-shim"), "#!/bin/sh\necho hi\n");
+    buildToolConfigs({
+      xdgConfigHome: runDirs.config,
+      stubPath: STUB_PATH,
+      nodePath: process.execPath,
+      worktreeDir,
+    });
+
+    const validEnv = buildToolEnv({
+      runDirs,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      rexServer: "local",
+      rexSession: "session:run",
+      rexBlock: "block:case-1",
+    });
+    const runCtx = {
+      runRoot,
+      repoDir,
+      worktreeDir,
+      ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+      callerRexSession: "session:caller",
+      callerRexBlock: "block:caller",
+      activeRexSession: "session:run",
+      activeRexBlock: "block:case-1",
+      allowedAgents: ALLOWED_STUB_AGENTS,
+    };
+
+    const baseCall = {
+      tool: "workrex",
+      binaryPath: realWorkrex,
+      argv: ["list", "--json"],
+      cwd: repoDir,
+      env: validEnv,
+      runCtx,
+    };
+
+    expect(() => assertLaunchGuard(baseCall)).not.toThrow();
+
+    expect(() => assertLaunchGuard({ ...baseCall, binaryPath: wrapperWorkrex })).toThrow(
+      ParityRefusalError,
+    );
+    expect(() => assertLaunchGuard({ ...baseCall, cwd: runRoot })).toThrow(ParityRefusalError);
+    const outsideDir = makeTempDir("lp-outside-");
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, TMPDIR: outsideDir } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, WORKREX_STATUS_FILE: "/tmp/x" } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, EXTRA_SECRET: "1" } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({
+        ...baseCall,
+        env: { ...validEnv, REX_SESSION: "session:caller" },
+      }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({
+        ...baseCall,
+        env: { ...validEnv, REX_BLOCK: "block:caller" },
+      }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, argv: ["reap-agents", "--force"] }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({
+        ...baseCall,
+        tool: "lane",
+        binaryPath: join(runRoot, "lane.mjs"),
+        argv: ["reap-agents", "--force"],
+      }),
+    ).not.toThrow();
+    rmSync(join(runDirs.config, "workrex", "config.yaml"));
+    expect(() => assertLaunchGuard(baseCall)).toThrow(ParityRefusalError);
+  });
+});
+
+describe("rex adapter", () => {
+  test("discovers server, creates panes without caller env, collects prefixed sessions, and verifies cleanup", () => {
+    const calls = [];
+    let sessions = [
+      {
+        id: "session:run-1",
+        label: "lp-abcd",
+        windows: [
+          { id: "window:init", label: "init", block_ids: ["block:init"] },
+          { id: "window:c0", label: "case-0-workrex", block_ids: ["block:c0"] },
+          { id: "window:lane", label: "lp-abcd-feat", block_ids: ["block:l1", "block:l2"] },
+        ],
+      },
+      {
+        id: "session:other-1",
+        label: "lp-abcd-sess",
+        windows: [{ id: "window:o1", label: "main", block_ids: ["block:o1"] }],
+      },
+      {
+        id: "session:real-work",
+        label: "real-user-session",
+        windows: [{ id: "window:r1", label: "editor", block_ids: ["block:r1"] }],
+      },
+    ];
+
+    const fakeExec = (cmd, args, opts) => {
+      calls.push({ cmd, args, env: opts.env });
+      if (args.includes("whoami")) {
+        return { code: 0, stdout: JSON.stringify({ endpoint: "unix:///tmp/rex.sock" }), stderr: "" };
+      }
+      if (args.includes("new") && !args.includes("window")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            session_id: "session:run-1",
+            window_id: "window:init",
+            block_ids: ["block:init"],
+          }),
+          stderr: "",
+        };
+      }
+      if (args.includes("window") && args.includes("new")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ window_id: "window:c0", block_ids: ["block:c0"] }),
+          stderr: "",
+        };
+      }
+      if (args.includes("session") && args.includes("ls")) {
+        return { code: 0, stdout: JSON.stringify({ sessions }), stderr: "" };
+      }
+      if (args.includes("session") && args.includes("kill")) {
+        const target = args[args.length - 1];
+        sessions = sessions.filter((s) => s.id !== target);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const server = discoverRexServer({
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin", REX_SESSION: "session:caller" },
+      exec: fakeExec,
+    });
+    expect(server).toBe("unix:///tmp/rex.sock");
+    expect(calls[0].env.REX_SESSION).toBeUndefined();
+
+    const rex = createRexAdapter({
+      server,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin", REX_BLOCK: "block:caller" },
+      exec: fakeExec,
+    });
+    const sess = rex.createSession("lp-abcd", "/tmp/r");
+    expect(sess.sessionId).toBe("session:run-1");
+
+    const pane = rex.createCasePane(sess.sessionId, "case-0-workrex", "/tmp/r");
+    expect(pane).toEqual({
+      sessionId: "session:run-1",
+      windowId: "window:c0",
+      blockId: "block:c0",
+    });
+
+    const collected = rex.collectSessions(sess.sessionId, "lp-abcd");
+    expect(collected).toEqual([
+      { kind: "session", label: "lp-abcd-sess", windowCount: 1, blockCount: 1 },
+      { kind: "window", label: "lp-abcd-feat", windowCount: 1, blockCount: 2 },
+    ]);
+
+    rex.cleanup(sess.sessionId, "lp-abcd");
+    expect(sessions.map((s) => s.id)).toEqual(["session:real-work"]);
+    expect(calls.every((c) => c.env.REX_BLOCK === undefined)).toBe(true);
+  });
+
+  test("rex adapter inspects sessions when ls omits windows and parses initial_windows/layers", () => {
+    const inspectCalls = [];
+    const rex = createRexAdapter({
+      server: "unix:///tmp/rex.sock",
+      exec: (_cmd, args) => {
+        if (args.includes("new") && !args.includes("window")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              session_id: "session:01a25578-6dcf-72d6-95bc-18228d6660f6",
+              initial_windows: [
+                {
+                  window_id: "window:01a25578-6ddd-7b7d-85e6-37d33f081880",
+                  block_ids: ["block:01a25578-6dcf-7514-a402-746d9ab2d441"],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("session") && args.includes("ls")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              { session_id: "session:01a25578-6dcf-72d6-95bc-18228d6660f6", label: "lp-real" },
+              { session_id: "session:01a25578-6dcf-72d6-95bc-18228d6660f7", label: "lp-real-s1" },
+            ]),
+            stderr: "",
+          };
+        }
+        if (args.includes("session") && args.includes("inspect")) {
+          const id = args[args.indexOf("inspect") + 1];
+          inspectCalls.push(id);
+          if (id.endsWith("f6")) {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                session_id: id,
+                label: "lp-real",
+                windows: [
+                  { window_id: "window:1", label: "init", layers: [{ blocks: [{ block_id: "b1" }] }] },
+                  {
+                    window_id: "window:2",
+                    label: "lp-real-win",
+                    layers: [{ blocks: [{ block_id: "b2" }, { block_id: "b3" }] }],
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              session_id: id,
+              label: "lp-real-s1",
+              windows: [
+                { window_id: "window:3", label: "main", layers: [{ blocks: [{ block_id: "b4" }] }] },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+
+    const created = rex.createSession("lp-real", "/tmp/r");
+    expect(created.initWindowId).toBe("window:01a25578-6ddd-7b7d-85e6-37d33f081880");
+    expect(created.initBlockId).toBe("block:01a25578-6dcf-7514-a402-746d9ab2d441");
+
+    const collected = rex.collectSessions(created.sessionId, "lp-real");
+    expect(inspectCalls).toHaveLength(2);
+    expect(collected).toEqual([
+      { kind: "session", label: "lp-real-s1", windowCount: 1, blockCount: 1 },
+      { kind: "window", label: "lp-real-win", windowCount: 1, blockCount: 2 },
+    ]);
+  });
+
+  test("rex cleanup throws if a parity session survives kill", () => {
+    const stubborn = [{ id: "session:run-1", label: "lp-stuck", windows: [] }];
+    const rex = createRexAdapter({
+      server: "local",
+      exec: (_cmd, args) => {
+        if (args.includes("ls")) return { code: 0, stdout: JSON.stringify(stubborn), stderr: "" };
+        if (args.includes("kill")) return { code: 0, stdout: "", stderr: "" };
+        return { code: 0, stdout: "{}", stderr: "" };
+      },
+    });
+    expect(() => rex.cleanup("session:run-1", "lp-stuck")).toThrow(/surviving parity sessions/i);
+  });
+});
+
+describe("normalizer, comparer, and leak detection", () => {
+  test("normalizes paths, Windows separators, prefix, timestamps, Rex IDs, and UUIDs", () => {
+    const ctx = {
+      repoDir: "/tmp/lp-run/0w/r",
+      worktreeDir: "/tmp/lp-run/0w/w",
+      runRoot: "/tmp/lp-run",
+      home: "/home/tester",
+      prefix: "lp-a1b2c3d4",
+    };
+
+    const input = {
+      text: "wt=/tmp/lp-run/0w/w\\lp-a1b2c3d4-a\\file.txt repo=/tmp/lp-run/0w/r home=/home/tester\r\n",
+      ids: "session:550e8400-e29b-41d4-a716-446655440000 window:550e8400-e29b-41d4-a716-446655440001 block:550e8400-e29b-41d4-a716-446655440002 raw:550e8400-e29b-41d4-a716-446655440003",
+      times: "2026-12-08T03:44:56.470735Z and 2026-12-08 03:44:56-08:00",
+      created_at: 1796731252,
+      count: 42,
+      rawJson: '{"created_at":1796731252,"exit":0}',
+      "/tmp/lp-run/0w/w/lp-a1b2c3d4-a": "created",
+    };
+
+    const normalized = normalizeValue(input, ctx);
+    expect(normalized.text).toBe("wt=<WORKTREES>/<PREFIX>-a/file.txt repo=<REPO> home=<HOME>\n");
+    expect(normalized.ids).toBe("<SESSION_ID> <WINDOW_ID> <BLOCK_ID> raw:<UUID>");
+    expect(normalized.times).toBe("<TIMESTAMP> and <TIMESTAMP>");
+    expect(normalized.created_at).toBe("<TIMESTAMP>");
+    expect(normalized.count).toBe(42);
+    expect(normalized.rawJson).toBe('{"created_at":"<TIMESTAMP>","exit":0}');
+    expect(normalized["<WORKTREES>/<PREFIX>-a"]).toBe("created");
+    expect(normalizeString("layer:550e8400-e29b-41d4-a716-446655440004 client:550e8400-e29b-41d4-a716-446655440005", ctx)).toBe(
+      "<LAYER_ID> <CLIENT_ID>",
+    );
+  });
+
+  test("compareFacts reports same, first differing fact, and expectedDifference", () => {
+    const baseCase = {
+      name: "list-basic",
+      command: "list",
+      setup: [],
+      argv: ["list"],
+      compare: ["exit", "stdout", "branches"],
+    };
+    const left = { exit: 0, stdout: "ok\n", branches: ["main"] };
+    expect(compareFacts(baseCase, left, { ...left })).toEqual({ status: "same" });
+
+    const diff = compareFacts(baseCase, left, { exit: 0, stdout: "different\n", branches: ["main", "extra"] });
+    expect(diff.status).toBe("differs");
+    expect(diff.firstDiff.fact).toBe("stdout");
+    expect(formatCaseLine({ name: baseCase.name, ...diff })).toContain("differs list-basic (stdout:");
+
+    const expectedDiffCase = { ...baseCase, expectedDifference: "workrex prints stale header" };
+    const exp = compareFacts(expectedDiffCase, left, { exit: 0, stdout: "clean\n", branches: ["main"] });
+    expect(exp.status).toBe("expected-difference");
+    expect(exp.reason).toBe("workrex prints stale header");
+    expect(formatCaseLine({ name: baseCase.name, ...exp })).toBe(
+      "expected-difference list-basic (stdout: workrex prints stale header)",
+    );
+  });
+
+  test("detectLeakage throws ParityLeakError on foreign worktree, branch, or JSON handle", () => {
+    const ctx = {
+      prefix: "lp-1234",
+      repoDir: "/tmp/run/r",
+      worktreeDir: "/tmp/run/w",
+    };
+
+    expect(() =>
+      detectLeakage(
+        {
+          worktrees: [
+            { path: "/tmp/run/r", branch: "main" },
+            { path: "/tmp/run/w/lp-1234-a", branch: "lp-1234-a" },
+          ],
+          branches: ["main", "lp-1234-a"],
+          json: [
+            { handle: "main", branch: "main", worktree: "/tmp/run/r", is_main: true },
+            { handle: "lp-1234-a", branch: "lp-1234-a", worktree: "/tmp/run/w/lp-1234-a" },
+          ],
+        },
+        ctx,
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      detectLeakage({ worktrees: [{ path: "/home/tester/real-project-wt", branch: "feat" }] }, ctx),
+    ).toThrow(ParityLeakError);
+
+    expect(() => detectLeakage({ branches: ["main", "real-feature"] }, ctx)).toThrow(ParityLeakError);
+
+    expect(() =>
+      detectLeakage({ json: [{ handle: "other-lane", worktree: "/tmp/run/w/other-lane" }] }, ctx),
+    ).toThrow(ParityLeakError);
+
+    expect(() =>
+      detectLeakage(
+        { session: [{ kind: "window", label: "real-user-session", windowCount: 1, blockCount: 1 }] },
+        ctx,
+      ),
+    ).toThrow(ParityLeakError);
+  });
+});
+
+describe("stub agent", () => {
+  test("formatProgramStatus encodes OSC 7501 and maps waiting to blocked", () => {
+    expect(formatProgramStatus({ state: "working", app: "claude" })).toBe(
+      "\x1b]7501;state=working:app=claude\x1b\\",
+    );
+    expect(formatProgramStatus({ state: "waiting", app: "claude", kind: "prompt", msg: "approve?" })).toBe(
+      `\x1b]7501;state=blocked:app=claude:kind=prompt:msg=${Buffer.from("approve?").toString("base64")}\x1b\\`,
+    );
+    expect(() => formatProgramStatus({ state: "bogus", app: "claude" })).toThrow();
+  });
+
+  test("spawning stub-agent.mjs emits OSC 7501 sequences and exits 0 cleanly", () => {
+    const res = spawnSync(
+      "node",
+      [STUB_PATH, "--agent", "claude"],
+      {
+        input: "working\nblocked\nwaiting\nstate done all good\nerror\necho hi there\nexit\n",
+        encoding: "utf8",
+      },
+    );
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("stub-agent ready\n");
+    expect(res.stdout).toContain("\x1b]7501;state=working:app=claude\x1b\\");
+    expect(res.stdout).toContain("\x1b]7501;state=blocked:app=claude\x1b\\");
+    expect(res.stdout).toContain(
+      `\x1b]7501;state=done:app=claude:msg=${Buffer.from("all good").toString("base64")}\x1b\\`,
+    );
+    expect(res.stdout).toContain("\x1b]7501;state=error:app=claude\x1b\\");
+    expect(res.stdout).toContain("hi there\n");
+  });
+});
+
+describe("case loader and CLI entry point", () => {
+  test("loadCases scans directory in deterministic sorted order and expands placeholders", async () => {
+    const dir = makeTempDir("lp-cases-");
+    writeFileSync(
+      join(dir, "02-status.mjs"),
+      `export const cases = [{ name: "status-one", command: "status", setup: [], argv: ["status", "{prefix}-a"], compare: ["exit"] }];\n`,
+    );
+    writeFileSync(
+      join(dir, "01-add.mjs"),
+      `export const cases = [{ name: "add-one", command: "add", setup: [["{tool}", "init"]], argv: ["add", "{prefix}-a"], compare: ["exit", "branches"] }];\n`,
+    );
+
+    const loaded = await loadCases(dir);
+    expect(loaded.map((c) => c.name)).toEqual(["add-one", "status-one"]);
+
+    const expanded = expandCase(loaded[0], { prefix: "lp-9999" });
+    expect(expanded.argv).toEqual(["add", "lp-9999-a"]);
+    expect(expanded.setup).toEqual([["{tool}", "init"]]);
+  });
+
+  test("loadCases rejects duplicate case names", async () => {
+    const dir = makeTempDir("lp-dup-");
+    writeFileSync(
+      join(dir, "a.mjs"),
+      `export const cases = [{ name: "dup", command: "list", setup: [], argv: ["list"], compare: ["exit"] }];\n`,
+    );
+    writeFileSync(
+      join(dir, "b.mjs"),
+      `export const cases = [{ name: "dup", command: "list", setup: [], argv: ["list"], compare: ["exit"] }];\n`,
+    );
+    await expect(loadCases(dir)).rejects.toThrow(ParityRefusalError);
+  });
+
+  test("parseCliArgs parses flags and CLI runs through a symlinked repo path", () => {
+    const parsed = parseCliArgs([
+      "--prefix",
+      "demo",
+      "--only=workrex",
+      "--write-baseline",
+      "/tmp/base.json",
+      "--strict",
+      "--filter",
+      "list",
+    ]);
+    expect(parsed).toMatchObject({
+      prefix: "demo",
+      only: "workrex",
+      writeBaseline: "/tmp/base.json",
+      strict: true,
+      filter: "list",
+    });
+
+    const linkRoot = makeTempDir("lp-symlink-");
+    const linked = join(linkRoot, "repo");
+    symlinkSync(REPO_ROOT, linked);
+    const res = spawnSync("node", [join(linked, "tools", "lane-parity.mjs"), "--help"], {
+      encoding: "utf8",
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("Usage: tools/lane-parity.mjs");
+  });
+});
+
+describe("runParity end-to-end orchestration with fakes", () => {
+  test("never starts workrex for lane-only forms, runs both for listing forms, and enforces clean isolation", async () => {
+    const binDir = makeTempDir("lp-fake-bins-");
+    const workrexBin = writeFakeNativeBinary(join(binDir, "workrex"));
+    const laneEntryPath = join(binDir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n");
+
+    const { adapter: rex, state: rexState } = createFakeRex();
+    const calls = [];
+
+    const cases = [
+      {
+        name: "reap-force",
+        command: "reap-agents",
+        setup: [],
+        argv: ["reap-agents", "--force"],
+        compare: ["exit", "stdout"],
+      },
+      {
+        name: "reap-short-f",
+        command: "reap-agents",
+        setup: [],
+        argv: ["reap-agents", "-f"],
+        compare: ["exit"],
+      },
+      {
+        name: "remote-gc-apply",
+        command: "remote",
+        setup: [],
+        argv: ["remote", "gc", "build-box"],
+        compare: ["exit"],
+      },
+      {
+        name: "reap-list",
+        command: "reap-agents",
+        setup: [],
+        argv: ["reap-agents"],
+        compare: ["exit", "stdout"],
+      },
+      {
+        name: "remote-gc-dry",
+        command: "remote",
+        setup: [],
+        argv: ["remote", "gc", "--dry-run", "build-box"],
+        compare: ["exit", "stdout"],
+      },
+      {
+        name: "host-case",
+        command: "add",
+        setup: [],
+        argv: ["add", "--remote", "{host}", "{prefix}-h"],
+        compare: ["exit"],
+      },
+    ];
+
+    const res = await runParity({
+      cases,
+      prefix: "smoke",
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex,
+      rexServer: "tcp://127.0.0.1:7777",
+      sourceEnv: {
+        HOME: "/home/tester",
+        USER: "tester",
+        PATH: "/usr/bin",
+        WORKREX_STATUS_FILE: "/real/status",
+        REX_SESSION: "session:caller",
+        REX_BLOCK: "block:caller",
+      },
+      execTool: (inv) => {
+        calls.push(inv);
+        return { code: 0, stdout: `ok ${inv.argv.join(" ")}\n`, stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.runPrefix).toMatch(/^smoke-[0-9a-f]{8}$/);
+
+    const workrexCalls = calls.filter((c) => c.tool === "workrex");
+    expect(workrexCalls.map((c) => c.argv)).toEqual([
+      ["reap-agents"],
+      ["remote", "gc", "--dry-run", "build-box"],
+    ]);
+
+    const laneCalls = calls.filter((c) => c.tool === "lane");
+    expect(laneCalls.length).toBe(5);
+
+    for (const call of calls) {
+      expect(call.stdin).toBe("ignore");
+      for (const k of Object.keys(call.env)) {
+        expect(TOOL_ENV_ALLOWLIST.has(k)).toBe(true);
+        expect(k.startsWith("WORKREX_")).toBe(false);
+      }
+      expect(call.env.REX_SESSION).not.toBe("session:caller");
+      expect(call.env.REX_BLOCK).not.toBe("block:caller");
+    }
+
+    expect(rexState.createdPanes.length).toBe(calls.length);
+    expect(rexState.cleanedUp.length).toBe(1);
+    expect(rexState.cleanedUp[0].prefix).toBe(res.runPrefix);
+
+    expect(res.lines[0]).toStartWith("lane only reap-force");
+    expect(res.lines[1]).toStartWith("lane only reap-short-f");
+    expect(res.lines[2]).toStartWith("lane only remote-gc-apply");
+    expect(res.lines[3]).toBe("same reap-list");
+    expect(res.lines[4]).toBe("same remote-gc-dry");
+    expect(res.lines[5]).toStartWith("skip host-case");
+  });
+
+  test("round-trips --only workrex --write-baseline and --baseline, and flags differences", async () => {
+    const dir = makeTempDir("lp-baseline-");
+    const workrexBin = writeFakeNativeBinary(join(dir, "workrex"));
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n");
+    const baselineFile = join(dir, "baseline.json");
+
+    const cases = [
+      {
+        name: "list-json",
+        command: "list",
+        setup: [],
+        argv: ["list", "--json", "{prefix}-a"],
+        compare: ["exit", "json", "worktrees", "branches", "files", "session"],
+      },
+    ];
+
+    const rex1 = createFakeRex();
+    const writeRes = await runParity({
+      cases,
+      only: "workrex",
+      writeBaseline: baselineFile,
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: rex1.adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      execTool: ({ argv, cwd, env }) => {
+        const handle = argv[2];
+        const wtPath = join(cwd, "..", "w", handle);
+        const wtRes = spawnSync("git", ["-C", cwd, "worktree", "add", "-b", handle, wtPath], {
+          env: { PATH: env.PATH, HOME: env.HOME, TMPDIR: env.TMPDIR, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+          stdio: "ignore",
+        });
+        expect(wtRes.status).toBe(0);
+        writeFileSync(join(wtPath, "note.txt"), `created ${handle}\n`, "utf8");
+        rex1.state.extraWindows.push({ label: handle, blockCount: 1 });
+        return {
+          code: 0,
+          stdout: JSON.stringify([{ handle, branch: handle, worktree: wtPath, createdAt: "2026-12-08T01:02:03Z" }]),
+          stderr: "",
+        };
+      },
+    });
+    expect(writeRes.exitCode).toBe(0);
+    expect(existsSync(baselineFile)).toBe(true);
+    const saved = JSON.parse(readFileSync(baselineFile, "utf8"));
+    expect(saved.version).toBe(1);
+    expect(saved.cases["list-json"].json[0].handle).toBe("<PREFIX>-a");
+    expect(saved.cases["list-json"].json[0].createdAt).toBe("<TIMESTAMP>");
+
+    const rex2 = createFakeRex();
+    const matchRes = await runParity({
+      cases,
+      baseline: baselineFile,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: rex2.adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      execTool: ({ argv, cwd, env }) => {
+        const handle = argv[2];
+        const wtPath = join(cwd, "..", "w", handle);
+        const wtRes = spawnSync("git", ["-C", cwd, "worktree", "add", "-b", handle, wtPath], {
+          env: { PATH: env.PATH, HOME: env.HOME, TMPDIR: env.TMPDIR, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+          stdio: "ignore",
+        });
+        expect(wtRes.status).toBe(0);
+        writeFileSync(join(wtPath, "note.txt"), `created ${handle}\n`, "utf8");
+        rex2.state.extraWindows.push({ label: handle, blockCount: 1 });
+        return {
+          code: 0,
+          stdout: JSON.stringify([{ handle, branch: handle, worktree: wtPath, createdAt: "2026-12-08T09:08:07Z" }]),
+          stderr: "",
+        };
+      },
+    });
+    expect(matchRes.exitCode).toBe(0);
+    expect(matchRes.lines).toEqual(["same list-json"]);
+
+    const rex3 = createFakeRex();
+    const diffRes = await runParity({
+      cases,
+      baseline: baselineFile,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: rex3.adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      execTool: ({ argv, cwd, env }) => {
+        const handle = argv[2];
+        const wtPath = join(cwd, "..", "w", handle);
+        const wtRes = spawnSync("git", ["-C", cwd, "worktree", "add", "-b", handle, wtPath], {
+          env: { PATH: env.PATH, HOME: env.HOME, TMPDIR: env.TMPDIR, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+          stdio: "ignore",
+        });
+        expect(wtRes.status).toBe(0);
+        return {
+          code: 0,
+          stdout: JSON.stringify([{ handle, branch: handle, worktree: wtPath, extra: true }]),
+          stderr: "",
+        };
+      },
+    });
+    expect(diffRes.exitCode).toBe(1);
+    expect(diffRes.results[0].status).toBe("differs");
+    expect(diffRes.results[0].firstDiff.fact).toBe("json");
+  });
+
+  test("reports missing when lane is absent or returns 70 (argv or setup) and respects --strict", async () => {
+    const dir = makeTempDir("lp-missing-");
+    const workrexBin = writeFakeNativeBinary(join(dir, "workrex"));
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n");
+
+    const simpleCases = [
+      { name: "absent-case", command: "list", setup: [], argv: ["list"], compare: ["exit"] },
+    ];
+
+    const absentOk = await runParity({
+      cases: simpleCases,
+      laneEntry: { path: join(dir, "missing-lane.mjs"), exists: false },
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+    });
+    expect(absentOk.exitCode).toBe(0);
+    expect(absentOk.lines[0]).toStartWith("missing absent-case");
+
+    const absentStrict = await runParity({
+      cases: simpleCases,
+      strict: true,
+      laneEntry: { path: join(dir, "missing-lane.mjs"), exists: false },
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+    });
+    expect(absentStrict.exitCode).toBe(1);
+
+    const exit70Cases = [
+      { name: "main-70", command: "list", setup: [], argv: ["list"], compare: ["exit"] },
+      {
+        name: "setup-70",
+        command: "status",
+        setup: [["{tool}", "add", "{prefix}-a"]],
+        argv: ["status"],
+        compare: ["exit"],
+      },
+    ];
+    const rex = createFakeRex();
+    const res70 = await runParity({
+      cases: exit70Cases,
+      strict: true,
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: rex.adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      execTool: ({ tool }) => {
+        if (tool === "lane") return { code: 70, stdout: "not implemented\n", stderr: "" };
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(res70.exitCode).toBe(1);
+    expect(res70.results.map((r) => r.status)).toEqual(["missing", "missing"]);
+  });
+
+  test("expectedDifference exits 0 and leakage throws ParityLeakError while still cleaning up", async () => {
+    const dir = makeTempDir("lp-exp-leak-");
+    const workrexBin = writeFakeNativeBinary(join(dir, "workrex"));
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n");
+
+    const expRex = createFakeRex();
+    const expRes = await runParity({
+      cases: [
+        {
+          name: "known-bug",
+          command: "status",
+          setup: [],
+          argv: ["status"],
+          compare: ["exit", "stdout"],
+          expectedDifference: "workrex prints trailing space",
+        },
+      ],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: expRex.adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      execTool: ({ tool }) => ({
+        code: 0,
+        stdout: tool === "workrex" ? "clean \n" : "clean\n",
+        stderr: "",
+      }),
+    });
+    expect(expRes.exitCode).toBe(0);
+    expect(expRes.results[0].status).toBe("expected-difference");
+
+    const leakRex = createFakeRex();
+    let observedRunRoot = null;
+    await expect(
+      runParity({
+        cases: [{ name: "leak-case", command: "list", setup: [], argv: ["list", "--json"], compare: ["json"] }],
+        workrexPath: workrexBin,
+        laneEntry: { path: laneEntryPath, exists: true },
+        rex: leakRex.adapter,
+        sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+        execTool: ({ env }) => {
+          observedRunRoot = join(env.TMPDIR, "..", "..");
+          return {
+            code: 0,
+            stdout: JSON.stringify([{ handle: "real-unprefixed-lane", branch: "real-branch" }]),
+            stderr: "",
+          };
+        },
+      }),
+    ).rejects.toThrow(ParityLeakError);
+
+    expect(leakRex.state.cleanedUp.length).toBe(1);
+    expect(existsSync(observedRunRoot)).toBe(false);
+  });
+
+  test("executes git and {tool} setup steps, defaults prefix to lp-<hex>, and supports --filter", async () => {
+    const dir = makeTempDir("lp-setup-filter-");
+    const workrexBin = writeFakeNativeBinary(join(dir, "workrex"));
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n");
+
+    const rex = createFakeRex();
+    const seenInvocations = [];
+    const cases = [
+      {
+        name: "with-setup",
+        command: "status",
+        setup: [
+          ["git", "commit", "--allow-empty", "-m", "setup commit"],
+          ["{tool}", "init"],
+        ],
+        argv: ["status", "{prefix}-a"],
+        compare: ["exit", "stdout"],
+      },
+      {
+        name: "filtered-out",
+        command: "list",
+        setup: [],
+        argv: ["list"],
+        compare: ["exit"],
+      },
+    ];
+
+    const res = await runParity({
+      cases,
+      filter: "with-setup",
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: rex.adapter,
+      sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
+      execTool: ({ tool, argv }) => {
+        seenInvocations.push({ tool, argv });
+        return { code: 0, stdout: `${argv.join(" ")}\n`, stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.runPrefix).toMatch(/^lp-[0-9a-f]{8}$/);
+    expect(res.results.map((r) => r.name)).toEqual(["with-setup"]);
+    expect(seenInvocations).toEqual([
+      { tool: "lane", argv: ["init"] },
+      { tool: "lane", argv: ["status", `${res.runPrefix}-a`] },
+      { tool: "workrex", argv: ["init"] },
+      { tool: "workrex", argv: ["status", `${res.runPrefix}-a`] },
+    ]);
+  });
+});

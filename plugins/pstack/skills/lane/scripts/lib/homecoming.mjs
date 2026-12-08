@@ -7,6 +7,7 @@ import {
   dropRemoteBranch,
   gitCommonDir,
   inspectPath,
+  isClean,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -20,6 +21,7 @@ import { runHooks } from "./hooks.mjs";
 import { readLane, worktreePath, writeLane } from "./lanes.mjs";
 
 /**
+ * @typedef {import("./git.mjs").WorktreeEntry} WorktreeEntry
  * @typedef {import("./types.mjs").Context} Context
  * @typedef {import("./types.mjs").Io} Io
  * @typedef {import("./types.mjs").Lane} Lane
@@ -41,6 +43,12 @@ const UNLINK_FILE_SCRIPT =
 
 const CANONICAL_PATH_SCRIPT =
   'const fs=require("node:fs"),path=require("node:path");let cur=path.resolve(process.argv[1]);const tail=[];while(true){try{cur=fs.realpathSync(cur);break;}catch{const parent=path.dirname(cur);if(parent===cur)break;tail.unshift(path.basename(cur));cur=parent;}}process.stdout.write(tail.length?path.join(cur,...tail):cur);';
+
+const LSTAT_KIND_SCRIPT =
+  'const fs=require("node:fs");try{const s=fs.lstatSync(process.argv[1]);if(s.isSymbolicLink())process.stdout.write("symlink");else if(s.isDirectory())process.stdout.write("dir");else process.stdout.write("file");}catch(e){if(e&&(e.code==="ENOENT"||e.code==="ENOTDIR")){process.stdout.write("missing");process.exit(0);}process.stderr.write(String(e&&e.message||e));process.exit(1);}';
+
+const CANONICAL_PARENT_PATH_SCRIPT =
+  'const fs=require("node:fs"),path=require("node:path");const resolved=path.resolve(process.argv[1]);const parent0=path.dirname(resolved);if(parent0===resolved){process.stdout.write(resolved);process.exit(0);}let cur=parent0;const tail=[];while(true){try{cur=fs.realpathSync(cur);break;}catch{const p=path.dirname(cur);if(p===cur)break;tail.unshift(path.basename(cur));cur=p;}}const canonParent=tail.length?path.join(cur,...tail):cur;process.stdout.write(path.join(canonParent,path.basename(resolved)));';
 
 const UNLOCK_BY_SCAN_SCRIPT =
   'const fs=require("node:fs"),path=require("node:path");const wtDir=process.argv[1],target=process.argv[2];let entries=[];try{entries=fs.readdirSync(wtDir);}catch{process.exit(0);}for(const name of entries){const dir=path.join(wtDir,name);try{const raw=fs.readFileSync(path.join(dir,"gitdir"),"utf8").trim();const wtRoot=path.dirname(path.resolve(dir,raw)).replaceAll("\\\\","/");if(wtRoot===target){try{fs.unlinkSync(path.join(dir,"locked"));}catch{}}}catch{}}';
@@ -224,6 +232,112 @@ async function canonicalPath(io, targetPath) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} targetPath
+ * @returns {Promise<"symlink" | "dir" | "file" | "missing">}
+ */
+async function lstatKind(io, targetPath) {
+  const normalized = normalizeGitPath(targetPath);
+  const res = await io.exec(["node", "-e", LSTAT_KIND_SCRIPT, "--", normalized]);
+  if (res.code !== 0) {
+    const detail = res.stderr.trim() || res.stdout.trim() || `exit ${res.code}`;
+    throw new LaneError("error", `Failed to inspect '${targetPath}': ${detail}`);
+  }
+  return /** @type {"symlink" | "dir" | "file" | "missing"} */ (res.stdout.trim());
+}
+
+/**
+ * @param {Io} io
+ * @param {string} targetPath
+ * @returns {Promise<string>}
+ */
+async function canonicalParentPath(io, targetPath) {
+  const normalized = normalizeGitPath(targetPath);
+  const res = await io.exec(["node", "-e", CANONICAL_PARENT_PATH_SCRIPT, "--", normalized]);
+  if (res.code !== 0) {
+    return normalized;
+  }
+  return normalizeGitPath(res.stdout.trim() || normalized);
+}
+
+/**
+ * @param {Io} localIo
+ * @param {string} mainRoot
+ * @param {string} copyPath
+ * @returns {Promise<
+ *   | { kind: "foreign", reason: string }
+ *   | { kind: "absent", mainCommon: string, registered: WorktreeEntry | null }
+ *   | { kind: "owned", mainCommon: string, registered: WorktreeEntry | null, adminDir: string }
+ * >}
+ */
+async function inspectCopyIdentity(localIo, mainRoot, copyPath) {
+  const mainCommon = await canonicalPath(localIo, await gitCommonDir(localIo, mainRoot));
+  const expectedPrefix = `${joinNormalized(mainCommon, "worktrees")}/`;
+
+  const leafKind = await lstatKind(localIo, copyPath);
+  if (leafKind === "symlink") {
+    return { kind: "foreign", reason: REPO_IDENTITY_ERROR };
+  }
+
+  const normCopy = normalizeGitPath(copyPath);
+  const parentCanonCopy = await canonicalParentPath(localIo, copyPath);
+  const parentCanonMain = await canonicalParentPath(localIo, mainRoot);
+  if (parentCanonCopy === parentCanonMain) {
+    return { kind: "foreign", reason: REPO_IDENTITY_ERROR };
+  }
+
+  const worktrees = await worktreeList(localIo, mainRoot);
+  /** @type {WorktreeEntry | null} */
+  let registered = null;
+  for (const wt of worktrees) {
+    if (wt.isMain) continue;
+    if (
+      normalizeGitPath(wt.path) === normCopy ||
+      (await canonicalParentPath(localIo, wt.path)) === parentCanonCopy
+    ) {
+      registered = wt;
+      break;
+    }
+  }
+
+  const present = leafKind === "dir" && (await copyExists(localIo, copyPath));
+  if (!present) {
+    return { kind: "absent", mainCommon, registered };
+  }
+
+  const dotGitPath = joinNormalized(copyPath, ".git");
+  if ((await lstatKind(localIo, dotGitPath)) !== "file") {
+    return { kind: "foreign", reason: REPO_IDENTITY_ERROR };
+  }
+  const dotGitContent = await localIo.read(dotGitPath);
+  const match =
+    typeof dotGitContent === "string" ? /^gitdir:\s*(.+)$/m.exec(dotGitContent) : null;
+  if (!match) {
+    return { kind: "foreign", reason: REPO_IDENTITY_ERROR };
+  }
+  const resolvedGitDir = await canonicalPath(
+    localIo,
+    resolveGitRelative(copyPath, match[1].trim()),
+  );
+  if (!resolvedGitDir.startsWith(expectedPrefix) || resolvedGitDir.length <= expectedPrefix.length) {
+    return { kind: "foreign", reason: REPO_IDENTITY_ERROR };
+  }
+
+  const backRef = await localIo.read(joinNormalized(resolvedGitDir, "gitdir"));
+  if (isNonEmptyString(backRef)) {
+    const backDotGit = normalizeGitPath(resolveGitRelative(resolvedGitDir, backRef.trim()));
+    const backWorktree = backDotGit.endsWith("/.git")
+      ? backDotGit.slice(0, -"/.git".length) || "/"
+      : backDotGit;
+    if ((await canonicalParentPath(localIo, backWorktree)) !== parentCanonCopy) {
+      return { kind: "foreign", reason: REPO_IDENTITY_ERROR };
+    }
+  }
+
+  return { kind: "owned", mainCommon, registered, adminDir: resolvedGitDir };
+}
+
+/**
  * @param {Io} localIo
  * @param {string} mainRoot
  * @param {string} branch
@@ -320,16 +434,59 @@ async function dropOriginAndClearFlag(localIo, mainRoot, lane, landed, getHostIo
  * @param {Io} hostIo
  * @param {string} worktree
  * @param {string} branch
- * @returns {Promise<string | null>}
+ * @returns {Promise<string>}
  */
 async function readHostBranchHead(hostIo, worktree, branch) {
   const res = await hostIo.exec(
     ["git", "-C", worktree, "rev-parse", "--verify", `refs/heads/${branch}`],
     { env: GIT_ENV },
   );
+  if (res.code !== 0) {
+    const detail = res.stderr.trim() || res.stdout.trim() || `exit ${res.code}`;
+    throw new LaneError("error", `git rev-parse refs/heads/${branch} in '${worktree}': ${detail}`);
+  }
+  const sha = res.stdout.trim();
+  if (!sha) {
+    throw new LaneError(
+      "error",
+      `git rev-parse refs/heads/${branch} in '${worktree}' returned empty output`,
+    );
+  }
+  return sha;
+}
+
+/**
+ * @param {Io} localIo
+ * @param {string} mainRoot
+ * @param {string} branch
+ * @returns {Promise<string | null>}
+ */
+async function readLocalBranchSha(localIo, mainRoot, branch) {
+  if (!branch) return null;
+  const res = await localIo.exec(
+    ["git", "-C", mainRoot, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+    { env: GIT_ENV },
+  );
   if (res.code !== 0) return null;
   const sha = res.stdout.trim();
   return sha.length > 0 ? sha : null;
+}
+
+/**
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isPrePushBringHomeError(err) {
+  const msg = errorDetail(err);
+  return (
+    msg.includes("has uncommitted or untracked changes") ||
+    msg.includes("has an in-progress ") ||
+    msg.includes("not requested branch") ||
+    msg.includes("is checked out in a local worktree") ||
+    msg.includes("has commits that ") ||
+    msg.includes("git ls-remote origin") ||
+    msg.includes("git push origin")
+  );
 }
 
 /**
@@ -432,17 +589,23 @@ async function resolveWorkingDir(io, copyPath, relDir) {
  * @param {Io} localIo
  * @param {string} mainRoot
  * @param {string} branch
+ * @param {string | null | undefined} expectedHead
  * @returns {Promise<boolean>}
  */
-async function deleteUnusedLocalBranch(localIo, mainRoot, branch) {
+async function deleteUnusedLocalBranch(localIo, mainRoot, branch, expectedHead) {
   const worktrees = await worktreeList(localIo, mainRoot);
   const checkedOut = worktrees.some((wt) => wt.branch === branch);
   if (checkedOut) {
     return false;
   }
-  if (await localBranchExists(localIo, mainRoot, branch)) {
-    await branchDelete(localIo, mainRoot, { branch, force: true });
+  const tip = await readLocalBranchSha(localIo, mainRoot, branch);
+  if (tip === null) {
+    return true;
   }
+  if (isNonEmptyString(expectedHead) && tip !== expectedHead) {
+    return true;
+  }
+  await branchDelete(localIo, mainRoot, { branch, force: true });
   return true;
 }
 
@@ -496,102 +659,13 @@ async function discardCopy(localIo, mainRoot, lane, homecoming, hostIo, opts = {
   let worktreeRemaining = false;
   let localBranchRemaining = Boolean(homecoming.createdBranch);
   let originBranchRemaining = Boolean(homecoming.createdOnOrigin);
+  let localMutated = false;
 
-  try {
-    const mainCommon = await canonicalPath(localIo, await gitCommonDir(localIo, mainRoot));
-    const worktrees = await worktreeList(localIo, mainRoot);
-    const normLocal = normalizeGitPath(homecoming.local);
-    const canonLocal = await canonicalPath(localIo, homecoming.local);
-
-    let registered = null;
-    for (const wt of worktrees) {
-      if (wt.isMain) continue;
-      if (
-        normalizeGitPath(wt.path) === normLocal ||
-        (await canonicalPath(localIo, wt.path)) === canonLocal
-      ) {
-        registered = wt;
-        break;
-      }
-    }
-
-    const present = await copyExists(localIo, homecoming.local);
-    if (registered) {
-      if (registered.locked) {
-        await unlockRegisteredWorktree(localIo, mainRoot, mainCommon, registered.path);
-      }
-      if (present) {
-        try {
-          await worktreeRemove(localIo, mainRoot, { path: registered.path, force: true });
-        } catch {
-          await removeDirectoryForce(localIo, homecoming.local);
-        }
-      }
-    } else if (present) {
-      const dotGitPath = joinNormalized(homecoming.local, ".git");
-      const dotGitState = await inspectPath(localIo, dotGitPath);
-      if (dotGitState !== "file") {
-        throw new LaneError("error", REPO_IDENTITY_ERROR);
-      }
-      const dotGitContent = await localIo.read(dotGitPath);
-      const match =
-        typeof dotGitContent === "string" ? /^gitdir:\s*(.+)$/m.exec(dotGitContent) : null;
-      if (!match) {
-        throw new LaneError("error", REPO_IDENTITY_ERROR);
-      }
-      const resolvedGitDir = await canonicalPath(
-        localIo,
-        resolveGitRelative(homecoming.local, match[1].trim()),
-      );
-      const expectedPrefix = `${joinNormalized(mainCommon, "worktrees")}/`;
-      if (!resolvedGitDir.startsWith(expectedPrefix) || resolvedGitDir.length <= expectedPrefix.length) {
-        throw new LaneError("error", REPO_IDENTITY_ERROR);
-      }
-      await localIo.exec([
-        "node",
-        "-e",
-        UNLINK_FILE_SCRIPT,
-        "--",
-        joinNormalized(resolvedGitDir, "locked"),
-      ]);
-      await removeDirectoryForce(localIo, homecoming.local);
-    }
-  } catch (err) {
-    if (err instanceof LaneError && err.message === REPO_IDENTITY_ERROR) {
-      throw err;
-    }
-    if (!bestEffort) throw err;
-    worktreeRemaining = true;
-  }
-
-  try {
-    await pruneWorktrees(localIo, mainRoot);
-  } catch (err) {
-    if (!bestEffort) throw err;
-    worktreeRemaining = true;
-  }
-
-  if (homecoming.createdBranch) {
-    try {
-      const deleted = await deleteUnusedLocalBranch(localIo, mainRoot, lane.branch);
-      localBranchRemaining = !deleted;
-    } catch (err) {
-      if (!bestEffort) throw err;
-      localBranchRemaining = true;
-    }
-  }
-
-  if (homecoming.createdOnOrigin) {
-    try {
-      await dropOriginBranchAtHead(localIo, mainRoot, lane.branch, homecoming.head);
-      originBranchRemaining = false;
-    } catch (err) {
-      if (!bestEffort) throw err;
-      originBranchRemaining = true;
-    }
-  }
-
-  if (hostIo) {
+  /**
+   * @param {boolean} throwOnError
+   */
+  const persistResidualHostState = async (throwOnError) => {
+    if (!hostIo) return;
     /** @type {HomecomingRecord | null} */
     const nextHomecoming =
       !worktreeRemaining && !localBranchRemaining && !originBranchRemaining
@@ -602,14 +676,114 @@ async function discardCopy(localIo, mainRoot, lane, homecoming, hostIo, opts = {
             createdBranch: localBranchRemaining,
             createdOnOrigin: originBranchRemaining,
           };
-    if (!bestEffort) {
+    if (throwOnError) {
       await writeLane(hostIo, { ...lane, homecoming: nextHomecoming });
     } else {
       try {
         await writeLane(hostIo, { ...lane, homecoming: nextHomecoming });
       } catch {}
     }
+  };
+
+  try {
+    const identity = await inspectCopyIdentity(localIo, mainRoot, homecoming.local);
+    if (identity.kind === "foreign") {
+      throw new LaneError("error", identity.reason);
+    }
+    if (identity.kind === "absent") {
+      if (identity.registered?.locked) {
+        await unlockRegisteredWorktree(
+          localIo,
+          mainRoot,
+          identity.mainCommon,
+          identity.registered.path,
+        );
+        localMutated = true;
+      }
+    } else {
+      if (identity.registered?.locked) {
+        await unlockRegisteredWorktree(
+          localIo,
+          mainRoot,
+          identity.mainCommon,
+          identity.registered.path,
+        );
+        localMutated = true;
+      }
+      await localIo.exec([
+        "node",
+        "-e",
+        UNLINK_FILE_SCRIPT,
+        "--",
+        joinNormalized(identity.adminDir, "locked"),
+      ]);
+      if (identity.registered) {
+        try {
+          await worktreeRemove(localIo, mainRoot, { path: identity.registered.path, force: true });
+        } catch {
+          await removeDirectoryForce(localIo, homecoming.local);
+        }
+      } else {
+        await removeDirectoryForce(localIo, homecoming.local);
+      }
+      localMutated = true;
+    }
+  } catch (err) {
+    if (err instanceof LaneError && err.message === REPO_IDENTITY_ERROR) {
+      throw err;
+    }
+    worktreeRemaining = true;
+    if (!bestEffort) {
+      if (localMutated) await persistResidualHostState(false);
+      throw err;
+    }
   }
+
+  try {
+    await pruneWorktrees(localIo, mainRoot);
+  } catch (err) {
+    worktreeRemaining = true;
+    if (!bestEffort) {
+      if (localMutated) await persistResidualHostState(false);
+      throw err;
+    }
+  }
+
+  if (homecoming.createdBranch) {
+    try {
+      const deleted = await deleteUnusedLocalBranch(
+        localIo,
+        mainRoot,
+        lane.branch,
+        homecoming.head,
+      );
+      localBranchRemaining = !deleted;
+      if (deleted) {
+        localMutated = true;
+      }
+    } catch (err) {
+      localBranchRemaining = true;
+      if (!bestEffort) {
+        if (localMutated) await persistResidualHostState(false);
+        throw err;
+      }
+    }
+  }
+
+  if (homecoming.createdOnOrigin) {
+    try {
+      await dropOriginBranchAtHead(localIo, mainRoot, lane.branch, homecoming.head);
+      originBranchRemaining = false;
+    } catch (err) {
+      originBranchRemaining = true;
+      if (!bestEffort) {
+        if (localMutated) await persistResidualHostState(false);
+        throw err;
+      }
+    }
+  }
+
+  await persistResidualHostState(!bestEffort);
 }
 
 /**
@@ -648,19 +822,25 @@ async function materializeCopy(context, lane, opts) {
   let originShaBefore = null;
 
   if (opts.recordHydrating) {
-    const predictedHead = await readHostBranchHead(hostIo, lane.worktree, lane.branch);
-    if (predictedHead !== null) {
-      existedLocally = await localBranchExists(context.local, mainRoot, lane.branch);
-      originShaBefore = await readOriginBranchSha(context.local, mainRoot, lane.branch);
-      predicted = {
-        stage: "hydrating",
-        head: predictedHead,
-        local: copyPath,
-        createdBranch: !existedLocally,
-        createdOnOrigin: originShaBefore === null,
-      };
-      await writeLane(hostIo, { ...lane, homecoming: predicted });
+    const status = await isClean(hostIo, lane.worktree);
+    const dirty = [...new Set([...status.staged, ...status.unstaged, ...status.untracked])];
+    if (dirty.length > 0) {
+      throw new LaneError(
+        "error",
+        `Remote worktree '${lane.worktree}' has uncommitted or untracked changes:\n${dirty.join("\n")}`,
+      );
     }
+    const predictedHead = await readHostBranchHead(hostIo, lane.worktree, lane.branch);
+    existedLocally = await localBranchExists(context.local, mainRoot, lane.branch);
+    originShaBefore = await readOriginBranchSha(context.local, mainRoot, lane.branch);
+    predicted = {
+      stage: "hydrating",
+      head: predictedHead,
+      local: copyPath,
+      createdBranch: !existedLocally,
+      createdOnOrigin: originShaBefore === null,
+    };
+    await writeLane(hostIo, { ...lane, homecoming: predicted });
   }
 
   let brought;
@@ -679,7 +859,12 @@ async function materializeCopy(context, lane, opts) {
       if (!existedLocally) {
         try {
           if (await localBranchExists(context.local, mainRoot, lane.branch)) {
-            const deleted = await deleteUnusedLocalBranch(context.local, mainRoot, lane.branch);
+            const deleted = await deleteUnusedLocalBranch(
+              context.local,
+              mainRoot,
+              lane.branch,
+              predicted.head,
+            );
             localBranchRemaining = !deleted;
           }
         } catch {
@@ -688,7 +873,7 @@ async function materializeCopy(context, lane, opts) {
       }
 
       let originBranchRemaining = false;
-      if (originShaBefore === null) {
+      if (originShaBefore === null && !isPrePushBringHomeError(err)) {
         try {
           const currentOriginSha = await readOriginBranchSha(context.local, mainRoot, lane.branch);
           if (currentOriginSha !== null) {
@@ -803,6 +988,72 @@ async function materializeCopy(context, lane, opts) {
 }
 
 /**
+ * @param {Context} context
+ * @param {string} mainRoot
+ * @param {Io} hostIo
+ * @param {Lane} lane
+ * @param {HomecomingRecord} landedRecord
+ * @param {string | null} receiptPath
+ * @param {{ receiptWritten?: boolean }} [opts]
+ * @returns {Promise<{ worktree: string, outcome: "landed" }>}
+ */
+async function finalizeTerminalLanding(
+  context,
+  mainRoot,
+  hostIo,
+  lane,
+  landedRecord,
+  receiptPath,
+  opts = {},
+) {
+  let current = landedRecord;
+  let hasReceipt = opts.receiptWritten === true && receiptPath !== null;
+
+  /**
+   * @param {HomecomingRecord} rec
+   */
+  const receiptPayload = (rec) => ({
+    ...rec,
+    handle: lane.handle,
+    branch: lane.branch,
+    host: lane.host,
+    worktree: lane.worktree,
+  });
+
+  if (receiptPath !== null && !hasReceipt) {
+    await writeReceipt(context.local, receiptPath, receiptPayload(current));
+    hasReceipt = true;
+  }
+
+  /** @type {unknown} */
+  let originDropErr = null;
+  if (current.createdOnOrigin) {
+    try {
+      await dropOriginBranchAtHead(context.local, mainRoot, lane.branch, current.head);
+      current = { ...current, createdOnOrigin: false };
+    } catch (err) {
+      originDropErr = err;
+    }
+    if (originDropErr === null && receiptPath !== null) {
+      await writeReceipt(context.local, receiptPath, receiptPayload(current));
+      hasReceipt = true;
+    }
+  }
+
+  await writeLane(hostIo, { ...lane, homecoming: current });
+
+  if (receiptPath !== null && hasReceipt) {
+    await deleteReceipt(context.local, receiptPath);
+  }
+
+  if (originDropErr !== null) {
+    throw originDropErr;
+  }
+
+  return { worktree: current.local, outcome: "landed" };
+}
+
+/**
  * Materialize a local worktree copy for a lane hosted on another machine.
  *
  * @param {Context} context
@@ -871,13 +1122,19 @@ export async function comeHome(context, lane, opts) {
     }
 
     if (!recovered && lane.homecoming.stage === "hydrating") {
-      if (await copyExists(context.local, lane.homecoming.local)) {
+      const identity = await inspectCopyIdentity(
+        context.local,
+        preResolvedMainRoot,
+        lane.homecoming.local,
+      );
+      if (identity.kind === "owned") {
         const localLane = await readLane(context.local, lane.homecoming.local);
         if (
           localLane &&
           localLane.host === "local" &&
           localLane.handle === lane.handle &&
-          localLane.branch === lane.branch
+          localLane.branch === lane.branch &&
+          (!isNonEmptyString(lane.project) || localLane.project === lane.project)
         ) {
           recovered = { ...lane.homecoming, stage: "pulled" };
         }
@@ -891,18 +1148,20 @@ export async function comeHome(context, lane, opts) {
       }
       if (recoveredPlan.action === "alreadyLanded") {
         const hostIo = await context.ioFor(lane.host, lane.mux);
-        await writeLane(hostIo, { ...lane, homecoming: recovered });
-        if (recoveredReceiptPath) {
-          await deleteReceipt(context.local, recoveredReceiptPath);
-        }
-        await dropOriginAndClearFlag(
-          context.local,
+        const receiptPath =
+          recoveredReceiptPath ??
+          (isNonEmptyString(recovered.head)
+            ? await receiptPathFor(context.local, preResolvedMainRoot, lane, recovered.head)
+            : null);
+        return finalizeTerminalLanding(
+          context,
           preResolvedMainRoot,
+          hostIo,
           lane,
           recovered,
-          async () => hostIo,
+          receiptPath,
+          { receiptWritten: recoveredReceiptPath !== null },
         );
-        return { worktree: recovered.local, outcome: "landed" };
       }
     }
   }
@@ -1007,15 +1266,5 @@ export async function comeHome(context, lane, opts) {
   /** @type {HomecomingRecord} */
   const landed = { ...record, stage: finalStage };
   const receiptPath = await receiptPathFor(context.local, mainRoot, activeLane, record.head);
-  await writeReceipt(context.local, receiptPath, {
-    ...landed,
-    handle: activeLane.handle,
-    branch: activeLane.branch,
-    host: activeLane.host,
-    worktree: activeLane.worktree,
-  });
-  await writeLane(hostIo, { ...activeLane, homecoming: landed });
-  await deleteReceipt(context.local, receiptPath);
-  await dropOriginAndClearFlag(context.local, mainRoot, activeLane, landed, async () => hostIo);
-  return { worktree: record.local, outcome: "landed" };
+  return finalizeTerminalLanding(context, mainRoot, hostIo, activeLane, landed, receiptPath);
 }

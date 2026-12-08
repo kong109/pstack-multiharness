@@ -223,7 +223,7 @@ export async function stopRexServer(handle, { sigtermTimeoutMs = 5000, sigkillTi
         handle._stopped = true;
         return;
       }
-      await sleep(50);
+      await sleep(100);
     }
   }
 
@@ -368,7 +368,7 @@ export async function startRexServer({
         lastErr = err?.message ?? String(err);
       }
 
-      await sleep(50);
+      await sleep(100);
     }
 
     const logTail = readLogTail();
@@ -709,7 +709,7 @@ export async function verifyRexPaneIsolation({
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline && !existsSync(outFile)) {
-      await sleep(50);
+      await sleep(100);
     }
 
     if (!existsSync(outFile)) {

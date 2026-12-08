@@ -395,6 +395,26 @@ function serializeYamlConfig({ worktreeDir, agents }) {
   return `${lines.join("\n")}\n`;
 }
 
+export function resolveRealOptionPath(startPath) {
+  let current = resolve(startPath);
+  for (let hop = 0; hop < 16; hop += 1) {
+    const parentCanon = canonicalPathNearestAncestor(current);
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      return parentCanon;
+    }
+    if (!st.isSymbolicLink()) {
+      return canonicalPath(current);
+    }
+    const realParent = canonicalPath(dirname(current));
+    const linkTarget = readlinkSync(current);
+    current = resolve(realParent, linkTarget);
+  }
+  throw new ParityRefusalError("unsafe-option-path", `symlink loop resolving "${startPath}"`);
+}
+
 export function canonicalPathNearestAncestor(filePath) {
   let current = resolve(filePath);
   const tail = [];
@@ -906,24 +926,6 @@ export function assertLaunchGuard({
   }
 
   const repoCanon = canonicalPath(runCtx.repoDir);
-  const resolveRealOptionPath = (startPath) => {
-    let current = startPath;
-    for (let hop = 0; hop < 16; hop += 1) {
-      const parentCanon = canonicalPathNearestAncestor(current);
-      let st;
-      try {
-        st = lstatSync(current);
-      } catch {
-        return parentCanon;
-      }
-      if (!st.isSymbolicLink()) {
-        return canonicalPath(current);
-      }
-      const linkTarget = readlinkSync(current);
-      current = resolve(dirname(current), linkTarget);
-    }
-    throw new ParityRefusalError("unsafe-option-path", `symlink loop resolving "${startPath}"`);
-  };
 
   for (const pathOpt of classification.pathOptions ?? []) {
     const rawVal = pathOpt.value;

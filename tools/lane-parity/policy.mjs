@@ -550,11 +550,14 @@ const HANDLE_POSITIONAL_COMMANDS = new Set([
   "list",
   "ls",
   "path",
+  "sync-files",
   "status",
   "capture",
   "wait",
   "run",
+  "reap-agents",
   "shell",
+  "init",
 ]);
 
 function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} }) {
@@ -656,6 +659,13 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
             reason: `option "${flag}" value "${inlineVal}" must start with a letter or digit`,
           };
         }
+        if (inlineVal !== null && flag === "--fork" && !isSafeName(inlineVal)) {
+          return {
+            kind: "refuse",
+            code: "invalid-name",
+            reason: `option "${flag}" value "${inlineVal}" must start with a letter or digit`,
+          };
+        }
         seenLong.add(flag);
         continue;
       }
@@ -704,6 +714,35 @@ function parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks = {} })
               code: "disallowed-program-option",
               reason: `add --pr "${val}" is refused (only numeric PR numbers or github.com PR URLs are allowed)`,
             };
+          }
+        }
+        if (cmd === "add" && flag === "--foreach") {
+          const pairs = val.split(";").filter(Boolean);
+          if (pairs.length === 0) {
+            return {
+              kind: "refuse",
+              code: "invalid-name",
+              reason: `option "${flag}" requires at least one key:val1,val2 entry`,
+            };
+          }
+          for (const pair of pairs) {
+            const colonIdx = pair.indexOf(":");
+            if (colonIdx <= 0) {
+              return {
+                kind: "refuse",
+                code: "invalid-name",
+                reason: `option "${flag}" entry "${pair}" must have the form key:val1,val2`,
+              };
+            }
+            const k = pair.slice(0, colonIdx);
+            const items = pair.slice(colonIdx + 1).split(",");
+            if (!isSafeName(k) || items.length === 0 || !items.every((item) => isSafeName(item))) {
+              return {
+                kind: "refuse",
+                code: "invalid-name",
+                reason: `option "${flag}" names and values in "${pair}" must start with a letter or digit`,
+              };
+            }
           }
         }
         if (cmd === "add" && flag === "--branch-template") {
@@ -1043,6 +1082,22 @@ export function classifyInvocation(argv, opts = {}) {
   const parsed = parseCommandOptions(cmd, rest, spec, { allowedSet, programHooks });
   if (parsed.kind === "refuse") return parsed;
 
+  if (cmd === "add" && (parsed.seenLong.has("--auto-name") || parsed.seenShort.has("A"))) {
+    const hasPromptInput =
+      parsed.seenLong.has("--prompt") ||
+      parsed.seenShort.has("p") ||
+      parsed.seenLong.has("--prompt-file") ||
+      parsed.seenShort.has("P");
+    if (!hasPromptInput && programHooks.promptEditor !== true) {
+      return {
+        kind: "refuse",
+        code: "program-option-refused",
+        reason:
+          "add --auto-name without --prompt or --prompt-file opens the prompt editor and requires promptEditor to point at the test program",
+      };
+    }
+  }
+
   if (cmd === "completions") {
     const allPos = [...parsed.positionals, ...parsed.afterSep];
     if (allPos.length !== 1 || !COMPLETION_SHELLS.has(allPos[0])) {
@@ -1318,7 +1373,7 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
       `${filePath}: ${label} must be a non-empty command invoking the parity test program`,
     );
   }
-  if (/[\r\n\0]/.test(rawCmd)) {
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(rawCmd)) {
     throw new ParityRefusalError(
       "disallowed-project-command",
       `${filePath}: ${label} command must be a single line with no control characters`,
@@ -1513,7 +1568,7 @@ export function validateProjectConfigObject(
 ) {
   const layouts = new Set();
   if (parsed === null || parsed === undefined) {
-    return { layouts };
+    return { layouts, worktreeDir: parsed.worktree_dir ?? null };
   }
   if (!isPlainObject(parsed)) {
     throw new ParityRefusalError(
@@ -1805,7 +1860,7 @@ export function validateProjectConfigObject(
   validateHookList(parsed.pre_merge, { nodePath, stubPath, filePath, keyName: "pre_merge" });
   validateHookList(parsed.pre_remove, { nodePath, stubPath, filePath, keyName: "pre_remove" });
 
-  return { layouts };
+  return { layouts, worktreeDir: parsed.worktree_dir ?? null };
 }
 
 export function validateAgentConfigs(agents, { stubPath, nodePath }) {

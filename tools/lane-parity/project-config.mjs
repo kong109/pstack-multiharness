@@ -1,5 +1,5 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 import {
   ALLOWED_STUB_AGENTS,
@@ -56,6 +56,43 @@ export function parseYamlStrict(text, filePath = "<yaml>") {
   }
 }
 
+function canonicalPathNearestAncestor(filePath) {
+  let current = resolve(filePath);
+  const tail = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return tail.length > 0 ? join(current, ...tail.reverse()) : current;
+      }
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function resolveRealConfigPath(startPath) {
+  let current = resolve(startPath);
+  for (let hop = 0; hop < 16; hop += 1) {
+    const parentCanon = canonicalPathNearestAncestor(current);
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      return parentCanon;
+    }
+    if (!st.isSymbolicLink()) {
+      return canonicalPath(current);
+    }
+    const realParent = canonicalPath(dirname(current));
+    current = resolve(realParent, readlinkSync(current));
+  }
+  throw new ParityRefusalError("unsafe-project-path", `symlink loop resolving "${startPath}"`);
+}
+
 function inspectConfigFile(filePath, opts) {
   let st;
   try {
@@ -74,7 +111,24 @@ function inspectConfigFile(filePath, opts) {
   }
   const text = readFileSync(filePath, "utf8");
   const parsed = parseYamlStrict(text, filePath);
-  return validateProjectConfigObject(parsed, { ...opts, filePath });
+  const res = validateProjectConfigObject(parsed, { ...opts, filePath });
+  if (typeof res.worktreeDir === "string" && res.worktreeDir.length > 0) {
+    const wtVal = res.worktreeDir;
+    const isAbs = isAbsolute(wtVal) || wtVal.startsWith("/") || /^[A-Za-z]:/.test(wtVal);
+    const baseDir = isAbs ? opts.worktreeDir : opts.repoDir;
+    if (baseDir) {
+      const targetPath = isAbs ? resolve(wtVal) : resolve(baseDir, wtVal);
+      const realTarget = resolveRealConfigPath(targetPath);
+      const baseCanon = canonicalPath(baseDir);
+      if (!isInsideOrEqual(realTarget, baseCanon)) {
+        throw new ParityRefusalError(
+          "unsafe-project-path",
+          `${filePath}: worktree_dir "${wtVal}" resolves outside allowed run directory`,
+        );
+      }
+    }
+  }
+  return res;
 }
 
 export function assertProjectConfigsSafe({
@@ -96,6 +150,7 @@ export function assertProjectConfigsSafe({
     allowedAgents,
     nodePath,
     stubPath,
+    repoDir,
     worktreeDir,
   };
 

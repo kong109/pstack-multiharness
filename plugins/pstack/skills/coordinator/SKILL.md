@@ -108,15 +108,15 @@ Block until one or more lanes reach a target status with `lane wait`.
 
 ```bash
 # Block until every listed lane finishes
-lane wait lane-a lane-b lane-c
+lane wait lane-a lane-b lane-c --timeout 3600
 
 # Wait with a timeout in seconds
 lane wait lane-a --timeout 3600
 
 # Return as soon as any listed lane finishes
-lane wait lane-a lane-b --any
+lane wait lane-a lane-b --any --timeout 3600
 
-# Confirm that newly spawned lanes started working
+# Confirm that newly spawned lanes started working (state-reporting drivers)
 lane wait lane-a lane-b --status working --timeout 120
 ```
 
@@ -128,6 +128,8 @@ The `lane wait` command returns these exit codes:
 - `4` means the agent stalled.
 
 When `lane wait` exits `4`, the lane was held past the launch grace period without reporting state, often at a startup prompt. Run `lane capture` on the stalled handle and answer any prompt with `lane send`.
+
+Under the local `tmux` driver, `lane status` reports `-` because `tmux` exposes no agent state. In `tmux`, `lane wait --status working` times out with exit `1`, so verify launch progress with `lane capture` and use `lane wait` only for agent exit or worktree removal.
 
 ### Resume waiting after interruptions
 
@@ -164,7 +166,7 @@ Send only actionable changes to a lane's current assignment, such as corrections
 lane send lane-a "fix the failing tests"
 
 # Ask the lane agent to use one of its installed skills
-lane send lane-a "Use your commit skill to commit the verified changes"
+lane send lane-a "Use /deslop to clean up the diff before committing"
 
 # Send a longer brief from a file
 lane send lane-a -f followup.md
@@ -176,7 +178,7 @@ lane send other-worktree "run the tests"
 lane send myproject:docs-update "also add the API reference"
 
 # Confirm that the agent picked up the instruction
-lane send --wait --until working --timeout 60 lane-a "fix the failing tests"
+lane send --wait --until working lane-a "fix the failing tests"
 ```
 
 The `lane send` command refuses delivery or waiting with these error names and exit codes:
@@ -211,11 +213,26 @@ The command runs in a new split pane, and `lane run` propagates its exit code (e
 
 ### Merge and cleanup
 
-Tell the lane agent to run its merge skill. In Codex the invocation is `$merge`. Other agents use their installed merge slash command. When the agent type is unknown, send a plain-text instruction asking it to commit, rebase, and merge the branch. End every run with `lane worktrees --prune --lanes` to prune merged and clean lane worktrees.
+Confirm that the lane agent committed all verified changes before merging. If uncommitted work remains, send an instruction to stage and commit it and wait for `done`. Merge completed lanes one at a time from the coordinator with `lane merge <handle>`, and check that `lane merge` exits `0` before merging the next lane. For a lane on another host, `lane merge` brings the branch home through GitHub and refuses modified or untracked files. End every run with `lane worktrees --prune --lanes` to prune merged and clean lane worktrees.
+
+The `lane merge` command supports these flags:
+
+- `--into <branch>` sets the target branch to merge into instead of the configured `main_branch`.
+- `--rebase` rebases the lane branch onto the target branch before fast-forward merging.
+- `--squash` squashes the lane's commits into a single commit on the target branch.
+- `-k, --keep` keeps the worktree, session, and branch after merging instead of cleaning them up.
+- `--no-verify` skips pre-merge hooks, and `--no-hooks` skips both pre-merge and pre-remove hooks.
 
 ```bash
-# Tell the agent to commit, rebase, and merge
-lane send lane-a 'Use the merge skill to commit, rebase, and merge this branch.'
+# Ask the lane agent to commit any remaining changes before merging
+lane send lane-a "Stage and commit all verified changes on this branch."
+lane wait lane-a --timeout 120
+
+# Merge the lane branch and clean up its worktree and session
+lane merge lane-a
+
+# Merge into a specific target branch with rebase or squash
+lane merge lane-a --into main --rebase
 
 # Remove a lane worktree without merging
 lane remove lane-a
@@ -246,7 +263,7 @@ For improvements or corrections to earlier work, reuse the original lane session
 
 - **Lane running.** Run `lane send auth-module -f followup.md`.
 - **Worktree exists and window is closed.** Run `lane open auth-module --continue -P followup.md`.
-- **Worktree removed.** Run `lane add auth-module --name auth-module --continue -b -P followup.md`.
+- **Worktree removed.** Run `lane add auth-module --name auth-module --continue -b -P followup.md`, and pass `--remote <host>` (or `--local`) matching the original host so `--continue` resumes on the same host and path.
 
 Reuse the same handle name. State in the follow-up brief whether the earlier work is already merged, then resume the normal monitor, review, and merge loop.
 
@@ -267,29 +284,26 @@ lane wait auth-module api-tests docs-update --status working --timeout 120
 # 4. Wait for the first lane to finish
 lane wait auth-module api-tests docs-update --any --timeout 7200
 
-# 5. Identify the finished lane, review its output, and merge it immediately
+# 5. Identify the finished lane, review its output, and merge it before continuing
 lane status auth-module api-tests docs-update
 lane capture auth-module -n 50
-lane send auth-module 'Use the merge skill to commit, rebase, and merge this branch.'
-lane wait auth-module --timeout 120
+lane merge auth-module || exit 1
 
 # 6. Repeat with the remaining lanes so finished work does not sit idle
 lane wait api-tests docs-update --any --timeout 7200
 lane status api-tests docs-update
 lane capture docs-update -n 50
-lane send docs-update 'Use the merge skill to commit, rebase, and merge this branch.'
-lane wait docs-update --timeout 120
+lane merge docs-update || exit 1
 
 lane wait api-tests --timeout 7200
 lane capture api-tests -n 50
-lane send api-tests 'Use the merge skill to commit, rebase, and merge this branch.'
-lane wait api-tests --timeout 120
+lane merge api-tests || exit 1
 
 # 7. Prune merged and clean lane worktrees at the end of the run
 lane worktrees --prune --lanes
 ```
 
-After each `--any` wait, run `lane status` to identify every lane whose status is `done`. Review and merge those lanes one at a time before waiting on the remaining handles, and drop finished handles from later wait commands.
+After each `--any` wait, run `lane status` to identify every lane whose status is `done`. Review and merge those lanes one at a time with `lane merge`, stopping to resolve any non-zero exit before starting the next merge, and drop finished handles from later wait commands.
 
 ## Rules
 
@@ -298,11 +312,11 @@ Follow these rules on every coordinated run:
 1. **Write all brief files before spawning any lanes.** Make every brief self-contained with full context, because lane agents cannot see your conversation.
 2. **Use `-b` on every `lane add` call.** Keep focus in your own session. When placing a window in an existing session, inspect the multiplexer first and pass `--mode window --parent-session <label>`.
 3. **Push the base ref before remote lanes.** Push the base branch to `origin` before calling `lane add --remote`, because GitHub is the only code path to other hosts.
-4. **Confirm every launch.** Run `lane wait ... --status working --timeout 120` before waiting for completion. If a lane stalls (exit 4), run `lane capture` and answer any prompt with `lane send`.
+4. **Confirm every launch.** Under a state-reporting driver (`rex`, `tuios`, `herdr`), run `lane wait ... --status working --timeout 120` before waiting for completion. If a lane stalls (exit 4), run `lane capture` and answer any prompt with `lane send`. Under local `tmux`, skip `--status working` and check progress with `lane capture`.
 5. **Keep waiting across interruptions.** Track every unprocessed lane until it is merged or removed. After handling an intervening user request, check `lane status` across the full tracked set and resume `lane wait` for all working lanes in the same turn.
 6. **Wait with `--any` when multiple lanes run.** Identify each finished lane with `lane status`, capture and review its output, and merge it before waiting again on the remaining handles.
 7. **Capture and review output before merging.** Never merge a lane without inspecting its output.
-8. **Merge one at a time.** Tell each lane agent to run its merge skill, and wait for each merge to complete before starting the next to avoid conflicts.
+8. **Merge one at a time with `lane merge`.** Confirm the lane committed its changes, run `lane merge <handle>`, and check that it exits `0` before merging the next lane so conflicts stay isolated.
 9. **Set `--timeout` on wait calls.** Handle timeout exits cleanly instead of waiting indefinitely.
 10. **Use relative paths in brief files.** Each worktree has its own root.
 11. **Reuse sessions for related follow-ups.** Check [Follow-up work](#follow-up-work) before spawning a new lane.

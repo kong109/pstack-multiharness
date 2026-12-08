@@ -1905,6 +1905,485 @@ describe("comeHome", () => {
     expect((await readLane(f.hostIo, f.remoteWorktree))?.homecoming?.stage).toBe("merged");
   }, GIT_TEST_TIMEOUT);
 
+  test("hydrating recovery refuses foreign repo or plain clone at homecoming.local even with a stale worktreeList registration", async () => {
+    const f = await setupFixture({ handle: "stale-reg-foreign", branch: "feat/stale-reg-foreign" });
+    const first = await comeHome(f.context, f.lane, {
+      kind: "merge",
+      hooks: false,
+      land: async () => "conflicted",
+    });
+    const copyPath = first.worktree;
+
+    await rm(copyPath, { recursive: true, force: true });
+    const staleRegistered = (await worktreeList(f.localIo, f.localRepo)).some(
+      (wt) => !wt.isMain && normalizeGitPath(wt.path) === normalizeGitPath(copyPath),
+    );
+    expect(staleRegistered).toBe(true);
+
+    const otherRepo = join(f.root, "foreign-repo");
+    await mkdir(otherRepo, { recursive: true });
+    await git(f.localIo, otherRepo, ["init", "-b", "main"]);
+    await git(f.localIo, otherRepo, ["config", "user.name", "Test Dev"]);
+    await git(f.localIo, otherRepo, ["config", "user.email", "dev@example.com"]);
+    await commitFile(f.localIo, otherRepo, "foreign.txt", "foreign\n", "foreign init");
+    await worktreeAdd(f.localIo, otherRepo, {
+      path: copyPath,
+      branch: "foreign-branch",
+      base: "main",
+      createBranch: true,
+    });
+    const foreignWip = join(copyPath, "uncommitted.txt");
+    await writeFile(foreignWip, "keep foreign worktree\n", "utf8");
+
+    const hydratingLane = {
+      ...f.lane,
+      homecoming: {
+        stage: /** @type {const} */ ("hydrating"),
+        head: f.headSha,
+        local: copyPath,
+        createdBranch: true,
+        createdOnOrigin: true,
+      },
+    };
+    await writeLane(f.hostIo, hydratingLane);
+
+    const err = await expectLaneError(() =>
+      comeHome(f.context, hydratingLane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(err.kind).toBe("error");
+    expect(err.message).toBe("Worktree repository identity does not match the expected repository");
+    expect(await readFile(foreignWip, "utf8")).toBe("keep foreign worktree\n");
+
+    await rm(copyPath, { recursive: true, force: true });
+    await git(f.localIo, null, ["clone", f.bare, copyPath]);
+    const cloneWip = join(copyPath, "clone-uncommitted.txt");
+    await writeFile(cloneWip, "keep plain clone\n", "utf8");
+
+    const cloneErr = await expectLaneError(() =>
+      comeHome(f.context, hydratingLane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(cloneErr.kind).toBe("error");
+    expect(cloneErr.message).toBe("Worktree repository identity does not match the expected repository");
+    expect(await readFile(cloneWip, "utf8")).toBe("keep plain clone\n");
+  }, GIT_TEST_TIMEOUT);
+
+  test("hydrating recovery refuses leaf symlink at homecoming.local pointing to another locked worktree of mainRoot", async () => {
+    const f = await setupFixture({ handle: "symlink-locked-wt", branch: "feat/symlink-locked-wt" });
+    const copyPath = worktreePath(f.localRepo, f.lane.handle);
+    const otherWt = join(f.root, "other-wt");
+
+    await worktreeAdd(f.localIo, f.localRepo, {
+      path: otherWt,
+      branch: "other-branch",
+      base: "main",
+      createBranch: true,
+    });
+    await git(f.localIo, f.localRepo, ["worktree", "lock", otherWt]);
+    const otherWip = join(otherWt, "other-wip.txt");
+    await writeFile(otherWip, "do not touch other worktree\n", "utf8");
+
+    await mkdir(join(copyPath, ".."), { recursive: true });
+    await symlink(otherWt, copyPath);
+
+    const hydratingLane = {
+      ...f.lane,
+      homecoming: {
+        stage: /** @type {const} */ ("hydrating"),
+        head: f.headSha,
+        local: copyPath,
+        createdBranch: false,
+        createdOnOrigin: false,
+      },
+    };
+    await writeLane(f.hostIo, hydratingLane);
+
+    const err = await expectLaneError(() =>
+      comeHome(f.context, hydratingLane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(err.kind).toBe("error");
+    expect(err.message).toBe("Worktree repository identity does not match the expected repository");
+    expect(lstatSync(copyPath).isSymbolicLink()).toBe(true);
+    expect(await readFile(otherWip, "utf8")).toBe("do not touch other worktree\n");
+    const otherEntry = (await worktreeList(f.localIo, f.localRepo)).find(
+      (wt) => normalizeGitPath(wt.path) === normalizeGitPath(realpathSync(otherWt)),
+    );
+    expect(otherEntry?.locked).toBe(true);
+  }, GIT_TEST_TIMEOUT);
+
+  test("pull recovery fallback refuses foreign repo local lane matching handle and branch", async () => {
+    const f = await setupFixture({
+      handle: "foreign-pull-fb",
+      branch: "feat/foreign-pull-fb",
+      pushBranchToOrigin: true,
+    });
+    const copyPath = worktreePath(f.localRepo, f.lane.handle);
+
+    const foreignRepo = join(f.root, "foreign-pull-repo");
+    await mkdir(foreignRepo, { recursive: true });
+    await git(f.localIo, foreignRepo, ["init", "-b", "main"]);
+    await git(f.localIo, foreignRepo, ["config", "user.name", "Test Dev"]);
+    await git(f.localIo, foreignRepo, ["config", "user.email", "dev@example.com"]);
+    await commitFile(f.localIo, foreignRepo, "README.md", "foreign\n", "init foreign");
+    await worktreeAdd(f.localIo, foreignRepo, {
+      path: copyPath,
+      branch: f.lane.branch,
+      base: "main",
+      createBranch: true,
+    });
+    await writeLane(f.localIo, {
+      ...f.lane,
+      project: "foreign/repo",
+      host: "local",
+      worktree: copyPath,
+      homecoming: null,
+    });
+    const foreignEdit = join(copyPath, "foreign-edit.txt");
+    await writeFile(foreignEdit, "keep foreign local lane\n", "utf8");
+
+    const hostHydrating = {
+      ...f.lane,
+      homecoming: {
+        stage: /** @type {const} */ ("hydrating"),
+        head: f.headSha,
+        local: copyPath,
+        createdBranch: false,
+        createdOnOrigin: true,
+      },
+    };
+    await writeLane(f.hostIo, hostHydrating);
+
+    let landCalls = 0;
+    const pullErr = await expectLaneError(() =>
+      comeHome(f.context, hostHydrating, {
+        kind: "pull",
+        hooks: false,
+        land: async () => {
+          landCalls++;
+          return "landed";
+        },
+      }),
+    );
+    expect(pullErr.kind).toBe("error");
+    expect(pullErr.message).toBe("Worktree repository identity does not match the expected repository");
+
+    const mergeErr = await expectLaneError(() =>
+      comeHome(f.context, hostHydrating, {
+        kind: "merge",
+        hooks: false,
+        land: async () => {
+          landCalls++;
+          return "landed";
+        },
+      }),
+    );
+    expect(mergeErr.kind).toBe("error");
+    expect(mergeErr.message).toBe("Worktree repository identity does not match the expected repository");
+
+    expect(landCalls).toBe(0);
+    expect((await readLane(f.hostIo, f.remoteWorktree))?.homecoming?.stage).toBe("hydrating");
+    expect(await originBranchExists(f.localIo, f.bare, f.lane.branch)).toBe(true);
+    expect(await readFile(foreignEdit, "utf8")).toBe("keep foreign local lane\n");
+  }, GIT_TEST_TIMEOUT);
+
+  test("hydrating discard preserves user-committed local branch whose tip differs from homecoming.head", async () => {
+    const f = await setupFixture({ handle: "tip-guard-local", branch: "feat/tip-guard-local" });
+    const copyPath = worktreePath(f.localRepo, f.lane.handle);
+
+    await git(f.localIo, f.localRepo, ["checkout", "-b", f.lane.branch, f.baseSha]);
+    const userSha = await commitFile(
+      f.localIo,
+      f.localRepo,
+      "user-local.txt",
+      "user commit\n",
+      "user local commit",
+    );
+    await git(f.localIo, f.localRepo, ["checkout", "main"]);
+    expect(userSha).not.toBe(f.baseSha);
+
+    const hydratingLane = {
+      ...f.lane,
+      homecoming: {
+        stage: /** @type {const} */ ("hydrating"),
+        head: f.baseSha,
+        local: copyPath,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    };
+    await writeLane(f.hostIo, hydratingLane);
+
+    const err = await expectLaneError(() =>
+      comeHome(f.context, hydratingLane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(err.kind).toBe("error");
+    expect(err.message).toContain("has commits that");
+    expect(await localBranchExists(f.localIo, f.localRepo, f.lane.branch)).toBe(true);
+    expect(await git(f.localIo, f.localRepo, ["rev-parse", `refs/heads/${f.lane.branch}`])).toBe(
+      userSha,
+    );
+    expect((await readLane(f.hostIo, f.remoteWorktree))?.homecoming).toBeNull();
+  }, GIT_TEST_TIMEOUT);
+
+  test("mid-discard origin failure persists createdBranch: false after local branch is already deleted", async () => {
+    const f = await setupFixture({
+      handle: "mid-discard-err",
+      branch: "feat/mid-discard-err",
+      pushBranchToOrigin: true,
+    });
+    const copyPath = worktreePath(f.localRepo, f.lane.handle);
+
+    await git(f.localIo, f.localRepo, [
+      "fetch",
+      "origin",
+      `refs/heads/${f.lane.branch}:refs/heads/${f.lane.branch}`,
+    ]);
+
+    const hydratingLane = {
+      ...f.lane,
+      homecoming: {
+        stage: /** @type {const} */ ("hydrating"),
+        head: f.headSha,
+        local: copyPath,
+        createdBranch: true,
+        createdOnOrigin: true,
+      },
+    };
+    await writeLane(f.hostIo, hydratingLane);
+
+    const origLocalExec = f.localIo.exec;
+    f.localIo.exec = async (argv, opts) => {
+      if (
+        argv[0] === "git" &&
+        argv.includes("push") &&
+        argv.some((arg) => arg.startsWith("--force-with-lease="))
+      ) {
+        return { code: 1, stdout: "", stderr: "fatal: origin temporarily unreachable" };
+      }
+      return origLocalExec(argv, opts);
+    };
+
+    const err = await expectLaneError(() =>
+      comeHome(f.context, hydratingLane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(err.kind).toBe("error");
+    expect(err.message).toContain("origin temporarily unreachable");
+    expect(await localBranchExists(f.localIo, f.localRepo, f.lane.branch)).toBe(false);
+    expect(await originBranchExists(f.localIo, f.bare, f.lane.branch)).toBe(true);
+
+    const updatedHost = await readLane(f.hostIo, f.remoteWorktree);
+    expect(updatedHost?.homecoming).toEqual({
+      stage: "hydrating",
+      head: f.headSha,
+      local: copyPath,
+      createdBranch: false,
+      createdOnOrigin: true,
+    });
+  }, GIT_TEST_TIMEOUT);
+
+  test("host rev-parse probe failure aborts before bringHome without pushing or mutating host state", async () => {
+    const f = await setupFixture({ handle: "probe-fail", branch: "feat/probe-fail" });
+    const origHostExec = f.hostIo.exec;
+    const origHostPut = f.hostIo.put;
+    let hostPushCalls = 0;
+    let hostPutCalls = 0;
+
+    f.hostIo.exec = async (argv, opts) => {
+      if (argv[0] === "git" && argv.includes("rev-parse") && argv.includes(`refs/heads/${f.lane.branch}`)) {
+        return { code: 255, stdout: "", stderr: "ssh: connect to host timed out" };
+      }
+      if (argv[0] === "git" && argv.includes("push")) {
+        hostPushCalls++;
+      }
+      return origHostExec(argv, opts);
+    };
+    f.hostIo.put = async (localPath, hostPath) => {
+      hostPutCalls++;
+      return origHostPut(localPath, hostPath);
+    };
+
+    const err = await expectLaneError(() =>
+      comeHome(f.context, f.lane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(err.kind).toBe("error");
+    expect(err.message).toContain("ssh: connect to host timed out");
+    expect(hostPushCalls).toBe(0);
+    expect(hostPutCalls).toBe(0);
+    expect(await originBranchExists(f.localIo, f.bare, f.lane.branch)).toBe(false);
+    expect(await localBranchExists(f.localIo, f.localRepo, f.lane.branch)).toBe(false);
+    expect((await readLane(f.hostIo, f.remoteWorktree))?.homecoming).toBeNull();
+  }, GIT_TEST_TIMEOUT);
+
+  test("dirty remote worktree refuses with zero host writes and preserves a concurrently pushed origin branch", async () => {
+    const f = await setupFixture({ handle: "dirty-no-sidefx", branch: "feat/dirty-no-sidefx" });
+    await writeFile(join(f.remoteWorktree, "dirty.txt"), "uncommitted\n", "utf8");
+    await git(f.hostIo, f.remoteWorktree, [
+      "push",
+      "origin",
+      `refs/heads/${f.lane.branch}:refs/heads/${f.lane.branch}`,
+    ]);
+
+    const origHostPut = f.hostIo.put;
+    let hostPutCalls = 0;
+    f.hostIo.put = async (localPath, hostPath) => {
+      if (hostPath.endsWith("/lane.json")) {
+        hostPutCalls++;
+      }
+      return origHostPut(localPath, hostPath);
+    };
+
+    const err = await expectLaneError(() =>
+      comeHome(f.context, f.lane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(err.kind).toBe("error");
+    expect(err.message).toContain("dirty.txt");
+    expect(hostPutCalls).toBe(0);
+    expect(await originBranchExists(f.localIo, f.bare, f.lane.branch)).toBe(true);
+    expect(await git(f.localIo, f.bare, ["rev-parse", `refs/heads/${f.lane.branch}`])).toBe(
+      f.headSha,
+    );
+    expect((await readLane(f.hostIo, f.remoteWorktree))?.homecoming).toBeNull();
+
+    await rm(join(f.remoteWorktree, "dirty.txt"), { force: true });
+    await git(f.localIo, f.bare, ["branch", "-D", f.lane.branch]);
+    f.hostIo.put = async (localPath, hostPath) => {
+      const res = await origHostPut(localPath, hostPath);
+      if (hostPath.endsWith("/lane.json")) {
+        const parsed = JSON.parse(await readFile(localPath, "utf8"));
+        if (parsed.homecoming?.stage === "hydrating") {
+          await git(f.hostIo, f.remoteWorktree, [
+            "push",
+            "origin",
+            `refs/heads/${f.lane.branch}:refs/heads/${f.lane.branch}`,
+          ]);
+          await writeFile(join(f.remoteWorktree, "raced-dirty.txt"), "raced\n", "utf8");
+        }
+      }
+      return res;
+    };
+
+    const racedErr = await expectLaneError(() =>
+      comeHome(f.context, f.lane, {
+        kind: "merge",
+        hooks: false,
+        land: async () => "landed",
+      }),
+    );
+    expect(racedErr.kind).toBe("error");
+    expect(racedErr.message).toContain("raced-dirty.txt");
+    expect(await originBranchExists(f.localIo, f.bare, f.lane.branch)).toBe(true);
+    expect(await git(f.localIo, f.bare, ["rev-parse", `refs/heads/${f.lane.branch}`])).toBe(
+      f.headSha,
+    );
+    expect((await readLane(f.hostIo, f.remoteWorktree))?.homecoming).toBeNull();
+  }, GIT_TEST_TIMEOUT);
+
+  test("post-drop host disconnect updates receipt so retry preserves a user re-push at the exact same commit SHA", async () => {
+    const f = await setupFixture({ handle: "repush-same-sha", branch: "feat/repush-same-sha" });
+    const copyPath = worktreePath(f.localRepo, f.lane.handle);
+    const commonDir = await gitCommonDir(f.localIo, f.localRepo);
+    const receiptsDir = join(commonDir, "lane-homecoming");
+
+    const origPut = f.hostIo.put;
+    let disconnectOnPulled = true;
+    f.hostIo.put = async (localPath, hostPath) => {
+      if (disconnectOnPulled && hostPath.endsWith("/lane.json")) {
+        const parsed = JSON.parse(await readFile(localPath, "utf8"));
+        if (parsed.homecoming?.stage === "pulled") {
+          throw new LaneError("error", "host ssh disconnected");
+        }
+      }
+      return origPut(localPath, hostPath);
+    };
+
+    let landCalls = 0;
+    const err = await expectLaneError(() =>
+      comeHome(f.context, f.lane, {
+        kind: "pull",
+        hooks: false,
+        land: async (wt) => {
+          landCalls++;
+          await writeLane(f.localIo, {
+            ...f.lane,
+            host: "local",
+            worktree: wt,
+            homecoming: null,
+          });
+          return "landed";
+        },
+      }),
+    );
+    expect(err.message).toBe("host ssh disconnected");
+    expect(landCalls).toBe(1);
+    expect(await originBranchExists(f.localIo, f.bare, f.lane.branch)).toBe(false);
+    expect((await readLane(f.hostIo, f.remoteWorktree))?.homecoming?.stage).toBe("hydrating");
+    expect(existsSync(receiptsDir)).toBe(true);
+
+    const receiptFiles = await readdir(receiptsDir);
+    expect(receiptFiles.length).toBe(1);
+    const receiptBody = JSON.parse(await readFile(join(receiptsDir, receiptFiles[0]), "utf8"));
+    expect(receiptBody.stage).toBe("pulled");
+    expect(receiptBody.createdOnOrigin).toBe(false);
+
+    await git(f.localIo, copyPath, [
+      "push",
+      "origin",
+      `refs/heads/${f.lane.branch}:refs/heads/${f.lane.branch}`,
+    ]);
+    expect(await git(f.localIo, f.bare, ["rev-parse", `refs/heads/${f.lane.branch}`])).toBe(
+      f.headSha,
+    );
+
+    disconnectOnPulled = false;
+    const hostStillHydrating = /** @type {Lane} */ (await readLane(f.hostIo, f.remoteWorktree));
+    const retryRes = await comeHome(f.context, hostStillHydrating, {
+      kind: "pull",
+      hooks: false,
+      land: async () => {
+        landCalls++;
+        return "landed";
+      },
+    });
+    expect(retryRes).toEqual({ worktree: copyPath, outcome: "landed" });
+    expect(landCalls).toBe(1);
+    expect(existsSync(receiptsDir)).toBe(false);
+
+    const finalHost = await readLane(f.hostIo, f.remoteWorktree);
+    expect(finalHost?.homecoming?.stage).toBe("pulled");
+    expect(finalHost?.homecoming?.createdOnOrigin).toBe(false);
+    expect(await originBranchExists(f.localIo, f.bare, f.lane.branch)).toBe(true);
+    expect(await git(f.localIo, f.bare, ["rev-parse", `refs/heads/${f.lane.branch}`])).toBe(
+      f.headSha,
+    );
+  }, GIT_TEST_TIMEOUT);
+
   test("rejects invalid boundary inputs with LaneError", async () => {
     const f = await setupFixture();
 

@@ -188,16 +188,17 @@ Each session reference is an opaque, self-contained `rex:1:<base64url>` string t
 ### `exec` and `put`
 
 - **`exec`**: Rex detached terminal blocks merge `stdout` and `stderr` in a PTY and can prepend login banners or wrap long lines. `drivers/rex.mjs` runs a detached `com.superlogical.terminal.shell` block executing `[jsBin, "-e", helper, "--", payloadJson]`. The helper spawns `argv` with `shell: false`, separates `stdout` and `stderr`, enforces `timeoutMs`, and writes a base64-framed JSON envelope between `__LANE_EXEC_START__` and `__LANE_EXEC_END__`. This preserves exact streams, exit codes, and `env` across API revisions 24, 31, and 37 on macOS, Linux, and Windows. Timeouts return `{ code: 1, ... }` (never exit `124`), and spawn errors throw `LaneError("error", ...)`. The detached block always closes in `finally`, and any temporary session created on an empty host is killed in `finally`.
-- **`put`**: Calls `rex cp` (with Windows drive paths normalized to `:/C:/...`), which replaces existing files atomically. When `rex cp` fails because the target parent directory does not exist, `put` creates the parent directory via `exec` and retries `rex cp`.
+- **`put`**: Validates local file existence first, then calls `rex cp -- <local> <remote>` (with Windows drive paths normalized to `:/C:/...`), which replaces existing files atomically. When `rex cp` fails because the target parent directory does not exist, `put` creates the parent directory via `exec` and retries `rex cp`.
 
 ### `OpenOpts` approximations
 
 Rex does not expose every `OpenOpts` field directly. `drivers/rex.mjs` applies the nearest behavior and never fails a lane for these differences:
 
-- **`Pane.size`**: Rex layout splits accept a fractional `ratio` between `0.05` and `0.95`, not fixed row or column counts. When `Pane.percentage` is set, the driver converts it to `ratio = 1 - percentage / 100`. When only `Pane.size` is set, the driver uses the default `0.5` split ratio.
-- **`OpenOpts.focus` in session mode**: `session.create` leaves connected GUI clients on their current session. When `focus` is `true` in session mode, the driver focuses the target block inside the new session and calls `rex do session.select` on a best-effort basis. Headless servers without a GUI client ignore client focus failures.
-- **`OpenOpts.focus: false` with `Pane.focus`**: `rex block focus` activates the block's window as a side effect. When `OpenOpts.focus` is `false`, the driver skips `block focus` and `window focus` after window creation so the caller's active window does not move.
+- **`Pane.size`**: Rex layout splits accept a fractional `ratio` between `0.05` and `0.95`, not fixed row or column counts. When `Pane.percentage` is set (`1` to `100`), the driver converts it to `ratio = clamp(1 - percentage / 100, 0.05, 0.95)`. When only `Pane.size` is set, the driver uses the default `0.5` split ratio.
+- **`OpenOpts.focus` across sessions**: `session.create` leaves connected GUI clients on their current session. When `focus` is `true` in session mode, in a grouped session, or when `focus()` targets any session, window, or pane, the driver focuses the block or window and calls `rex do session.select` on a best-effort basis. Headless servers without a GUI client ignore client focus failures.
+- **`OpenOpts.focus: false` with `Pane.focus`**: In window mode, `rex block focus` activates the block's window as a side effect, so the driver skips `block focus` and `window focus` when `OpenOpts.focus` is `false`. In session mode with `OpenOpts.focus: false`, the driver still applies an explicit `Pane.focus` or `Pane.zoom` inside the new session without calling `session.select`, leaving the caller's view unchanged.
 - **`OpenOpts.after: "current"`**: In window mode, when the caller's window is in the target session, the driver runs `rex window move --after <callerWindowId>` on a best-effort basis. Older servers without `window move` or callers outside that session keep the window at the end.
+- **API revision 24 default-shell `env`**: API revision 24 lacks `options.env` on `com.superlogical.terminal.shell`. `argv` panes wrap with `env K=V ...` and `run` panes prefix POSIX `export` statements before typing the command. Plain default-shell panes (neither `run` nor `argv`) require API revision 31 or newer to carry `OpenOpts.env` or `Pane.env`.
 
 ### `epoch` and `resurrect`
 
@@ -210,8 +211,8 @@ Rex does not expose every `OpenOpts` field directly. `drivers/rex.mjs` applies t
 - **Whole-second time resolution**:
 	- `activeAt`: Taken directly from Rex's OSC 7501 `record.updated_at` on the Rex server's clock and truncated to whole seconds.
 	- `changedAt`: Initialized from `activeAt` when a state is first observed and preserved across repeat reads of the same state and across typed input (because Rex advances `updated_at` on repeated identical status reports). A fresh CLI invocation starts tracking `changedAt` from the record's current `updated_at`.
-	- `now`: Rex `program_status` omits a `now` field on tested revisions (24, 31, and 37). When absent, the driver uses the local clock truncated to whole seconds and floored at `max(activeAt, changedAt)` so minor clock skew never puts `now` earlier than `activeAt`.
-- **`watch`**: Subscribes to `rex events -s <session> --json`, refreshes observations on `program_status_changed`, `program_status_removed`, `child_exited`, and `process_changed`, emits `null` once when the block, window, or session closes or returns to shell, and kills the stream child immediately on `AbortSignal`.
+	- `now`: For the local host (`host === null`), the driver reads the local clock directly at whole-second resolution. For remote hosts, Rex `program_status` omits `now` on tested revisions (24, 31, and 37), so the driver measures and caches the remote host's clock offset once per host from a lightweight `rex events` `connected_at` timestamp (falling back to `exec` `Date.now()`) and computes `now` on the remote host's clock at whole-second resolution.
+- **`watch`**: Subscribes to `rex events -s <session> --json`, runs one post-attach status sync on `client_connected` (or a bounded one-shot attach timer) with observation deduplication to eliminate startup races, refreshes on `program_status_changed`, `program_status_removed`, `child_exited`, and `process_changed`, emits `null` once when the block, window, or session closes or returns to shell, rejects with `LaneError` if the stream drops unexpectedly while the agent is still alive, and aborts both the event stream and any in-flight status child processes immediately on `AbortSignal`.
 
 ### `reportsState(kind)`
 
@@ -228,5 +229,5 @@ All other agent kinds (`gemini`, `grok`, `muse`, `opencode`, `copilot`, `omp`, a
 
 Verified on the controller against Rex `1.0.2-preview.2` (API revision 37) via `bun test tests/lane-driver-rex.test.mjs`:
 
-- Fake-transport unit tests: 30 passed, 0 failed.
+- Fake-transport unit tests: 40 passed, 0 failed.
 - Real-Rex `conformance()` suite (with `readFocus`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-61-*` session): 22 passed, 0 failed, 0 skipped, with 0 leftover `probe-61-*` sessions verified afterward.

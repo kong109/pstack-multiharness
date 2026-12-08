@@ -77,6 +77,12 @@ function validateCommand(candidate, source) {
     if (typeof flag.summary !== "string") {
       throw new LaneError("error", `flag "${flag.long}" in command "${cmd.name}" (${source}) missing summary`);
     }
+    if (flag.optionalValue !== undefined && typeof flag.optionalValue !== "boolean" && flag.optionalValue !== "space") {
+      throw new LaneError("error", `invalid optionalValue for flag "${flag.long}" in command "${cmd.name}" (${source})`);
+    }
+    if (flag.optionalValue && (typeof flag.value !== "string" || flag.value.length === 0)) {
+      throw new LaneError("error", `flag "${flag.long}" in command "${cmd.name}" (${source}) requires a non-empty value for optionalValue`);
+    }
     if (flag.short !== undefined && normalizeShort(flag.short) === null) {
       throw new LaneError("error", `invalid short flag "${flag.short}" in command "${cmd.name}" (${source})`);
     }
@@ -178,7 +184,7 @@ export async function loadCommands(dir) {
 }
 
 /**
- * @typedef {{ long: string, short: string | null, takesValue: boolean, optionalValue: boolean, repeat: boolean }} FlagDef
+ * @typedef {{ long: string, short: string | null, takesValue: boolean, optionalValue: boolean | "space", repeat: boolean }} FlagDef
  * @typedef {{
  *   inheritedFlags: Command["flags"],
  *   inheritedValues: Record<string, unknown>,
@@ -220,7 +226,7 @@ function buildFlagState(ownFlags, inherited) {
     const longName = normalizeLong(rawFlag.long);
     const shortName = normalizeShort(rawFlag.short);
     const takesValue = typeof rawFlag.value === "string" && rawFlag.value.length > 0;
-    const optionalValue = takesValue && Boolean(rawFlag.optionalValue);
+    const optionalValue = rawFlag.optionalValue ?? false;
     const repeat = Boolean(rawFlag.repeat);
     const def = { long: longName, short: shortName, takesValue, optionalValue, repeat };
     const prev = longMap.get(longName);
@@ -295,6 +301,18 @@ function parseFlagToken(argv, index, longMap, shortMap, recordFlag) {
     return { kind: "help" };
   }
 
+  /** @param {FlagDef} def */
+  function recordSeparateValue(def) {
+    const next = argv[index + 1];
+    if (def.optionalValue === true || (def.optionalValue === "space" && (next === undefined || next.startsWith("-")))) {
+      recordFlag(def, null);
+      return index;
+    }
+    if (next === undefined || isFlagShaped(next)) throw new UsageError(`flag "--${def.long}" requires a value`);
+    recordFlag(def, next);
+    return index + 1;
+  }
+
   if (token.startsWith("--")) {
     const eqIdx = token.indexOf("=");
     const rawName = eqIdx === -1 ? token.slice(2) : token.slice(2, eqIdx);
@@ -308,16 +326,7 @@ function parseFlagToken(argv, index, longMap, shortMap, recordFlag) {
         recordFlag(def, inlineVal);
         return { kind: "flag", nextIndex: index };
       }
-      if (def.optionalValue) {
-        recordFlag(def, null);
-        return { kind: "flag", nextIndex: index };
-      }
-      const nextVal = argv[index + 1];
-      if (index + 1 >= argv.length || isFlagShaped(nextVal)) {
-        throw new UsageError(`flag "--${def.long}" requires a value`);
-      }
-      recordFlag(def, nextVal);
-      return { kind: "flag", nextIndex: index + 1 };
+      return { kind: "flag", nextIndex: recordSeparateValue(def) };
     }
     if (inlineVal !== null) {
       throw new UsageError(`flag "--${rawName}" does not take a value`);
@@ -339,24 +348,19 @@ function parseFlagToken(argv, index, longMap, shortMap, recordFlag) {
         throw new UsageError(`unknown flag "-${ch}"`);
       }
       if (def.takesValue) {
-        if (def.optionalValue) {
-          if (j + 1 < cluster.length && cluster[j + 1] === "=") {
+        if (j + 1 < cluster.length) {
+          if (!def.optionalValue) {
+            recordFlag(def, cluster.slice(j + 1));
+            break;
+          }
+          if (cluster[j + 1] === "=") {
             recordFlag(def, cluster.slice(j + 2));
             break;
           }
           recordFlag(def, null);
           continue;
         }
-        if (j + 1 < cluster.length) {
-          recordFlag(def, cluster.slice(j + 1));
-          break;
-        }
-        const nextVal = argv[index + 1];
-        if (index + 1 >= argv.length || isFlagShaped(nextVal)) {
-          throw new UsageError(`flag "--${def.long}" requires a value`);
-        }
-        recordFlag(def, nextVal);
-        nextIndex = index + 1;
+        nextIndex = recordSeparateValue(def);
         break;
       }
       recordFlag(def, null);
@@ -480,8 +484,12 @@ function parseArgsInternal(command, argv, inherited) {
  * `positionals` is indexed by positional `name`, `_` holds the raw positional tokens,
  * and `afterDoubleDash` holds only tokens that appeared after `--`.
  *
+ * With `optionalValue: true`, only `=` introduces a value. With `optionalValue: "space"`,
+ * a value can also be the next token if it does not start with `-`. A bare flag records `true`.
+ *
  * Throws `UsageError` (exit code 2) on unknown flags, missing flag values,
  * repeated non-repeatable flags, missing required positionals, or unexpected extra positionals.
+ * Command handlers throw `UsageError` (exit code 2) for conflicting flags.
  *
  * @param {Command} command
  * @param {string[]} argv
@@ -596,7 +604,12 @@ function formatCommandHelp(cmd, pathTokens) {
   const flagRows = (cmd.flags ?? []).map((flag) => {
     const longName = normalizeLong(flag.long);
     const shortName = normalizeShort(flag.short);
-    const valuePart = flag.value ? (flag.optionalValue ? `[=<${flag.value}>]` : ` <${flag.value}>`) : "";
+    let valuePart = "";
+    if (flag.value) {
+      if (flag.optionalValue === "space") valuePart = ` [<${flag.value}>]`;
+      else if (flag.optionalValue) valuePart = `[=<${flag.value}>]`;
+      else valuePart = ` <${flag.value}>`;
+    }
     const left = shortName ? `-${shortName}, --${longName}${valuePart}` : `--${longName}${valuePart}`;
     return /** @type {[string, string]} */ ([left, flag.summary]);
   });

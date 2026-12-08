@@ -310,6 +310,12 @@ async function pathExistsOnDisk(candidatePath) {
   }
 }
 
+function joinRawPath(base, rel) {
+  if (isAbsolute(rel)) return rel;
+  const trimmedBase = base.endsWith("/") || base.endsWith("\\") ? base : `${base}${sep}`;
+  return `${trimmedBase}${rel}`;
+}
+
 /**
  * @param {string} child
  * @param {string} parent
@@ -317,7 +323,9 @@ async function pathExistsOnDisk(candidatePath) {
  */
 function isInside(child, parent) {
   const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  if (rel === "") return true;
+  if (isAbsolute(rel)) return false;
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !rel.startsWith("..\\");
 }
 
 /**
@@ -334,12 +342,21 @@ function toRelDir(worktreeRoot, dir) {
 /**
  * @param {Io} local
  * @param {string} filePath
+ * @param {{ regularFileOnly?: boolean }} [opts]
  * @returns {Promise<boolean>}
  */
-async function fileExistsViaRead(local, filePath) {
+async function pathExistsForDefaults(local, filePath, { regularFileOnly = false } = {}) {
   try {
-    return (await local.read(filePath)) !== null;
-  } catch {
+    const info = await stat(filePath);
+    return regularFileOnly ? info.isFile() : true;
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      try {
+        return (await local.read(filePath)) !== null;
+      } catch {
+        return false;
+      }
+    }
     return false;
   }
 }
@@ -559,16 +576,27 @@ export async function findProjectConfig(local, cwd) {
 
 /**
  * @param {unknown} value
+ * @returns {string | null}
+ */
+function coerceYamlScalarString(value) {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+/**
+ * @param {unknown} value
  * @param {string} filePath
  * @param {string} key
  * @returns {string | undefined}
  */
 function expectOptionalString(value, filePath, key) {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string") {
+  const coerced = coerceYamlScalarString(value);
+  if (coerced === null) {
     throw invalidKey(filePath, key, "expected a string");
   }
-  return value;
+  return coerced;
 }
 
 /**
@@ -630,10 +658,11 @@ function expectOptionalStringList(value, filePath, key) {
   /** @type {string[]} */
   const out = [];
   for (let i = 0; i < value.length; i++) {
-    if (typeof value[i] !== "string") {
+    const coerced = coerceYamlScalarString(value[i]);
+    if (coerced === null) {
       throw invalidKey(filePath, `${key}[${i}]`, "expected a string");
     }
-    out.push(value[i]);
+    out.push(coerced);
   }
   return out;
 }
@@ -790,8 +819,9 @@ function parseRawFileLists(value, filePath, keyPath) {
  */
 function parseAgentEntry(value, filePath, agentKey) {
   const keyPath = `agents.${agentKey}`;
-  if (typeof value === "string") {
-    return { command: value, type: null, args: [], env: {} };
+  const shorthand = coerceYamlScalarString(value);
+  if (shorthand !== null) {
+    return { command: shorthand, type: null, args: [], env: {} };
   }
   if (!isPlainObject(value)) {
     throw invalidKey(filePath, keyPath, "expected a command string or agent mapping");
@@ -811,8 +841,9 @@ function parseAgentEntry(value, filePath, agentKey) {
       if (!ENV_NAME_RE.test(envKey)) {
         throw invalidKey(filePath, envKeyPath, "must be a valid environment variable name");
       }
-      if (typeof envVal === "string") {
-        defineOwn(env, envKey, envVal);
+      const envScalar = coerceYamlScalarString(envVal);
+      if (envScalar !== null) {
+        defineOwn(env, envKey, envScalar);
       } else if (isPlainObject(envVal)) {
         const keys = Object.keys(envVal);
         if (keys.length !== 1 || keys[0] !== "from_env") {
@@ -902,6 +933,7 @@ function emptyRawConfig() {
     windows: /** @type {Array<{ name: string | null, panes: PaneSpec[] }> | undefined} */ (undefined),
     layouts: /** @type {Record<string, { panes: PaneSpec[] }>} */ ({}),
     hook_shell: /** @type {string[] | undefined} */ (undefined),
+    hookShellSource: /** @type {string | undefined} */ (undefined),
     post_create: /** @type {string[] | undefined} */ (undefined),
     pre_merge: /** @type {string[] | undefined} */ (undefined),
     pre_remove: /** @type {string[] | undefined} */ (undefined),
@@ -974,13 +1006,6 @@ function parseRawConfig(text, filePath, { allowUserOnly }) {
     throw new LaneError("error", `${filePath}: config root must be a YAML mapping`);
   }
 
-  if (parsed.panes != null && parsed.windows != null) {
-    throw new LaneError(
-      "error",
-      `${filePath}: cannot specify both "panes" and "windows" in the same config file`,
-    );
-  }
-
   out.main_branch = expectOptionalString(parsed.main_branch, filePath, "main_branch");
   out.base_branch = expectOptionalString(parsed.base_branch, filePath, "base_branch");
   out.worktree_dir = expectOptionalString(parsed.worktree_dir, filePath, "worktree_dir");
@@ -1029,14 +1054,8 @@ function parseRawConfig(text, filePath, { allowUserOnly }) {
   );
 
   if (parsed.hook_shell !== undefined && parsed.hook_shell !== null) {
-    const shell = expectOptionalStringList(parsed.hook_shell, filePath, "hook_shell");
-    if (!shell || shell.length === 0) {
-      throw invalidKey(filePath, "hook_shell", "must contain an executable");
-    }
-    if (shell[0].trim().length === 0) {
-      throw invalidKey(filePath, "hook_shell", "executable must not be empty");
-    }
-    out.hook_shell = shell;
+    out.hook_shell = expectOptionalStringList(parsed.hook_shell, filePath, "hook_shell");
+    out.hookShellSource = filePath;
   }
 
   out.post_create = expectOptionalStringList(parsed.post_create, filePath, "post_create");
@@ -1211,14 +1230,14 @@ function mergeRawConfigs(user, project) {
     defineOwn(layouts, name, layout);
   }
 
-  let panes = user.panes;
-  let windows = user.windows;
-  if (project.windows !== undefined) {
-    windows = project.windows;
-    panes = undefined;
-  } else if (project.panes !== undefined) {
-    panes = project.panes;
-    windows = undefined;
+  let panes = project.panes !== undefined ? project.panes : user.panes;
+  let windows = project.windows !== undefined ? project.windows : user.windows;
+  if (windows !== undefined && panes !== undefined) {
+    if (project.windows !== undefined) {
+      panes = undefined;
+    } else {
+      windows = undefined;
+    }
   }
 
   const worktree_naming =
@@ -1247,6 +1266,8 @@ function mergeRawConfigs(user, project) {
     windows,
     layouts,
     hook_shell: project.hook_shell !== undefined ? project.hook_shell : user.hook_shell,
+    hookShellSource:
+      project.hook_shell !== undefined ? project.hookShellSource : user.hookShellSource,
     post_create: mergeListWithGlobal(user.post_create, project.post_create),
     pre_merge: mergeListWithGlobal(user.pre_merge, project.pre_merge),
     pre_remove: mergeListWithGlobal(user.pre_remove, project.pre_remove),
@@ -1348,13 +1369,24 @@ function validateWorktreeDirTemplate(template, filePath) {
 }
 
 /**
+ * @param {string} template
+ * @param {string} projectName
+ * @returns {string}
+ */
+function expandProjectPlaceholder(template, projectName) {
+  return template.replaceAll(PROJECT_PLACEHOLDER, () => projectName);
+}
+
+/**
  * @param {string} pathStr
  * @returns {string}
  */
 function expandLeadingTilde(pathStr) {
-  if (pathStr === "~") return homedir();
+  const home = homedir();
+  if (pathStr === "~") return home;
   if (pathStr.startsWith("~/") || pathStr.startsWith("~\\")) {
-    return join(homedir(), pathStr.slice(2));
+    const rest = pathStr.slice(2);
+    return rest.length === 0 ? home : joinRawPath(home, rest);
   }
   return pathStr;
 }
@@ -1370,9 +1402,7 @@ function expandWorktreeDir(template, filePath, mainRoot, projectName) {
   validateWorktreeDirTemplate(template, filePath);
   const tildeExpanded = expandLeadingTilde(template);
   const withProject =
-    projectName !== null
-      ? tildeExpanded.replaceAll(PROJECT_PLACEHOLDER, projectName)
-      : tildeExpanded;
+    projectName !== null ? expandProjectPlaceholder(tildeExpanded, projectName) : tildeExpanded;
   if (isAbsolute(withProject) || mainRoot === null) {
     return withProject;
   }
@@ -1386,7 +1416,7 @@ function expandWorktreeDir(template, filePath, mainRoot, projectName) {
  */
 async function hasLockfileInDir(local, dir) {
   for (const name of NODE_LOCKFILES) {
-    if (await fileExistsViaRead(local, join(dir, name))) {
+    if (await pathExistsForDefaults(local, join(dir, name), { regularFileOnly: true })) {
       return true;
     }
   }
@@ -1503,7 +1533,7 @@ async function normalizeConfig(merged, ctx) {
         : DEFAULT_WINDOW_PREFIX;
   const windowPrefix =
     projectName !== null && rawWindowPrefix.includes(PROJECT_PLACEHOLDER)
-      ? rawWindowPrefix.replaceAll(PROJECT_PLACEHOLDER, projectName)
+      ? expandProjectPlaceholder(rawWindowPrefix, projectName)
       : rawWindowPrefix;
 
   const trimmedDefaultSession = merged.default_session?.trim() ?? "";
@@ -1521,6 +1551,16 @@ async function normalizeConfig(merged, ctx) {
           projectName,
         )
       : null;
+
+  if (merged.hook_shell !== undefined) {
+    const shellSource = merged.hookShellSource ?? "<config>";
+    if (merged.hook_shell.length === 0) {
+      throw invalidKey(shellSource, "hook_shell", "must contain an executable");
+    }
+    if (merged.hook_shell[0].trim().length === 0) {
+      throw invalidKey(shellSource, "hook_shell", "executable must not be empty");
+    }
+  }
 
   /** @type {Array<{ name: string | null, panes: PaneSpec[] }>} */
   let windows;
@@ -1549,7 +1589,7 @@ async function normalizeConfig(merged, ctx) {
     windows = [{ name: null, panes: merged.panes }];
     fromWindowsKey = false;
   } else {
-    const hasClaudeMd = await fileExistsViaRead(local, join(defaultsRoot, "CLAUDE.md"));
+    const hasClaudeMd = await pathExistsForDefaults(local, join(defaultsRoot, "CLAUDE.md"));
     const primaryCommand = hasExplicitAgent || hasClaudeMd ? "<agent>" : null;
     windows = [{ name: null, panes: buildDefaultPanes(primaryCommand) }];
     fromWindowsKey = false;
@@ -1662,10 +1702,10 @@ export async function loadConfig(local, opts) {
     if (typeof projectFile !== "string" || projectFile.trim().length === 0) {
       throw new LaneError("error", "--config path must not be empty");
     }
-    const resolvedPath = isAbsolute(projectFile) ? projectFile : resolve(cwd, projectFile);
+    const rawPath = joinRawPath(cwd, projectFile);
     let fileStat = null;
     try {
-      fileStat = await stat(resolvedPath);
+      fileStat = await stat(rawPath);
     } catch (err) {
       if (!(err && typeof err === "object" && "code" in err && err.code === "ENOENT")) {
         throw new LaneError(
@@ -1685,7 +1725,12 @@ export async function loadConfig(local, opts) {
         throw new LaneError("error", `--config path must be a regular file: ${projectFile}`);
       }
     }
-    const absPath = fileStat !== null ? await canonOrSelf(resolvedPath) : resolvedPath;
+    const absPath =
+      fileStat !== null
+        ? await canonOrSelf(rawPath)
+        : isAbsolute(projectFile)
+          ? projectFile
+          : resolve(cwd, projectFile);
     const text = await local.read(absPath);
     if (text === null) {
       throw new LaneError("error", `Config file not found: ${projectFile}`);

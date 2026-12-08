@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, normalize } from "node:path";
+import { join, normalize, sep } from "node:path";
 
 import {
   EXAMPLE_PROJECT_CONFIG,
@@ -457,7 +457,7 @@ cleanup:
     expect(cfg.worktree_naming).toBe("basename");
   });
 
-  test("replaces opposite panes/windows across files and rejects both in a single file", async () => {
+  test("resolves opposite panes/windows across and within files matching Workrex merge and -l override", async () => {
     const base = await makeTempDir();
     const configDir = join(base, "user-config");
     await mkdir(configDir, { recursive: true });
@@ -517,21 +517,56 @@ panes:
     expect(cfgProjPanes.layout.windows[0].name).toBeNull();
     expect(cfgProjPanes.layout.windows[0].panes[0].command).toBe("proj-pane");
 
-    const badFile = join(repo, ".lane.yaml");
     await writeFile(
-      badFile,
+      join(configDir, "config.yaml"),
       `
 panes:
-  - command: a
+  - command: user-kept-pane
 windows:
-  - name: b
+  - name: user-dropped-win
 `,
       "utf8",
     );
-    await expectLaneErrorAsync(
-      () => loadConfig(defaultContext({ cwd: repo }).local, { configDir, cwd: repo }),
-      [badFile, "panes", "windows"],
+    await writeFile(join(repo, ".lane.yaml"), "main_branch: main\n", "utf8");
+    const cfgUserBoth = await loadConfig(defaultContext({ cwd: repo }).local, {
+      configDir,
+      cwd: repo,
+    });
+    expect(cfgUserBoth.layout.fromWindowsKey).toBe(false);
+    expect(cfgUserBoth.layout.windows).toHaveLength(1);
+    expect(cfgUserBoth.layout.windows[0].name).toBeNull();
+    expect(cfgUserBoth.layout.windows[0].panes[0].command).toBe("user-kept-pane");
+
+    await writeFile(join(configDir, "config.yaml"), "{}\n", "utf8");
+    await writeFile(
+      join(repo, ".lane.yaml"),
+      `
+panes:
+  - command: proj-dropped-pane
+windows: []
+layouts:
+  review:
+    panes:
+      - command: git diff
+`,
+      "utf8",
     );
+    const cfgProjBoth = await loadConfig(defaultContext({ cwd: repo }).local, {
+      configDir,
+      cwd: repo,
+    });
+    expect(cfgProjBoth.layout.fromWindowsKey).toBe(true);
+    expect(cfgProjBoth.layout.windows).toEqual([]);
+
+    const cfgProjBothLayout = await loadConfig(defaultContext({ cwd: repo }).local, {
+      configDir,
+      cwd: repo,
+      layout: "review",
+    });
+    expect(cfgProjBothLayout.layout.fromWindowsKey).toBe(false);
+    expect(cfgProjBothLayout.layout.windows).toHaveLength(1);
+    expect(cfgProjBothLayout.layout.windows[0].name).toBeNull();
+    expect(cfgProjBothLayout.layout.windows[0].panes[0].command).toBe("git diff");
   });
 });
 
@@ -1467,5 +1502,210 @@ windows:
     });
     expect(cfgLinked.location?.dir).toBe(repo);
     expect(cfgLinked.layout.windows[0].panes[0].command).toBeNull();
+  });
+
+  test("coerces unquoted numeric YAML scalars in string keys and string lists", async () => {
+    const base = await makeTempDir();
+    const configDir = join(base, "user-config");
+    await mkdir(configDir, { recursive: true });
+    const repo = await initRepo(base, "numeric-scalars");
+
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `
+agents:
+  num-agent:
+    command: 100
+    args: [1, 2]
+    env:
+      PORT: 3000
+`,
+      "utf8",
+    );
+    await writeFile(
+      join(repo, ".lane.yaml"),
+      `
+main_branch: 2025
+base_branch: 2026
+default_session: 0
+window_prefix: 1
+worktree_prefix: 9
+worktree_dir: 2024
+post_create: [make, 1]
+pre_merge: [0]
+files:
+  copy: [42]
+panes:
+  - name: 0
+    command: 7
+`,
+      "utf8",
+    );
+
+    const cfg = await loadConfig(defaultContext({ cwd: repo }).local, { configDir, cwd: repo });
+    expect(cfg.main_branch).toBe("2025");
+    expect(cfg.base_branch).toBe("2026");
+    expect(cfg.layout.defaultSession).toBe("0");
+    expect(cfg.layout.windowPrefix).toBe("1");
+    expect(cfg.worktree_prefix).toBe("9");
+    expect(cfg.worktree_dir).toBe(normalize(join(repo, "2024")));
+    expect(cfg.hooks.post_create).toEqual(["make", "1"]);
+    expect(cfg.hooks.pre_merge).toEqual(["0"]);
+    expect(cfg.files.copy).toEqual(["42"]);
+    expect(cfg.layout.windows[0].panes[0].name).toBe("0");
+    expect(cfg.layout.windows[0].panes[0].command).toBe("7");
+    expect(cfg.agents["num-agent"]).toEqual({
+      command: "100",
+      type: null,
+      args: ["1", "2"],
+      env: { PORT: "3000" },
+    });
+  });
+
+  test("discovers project config and defaultsRoot when cwd is under a '..'-prefixed directory name", async () => {
+    const base = await makeTempDir();
+    const configDir = join(base, "user-config");
+    await mkdir(configDir, { recursive: true });
+    const repo = await initRepo(base, "dotdot-dir-repo");
+
+    const dotTools = join(repo, "..tools", "src");
+    await mkdir(dotTools, { recursive: true });
+    await writeFile(join(repo, ".lane.yaml"), "post_create:\n  - root-hook\n", "utf8");
+
+    const cfgRoot = await loadConfig(defaultContext({ cwd: dotTools }).local, {
+      configDir,
+      cwd: dotTools,
+    });
+    expect(cfgRoot.location).toEqual({
+      file: join(repo, ".lane.yaml"),
+      dir: repo,
+      relDir: "",
+    });
+    expect(cfgRoot.hooks.post_create).toEqual(["root-hook"]);
+
+    const dotCache = join(repo, "..cache");
+    await mkdir(dotCache, { recursive: true });
+    await writeFile(join(dotCache, ".lane.yaml"), "main_branch: cache-main\n", "utf8");
+    await writeFile(join(dotCache, "CLAUDE.md"), "# cache instructions\n", "utf8");
+
+    const cfgNested = await loadConfig(defaultContext({ cwd: dotCache }).local, {
+      configDir,
+      cwd: dotCache,
+    });
+    expect(cfgNested.location).toEqual({
+      file: join(dotCache, ".lane.yaml"),
+      dir: dotCache,
+      relDir: "..cache",
+    });
+    expect(cfgNested.main_branch).toBe("cache-main");
+    expect(cfgNested.layout.windows[0].panes[0].command).toBe("<agent>");
+  });
+
+  test("expands {project} literally when repo name contains regex replacement sequences like $&", async () => {
+    const base = await makeTempDir();
+    const configDir = join(base, "user-config");
+    await mkdir(configDir, { recursive: true });
+    const repo = await initRepo(base, "app$&");
+
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `
+window_prefix: "{project}-"
+worktree_dir: "../wt/{project}"
+`,
+      "utf8",
+    );
+
+    const cfg = await loadConfig(defaultContext({ cwd: repo }).local, { configDir, cwd: repo });
+    expect(cfg.layout.windowPrefix).toBe("app$&-");
+    expect(cfg.worktree_dir).toBe(normalize(join(repo, "../wt/app$&")));
+  });
+
+  test("resolves relative --config through symlinks before '..' and preserves '~/' link/.. in worktree_dir", async () => {
+    const base = await makeTempDir();
+    const configDir = join(base, "user-config");
+    await mkdir(configDir, { recursive: true });
+    const repo = await initRepo(base, "symlink-repo");
+
+    const externalParent = join(base, "external");
+    const externalSub = join(externalParent, "sub");
+    await mkdir(externalSub, { recursive: true });
+    await writeFile(join(repo, "target.yaml"), "main_branch: wrong-lexical\n", "utf8");
+    await writeFile(join(externalParent, "target.yaml"), "main_branch: right-symlink\n", "utf8");
+    await symlink(
+      externalSub,
+      join(repo, "link"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const cfgSymlink = await loadConfig(defaultContext({ cwd: repo }).local, {
+      configDir,
+      cwd: repo,
+      projectFile: "link/../target.yaml",
+    });
+    expect(cfgSymlink.main_branch).toBe("right-symlink");
+    expect(cfgSymlink.location).toEqual({
+      file: join(externalParent, "target.yaml"),
+      dir: externalParent,
+      relDir: "",
+    });
+
+    await writeFile(
+      join(configDir, "config.yaml"),
+      'worktree_dir: "~/link/../wt/{project}"\n',
+      "utf8",
+    );
+    const cfgTilde = await loadConfig(defaultContext({ cwd: repo }).local, {
+      configDir,
+      cwd: repo,
+    });
+    const home = homedir();
+    const expectedHomePrefix = home.endsWith("/") || home.endsWith("\\") ? home : `${home}${sep}`;
+    expect(cfgTilde.worktree_dir).toBe(`${expectedHomePrefix}link/../wt/symlink-repo`);
+  });
+
+  test("validates hook_shell after merge so project overrides an empty user hook_shell", async () => {
+    const base = await makeTempDir();
+    const configDir = join(base, "user-config");
+    await mkdir(configDir, { recursive: true });
+    const repo = await initRepo(base, "hook-shell-merge");
+
+    await writeFile(join(configDir, "config.yaml"), "hook_shell: []\n", "utf8");
+    await writeFile(join(repo, ".lane.yaml"), 'hook_shell: ["sh", "-c"]\n', "utf8");
+
+    const cfg = await loadConfig(defaultContext({ cwd: repo }).local, { configDir, cwd: repo });
+    expect(cfg.hooks.shell).toEqual(["sh", "-c"]);
+
+    const projectFile = join(repo, ".lane.yaml");
+    await writeFile(join(configDir, "config.yaml"), 'hook_shell: ["sh", "-c"]\n', "utf8");
+    await writeFile(projectFile, "hook_shell: []\n", "utf8");
+    await expectLaneErrorAsync(
+      () => loadConfig(defaultContext({ cwd: repo }).local, { configDir, cwd: repo }),
+      [projectFile, "hook_shell"],
+    );
+  });
+
+  test("detects unreadable CLAUDE.md and lockfile by existence/regular-file status rather than readability", async () => {
+    const base = await makeTempDir();
+    const configDir = join(base, "user-config");
+    await mkdir(configDir, { recursive: true });
+    const repo = await initRepo(base, "unreadable-defaults");
+
+    const claudePath = join(repo, "CLAUDE.md");
+    const lockPath = join(repo, "pnpm-lock.yaml");
+    await writeFile(claudePath, "# secret\n", "utf8");
+    await writeFile(lockPath, "lockfileVersion: 9\n", "utf8");
+    await chmod(claudePath, 0o000);
+    await chmod(lockPath, 0o000);
+
+    try {
+      const cfg = await loadConfig(defaultContext({ cwd: repo }).local, { configDir, cwd: repo });
+      expect(cfg.layout.windows[0].panes[0].command).toBe("<agent>");
+      expect(cfg.hooks.pre_remove).toHaveLength(1);
+      expect(cfg.hooks.pre_remove[0]).toContain("TRASH_DIR=$(mktemp -d)");
+    } finally {
+      await chmod(claudePath, 0o644);
+      await chmod(lockPath, 0o644);
+    }
   });
 });

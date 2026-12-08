@@ -23,8 +23,7 @@ This reference documents the `lane` configuration library against Workrex at tag
 | `1` (`LaneError("error")`) | Malformed YAML, multi-document YAML, or non-mapping YAML root in user or project config. |
 | `1` (`LaneError("error")`) | Invalid value type, enum spelling, integer bound, duration syntax, env var name, or placeholder in any carried or `lane`-only key. Error names the file and the key. |
 | `1` (`LaneError("error")`) | `--config` path does not exist, is a directory, or cannot be read. |
-| `1` (`LaneError("error")`) | Single config file defines both `panes` and `windows`. |
-| `1` (`LaneError("error")`) | `hook_shell` is empty or has a blank executable. |
+| `1` (`LaneError("error")`) | Merged `hook_shell` is empty or has a blank executable. |
 | `1` (`LaneError("error")`) | `opts.layout` requests a layout when none are defined, or names an unknown layout. |
 | `1` (`LaneError("error")`) | `hosts.<name>` uses an invalid name, uses reserved name `"local"`, lacks `os` or `projects`, uses an invalid `os`, or includes an unknown field. |
 | `1` (`LaneError("error")`) | `hostFor(config, name)` receives a host name other than `"local"` that is not in `config.hosts`. |
@@ -77,7 +76,7 @@ Every field of `Config` in Workrex `src/config.rs` (lines 899 to 1075), its defa
 | `panes` | Agent or shell 2-pane default | `src/workflow/setup.rs`, `src/workflow/open.rs` | Project choice (`panes` or `windows`) replaces user choice | `carry` |
 | `layouts` | `{}` | `src/command/add.rs:194` (`-l/--layout`) | Merged by key; project overrides colliding layout names | `carry` |
 | `windows` | none | `src/workflow/setup.rs`, `src/workflow/create.rs` | Project choice (`windows` or `panes`) replaces user choice; sets `fromWindowsKey: true` | `carry` |
-| `hook_shell` | `null` (runner uses `["bash", "-c"]` on POSIX or `io.shellArgv` on Windows) | `src/cmd.rs:157`, `src/workflow/setup.rs`, `src/workflow/merge.rs`, `src/workflow/cleanup.rs` | `project ?? user`; validated non-empty array with non-blank executable | `carry` |
+| `hook_shell` | `null` (runner uses `["bash", "-c"]` on POSIX or `io.shellArgv` on Windows) | `src/cmd.rs:157`, `src/workflow/setup.rs`, `src/workflow/merge.rs`, `src/workflow/cleanup.rs` | `project ?? user`; merged value validated non-empty with non-blank executable | `carry` |
 | `post_create` | `[]` | `src/workflow/setup.rs:79` | Project overrides; `<global>` splices user list | `carry` |
 | `pre_merge` | `[]` | `src/workflow/merge.rs:243` | Project overrides; `<global>` splices user list | `carry` |
 | `pre_remove` | `[cleanup_node_modules.sh]` if lockfile at depth 0 or 1, else `[]` | `src/workflow/cleanup.rs:49` | Project overrides; `<global>` splices user list; `<cleanup-node-modules>` expands to built-in script | `carry` |
@@ -124,15 +123,15 @@ Keys added by `docs/lanes/plan.md` that do not exist in Workrex:
 ### Project config discovery and `location`
 
 1. Without `projectFile`, `loadConfig` runs `git rev-parse --show-toplevel` in `cwd` through `local.exec`. Outside a git repository, `location` is `null` and only the user config applies.
-2. Inside a worktree, `loadConfig` canonicalizes both `cwd` and the worktree root, then walks from `cwd` up to the worktree root checking `.lane.yaml` before `.lane.yml` at each directory. The first match sets `location = { file, dir, relDir }`, with `relDir` relative to the worktree root (`""` at root, forward slashes on every OS).
+2. Inside a worktree, `loadConfig` canonicalizes both `cwd` and the worktree root, checks containment by path component (so directories whose names start with `..` such as `..tools` stay inside the worktree), and walks from `cwd` up to the worktree root checking `.lane.yaml` before `.lane.yml` at each directory. The first match sets `location = { file, dir, relDir }`, with `relDir` relative to the worktree root (`""` at root, forward slashes on every OS).
 3. If no file is found in the worktree, `loadConfig` checks `git rev-parse --git-dir --git-common-dir`. When they differ (a linked worktree), it resolves the main worktree root via `git worktree list --porcelain` and checks `.lane.yaml` then `.lane.yml` there. A match sets `location = { file, dir: mainRoot, relDir: "" }`.
-4. With `projectFile` (`--config`), discovery is skipped, the file must exist and be a regular file, it still merges with the user config, and `location = { file: absPath, dir: dirname(absPath), relDir: "" }`.
+4. With `projectFile` (`--config`), discovery is skipped. A relative path joins onto `cwd` without collapsing `..` before filesystem resolution so symlinks followed by `..` resolve through the OS. The file must exist and be a regular file, it still merges with the user config, and `location = { file: absPath, dir: dirname(absPath), relDir: "" }`.
 
 ### Defaults root and automatic defaults
 
-- `defaultsRoot` is `location.dir` when `location.dir` sits inside the current worktree root; otherwise the worktree root; otherwise `cwd`.
-- Default panes apply only when neither `panes`, `windows`, nor `opts.layout` is active. When `defaultsRoot/CLAUDE.md` exists or an agent was named explicitly (`opts.agent`, project `agent`, or user `agent`), default panes are `[{ command: "<agent>", focus: true }, { command: "clear", split: "horizontal" }]`. Otherwise pane 0 has `command: null`.
-- Default `pre_remove` applies only when neither user nor project specified `pre_remove` (an explicit `pre_remove: []` suppresses it). When `pnpm-lock.yaml`, `package-lock.json`, or `yarn.lock` exists in `defaultsRoot` or any depth-1 non-hidden, non-`node_modules` subdirectory, `pre_remove` defaults to the built-in background `node_modules` cleanup script.
+- `defaultsRoot` is `location.dir` when `location.dir` sits inside the current worktree root (by path component); otherwise the worktree root; otherwise `cwd`.
+- Default panes apply only when neither `panes`, `windows`, nor `opts.layout` is active. When `defaultsRoot/CLAUDE.md` exists (by filesystem existence, falling back to `local.read` for virtual `Io`) or an agent was named explicitly (`opts.agent`, project `agent`, or user `agent`), default panes are `[{ command: "<agent>", focus: true }, { command: "clear", split: "horizontal" }]`. Otherwise pane 0 has `command: null`.
+- Default `pre_remove` applies only when neither user nor project specified `pre_remove` (an explicit `pre_remove: []` suppresses it). When `pnpm-lock.yaml`, `package-lock.json`, or `yarn.lock` exists as a regular file in `defaultsRoot` or any depth-1 non-hidden, non-`node_modules` subdirectory (falling back to `local.read` for virtual `Io`), `pre_remove` defaults to the built-in background `node_modules` cleanup script.
 - In any configured `pre_remove` list (after `<global>` splicing), an item whose trimmed text is `"<cleanup-node-modules>"` expands to that same script.
 
 ### Merge order and `<global>` splicing
@@ -141,17 +140,19 @@ Keys added by `docs/lanes/plan.md` that do not exist in Workrex:
 - `mode`, `session_grouping`, `default_session`, `window_placement`: `project ?? user ?? default`.
 - `worktree_naming`: `"basename"` in project overrides user; `"full"` (the default) in project yields to user.
 - `layouts`: merged by key (`{ ...user.layouts, ...project.layouts }`).
-- `panes` and `windows`: project's layout key (`panes` or `windows`) clears the user's opposite key. Setting both `panes` and `windows` in one file throws a `LaneError`.
+- `panes` and `windows`: merged with `project.panes ?? user.panes` and `project.windows ?? user.windows`. When both are present after merging (whether across files or within one file), `project.windows` clears `panes`, otherwise `windows` is cleared and `panes` stays (matching `src/config.rs:3253-3262`). Passing `opts.layout` (`-l`) replaces both with that layout's panes and sets `fromWindowsKey: false`.
+- `hook_shell`: validated after merging so a project override supersedes an empty user `hook_shell`.
 - `post_create`, `pre_merge`, `pre_remove`, `files.copy`, `files.symlink`, `remote_files.copy`, `remote_files.symlink`: if the project defines the list, it replaces the user list, except each literal `"<global>"` element splices the user list at that position. If the project omits the list, the user list is inherited.
 - User-only keys (`agents`, `hosts`, `auto_name.command`, `github`, `parity`) are read only from the user config. Any value in a project file is ignored without error.
 
 ### Normalization at the boundary
 
+- Unquoted finite YAML numeric scalars in string keys and string lists (such as `base_branch: 2026`, `default_session: 0`, `window_prefix: 1`, `worktree_dir: 2024`, `post_create: [make, 1]`) are coerced to strings to match `serde_yaml`.
 - `PaneSpec`: `zoom: true` forces `focus: true`. Missing optional fields normalize to `null` or `false`.
 - `WindowConfig`: missing `panes` normalizes to `[]`.
 - `AgentEntry`: string shorthand `"cmd --flag"` becomes `{ command: "cmd --flag", type: null, args: [], env: {} }`. Map shorthand fills `command` from `command ?? type ?? key`. Env keys and `from_env` targets must match `/^[A-Za-z_][A-Za-z0-9_]*$/`.
-- `window_prefix`: when unset, defaults to `"\u{f418} "` if `nerdfont` is true, else `"wr-"`. Inside a git repository, `{project}` expands to the project name derived from the main worktree (or bare repo common dir per `src/git/worktree.rs:655-694`). Outside a repository, `{project}` stays unexpanded.
-- `worktree_dir`: rejects unterminated `{` or any `{...}` placeholder other than `{project}`, expands leading `~` or `~/...` against the user home directory, replaces `{project}` when in a git repository, and resolves relative paths against the main worktree root when inside a git repository.
+- `window_prefix`: when unset, defaults to `"\u{f418} "` if `nerdfont` is true, else `"wr-"`. Inside a git repository, `{project}` expands literally (without `$` replacement-pattern interpretation) to the project name derived from the main worktree (or bare repo common dir per `src/git/worktree.rs:655-694`). Outside a repository, `{project}` stays unexpanded.
+- `worktree_dir`: rejects unterminated `{` or any `{...}` placeholder other than `{project}`, expands leading `~` or `~/...` against the user home directory without lexically collapsing `..`, replaces `{project}` literally when in a git repository, and resolves relative paths against the main worktree root when inside a git repository.
 - Mode-dependent layout checks (such as `windows` requiring `mode: "session"`, empty `windows`, pane split/target/zoom/size-vs-percentage rules) run in `session.mjs` at session start rather than in `loadConfig`.
 - Dropped Workrex keys (`status_format`, `stale_after`, `theme`, `dashboard`, `sidebar`, `sandbox`, `auto_update_check`, `remotes`) are ignored when present so migrated or shared configs load cleanly.
 

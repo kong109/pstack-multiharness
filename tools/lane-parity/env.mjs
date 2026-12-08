@@ -34,6 +34,8 @@ export const TOOL_ENV_ALLOWLIST = new Set([
   "GH_CONFIG_DIR",
   "GH_TOKEN",
   "GITHUB_TOKEN",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_GLOBAL",
   "REX_SERVER",
   "REX_SESSION",
   "REX_BLOCK",
@@ -159,8 +161,10 @@ export function extractBinaryFromWrapper(wrapperPath, maxHops = 5) {
 
     const vars = new Map();
     for (const line of text.split(/\r?\n/)) {
-      const assign = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=["']?(\/[^"'\s;#]+)["']?/);
-      if (assign) vars.set(assign[1], assign[2]);
+      const assign = line.match(
+        /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:"(\/[^"]+)"|'(\/[^']+)'|(\/[^\s;#]+))/,
+      );
+      if (assign) vars.set(assign[1], assign[2] ?? assign[3] ?? assign[4]);
     }
 
     let nextTarget = null;
@@ -185,19 +189,6 @@ export function extractBinaryFromWrapper(wrapperPath, maxHops = 5) {
   return null;
 }
 
-function defaultIsWorkrexWrapperDir(dir) {
-  const candidate = join(dir, "workrex");
-  if (!existsSync(candidate)) return false;
-  try {
-    if (!statSync(candidate).isFile()) return false;
-    if (!isWrapperScript(candidate)) return false;
-    const text = readFileSync(candidate, "utf8");
-    return /\bWORKREX_/.test(text);
-  } catch {
-    return false;
-  }
-}
-
 function isInsideOrEqual(child, parent) {
   return child === parent || child.startsWith(`${parent}${sep}`);
 }
@@ -205,7 +196,6 @@ function isInsideOrEqual(child, parent) {
 export function scrubPath(rawPath, opts = {}) {
   const {
     nodeRoots = [],
-    isWorkrexWrapper = defaultIsWorkrexWrapperDir,
     delimiter = PATH_DELIMITER,
   } = opts;
 
@@ -236,11 +226,10 @@ export function scrubPath(rawPath, opts = {}) {
     if (
       posixEntry.includes("/.workrex/") ||
       posixEntry.endsWith("/.workrex") ||
-      posixEntry.includes("/workrex/node")
+      posixEntry.includes("/workrex/node") ||
+      posixEntry.includes("/.workrex-node/") ||
+      posixEntry.endsWith("/.workrex-node")
     ) {
-      continue;
-    }
-    if (isWorkrexWrapper(entry)) {
       continue;
     }
     kept.push(entry);
@@ -366,10 +355,12 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
 
   const workrexConfig = join(workrexDir, "config.yaml");
   const laneConfig = join(laneDir, "config.yaml");
+  const gitConfig = join(xdgConfigHome, "gitconfig");
   writeFileSync(workrexConfig, yamlText, "utf8");
   writeFileSync(laneConfig, yamlText, "utf8");
+  writeFileSync(gitConfig, "", "utf8");
 
-  return { workrexConfig, laneConfig, agents };
+  return { workrexConfig, laneConfig, gitConfig, agents };
 }
 
 export function buildToolEnv({
@@ -424,6 +415,8 @@ export function buildToolEnv({
   env.XDG_CACHE_HOME = runDirs.cache;
   env.CLAUDE_CONFIG_DIR = runDirs.claude;
   env.TMPDIR = runDirs.tmp;
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = join(runDirs.config, "gitconfig");
 
   return env;
 }
@@ -480,7 +473,13 @@ export function assertLaunchGuard({
   }
 
   const expectedConfig = join(env.XDG_CONFIG_HOME, tool, "config.yaml");
-  if (!existsSync(expectedConfig)) {
+  let configIsFile = false;
+  try {
+    configIsFile = statSync(expectedConfig).isFile();
+  } catch {
+    configIsFile = false;
+  }
+  if (!configIsFile) {
     throw new ParityRefusalError(
       "missing-tool-config",
       `run config file missing for "${tool}": ${expectedConfig}`,

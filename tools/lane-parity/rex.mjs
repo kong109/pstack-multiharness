@@ -1,10 +1,15 @@
 import { spawnSync } from "node:child_process";
 
+import { scrubPath } from "./env.mjs";
+
 function buildCleanRexEnv(sourceEnv = {}, server) {
   const env = {};
   if (sourceEnv.HOME) env.HOME = sourceEnv.HOME;
   if (sourceEnv.USER) env.USER = sourceEnv.USER;
-  if (sourceEnv.PATH) env.PATH = sourceEnv.PATH;
+  if (sourceEnv.PATH) {
+    const nodeRoots = sourceEnv.WORKREX_NODE_ROOT ? [sourceEnv.WORKREX_NODE_ROOT] : [];
+    env.PATH = scrubPath(sourceEnv.PATH, { nodeRoots });
+  }
   if (server) env.REX_SERVER = server;
   return env;
 }
@@ -75,6 +80,9 @@ function countSessionBlocks(session) {
 }
 
 export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec = defaultExec } = {}) {
+  const preexistingIds = new Set();
+  let baselineCaptured = false;
+
   function runRex(args, cwd) {
     const fullArgs = server ? ["-S", server, ...args] : args;
     const res = exec(rexBin, fullArgs, {
@@ -89,6 +97,20 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
 
   return {
     createSession(label, cwd) {
+      if (!baselineCaptured) {
+        try {
+          const existing = extractSessionsList(
+            parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])),
+          );
+          for (const s of existing) {
+            const sId = s.id ?? s.session_id ?? s.sessionId;
+            if (sId) preexistingIds.add(sId);
+          }
+          baselineCaptured = true;
+        } catch {
+          baselineCaptured = false;
+        }
+      }
       const args = ["new", label, "--window", "init"];
       if (cwd) args.push("-c", cwd);
       args.push("--json");
@@ -113,6 +135,7 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
       if (!sessionId) {
         throw new Error("rex new --json did not return a session id");
       }
+      preexistingIds.delete(sessionId);
       return { sessionId, label, initWindowId, initBlockId };
     },
 
@@ -184,12 +207,17 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
     },
 
     cleanup(callerSessionId, prefix) {
-      const before = extractSessionsList(parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])));
-      const toKill = before.filter((s) => {
+      const isOwnedSession = (s) => {
         const sId = s.id ?? s.session_id ?? s.sessionId;
         const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-        return sId === callerSessionId || (prefix && sLabel.includes(prefix));
-      });
+        if (sId === callerSessionId) return true;
+        if (!baselineCaptured) return false;
+        if (sId && preexistingIds.has(sId)) return false;
+        return Boolean(prefix && sLabel.includes(prefix));
+      };
+
+      const before = extractSessionsList(parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])));
+      const toKill = before.filter(isOwnedSession);
 
       for (const s of toKill) {
         const sId = s.id ?? s.session_id ?? s.sessionId;
@@ -197,11 +225,7 @@ export function createRexAdapter({ rexBin = "rex", server, sourceEnv = {}, exec 
       }
 
       const after = extractSessionsList(parseJsonOutput("rex session ls", runRex(["session", "ls", "--json"])));
-      const remaining = after.filter((s) => {
-        const sId = s.id ?? s.session_id ?? s.sessionId;
-        const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-        return sId === callerSessionId || (prefix && sLabel.includes(prefix));
-      });
+      const remaining = after.filter(isOwnedSession);
       if (remaining.length > 0) {
         const names = remaining.map((s) => s.label ?? s.id ?? s.session_id).join(", ");
         throw new Error(`Rex cleanup left surviving parity sessions: ${names}`);

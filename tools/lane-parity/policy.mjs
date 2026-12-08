@@ -69,7 +69,24 @@ const WORKREX_BIN_NAMES = new Set([
   "workrex.ps1",
 ]);
 const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "cmd", "cmd.exe"]);
-const EXEC_WRAPPERS = new Set(["env", "command", "exec", "nohup", "sudo", "timeout"]);
+const AGENT_SHORT_VALUE_FLAGS = {
+  add: new Set(["p", "P", "l", "n", "r"]),
+  open: new Set(["p", "P", "l"]),
+};
+const WRAPPER_VALUE_FLAGS = {
+  env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
+  nice: new Set(["-n", "--adjustment"]),
+  stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+  ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid"]),
+  sudo: new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"]),
+  command: new Set(),
+  exec: new Set(["-a"]),
+  nohup: new Set(),
+  time: new Set(["-f", "-o"]),
+  chrt: new Set(),
+  taskset: new Set(["-c", "-p"]),
+};
 
 export class ParityRefusalError extends Error {
   constructor(code, message) {
@@ -89,7 +106,7 @@ function isWorkrexExecutable(token) {
 }
 
 function checkAgentFlags(cmd, rest, allowedSet) {
-  const requiresAgentValueForShortA = cmd === "add" || cmd === "open";
+  const shortValueFlags = AGENT_SHORT_VALUE_FLAGS[cmd] ?? null;
   for (let i = 0; i < rest.length; i += 1) {
     const tok = rest[i];
     if (tok === "--") break;
@@ -119,47 +136,35 @@ function checkAgentFlags(cmd, rest, allowedSet) {
       continue;
     }
 
-    if (tok.startsWith("-a=")) {
-      const val = tok.slice("-a=".length);
-      if (!allowedSet.has(val)) {
-        return {
-          kind: "refuse",
-          code: "disallowed-agent",
-          reason: `agent "${val}" is not in allowed stub agents`,
-        };
-      }
-      continue;
-    }
+    if (!shortValueFlags) continue;
 
-    if (requiresAgentValueForShortA && tok.startsWith("-a") && tok.length > 2) {
-      const val = tok.slice(2);
-      if (!allowedSet.has(val)) {
-        return {
-          kind: "refuse",
-          code: "disallowed-agent",
-          reason: `agent "${val}" is not in allowed stub agents`,
-        };
-      }
-      continue;
-    }
-
-    if (tok === "-a") {
-      const next = rest[i + 1];
-      if (next !== undefined && !next.startsWith("-")) {
-        if (!allowedSet.has(next)) {
-          return {
-            kind: "refuse",
-            code: "disallowed-agent",
-            reason: `agent "${next}" is not in allowed stub agents`,
-          };
+    if (tok.startsWith("-") && !tok.startsWith("--") && tok.length >= 2) {
+      for (let j = 1; j < tok.length; j += 1) {
+        const ch = tok[j];
+        if (ch === "a") {
+          let val;
+          if (j + 1 < tok.length) {
+            const raw = tok.slice(j + 1);
+            val = raw.startsWith("=") ? raw.slice(1) : raw;
+          } else {
+            val = rest[i + 1];
+            i += 1;
+          }
+          if (!val || !allowedSet.has(val)) {
+            return {
+              kind: "refuse",
+              code: "disallowed-agent",
+              reason: `agent "${val ?? ""}" is not in allowed stub agents`,
+            };
+          }
+          break;
         }
-        i += 1;
-      } else if (requiresAgentValueForShortA) {
-        return {
-          kind: "refuse",
-          code: "disallowed-agent",
-          reason: `agent "${next ?? ""}" is not in allowed stub agents`,
-        };
+        if (shortValueFlags.has(ch)) {
+          if (j + 1 === tok.length) {
+            i += 1;
+          }
+          break;
+        }
       }
     }
   }
@@ -224,9 +229,8 @@ export function classifyInvocation(argv, opts = {}) {
           if (tok === "--") break;
           beforeSep.push(tok);
         }
-        const isHelp = beforeSep.includes("--help") || beforeSep.includes("-h");
         const isDryRun = beforeSep.includes("--dry-run");
-        if (!isHelp && !isDryRun) {
+        if (!isDryRun) {
           return {
             kind: "lane-only",
             reason: "remote gc without --dry-run must never run through workrex",
@@ -251,6 +255,9 @@ export function classifyInvocation(argv, opts = {}) {
   return { kind: "both" };
 }
 
+const SHELL_WORKREX_RE =
+  /(?:^|[\\/;\s|&`$(!])workrex(?:\.(?:exe|cmd|bat|ps1))?(?:$|[\s;|&`)'"])/i;
+
 function stepInvokesWorkrex(step) {
   let idx = 0;
   while (idx < step.length) {
@@ -258,7 +265,8 @@ function stepInvokesWorkrex(step) {
     if (isWorkrexExecutable(tok)) return true;
 
     const base = executableBaseName(tok);
-    if (base === "env") {
+    if (Object.hasOwn(WRAPPER_VALUE_FLAGS, base)) {
+      const valueFlags = WRAPPER_VALUE_FLAGS[base];
       idx += 1;
       while (idx < step.length) {
         const next = step[idx];
@@ -266,23 +274,38 @@ function stepInvokesWorkrex(step) {
           idx += 1;
           break;
         }
-        if (next.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+        if (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+          idx += 1;
+          continue;
+        }
+        if (base === "env" && (next === "-S" || next === "--split-string")) {
+          const splitArg = step[idx + 1] ?? "";
+          if (SHELL_WORKREX_RE.test(splitArg)) return true;
+          const splitTokens = splitArg.trim().split(/\s+/).filter(Boolean);
+          if (splitTokens.length > 0 && stepInvokesWorkrex(splitTokens)) return true;
+          idx += 2;
+          continue;
+        }
+        if (base === "env" && (next.startsWith("-S") || next.startsWith("--split-string="))) {
+          const splitArg = next.startsWith("-S")
+            ? next.slice(2)
+            : next.slice("--split-string=".length);
+          if (SHELL_WORKREX_RE.test(splitArg)) return true;
+          const splitTokens = splitArg.trim().split(/\s+/).filter(Boolean);
+          if (splitTokens.length > 0 && stepInvokesWorkrex(splitTokens)) return true;
+          idx += 1;
+          continue;
+        }
+        if (next.startsWith("-")) {
+          const eqIdx = next.indexOf("=");
+          if (eqIdx === -1 && valueFlags.has(next)) {
+            idx += 2;
+            continue;
+          }
           idx += 1;
           continue;
         }
         break;
-      }
-      continue;
-    }
-
-    if (EXEC_WRAPPERS.has(base)) {
-      idx += 1;
-      while (idx < step.length && step[idx].startsWith("-")) {
-        if (step[idx] === "--") {
-          idx += 1;
-          break;
-        }
-        idx += 1;
       }
       if (base === "timeout" && idx < step.length && /^\d/.test(step[idx])) {
         idx += 1;
@@ -292,8 +315,18 @@ function stepInvokesWorkrex(step) {
 
     if (SHELL_WRAPPERS.has(base)) {
       for (let j = idx + 1; j < step.length; j += 1) {
-        if (/(?:^|[\\/;\s|&`$(])workrex(?:\.(?:exe|cmd|bat|ps1))?(?:$|[\s;|&`)'"])/i.test(step[j])) {
-          return true;
+        if (SHELL_WORKREX_RE.test(step[j])) return true;
+      }
+      return false;
+    }
+
+    if (base === "git") {
+      for (let j = idx + 1; j < step.length; j += 1) {
+        if ((step[j] === "-c" || step[j] === "--config-env") && step[j + 1]) {
+          const cfgVal = step[j + 1];
+          if (/^alias\.[^=]+=!/i.test(cfgVal) && SHELL_WORKREX_RE.test(cfgVal)) {
+            return true;
+          }
         }
       }
       return false;

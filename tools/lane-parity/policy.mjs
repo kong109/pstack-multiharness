@@ -385,8 +385,8 @@ export const COMMAND_SCHEMAS = Object.freeze({
     options: [{ long: "--branch", short: "b", arity: "bool", valueClass: "bool" }],
     refusedOptions: [HELP_REFUSED],
     positionals: [
-      { name: "OLD_OR_NEW_NAME", valueClass: "name", optional: true },
-      { name: "NEW_NAME", valueClass: "name", optional: true },
+      { name: "OLD_OR_NEW_NAME", helpToken: "NAMES", valueClass: "name", optional: true },
+      { name: "NEW_NAME", helpToken: "NAMES", valueClass: "name", optional: true },
     ],
   },
   remove: REMOVE_SCHEMA,
@@ -668,14 +668,28 @@ function hasEdgeSpace(str) {
   return str.length > 0 && (str[0] === " " || str[str.length - 1] === " ");
 }
 
-function assertSafeProjectYamlText(text, filePath) {
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function assertNoForbiddenYamlChars(text, filePath) {
   for (let i = 0; i < text.length; i += 1) {
     const b = text.charCodeAt(i);
     if (b === 0x0a) continue;
+    if (b >= 0xd800 && b <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      throw new ParityRefusalError(
+        "disallowed-character",
+        `${filePath}: contains lone UTF-16 surrogate U+${b.toString(16).toUpperCase().padStart(4, "0")}`,
+      );
+    }
     if (
       b < 0x20 ||
       b === 0x7f ||
       (b >= 0x80 && b <= 0x9f) ||
+      (b >= 0xdc00 && b <= 0xdfff) ||
       b === 0x2028 ||
       b === 0x2029 ||
       b === 0xfeff
@@ -686,12 +700,37 @@ function assertSafeProjectYamlText(text, filePath) {
       );
     }
   }
-  const lines = text.split("\n");
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    if (/^ *#/.test(line)) continue;
-    assertPrintableAscii(line, `${filePath}:${idx + 1}`, { allowNewline: false });
+}
+
+function decodeAndValidateProjectYaml(input, filePath, errorCode) {
+  let text;
+  if (input instanceof Uint8Array) {
+    try {
+      text = UTF8_FATAL_DECODER.decode(input);
+    } catch {
+      throw new ParityRefusalError(
+        "disallowed-character",
+        `${filePath}: contains invalid UTF-8 byte sequence`,
+      );
+    }
+  } else if (typeof input === "string") {
+    text = input;
+  } else {
+    throw new ParityRefusalError(errorCode, `${filePath}: YAML content must be a string or byte buffer`);
   }
+
+  assertNoForbiddenYamlChars(text, filePath);
+  const allEmptyOrComment = text.split("\n").every((line) => /^ *(?:#.*)?$/.test(line));
+  if (allEmptyOrComment) {
+    return { empty: true, text };
+  }
+
+  if (input instanceof Uint8Array) {
+    assertPrintableAsciiBuffer(input, filePath, { allowNewline: true, maxBytes: null });
+  } else {
+    assertPrintableAscii(text, filePath, { allowNewline: true });
+  }
+  return { empty: false, text };
 }
 
 export function assertSafePromptText(content, filePath = "<prompt-file>") {
@@ -718,7 +757,7 @@ export function assertSafeSendContent(
   }
 }
 
-export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-project-config") {
+export function parseYamlStrict(input, filePath = "<yaml>", errorCode = "invalid-project-config") {
   const parser = globalThis.Bun?.YAML?.parse;
   if (typeof parser !== "function") {
     throw new ParityRefusalError(
@@ -726,20 +765,43 @@ export function parseYamlStrict(text, filePath = "<yaml>", errorCode = "invalid-
       `cannot validate ${filePath}: Bun.YAML.parse is unavailable`,
     );
   }
-  if (typeof text !== "string") {
-    throw new ParityRefusalError(errorCode, `${filePath}: YAML content must be a string`);
+  const { empty, text } = decodeAndValidateProjectYaml(input, filePath, errorCode);
+  if (empty) return null;
+
+  const isFrontmatter = errorCode === "invalid-prompt-frontmatter";
+  if (!isFrontmatter) {
+    const nonCommentLines = text.split("\n").filter((line) => !/^ *(?:#.*)?$/.test(line));
+    if (
+      nonCommentLines.length === 1 &&
+      (nonCommentLines[0] === "---" || nonCommentLines[0] === "~" || nonCommentLines[0] === "null")
+    ) {
+      return null;
+    }
   }
-  assertSafeProjectYamlText(text, filePath);
-  const allEmptyOrComment = text.split("\n").every((line) => /^ *(?:#.*)?$/.test(line));
-  if (allEmptyOrComment) return null;
+
+  const strictParsed = parseStrictYamlDocument(text, {
+    filePath,
+    errorCode,
+    mode: isFrontmatter ? "frontmatter" : "project",
+  });
+
+  let bunParsed;
   try {
-    return parser(text);
+    bunParsed = parser(text);
   } catch (err) {
     throw new ParityRefusalError(
       errorCode,
       `${filePath}: failed to parse YAML: ${err?.message ?? String(err)}`,
     );
   }
+  const normalizedBun = bunParsed === undefined ? null : bunParsed;
+  if (!deepEqualYaml(strictParsed, normalizedBun)) {
+    throw new ParityRefusalError(
+      errorCode,
+      `${filePath}: YAML failed strict parser agreement check`,
+    );
+  }
+  return strictParsed;
 }
 
 export function splitPromptFrontmatter(content, filePath = "<prompt-file>") {
@@ -774,15 +836,15 @@ export function splitPromptFrontmatter(content, filePath = "<prompt-file>") {
   return null;
 }
 
-function stripFrontmatterLineComment(line, filePath) {
+function stripStrictYamlLineComment(line, ctx) {
   let quote = null;
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
     if (quote === '"') {
       if (ch === "\\") {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: double-quoted escape sequences are not allowed in prompt frontmatter`,
+          ctx.errorCode,
+          `${ctx.filePath}: double-quoted escape sequences are not allowed in ${ctx.label}`,
         );
       }
       if (ch === '"') quote = null;
@@ -796,8 +858,8 @@ function stripFrontmatterLineComment(line, filePath) {
   }
   if (quote !== null) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: unclosed or multiline quoted string in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: unclosed or multiline quoted string in ${ctx.label}`,
     );
   }
   return line;
@@ -812,83 +874,95 @@ function defineOwnField(obj, key, value) {
   });
 }
 
-function skipFrontmatterSpaces(str, pos) {
+function skipStrictYamlSpaces(str, pos) {
   let i = pos;
   while (i < str.length && str[i] === " ") i += 1;
   return i;
 }
 
-function parseFrontmatterDoubleQuoted(str, pos, filePath) {
+function parseStrictYamlDoubleQuoted(str, pos, ctx) {
   let i = pos + 1;
   while (i < str.length && str[i] !== '"') {
     if (str[i] === "\\") {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: double-quoted escape sequences are not allowed in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: double-quoted escape sequences are not allowed in ${ctx.label}`,
       );
     }
     i += 1;
   }
   if (i >= str.length) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: unclosed double-quoted string in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: unclosed double-quoted string in ${ctx.label}`,
     );
   }
   const inner = str.slice(pos + 1, i);
   if (!FRONTMATTER_DOUBLE_QUOTED_INNER_RE.test(inner)) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: disallowed character in double-quoted string in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: disallowed character in double-quoted string in ${ctx.label}`,
     );
   }
   return { value: inner, pos: i + 1 };
 }
 
-function parseFrontmatterSingleQuoted(str, pos, filePath) {
+function parseStrictYamlSingleQuoted(str, pos, ctx) {
   const i = str.indexOf("'", pos + 1);
   if (i === -1) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: unclosed single-quoted string in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: unclosed single-quoted string in ${ctx.label}`,
     );
   }
   const inner = str.slice(pos + 1, i);
   if (!FRONTMATTER_SINGLE_QUOTED_INNER_RE.test(inner)) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: disallowed character in single-quoted string in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: disallowed character in single-quoted string in ${ctx.label}`,
     );
   }
   return { value: inner, pos: i + 1 };
 }
 
-function validateFrontmatterPlainKey(rawKey, filePath) {
+function assertNoMergeKey(key, ctx) {
+  if (key === "<<") {
+    throw new ParityRefusalError(
+      ctx.errorCode,
+      `${ctx.filePath}: YAML merge key "<<" is not allowed in ${ctx.label}`,
+    );
+  }
+}
+
+function validateStrictYamlPlainKey(rawKey, ctx) {
+  assertNoMergeKey(rawKey, ctx);
   if (
     !FRONTMATTER_PLAIN_KEY_RE.test(rawKey) ||
     FRONTMATTER_RESERVED_KEYWORDS.has(rawKey.toLowerCase())
   ) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: disallowed frontmatter key "${rawKey}"`,
+      ctx.errorCode,
+      `${ctx.filePath}: disallowed key "${rawKey}" in ${ctx.label}`,
     );
   }
   return rawKey;
 }
 
-function parseFrontmatterPlainScalar(raw, filePath) {
+const PROJECT_YAML_INDICATOR_START_RE = /^[&*!|>%@`{}\[\],#?:'"]/;
+
+function parseStrictYamlPlainScalar(raw, ctx, { inFlow = false } = {}) {
   if (raw.length === 0) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: empty scalar in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: empty scalar in ${ctx.label}`,
     );
   }
   if (FRONTMATTER_INT_RE.test(raw)) {
     const num = Number(raw);
     if (!Number.isSafeInteger(num)) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: integer "${raw}" out of safe range in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: integer "${raw}" out of safe range in ${ctx.label}`,
       );
     }
     return num;
@@ -897,100 +971,125 @@ function parseFrontmatterPlainScalar(raw, filePath) {
   if (raw === "false") return false;
   if (raw === "null") return null;
   if (
-    !FRONTMATTER_PLAIN_STRING_RE.test(raw) ||
     FRONTMATTER_RESERVED_KEYWORDS.has(raw.toLowerCase()) ||
     FRONTMATTER_AMBIGUOUS_NUM_RE.test(raw)
   ) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: disallowed plain scalar "${raw}" in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: disallowed plain scalar "${raw}" in ${ctx.label}`,
+    );
+  }
+  if (ctx.mode === "frontmatter") {
+    if (!FRONTMATTER_PLAIN_STRING_RE.test(raw)) {
+      throw new ParityRefusalError(
+        ctx.errorCode,
+        `${ctx.filePath}: disallowed plain scalar "${raw}" in ${ctx.label}`,
+      );
+    }
+    return raw;
+  }
+  if (
+    PROJECT_YAML_INDICATOR_START_RE.test(raw) ||
+    raw === "-" ||
+    raw.startsWith("- ") ||
+    raw === "<<" ||
+    raw === "---" ||
+    raw === "..." ||
+    raw.includes(": ") ||
+    raw.endsWith(":") ||
+    raw.includes(" #") ||
+    (inFlow && /[,\[\]{}]/.test(raw))
+  ) {
+    throw new ParityRefusalError(
+      ctx.errorCode,
+      `${ctx.filePath}: disallowed plain scalar "${raw}" in ${ctx.label}`,
     );
   }
   return raw;
 }
 
-function parseFrontmatterFlowValue(str, startPos, depth, filePath) {
+function parseStrictYamlFlowValue(str, startPos, depth, ctx, { inFlow = false } = {}) {
   if (depth > FRONTMATTER_MAX_DEPTH) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+      ctx.errorCode,
+      `${ctx.filePath}: ${ctx.label} exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
     );
   }
-  const pos = skipFrontmatterSpaces(str, startPos);
+  const pos = skipStrictYamlSpaces(str, startPos);
   if (pos >= str.length) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: unexpected end of value in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: unexpected end of value in ${ctx.label}`,
     );
   }
   const ch = str[pos];
-  if (ch === "{") return parseFrontmatterFlowMapping(str, pos, depth, filePath);
-  if (ch === "[") return parseFrontmatterFlowSequence(str, pos, depth, filePath);
-  if (ch === '"') return parseFrontmatterDoubleQuoted(str, pos, filePath);
-  if (ch === "'") return parseFrontmatterSingleQuoted(str, pos, filePath);
+  if (ch === "{") return parseStrictYamlFlowMapping(str, pos, depth, ctx);
+  if (ch === "[") return parseStrictYamlFlowSequence(str, pos, depth, ctx);
+  if (ch === '"') return parseStrictYamlDoubleQuoted(str, pos, ctx);
+  if (ch === "'") return parseStrictYamlSingleQuoted(str, pos, ctx);
 
   let end = pos;
   while (end < str.length && str[end] !== "," && str[end] !== "]" && str[end] !== "}") {
     end += 1;
   }
   const raw = str.slice(pos, end).replace(/ +$/g, "");
-  return { value: parseFrontmatterPlainScalar(raw, filePath), pos: end };
+  return { value: parseStrictYamlPlainScalar(raw, ctx, { inFlow }), pos: end };
 }
 
-function parseFrontmatterFlowSequence(str, startPos, depth, filePath) {
+function parseStrictYamlFlowSequence(str, startPos, depth, ctx) {
   if (depth + 1 > FRONTMATTER_MAX_DEPTH) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+      ctx.errorCode,
+      `${ctx.filePath}: ${ctx.label} exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
     );
   }
-  let pos = skipFrontmatterSpaces(str, startPos + 1);
+  let pos = skipStrictYamlSpaces(str, startPos + 1);
   const result = [];
   if (pos < str.length && str[pos] === "]") {
     return { value: result, pos: pos + 1 };
   }
   while (pos < str.length) {
-    const item = parseFrontmatterFlowValue(str, pos, depth + 1, filePath);
+    const item = parseStrictYamlFlowValue(str, pos, depth + 1, ctx, { inFlow: true });
     result.push(item.value);
-    pos = skipFrontmatterSpaces(str, item.pos);
+    pos = skipStrictYamlSpaces(str, item.pos);
     if (pos >= str.length) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: unclosed flow sequence in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: unclosed flow sequence in ${ctx.label}`,
       );
     }
     if (str[pos] === "]") {
       return { value: result, pos: pos + 1 };
     }
     if (str[pos] === ",") {
-      pos = skipFrontmatterSpaces(str, pos + 1);
+      pos = skipStrictYamlSpaces(str, pos + 1);
       if (pos >= str.length || str[pos] === "]" || str[pos] === ",") {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: trailing comma or empty element in prompt frontmatter flow sequence`,
+          ctx.errorCode,
+          `${ctx.filePath}: trailing comma or empty element in ${ctx.label} flow sequence`,
         );
       }
       continue;
     }
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: unexpected token "${str[pos]}" in prompt frontmatter flow sequence`,
+      ctx.errorCode,
+      `${ctx.filePath}: unexpected token "${str[pos]}" in ${ctx.label} flow sequence`,
     );
   }
   throw new ParityRefusalError(
-    "invalid-prompt-frontmatter",
-    `${filePath}: unclosed flow sequence in prompt frontmatter`,
+    ctx.errorCode,
+    `${ctx.filePath}: unclosed flow sequence in ${ctx.label}`,
   );
 }
 
-function parseFrontmatterFlowMapping(str, startPos, depth, filePath) {
+function parseStrictYamlFlowMapping(str, startPos, depth, ctx) {
   if (depth + 1 > FRONTMATTER_MAX_DEPTH) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+      ctx.errorCode,
+      `${ctx.filePath}: ${ctx.label} exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
     );
   }
-  let pos = skipFrontmatterSpaces(str, startPos + 1);
+  let pos = skipStrictYamlSpaces(str, startPos + 1);
   const obj = {};
   const seenKeys = new Set();
   if (pos < str.length && str[pos] === "}") {
@@ -1000,13 +1099,15 @@ function parseFrontmatterFlowMapping(str, startPos, depth, filePath) {
     let key;
     let quoted = false;
     if (str[pos] === '"') {
-      const q = parseFrontmatterDoubleQuoted(str, pos, filePath);
+      const q = parseStrictYamlDoubleQuoted(str, pos, ctx);
       key = q.value;
+      assertNoMergeKey(key, ctx);
       pos = q.pos;
       quoted = true;
     } else if (str[pos] === "'") {
-      const q = parseFrontmatterSingleQuoted(str, pos, filePath);
+      const q = parseStrictYamlSingleQuoted(str, pos, ctx);
       key = q.value;
+      assertNoMergeKey(key, ctx);
       pos = q.pos;
       quoted = true;
     } else {
@@ -1020,92 +1121,119 @@ function parseFrontmatterFlowMapping(str, startPos, depth, filePath) {
       ) {
         end += 1;
       }
-      key = validateFrontmatterPlainKey(str.slice(pos, end), filePath);
+      key = validateStrictYamlPlainKey(str.slice(pos, end), ctx);
       pos = end;
     }
-    pos = skipFrontmatterSpaces(str, pos);
+    pos = skipStrictYamlSpaces(str, pos);
     if (pos >= str.length || str[pos] !== ":") {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: expected ":" after key "${key}" in prompt frontmatter flow mapping`,
+        ctx.errorCode,
+        `${ctx.filePath}: expected ":" after key "${key}" in ${ctx.label} flow mapping`,
       );
     }
     pos += 1;
     if (!quoted) {
       if (pos >= str.length || str[pos] !== " ") {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: unquoted key "${key}" requires space after ":" in prompt frontmatter flow mapping`,
+          ctx.errorCode,
+          `${ctx.filePath}: unquoted key "${key}" requires space after ":" in ${ctx.label} flow mapping`,
         );
       }
     }
     if (seenKeys.has(key)) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: duplicate key "${key}" in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: duplicate key "${key}" in ${ctx.label}`,
       );
     }
     seenKeys.add(key);
 
-    const val = parseFrontmatterFlowValue(str, pos, depth + 1, filePath);
+    const val = parseStrictYamlFlowValue(str, pos, depth + 1, ctx, { inFlow: true });
     defineOwnField(obj, key, val.value);
-    pos = skipFrontmatterSpaces(str, val.pos);
+    pos = skipStrictYamlSpaces(str, val.pos);
     if (pos >= str.length) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: unclosed flow mapping in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: unclosed flow mapping in ${ctx.label}`,
       );
     }
     if (str[pos] === "}") {
       return { value: obj, pos: pos + 1 };
     }
     if (str[pos] === ",") {
-      pos = skipFrontmatterSpaces(str, pos + 1);
+      pos = skipStrictYamlSpaces(str, pos + 1);
       if (pos >= str.length || str[pos] === "}" || str[pos] === ",") {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: trailing comma or empty entry in prompt frontmatter flow mapping`,
+          ctx.errorCode,
+          `${ctx.filePath}: trailing comma or empty entry in ${ctx.label} flow mapping`,
         );
       }
       continue;
     }
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: unexpected token "${str[pos]}" in prompt frontmatter flow mapping`,
+      ctx.errorCode,
+      `${ctx.filePath}: unexpected token "${str[pos]}" in ${ctx.label} flow mapping`,
     );
   }
   throw new ParityRefusalError(
-    "invalid-prompt-frontmatter",
-    `${filePath}: unclosed flow mapping in prompt frontmatter`,
+    ctx.errorCode,
+    `${ctx.filePath}: unclosed flow mapping in ${ctx.label}`,
   );
 }
 
-function parseFrontmatterBlockKeyLine(text, filePath) {
+function isBlockMappingStart(text) {
+  if (text.length === 0) return false;
+  if (text[0] === "{" || text[0] === "[" || text[0] === "-") return false;
+  if (text[0] === '"') {
+    let i = 1;
+    while (i < text.length && text[i] !== '"') {
+      if (text[i] === "\\") return false;
+      i += 1;
+    }
+    const colon = i + 1;
+    return i < text.length && colon < text.length && text[colon] === ":" && (colon + 1 === text.length || text[colon + 1] === " ");
+  }
+  if (text[0] === "'") {
+    const end = text.indexOf("'", 1);
+    if (end === -1) return false;
+    const colon = end + 1;
+    return colon < text.length && text[colon] === ":" && (colon + 1 === text.length || text[colon + 1] === " ");
+  }
+  const colonIdx = text.indexOf(":");
+  if (colonIdx <= 0) return false;
+  if (colonIdx + 1 !== text.length && text[colonIdx + 1] !== " ") return false;
+  const before = text.slice(0, colonIdx);
+  return !/[\s"'[\]{}]/.test(before);
+}
+
+function parseStrictYamlBlockKeyLine(text, ctx) {
   let key;
   let colonIdx;
   if (text[0] === '"') {
-    const q = parseFrontmatterDoubleQuoted(text, 0, filePath);
+    const q = parseStrictYamlDoubleQuoted(text, 0, ctx);
     key = q.value;
+    assertNoMergeKey(key, ctx);
     colonIdx = q.pos;
   } else if (text[0] === "'") {
-    const q = parseFrontmatterSingleQuoted(text, 0, filePath);
+    const q = parseStrictYamlSingleQuoted(text, 0, ctx);
     key = q.value;
+    assertNoMergeKey(key, ctx);
     colonIdx = q.pos;
   } else {
     colonIdx = text.indexOf(":");
     if (colonIdx <= 0) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: expected mapping key in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: expected mapping key in ${ctx.label}`,
       );
     }
-    key = validateFrontmatterPlainKey(text.slice(0, colonIdx), filePath);
+    key = validateStrictYamlPlainKey(text.slice(0, colonIdx), ctx);
   }
 
   if (colonIdx >= text.length || text[colonIdx] !== ":") {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: expected ":" immediately after key "${key}" in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: expected ":" immediately after key "${key}" in ${ctx.label}`,
     );
   }
   const afterColon = colonIdx + 1;
@@ -1114,18 +1242,18 @@ function parseFrontmatterBlockKeyLine(text, filePath) {
   }
   if (text[afterColon] !== " ") {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: key "${key}" requires space or newline after ":" in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: key "${key}" requires space or newline after ":" in ${ctx.label}`,
     );
   }
-  return { key, rest: text.slice(skipFrontmatterSpaces(text, afterColon + 1)) };
+  return { key, rest: text.slice(skipStrictYamlSpaces(text, afterColon + 1)) };
 }
 
-function parseFrontmatterBlockSequence(lines, startIdx, seqIndent, depth, filePath) {
+function parseStrictYamlBlockSequence(lines, startIdx, seqIndent, depth, ctx) {
   if (depth > FRONTMATTER_MAX_DEPTH) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+      ctx.errorCode,
+      `${ctx.filePath}: ${ctx.label} exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
     );
   }
   const arr = [];
@@ -1135,27 +1263,42 @@ function parseFrontmatterBlockSequence(lines, startIdx, seqIndent, depth, filePa
     if (line.indent < seqIndent) break;
     if (line.indent > seqIndent) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: unexpected indentation in prompt frontmatter sequence`,
+        ctx.errorCode,
+        `${ctx.filePath}: unexpected indentation in ${ctx.label} sequence`,
       );
     }
     if (line.text !== "-" && !line.text.startsWith("- ")) {
       break;
     }
-    const itemRest = line.text === "-" ? "" : line.text.slice(skipFrontmatterSpaces(line.text, 2));
+    const itemStartOffset = line.text === "-" ? line.text.length : skipStrictYamlSpaces(line.text, 2);
+    const itemRest = line.text.slice(itemStartOffset);
+    if (itemRest.length > 0 && ctx.mode === "project" && isBlockMappingStart(itemRest)) {
+      const itemCol = seqIndent + itemStartOffset;
+      const nested = parseStrictYamlBlockMapping(
+        lines,
+        idx,
+        itemCol,
+        depth + 1,
+        ctx,
+        { indent: itemCol, text: itemRest },
+      );
+      arr.push(nested.value);
+      idx = nested.nextIdx;
+      continue;
+    }
     idx += 1;
     if (itemRest.length > 0) {
-      const parsedVal = parseFrontmatterFlowValue(itemRest, 0, depth + 1, filePath);
-      if (skipFrontmatterSpaces(itemRest, parsedVal.pos) !== itemRest.length) {
+      const parsedVal = parseStrictYamlFlowValue(itemRest, 0, depth + 1, ctx);
+      if (skipStrictYamlSpaces(itemRest, parsedVal.pos) !== itemRest.length) {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: unexpected trailing tokens in prompt frontmatter sequence item`,
+          ctx.errorCode,
+          `${ctx.filePath}: unexpected trailing tokens in ${ctx.label} sequence item`,
         );
       }
       if (idx < lines.length && lines[idx].indent > seqIndent) {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: multiline sequence item is not allowed in prompt frontmatter`,
+          ctx.errorCode,
+          `${ctx.filePath}: multiline sequence item is not allowed in ${ctx.label}`,
         );
       }
       arr.push(parsedVal.value);
@@ -1163,8 +1306,8 @@ function parseFrontmatterBlockSequence(lines, startIdx, seqIndent, depth, filePa
       const childIndent = lines[idx].indent;
       const nested =
         lines[idx].text === "-" || lines[idx].text.startsWith("- ")
-          ? parseFrontmatterBlockSequence(lines, idx, childIndent, depth + 1, filePath)
-          : parseFrontmatterBlockMapping(lines, idx, childIndent, depth + 1, filePath);
+          ? parseStrictYamlBlockSequence(lines, idx, childIndent, depth + 1, ctx)
+          : parseStrictYamlBlockMapping(lines, idx, childIndent, depth + 1, ctx);
       arr.push(nested.value);
       idx = nested.nextIdx;
     } else {
@@ -1173,54 +1316,56 @@ function parseFrontmatterBlockSequence(lines, startIdx, seqIndent, depth, filePa
   }
   if (arr.length === 0) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: empty block sequence in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: empty block sequence in ${ctx.label}`,
     );
   }
   return { value: arr, nextIdx: idx };
 }
 
-function parseFrontmatterBlockMapping(lines, startIdx, baseIndent, depth, filePath) {
+function parseStrictYamlBlockMapping(lines, startIdx, baseIndent, depth, ctx, firstLineOverride = null) {
   if (depth > FRONTMATTER_MAX_DEPTH) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: prompt frontmatter exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
+      ctx.errorCode,
+      `${ctx.filePath}: ${ctx.label} exceeds max nesting depth (${FRONTMATTER_MAX_DEPTH})`,
     );
   }
   const obj = {};
   const seenKeys = new Set();
   let idx = startIdx;
+  let pendingFirst = firstLineOverride;
   while (idx < lines.length) {
-    const line = lines[idx];
+    const line = pendingFirst ?? lines[idx];
+    pendingFirst = null;
     if (line.indent < baseIndent) break;
     if (line.indent > baseIndent) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: unexpected indentation in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: unexpected indentation in ${ctx.label}`,
       );
     }
-    const { key, rest } = parseFrontmatterBlockKeyLine(line.text, filePath);
+    const { key, rest } = parseStrictYamlBlockKeyLine(line.text, ctx);
     if (seenKeys.has(key)) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: duplicate key "${key}" in prompt frontmatter`,
+        ctx.errorCode,
+        `${ctx.filePath}: duplicate key "${key}" in ${ctx.label}`,
       );
     }
     seenKeys.add(key);
     idx += 1;
 
     if (rest.length > 0) {
-      const parsedVal = parseFrontmatterFlowValue(rest, 0, depth + 1, filePath);
-      if (skipFrontmatterSpaces(rest, parsedVal.pos) !== rest.length) {
+      const parsedVal = parseStrictYamlFlowValue(rest, 0, depth + 1, ctx);
+      if (skipStrictYamlSpaces(rest, parsedVal.pos) !== rest.length) {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: unexpected trailing tokens in prompt frontmatter value`,
+          ctx.errorCode,
+          `${ctx.filePath}: unexpected trailing tokens in ${ctx.label} value`,
         );
       }
       if (idx < lines.length && lines[idx].indent > baseIndent) {
         throw new ParityRefusalError(
-          "invalid-prompt-frontmatter",
-          `${filePath}: multiline plain scalar is not allowed in prompt frontmatter`,
+          ctx.errorCode,
+          `${ctx.filePath}: multiline plain scalar is not allowed in ${ctx.label}`,
         );
       }
       defineOwnField(obj, key, parsedVal.value);
@@ -1228,8 +1373,8 @@ function parseFrontmatterBlockMapping(lines, startIdx, baseIndent, depth, filePa
       const childIndent = lines[idx].indent;
       const nested =
         lines[idx].text === "-" || lines[idx].text.startsWith("- ")
-          ? parseFrontmatterBlockSequence(lines, idx, childIndent, depth + 1, filePath)
-          : parseFrontmatterBlockMapping(lines, idx, childIndent, depth + 1, filePath);
+          ? parseStrictYamlBlockSequence(lines, idx, childIndent, depth + 1, ctx)
+          : parseStrictYamlBlockMapping(lines, idx, childIndent, depth + 1, ctx);
       defineOwnField(obj, key, nested.value);
       idx = nested.nextIdx;
     } else if (
@@ -1237,7 +1382,7 @@ function parseFrontmatterBlockMapping(lines, startIdx, baseIndent, depth, filePa
       lines[idx].indent === baseIndent &&
       (lines[idx].text === "-" || lines[idx].text.startsWith("- "))
     ) {
-      const nested = parseFrontmatterBlockSequence(lines, idx, baseIndent, depth + 1, filePath);
+      const nested = parseStrictYamlBlockSequence(lines, idx, baseIndent, depth + 1, ctx);
       defineOwnField(obj, key, nested.value);
       idx = nested.nextIdx;
     } else {
@@ -1246,39 +1391,38 @@ function parseFrontmatterBlockMapping(lines, startIdx, baseIndent, depth, filePa
   }
   if (seenKeys.size === 0) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: expected block mapping in prompt frontmatter`,
+      ctx.errorCode,
+      `${ctx.filePath}: expected block mapping in ${ctx.label}`,
     );
   }
   return { value: obj, nextIdx: idx };
 }
 
-export function parsePromptFrontmatterStrict(yamlText, filePath = "<prompt-file>") {
+function parseStrictYamlDocument(yamlText, { filePath, errorCode, mode }) {
+  const label = mode === "frontmatter" ? "prompt frontmatter" : "project config YAML";
+  const ctx = { filePath, errorCode, mode, label };
   if (typeof yamlText !== "string") {
-    throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: prompt frontmatter must be a string`,
-    );
+    throw new ParityRefusalError(errorCode, `${filePath}: ${label} must be a string`);
   }
   for (let i = 0; i < yamlText.length; i += 1) {
     const code = yamlText.charCodeAt(i);
     if (code === 0x09) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: tab characters are not allowed in prompt frontmatter`,
+        errorCode,
+        `${filePath}: tab characters are not allowed in ${label}`,
       );
     }
     if (code !== 0x0a && (code < 0x20 || code > 0x7e)) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: frontmatter contains disallowed character U+${code.toString(16).toUpperCase().padStart(4, "0")}`,
+        errorCode,
+        `${filePath}: ${label} contains disallowed character U+${code.toString(16).toUpperCase().padStart(4, "0")}`,
       );
     }
   }
 
   const lines = [];
   for (const rawLine of yamlText.split("\n")) {
-    const stripped = stripFrontmatterLineComment(rawLine, filePath);
+    const stripped = stripStrictYamlLineComment(rawLine, ctx);
     const trimmedRight = stripped.replace(/ +$/g, "");
     if (trimmedRight.length === 0) continue;
     let indent = 0;
@@ -1294,8 +1438,8 @@ export function parsePromptFrontmatterStrict(yamlText, filePath = "<prompt-file>
       text.startsWith("... ")
     ) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: YAML directives and embedded document markers are not allowed in prompt frontmatter`,
+        errorCode,
+        `${filePath}: YAML directives and embedded document markers are not allowed in ${label}`,
       );
     }
     lines.push({ indent, text });
@@ -1304,30 +1448,38 @@ export function parsePromptFrontmatterStrict(yamlText, filePath = "<prompt-file>
   if (lines.length === 0) return {};
   if (lines[0].indent !== 0) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: top-level prompt frontmatter must start at column 0`,
+      errorCode,
+      `${filePath}: top-level ${label} must start at column 0`,
     );
   }
   if (lines[0].text.startsWith("{")) {
     const joined = lines.map((l) => l.text).join(" ");
-    const parsed = parseFrontmatterFlowMapping(joined, 0, 0, filePath);
-    if (skipFrontmatterSpaces(joined, parsed.pos) !== joined.length) {
+    const parsed = parseStrictYamlFlowMapping(joined, 0, 0, ctx);
+    if (skipStrictYamlSpaces(joined, parsed.pos) !== joined.length) {
       throw new ParityRefusalError(
-        "invalid-prompt-frontmatter",
-        `${filePath}: unexpected trailing tokens after prompt frontmatter flow mapping`,
+        errorCode,
+        `${filePath}: unexpected trailing tokens after ${label} flow mapping`,
       );
     }
     return parsed.value;
   }
 
-  const parsed = parseFrontmatterBlockMapping(lines, 0, 0, 0, filePath);
+  const parsed = parseStrictYamlBlockMapping(lines, 0, 0, 0, ctx);
   if (parsed.nextIdx !== lines.length) {
     throw new ParityRefusalError(
-      "invalid-prompt-frontmatter",
-      `${filePath}: unexpected trailing content in prompt frontmatter`,
+      errorCode,
+      `${filePath}: unexpected trailing content in ${label}`,
     );
   }
   return parsed.value;
+}
+
+export function parsePromptFrontmatterStrict(yamlText, filePath = "<prompt-file>") {
+  return parseStrictYamlDocument(yamlText, {
+    filePath,
+    errorCode: "invalid-prompt-frontmatter",
+    mode: "frontmatter",
+  });
 }
 
 function deepEqualYaml(a, b) {
@@ -1526,7 +1678,10 @@ function validateMarkerRelPath(relPath) {
   return null;
 }
 
-export function validateTestProgramArgs(args, { forShellString = false } = {}) {
+export function validateTestProgramArgs(
+  args,
+  { forShellString = false, agentModeOnly = false, allowNoDaemon = false } = {},
+) {
   if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
     return { ok: false, reason: "test program arguments must be strings" };
   }
@@ -1540,6 +1695,9 @@ export function validateTestProgramArgs(args, { forShellString = false } = {}) {
 
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
+    if (tok === "--no-daemon" && allowNoDaemon) {
+      continue;
+    }
     const shellErr = checkShellSafe(tok);
     if (shellErr) return { ok: false, reason: shellErr };
 
@@ -1564,7 +1722,14 @@ export function validateTestProgramArgs(args, { forShellString = false } = {}) {
 
     switch (flag) {
       case "--mode":
-        if (!STUB_MODES.has(val)) {
+        if (agentModeOnly) {
+          if (val !== "agent") {
+            return {
+              ok: false,
+              reason: `pane test program mode "${val}" is refused (only hardened "agent" mode is allowed)`,
+            };
+          }
+        } else if (!STUB_MODES.has(val)) {
           return { ok: false, reason: `unsupported test program mode "${val}"` };
         }
         break;
@@ -1575,18 +1740,49 @@ export function validateTestProgramArgs(args, { forShellString = false } = {}) {
         break;
       case "--print":
       case "--text":
+        if (agentModeOnly) {
+          return {
+            ok: false,
+            reason: `test program flag "${flag}" is refused in hardened agent pane mode`,
+          };
+        }
+        if (val.length > FREE_TEXT_MAX_LENGTH) {
+          return {
+            ok: false,
+            code: "text-too-long",
+            reason: `test program flag "${flag}" exceeds max length (${val.length} > ${FREE_TEXT_MAX_LENGTH} bytes)`,
+          };
+        }
         break;
       case "--exit":
+        if (agentModeOnly) {
+          return {
+            ok: false,
+            reason: 'test program flag "--exit" is refused in hardened agent pane mode',
+          };
+        }
         if (!/^-?\d+$/.test(val)) {
           return { ok: false, reason: `invalid integer for --exit: "${val}"` };
         }
         break;
       case "--marker": {
+        if (agentModeOnly) {
+          return {
+            ok: false,
+            reason: 'test program flag "--marker" is refused in hardened agent pane mode',
+          };
+        }
         const markerErr = validateMarkerRelPath(val);
         if (markerErr) return { ok: false, reason: markerErr };
         break;
       }
       case "--name":
+        if (agentModeOnly) {
+          return {
+            ok: false,
+            reason: 'test program flag "--name" is refused in hardened agent pane mode',
+          };
+        }
         if (!isSafeName(val)) {
           return { ok: false, reason: `invalid --name "${val}"` };
         }
@@ -2170,11 +2366,11 @@ function validateRunCommandAfterSep(afterSep, { nodePath, stubPath } = {}) {
     };
   }
 
-  const argCheck = validateTestProgramArgs(stubArgs, { forShellString: false });
+  const argCheck = validateTestProgramArgs(stubArgs, { forShellString: true });
   if (!argCheck.ok) {
     return {
       kind: "refuse",
-      code: "disallowed-run-command",
+      code: argCheck.code ?? "disallowed-run-command",
       reason: `run test program args refused: ${argCheck.reason}`,
     };
   }
@@ -2217,6 +2413,13 @@ export function classifyInvocation(argv, opts = {}) {
 
   if (cmd === "config") {
     const sub = rest[0];
+    if (sub === "--help" || sub === "-h") {
+      return {
+        kind: "refuse",
+        code: HELP_REFUSED.code,
+        reason: HELP_REFUSED.reason,
+      };
+    }
     if (!sub || sub.startsWith("-")) {
       return {
         kind: "refuse",
@@ -2539,11 +2742,24 @@ export function validateCase(parityCase, opts = {}) {
     }
   };
 
+  const checkStaticOptionPaths = (pathOptions) => {
+    for (const opt of pathOptions ?? []) {
+      const val = opt?.value;
+      if (typeof val !== "string" || !isRelativeSafePath(val)) {
+        throw new ParityRefusalError(
+          "unsafe-option-path",
+          `option "${opt?.flag ?? "path"}" path "${val ?? ""}" must be a relative path inside the repository without ".." segments`,
+        );
+      }
+    }
+  };
+
   for (const step of parityCase.setup) {
     const stepClass = validateSetupStep(step, opts);
     if (stepClass.kind === "write") {
       writtenFiles.set(posix.normalize(step[1].replace(/\\/g, "/")), step[2]);
     } else if (step[0] === "{tool}") {
+      checkStaticOptionPaths(stepClass.pathOptions);
       checkWrittenPromptFiles(stepClass.promptFiles);
       checkWrittenSendFiles(stepClass.sendFiles);
     }
@@ -2560,6 +2776,7 @@ export function validateCase(parityCase, opts = {}) {
       `case "${parityCase.name}" refused: ${argvClass.reason}`,
     );
   }
+  checkStaticOptionPaths(argvClass.pathOptions);
   checkWrittenPromptFiles(argvClass.promptFiles);
   checkWrittenSendFiles(argvClass.sendFiles);
   if (argvClass.kind === "lane-only") {
@@ -2618,7 +2835,10 @@ function shellQuoteIfNeeded(value) {
   return value;
 }
 
-function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label }) {
+function validateStubCommandString(
+  rawCmd,
+  { nodePath, stubPath, filePath, label, requireExec = false, agentModeOnly = false },
+) {
   if (typeof rawCmd !== "string" || rawCmd.length === 0 || hasEdgeSpace(rawCmd)) {
     throw new ParityRefusalError(
       "disallowed-project-command",
@@ -2627,7 +2847,14 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
   }
   assertPrintableAscii(rawCmd, `${filePath}: ${label}`, { allowNewline: false });
   const prefixes = [];
-  if (nodePath && stubPath) {
+  if (requireExec) {
+    if (nodePath && stubPath) {
+      prefixes.push(`exec ${nodePath} ${stubPath}`);
+      prefixes.push(`exec ${shellQuoteIfNeeded(nodePath)} ${shellQuoteIfNeeded(stubPath)}`);
+    } else {
+      prefixes.push("exec {stub}");
+    }
+  } else if (nodePath && stubPath) {
     prefixes.push(`${nodePath} ${stubPath}`);
     prefixes.push(`${shellQuoteIfNeeded(nodePath)} ${shellQuoteIfNeeded(stubPath)}`);
     prefixes.push(stubPath);
@@ -2656,7 +2883,7 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
   if (matchedRest === null) {
     throw new ParityRefusalError(
       "disallowed-project-command",
-      `${filePath}: ${label} command "${rawCmd}" must invoke only the parity test program`,
+      `${filePath}: ${label} command "${rawCmd}" must ${requireExec ? "exec " : ""}invoke only the parity test program`,
     );
   }
 
@@ -2676,10 +2903,10 @@ function validateStubCommandString(rawCmd, { nodePath, stubPath, filePath, label
       `${filePath}: ${label} command contains repeated spaces`,
     );
   }
-  const check = validateTestProgramArgs(args, { forShellString: true });
+  const check = validateTestProgramArgs(args, { forShellString: true, agentModeOnly });
   if (!check.ok) {
     throw new ParityRefusalError(
-      "disallowed-project-command",
+      check.code ?? "disallowed-project-command",
       `${filePath}: ${label} command refused: ${check.reason}`,
     );
   }
@@ -2728,7 +2955,14 @@ function validatePaneObject(pane, { allowedSet, nodePath, stubPath, filePath, la
     return;
   }
 
-  validateStubCommandString(pane.command, { nodePath, stubPath, filePath, label });
+  validateStubCommandString(pane.command, {
+    nodePath,
+    stubPath,
+    filePath,
+    label,
+    requireExec: true,
+    agentModeOnly: true,
+  });
 }
 
 function validatePanesArray(panes, ctx) {
@@ -3159,7 +3393,7 @@ export function validateAgentConfigs(agents, { stubPath, nodePath }) {
     ) {
       throw new ParityRefusalError(
         "non-stub-agent",
-        `agent "${name}" must exec the parity stub via exec env ${dirEnvKey}=<relDir> ${nodePath} ${stubPath}`,
+        `agent "${name}" must exec the parity stub via exec env ${dirEnvKey}=<relDir> ${nodePath} ${stubPath} ... --`,
       );
     }
     const prefix = `${dirEnvKey}=`;
@@ -3174,6 +3408,24 @@ export function validateAgentConfigs(agents, { stubPath, nodePath }) {
       throw new ParityRefusalError(
         "unsafe-agent-dir",
         `agent "${name}" must set ${dirEnvKey} to a relative path inside the worktree`,
+      );
+    }
+    if (entry.args.length < 5 || entry.args[entry.args.length - 1] !== "--") {
+      throw new ParityRefusalError(
+        "non-stub-agent",
+        `agent "${name}" args must end with "--" end-of-options barrier`,
+      );
+    }
+    const stubArgs = entry.args.slice(4, -1);
+    const argCheck = validateTestProgramArgs(stubArgs, {
+      forShellString: true,
+      agentModeOnly: true,
+      allowNoDaemon: true,
+    });
+    if (!argCheck.ok) {
+      throw new ParityRefusalError(
+        "non-stub-agent",
+        `agent "${name}" has disallowed stub args: ${argCheck.reason}`,
       );
     }
   }

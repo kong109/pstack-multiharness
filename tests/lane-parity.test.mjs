@@ -519,7 +519,7 @@ describe("policy classification and case validation", () => {
         placement: "local",
         auto_update_check: false,
         files: { copy: ["README.md"], symlink: ["config/app.json"] },
-        panes: [{ command: "<agent>", focus: true }, { command: `${stubCmd} --marker m.txt --text ok` }],
+        panes: [{ command: "<agent>", focus: true }, { command: `exec ${stubCmd} --agent stub` }],
         layouts: { safe: { panes: [{ command: "<agent:codex>" }] } },
         post_create: ["<global>", `${stubCmd} --marker hooks/created.txt`],
         pre_remove: ["<global>"],
@@ -530,7 +530,7 @@ describe("policy classification and case validation", () => {
 
     writeFileSync(
       join(repoDir, ".workrex.yaml"),
-      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "${stubCmd} --marker m.txt"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
+      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "exec ${stubCmd} --agent stub"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
       "utf8",
     );
     expect(() =>
@@ -560,7 +560,7 @@ describe("policy classification and case validation", () => {
     rmSync(join(repoDir, "wt-escape-link"));
     writeFileSync(
       join(repoDir, ".workrex.yaml"),
-      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "${stubCmd} --marker m.txt"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
+      `agent: claude\npanes:\n  - command: "<agent>"\nlayouts:\n  safe:\n    panes:\n      - command: "exec ${stubCmd} --agent stub"\npost_create:\n  - "<global>"\n  - "${stubCmd} --marker hook.txt"\n`,
       "utf8",
     );
 
@@ -693,7 +693,7 @@ describe("policy classification and case validation", () => {
             claude: {
               type: "claude",
               command: "exec",
-              args: ["env", "CLAUDE_CONFIG_DIR=/home/tester/.claude", nodePath, stubPath],
+              args: ["env", "CLAUDE_CONFIG_DIR=/home/tester/.claude", nodePath, stubPath, "--"],
               env: {},
             },
           },
@@ -709,7 +709,7 @@ describe("policy classification and case validation", () => {
             claude: {
               type: "claude",
               command: "exec",
-              args: ["env", "CLAUDE_CONFIG_DIR=../escape", nodePath, stubPath],
+              args: ["env", "CLAUDE_CONFIG_DIR=../escape", nodePath, stubPath, "--"],
               env: {},
             },
           },
@@ -724,7 +724,7 @@ describe("policy classification and case validation", () => {
           claude: {
             type: "claude",
             command: "exec",
-            args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", nodePath, stubPath],
+            args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", nodePath, stubPath, "--"],
             env: {},
           },
         },
@@ -4055,10 +4055,94 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
       return flags;
     };
 
-    // 1. Parse top-level commands from workrex.txt
+    const parseCommandsSection = (text) => {
+      const cmds = [];
+      const idx = text.indexOf("\nCommands:\n");
+      if (idx === -1) return cmds;
+      const tail = text.slice(idx + "\nCommands:\n".length);
+      for (const line of tail.split("\n")) {
+        if (/^\S/.test(line)) break;
+        const m = line.match(/^  ([a-z][a-z0-9-]*)(?:\s{2,}.*?(?:\[([a-z0-9-]+)\])?)?$/);
+        if (!m) continue;
+        cmds.push(m[1]);
+        if (m[2]) cmds.push(m[2]);
+      }
+      return cmds;
+    };
+
+    const parseUsagePositionals = (text, cmdKey) => {
+      const usageLine = text.split("\n").find((l) => l.startsWith("Usage:"));
+      expect(usageLine).toBeDefined();
+      const afterPrefix = usageLine.replace(/^Usage:\s+\S+\s+/, "");
+      const cmdParts = cmdKey.split(" ");
+      let tokens = afterPrefix.trim().split(/\s+/);
+      for (const part of cmdParts) {
+        if (tokens[0] === part) tokens.shift();
+      }
+      const positionals = [];
+      let afterSep = null;
+      let sawSep = false;
+      for (const tok of tokens) {
+        if (tok === "--") {
+          sawSep = true;
+          continue;
+        }
+        if (tok === "[OPTIONS]" || tok === "<COMMAND>" || tok === "[COMMAND]") continue;
+        const m = tok.match(/^([<\[])([A-Z0-9_]+)([>\]])(\.\.\.)?$/);
+        if (!m) continue;
+        const entry = {
+          name: m[2],
+          required: m[1] === "<",
+          variadic: Boolean(m[4]),
+          afterSep: sawSep,
+        };
+        if (sawSep) {
+          afterSep = entry;
+        } else {
+          positionals.push(entry);
+        }
+      }
+      return { positionals, afterSep };
+    };
+
+    const parseArgumentsSection = (text) => {
+      const args = [];
+      const idx = text.indexOf("\nArguments:\n");
+      if (idx === -1) return args;
+      const tail = text.slice(idx + "\nArguments:\n".length);
+      for (const line of tail.split("\n")) {
+        if (/^\S/.test(line)) break;
+        const m = line.match(/^  ([<\[])([A-Z0-9_]+)([>\]])(\.\.\.)?(?:\s|$)/);
+        if (!m) continue;
+        args.push({
+          name: m[2],
+          required: m[1] === "<",
+          variadic: Boolean(m[4]),
+        });
+      }
+      return args;
+    };
+
+    const validValueForClass = (valueClass) => {
+      switch (valueClass) {
+        case "completion-shell":
+          return "zsh";
+        case "remote-name":
+          return "local";
+        case "send-text":
+          return "hello";
+        default:
+          return "lp-x-0";
+      }
+    };
+
+    // 1. Parse top-level commands from workrex.txt (grouped sections before Options:)
     const rootHelp = readFileSync(join(helpDir, "workrex.txt"), "utf8");
+    const rootBeforeOpts = rootHelp.includes("\nOptions:\n")
+      ? rootHelp.slice(0, rootHelp.indexOf("\nOptions:\n"))
+      : rootHelp;
     const topCommands = [];
-    for (const line of rootHelp.split("\n")) {
+    for (const line of rootBeforeOpts.split("\n")) {
       const m = line.match(/^  ([a-z][a-z0-9-]*)\s{2,}.*?(\[([a-z0-9-]+)\])?$/);
       if (!m) continue;
       topCommands.push(m[1]);
@@ -4075,6 +4159,53 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
         expect(classifyInvocation([cmd])).toMatchObject({
           kind: "refuse",
           code: REFUSED_COMMANDS[cmd].code,
+        });
+      }
+    }
+
+    // Parse Commands: from config.txt and remote.txt and verify every subcommand + help flags
+    const configHelp = readFileSync(join(helpDir, "config.txt"), "utf8");
+    const configSubcommands = parseCommandsSection(configHelp);
+    expect(configSubcommands).toEqual(["edit", "path", "reference", "help"]);
+    for (const sub of configSubcommands) {
+      const key = `config ${sub}`;
+      const inAccepted = Object.hasOwn(COMMAND_SCHEMAS, key);
+      const inRefused = Object.hasOwn(REFUSED_COMMANDS, key);
+      expect(inAccepted || inRefused).toBe(true);
+      if (inRefused) {
+        expect(classifyInvocation(["config", sub])).toMatchObject({
+          kind: "refuse",
+          code: REFUSED_COMMANDS[key].code,
+        });
+      }
+    }
+    const configFlags = parseHelpFlags(configHelp);
+    expect(configFlags.some((f) => f.long === "--help" && f.short === "h")).toBe(true);
+    for (const flag of configFlags) {
+      expect(classifyInvocation(["config", flag.long])).toMatchObject({
+        kind: "refuse",
+        code: "disallowed-option",
+      });
+      if (flag.short) {
+        expect(classifyInvocation(["config", `-${flag.short}`])).toMatchObject({
+          kind: "refuse",
+          code: "disallowed-option",
+        });
+      }
+    }
+
+    const remoteHelp = readFileSync(join(helpDir, "remote.txt"), "utf8");
+    const remoteSubcommands = parseCommandsSection(remoteHelp);
+    expect(remoteSubcommands).toEqual(["list", "logs", "setup", "doctor", "login", "pull", "gc", "help"]);
+    for (const sub of remoteSubcommands) {
+      const key = `remote ${sub}`;
+      const inAccepted = Object.hasOwn(COMMAND_SCHEMAS, key);
+      const inRefused = Object.hasOwn(REFUSED_COMMANDS, key);
+      expect(inAccepted || inRefused).toBe(true);
+      if (inRefused) {
+        expect(classifyInvocation(["remote", sub])).toMatchObject({
+          kind: "refuse",
+          code: REFUSED_COMMANDS[key].code,
         });
       }
     }
@@ -4136,11 +4267,21 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
     };
 
     const validArgvPrefix = (cmdKey) => cmdKey.split(" ");
+    let checkedCapturedPositionals = 0;
 
     for (const file of files) {
       const cmdKey = fileToCommandKey(file);
-      if (!cmdKey || cmdKey === "config") continue;
+      if (!cmdKey) continue;
       const text = readFileSync(join(helpDir, file), "utf8");
+
+      if (cmdKey === "config") {
+        // Already checked Commands: and Options: on config.txt above; verify bare `config` refuses
+        expect(classifyInvocation(["config"])).toMatchObject({
+          kind: "refuse",
+          code: "disallowed-subcommand",
+        });
+        continue;
+      }
 
       if (Object.hasOwn(REFUSED_COMMANDS, cmdKey)) {
         const res = classifyInvocation(validArgvPrefix(cmdKey));
@@ -4161,6 +4302,36 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
       }
       if (schema.afterSep) {
         expect(Object.hasOwn(VALUE_CLASSES, schema.afterSep.valueClass)).toBe(true);
+      }
+
+      // Verify Usage: and Arguments: positionals from disk map to declared schema entries
+      const { positionals: usagePos, afterSep: usageAfterSep } = parseUsagePositionals(text, cmdKey);
+      const argSectionPos = parseArgumentsSection(text);
+      const expectedArgNames = [
+        ...usagePos.map((p) => p.name),
+        ...(usageAfterSep ? [usageAfterSep.name] : []),
+      ];
+      if (argSectionPos.length > 0) {
+        expect(argSectionPos.map((a) => a.name)).toEqual(expectedArgNames);
+      }
+      for (let pIdx = 0; pIdx < usagePos.length; pIdx += 1) {
+        checkedCapturedPositionals += 1;
+        const capPos = usagePos[pIdx];
+        const matchingSpecs = schema.positionals.filter(
+          (s) => s.name === capPos.name || s.helpToken === capPos.name,
+        );
+        expect(matchingSpecs.length).toBeGreaterThanOrEqual(1);
+        for (const spec of matchingSpecs) {
+          expect(Object.hasOwn(VALUE_CLASSES, spec.valueClass)).toBe(true);
+        }
+      }
+      if (usageAfterSep) {
+        checkedCapturedPositionals += 1;
+        expect(schema.afterSep).toBeDefined();
+        expect(schema.afterSep.name).toBe(usageAfterSep.name);
+        expect(Object.hasOwn(VALUE_CLASSES, schema.afterSep.valueClass)).toBe(true);
+      } else {
+        expect(schema.afterSep).toBeUndefined();
       }
 
       // Check every flag captured in this help file
@@ -4236,19 +4407,67 @@ describe("R3 rules 1-3 + B5/B6: unified character rule, closed value classes, he
         }
       }
 
-      // Check positional overflow refusal on non-variadic commands (skip gated config edit & run which needs --)
-      const isVariadic = schema.positionals.some((p) => p.variadic);
-      if (!isVariadic && !schema.gate && !schema.afterSep && cmdKey !== "remote") {
-        const overflowArgs = Array.from(
-          { length: schema.positionals.length + 1 },
-          (_, idx) => (cmdKey === "completions" && idx === 0 ? "zsh" : `lp-x-${idx}`),
-        );
-        expect(classifyInvocation([...validArgvPrefix(cmdKey), ...overflowArgs])).toMatchObject({
+      // Exercise positional refusal (Rule 1 bad char + class-invalid value) for EVERY positional slot
+      const basePrefix = validArgvPrefix(cmdKey);
+      const afterSepTail = schema.afterSep ? ["--", "{stub}"] : [];
+      for (let pIdx = 0; pIdx < schema.positionals.length; pIdx += 1) {
+        const posSpec = schema.positionals[pIdx];
+        const preceding = schema.positionals
+          .slice(0, pIdx)
+          .map((prev) => validValueForClass(prev.valueClass));
+        expect(
+          classifyInvocation([...basePrefix, ...preceding, "ok\uFEFF", ...afterSepTail], cmdClassifyOpts),
+        ).toMatchObject({
           kind: "refuse",
-          code: "unexpected-positional",
+          code: "disallowed-character",
+        });
+        expect(
+          classifyInvocation(
+            [...basePrefix, ...preceding, badValueForClass(posSpec.valueClass), ...afterSepTail],
+            cmdClassifyOpts,
+          ).kind,
+        ).toBe("refuse");
+      }
+      if (schema.afterSep) {
+        expect(
+          classifyInvocation([...basePrefix, "lp-x-0", "--", "ok\uFEFF"], cmdClassifyOpts),
+        ).toMatchObject({
+          kind: "refuse",
+          code: "disallowed-character",
+        });
+        expect(
+          classifyInvocation([...basePrefix, "lp-x-0", "--", "bash", "-c", "id"], cmdClassifyOpts),
+        ).toMatchObject({
+          kind: "refuse",
+          code: "disallowed-run-command",
         });
       }
+
+      // Check positional overflow refusal on EVERY non-variadic command (including gated config edit & run)
+      const isVariadic = schema.positionals.some((p) => p.variadic);
+      if (!isVariadic) {
+        if (cmdKey === "remote") {
+          expect(classifyInvocation(["remote", "not-a-subcommand"])).toMatchObject({
+            kind: "refuse",
+            code: "disallowed-remote-subcommand",
+          });
+        } else {
+          const overflowArgs = Array.from({ length: schema.positionals.length + 1 }, (_, idx) => {
+            const spec = schema.positionals[idx];
+            return spec ? validValueForClass(spec.valueClass) : `lp-x-extra-${idx}`;
+          });
+          expect(
+            classifyInvocation([...basePrefix, ...overflowArgs, ...afterSepTail], cmdClassifyOpts),
+          ).toMatchObject({
+            kind: "refuse",
+            code: "unexpected-positional",
+          });
+        }
+      }
     }
+
+    // Verify all 23 positional tokens across carried help captures were parsed and validated
+    expect(checkedCapturedPositionals).toBe(23);
 
     // Verify --remote (optional space-separated OR =) vs --fork (= only)
     expect(classifyInvocation(["add", "--remote", "lp-x-a"]).kind).toBe("both");
@@ -4419,5 +4638,486 @@ finally:
     expect(resB.status).toBe(0);
     expect(existsSync(markerB)).toBe(false);
     expect(resB.stdout).toContain("exec-alive");
+  });
+
+  test("R3-1 (real PTY): unknown state lines ('state bogus', 'state your plan') never crash stub-agent", () => {
+    const dir = makeTempDir("lp-r3-1-pty-");
+    const pyScript = `
+import json, os, pty, select, signal, subprocess, sys, time
+
+node_path, stub_path = sys.argv[1:3]
+master_fd, slave_fd = pty.openpty()
+
+def drain_until(needle, timeout_s=3.0):
+    buf = b""
+    end = time.time() + timeout_s
+    while time.time() < end:
+        r, _, _ = select.select([master_fd], [], [], max(0.02, min(0.1, end - time.time())))
+        if not r:
+            continue
+        try:
+            data = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        buf += data
+        if needle and needle in buf:
+            break
+    return buf
+
+proc = subprocess.Popen(
+    [node_path, stub_path, "--agent", "claude", "--"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    close_fds=True,
+    start_new_session=True,
+)
+os.close(slave_fd)
+
+try:
+    out = drain_until(b"stub-agent ready", 5.0)
+    assert b"stub-agent ready" in out, f"stub did not start: {out!r}"
+
+    for line, expected in [
+        (b"state bogus\\r", b"recv: state bogus"),
+        (b"state your plan\\r", b"recv: state your plan"),
+        (b"state done ok\\r", b"state=done:app=claude"),
+        (b"echo still-alive\\r", b"still-alive"),
+    ]:
+        try:
+            os.write(master_fd, line)
+        except OSError:
+            break
+        out += drain_until(expected, 1.5)
+        if proc.poll() is not None:
+            break
+
+    exit_code = proc.poll()
+    sys.stdout.write(json.dumps({"exit_code": exit_code, "out": out.decode("utf-8", errors="replace")}))
+finally:
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait(timeout=5)
+`;
+    const res = spawnSync("python3", ["-c", pyScript, process.execPath, STUB_PATH], {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.exit_code).toBeNull();
+    expect(parsed.out).toContain("recv: state bogus");
+    expect(parsed.out).toContain("recv: state your plan");
+    expect(parsed.out).toContain("state=done:app=claude");
+    expect(parsed.out).toContain("still-alive");
+  }, 15_000);
+
+  test("R3-2 (real PTY + config): -- barrier blocks prompt flag injection and env.mjs/validateAgentConfigs enforce trailing --", () => {
+    const { built } = makeR3GuardFixture("lp-r3-2-cfg-");
+    for (const [name, entry] of Object.entries(built.agents)) {
+      expect(entry.args[entry.args.length - 1]).toBe("--");
+      expect(name.length).toBeGreaterThan(0);
+    }
+
+    expectRefusal(
+      () =>
+        validateAgentConfigs(
+          {
+            claude: {
+              type: "claude",
+              command: "exec",
+              args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", "/usr/bin/node", "/opt/stub.mjs", "--agent", "claude"],
+              env: {},
+            },
+          },
+          { stubPath: "/opt/stub.mjs", nodePath: "/usr/bin/node" },
+        ),
+      "non-stub-agent",
+    );
+
+    const dir = makeTempDir("lp-r3-2-pty-");
+    const injectedFile = join(dir, "injected.txt");
+    const cases = [
+      ["single-sep", "--mode=agent-exitable"],
+      ["double-sep", "--mode=agent-exitable"],
+      ["single-sep", "--exit=0"],
+      ["double-sep", "--marker=injected.txt"],
+      ["single-sep", "--mode=editor"],
+      ["single-sep", "--mode"],
+    ];
+    const pyScript = `
+import json, os, pty, select, signal, subprocess, sys, time
+
+node_path, stub_path, cases_json = sys.argv[1:4]
+cases = json.loads(cases_json)
+results = []
+
+for style, prompt_arg in cases:
+    master_fd, slave_fd = pty.openpty()
+    def drain_until(needle, timeout_s=3.0):
+        buf = b""
+        end = time.time() + timeout_s
+        while time.time() < end:
+            r, _, _ = select.select([master_fd], [], [], max(0.02, min(0.1, end - time.time())))
+            if not r:
+                continue
+            try:
+                data = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data
+            if needle and needle in buf:
+                break
+        return buf
+
+    argv = [node_path, stub_path, "--agent", "claude", "--"]
+    if style == "double-sep":
+        argv.append("--")
+    argv.append(prompt_arg)
+
+    proc = subprocess.Popen(
+        argv,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+        start_new_session=True,
+    )
+    os.close(slave_fd)
+    try:
+        out = drain_until(b"stub-agent ready", 4.0)
+        if proc.poll() is None:
+            os.write(master_fd, b"exit\\r")
+            out += drain_until(b"recv: exit", 1.5)
+        if proc.poll() is None:
+            os.write(master_fd, b"echo still-hardened\\r")
+            out += drain_until(b"still-hardened", 1.5)
+        results.append({
+            "style": style,
+            "prompt": prompt_arg,
+            "exit_code": proc.poll(),
+            "out": out.decode("utf-8", errors="replace"),
+        })
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+
+sys.stdout.write(json.dumps(results))
+`;
+
+    const res = spawnSync("python3", ["-c", pyScript, process.execPath, STUB_PATH, JSON.stringify(cases)], {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    const results = JSON.parse(res.stdout);
+    expect(results).toHaveLength(cases.length);
+    for (const parsed of results) {
+      expect(parsed.exit_code).toBeNull();
+      expect(parsed.out).toContain("recv: exit");
+      expect(parsed.out).toContain("still-hardened");
+    }
+    expect(existsSync(injectedFile)).toBe(false);
+  }, 15_000);
+
+  test("R3-3: project config panes/windows/layouts require exec + hardened agent mode only", () => {
+    const stubCmd = `${process.execPath} ${STUB_PATH}`;
+    const opts = {
+      allowedAgents: ALLOWED_STUB_AGENTS,
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+    };
+    const staticOpts = { allowedAgents: ALLOWED_STUB_AGENTS };
+
+    const badExpandedPaneCommands = [
+      `${stubCmd} --mode exit --exit 0`,
+      `${stubCmd} --print hi`,
+      stubCmd,
+      STUB_PATH,
+      `exec ${STUB_PATH}`,
+      `exec ${stubCmd} --mode agent-exitable`,
+      `exec ${stubCmd} --mode exit --exit 0`,
+      `exec ${stubCmd} --exit 0`,
+      `exec ${stubCmd} --print hi`,
+      `exec ${stubCmd} --marker m.txt`,
+      `exec ${stubCmd} --text hi`,
+      `exec ${stubCmd} --mode editor`,
+      `exec ${stubCmd} --mode auto-name`,
+      `exec ${stubCmd} --name foo`,
+    ];
+
+    for (const badCmd of badExpandedPaneCommands) {
+      expectRefusal(
+        () => validateProjectConfigObject({ panes: [{ command: badCmd }] }, opts),
+        "disallowed-project-command",
+      );
+      expectRefusal(
+        () => validateProjectConfigObject({ windows: [{ name: "w1", panes: [{ command: badCmd }] }] }, opts),
+        "disallowed-project-command",
+      );
+      expectRefusal(
+        () => validateProjectConfigObject({ layouts: { dev: { panes: [{ command: badCmd }] } } }, opts),
+        "disallowed-project-command",
+      );
+    }
+
+    for (const badStaticCmd of [
+      "{stub} --mode exit --exit 0",
+      "{stub} --print hi",
+      "{stub}",
+      "exec {stub} --mode agent-exitable",
+    ]) {
+      expectRefusal(
+        () => validateProjectConfigObject({ panes: [{ command: badStaticCmd }] }, staticOpts),
+        "disallowed-project-command",
+      );
+    }
+
+    // Valid exec + hardened agent mode in panes, windows, layouts
+    expect(() =>
+      validateProjectConfigObject(
+        {
+          panes: [
+            { command: "<agent>", focus: true },
+            { command: `exec ${stubCmd}` },
+            { command: `exec ${stubCmd} --agent stub` },
+            { command: `exec ${stubCmd} --mode agent --agent claude` },
+          ],
+          windows: [{ name: "w1", panes: [{ command: `exec ${stubCmd} --agent codex` }] }],
+          layouts: { safe: { panes: [{ command: `exec ${stubCmd} --agent stub` }] } },
+          post_create: [
+            "<global>",
+            `${stubCmd} --mode print --print ok`,
+            `${stubCmd} --mode marker --marker hook.txt --text ok`,
+            `${stubCmd} --mode exit --exit 0`,
+          ],
+        },
+        opts,
+      ),
+    ).not.toThrow();
+
+    // expandCase expands exec {stub} cleanly
+    const expanded = expandCase(
+      {
+        name: "pane-expand",
+        command: "add",
+        setup: [["write", ".workrex.yaml", 'panes:\n  - command: "exec {stub} --agent stub"\n']],
+        argv: ["add", "{prefix}-a"],
+        compare: ["exit"],
+      },
+      { prefix: "lp-1", nodePath: process.execPath, stubPath: STUB_PATH },
+    );
+    const parsedExpanded = parseYamlStrict(expanded.setup[0][2], ".workrex.yaml");
+    expect(() => validateProjectConfigObject(parsedExpanded, opts)).not.toThrow();
+  });
+
+  test("R3-4: buildToolEnv clamps SHELL to ALLOWED_SYSTEM_SHELLS and assertLaunchGuard refuses unsafe SHELL", () => {
+    const { runDirs, repoDir, realWorkrex, env, runCtx } = makeR3GuardFixture("lp-r3-4-shell-");
+
+    for (const unsafeShell of [
+      "/opt/homebrew/bin/fish",
+      "/opt/homebrew/bin/nu",
+      "/usr/local/bin/elvish",
+      "/tmp/.workrex/evil-sh",
+      "",
+      undefined,
+    ]) {
+      const builtEnv = buildToolEnv({
+        runDirs,
+        sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin", SHELL: unsafeShell },
+        rexServer: runCtx.rexServer,
+        rexSession: "session:run",
+        rexBlock: "block:case-1",
+      });
+      expect(builtEnv.SHELL).toBe("/bin/sh");
+
+      const badEnv = { ...env };
+      if (unsafeShell === undefined) {
+        delete badEnv.SHELL;
+      } else {
+        badEnv.SHELL = unsafeShell;
+      }
+      expectRefusal(
+        () =>
+          assertLaunchGuard({
+            tool: "workrex",
+            binaryPath: realWorkrex,
+            argv: ["list"],
+            cwd: repoDir,
+            env: badEnv,
+            runCtx,
+          }),
+        "unsafe-shell",
+      );
+    }
+
+    for (const safeShell of ["/bin/zsh", "/bin/bash", "/bin/sh"]) {
+      const builtEnv = buildToolEnv({
+        runDirs,
+        sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin", SHELL: safeShell },
+        rexServer: runCtx.rexServer,
+        rexSession: "session:run",
+        rexBlock: "block:case-1",
+      });
+      expect(builtEnv.SHELL).toBe(safeShell);
+      expect(() =>
+        assertLaunchGuard({
+          tool: "workrex",
+          binaryPath: realWorkrex,
+          argv: ["list"],
+          cwd: repoDir,
+          env: builtEnv,
+          runCtx,
+        }),
+      ).not.toThrow();
+    }
+  });
+
+  test("R3-5: strict project config YAML refuses merge keys, duplicate keys, anchors/tags/directives, non-ASCII in non-comment-only, and invalid UTF-8 bytes", () => {
+    const dir = makeTempDir("lp-r3-5-yaml-");
+    const repoDir = join(dir, "r");
+    mkdirSync(repoDir, { recursive: true });
+    const cfgOpts = {
+      allowedAgents: ALLOWED_STUB_AGENTS,
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+      repoDir,
+    };
+
+    const disallowedYamls = [
+      'panes: [{ command: "<agent>" }, { split: horizontal, <<: { command: "<agent>" } }]\n',
+      'windows:\n  - name: w\n    panes:\n      - <<: { command: "<agent>" }\n',
+      'layouts:\n  dev:\n    panes:\n      - "<<": { command: "<agent>" }\n',
+      'panes:\n  - \'<<\': { command: "<agent>" }\n',
+      'panes:\n  - !!merge "<<": { command: "<agent>" }\n',
+      'base: &a\n  command: "<agent>"\npanes:\n  - *a\n',
+      "%YAML 1.1\nagent: claude\n",
+      "agent: claude\n---\nagent: sh\n",
+      "agent: sh\nagent: claude\n",
+      'post_create:\n  - "sh -c id"\npost_create: []\n',
+      'panes:\n  - command: "sh"\n    command: "<agent>"\n',
+      'panes: [{ command: "sh", command: "<agent>" }]\n',
+    ];
+
+    for (const badYaml of disallowedYamls) {
+      expectRefusal(() => parseYamlStrict(badYaml, ".workrex.yaml"), "invalid-project-config");
+      writeFileSync(join(repoDir, ".workrex.yaml"), badYaml, "utf8");
+      expectRefusal(() => assertProjectConfigsSafe(cfgOpts), "invalid-project-config");
+    }
+
+    // Non-ASCII in non-comment-only config (comment line or block scalar) refuses with disallowed-character
+    for (const nonAsciiCfg of [
+      "# caf\u00e9\nagent: claude\n",
+      "notes: |\n  # caf\u00e9\nagent: claude\n",
+    ]) {
+      expectRefusal(() => parseYamlStrict(nonAsciiCfg, ".workrex.yaml"), "disallowed-character");
+      writeFileSync(join(repoDir, ".workrex.yaml"), nonAsciiCfg, "utf8");
+      expectRefusal(() => assertProjectConfigsSafe(cfgOpts), "disallowed-character");
+    }
+
+    // Raw invalid UTF-8 bytes [0x80, 0xFF] on a # line in BOTH comment-only and non-comment-only files
+    const invalidUtf8CommentOnly = Buffer.from([0x23, 0x20, 0x80, 0xff, 0x0a]);
+    const invalidUtf8WithConfig = Buffer.concat([
+      invalidUtf8CommentOnly,
+      Buffer.from("agent: claude\n", "utf8"),
+    ]);
+    const bomCommentOnly = Buffer.from([0xef, 0xbb, 0xbf, 0x23, 0x20, 0x6f, 0x6b, 0x0a]);
+
+    for (const badBuf of [invalidUtf8CommentOnly, invalidUtf8WithConfig, bomCommentOnly]) {
+      expectRefusal(() => parseYamlStrict(badBuf, ".workrex.yaml"), "disallowed-character");
+      writeFileSync(join(repoDir, ".workrex.yaml"), badBuf);
+      expectRefusal(() => assertProjectConfigsSafe(cfgOpts), "disallowed-character");
+    }
+
+    // Valid comment-only UTF-8 with emoji still passes (B3)
+    writeFileSync(join(repoDir, ".workrex.yaml"), "# icons: \u{1f916} working\n# agent: claude\n", "utf8");
+    expect(() => assertProjectConfigsSafe(cfgOpts)).not.toThrow();
+  });
+
+  test("R3-7: run -- {stub} refuses shell metacharacters and enforces FREE_TEXT_MAX_LENGTH on --print and --text everywhere", () => {
+    for (const argv of [
+      ["run", "{prefix}-a", "--", "{stub}", "--mode", "print", "--print", "; touch /tmp/pwned"],
+      ["run", "{prefix}-a", "--", "{stub}", "--print", "$(id)"],
+      ["run", "{prefix}-a", "--", "{stub}", "--text", "; id"],
+      ["run", "{prefix}-a", "--", "{stub}", "--print", "`id`"],
+    ]) {
+      expect(classifyInvocation(argv)).toMatchObject({
+        kind: "refuse",
+        code: "disallowed-run-command",
+      });
+    }
+
+    const huge = "a".repeat(100_000);
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "{stub}", "--print", huge])).toMatchObject({
+      kind: "refuse",
+      code: "text-too-long",
+    });
+    expect(classifyInvocation(["run", "{prefix}-a", "--", "{stub}", "--text", huge])).toMatchObject({
+      kind: "refuse",
+      code: "text-too-long",
+    });
+
+    const stubCmd = `${process.execPath} ${STUB_PATH}`;
+    expectRefusal(
+      () =>
+        validateProjectConfigObject(
+          { post_create: [`${stubCmd} --print ${huge}`] },
+          { allowedAgents: ALLOWED_STUB_AGENTS, nodePath: process.execPath, stubPath: STUB_PATH },
+        ),
+      "text-too-long",
+    );
+  });
+
+  test("Notes: validateCase refuses absolute/..-escaping option paths early and agent-exitable preserves exit code N", () => {
+    for (const argv of [
+      ["add", "{prefix}-a", "-P", "/etc/passwd"],
+      ["add", "{prefix}-a", "-P", "../escape.md"],
+      ["add", "{prefix}-a", "--config", "/tmp/evil.yaml"],
+      ["add", "{prefix}-a", "--config", "../../evil.yaml"],
+      ["send", "{prefix}-a", "-f", "/etc/passwd"],
+      ["send", "{prefix}-a", "-f", "../escape.txt"],
+    ]) {
+      expectRefusal(
+        () =>
+          validateCase({
+            name: "bad-static-path",
+            command: argv[0],
+            setup: [],
+            argv,
+            compare: ["exit"],
+          }),
+        "unsafe-option-path",
+      );
+    }
+
+    const exitRes = spawnSync("node", [STUB_PATH, "--mode", "agent-exitable", "--agent", "claude"], {
+      input: "exit 7\n",
+      encoding: "utf8",
+    });
+    expect(exitRes.error).toBeUndefined();
+    expect(exitRes.status).toBe(7);
   });
 });

@@ -100,7 +100,7 @@ const INSTALLED_TOOL_BIN_NAMES = [
   "lane.ps1",
 ];
 
-const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
+export const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
 const SYSTEM_PATH_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 const ELF_MAGIC = [0x7f, 0x45, 0x4c, 0x46];
@@ -541,7 +541,7 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
     claude: {
       type: "claude",
       command: "exec",
-      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", nodePath, stubPath, "--agent", "claude"],
+      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", nodePath, stubPath, "--agent", "claude", "--"],
       env: {},
     },
     codex: {
@@ -555,25 +555,26 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
         "--agent",
         "codex",
         "--no-daemon",
+        "--",
       ],
       env: {},
     },
     grok: {
       type: "grok",
       command: "exec",
-      args: ["env", "GROK_HOME=.lane-parity-agent/grok", nodePath, stubPath, "--agent", "grok"],
+      args: ["env", "GROK_HOME=.lane-parity-agent/grok", nodePath, stubPath, "--agent", "grok", "--"],
       env: {},
     },
     muse: {
       type: "muse",
       command: "exec",
-      args: ["env", "XDG_CONFIG_HOME=.lane-parity-agent/muse", nodePath, stubPath, "--agent", "muse"],
+      args: ["env", "XDG_CONFIG_HOME=.lane-parity-agent/muse", nodePath, stubPath, "--agent", "muse", "--"],
       env: {},
     },
     stub: {
       type: "claude",
       command: "exec",
-      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/stub", nodePath, stubPath, "--agent", "stub"],
+      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/stub", nodePath, stubPath, "--agent", "stub", "--"],
       env: {},
     },
   };
@@ -677,7 +678,6 @@ export function buildToolEnv({
     "HOME",
     "USER",
     "LOGNAME",
-    "SHELL",
     "TERM",
     "LANG",
     "LC_ALL",
@@ -690,6 +690,10 @@ export function buildToolEnv({
       env[key] = sourceEnv[key];
     }
   }
+  env.SHELL =
+    typeof sourceEnv.SHELL === "string" && ALLOWED_SYSTEM_SHELLS.has(sourceEnv.SHELL)
+      ? sourceEnv.SHELL
+      : "/bin/sh";
 
   let pathEntries = scrubPath(sourceEnv.PATH ?? "", {
     nodeRoots: allRoots,
@@ -849,6 +853,13 @@ export function assertLaunchGuard({
         `environment variable "${key}" is outside TOOL_ENV_ALLOWLIST`,
       );
     }
+  }
+
+  if (typeof env?.SHELL !== "string" || !ALLOWED_SYSTEM_SHELLS.has(env.SHELL)) {
+    throw new ParityRefusalError(
+      "unsafe-shell",
+      `SHELL (${env?.SHELL ?? ""}) must be a POSIX system shell (${[...ALLOWED_SYSTEM_SHELLS].join(", ")})`,
+    );
   }
 
   const rexServer = env?.REX_SERVER;

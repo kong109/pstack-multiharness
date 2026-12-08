@@ -90,8 +90,8 @@ function inspectConfigFile(filePath, opts) {
       `project config ${filePath} must be a regular file, never a symlink or directory`,
     );
   }
-  const text = readFileSync(filePath, "utf8");
-  const parsed = parseYamlStrict(text, filePath);
+  const rawBuf = readFileSync(filePath);
+  const parsed = parseYamlStrict(rawBuf, filePath);
   const res = validateProjectConfigObject(parsed, { ...opts, filePath });
   if (typeof res.worktreeDir === "string" && res.worktreeDir.length > 0) {
     const wtVal = res.worktreeDir;

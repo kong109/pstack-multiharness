@@ -66,6 +66,10 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "--") {
+      extra.push(...argv.slice(i + 1));
+      break;
+    }
     if (arg === "--mode") {
       mode = takeValue(arg, i);
       i += 1;
@@ -150,9 +154,11 @@ function handleAgentLine(rawLine, { app, allowExit, onExit }) {
     const rest = line.slice("state ".length).trim();
     const spaceIdx = rest.indexOf(" ");
     const stateName = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
-    const msg = spaceIdx === -1 ? undefined : rest.slice(spaceIdx + 1);
-    process.stdout.write(formatProgramStatus({ state: stateName, app, msg }));
-    return;
+    if (stateName === "waiting" || VALID_STATES.has(stateName)) {
+      const msg = spaceIdx === -1 ? undefined : rest.slice(spaceIdx + 1);
+      process.stdout.write(formatProgramStatus({ state: stateName, app, msg }));
+      return;
+    }
   }
   if (line === "waiting" || VALID_STATES.has(line)) {
     process.stdout.write(formatProgramStatus({ state: line, app }));
@@ -223,11 +229,13 @@ function runAgentMode(app, extra, { allowExit = false } = {}) {
 
   const keepalive = allowExit ? null : setInterval(() => {}, 60_000);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let exiting = false;
   rl.on("line", (rawLine) => {
     handleAgentLine(rawLine, {
       app,
       allowExit,
       onExit: (code) => {
+        exiting = true;
         if (keepalive) clearInterval(keepalive);
         rl.close();
         process.exit(code);
@@ -236,7 +244,7 @@ function runAgentMode(app, extra, { allowExit = false } = {}) {
   });
 
   rl.on("close", () => {
-    if (allowExit) {
+    if (allowExit && !exiting) {
       process.exit(0);
     }
   });

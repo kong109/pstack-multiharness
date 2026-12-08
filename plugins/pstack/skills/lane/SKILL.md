@@ -23,11 +23,11 @@ Run `lane add` from the target git repository:
 
 ```bash
 lane add <branch> -b -P <brief-file>
-lane add <branch> -b --remote <host> -P <brief-file>
+lane add <branch> -b --remote=<host> -P <brief-file>
 lane add <branch> -b --mux tuios -P <brief-file>
 ```
 
-`-b` or `--background` creates the lane without moving focus. Provide the brief with `-P <file>` (`--prompt-file`), `-p <text>` (`--prompt`), or `-e` (`--prompt-editor`). `lane` places the brief under `.lane/` in the lane's working directory, adds `.lane/` to the main repository's `info/exclude`, and passes the agent one sentence that names that file. Brief text never travels as a raw command-line argument.
+`-b` or `--background` creates the lane without moving focus. Provide the brief with `-P <file>` (`--prompt-file`), `-p <text>` (`--prompt`), or `-e` (`--prompt-editor`). `lane` places the brief under `.lane/` in the lane's working directory, adds `.lane/` to the main repository's `info/exclude`, and passes the agent one sentence that names that file. Pass `--prompt-file-only` to write the brief file without delivering it to an agent. Brief text never travels as a raw command-line argument.
 
 Common `lane add` options:
 
@@ -41,11 +41,11 @@ Common `lane add` options:
 - `-c, --continue` resumes the most recent conversation at the destination path. `--fork[=<session>]` forks a supported agent's conversation into the new lane.
 - `-o, --open-if-exists` reopens an existing worktree instead of failing.
 - `--headless` creates and provisions the worktree with no multiplexer session. `lane close` refuses a headless lane. `lane open` attaches a session.
-- `-H, --no-hooks`, `-F, --no-file-ops`, and `-C, --no-pane-cmds` skip post-create hooks, file sync, or pane commands.
-- `-n, --count <N>`, `--foreach <matrix>`, and `--max-concurrent <N>` create multiple lanes.
+- `-H, --no-hooks`, `-F, --no-file-ops`, and `-C, --no-pane-cmds` skip post-create hooks, file sync, or pane commands. Combining a brief with `-C` is an error.
+- `-n, --count <N>` and `--foreach <matrix>` create multiple lanes. `--max-concurrent <N>` limits how many run at once.
 - `-W, --wait` blocks until the lane's managed window or session closes.
 - `--config <file>` replaces the project config file for that invocation.
-- `--remote [<host>]` places the lane on a configured host, defaulting to `placement` or the only configured host. `--local` overrides a non-local `placement`.
+- `--remote[=<host>]` places the lane on a configured host, defaulting to `placement` or the only configured host. Use `--remote=<host>` when naming a host. `--local` overrides a non-local `placement`.
 
 Run `lane add --help` for the full option list.
 
@@ -72,7 +72,7 @@ lane shell <handle>
 
 Commands that take a lane accept a handle, a branch name where a handle match wins over a branch match, `project:handle` for cross-project targeting, or a session reference.
 
-`lane list` (alias `ls`) lists worktrees for the current project, with pull request state and any remote lane marked `pulled, cleanup pending`. It prints icons on a terminal and words in a pipe.
+`lane list` (alias `ls`) lists worktrees for the current project, including any remote lane marked `pulled, cleanup pending`. Pass `--pr` to include pull request state. It prints icons on a terminal and words in a pipe.
 
 `lane status` reports one status per lane:
 
@@ -140,7 +140,7 @@ Branch on these exit codes:
 | `3` | An agent that `wait` observed running exited while its worktree still exists |
 | `4` | A lane stalled with no status 30 seconds after a prompted launch. Inspect with `lane capture` and respond with `lane send`. |
 
-`lane wait` has no exit 2. Every target refusal exits 1 so an ambiguous target never collides with exit 4 for a stall. Unlike `send`, `wait` does not exit 5 when an agent has not appeared yet. It keeps waiting, exits 3 only if an agent it observed disappears, and treats a removed worktree as reached with exit 0. An interrupted `wait` leaves every lane running.
+No target refusal from `lane wait` exits 2. Every unknown or ambiguous lane name exits 1 so an ambiguous target never collides with exit 4 for a stall. A CLI usage error, such as an unknown flag, still exits 2. Unlike `send`, `wait` does not exit 5 when an agent has not appeared yet. It keeps waiting, exits 3 only if an agent it observed disappears, and treats a removed worktree as reached with exit 0. An interrupted `wait` leaves every lane running.
 
 ## Reopen, bring work home, and remove lanes
 
@@ -160,14 +160,14 @@ lane reap-agents --hours 24
 ```
 
 - `lane open` finds or recreates a lane's session. Pass `-b` for background, `-n` or `--new` to add an extra window in window mode, `--mode`, `--mux`, `-c` or `--continue`, `-P` or `-p`, `--run-hooks`, or `--force-files`.
-- `lane close` closes the managed session and keeps the worktree and branch. It refuses headless lanes and lanes on another host. Use `lane remove` to end a lane on another host.
+- `lane close` with a handle closes the agent's window only, leaves extra windows created by `lane open --new`, and keeps the worktree and branch. `lane close` with no handle closes the caller's current window. Use `lane remove` to close every window of a lane. `lane close` refuses headless lanes and lanes on another host.
 - `lane resurrect` restores only current-project lanes whose sessions died in a multiplexer server restart. It resumes each agent without stealing focus.
 - `lane rename` renames a local lane's handle and window, and refuses lanes on another host. Pass `-b` to rename the branch too.
 - `lane rebase` rebases a lane onto its base branch, using the base on GitHub for lanes on another host.
 - `lane merge` merges the branch with `--into <branch>`, `--rebase`, `--squash`, `-k` or `--keep`, `--cleanup`, `-n` or `--no-verify`, or `--no-hooks`, and removes the lane unless `--keep` is set. For a lane on another host, `lane merge` and `lane remote pull` bring the branch home through GitHub and refuse a worktree with modified or untracked files.
-- `lane remove` (alias `rm`) closes every window of the lane, runs `pre_remove` hooks, clears folder trust, removes the worktree and branch, and removes the pointer. Pass `-f` or `--force` to skip confirmation, ignore uncommitted changes, and forget pointers on an unreachable host. Pass `-k` or `--keep-branch` to keep the local branch, bringing it home through GitHub first for another host. Pass `--gone` to remove lanes whose upstream branch was deleted, or `--all` to remove every non-main worktree. Always remove lane worktrees with `lane remove` from the controller rather than raw `git worktree remove`.
+- `lane remove` (alias `rm`) closes every window of the lane, runs `pre_remove` hooks, clears folder trust, removes the worktree and branch, and removes the pointer. Pass `-f` or `--force` to skip confirmation, ignore uncommitted changes, and forget pointers on an unreachable host. Pass `-k` or `--keep-branch` to keep the local branch. For a lane on another host, `-k` brings the branch home through GitHub first and refuses a worktree with modified or untracked files. Pass `--gone` to remove lanes whose upstream branch was deleted, or `--all` to remove every non-main worktree. Always remove lane worktrees with `lane remove` from the controller rather than raw `git worktree remove`.
 - `lane worktrees` lists worktrees across hosts without removing anything. End coordinator runs with `lane worktrees --prune --lanes`, which removes merged, clean, idle lane worktrees older than `cleanup.min_age`, one day by default, that are not pinned. Mark a worktree to keep with `lane worktrees --keep <handle-or-path>` and clear the mark with `--no-keep`.
-- `lane remote gc <host>` removes orphaned or forgotten lane worktrees on a host. Pass `--dry-run` to preview or `--force` to remove worktrees with unmerged work. Use `lane remote doctor <host>` to check host health and `lane remote logs` to inspect local operation logs.
+- `lane remote gc <host>` removes orphaned or forgotten lane worktrees on a host. Pass `--dry-run` to preview or `--force` to remove worktrees with unmerged work. Use `lane remote doctor <host>` to check host health and `lane remote logs <host> [request]` to inspect local operation logs.
 - `lane reap-agents` exits local lane agents whose last activity is at least `--hours` old, 24 by default, and leaves their sessions open. It is a dry run without `--force`.
 - `lane sync-files` reapplies project `files` rules, `lane completions` prints shell completion scripts, and `lane migrate` converts existing Workrex config and local worktrees once per machine.
 

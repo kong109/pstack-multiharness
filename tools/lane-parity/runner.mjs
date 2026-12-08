@@ -38,7 +38,7 @@ import {
   validateCase,
   validateSetupStep,
 } from "./policy.mjs";
-import { createRexAdapter, discoverRexServer } from "./rex.mjs";
+import { createRexAdapter, resolveRexBinary, startRexServer } from "./rex.mjs";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, "../..");
@@ -420,10 +420,12 @@ export async function runParity(options = {}) {
     workrexBinary = resolveWorkrexBinary({
       explicitPath: options.workrexPath,
       rawPath: srcEnv.PATH ?? "",
+      nodeRoots,
     });
   } else if (needsWorkrex) {
     workrexBinary = resolveWorkrexBinary({
       rawPath: srcEnv.PATH ?? "",
+      nodeRoots,
     });
   }
 
@@ -436,6 +438,9 @@ export async function runParity(options = {}) {
 
   let rexAdapter = null;
   let rexServer = options.rexServer ?? null;
+  let rexSocketDir = null;
+  let rexServerHandle = null;
+  let resolvedRexBin = null;
   let templateRepoDir = null;
 
   const results = [];
@@ -458,10 +463,63 @@ export async function runParity(options = {}) {
     if (needsAnyToolExecution) {
       if (options.rex) {
         rexAdapter = options.rex;
-        rexServer = rexServer ?? srcEnv.REX_SERVER ?? "local";
+        if (typeof options.startRexServer === "function") {
+          const serverDirs = {
+            home: join(runRoot, "_rex", "h"),
+            config: join(runRoot, "_rex", "c"),
+            state: join(runRoot, "_rex", "s"),
+            cache: join(runRoot, "_rex", "k"),
+            claude: join(runRoot, "_rex", "cl"),
+            tmp: join(runRoot, "_rex", "t"),
+          };
+          rexServerHandle = await options.startRexServer({
+            rexBin: options.rexBin,
+            serverDirs,
+            sourceEnv: srcEnv,
+            readyTimeoutMs: options.rexReadyTimeoutMs,
+          });
+          rexServer = rexServer ?? rexServerHandle.address;
+          rexSocketDir = rexServerHandle.socketDir;
+        } else {
+          rexSocketDir = join(runRoot, "_sock");
+          mkdirSync(rexSocketDir, { recursive: true });
+          const defaultSocketAddr = `unix://${join(rexSocketDir, "s.sock")}`;
+          rexServer = rexServer ?? defaultSocketAddr;
+          let fakeStopped = false;
+          rexServerHandle = {
+            address: rexServer,
+            socketDir: rexSocketDir,
+            isAlive: () => !fakeStopped,
+            async stop() {
+              fakeStopped = true;
+            },
+          };
+        }
       } else {
-        rexServer = rexServer ?? discoverRexServer({ sourceEnv: srcEnv });
-        rexAdapter = createRexAdapter({ server: rexServer, sourceEnv: srcEnv });
+        resolvedRexBin = resolveRexBinary({ rexBin: options.rexBin, sourceEnv: srcEnv });
+        const serverDirs = {
+          home: join(runRoot, "_rex", "h"),
+          config: join(runRoot, "_rex", "c"),
+          state: join(runRoot, "_rex", "s"),
+          cache: join(runRoot, "_rex", "k"),
+          claude: join(runRoot, "_rex", "cl"),
+          tmp: join(runRoot, "_rex", "t"),
+        };
+        const starter = options.startRexServer ?? startRexServer;
+        rexServerHandle = await starter({
+          rexBin: resolvedRexBin ?? options.rexBin,
+          serverDirs,
+          sourceEnv: srcEnv,
+          readyTimeoutMs: options.rexReadyTimeoutMs,
+        });
+        rexServer = rexServer ?? rexServerHandle.address;
+        rexSocketDir = rexServerHandle.socketDir;
+        rexAdapter = createRexAdapter({
+          rexBin: resolvedRexBin ?? options.rexBin ?? "rex",
+          server: rexServer,
+          socketDir: rexSocketDir,
+          serverEnv: rexServerHandle.env ?? {},
+        });
       }
 
       templateRepoDir = join(runRoot, "_tpl");
@@ -489,6 +547,7 @@ export async function runParity(options = {}) {
         claude: join(slotRoot, "cl"),
         tmp: join(slotRoot, "t"),
         helperHome: join(slotRoot, "h"),
+        rexBin: join(slotRoot, "rb"),
       };
       const nobinDir = join(slotRoot, "nobin");
       const repoDir = join(slotRoot, "r");
@@ -532,6 +591,7 @@ export async function runParity(options = {}) {
           rexSession: pane.sessionId,
           rexBlock: pane.blockId,
           nodeRoots,
+          rexBin: resolvedRexBin,
         });
 
         const runCtx = {
@@ -539,11 +599,17 @@ export async function runParity(options = {}) {
           repoDir,
           worktreeDir,
           ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+          rexServer,
+          socketDir: rexSocketDir,
+          isRexServerRunning: () => Boolean(rexServerHandle?.isAlive()),
+          nodeRoots,
           callerRexSession: srcEnv.REX_SESSION,
           callerRexBlock: srcEnv.REX_BLOCK,
           activeRexSession: pane.sessionId,
           activeRexBlock: pane.blockId,
           allowedAgents: ALLOWED_STUB_AGENTS,
+          nodePath,
+          stubPath: STUB_AGENT_PATH,
         };
 
         for (let stepIdx = 0; stepIdx < expanded.setup.length; stepIdx += 1) {
@@ -706,7 +772,11 @@ export async function runParity(options = {}) {
         return null;
       } finally {
         try {
-          rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+          if (typeof rexAdapter.resetSessions === "function") {
+            rexAdapter.resetSessions();
+          } else if (typeof rexAdapter.cleanup === "function") {
+            rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+          }
         } catch (err) {
           slotCleanupError = err;
         }
@@ -833,6 +903,19 @@ export async function runParity(options = {}) {
   } catch (err) {
     primaryError = err;
   } finally {
+    if (rexServerHandle) {
+      try {
+        await rexServerHandle.stop();
+      } catch (err) {
+        if (!cleanupError) cleanupError = err;
+      }
+    }
+    if (rexSocketDir && existsSync(rexSocketDir)) {
+      rmSync(rexSocketDir, { recursive: true, force: true });
+      if (existsSync(rexSocketDir) && !cleanupError) {
+        cleanupError = new Error(`parity Rex socket directory survived cleanup: ${rexSocketDir}`);
+      }
+    }
     if (runRoot) {
       rmSync(runRoot, { recursive: true, force: true });
       if (existsSync(runRoot) && !cleanupError) {

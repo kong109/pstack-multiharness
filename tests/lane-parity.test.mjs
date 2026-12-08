@@ -24,8 +24,10 @@ import {
   formatCaseLine,
 } from "../tools/lane-parity/compare.mjs";
 import {
+  REX_SERVER_ENV_ALLOWLIST,
   TOOL_ENV_ALLOWLIST,
   assertLaunchGuard,
+  buildRexServerEnv,
   buildToolConfigs,
   buildToolEnv,
   extractBinaryFromWrapper,
@@ -44,7 +46,14 @@ import {
   validateCase,
   validateSetupStep,
 } from "../tools/lane-parity/policy.mjs";
-import { createRexAdapter, discoverRexServer } from "../tools/lane-parity/rex.mjs";
+import {
+  createRexAdapter,
+  createShortSocketDir,
+  isPidAlive,
+  resolveRexBinary,
+  startRexServer,
+  stopRexServer,
+} from "../tools/lane-parity/rex.mjs";
 import { formatProgramStatus } from "../tools/lane-parity/stub-agent.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -403,26 +412,89 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
     expect(resolveWorkrexBinary({ rawPath: spacedShimDir })).toBe(spacedBin);
   });
 
-  test("scrubPath strips Workrex node roots while keeping general bin directories", () => {
+  test("scrubPath strips Workrex node roots and installed workrex/lane dirs by default", () => {
     const dir = makeTempDir("lp-path-");
     const nodeRoot = join(dir, "node-root");
     const nodeBin = join(nodeRoot, "bin");
     const dotWorkrexBin = join(dir, ".workrex", "bin");
     const dotWorkrexNodeBin = join(dir, ".workrex-node", "bin");
     const localBin = join(dir, ".local", "bin");
+    const laneBin = join(dir, "lane-bin");
     const cleanDir = join(dir, "clean-bin");
-    for (const d of [nodeBin, dotWorkrexBin, dotWorkrexNodeBin, localBin, cleanDir]) {
+    for (const d of [nodeBin, dotWorkrexBin, dotWorkrexNodeBin, localBin, laneBin, cleanDir]) {
       mkdirSync(d, { recursive: true });
     }
     writeWrapperScript(
       join(localBin, "workrex"),
       `#!/bin/sh\n[ -n "$WORKREX_NODE_ROOT" ] && exec "$WORKREX_NODE_ROOT/bin/workrex" "$@"\nexec /usr/local/bin/workrex "$@"\n`,
     );
+    writeWrapperScript(join(laneBin, "lane"), "#!/bin/sh\necho lane\n");
 
-    const scrubbed = scrubPath([nodeBin, dotWorkrexBin, dotWorkrexNodeBin, localBin, cleanDir].join(":"), {
-      nodeRoots: [nodeRoot],
+    const all = [nodeBin, dotWorkrexBin, dotWorkrexNodeBin, localBin, laneBin, cleanDir].join(":");
+    expect(scrubPath(all, { nodeRoots: [nodeRoot] })).toBe(cleanDir);
+    expect(scrubPath(all, { nodeRoots: [nodeRoot], excludeInstalledTools: false })).toBe(
+      [localBin, laneBin, cleanDir].join(":"),
+    );
+  });
+
+  test("buildRexServerEnv uses run-owned HOME and system PATH with no credentials", () => {
+    const dir = makeTempDir("lp-srv-env-");
+    const serverDirs = {
+      home: join(dir, "home"),
+      config: join(dir, "config"),
+      state: join(dir, "state"),
+      cache: join(dir, "cache"),
+      claude: join(dir, "claude"),
+      tmp: join(dir, "tmp"),
+    };
+    const env = buildRexServerEnv({
+      serverDirs,
+      rexServer: "unix:///tmp/rx123456/s.sock",
+      sourceEnv: {
+        HOME: "/home/operator",
+        USER: "operator",
+        LOGNAME: "operator",
+        SHELL: "/bin/zsh",
+        TERM: "xterm-256color",
+        LANG: "en_US.UTF-8",
+        PATH: "/opt/custom/bin:/usr/bin:/bin",
+        SSH_AUTH_SOCK: "/tmp/ssh.sock",
+        GH_CONFIG_DIR: "/home/operator/.config/gh",
+        GH_TOKEN: "ghp_secret",
+        GITHUB_TOKEN: "ghs_secret",
+        REX_SESSION: "session:caller",
+        REX_BLOCK: "block:caller",
+        WORKREX_STATUS_FILE: "/tmp/wx",
+      },
     });
-    expect(scrubbed).toBe([localBin, cleanDir].join(":"));
+
+    for (const key of Object.keys(env)) {
+      expect(REX_SERVER_ENV_ALLOWLIST.has(key)).toBe(true);
+    }
+    expect(env.HOME).toBe(serverDirs.home);
+    expect(env.XDG_CONFIG_HOME).toBe(serverDirs.config);
+    expect(env.XDG_STATE_HOME).toBe(serverDirs.state);
+    expect(env.XDG_CACHE_HOME).toBe(serverDirs.cache);
+    expect(env.CLAUDE_CONFIG_DIR).toBe(serverDirs.claude);
+    expect(env.TMPDIR).toBe(serverDirs.tmp);
+    expect(env.REX_SERVER).toBe("unix:///tmp/rx123456/s.sock");
+    expect(env.SHELL).toBe("/bin/zsh");
+    expect(env.SSH_AUTH_SOCK).toBeUndefined();
+    expect(env.GH_CONFIG_DIR).toBeUndefined();
+    expect(env.GH_TOKEN).toBeUndefined();
+    expect(env.GITHUB_TOKEN).toBeUndefined();
+    expect(env.REX_SESSION).toBeUndefined();
+    expect(env.REX_BLOCK).toBeUndefined();
+    expect(env.USER).toBeUndefined();
+    expect(env.LOGNAME).toBeUndefined();
+    expect(env.PATH).not.toContain("/opt/custom/bin");
+
+    const fallbackShell = buildRexServerEnv({
+      serverDirs,
+      rexServer: "unix:///tmp/rx123456/s.sock",
+      sourceEnv: { SHELL: "/opt/homebrew/bin/fish" },
+    });
+    expect(fallbackShell.SHELL).toBe("/bin/sh");
   });
 
   test("buildToolEnv emits only allowlisted keys with explicit GH_CONFIG_DIR and REX_SERVER", () => {
@@ -478,9 +550,11 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
     };
     const repoDir = join(runRoot, "r");
     const worktreeDir = join(runRoot, "w");
-    for (const d of [...Object.values(runDirs), repoDir, worktreeDir]) {
+    const socketDir = join(runRoot, "sock");
+    for (const d of [...Object.values(runDirs), repoDir, worktreeDir, socketDir]) {
       mkdirSync(d, { recursive: true });
     }
+    const rexServer = `unix://${join(socketDir, "s.sock")}`;
     const realWorkrex = writeFakeNativeBinary(join(runRoot, "workrex-bin"));
     const wrapperWorkrex = writeWrapperScript(join(runRoot, "workrex-shim"), "#!/bin/sh\necho hi\n");
     buildToolConfigs({
@@ -493,7 +567,7 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
     const validEnv = buildToolEnv({
       runDirs,
       sourceEnv: { HOME: "/home/tester", PATH: "/usr/bin" },
-      rexServer: "local",
+      rexServer,
       rexSession: "session:run",
       rexBlock: "block:case-1",
     });
@@ -502,6 +576,10 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       repoDir,
       worktreeDir,
       ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+      rexServer,
+      socketDir,
+      isRexServerRunning: () => true,
+      nodeRoots: [join(runRoot, "node-root")],
       callerRexSession: "session:caller",
       callerRexBlock: "block:caller",
       activeRexSession: "session:run",
@@ -535,6 +613,31 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
       assertLaunchGuard({ ...baseCall, env: { ...validEnv, EXTRA_SECRET: "1" } }),
     ).toThrow(ParityRefusalError);
     expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, REX_SERVER: "" } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, REX_SERVER: "tcp://127.0.0.1:7777" } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, REX_SERVER: `unix://${join(outsideDir, "op.sock")}` } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, runCtx: { ...runCtx, isRexServerRunning: () => false } }),
+    ).toThrow(ParityRefusalError);
+
+    const installedToolDir = makeTempDir("lp-installed-wx-");
+    writeWrapperScript(join(installedToolDir, "workrex"), "#!/bin/sh\nexit 0\n");
+    expect(() =>
+      assertLaunchGuard({ ...baseCall, env: { ...validEnv, PATH: `${installedToolDir}:/usr/bin` } }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      assertLaunchGuard({
+        ...baseCall,
+        env: { ...validEnv, PATH: `${join(runRoot, "node-root", "bin")}:/usr/bin` },
+      }),
+    ).toThrow(ParityRefusalError);
+
+    expect(() =>
       assertLaunchGuard({
         ...baseCall,
         env: { ...validEnv, REX_SESSION: "session:caller" },
@@ -562,32 +665,42 @@ describe("environment isolation, wrapper handling, and launch guard", () => {
   });
 });
 
-describe("rex adapter", () => {
-  test("discovers server, creates panes without caller env, collects prefixed sessions, and verifies cleanup", () => {
+describe("rex adapter and isolated server lifecycle", () => {
+  test("refuses non-run-owned socket and passes --autostart=false -S on every API call", () => {
+    const sockDir = makeTempDir("lp-sock-");
+    const server = `unix://${join(sockDir, "s.sock")}`;
+    const outside = makeTempDir("lp-outside-sock-");
+
+    expect(() =>
+      createRexAdapter({ server: "tcp://127.0.0.1:7777", socketDir: sockDir }),
+    ).toThrow(ParityRefusalError);
+    expect(() =>
+      createRexAdapter({ server: `unix://${join(outside, "op.sock")}`, socketDir: sockDir }),
+    ).toThrow(ParityRefusalError);
+
     const calls = [];
-    let sessions = [
-      {
-        id: "session:real-work",
-        label: "real-user-session",
-        windows: [{ id: "window:r1", label: "editor", block_ids: ["block:r1"] }],
-      },
-      {
-        id: "session:preexisting-match",
-        label: "other-lp-abcd-notes",
-        windows: [{ id: "window:p1", label: "notes", block_ids: ["block:p1"] }],
-      },
-    ];
+    let sessions = [];
+    const serverEnv = {
+      HOME: join(sockDir, "home"),
+      SHELL: "/bin/zsh",
+      PATH: "/usr/bin:/bin",
+      REX_SERVER: server,
+    };
 
     const fakeExec = (cmd, args, opts) => {
-      calls.push({ cmd, args, env: opts.env });
-      if (args.includes("whoami")) {
-        return { code: 0, stdout: JSON.stringify({ endpoint: "unix:///tmp/rex.sock" }), stderr: "" };
-      }
-      if (args.includes("new") && !args.includes("window")) {
+      calls.push({ cmd, args, env: opts.env, input: opts.input });
+      const methodIdx = args.indexOf("call");
+      const method = methodIdx !== -1 ? args[methodIdx + 1] : null;
+      const payload = opts.input ? JSON.parse(opts.input) : {};
+
+      if (method === "session.create") {
+        expect(payload.initial_windows[0].layout.block.options.shell).toBe("none");
+        expect(payload.initial_windows[0].layout.block.options.login).toBe(false);
+        expect(payload.initial_windows[0].layout.block.options.command).toEqual(["/bin/zsh", "-l"]);
         sessions.push(
           {
             id: "session:run-1",
-            label: "lp-abcd",
+            label: payload.label,
             windows: [
               { id: "window:init", label: "init", block_ids: ["block:init"] },
               { id: "window:c0", label: "case-0-workrex", block_ids: ["block:c0"] },
@@ -604,51 +717,37 @@ describe("rex adapter", () => {
           code: 0,
           stdout: JSON.stringify({
             session_id: "session:run-1",
-            window_id: "window:init",
-            block_ids: ["block:init"],
+            initial_windows: [{ window_id: "window:init", block_ids: ["block:init"] }],
           }),
           stderr: "",
         };
       }
-      if (args.includes("window") && args.includes("new")) {
+      if (method === "session.new_window") {
+        expect(payload.layout.block.options.shell).toBe("none");
+        expect(payload.layout.block.options.login).toBe(false);
         return {
           code: 0,
           stdout: JSON.stringify({ window_id: "window:c0", block_ids: ["block:c0"] }),
           stderr: "",
         };
       }
-      if (args.includes("session") && args.includes("ls")) {
+      if (method === "session.list") {
         return { code: 0, stdout: JSON.stringify({ sessions }), stderr: "" };
       }
-      if (args.includes("session") && args.includes("kill")) {
-        const target = args[args.length - 1];
-        sessions = sessions.filter((s) => s.id !== target);
-        return { code: 0, stdout: "", stderr: "" };
+      if (method === "session.destroy") {
+        sessions = sessions.filter((s) => s.id !== payload.session_id);
+        return { code: 0, stdout: "{}", stderr: "" };
+      }
+      if (args.includes("block") && args.includes("write")) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
       }
       return { code: 1, stdout: "", stderr: "unexpected" };
     };
 
-    const server = discoverRexServer({
-      sourceEnv: {
-        HOME: "/home/tester",
-        PATH: "/opt/node/bin:/usr/bin",
-        WORKREX_NODE_ROOT: "/opt/node",
-        REX_SESSION: "session:caller",
-      },
-      exec: fakeExec,
-    });
-    expect(server).toBe("unix:///tmp/rex.sock");
-    expect(calls[0].env.REX_SESSION).toBeUndefined();
-    expect(calls[0].env.PATH).toBe("/usr/bin");
-
     const rex = createRexAdapter({
       server,
-      sourceEnv: {
-        HOME: "/home/tester",
-        PATH: "/opt/node/bin:/usr/bin",
-        WORKREX_NODE_ROOT: "/opt/node",
-        REX_BLOCK: "block:caller",
-      },
+      socketDir: sockDir,
+      serverEnv,
       exec: fakeExec,
     });
     const sess = rex.createSession("lp-abcd", "/tmp/r");
@@ -664,22 +763,32 @@ describe("rex adapter", () => {
     const collected = rex.collectSessions(sess.sessionId, "lp-abcd");
     expect(collected).toEqual([
       { kind: "session", label: "lp-abcd-sess", windowCount: 1, blockCount: 1 },
-      { kind: "session", label: "other-lp-abcd-notes", windowCount: 1, blockCount: 1 },
       { kind: "window", label: "lp-abcd-feat", windowCount: 1, blockCount: 2 },
     ]);
 
-    rex.cleanup(sess.sessionId, "lp-abcd");
-    expect(sessions.map((s) => s.id)).toEqual(["session:real-work", "session:preexisting-match"]);
-    expect(calls.every((c) => c.env.REX_BLOCK === undefined)).toBe(true);
-    expect(calls.every((c) => c.env.PATH === "/usr/bin")).toBe(true);
+    expect(rex.blockCall("block:c0", "write", { data: "echo hi\n" })).toEqual({ ok: true });
+
+    rex.resetSessions();
+    expect(sessions).toEqual([]);
+    for (const c of calls) {
+      expect(c.args[0]).toBe("--autostart=false");
+      expect(c.args[1]).toBe("-S");
+      expect(c.args[2]).toBe(server);
+      expect(c.env).toEqual(serverEnv);
+    }
   });
 
-  test("rex adapter inspects sessions when ls omits windows and parses initial_windows/layers", () => {
-    const inspectCalls = [];
+  test("rex adapter views sessions when list omits windows and parses initial_windows/layers", () => {
+    const sockDir = makeTempDir("lp-sock-view-");
+    const server = `unix://${join(sockDir, "s.sock")}`;
+    const viewCalls = [];
     const rex = createRexAdapter({
-      server: "unix:///tmp/rex.sock",
-      exec: (_cmd, args) => {
-        if (args.includes("new") && !args.includes("window")) {
+      server,
+      socketDir: sockDir,
+      exec: (_cmd, args, opts) => {
+        const method = args[args.indexOf("call") + 1];
+        const payload = opts.input ? JSON.parse(opts.input) : {};
+        if (method === "session.create") {
           return {
             code: 0,
             stdout: JSON.stringify({
@@ -694,7 +803,7 @@ describe("rex adapter", () => {
             stderr: "",
           };
         }
-        if (args.includes("session") && args.includes("ls")) {
+        if (method === "session.list") {
           return {
             code: 0,
             stdout: JSON.stringify([
@@ -704,9 +813,9 @@ describe("rex adapter", () => {
             stderr: "",
           };
         }
-        if (args.includes("session") && args.includes("inspect")) {
-          const id = args[args.indexOf("inspect") + 1];
-          inspectCalls.push(id);
+        if (method === "session.view") {
+          const id = payload.session_id;
+          viewCalls.push(id);
           if (id.endsWith("f6")) {
             return {
               code: 0,
@@ -746,24 +855,31 @@ describe("rex adapter", () => {
     expect(created.initBlockId).toBe("block:01a25578-6dcf-7514-a402-746d9ab2d441");
 
     const collected = rex.collectSessions(created.sessionId, "lp-real");
-    expect(inspectCalls).toHaveLength(2);
+    expect(viewCalls).toHaveLength(2);
     expect(collected).toEqual([
       { kind: "session", label: "lp-real-s1", windowCount: 1, blockCount: 1 },
       { kind: "window", label: "lp-real-win", windowCount: 1, blockCount: 2 },
     ]);
   });
 
-  test("rex cleanup throws if a parity session survives kill", () => {
+  test("resetSessions throws if a session survives destroy and createShortSocketDir stays under 104 bytes", () => {
+    const sock = createShortSocketDir();
+    tempDirs.push(sock.socketDir);
+    expect(Buffer.byteLength(sock.socketPath)).toBeLessThan(104);
+    expect(sock.address).toBe(`unix://${sock.socketPath}`);
+
     const stubborn = [{ id: "session:run-1", label: "lp-stuck", windows: [] }];
     const rex = createRexAdapter({
-      server: "local",
+      server: sock.address,
+      socketDir: sock.socketDir,
       exec: (_cmd, args) => {
-        if (args.includes("ls")) return { code: 0, stdout: JSON.stringify(stubborn), stderr: "" };
-        if (args.includes("kill")) return { code: 0, stdout: "", stderr: "" };
+        const method = args[args.indexOf("call") + 1];
+        if (method === "session.list") return { code: 0, stdout: JSON.stringify(stubborn), stderr: "" };
+        if (method === "session.destroy") return { code: 0, stdout: "{}", stderr: "" };
         return { code: 0, stdout: "{}", stderr: "" };
       },
     });
-    expect(() => rex.cleanup("session:run-1", "lp-stuck")).toThrow(/surviving parity sessions/i);
+    expect(() => rex.resetSessions()).toThrow(/surviving sessions/i);
   });
 });
 
@@ -1026,7 +1142,6 @@ describe("runParity end-to-end orchestration with fakes", () => {
       workrexPath: workrexBin,
       laneEntry: { path: laneEntryPath, exists: true },
       rex,
-      rexServer: "tcp://127.0.0.1:7777",
       sourceEnv: {
         HOME: "/home/tester",
         USER: "tester",
@@ -1569,7 +1684,10 @@ describe("runParity end-to-end orchestration with fakes", () => {
     const built = buildToolConfigs({ xdgConfigHome: runDirs.config, stubPath: STUB_PATH, nodePath: process.execPath, worktreeDir: join(cfgDir, "w") });
     unlinkSync(built.workrexConfig);
     mkdirSync(built.workrexConfig);
-    const guardEnv = buildToolEnv({ runDirs, sourceEnv: { HOME: dir, PATH: "/usr/bin" }, rexServer: "s", rexSession: "s1", rexBlock: "b1" });
+    const sockDir = join(cfgDir, "sock");
+    mkdirSync(sockDir, { recursive: true });
+    const guardServer = `unix://${join(sockDir, "s.sock")}`;
+    const guardEnv = buildToolEnv({ runDirs, sourceEnv: { HOME: dir, PATH: "/usr/bin" }, rexServer: guardServer, rexSession: "s1", rexBlock: "b1" });
     expect(() =>
       assertLaunchGuard({
         tool: "workrex",
@@ -1577,7 +1695,16 @@ describe("runParity end-to-end orchestration with fakes", () => {
         argv: ["list"],
         cwd: repoDir,
         env: guardEnv,
-        runCtx: { runRoot: cfgDir, repoDir, ownedDirs: [...Object.values(runDirs), repoDir], activeRexSession: "s1", activeRexBlock: "b1" },
+        runCtx: {
+          runRoot: cfgDir,
+          repoDir,
+          ownedDirs: [...Object.values(runDirs), repoDir],
+          rexServer: guardServer,
+          socketDir: sockDir,
+          isRexServerRunning: () => true,
+          activeRexSession: "s1",
+          activeRexBlock: "b1",
+        },
       }),
     ).toThrow(ParityRefusalError);
   });

@@ -1548,14 +1548,14 @@ export function createDriver(options = {}) {
       if (typeof opts?.lines === "number") {
         if (!Number.isFinite(opts.lines) || opts.lines <= 0) return "";
         const n = Math.floor(opts.lines);
-        const res = await tmuxChecked(["capture-pane", "-p", "-J", "-t", ref.paneId, "-S", `-${n}`]);
+        const res = await tmuxChecked(["capture-pane", "-e", "-p", "-J", "-t", ref.paneId, "-S", `-${n}`]);
         const lines = res.stdout.replace(/\r\n/g, "\n").split("\n");
         while (lines.length > 0 && lines[lines.length - 1] === "") {
           lines.pop();
         }
         return lines.slice(-n).join("\n");
       }
-      const res = await tmuxChecked(["capture-pane", "-p", "-J", "-t", ref.paneId, "-S", "-"]);
+      const res = await tmuxChecked(["capture-pane", "-e", "-p", "-J", "-t", ref.paneId, "-S", "-"]);
       return res.stdout;
     },
 

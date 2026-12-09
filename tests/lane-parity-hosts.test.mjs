@@ -4250,4 +4250,244 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
     ).rejects.toThrow(ParityRefusalError);
     expect(existsSync(join(symlinkTarget, "0l"))).toBe(false);
   });
+
+  test("Rex cleanup treats already-gone run-created sessions as closed while failing on leftover run-created sessions", async () => {
+    const runPrefix = "lp-369";
+    let listPhase = 0;
+
+    // Already-gone temporary, prefixed, and exclusive run-created sessions should succeed.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              listPhase += 1;
+              if (listPhase === 1) {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    sessions: [
+                      { id: "s-tmp-1", label: "lane-tmp-abc12345" },
+                      { id: "s-pref-1", label: `wr-${runPrefix}-gone` },
+                      { id: "s-excl-1", label: "proj-a1b2c3d4" },
+                    ],
+                  }),
+                  stderr: "",
+                };
+              }
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [{ id: "s-tmp-2", label: "lane-tmp-def45678" }],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.view" || argv[4] === "session.destroy") {
+              return { code: 3, stdout: "", stderr: "Error: session not found" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+        [],
+        { exclusiveSessionIds: new Set(["s-excl-1"]) },
+      ),
+    ).resolves.toBeUndefined();
+
+    // Destroying the only session on a zero-session server can tear down the session
+    // carrying driver.exec itself before capture; cleanup must tolerate that when verification confirms it is gone.
+    let selfDestroyPhase = 0;
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              selfDestroyPhase += 1;
+              if (selfDestroyPhase === 1) {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    sessions: [{ id: "session:only-1", label: `wr-${runPrefix}-only` }],
+                  }),
+                  stderr: "",
+                };
+              }
+              return { code: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+            }
+            if (argv[4] === "session.destroy") {
+              throw new Error(
+                'rex capture failed (3): Error: block target "block:b1" not found: session scope: session "session:only-1" not found',
+              );
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).resolves.toBeUndefined();
+
+    // A run-created session that actually survives verification must still fail.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [{ id: "s-leftover", label: `wr-${runPrefix}-leftover` }],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.destroy") {
+              return { code: 3, stdout: "", stderr: "Error: session not found" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/surviving prefixed host sessions\/windows: session:wr-lp-369-leftover/);
+
+    // A genuinely leaked live lane-tmp-<8hex> session must fail verification even if session.list includes windows,
+    // while a dead carrier temp session resolves.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [
+                    { id: "s-leaked-tmp", label: "lane-tmp-deadbeef", windows: [] },
+                    { id: "s-carrier-tmp", label: "lane-tmp-cafebabe", windows: [] },
+                  ],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.view") {
+              const { session_id } = JSON.parse(argv[5]);
+              if (session_id === "s-carrier-tmp") {
+                return { code: 3, stdout: "", stderr: "Error: session not found" };
+              }
+              return { code: 0, stdout: JSON.stringify({ id: session_id, windows: [] }), stderr: "" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/surviving prefixed host sessions\/windows: session:lane-tmp-deadbeef/);
+
+    // Thrown not-found on session.view and gone errors on window close for owned sessions resolve when verification is clean.
+    let ownedGonePhase = 0;
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              ownedGonePhase += 1;
+              if (ownedGonePhase === 1) {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    sessions: [
+                      { id: "s-excl-throw", label: "proj-11223344" },
+                      {
+                        id: "s-win-gone",
+                        label: "wr55667788.x1a2b-1",
+                        windows: [{ id: "w-1", label: `wr-${runPrefix}-w1` }],
+                      },
+                    ],
+                  }),
+                  stderr: "",
+                };
+              }
+              return { code: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+            }
+            if (argv[4] === "session.view") {
+              const { session_id } = JSON.parse(argv[5]);
+              if (session_id === "s-excl-throw") {
+                throw new Error('rex capture failed (3): Error: session "s-excl-throw" not found');
+              }
+              return { code: 3, stdout: "", stderr: "Error: session not found" };
+            }
+            if (argv[2] === "window" && argv[3] === "close") {
+              throw new Error('rex capture failed (3): Error: session "s-win-gone" not found');
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+        [],
+        { exclusiveSessionIds: new Set(["s-excl-throw"]) },
+      ),
+    ).resolves.toBeUndefined();
+
+    // Non-matching user session label like lane-tmp-release is NOT treated as a run-owned temporary session.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [{ id: "s-user-rel", label: "lane-tmp-release" }],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.view") {
+              return { code: 3, stdout: "", stderr: "Error: session not found" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/session\.view\(s-user-rel\) failed/);
+
+    // A carrier-session capture failure on session.view must NOT be mistaken for disappearance of a leaked lane-tmp session.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [{ id: "session:leak", label: "lane-tmp-deadbeef", windows: [] }],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.view") {
+              throw new Error('rex capture failed (3): session "session:carrier" not found');
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/session:carrier/);
+  });
 });

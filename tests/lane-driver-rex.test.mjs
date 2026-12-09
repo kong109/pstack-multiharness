@@ -1946,9 +1946,8 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
     const stripped = calls.map((c) => stripHostPrefix(c.args));
     expect(stripped).toEqual([
-      ["cp", "--", "/local/src.txt", ":/C:/work/dest.txt"],
       ["ls", "--json"],
-      ["api", "call", "session.create", "{}"],
+      ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/)],
       ["cp", "-s", "session:temp-put-1", "--", "/local/src.txt", ":/C:/work/dest.txt"],
       ["kill", "session:temp-put-1"],
     ]);
@@ -2057,11 +2056,397 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
     const stripped = calls.map((c) => stripHostPrefix(c.args));
     expect(stripped).toEqual([
-      ["cp", "--", "/local/src.txt", ":/C:/locked/file.txt"],
       ["ls", "--json"],
-      ["api", "call", "session.create", "{}"],
+      ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/)],
       ["cp", "-s", "session:temp-put-3", "--", "/local/src.txt", ":/C:/locked/file.txt"],
       ["kill", "session:temp-put-3"],
+    ]);
+  });
+
+  test("zero-session server handles two exec calls and a put sequentially and overlapping without cross-caller teardown", async () => {
+    const createZeroSessionTransport = ({ overlap = false } = {}) => {
+      let nextSession = 1;
+      let nextBlock = 1;
+      /** @type {Map<string, { label: string }>} */
+      const sessions = new Map();
+      /** @type {Map<string, { sessionId: string, output: string }>} */
+      const blocks = new Map();
+      let exec1EnteredWait;
+      const exec1Waiting = new Promise((r) => {
+        exec1EnteredWait = r;
+      });
+      let releaseExec1Wait;
+      const exec1MayFinish = new Promise((r) => {
+        releaseExec1Wait = r;
+      });
+      let exec1Killed;
+      const exec1Done = new Promise((r) => {
+        exec1Killed = r;
+      });
+      let waitCount = 0;
+      let exec1SessionId = null;
+
+      const { transport, calls } = createFakeTransport(async (args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "ls") {
+          const list = Array.from(sessions.entries()).map(([session_id, meta]) => ({
+            session_id,
+            label: meta.label,
+          }));
+          return { code: 0, stdout: JSON.stringify(list) };
+        }
+        if (sub[0] === "api" && sub[2] === "session.create") {
+          const payload = JSON.parse(sub[3] ?? "{}");
+          const sid = `session:temp-${nextSession++}`;
+          sessions.set(sid, { label: typeof payload.label === "string" ? payload.label : "" });
+          return { code: 0, stdout: JSON.stringify({ session_id: sid }) };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_block") {
+          const sid = sub[3];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          const payload = JSON.parse(sub[5] ?? "{}");
+          const cmd = payload?.options?.command ?? [];
+          const helperArg = JSON.parse(cmd[cmd.length - 1] ?? "{}");
+          const outText = Array.isArray(helperArg.argv) ? helperArg.argv.join(" ") : "ok";
+          const bid = `block:b-${nextBlock++}`;
+          blocks.set(bid, { sessionId: sid, output: outText });
+          return { code: 0, stdout: JSON.stringify({ block_id: bid }) };
+        }
+        if (sub[0] === "wait") {
+          const sid = sub[2];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          waitCount += 1;
+          if (overlap && waitCount === 1) {
+            exec1SessionId = sid;
+            exec1EnteredWait();
+            await exec1MayFinish;
+          } else if (overlap && waitCount === 2) {
+            releaseExec1Wait();
+            await exec1Done;
+          }
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          return { code: 0, stdout: JSON.stringify({ exit_code: 0 }) };
+        }
+        if (sub[0] === "capture") {
+          const sid = sub[2];
+          const bid = sub[4];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          const blk = blocks.get(bid);
+          return { code: 0, stdout: frameExecOutput({ code: 0, stdout: blk?.output ?? "" }) };
+        }
+        if (sub[0] === "block" && sub[1] === "close") {
+          const sid = sub[3];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          blocks.delete(sub[4]);
+          return { code: 0, stdout: "" };
+        }
+        if (sub[0] === "cp") {
+          if (sub[1] === "-s") {
+            const sid = sub[2];
+            if (overlap && sid === exec1SessionId) {
+              await exec1Done;
+            }
+            if (!sessions.has(sid)) {
+              return { code: 3, stderr: `Error: session ${sid} not found` };
+            }
+            return { code: 0, stdout: "" };
+          }
+          if (sessions.size === 0) {
+            return {
+              code: 3,
+              stderr: "Error: the server has no session to hold the copy's block; create one with rex new",
+            };
+          }
+          const picked = sessions.keys().next().value;
+          if (overlap && picked === exec1SessionId) {
+            await exec1Done;
+          }
+          if (!sessions.has(picked)) {
+            return { code: 3, stderr: `Error: session ${picked} not found` };
+          }
+          return { code: 0, stdout: "" };
+        }
+        if (sub[0] === "kill") {
+          const sid = sub[1];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          sessions.delete(sid);
+          if (overlap && sid === exec1SessionId) {
+            exec1Killed();
+          }
+          return { code: 0, stdout: "" };
+        }
+        return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+      });
+
+      return { transport, calls, sessions, exec1Waiting };
+    };
+
+    // Sequential: two exec calls and a put on an empty server.
+    {
+      const { transport, sessions } = createZeroSessionTransport({ overlap: false });
+      const driver = createDriver({
+        transport,
+        env: {},
+        existsLocal: (p) => p === "/local/f.txt",
+      });
+
+      const r1 = await driver.exec("linux-box", ["echo", "one"], {});
+      expect(r1.code).toBe(0);
+      expect(r1.stdout).toBe("echo one");
+      expect(sessions.size).toBe(0);
+
+      const r2 = await driver.exec("linux-box", ["echo", "two"], {});
+      expect(r2.code).toBe(0);
+      expect(r2.stdout).toBe("echo two");
+      expect(sessions.size).toBe(0);
+
+      await driver.put("linux-box", "/local/f.txt", "/remote/f.txt");
+      expect(sessions.size).toBe(0);
+    }
+
+    // Overlapping: exec #2 and put start while exec #1's temp session is live,
+    // and exec #1 kills its temp session before exec #2 captures or put finishes.
+    {
+      const { transport, sessions, exec1Waiting } = createZeroSessionTransport({ overlap: true });
+      const driver = createDriver({
+        transport,
+        env: {},
+        existsLocal: (p) => p === "/local/f.txt",
+      });
+
+      const pExec1 = driver.exec("linux-box", ["echo", "first"], {});
+      await exec1Waiting;
+      const pExec2 = driver.exec("linux-box", ["echo", "second"], {});
+      const pPut = driver.put("linux-box", "/local/f.txt", "/remote/f.txt");
+
+      const [r1, r2] = await Promise.all([pExec1, pExec2, pPut]);
+      expect(r1.code).toBe(0);
+      expect(r1.stdout).toBe("echo first");
+      expect(r2.code).toBe(0);
+      expect(r2.stdout).toBe("echo second");
+      expect(sessions.size).toBe(0);
+    }
+  });
+
+  test("cross-process put pins its own temporary session when another driver instance holds the only lane-tmp session", async () => {
+    let nextSession = 1;
+    let nextBlock = 1;
+    /** @type {Map<string, { label: string }>} */
+    const sessions = new Map();
+    let exec1EnteredWait;
+    const exec1Waiting = new Promise((r) => {
+      exec1EnteredWait = r;
+    });
+    let releaseExec1Wait;
+    const exec1MayFinish = new Promise((r) => {
+      releaseExec1Wait = r;
+    });
+    let exec1Killed;
+    const exec1Done = new Promise((r) => {
+      exec1Killed = r;
+    });
+    let exec1SessionId = null;
+    const cpInvocations = [];
+
+    const { transport } = createFakeTransport(async (args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        return {
+          code: 0,
+          stdout: JSON.stringify(
+            Array.from(sessions.entries()).map(([session_id, meta]) => ({
+              session_id,
+              label: meta.label,
+            })),
+          ),
+        };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        const payload = JSON.parse(sub[3] ?? "{}");
+        const sid = `session:xproc-${nextSession++}`;
+        sessions.set(sid, { label: typeof payload.label === "string" ? payload.label : "" });
+        return { code: 0, stdout: JSON.stringify({ session_id: sid }) };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        const sid = sub[3];
+        if (!sessions.has(sid)) return { code: 3, stderr: `Error: session ${sid} not found` };
+        return { code: 0, stdout: JSON.stringify({ block_id: `block:xb-${nextBlock++}` }) };
+      }
+      if (sub[0] === "wait") {
+        exec1SessionId = sub[2];
+        exec1EnteredWait();
+        await exec1MayFinish;
+        return { code: 0, stdout: JSON.stringify({ exit_code: 0 }) };
+      }
+      if (sub[0] === "capture") {
+        if (!sessions.has(sub[2])) return { code: 3, stderr: `Error: session ${sub[2]} not found` };
+        return { code: 0, stdout: frameExecOutput({ code: 0, stdout: "ok" }) };
+      }
+      if (sub[0] === "block" && sub[1] === "close") {
+        return { code: 0, stdout: "" };
+      }
+      if (sub[0] === "cp") {
+        cpInvocations.push(sub);
+        if (sub[1] !== "-s") {
+          const picked = sessions.keys().next().value;
+          releaseExec1Wait();
+          await exec1Done;
+          if (!picked || !sessions.has(picked)) {
+            return { code: 3, stderr: `Error: session ${picked ?? "none"} not found` };
+          }
+          return { code: 0, stdout: "" };
+        }
+        const sid = sub[2];
+        releaseExec1Wait();
+        await exec1Done;
+        if (!sessions.has(sid)) return { code: 3, stderr: `Error: session ${sid} not found` };
+        return { code: 0, stdout: "" };
+      }
+      if (sub[0] === "kill") {
+        sessions.delete(sub[1]);
+        if (sub[1] === exec1SessionId) exec1Killed();
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver1 = createDriver({ transport, env: {} });
+    const driver2 = createDriver({
+      transport,
+      env: {},
+      existsLocal: (p) => p === "/local/x.txt",
+    });
+
+    const pExec = driver1.exec("linux-box", ["echo", "ok"], {});
+    await exec1Waiting;
+    const pPut = driver2.put("linux-box", "/local/x.txt", "/remote/x.txt");
+
+    const [execRes] = await Promise.all([pExec, pPut]);
+    expect(execRes.code).toBe(0);
+    expect(cpInvocations.length).toBe(1);
+    expect(cpInvocations[0][1]).toBe("-s");
+    expect(cpInvocations[0][2]).not.toBe(exec1SessionId);
+    expect(sessions.size).toBe(0);
+  });
+
+  test("user session labeled lane-tmp-release is treated as a normal persistent session by open and exec", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        return {
+          code: 0,
+          stdout: JSON.stringify([{ session_id: "session:user-rel", label: "lane-tmp-release" }]),
+        };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { code: 0, stdout: JSON.stringify({ window_id: "win:w1" }) };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            session_id: "session:user-rel",
+            windows: [{ window_id: "win:w1", panes: [{ block_id: "block:p1" }] }],
+          }),
+        };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        return { code: 0, stdout: JSON.stringify({ block_id: "block:b1" }) };
+      }
+      if (sub[0] === "wait") {
+        return { code: 0, stdout: JSON.stringify({ exit_code: 0 }) };
+      }
+      if (sub[0] === "capture") {
+        return { code: 0, stdout: frameExecOutput({ code: 0, stdout: "hi" }) };
+      }
+      if (sub[0] === "block" && sub[1] === "close") {
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = await driver.open("linux-box", {
+      mode: "window",
+      name: "w1",
+      windows: [{ panes: [{ cwd: "/repo" }] }],
+    });
+    expect(decodeRef(ref).sessionId).toBe("session:user-rel");
+
+    const execRes = await driver.exec("linux-box", ["echo", "hi"], {});
+    expect(execRes.code).toBe(0);
+    expect(execRes.stdout).toBe("hi");
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped.some((sub) => sub[0] === "api" && sub[2] === "session.create")).toBe(false);
+  });
+
+  test("fresh put recovers when the last persistent session exits between discovery and copy", async () => {
+    /** @type {Map<string, { label: string }>} */
+    const sessions = new Map([["session:user", { label: "user-work" }]]);
+    let lsCount = 0;
+
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        lsCount += 1;
+        const list = Array.from(sessions.entries()).map(([session_id, meta]) => ({
+          session_id,
+          label: meta.label,
+        }));
+        if (lsCount === 1) {
+          sessions.delete("session:user");
+        }
+        return { code: 0, stdout: JSON.stringify(list) };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        const payload = JSON.parse(sub[3] ?? "{}");
+        const sid = "session:temp-recover-1";
+        sessions.set(sid, { label: typeof payload.label === "string" ? payload.label : "" });
+        return { code: 0, stdout: JSON.stringify({ session_id: sid }) };
+      }
+      if (sub[0] === "cp" && sub[1] === "-s") {
+        const sid = sub[2];
+        if (!sessions.has(sid)) {
+          return { code: 3, stderr: `Error: session ${sid} not found` };
+        }
+        return { code: 0, stdout: "" };
+      }
+      if (sub[0] === "kill") {
+        sessions.delete(sub[1]);
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      existsLocal: (p) => p === "/local/src.txt",
+    });
+
+    await driver.put("linux-box", "/local/src.txt", "/remote/dest.txt");
+
+    expect(sessions.size).toBe(0);
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped).toEqual([
+      ["ls", "--json"],
+      ["cp", "-s", "session:user", "--", "/local/src.txt", ":/remote/dest.txt"],
+      ["ls", "--json"],
+      ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]{8}"\}$/)],
+      ["cp", "-s", "session:temp-recover-1", "--", "/local/src.txt", ":/remote/dest.txt"],
+      ["kill", "session:temp-recover-1"],
     ]);
   });
 
@@ -2335,7 +2720,12 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     const res = await driver.exec(null, ["echo", "ok"], {});
     expect(res).toEqual({ code: 0, stdout: "ok", stderr: "" });
     const stripped = calls.map((c) => stripHostPrefix(c.args));
-    expect(stripped).toContainEqual(["api", "call", "session.create", "{}"]);
+    expect(stripped).toContainEqual([
+      "api",
+      "call",
+      "session.create",
+      expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/),
+    ]);
     expect(stripped).toContainEqual(["block", "close", "-s", "session:tmp", "block:tmp"]);
     expect(stripped).toContainEqual(["kill", "session:tmp"]);
   });

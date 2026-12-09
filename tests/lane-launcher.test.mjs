@@ -1127,4 +1127,36 @@ describe("installer lane launcher support", () => {
       expect(existsSync(join(root, ".local"))).toBe(false);
     }
   }, 30000);
+
+  test("lane.mjs launcher reports an error and exits non-zero when main never settles", () => {
+    const laneEntryUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lane.mjs",
+      import.meta.url,
+    ).href;
+
+    const unsettled = spawnSync(
+      nodePath(),
+      [
+        "--input-type=module",
+        "-e",
+        `import { runLauncher } from ${JSON.stringify(laneEntryUrl)}; runLauncher([], {}, { run: () => new Promise(() => {}) });`,
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(unsettled.status).not.toBe(0);
+    expect(unsettled.status).toBe(1);
+    expect(unsettled.stderr).toMatch(/did not settle/i);
+
+    const settled = spawnSync(
+      nodePath(),
+      [
+        "--input-type=module",
+        "-e",
+        `import { runLauncher } from ${JSON.stringify(laneEntryUrl)}; runLauncher([], {}, { run: async () => 0 });`,
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(settled.status).toBe(0);
+    expect(settled.stderr).toBe("");
+  });
 });

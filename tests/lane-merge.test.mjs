@@ -1,0 +1,718 @@
+import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
+import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
+import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import { readLane, writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_AUTHOR_NAME: "Lane Test",
+  GIT_AUTHOR_EMAIL: "lane-test@example.com",
+  GIT_COMMITTER_NAME: "Lane Test",
+  GIT_COMMITTER_EMAIL: "lane-test@example.com",
+};
+
+function git(cwd, args, extraEnv = {}) {
+  const res = spawnSync("git", args, {
+    cwd,
+    env: { ...GIT_ENV, ...extraEnv },
+    encoding: "utf8",
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (${res.status}): ${res.stderr || res.stdout}`);
+  }
+  return res.stdout.trim();
+}
+
+async function writeRelFile(root, relPath, content) {
+  const full = join(root, relPath);
+  await mkdir(dirname(full), { recursive: true });
+  await writeFile(full, content, "utf8");
+  return full;
+}
+
+async function withTempDir(fn) {
+  const dir = await mkdtemp(join(tmpdir(), "lane-merge-"));
+  try {
+    await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function makeEditorScript(dir, message = "automated commit message") {
+  const scriptPath = join(dir, "fake-editor.sh");
+  await writeFile(scriptPath, `#!/bin/sh\nprintf '%s\\n' ${JSON.stringify(message)} > "$1"\n`, "utf8");
+  await chmod(scriptPath, 0o755);
+  return scriptPath;
+}
+
+async function initRepo(repoDir, files = {}) {
+  await mkdir(repoDir, { recursive: true });
+  git(repoDir, ["init", "-b", "main"]);
+  await writeRelFile(repoDir, "README.md", "hello\n");
+  for (const [relPath, content] of Object.entries(files)) {
+    await writeRelFile(repoDir, relPath, content);
+  }
+  git(repoDir, ["add", "."]);
+  git(repoDir, ["commit", "-m", "init"]);
+  return realpath(repoDir);
+}
+
+async function addWorktree(repoDir, wtDir, branch, startPoint = undefined) {
+  const args = ["worktree", "add", "-b", branch, wtDir];
+  if (startPoint) args.push(startPoint);
+  git(repoDir, args);
+  return realpath(wtDir);
+}
+
+async function commitFile(repoDir, relPath, content, message) {
+  await writeRelFile(repoDir, relPath, content);
+  git(repoDir, ["add", relPath]);
+  git(repoDir, ["commit", "-m", message]);
+}
+
+async function createCtx({ cwd, rootDir, env = {}, driver = createTestDriver() }) {
+  const configDir = join(rootDir, ".xdg-config", "lane");
+  const stateDir = join(rootDir, ".xdg-state", "lane");
+  await mkdir(configDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+
+  let stdout = "";
+  let stderr = "";
+  const ctx = defaultContext({
+    cwd,
+    env: { ...GIT_ENV, ...env },
+    dirs: { config: configDir, state: stateDir },
+    driverFor: async () => driver,
+    stdout: {
+      write(chunk) {
+        stdout += String(chunk);
+        return true;
+      },
+    },
+    stderr: {
+      write(chunk) {
+        stderr += String(chunk);
+        return true;
+      },
+    },
+  });
+
+  return {
+    ctx,
+    driver,
+    readOut: () => ({ stdout, stderr }),
+  };
+}
+
+async function runLane(argv, opts) {
+  const { ctx, driver, readOut } = await createCtx(opts);
+  const code = await main(argv, ctx);
+  const { stdout, stderr } = readOut();
+  return { code, stdout, stderr, driver, ctx };
+}
+
+function makeLane(overrides) {
+  return {
+    handle: "feat",
+    project: "test-project",
+    host: "local",
+    mux: "rex",
+    worktree: "/tmp/wt",
+    branch: "feat",
+    base: "main",
+    agent: null,
+    session: null,
+    launch: null,
+    epoch: null,
+    extraWindows: [],
+    mode: "window",
+    target: null,
+    parentSession: null,
+    headless: true,
+    homecoming: null,
+    createdAt: "2026-12-09T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function branchesOf(repoDir) {
+  const out = git(repoDir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+  return out ? out.split("\n").filter(Boolean) : [];
+}
+
+test("default merge merges branch into main, removes worktree and branch", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "feat-a"), "feat-a");
+    await commitFile(wt, "feature.txt", "alpha\n", "add feature");
+
+    const { ctx } = await createCtx({ cwd: repo, rootDir: tmp });
+    await writeLane(ctx.local, makeLane({ handle: "feat-a", worktree: wt, branch: "feat-a" }));
+
+    const res = await runLane(["merge", "feat-a"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toContain("Merging 'feat-a' into 'main'...");
+    expect(res.stdout).toContain("✓ Merged 'feat-a'");
+    expect(res.stdout).toContain("✓ Successfully merged and cleaned up 'feat-a'");
+
+    expect(await readFile(join(repo, "feature.txt"), "utf8")).toBe("alpha\n");
+    expect(existsSync(wt)).toBe(false);
+    expect(branchesOf(repo)).not.toContain("feat-a");
+  });
+});
+
+test("record-less git worktree (without lane.json) merges and cleans up", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-plain"), "plain-branch");
+    await commitFile(wt, "plain.txt", "ok\n", "plain commit");
+
+    const res = await runLane(["merge", "plain-branch"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(await readFile(join(repo, "plain.txt"), "utf8")).toBe("ok\n");
+    expect(existsSync(wt)).toBe(false);
+    expect(branchesOf(repo)).not.toContain("plain-branch");
+  });
+});
+
+test("--into merges into a specified branch (both non-checked-out and linked worktree)", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    git(repo, ["branch", "release"]);
+    const wt = await addWorktree(repo, join(tmp, "wt-into"), "feat-into", "release");
+    await commitFile(wt, "rel.txt", "v1\n", "release change");
+
+    const res = await runLane(["merge", "--into", "release", "feat-into"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Merging 'feat-into' into 'release'...");
+    expect(git(repo, ["branch", "--show-current"])).toBe("release");
+    expect(await readFile(join(repo, "rel.txt"), "utf8")).toBe("v1\n");
+
+    git(repo, ["switch", "main"]);
+    const targetWt = await addWorktree(repo, join(tmp, "wt-develop"), "develop");
+    const srcWt = await addWorktree(repo, join(tmp, "wt-dev-feat"), "dev-feat", "develop");
+    await commitFile(srcWt, "dev.txt", "from-dev\n", "dev commit");
+
+    const res2 = await runLane(["merge", "--into", "develop", "dev-feat"], { cwd: repo, rootDir: tmp });
+    expect(res2.code).toBe(0);
+    expect(res2.stdout).toContain("Merging 'dev-feat' into 'develop'...");
+    expect(await readFile(join(targetWt, "dev.txt"), "utf8")).toBe("from-dev\n");
+    expect(git(repo, ["branch", "--show-current"])).toBe("main");
+    expect(existsSync(srcWt)).toBe(false);
+  });
+});
+
+test("Lane.base is used when local branch exists and falls back to default branch when missing", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    git(repo, ["branch", "dev-base"]);
+
+    const wt1 = await addWorktree(repo, join(tmp, "wt-base-ok"), "feat-base-ok", "dev-base");
+    await commitFile(wt1, "base1.txt", "1\n", "base1");
+    const { ctx } = await createCtx({ cwd: repo, rootDir: tmp });
+    await writeLane(ctx.local, makeLane({ handle: "feat-base-ok", worktree: wt1, branch: "feat-base-ok", base: "dev-base" }));
+
+    const res1 = await runLane(["merge", "feat-base-ok"], { cwd: repo, rootDir: tmp });
+    expect(res1.code).toBe(0);
+    expect(res1.stdout).toContain("Merging 'feat-base-ok' into 'dev-base'...");
+
+    git(repo, ["switch", "main"]);
+    const wt2 = await addWorktree(repo, join(tmp, "wt-base-gone"), "feat-base-gone");
+    await commitFile(wt2, "base2.txt", "2\n", "base2");
+    await writeLane(ctx.local, makeLane({ handle: "feat-base-gone", worktree: wt2, branch: "feat-base-gone", base: "deleted-base" }));
+
+    const res2 = await runLane(["merge", "feat-base-gone"], { cwd: repo, rootDir: tmp });
+    expect(res2.code).toBe(0);
+    expect(res2.stdout).toContain("Merging 'feat-base-gone' into 'main'...");
+    expect(await readFile(join(repo, "base2.txt"), "utf8")).toBe("2\n");
+  });
+});
+
+test("unstaged/untracked changes in source are refused unless --ignore-uncommitted or --keep", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-dirty"), "feat-dirty");
+    await commitFile(wt, "committed.txt", "yes\n", "committed");
+    await writeRelFile(wt, "untracked.txt", "temp\n");
+
+    const refused = await runLane(["merge", "feat-dirty"], { cwd: repo, rootDir: tmp });
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("unstaged or untracked");
+    expect(existsSync(wt)).toBe(true);
+
+    const kept = await runLane(["merge", "--keep", "feat-dirty"], { cwd: repo, rootDir: tmp });
+    expect(kept.code).toBe(0);
+    expect(kept.stdout).toContain("Worktree, window, and branch kept");
+    expect(await readFile(join(repo, "committed.txt"), "utf8")).toBe("yes\n");
+    expect(existsSync(wt)).toBe(true);
+    expect(branchesOf(repo)).toContain("feat-dirty");
+
+    const wt2 = await addWorktree(repo, join(tmp, "wt-ignore"), "feat-ignore");
+    await commitFile(wt2, "ig.txt", "ok\n", "ig");
+    await writeRelFile(wt2, "staged.txt", "not committed\n");
+    git(wt2, ["add", "staged.txt"]);
+    await writeRelFile(wt2, "scratch.txt", "untracked\n");
+
+    const ignored = await runLane(["merge", "--ignore-uncommitted", "feat-ignore"], { cwd: repo, rootDir: tmp });
+    expect(ignored.code).toBe(0);
+    expect(ignored.stdout).not.toContain("Committed staged changes");
+    expect(await readFile(join(repo, "ig.txt"), "utf8")).toBe("ok\n");
+    expect(existsSync(join(repo, "staged.txt"))).toBe(false);
+  });
+});
+
+test("staged changes in source worktree are committed before merge", async () => {
+  await withTempDir(async (tmp) => {
+    const editor = await makeEditorScript(tmp, "auto staged commit");
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-staged"), "feat-staged");
+    await writeRelFile(wt, "staged.txt", "staged-body\n");
+    git(wt, ["add", "staged.txt"]);
+
+    const res = await runLane(["merge", "feat-staged"], {
+      cwd: repo,
+      rootDir: tmp,
+      env: { GIT_EDITOR: editor },
+    });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("✓ Committed staged changes");
+    expect(await readFile(join(repo, "staged.txt"), "utf8")).toBe("staged-body\n");
+  });
+});
+
+test("--rebase and config merge_strategy: rebase produce linear history", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-reb"), "feat-reb");
+    await commitFile(repo, "main-only.txt", "m\n", "main advance");
+    await commitFile(wt, "feat-only.txt", "f\n", "feat commit");
+
+    const res = await runLane(["merge", "--rebase", "feat-reb"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Rebasing 'feat-reb' onto 'main'...");
+    const parents = git(repo, ["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ");
+    expect(parents.length).toBe(2);
+    expect(await readFile(join(repo, "feat-only.txt"), "utf8")).toBe("f\n");
+
+    await writeRelFile(tmp, ".xdg-config/lane/config.yaml", "merge_strategy: rebase\n");
+    const wt2 = await addWorktree(repo, join(tmp, "wt-reb-cfg"), "feat-reb-cfg");
+    await commitFile(repo, "main-only2.txt", "m2\n", "main advance 2");
+    await commitFile(wt2, "feat-only2.txt", "f2\n", "feat commit 2");
+
+    const res2 = await runLane(["merge", "feat-reb-cfg"], { cwd: repo, rootDir: tmp });
+    expect(res2.code).toBe(0);
+    expect(res2.stdout).toContain("Rebasing 'feat-reb-cfg' onto 'main'...");
+    const parents2 = git(repo, ["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ");
+    expect(parents2.length).toBe(2);
+  });
+});
+
+test("--squash and config merge_strategy: squash create a single commit on target", async () => {
+  await withTempDir(async (tmp) => {
+    const editor = await makeEditorScript(tmp, "squashed feature");
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-sq"), "feat-sq");
+    await commitFile(wt, "a.txt", "a\n", "commit a");
+    await commitFile(wt, "b.txt", "b\n", "commit b");
+    const beforeCount = Number(git(repo, ["rev-list", "--count", "HEAD"]));
+
+    const res = await runLane(["merge", "--squash", "feat-sq"], {
+      cwd: repo,
+      rootDir: tmp,
+      env: { GIT_EDITOR: editor },
+    });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Staged squashed changes. Please provide a commit message in your editor.");
+    const afterCount = Number(git(repo, ["rev-list", "--count", "HEAD"]));
+    expect(afterCount).toBe(beforeCount + 1);
+    expect(git(repo, ["log", "-1", "--pretty=%s"])).toBe("squashed feature");
+    expect(await readFile(join(repo, "a.txt"), "utf8")).toBe("a\n");
+    expect(await readFile(join(repo, "b.txt"), "utf8")).toBe("b\n");
+
+    await writeRelFile(tmp, ".xdg-config/lane/config.yaml", "merge_strategy: squash\n");
+    const wt2 = await addWorktree(repo, join(tmp, "wt-sq-cfg"), "feat-sq-cfg");
+    await commitFile(wt2, "c.txt", "c\n", "commit c");
+    await commitFile(wt2, "d.txt", "d\n", "commit d");
+
+    const res2 = await runLane(["merge", "feat-sq-cfg"], {
+      cwd: repo,
+      rootDir: tmp,
+      env: { GIT_EDITOR: editor },
+    });
+    expect(res2.code).toBe(0);
+    expect(Number(git(repo, ["rev-list", "--count", "HEAD"]))).toBe(afterCount + 1);
+  });
+});
+
+test("-k/--keep and --cleanup overriding merge_keep: true", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    await writeRelFile(tmp, ".xdg-config/lane/config.yaml", "merge_keep: true\n");
+
+    const wt1 = await addWorktree(repo, join(tmp, "wt-k1"), "feat-k1");
+    await commitFile(wt1, "k1.txt", "1\n", "k1");
+    const res1 = await runLane(["merge", "feat-k1"], { cwd: repo, rootDir: tmp });
+    expect(res1.code).toBe(0);
+    expect(res1.stdout).toContain("Worktree, window, and branch kept");
+    expect(existsSync(wt1)).toBe(true);
+
+    const wt2 = await addWorktree(repo, join(tmp, "wt-k2"), "feat-k2");
+    await commitFile(wt2, "k2.txt", "2\n", "k2");
+    const res2 = await runLane(["merge", "--cleanup", "feat-k2"], { cwd: repo, rootDir: tmp });
+    expect(res2.code).toBe(0);
+    expect(res2.stdout).toContain("✓ Successfully merged and cleaned up 'feat-k2'");
+    expect(existsSync(wt2)).toBe(false);
+    expect(branchesOf(repo)).not.toContain("feat-k2");
+
+    await writeRelFile(tmp, ".xdg-config/lane/config.yaml", "merge_keep: false\n");
+    const wt3 = await addWorktree(repo, join(tmp, "wt-k3"), "feat-k3");
+    await commitFile(wt3, "k3.txt", "3\n", "k3");
+    const res3 = await runLane(["merge", "-k", "feat-k3"], { cwd: repo, rootDir: tmp });
+    expect(res3.code).toBe(0);
+    expect(existsSync(wt3)).toBe(true);
+  });
+});
+
+test("pre_merge and pre_remove hooks respect -n/--no-verify and --no-hooks", async () => {
+  await withTempDir(async (tmp) => {
+    const hookLog = join(tmp, "hooks.log");
+    const repo = await initRepo(join(tmp, "repo"), {
+      ".lane.yaml": [
+        "pre_merge:",
+        `  - 'printf "pre_merge:%s:%s:%s\\n" "$LANE_HANDLE" "$LANE_BRANCH_NAME" "$LANE_TARGET_BRANCH" >> ${JSON.stringify(hookLog)}'`,
+        "pre_remove:",
+        `  - 'printf "pre_remove:%s\\n" "$LANE_HANDLE" >> ${JSON.stringify(hookLog)}'`,
+        "",
+      ].join("\n"),
+    });
+
+    const wt1 = await addWorktree(repo, join(tmp, "wt-h1"), "feat-h1");
+    await commitFile(wt1, "h1.txt", "1\n", "h1");
+    const res1 = await runLane(["merge", "feat-h1"], { cwd: repo, rootDir: tmp });
+    expect(res1.code).toBe(0);
+    expect(res1.stdout).toContain("Running pre-merge commands...");
+    expect(res1.stdout).toContain("Running pre-remove commands...");
+    const log1 = await readFile(hookLog, "utf8");
+    expect(log1).toContain("pre_merge:wt-h1:feat-h1:main");
+    expect(log1).toContain("pre_remove:wt-h1");
+
+    await writeFile(hookLog, "", "utf8");
+    const wt2 = await addWorktree(repo, join(tmp, "wt-h2"), "feat-h2");
+    await commitFile(wt2, "h2.txt", "2\n", "h2");
+    const res2 = await runLane(["merge", "-n", "feat-h2"], { cwd: repo, rootDir: tmp });
+    expect(res2.code).toBe(0);
+    expect(res2.stdout).not.toContain("Running pre-merge commands...");
+    expect(res2.stdout).toContain("Running pre-remove commands...");
+    const log2 = await readFile(hookLog, "utf8");
+    expect(log2).not.toContain("pre_merge:");
+    expect(log2).toContain("pre_remove:wt-h2");
+
+    await writeFile(hookLog, "", "utf8");
+    const wt3 = await addWorktree(repo, join(tmp, "wt-h3"), "feat-h3");
+    await commitFile(wt3, "h3.txt", "3\n", "h3");
+    const res3 = await runLane(["merge", "--no-hooks", "feat-h3"], { cwd: repo, rootDir: tmp });
+    expect(res3.code).toBe(0);
+    expect(res3.stdout).not.toContain("Running pre-merge commands...");
+    expect(res3.stdout).not.toContain("Running pre-remove commands...");
+    expect(await readFile(hookLog, "utf8")).toBe("");
+  });
+});
+
+test("--notification succeeds best-effort even when notification binary fails", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-notif"), "feat-notif");
+    await commitFile(wt, "n.txt", "ok\n", "notif");
+
+    const res = await runLane(["merge", "--notification", "feat-notif"], {
+      cwd: repo,
+      rootDir: tmp,
+    });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("✓ Merged 'feat-notif'");
+  });
+});
+
+test("conflicting flags return exit code 2", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+
+    const r1 = await runLane(["merge", "--keep", "--cleanup"], { cwd: repo, rootDir: tmp });
+    expect(r1.code).toBe(2);
+    expect(r1.stderr).toContain("--keep");
+
+    const r2 = await runLane(["merge", "--rebase", "--squash"], { cwd: repo, rootDir: tmp });
+    expect(r2.code).toBe(2);
+    expect(r2.stderr).toContain("--rebase");
+  });
+});
+
+test("merge, rebase, and squash conflicts exit 1 with expected git states", async () => {
+  await withTempDir(async (tmp) => {
+    const repo1 = await initRepo(join(tmp, "repo1"), { "conflict.txt": "base\n" });
+    const wt1 = await addWorktree(repo1, join(tmp, "wt-c1"), "feat-c1");
+    await commitFile(repo1, "conflict.txt", "main-change\n", "main edit");
+    await commitFile(wt1, "conflict.txt", "feat-change\n", "feat edit");
+
+    const r1 = await runLane(["merge", "feat-c1"], { cwd: repo1, rootDir: tmp });
+    expect(r1.code).toBe(1);
+    expect(git(repo1, ["status", "--porcelain"])).toBe("");
+    expect(existsSync(join(repo1, ".git", "MERGE_HEAD"))).toBe(false);
+
+    const r2 = await runLane(["merge", "--squash", "feat-c1"], { cwd: repo1, rootDir: tmp });
+    expect(r2.code).toBe(1);
+    expect(git(repo1, ["status", "--porcelain"])).toBe("");
+
+    const r3 = await runLane(["merge", "--rebase", "feat-c1"], { cwd: repo1, rootDir: tmp });
+    expect(r3.code).toBe(1);
+    expect(r3.stderr).toContain("rebase");
+    const wt1GitDir = git(wt1, ["rev-parse", "--git-dir"]);
+    const resolvedWt1GitDir = wt1GitDir.startsWith("/") ? wt1GitDir : join(wt1, wt1GitDir);
+    const inRebase =
+      existsSync(join(resolvedWt1GitDir, "rebase-merge")) ||
+      existsSync(join(resolvedWt1GitDir, "rebase-apply"));
+    expect(inRebase).toBe(true);
+  });
+});
+
+test("refusals: target dirty, main worktree, detached HEAD, self-merge, nonexistent", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-ok"), "feat-ok");
+    await commitFile(wt, "ok.txt", "ok\n", "ok");
+
+    const missing = await runLane(["merge", "does-not-exist"], { cwd: repo, rootDir: tmp });
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("Worktree 'does-not-exist' not found. Use 'lane list' to see available worktrees.");
+
+    const mainRefuse = await runLane(["merge"], { cwd: repo, rootDir: tmp });
+    expect(mainRefuse.code).toBe(1);
+    expect(mainRefuse.stderr).toContain("main worktree");
+
+    const selfRefuse = await runLane(["merge", "--into", "feat-ok", "feat-ok"], { cwd: repo, rootDir: tmp });
+    expect(selfRefuse.code).toBe(1);
+    expect(selfRefuse.stderr).toContain("into itself");
+
+    const wtDetached = join(tmp, "wt-detached");
+    git(repo, ["worktree", "add", "--detach", wtDetached, "HEAD"]);
+    const detachedRefuse = await runLane(["merge"], { cwd: wtDetached, rootDir: tmp });
+    expect(detachedRefuse.code).toBe(1);
+    expect(detachedRefuse.stderr).toContain("detached HEAD");
+
+    await writeRelFile(repo, "README.md", "dirty-tracked\n");
+    const dirtyTarget = await runLane(["merge", "feat-ok"], { cwd: repo, rootDir: tmp });
+    expect(dirtyTarget.code).toBe(1);
+    expect(dirtyTarget.stderr).toContain("uncommitted changes");
+
+    git(repo, ["checkout", "--", "README.md"]);
+    await writeRelFile(repo, "untracked-in-target.txt", "fine\n");
+    const okWithUntracked = await runLane(["merge", "feat-ok"], { cwd: repo, rootDir: tmp });
+    expect(okWithUntracked.code).toBe(0);
+  });
+});
+
+test("focuses target window via driver.find + driver.focus before removeLane closes lane session", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"), {
+      ".lane.yaml": "window_prefix: 'wm-'\n",
+    });
+    const wt = await addWorktree(repo, join(tmp, "wt-focus"), "feat-focus");
+    await commitFile(wt, "f.txt", "1\n", "f");
+
+    const order = [];
+    const baseDriver = createTestDriver();
+    const targetSession = await baseDriver.open(null, {
+      name: "wm-main",
+      cwd: repo,
+      windows: [{ panes: [{ run: "shell" }] }],
+      mode: "window",
+      focus: false,
+    });
+    const laneSession = await baseDriver.open(null, {
+      name: "wm-feat-focus",
+      cwd: wt,
+      windows: [{ panes: [{ run: "agent", agent: true }] }],
+      mode: "window",
+      focus: true,
+    });
+
+    const driver = {
+      ...baseDriver,
+      async find(host, name) {
+        order.push(`find:${name}`);
+        return baseDriver.find(host, name);
+      },
+      async focus(session) {
+        order.push(`focus:${session}`);
+        return baseDriver.focus(session);
+      },
+      async close(session) {
+        order.push(`close:${session}`);
+        return baseDriver.close(session);
+      },
+    };
+
+    const { ctx } = await createCtx({ cwd: repo, rootDir: tmp, driver });
+    await writeLane(
+      ctx.local,
+      makeLane({
+        handle: "feat-focus",
+        worktree: wt,
+        branch: "feat-focus",
+        headless: false,
+        session: laneSession,
+      }),
+    );
+
+    const res = await runLane(["merge", "feat-focus"], { cwd: repo, rootDir: tmp, driver });
+    expect(res.code).toBe(0);
+    const findIdx = order.indexOf("find:wm-main");
+    const focusIdx = order.indexOf(`focus:${targetSession}`);
+    const closeIdx = order.indexOf(`close:${laneSession}`);
+    expect(findIdx).toBeGreaterThanOrEqual(0);
+    expect(focusIdx).toBeGreaterThan(findIdx);
+    expect(closeIdx).toBeGreaterThan(focusIdx);
+  });
+});
+
+async function setupRemoteFixture(tmp, handle, branch) {
+  const originBare = join(tmp, "origin.git");
+  await mkdir(originBare, { recursive: true });
+  git(originBare, ["init", "--bare", "-b", "main"]);
+
+  const seed = await initRepo(join(tmp, "seed"), { "shared.txt": "base\n" });
+  git(seed, ["remote", "add", "origin", originBare]);
+  git(seed, ["push", "-u", "origin", "main"]);
+
+  const localRepo = join(tmp, "local", "origin");
+  await mkdir(join(tmp, "local"), { recursive: true });
+  git(tmp, ["clone", originBare, localRepo]);
+  const realLocalRepo = await realpath(localRepo);
+
+  const remoteProjects = join(tmp, "remote-projects");
+  const remoteRepo = join(remoteProjects, "origin");
+  await mkdir(remoteProjects, { recursive: true });
+  git(tmp, ["clone", originBare, remoteRepo]);
+  const realRemoteRepo = await realpath(remoteRepo);
+
+  const remoteWt = await addWorktree(
+    realRemoteRepo,
+    join(remoteProjects, "origin__worktrees", handle),
+    branch,
+  );
+
+  await writeRelFile(
+    tmp,
+    ".xdg-config/lane/config.yaml",
+    [
+      "hosts:",
+      "  box:",
+      "    os: linux",
+      `    projects: ${remoteProjects}`,
+      "    rex: box-rex",
+      "",
+    ].join("\n"),
+  );
+
+  const driver = createTestDriver();
+  const { ctx } = await createCtx({ cwd: realLocalRepo, rootDir: tmp, driver });
+  const lane = makeLane({
+    handle,
+    project: "origin",
+    host: "box",
+    mux: "rex",
+    worktree: remoteWt,
+    branch,
+    base: "main",
+    headless: true,
+  });
+  await writeLane(ctx.local, lane);
+  await writePointer(ctx, lane);
+
+  return { originBare, localRepo: realLocalRepo, remoteRepo: realRemoteRepo, remoteWt, driver, lane };
+}
+
+test("remote merge via comeHome: landed cleans up local copy and remote lane", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, remoteRepo, remoteWt, driver } = await setupRemoteFixture(
+      tmp,
+      "rem-ok",
+      "rem-ok",
+    );
+    await commitFile(remoteWt, "remote.txt", "from-box\n", "remote work");
+
+    const res = await runLane(["merge", "rem-ok"], { cwd: localRepo, rootDir: tmp, driver });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Merging 'rem-ok' into 'main'...");
+    expect(res.stdout).toContain("✓ Merged 'rem-ok'");
+    expect(res.stdout).toContain("✓ Successfully merged and cleaned up 'rem-ok'");
+
+    expect(await readFile(join(localRepo, "remote.txt"), "utf8")).toBe("from-box\n");
+    expect(existsSync(remoteWt)).toBe(false);
+    expect(branchesOf(remoteRepo)).not.toContain("rem-ok");
+    expect(branchesOf(localRepo)).not.toContain("rem-ok");
+  });
+});
+
+test("remote merge via comeHome: conflicted leaves remote untouched and resumes after resolution", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, remoteWt, driver } = await setupRemoteFixture(
+      tmp,
+      "rem-conf",
+      "rem-conf",
+    );
+    await commitFile(localRepo, "shared.txt", "local-version\n", "local edit");
+    await commitFile(remoteWt, "shared.txt", "remote-version\n", "remote edit");
+
+    const first = await runLane(["merge", "rem-conf"], { cwd: localRepo, rootDir: tmp, driver });
+    expect(first.code).toBe(1);
+    expect(first.stderr).toContain("'rem-conf' on 'box' is untouched");
+    expect(existsSync(remoteWt)).toBe(true);
+
+    const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+    const hostLane = await readLane(ctx.local, remoteWt);
+    expect(hostLane?.homecoming?.stage).toBe("conflicted");
+    const copyPath = hostLane?.homecoming?.local;
+    expect(typeof copyPath).toBe("string");
+    expect(existsSync(copyPath)).toBe(true);
+
+    await writeRelFile(copyPath, "shared.txt", "resolved-version\n");
+    git(copyPath, ["add", "shared.txt"]);
+    git(copyPath, ["commit", "-m", "resolve"]);
+    git(copyPath, ["merge", "-s", "ours", "-m", "sync main", "main"]);
+
+    const second = await runLane(["merge", "rem-conf"], { cwd: localRepo, rootDir: tmp, driver });
+    expect(second.code).toBe(0);
+    expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved-version\n");
+    expect(existsSync(copyPath)).toBe(false);
+    expect(existsSync(remoteWt)).toBe(false);
+  });
+});
+
+test("remote merge with --keep merges, cleans local copy, and keeps remote lane", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, remoteRepo, remoteWt, driver } = await setupRemoteFixture(
+      tmp,
+      "rem-keep",
+      "rem-keep",
+    );
+    await commitFile(remoteWt, "kept.txt", "stay\n", "remote kept work");
+
+    const res = await runLane(["merge", "--keep", "rem-keep"], { cwd: localRepo, rootDir: tmp, driver });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Remote workspace, agent and branch kept");
+    expect(await readFile(join(localRepo, "kept.txt"), "utf8")).toBe("stay\n");
+    expect(existsSync(remoteWt)).toBe(true);
+    expect(branchesOf(remoteRepo)).toContain("rem-keep");
+    expect(branchesOf(localRepo)).not.toContain("rem-keep");
+  });
+});

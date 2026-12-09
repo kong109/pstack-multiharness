@@ -1,16 +1,602 @@
-import { EXIT } from "../errors.mjs";
+import { realpath } from "node:fs/promises";
+import { basename, resolve } from "node:path";
+import { UsageError } from "../cli.mjs";
+import { LaneError } from "../errors.mjs";
+import {
+  abortMerge,
+  defaultBranch,
+  isClean,
+  localBranchExists,
+  mainWorktreeRoot,
+  mergeInWorktree,
+  normalizeGitPath,
+  probeGitDir,
+  rebaseOnto,
+  resetHard,
+  switchBranch,
+  worktreeList,
+} from "../git.mjs";
+import { comeHome } from "../homecoming.mjs";
+import { runHooks } from "../hooks.mjs";
+import { findLane, findTarget, sessionName } from "../lanes.mjs";
+import { removeLane } from "../teardown.mjs";
+
+/**
+ * @typedef {import("../types.mjs").Config} Config
+ * @typedef {import("../types.mjs").Context} Context
+ * @typedef {import("../types.mjs").Target} Target
+ * @typedef {"merge" | "rebase" | "squash"} MergeStrategy
+ */
+
+/**
+ * Tagged error for merge/rebase conflicts so remote homecoming can distinguish
+ * conflicts from unexpected failures without matching error strings.
+ */
+export class MergeConflictError extends LaneError {
+  /**
+   * @param {string} message
+   */
+  constructor(message) {
+    super("error", message);
+    this.name = "MergeConflictError";
+  }
+}
+
+/**
+ * @param {string} targetPath
+ * @returns {Promise<string>}
+ */
+async function canonicalPath(targetPath) {
+  try {
+    return normalizeGitPath(await realpath(targetPath));
+  } catch {
+    return normalizeGitPath(resolve(targetPath));
+  }
+}
+
+/**
+ * @param {string} a
+ * @param {string} b
+ * @returns {Promise<boolean>}
+ */
+async function samePath(a, b) {
+  if (normalizeGitPath(resolve(a)) === normalizeGitPath(resolve(b))) return true;
+  return (await canonicalPath(a)) === (await canonicalPath(b));
+}
+
+/**
+ * @param {unknown} err
+ * @returns {string}
+ */
+function errorDetail(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Resolve and validate CLI options for `lane merge` against config defaults.
+ *
+ * @param {Record<string, unknown>} args
+ * @param {Config} config
+ * @returns {{
+ *   name: string | null,
+ *   into: string | null,
+ *   strategy: MergeStrategy,
+ *   keep: boolean,
+ *   noVerify: boolean,
+ *   noHooks: boolean,
+ *   ignoreUncommitted: boolean,
+ *   notification: boolean,
+ * }}
+ */
+export function resolveMergeOptions(args, config) {
+  const flags = /** @type {Record<string, unknown>} */ (args?.flags ?? args ?? {});
+  const positionals = /** @type {Record<string, unknown>} */ (args?.positionals ?? {});
+
+  const flagKeep = Boolean(flags.keep);
+  const flagCleanup = Boolean(flags.cleanup);
+  if (flagKeep && flagCleanup) {
+    throw new UsageError('flags "--keep" and "--cleanup" cannot be used together');
+  }
+
+  const flagRebase = Boolean(flags.rebase);
+  const flagSquash = Boolean(flags.squash);
+  if (flagRebase && flagSquash) {
+    throw new UsageError('flags "--rebase" and "--squash" cannot be used together');
+  }
+
+  /** @type {MergeStrategy} */
+  let strategy = "merge";
+  if (flagRebase) {
+    strategy = "rebase";
+  } else if (flagSquash) {
+    strategy = "squash";
+  } else if (
+    config?.merge_strategy === "rebase" ||
+    config?.merge_strategy === "squash" ||
+    config?.merge_strategy === "merge"
+  ) {
+    strategy = config.merge_strategy;
+  }
+
+  const keep = flagCleanup ? false : flagKeep || Boolean(config?.merge_keep);
+
+  const rawInto = flags.into;
+  const into = typeof rawInto === "string" && rawInto.length > 0 ? rawInto : null;
+
+  const rawName = positionals.name ?? args?.name;
+  const name = typeof rawName === "string" && rawName.length > 0 ? rawName : null;
+
+  return {
+    name,
+    into,
+    strategy,
+    keep,
+    noVerify: Boolean(flags["no-verify"]),
+    noHooks: Boolean(flags["no-hooks"]),
+    ignoreUncommitted: Boolean(flags["ignore-uncommitted"]),
+    notification: Boolean(flags.notification),
+  };
+}
+
+/**
+ * @param {Context} context
+ * @param {string} branch
+ * @param {string} targetBranch
+ * @returns {Promise<void>}
+ */
+async function sendMergeNotification(context, branch, targetBranch) {
+  const title = "lane merge";
+  const body = `Merged '${branch}' into '${targetBranch}'`;
+  try {
+    if (context.local.os === "macos") {
+      const script = `display notification ${JSON.stringify(body)} with title ${JSON.stringify(title)}`;
+      await context.local.exec(["osascript", "-e", script]);
+    } else if (context.local.os === "linux") {
+      await context.local.exec(["notify-send", title, body]);
+    }
+  } catch {
+  }
+}
+
+/**
+ * Execute the local merge pipeline for a branch in `sourceWorktree`.
+ *
+ * @param {Context} context
+ * @param {{
+ *   config: Config,
+ *   mainRoot: string,
+ *   sourceWorktree: string,
+ *   branch: string,
+ *   handle: string,
+ *   base: string | null,
+ *   into: string | null,
+ *   strategy: MergeStrategy,
+ *   effectiveKeep: boolean,
+ *   ignoreUncommitted: boolean,
+ *   noVerify: boolean,
+ *   noHooks: boolean,
+ * }} opts
+ * @returns {Promise<{
+ *   branch: string,
+ *   targetBranch: string,
+ *   targetWorktree: string,
+ *   targetWindowName: string,
+ *   committedStaged: boolean,
+ * }>}
+ */
+export async function executeLocalMerge(context, opts) {
+  const {
+    config,
+    mainRoot,
+    sourceWorktree,
+    branch,
+    handle,
+    base,
+    into,
+    strategy,
+    effectiveKeep,
+    ignoreUncommitted,
+    noVerify,
+    noHooks,
+  } = opts;
+
+  const mainBranch = config.main_branch || (await defaultBranch(context.local, mainRoot));
+
+  /** @type {string} */
+  let targetBranch;
+  if (into) {
+    targetBranch = into;
+  } else if (base && (await localBranchExists(context.local, mainRoot, base))) {
+    targetBranch = base;
+  } else {
+    targetBranch = mainBranch;
+  }
+
+  if (branch === targetBranch) {
+    throw new LaneError("error", `Cannot merge branch '${branch}' into itself.`);
+  }
+
+  const worktrees = await worktreeList(context.local, mainRoot);
+  const targetEntry = worktrees.find((wt) => !wt.bare && wt.branch === targetBranch) ?? null;
+
+  let targetWorktree = mainRoot;
+  let targetWindowName = mainBranch;
+  if (targetEntry && !targetEntry.isMain && !(await samePath(targetEntry.path, mainRoot))) {
+    targetWorktree = targetEntry.path;
+    targetWindowName = basename(normalizeGitPath(targetEntry.path)) || targetBranch;
+  }
+
+  const sourceStatus = await isClean(context.local, sourceWorktree);
+  if (
+    !effectiveKeep &&
+    !ignoreUncommitted &&
+    (sourceStatus.unstaged.length > 0 || sourceStatus.untracked.length > 0)
+  ) {
+    throw new LaneError(
+      "error",
+      "Worktree has unstaged or untracked changes. Stage and commit them, use --ignore-uncommitted, or use --keep.",
+    );
+  }
+
+  let committedStaged = false;
+  if (sourceStatus.staged.length > 0 && !ignoreUncommitted) {
+    const commitRes = await context.local.exec(["git", "commit"], { cwd: sourceWorktree });
+    if (commitRes.code !== 0) {
+      const detail = commitRes.stderr.trim() || commitRes.stdout.trim() || `exit ${commitRes.code}`;
+      throw new LaneError("error", `Failed to commit staged changes: ${detail}`);
+    }
+    committedStaged = true;
+  }
+
+  const targetStatus = await isClean(context.local, targetWorktree);
+  if (targetStatus.staged.length > 0 || targetStatus.unstaged.length > 0) {
+    throw new LaneError(
+      "error",
+      `Target worktree '${targetWorktree}' has uncommitted changes. Please commit or stash them first.`,
+    );
+  }
+
+  await switchBranch(context.local, targetWorktree, targetBranch);
+
+  const preMergeHooks = config.hooks?.pre_merge ?? [];
+  if (!noVerify && !noHooks && preMergeHooks.length > 0) {
+    context.stdout.write("Running pre-merge commands...\n");
+    await runHooks(context.local, {
+      hooks: preMergeHooks,
+      vars: {
+        kind: "pre_merge",
+        handle,
+        branchName: branch,
+        targetBranch,
+        worktreePath: sourceWorktree,
+        projectRoot: mainRoot,
+      },
+      cwd: sourceWorktree,
+      shell: config.hooks?.shell ?? null,
+      remote: false,
+    });
+  }
+
+  if (strategy === "rebase") {
+    context.stdout.write(`Rebasing '${branch}' onto '${targetBranch}'...\n`);
+    try {
+      await rebaseOnto(context.local, sourceWorktree, targetBranch);
+    } catch {
+      throw new MergeConflictError(
+        `Rebase of '${branch}' onto '${targetBranch}' failed due to conflicts. Resolve them in '${sourceWorktree}', run 'git rebase --continue', and try merging again.`,
+      );
+    }
+    try {
+      await mergeInWorktree(context.local, targetWorktree, branch, { noEdit: true });
+    } catch (err) {
+      try {
+        await abortMerge(context.local, targetWorktree);
+      } catch {}
+      throw new MergeConflictError(
+        `Merge conflict when merging '${branch}' into '${targetBranch}': ${errorDetail(err)}`,
+      );
+    }
+  } else if (strategy === "squash") {
+    try {
+      await mergeInWorktree(context.local, targetWorktree, branch, { squash: true });
+    } catch (err) {
+      try {
+        await resetHard(context.local, targetWorktree, "HEAD");
+      } catch {}
+      throw new MergeConflictError(
+        `Squash merge conflict when merging '${branch}' into '${targetBranch}': ${errorDetail(err)}`,
+      );
+    }
+    context.stdout.write("Staged squashed changes. Please provide a commit message in your editor.\n");
+    const commitRes = await context.local.exec(["git", "commit"], { cwd: targetWorktree });
+    if (commitRes.code !== 0) {
+      const detail = commitRes.stderr.trim() || commitRes.stdout.trim() || `exit ${commitRes.code}`;
+      throw new LaneError("error", `Failed to commit squashed changes: ${detail}`);
+    }
+  } else {
+    try {
+      await mergeInWorktree(context.local, targetWorktree, branch, { noEdit: true });
+    } catch (err) {
+      try {
+        await abortMerge(context.local, targetWorktree);
+      } catch {}
+      throw new MergeConflictError(
+        `Merge conflict when merging '${branch}' into '${targetBranch}': ${errorDetail(err)}`,
+      );
+    }
+  }
+
+  return {
+    branch,
+    targetBranch,
+    targetWorktree,
+    targetWindowName,
+    committedStaged,
+  };
+}
+
+/**
+ * @param {Context} context
+ * @param {{ branch: string, targetBranch: string, committedStaged: boolean }} result
+ */
+function printMergeSuccess(context, result) {
+  if (result.committedStaged) {
+    context.stdout.write("✓ Committed staged changes\n");
+  }
+  context.stdout.write(`Merging '${result.branch}' into '${result.targetBranch}'...\n`);
+  context.stdout.write(`✓ Merged '${result.branch}'\n`);
+}
 
 /** @type {import("../types.mjs").Command} */
 export const command = {
   name: "merge",
   aliases: [],
   summary: "Merge a lane branch into its base branch and clean up.",
-  stub: true,
-  flags: [],
-  positionals: [],
+  flags: [
+    {
+      long: "into",
+      value: "INTO",
+      summary: "Target branch to merge into",
+    },
+    {
+      long: "ignore-uncommitted",
+      summary: "Skip uncommitted changes check in the source worktree",
+    },
+    {
+      long: "rebase",
+      summary: "Rebase the branch onto the target branch before merging",
+    },
+    {
+      long: "squash",
+      summary: "Squash all commits from the branch into a single commit",
+    },
+    {
+      long: "keep",
+      short: "k",
+      summary: "Keep the worktree, session, and branch after merging",
+    },
+    {
+      long: "cleanup",
+      summary: "Force cleanup after merging, overriding merge_keep in config",
+    },
+    {
+      long: "no-verify",
+      short: "n",
+      summary: "Skip pre-merge hooks",
+    },
+    {
+      long: "no-hooks",
+      summary: "Skip all lifecycle hooks",
+    },
+    {
+      long: "notification",
+      summary: "Send a desktop notification on successful merge",
+    },
+  ],
+  positionals: [
+    {
+      name: "name",
+      required: false,
+    },
+  ],
   subcommands: [],
-  async run(context, _args) {
-    context.stdout.write("not implemented\n");
-    return EXIT.notImplemented;
+  async run(context, args) {
+    const config = await context.config();
+    const options = resolveMergeOptions(args, config);
+
+    /** @type {Target} */
+    let target;
+    try {
+      target = await findTarget(context, options.name);
+    } catch (err) {
+      if (err instanceof LaneError && err.kind === "notFound") {
+        const label = options.name ?? context.cwd;
+        throw new LaneError(
+          "error",
+          `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
+        );
+      }
+      if (err instanceof LaneError && err.kind === "ambiguous" && options.name) {
+        let homecomingLane = null;
+        try {
+          const candidate = await findLane(context, options.name);
+          if (
+            candidate.host !== "local" &&
+            (candidate.homecoming?.stage === "conflicted" ||
+              candidate.homecoming?.stage === "merged")
+          ) {
+            homecomingLane = candidate;
+          }
+        } catch {}
+        if (!homecomingLane) {
+          throw err;
+        }
+        target = {
+          lane: homecomingLane,
+          worktree: homecomingLane.worktree,
+          branch: homecomingLane.branch,
+          host: homecomingLane.host,
+        };
+      } else {
+        throw err;
+      }
+    }
+
+    if (target.host !== "local" && target.lane) {
+      const lane = target.lane;
+      const branch = target.branch ?? lane.branch;
+      if (!branch) {
+        throw new LaneError("error", "Cannot merge a worktree in detached HEAD state.");
+      }
+
+      const mainRoot = await mainWorktreeRoot(context.local, context.cwd);
+      let conflictMessage = "";
+      /** @type {Awaited<ReturnType<typeof executeLocalMerge>> | null} */
+      let mergeResult = null;
+
+      const { worktree: copyWorktree, outcome } = await comeHome(context, lane, {
+        kind: "merge",
+        hooks: !options.noHooks,
+        async land(copyPath) {
+          try {
+            mergeResult = await executeLocalMerge(context, {
+              config,
+              mainRoot,
+              sourceWorktree: copyPath,
+              branch,
+              handle: lane.handle,
+              base: lane.base ?? null,
+              into: options.into,
+              strategy: options.strategy,
+              effectiveKeep: true,
+              ignoreUncommitted: options.ignoreUncommitted,
+              noVerify: options.noVerify,
+              noHooks: options.noHooks,
+            });
+            return "landed";
+          } catch (err) {
+            if (err instanceof MergeConflictError) {
+              conflictMessage = err.message;
+              return "conflicted";
+            }
+            throw err;
+          }
+        },
+      });
+
+      if (outcome === "conflicted") {
+        context.stderr.write(
+          `lane: '${lane.handle}' on '${lane.host}' is untouched; after resolving the conflict in ${copyWorktree}, run \`lane merge ${lane.handle}\` again\n`,
+        );
+        throw new LaneError("error", conflictMessage || `Merge conflict in ${copyWorktree}`);
+      }
+
+      if (mergeResult) {
+        printMergeSuccess(context, mergeResult);
+        if (options.notification) {
+          await sendMergeNotification(context, mergeResult.branch, mergeResult.targetBranch);
+        }
+      }
+
+      const copyGitDir = await probeGitDir(context.local, copyWorktree);
+      if (copyGitDir !== null) {
+        try {
+          await removeLane(
+            context,
+            { lane: null, worktree: copyWorktree, branch, host: "local" },
+            { hooks: !options.noHooks, keepBranch: false, checked: true },
+          );
+        } catch (err) {
+          throw new LaneError("error", `Merge completed, but cleanup failed: ${errorDetail(err)}`);
+        }
+      }
+
+      if (options.keep) {
+        context.stdout.write("Remote workspace, agent and branch kept\n");
+      } else {
+        const preRemoveHooks = config.hooks?.pre_remove ?? [];
+        if (!options.noHooks && preRemoveHooks.length > 0 && lane.homecoming?.stage !== "merged") {
+          context.stdout.write("Running pre-remove commands...\n");
+        }
+        try {
+          await removeLane(context, target, {
+            hooks: !options.noHooks,
+            keepBranch: false,
+            checked: true,
+          });
+        } catch (err) {
+          throw new LaneError("error", `Merge completed, but cleanup failed: ${errorDetail(err)}`);
+        }
+        context.stdout.write(`✓ Successfully merged and cleaned up '${branch}'\n`);
+      }
+
+      return 0;
+    }
+
+    const mainRoot = await mainWorktreeRoot(context.local, target.worktree);
+    if (await samePath(target.worktree, mainRoot)) {
+      throw new LaneError("error", "Cannot merge the main worktree.");
+    }
+    if (!target.branch) {
+      throw new LaneError("error", "Cannot merge a worktree in detached HEAD state.");
+    }
+
+    const handle =
+      target.lane?.handle || basename(normalizeGitPath(target.worktree)) || target.branch;
+
+    const mergeResult = await executeLocalMerge(context, {
+      config,
+      mainRoot,
+      sourceWorktree: target.worktree,
+      branch: target.branch,
+      handle,
+      base: target.lane?.base ?? null,
+      into: options.into,
+      strategy: options.strategy,
+      effectiveKeep: options.keep,
+      ignoreUncommitted: options.ignoreUncommitted,
+      noVerify: options.noVerify,
+      noHooks: options.noHooks,
+    });
+
+    printMergeSuccess(context, mergeResult);
+
+    if (options.notification) {
+      await sendMergeNotification(context, mergeResult.branch, mergeResult.targetBranch);
+    }
+
+    if (options.keep) {
+      context.stdout.write("Worktree, window, and branch kept\n");
+      return 0;
+    }
+
+    const preRemoveHooks = config.hooks?.pre_remove ?? [];
+    if (!options.noHooks && preRemoveHooks.length > 0) {
+      context.stdout.write("Running pre-remove commands...\n");
+    }
+
+    try {
+      if (target.lane && !target.lane.headless) {
+        const driver = await context.driverFor(target.lane.mux);
+        const found = await driver.find(
+          null,
+          sessionName(config.layout.windowPrefix, mergeResult.targetWindowName),
+        );
+        if (found) {
+          await driver.focus(found);
+        }
+      }
+
+      await removeLane(context, target, {
+        hooks: !options.noHooks,
+        keepBranch: false,
+        checked: true,
+      });
+    } catch (err) {
+      throw new LaneError("error", `Merge completed, but cleanup failed: ${errorDetail(err)}`);
+    }
+
+    context.stdout.write(`✓ Successfully merged and cleaned up '${mergeResult.branch}'\n`);
+    return 0;
   },
 };

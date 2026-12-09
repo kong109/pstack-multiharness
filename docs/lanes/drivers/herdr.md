@@ -71,7 +71,7 @@ The controller ran `herdr 0.9.5` (stable, protocol 22) at the start of unit 6. U
 | --- | --- | --- | --- | --- | --- |
 | the controller | macOS (arm64) | `0.9.5` (stopped) | `0.9.5` (running) | 22 | Local default server started with no prior active sessions. |
 | the Linux host | Linux (x86_64) | not installed | `0.9.5` (running) | 22 | Installed via official release manifest and registered with `herdr machine add`. |
-| the macOS host | macOS (arm64) | not installed | `0.9.5` (running) | 22 | Installed via official release manifest and registered with `herdr machine add`. |
+| the macOS host | macOS (arm64) | not installed | `0.9.5` (running) | 22 | Installed via official release manifest and registered with `herdr machine add`. Must be started from inside the macOS desktop session (for example from a Rex pane or local terminal, not over SSH) so `gh` and HTTPS `git clone` can access the macOS Keychain. |
 | the Windows host | Windows (x86_64) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | `0.9.4-preview.2026-10-14-fbd2ae23927f` (running) | 22 | Default server had active sessions, so restart and upgrade were skipped. Probed in an isolated `probe-55-*` named session started inside a temporary `probe-55-*` Rex session, then stopped and removed. Compatible with controller protocol 22. |
 
 The Linux host and the macOS host were added to the local hosts table (`~/.config/lane/config.yaml`) under their `herdr:` keys, joining the Windows host's existing `herdr:` entry.
@@ -117,6 +117,10 @@ Every cell below comes from a live run of `tools/lane-probe/herdr.mjs` across al
 | the Linux host | yes (`git version 2.43.0`) | yes (`gh version 2.96.0 (2026-07-02)`) | yes (`v24.20.0`) | Non-interactive SSH sees `git` and `gh`, but misses `node` (managed under `~/.local/share/mise/shims`). If a command bypasses a login shell, prepend `~/.local/share/mise/shims` and `~/.local/bin` to `PATH`. |
 | the macOS host | yes (`git version 2.54.0 (Apple Git-157)`) | yes (`gh version 2.103.2 (2026-10-23)`) | yes (`v26.13.1`) | Non-interactive SSH sees only `/usr/bin/git` and misses `gh` and `node` (both under `~/.local/bin`). If a command bypasses a login shell, prepend `~/.local/bin` and `/opt/homebrew/bin` to `PATH`. |
 | the Windows host | yes (`git version 2.56.0.windows.2`) | yes (`gh version 2.88.1 (2026-03-12)`) | yes (`v22.22.1`) | All three are on the system and user PATH in both Herdr panes and SSH PowerShell. |
+
+## macOS host daemon requirement
+
+On macOS, start the `herdr` server from inside the desktop session (for example from a local terminal or a Rex pane running in the GUI session), never over SSH. A `herdr` server started over SSH runs outside the desktop login session and cannot read the macOS Keychain, so `gh auth status` reports an invalid token and HTTPS `git clone` fails for private repositories.
 
 ## Windows host GitHub check
 

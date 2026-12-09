@@ -1007,7 +1007,7 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
         worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: false,
       });
       expect(gitRemoveCalls).toBe(2);
-      expect(probeCalls).toBe(1);
+      expect(probeCalls).toBe(2);
       expect(existsSync(worktree)).toBe(false);
     } finally {
       timer.mockRestore();
@@ -1111,41 +1111,227 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
     const { repoDir, io } = await createRepoWithCommit(projects);
     const branch = "topic";
     const worktree = await createWorktreeFixture(io, repoDir, branch);
-    const driver = createTestDriver({ env: cleanEnv({ HOME: home, USERPROFILE: home }) });
+    const shimDir = join(base, "shim-bin");
+    const stateFile = join(base, "shim-state.json");
+    await mkdir(shimDir, { recursive: true });
+    await writeFile(stateFile, JSON.stringify({ removeCalls: 0 }));
+    const realGit = (await io.exec(["which", "git"], {})).stdout.trim();
+    const shimPath = join(shimDir, "git");
+    await writeFile(shimPath, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const statePath = ${JSON.stringify(stateFile)};
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+if (args.includes("worktree") && args.includes("remove")) {
+  state.removeCalls++;
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  if (state.removeCalls <= 2) {
+    process.stderr.write("fatal: failed to delete '" + args[args.length - 1] + "': Permission denied\\n");
+    process.exit(128);
+  }
+}
+const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(res.status ?? 1);
+`, { mode: 0o755 });
+    const driver = createTestDriver({
+      env: cleanEnv({ HOME: home, USERPROFILE: home, PATH: `${shimDir}:${process.env.PATH || ""}` }),
+    });
     const config = makeBaseConfig({
       hosts: { remote: { os: "windows", projects, tuios: "remote" } },
     });
     const { ctx } = makeTestContext({ cwd: repoDir, home, config, driver });
+    await removeLane(
+      ctx,
+      { lane: null, host: "remote", worktree, branch },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    const finalState = JSON.parse(await readFile(stateFile, "utf8"));
+    expect(finalState.removeCalls).toBe(3);
+    expect(existsSync(worktree)).toBe(false);
+    expect(await localBranchExists(io, repoDir, branch)).toBe(false);
+  });
+
+  test("round 3: transient probe error after unregistered partial Git removal cleans up empty dir without re-running git worktree remove", async () => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
     const schedule = globalThis.setTimeout;
     const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
       schedule(fn, Math.min(ms, 1), ...args));
-    const exec = driver.exec.bind(driver);
-    const { inflateRawSync } = await import("node:zlib");
-    let removalAttempts = 0;
-    driver.exec = async (host, argv, opts) => {
-      if (argv[1] === "-e" && argv[2].includes("inflateRawSync") && typeof argv[4] === "string") {
-        const unpacked = JSON.parse(inflateRawSync(Buffer.from(argv[4], "base64url")).toString("utf8"));
-        if (typeof unpacked[0] === "string" && unpacked[0].includes("worktree identity changed") && unpacked.length === 6) {
-          removalAttempts++;
-          if (removalAttempts <= 2) {
-            return { code: 1, stdout: "", stderr: `fatal: failed to delete '${worktree}': Permission denied` };
+    let gitRemoveCalls = 0;
+    let probeCalls = 0;
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (argv[0] === "git" && argv.includes("worktree") && argv.includes("remove")) {
+          gitRemoveCalls++;
+          if (gitRemoveCalls === 1) {
+            for (const entry of await readdir(worktree)) await rm(join(worktree, entry));
+            await runGit(io, repoDir, ["worktree", "prune", "--expire=now"]);
+            return { code: 255, stdout: "", stderr: `error: failed to delete '${worktree}': Permission denied` };
           }
         }
-      }
-      return exec(host, argv, opts);
+        if (argv[1] === "-e" && argv[2].includes("still_worktree") && ++probeCalls === 1) {
+          return { code: 0, stdout: JSON.stringify({ status: "error", stage: "probe", code: "EBUSY", message: "EBUSY" }), stderr: "" };
+        }
+        return io.exec(argv, opts);
+      },
     };
     try {
-      await removeLane(
-        ctx,
-        { lane: null, host: "remote", worktree, branch },
-        { hooks: false, keepBranch: false, checked: true },
-      );
-      expect(removalAttempts).toBe(3);
+      await finishDestructiveTeardown(ctx, targetIo, {
+        worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: false,
+      });
+      expect(gitRemoveCalls).toBe(1);
+      expect(probeCalls).toBe(2);
       expect(existsSync(worktree)).toBe(false);
       expect(await localBranchExists(io, repoDir, branch)).toBe(false);
     } finally {
       timer.mockRestore();
     }
+  });
+
+  test("round 3: quoted directory name matching non-transient phrase does not suppress real Permission denied retry", async () => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = join(base, "is not a working tree");
+    await worktreeAdd(io, repoDir, { path: worktree, branch, base: "main", createBranch: true });
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
+      schedule(fn, Math.min(ms, 1), ...args));
+    let gitRemoveCalls = 0;
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (argv[0] === "git" && argv.includes("worktree") && argv.includes("remove") && ++gitRemoveCalls === 1) {
+          return { code: 128, stdout: "", stderr: `fatal: failed to delete '${worktree}': Permission denied` };
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    try {
+      await finishDestructiveTeardown(ctx, targetIo, {
+        worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: false,
+      });
+      expect(gitRemoveCalls).toBe(2);
+      expect(existsSync(worktree)).toBe(false);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  test("round 3: remote batched rollback recovers when worktree remove deletes checkout then hits transient admin dir Permission denied", async () => {
+    const base = await makeTempDir();
+    const projects = join(base, "projects");
+    const home = join(base, "home");
+    const { repoDir, io } = await createRepoWithCommit(projects);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const shimDir = join(base, "shim-bin");
+    const stateFile = join(base, "shim-state.json");
+    await mkdir(shimDir, { recursive: true });
+    await writeFile(stateFile, JSON.stringify({ removeCalls: 0, pruneCalls: 0 }));
+    const realGit = (await io.exec(["which", "git"], {})).stdout.trim();
+    const shimPath = join(shimDir, "git");
+    await writeFile(shimPath, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const statePath = ${JSON.stringify(stateFile)};
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+if (args.includes("worktree") && args.includes("remove")) {
+  state.removeCalls++;
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  fs.rmSync(${JSON.stringify(worktree)}, { recursive: true, force: true });
+  process.stderr.write("error: failed to delete '.git/worktrees/topic': Permission denied\\n");
+  process.exit(255);
+}
+if (args.includes("worktree") && args.includes("prune")) {
+  state.pruneCalls++;
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  if (state.pruneCalls === 1) {
+    process.stderr.write("error: failed to delete '.git/worktrees/topic': Permission denied\\n");
+    process.exit(0);
+  }
+}
+const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(res.status ?? 1);
+`, { mode: 0o755 });
+    const driver = createTestDriver({
+      env: cleanEnv({ HOME: home, USERPROFILE: home, PATH: `${shimDir}:${process.env.PATH || ""}` }),
+    });
+    const config = makeBaseConfig({
+      hosts: { remote: { os: "windows", projects, tuios: "remote" } },
+    });
+    const { ctx } = makeTestContext({ cwd: repoDir, home, config, driver });
+    await removeLane(
+      ctx,
+      { lane: null, host: "remote", worktree, branch },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    const finalState = JSON.parse(await readFile(stateFile, "utf8"));
+    expect(finalState.removeCalls).toBe(1);
+    expect(finalState.pruneCalls).toBe(2);
+    expect(existsSync(worktree)).toBe(false);
+    expect(await worktreeList(io, repoDir)).toHaveLength(1);
+    expect(await localBranchExists(io, repoDir, branch)).toBe(false);
+  });
+
+  test("round 3: remote batched rollback recovers when branch -D hits transient cannot lock ref Permission denied", async () => {
+    const base = await makeTempDir();
+    const projects = join(base, "projects");
+    const home = join(base, "home");
+    const { repoDir, io } = await createRepoWithCommit(projects);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const shimDir = join(base, "shim-bin");
+    const stateFile = join(base, "shim-state.json");
+    await mkdir(shimDir, { recursive: true });
+    await writeFile(stateFile, JSON.stringify({ removeCalls: 0, branchCalls: 0 }));
+    const realGit = (await io.exec(["which", "git"], {})).stdout.trim();
+    const shimPath = join(shimDir, "git");
+    await writeFile(shimPath, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const statePath = ${JSON.stringify(stateFile)};
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+if (args.includes("worktree") && args.includes("remove")) {
+  state.removeCalls++;
+  fs.writeFileSync(statePath, JSON.stringify(state));
+}
+if (args.includes("branch") && args.includes("-D")) {
+  state.branchCalls++;
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  if (state.branchCalls === 1) {
+    process.stderr.write("error: cannot lock ref 'refs/heads/topic': Permission denied\\n");
+    process.exit(1);
+  }
+}
+const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(res.status ?? 1);
+`, { mode: 0o755 });
+    const driver = createTestDriver({
+      env: cleanEnv({ HOME: home, USERPROFILE: home, PATH: `${shimDir}:${process.env.PATH || ""}` }),
+    });
+    const config = makeBaseConfig({
+      hosts: { remote: { os: "windows", projects, tuios: "remote" } },
+    });
+    const { ctx } = makeTestContext({ cwd: repoDir, home, config, driver });
+    await removeLane(
+      ctx,
+      { lane: null, host: "remote", worktree, branch },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    const finalState = JSON.parse(await readFile(stateFile, "utf8"));
+    expect(finalState.removeCalls).toBe(1);
+    expect(finalState.branchCalls).toBe(2);
+    expect(existsSync(worktree)).toBe(false);
+    expect(await localBranchExists(io, repoDir, branch)).toBe(false);
   });
 
   test("converges on half-removed and already-gone lanes (including locked stale admin entry)", async () => {

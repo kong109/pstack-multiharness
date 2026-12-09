@@ -205,12 +205,13 @@ process.stdout.write(JSON.stringify(out));
 `;
 
 // Capture and recheck the same identity on either side of the trust-store update.
-const REMOTE_ROLLBACK_SCRIPT = String.raw`
+const REMOTE_ROLLBACK_CORE = String.raw`
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
-const [projects, repo, target, branch, expected] = process.argv.slice(1);
+const [projects, repo, target, branch, expected, winRetry] = process.argv.slice(1);
 const real = fs.realpathSync.native;
+const lstat = (p, o) => fs.lstatSync(p, { throwIfNoEntry: false, ...o });
 function git(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], {
     encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
@@ -228,7 +229,7 @@ function requireChild(root, child) {
 }
 function realLocation(file) {
   let ancestor = file;
-  while (!fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+  while (!lstat(ancestor)) {
     const parent = path.dirname(ancestor);
     if (ancestor === parent) throw new Error("cannot resolve " + file);
     ancestor = parent;
@@ -238,7 +239,7 @@ function realLocation(file) {
 function inspect() {
   const root = real(projects);
   requireChild(root, realLocation(target));
-  const st = fs.lstatSync(target, { throwIfNoEntry: false, bigint: true });
+  const st = lstat(target, { bigint: true });
   if (!st) return { kind: "missing" };
   if (!st.isDirectory()) throw new Error("target is not a worktree directory");
   const tree = real(target);
@@ -258,7 +259,7 @@ function inspect() {
   const admin = path.resolve(tree, match[1]);
   const adminParent = path.join(common, "worktrees");
   if (!same(realLocation(path.dirname(admin)), adminParent)) throw new Error("different git repository");
-  if (!fs.lstatSync(admin, { throwIfNoEntry: false })) return { kind: "broken" };
+  if (!lstat(admin)) return { kind: "broken" };
   if (!same(path.dirname(real(admin)), adminParent)) throw new Error("different git repository");
   const backlink = fs.readFileSync(path.join(admin, "gitdir"), "utf8").trimEnd();
   if (!same(real(path.resolve(admin, backlink)), real(gitfile))) throw new Error("worktree registration changed");
@@ -268,18 +269,95 @@ function inspect() {
   return { kind: "linked", tree, clone, common, admin: real(admin), dev: String(st.dev),
     ino: String(st.ino), ref, head: git(tree, ["rev-parse", "--verify", "HEAD"]) };
 }
+`;
+
+const REMOTE_ROLLBACK_INSPECT_SCRIPT = REMOTE_ROLLBACK_CORE + String.raw`
 try {
   const identity = inspect();
   const token = require("node:crypto").createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-  if (expected === undefined) {
-    process.stdout.write(JSON.stringify({ kind: identity.kind, token }));
-  } else {
-    if (identity.kind !== "linked" || token !== expected) throw new Error("worktree identity changed");
-    git(identity.clone, ["worktree", "remove", "--force", "--force", "--", identity.tree]);
-    if (branch) git(identity.clone, ["branch", "-D", "--", branch]);
-  }
+  process.stdout.write(JSON.stringify({ kind: identity.kind, token }));
 } catch (e) {
-  process.stderr.write(e.message);
+  process.stderr.write(e && e.stderr ? String(e.stderr).trim() : e.message);
+  process.exitCode = 1;
+}
+`;
+
+const REMOTE_ROLLBACK_POSIX_REMOVE_SCRIPT = REMOTE_ROLLBACK_CORE + String.raw`
+try {
+  const identity = inspect();
+  const token = require("node:crypto").createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  if (identity.kind !== "linked" || token !== expected) throw new Error("worktree identity changed");
+  git(identity.clone, ["worktree", "remove", "--force", "--force", "--", identity.tree]);
+  if (branch) git(identity.clone, ["branch", "-D", "--", branch]);
+} catch (e) {
+  process.stderr.write(e && e.stderr ? String(e.stderr).trim() : e.message);
+  process.exitCode = 1;
+}
+`;
+
+const REMOTE_ROLLBACK_WIN_REMOVE_SCRIPT = REMOTE_ROLLBACK_CORE + String.raw`
+const NON_TRANSIENT_RE = /contains modified or untracked files|is a main working tree|is not a working tree|cannot remove a locked working tree/i;
+const LOCK_RE = /\b(?:EBUSY|EPERM|EACCES|ENOTEMPTY)\b|permission denied|directory not empty|used by another process|device or resource busy/i;
+const delays = winRetry ? winRetry.split(",").map(Number).filter((n) => Number.isFinite(n) && n >= 0) : [];
+const isTransient = (e) => {
+  if (/^(?:EBUSY|EPERM|EACCES|ENOTEMPTY)$/i.test(String(e && e.code || ""))) return true;
+  const u = String(e && (e.stderr || e.message) || e || "").replace(/'[^']*'|"[^"]*"/g, "");
+  return !NON_TRANSIENT_RE.test(u) && LOCK_RE.test(u);
+};
+const wait = (ms) => ms > 0 && Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function removeWorktree(id) {
+  const rmWt = () => git(id.clone, ["worktree", "remove", "--force", "--force", "--", id.tree]);
+  const pruneDone = () => { try { git(id.clone, ["worktree", "prune", "--expire=now"]); } catch {} return !lstat(id.admin); };
+  let lastErr = null, needProbe = false, partial = false;
+  for (let i = 0; ; i++) {
+    if (!partial && !needProbe) {
+      try { rmWt(); return; } catch (e) { if (i >= delays.length || !isTransient(e)) throw e; lastErr = e; }
+    }
+    let st;
+    try { st = lstat(id.tree, { bigint: true }); }
+    catch (e) { if (i >= delays.length || !isTransient(e)) throw e; needProbe = true; wait(delays[i]); continue; }
+    if (!st) {
+      partial = true; needProbe = false;
+      if (pruneDone()) return;
+      if (i >= delays.length) throw lastErr || new Error("failed to remove worktree admin directory");
+      wait(delays[i]); continue;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory() || String(st.dev) !== id.dev || String(st.ino) !== id.ino) {
+      throw new Error("worktree identity changed");
+    }
+    if (lstat(path.join(id.tree, ".git"))) {
+      partial = false;
+      if (needProbe) {
+        needProbe = false;
+        try { rmWt(); return; } catch (e) { if (i >= delays.length || !isTransient(e)) throw e; lastErr = e; needProbe = true; }
+      }
+    } else {
+      if (fs.readdirSync(id.tree).length > 0) throw lastErr || new Error("worktree directory not empty");
+      try { fs.rmdirSync(id.tree); partial = true; needProbe = false; if (pruneDone()) return; }
+      catch (e) { partial = true; needProbe = false; if (i >= delays.length || !isTransient(e)) throw e; }
+    }
+    if (i >= delays.length) throw lastErr;
+    wait(delays[i]);
+  }
+}
+function removeBranch(id) {
+  if (!branch) return;
+  for (let i = 0; ; i++) {
+    let cur;
+    try { cur = git(id.clone, ["rev-parse", "--verify", "refs/heads/" + branch]); } catch { return; }
+    if (cur !== id.head) throw new Error("worktree branch changed");
+    try { git(id.clone, ["branch", "-D", "--", branch]); return; }
+    catch (e) { if (i >= delays.length || !isTransient(e)) throw e; wait(delays[i]); }
+  }
+}
+try {
+  const identity = inspect();
+  const token = require("node:crypto").createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  if (identity.kind !== "linked" || token !== expected) throw new Error("worktree identity changed");
+  removeWorktree(identity);
+  removeBranch(identity);
+} catch (e) {
+  process.stderr.write(e && e.stderr ? String(e.stderr).trim() : e.message);
   process.exitCode = 1;
 }
 `;
@@ -833,8 +911,8 @@ function isWindowsTransientLockError(code, message) {
     return true;
   }
   if (typeof message !== "string" || message.length === 0) return false;
-  if (WINDOWS_NON_TRANSIENT_GIT_RE.test(message)) return false;
   const unquoted = message.replace(/'[^']*'|"[^"]*"/g, "");
+  if (WINDOWS_NON_TRANSIENT_GIT_RE.test(unquoted)) return false;
   return WINDOWS_LOCK_MESSAGE_RE.test(unquoted);
 }
 
@@ -2102,10 +2180,11 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
   const expectedIno = initialStat.ino;
 
   let partialCleanup = false;
+  let needsProbe = false;
   let lastErr = null;
 
   for (let attempt = 0; ; attempt++) {
-    if (!partialCleanup) {
+    if (!partialCleanup && !needsProbe) {
       try {
         await worktreeRemove(io, repo, { path: worktree, force: false });
         return;
@@ -2131,6 +2210,7 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
       if (info) {
         if (info.status === "missing" || info.status === "removed") {
           partialCleanup = true;
+          needsProbe = false;
           await pruneWorktrees(io, repo);
           if (!adminDir) return;
           const adminStat = await statDirIdentity(io, adminDir);
@@ -2145,7 +2225,22 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
           continue;
         }
         if (info.status === "still_worktree") {
+          const retryRemoveNow = needsProbe;
           partialCleanup = false;
+          needsProbe = false;
+          if (retryRemoveNow) {
+            try {
+              await worktreeRemove(io, repo, { path: worktree, force: false });
+              return;
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              if (!isWindowsTransientLockError("", message)) {
+                throw err;
+              }
+              lastErr = err;
+              needsProbe = true;
+            }
+          }
         }
         if (info.status === "identity_changed") {
           throw new LaneError(
@@ -2160,17 +2255,22 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
           );
         }
         if (info.status === "error") {
-          if (info.stage === "rmdir") {
-            partialCleanup = true;
-          }
           if (!isWindowsTransientLockError(info.code, info.message)) {
             throw new LaneError(
               "error",
               `Failed to remove '${worktree}': ${info.code ? `${info.code}: ` : ""}${info.message}`,
             );
           }
+          if (info.stage === "rmdir") {
+            partialCleanup = true;
+            needsProbe = false;
+          } else {
+            needsProbe = true;
+          }
         }
       }
+    } else {
+      needsProbe = true;
     }
 
     if (attempt >= WINDOWS_LOCK_RETRY_DELAYS_MS.length) {
@@ -2657,7 +2757,7 @@ export async function removeLane(context, target, opts) {
       io = compactRollbackIo(io);
       repo = clonePath(hostEntry, await projectOf(context.local, context.cwd));
       const args = [hostEntry.projects, repo, worktree, branch ?? ""];
-      const inspect = await execJs(io, REMOTE_ROLLBACK_SCRIPT, args);
+      const inspect = await execJs(io, REMOTE_ROLLBACK_INSPECT_SCRIPT, args);
       if (inspect.code !== 0) {
         throw new LaneError("error", `Refusing to roll back '${worktree}': ${inspect.stderr.trim()}`);
       }
@@ -2666,17 +2766,12 @@ export async function removeLane(context, target, opts) {
         const env = resolveTrustAgentEnv(config, config.agent, context.env);
         await forgetTrust(io, { worktree, env });
         if (identity.kind === "missing") return;
-        for (let attempt = 0; ; attempt++) {
-          const removal = await execJs(io, REMOTE_ROLLBACK_SCRIPT, [...args, identity.token]);
-          if (removal.code === 0) break;
-          if (
-            io.os === "windows" &&
-            attempt < WINDOWS_LOCK_RETRY_DELAYS_MS.length &&
-            isWindowsTransientLockError("", removal.stderr)
-          ) {
-            await sleep(WINDOWS_LOCK_RETRY_DELAYS_MS[attempt]);
-            continue;
-          }
+        const removeScript = io.os === "windows" ? REMOTE_ROLLBACK_WIN_REMOVE_SCRIPT : REMOTE_ROLLBACK_POSIX_REMOVE_SCRIPT;
+        const removeArgs = io.os === "windows"
+          ? [...args, identity.token, WINDOWS_LOCK_RETRY_DELAYS_MS.join(",")]
+          : [...args, identity.token];
+        const removal = await execJs(io, removeScript, removeArgs);
+        if (removal.code !== 0) {
           throw new LaneError("error", `Failed to roll back '${worktree}': ${removal.stderr.trim()}`);
         }
         return;

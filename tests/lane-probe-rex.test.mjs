@@ -12,7 +12,6 @@ import {
   assignHostRoles,
   buildTerminalOptions,
   createResourceTracker,
-  createSanitizer,
   formatMarkdownReport,
   loadConfigFromDisk,
   parseCliArgs,
@@ -38,6 +37,15 @@ const FAST_TIMINGS = {
   afterTypeSettleMs: 0,
   watchTimeoutMs: 200,
 };
+
+async function withTempStateDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "probe-107-state-"));
+  try {
+    return await fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 function createFakeRexCluster({
   hosts = {},
@@ -1003,49 +1011,6 @@ describe("config parsing and host role assignment", () => {
   });
 });
 
-describe("privacy sanitizer", () => {
-  test("scrubs hosts, homes, projects, accounts, tailnet DNS, emails, and parity repo while keeping public roles", () => {
-    const sanitizer = createSanitizer({
-      hostKeys: ["alpha-linux", "gamma-win"],
-      rexHosts: ["alpha-linux", "gamma-win"],
-      projects: ["/home/testuser/projects", "C:/Users/testuser/projects"],
-      homes: ["/home/testuser", "C:/Users/testuser"],
-      accounts: ["testuser", "testauthor"],
-      parityRepo: "acme/scratch-repo",
-    });
-
-    const dirty = {
-      role: "the Linux host",
-      controller: "the controller",
-      localWord: "local session stays intact",
-      cmd: "rex -S alpha-linux exec in /home/testuser/projects/app",
-      winPath: "C:\\Users\\testuser\\projects\\repo and C:\\Users\\testuser\\.config",
-      homePath: "/home/testuser/.local/state/rex.log",
-      gitUrl: "https://github.com/acme/scratch-repo.git for testauthor",
-      network: "alpha-linux.tail999.ts.net owned by testuser@example.test",
-      ghAuth: "Logged in to github.com account secretghuser (keyring)",
-      nested: ["gamma-win", "logged in as testuser"],
-    };
-
-    const clean = sanitizer.sanitize(dirty);
-    expect(clean.role).toBe("the Linux host");
-    expect(clean.controller).toBe("the controller");
-    expect(clean.localWord).toBe("local session stays intact");
-    expect(clean.cmd).toBe("rex -S <host> exec in <projects>/app");
-    expect(clean.winPath).toBe("<projects>\\repo and <home>\\.config");
-    expect(clean.homePath).toBe("<home>/.local/state/rex.log");
-    expect(clean.gitUrl).toBe("https://github.com/<scratch-repo>.git for <user>");
-    expect(clean.network).toBe("<tailnet-host> owned by <email>");
-    expect(clean.ghAuth).toBe("Logged in to github.com account <account> (keyring)");
-    expect(clean.nested).toEqual(["<host>", "logged in as <user>"]);
-
-    const serialized = JSON.stringify(clean);
-    for (const secret of ["alpha-linux", "gamma-win", "testuser", "testauthor", "secretghuser", "acme/scratch-repo", "tail999.ts.net", "example.test"]) {
-      expect(serialized).not.toContain(secret);
-    }
-  });
-});
-
 describe("Rex pure helpers", () => {
   test("translateKey maps tmux key names and modifiers to Rex send-key syntax", () => {
     expect(translateKey("Enter")).toBe("enter");
@@ -1153,6 +1118,7 @@ describe("Rex pure helpers", () => {
     expect(() => tracker.trackRemoteTempPath({ path: "unprefixed.txt", os: "linux" })).toThrow(/must start with prefix/);
     expect(parseCliArgs(["--format", "json", "--issue", "99", "--host", "alpha-linux"])).toEqual({
       config: null,
+      stateDir: null,
       host: "alpha-linux",
       format: "json",
       jsonOut: null,
@@ -1177,7 +1143,8 @@ describe("runProbe offline end-to-end behavior", () => {
     ].join("\n"),
   );
 
-  test("probes all 18 operations across controller, Linux, and Windows hosts with sanitized output and verified cleanup", async () => {
+  test("probes all 18 operations across controller, Linux, and Windows hosts with closed-vocabulary output and verified cleanup", async () => {
+    await withTempStateDir(async (stateDir) => {
     const fake = createFakeRexCluster({
       hosts: {
         local: {
@@ -1244,6 +1211,7 @@ describe("runProbe offline end-to-end behavior", () => {
       env: { REX_BLOCK: "blk-existing-ctrl" },
       timings: FAST_TIMINGS,
       now: () => "2026-12-08T12:00:00.000Z",
+      stateDir,
     });
 
     expect(report.operations).toEqual([...OPERATIONS]);
@@ -1255,6 +1223,8 @@ describe("runProbe offline end-to-end behavior", () => {
 
     for (const host of report.hosts) {
       expect(host.available).toBe(true);
+      expect(host.rexVersionPresent).toBe(true);
+      expect(host.rexVersion).toBeUndefined();
       expect(host.cleanup.verified).toBe(true);
       expect(host.cleanup.remainingSessions).toEqual([]);
       expect(host.cleanup.remainingFiles).toEqual([]);
@@ -1270,12 +1240,13 @@ describe("runProbe offline end-to-end behavior", () => {
     const linuxHost = report.hosts.find((h) => h.role === "the Linux host");
     expect(linuxHost.toolingPath.directNoShell.node.found).toBe(false);
     expect(linuxHost.toolingPath.nodeBinResolvedViaLoginShell).toBe(true);
-    expect(linuxHost.toolingPath.nodeBin).toBe("<home>/.nvm/node");
+    expect(linuxHost.toolingPath.nodeBin).toBeUndefined();
+    expect(linuxHost.toolingPath.nodeBinWithheldBytes).toBeGreaterThan(0);
 
     const winHost = report.hosts.find((h) => h.role === "the Windows host");
     expect(winHost.windowsGithub.ghAuth.ok).toBe(true);
+    expect(winHost.windowsGithub.ghAuth.store).toBe("keyring");
     expect(winHost.windowsGithub.gitLsRemote.ok).toBe(true);
-    expect(winHost.windowsGithub.ghAuth.detail).not.toContain("testuser");
 
     expect(fake.createdNames.sessions.length).toBeGreaterThan(0);
     for (const name of [...fake.createdNames.sessions, ...fake.createdNames.windows, ...fake.createdNames.remoteFiles]) {
@@ -1307,9 +1278,11 @@ describe("runProbe offline end-to-end behavior", () => {
     ]) {
       expect(combined).not.toContain(forbidden);
     }
+    });
   });
 
   test("guarantees cleanup in finally when a mid-probe operation throws", async () => {
+    await withTempStateDir(async (stateDir) => {
     const fake = createFakeRexCluster({
       hosts: {
         local: {
@@ -1333,17 +1306,22 @@ describe("runProbe offline end-to-end behavior", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     const ctrl = report.hosts[0];
     expect(ctrl.operations.focus.ok).toBe(false);
     expect(ctrl.operations.focus.status).toBe("fail");
-    expect(ctrl.operations.focus.detail).toContain("injected failure");
+    expect(ctrl.operations.focus.failureKind).toBe("unknown");
+    expect(ctrl.operations.focus.detail).toBe("unknown");
+    expect(ctrl.operations.focus.withheldBytes).toBeGreaterThan(0);
     expect(ctrl.cleanup.verified).toBe(true);
     expect(fake.servers.get("local").sessions.size).toBe(0);
+    });
   });
 
   test("cleanup verification detects and reports leaked probe-53-* sessions", async () => {
+    await withTempStateDir(async (stateDir) => {
     const fake = createFakeRexCluster({
       hosts: {
         local: {
@@ -1367,14 +1345,17 @@ describe("runProbe offline end-to-end behavior", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     const ctrl = report.hosts[0];
     expect(ctrl.cleanup.verified).toBe(false);
     expect(ctrl.cleanup.remainingSessions.some((s) => s.startsWith("probe-53-leak99-"))).toBe(true);
+    });
   });
 
   test("marks unreachable and unconfigured hosts as not_possible without crashing healthy hosts", async () => {
+    await withTempStateDir(async (stateDir) => {
     const cfg = parseLaneConfig(
       [
         "hosts:",
@@ -1406,6 +1387,7 @@ describe("runProbe offline end-to-end behavior", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(report.hosts).toHaveLength(3);
@@ -1418,7 +1400,7 @@ describe("runProbe offline end-to-end behavior", () => {
     expect(dead.operations.available.ok).toBe(false);
     for (const op of OPERATIONS.filter((o) => o !== "available")) {
       expect(dead.operations[op].status).toBe("not_possible");
-      expect(dead.operations[op].detail).toBe("host unreachable");
+      expect(dead.operations[op].detail).toBe("host-unreachable");
     }
 
     const noRex = report.hosts[2];
@@ -1426,7 +1408,8 @@ describe("runProbe offline end-to-end behavior", () => {
     expect(noRex.available).toBe(false);
     expect(noRex.operations.available.status).toBe("not_possible");
     expect(noRex.operations.exec.status).toBe("not_possible");
-    expect(noRex.operations.exec.detail).toBe("no rex host configured");
+    expect(noRex.operations.exec.detail).toBe("no-rex-host");
+    });
   });
 
   test("CLI --help works directly and through a symlink without touching hosts", () => {
@@ -1450,7 +1433,8 @@ describe("runProbe offline end-to-end behavior", () => {
 });
 
 describe("Round 2 verification regressions", () => {
-  test("scrubs remote homes, usernames, ssh host specs, mixed-case hosts, and failed gh auth logins on failure paths", async () => {
+  test("withholds remote homes, usernames, ssh host specs, mixed-case hosts, and failed gh auth logins on failure paths", async () => {
+    await withTempStateDir(async (stateDir) => {
     const cfg = parseLaneConfig(
       [
         "hosts:",
@@ -1499,6 +1483,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "LocalSecret",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     const win = report.hosts.find((h) => h.role === "the Windows host");
@@ -1524,9 +1509,11 @@ describe("Round 2 verification regressions", () => {
     ]) {
       expect(combined.toLowerCase()).not.toContain(secret.toLowerCase());
     }
+    });
   });
 
   test("sweeps orphaned probe-53-<runId>- sessions after lost creation reply without touching look-alike or foreign sessions", async () => {
+    await withTempStateDir(async (stateDir) => {
     let droppedOnce = false;
     const fake = createFakeRexCluster({
       hosts: {
@@ -1564,6 +1551,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(droppedOnce).toBe(true);
@@ -1577,9 +1565,11 @@ describe("Round 2 verification regressions", () => {
       "probe-53-other-main",
       "probe-530-other",
     ]);
+    });
   });
 
   test("put uses shell fallback without node/bun and skips upload when no removal command exists", async () => {
+    await withTempStateDir(async (stateDir) => {
     const withShell = createFakeRexCluster({
       hosts: {
         local: {
@@ -1603,6 +1593,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(shellReport.hosts[0].operations.put.ok).toBe(true);
@@ -1633,15 +1624,18 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(noShellReport.hosts[0].operations.put.status).toBe("not_possible");
     expect(noShellReport.hosts[0].operations.put.ok).toBe(false);
     expect(noShell.servers.get("local").files.size).toBe(0);
     expect(noShellReport.hosts[0].cleanup.verified).toBe(true);
+    });
   });
 
   test("close fails when post-close inspection fails and keeps still-live session tracked", async () => {
+    await withTempStateDir(async (stateDir) => {
     let closeLsFailed = false;
     const fake = createFakeRexCluster({
       hosts: {
@@ -1679,6 +1673,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(closeLsFailed).toBe(true);
@@ -1686,9 +1681,11 @@ describe("Round 2 verification regressions", () => {
     expect(report.hosts[0].operations.close.data.session).toBe(false);
     expect(report.hosts[0].cleanup.verified).toBe(true);
     expect(fake.servers.get("local").sessions.size).toBe(0);
+    });
   });
 
   test("adopt and find report the fallback command when target.resolve fails", async () => {
+    await withTempStateDir(async (stateDir) => {
     const fake = createFakeRexCluster({
       hosts: {
         local: {
@@ -1719,6 +1716,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     const ctrl = report.hosts[0];
@@ -1730,9 +1728,11 @@ describe("Round 2 verification regressions", () => {
     expect(ctrl.operations.find.data.preExistingWindowOk).toBe(true);
     expect(ctrl.operations.find.command).toContain("ls --json");
     expect(ctrl.operations.find.command).not.toContain("target.resolve");
+    });
   });
 
   test("isCurrent requires live block verification when REX_BLOCK is set and fails on missing or bogus location", async () => {
+    await withTempStateDir(async (stateDir) => {
     const missingLoc = createFakeRexCluster({
       hosts: {
         local: {
@@ -1755,6 +1755,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: { REX_BLOCK: "blk-caller" },
       timings: FAST_TIMINGS,
+      stateDir,
     });
     expect(missingRes.hosts[0].operations.isCurrent.ok).toBe(false);
     expect(missingRes.hosts[0].operations.isCurrent.detail).not.toContain("REX_BLOCK unset");
@@ -1781,6 +1782,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: { REX_BLOCK: "blk-ghost" },
       timings: FAST_TIMINGS,
+      stateDir,
     });
     expect(bogusRes.hosts[0].operations.isCurrent.ok).toBe(false);
     expect(bogusRes.hosts[0].operations.isCurrent.data.liveBlockVerified).toBe(false);
@@ -1818,13 +1820,16 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: { REX_BLOCK: "blk-caller" },
       timings: FAST_TIMINGS,
+      stateDir,
     });
     expect(liveRes.hosts[0].operations.isCurrent.ok).toBe(true);
     expect(liveRes.hosts[0].operations.isCurrent.data.liveBlockVerified).toBe(true);
     expect(liveRes.hosts[0].operations.isCurrent.data.ownIsCurrent).toBe(true);
+    });
   });
 
   test("open fails when a background window steals focus and verifies all six variants", async () => {
+    await withTempStateDir(async (stateDir) => {
     const fake = createFakeRexCluster({
       hosts: {
         local: {
@@ -1848,6 +1853,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     const openOp = report.hosts[0].operations.open;
@@ -1856,12 +1862,14 @@ describe("Round 2 verification regressions", () => {
     expect(openOp.data.windowOnePaneBg).toBe(true);
     expect(openOp.data.windowTwoPanesFocus).toBe(true);
     expect(openOp.data.windowTwoPanesBg).toBe(false);
-    expect(openOp.data.sessionOnePaneBg).toBe(true);
-    expect(openOp.data.sessionTwoPanesBg).toBe(true);
-    expect(openOp.data.sessionFrontRequiresClient).toBe(true);
+    expect(openOp.data.sessionOnePaneCreated).toBe(true);
+    expect(openOp.data.sessionTwoPanesCreated).toBe(true);
+    expect(openOp.data.sessionFrontRequiresClient).toBeUndefined();
+    });
   });
 
   test("epoch fallback reads server.status twice, status flags missing timestamps, and keys accepts Windows Ctrl-C exit code", async () => {
+    await withTempStateDir(async (stateDir) => {
     const cfg = parseLaneConfig(
       "hosts:\n  box-win: { os: windows, projects: C:/Users/testuser/src, rex: box-win }\n",
     );
@@ -1897,6 +1905,7 @@ describe("Round 2 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     const ctrl = report.hosts[0];
@@ -1910,7 +1919,8 @@ describe("Round 2 verification regressions", () => {
 
     const win = report.hosts[1];
     expect(win.operations.keys.ok).toBe(true);
-    expect(win.operations.keys.detail).toContain("exit=3221225786");
+    expect(win.operations.keys.data.exitCode).toBe(3221225786);
+    });
   });
 
   test("SIGTERM mid-run kills created probe sessions in cleanup before exiting with 143", async () => {
@@ -1960,6 +1970,7 @@ describe("Round 2 verification regressions", () => {
           `    localHome: "/Users/u",`,
           `    localUser: "u",`,
           `    env: {},`,
+          `    stateDir: ${JSON.stringify(dir)},`,
           `  });`,
           `} catch (err) {`,
           `  if (err?.name === "AbortError") process.exit(err.exitCode ?? 143);`,
@@ -1995,6 +2006,7 @@ describe("Round 2 verification regressions", () => {
 
 describe("Round 3 verification regressions", () => {
   test("put keeps remote path tracked after non-zero rex cp so cleanup removes or reports landed files", async () => {
+    await withTempStateDir(async (stateDir) => {
     const cleanedFake = createFakeRexCluster({
       hosts: {
         local: {
@@ -2024,6 +2036,7 @@ describe("Round 3 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(cleanedReport.hosts[0].operations.put.ok).toBe(false);
@@ -2063,15 +2076,18 @@ describe("Round 3 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(leakedReport.hosts[0].operations.put.ok).toBe(false);
     expect(leakedFake.servers.get("local").files.size).toBe(1);
     expect(leakedReport.hosts[0].cleanup.verified).toBe(false);
     expect(leakedReport.hosts[0].cleanup.remainingFiles.some((f) => f.includes("probe-53-cpleak-put.txt"))).toBe(true);
+    });
   });
 
-  test("scrubber preserves operation names and fixed commands when window labels or host keys match operation names while scrubbing free text", async () => {
+  test("closed-vocabulary report preserves operation names and fixed commands when window labels or host keys match operation names", async () => {
+    await withTempStateDir(async (stateDir) => {
     const cfg = parseLaneConfig(
       "hosts:\n  Status: { os: linux, projects: /srv/work, rex: Status }\n",
     );
@@ -2108,6 +2124,7 @@ describe("Round 3 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(report.operations).toEqual([...OPERATIONS]);
@@ -2118,6 +2135,7 @@ describe("Round 3 verification regressions", () => {
 
     const lnx = report.hosts[1];
     expect(lnx.operations.available.command).toBe("rex -S <host> whoami --json");
+    expect(lnx.operations.available.detail).toBe("host-unreachable");
     expect(lnx.operations.available.detail).not.toContain("Status");
     expect(lnx.operations.available.detail).not.toContain("watch");
 
@@ -2126,9 +2144,11 @@ describe("Round 3 verification regressions", () => {
     expect(md).toContain("| status | pass (");
     expect(md).not.toContain("| <existing-window> |");
     expect(md).not.toContain("| <host> |");
+    });
   });
 
-  test("open fails background session variants when session creation changes caller location or active window", async () => {
+  test("open fails session variants when session creation changes caller location or active window", async () => {
+    await withTempStateDir(async (stateDir) => {
     let stolenByNew = false;
     const fake = createFakeRexCluster({
       hosts: {
@@ -2184,16 +2204,19 @@ describe("Round 3 verification regressions", () => {
       localUser: "localuser",
       env: { REX_BLOCK: "blk-caller" },
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
     expect(stolenByNew).toBe(true);
     const openOp = report.hosts[0].operations.open;
     expect(openOp.ok).toBe(false);
-    expect(openOp.data.sessionOnePaneBg).toBe(false);
-    expect(openOp.data.sessionTwoPanesBg).toBe(false);
+    expect(openOp.data.sessionOnePaneCreated).toBe(false);
+    expect(openOp.data.sessionTwoPanesCreated).toBe(false);
+    });
   });
 
-  test("scrubs unlearned POSIX and Windows home paths and embedded usernames on early failure when projects is outside home", async () => {
+  test("withholds unlearned POSIX and Windows home paths and embedded usernames on early failure when projects is outside home", async () => {
+    await withTempStateDir(async (stateDir) => {
     const cfg = parseLaneConfig(
       "hosts:\n  box-lnx: { os: linux, projects: /srv/checkouts, rex: box-lnx }\n",
     );
@@ -2225,26 +2248,20 @@ describe("Round 3 verification regressions", () => {
       localUser: "localuser",
       env: {},
       timings: FAST_TIMINGS,
+      stateDir,
     });
 
+    const lnx = report.hosts[1];
+    expect(lnx.operations.available.detail).toBe("host-unreachable");
+    expect(lnx.operations.available.withheldBytes).toBeGreaterThan(0);
+
     const combined = JSON.stringify(report) + "\n" + formatMarkdownReport(report);
-    expect(combined).toContain("<home>/.config/rex/socket");
-    expect(combined).toContain("<home>/Library/rex");
-    expect(combined).toContain("<home>/cfg");
-    for (const secret of ["hiddenuser", "macsecret", "winsecret", "winfwd"]) {
-      expect(combined.toLowerCase()).not.toContain(secret);
+    for (const secret of ["hiddenuser", "macsecret", "winsecret", "winfwd", ".config/rex/socket", "Library/rex", "AppData"]) {
+      expect(combined.toLowerCase()).not.toContain(secret.toLowerCase());
     }
+    });
   });
 });
-
-async function withTempStateDir(fn) {
-  const dir = mkdtempSync(join(tmpdir(), "probe-107-state-"));
-  try {
-    return await fn(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
 
 describe("Issue #107 non-scrubbing open, find, isCurrent, close, and cleanup regressions", () => {
   test("open reports truthful session creation flags, callerLocationChecked, and no hardcoded sessionFrontRequiresClient", async () => {

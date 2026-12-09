@@ -1015,6 +1015,47 @@ test("per-lane driver.alive() error does not poison serverErrors for sibling hea
   });
 });
 
+test("cold server epoch fallback reads driver.epoch after startSession when pre-start epoch is null", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "demo-repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-cold"), "cold-branch");
+
+    const baseDriver = createTestDriver({ id: "tmux", epoch: null });
+    const driver = {
+      ...baseDriver,
+      async open(host, opts) {
+        const ref = await baseDriver.open(host, opts);
+        baseDriver.setEpoch("tmux-boot-2");
+        return ref;
+      },
+    };
+    const env = await makeTestEnv(tmp, {
+      cwd: repo,
+      driver,
+      drivers: { tmux: driver },
+    });
+    const project = await projectOf(env.ctx.local, repo);
+
+    await writeLane(
+      env.ctx.local,
+      makeLane({
+        handle: "cold-branch",
+        project,
+        mux: "tmux",
+        worktree: wt,
+        branch: "cold-branch",
+        session: "dead-old",
+        epoch: "tmux-boot-1",
+      }),
+    );
+
+    const code = await main(["resurrect"], env.ctx);
+    expect(code).toBe(0);
+    const updated = await readLane(env.ctx.local, wt);
+    expect(updated.epoch).toBe("tmux-boot-2");
+  });
+});
+
 test("help flag documents --dry-run and exits 0", async () => {
   await withTempDir(async (tmp) => {
     const repo = await initRepo(join(tmp, "demo-repo"));

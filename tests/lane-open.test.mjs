@@ -1292,6 +1292,201 @@ describe("lane open multi-worktree batch and remote lane behavior", () => {
       expect(h.driver.calls.close).toHaveLength(0);
     });
   });
+
+  test("--mux switch succeeds with warning when prior mux driver is unavailable or throws on alive", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      const wtDead = await addWorktree(repo, join(tmp, "repo__worktrees", "dead-mux"), "dead-mux");
+      const wtThrow = await addWorktree(repo, join(tmp, "repo__worktrees", "throw-mux"), "throw-mux");
+
+      const deadRex = createTestDriver({ id: "rex", available: false });
+      const throwingHerdr = {
+        ...createTestDriver({ id: "herdr" }),
+        async alive() {
+          throw new Error("herdr inspect failed (4): connection refused");
+        },
+      };
+      const tmuxDriver = createTestDriver({ id: "tmux", epoch: "tmux-boot-1" });
+      const h = await createHarness(tmp, {
+        driver: deadRex,
+        drivers: { rex: deadRex, herdr: throwingHerdr, tmux: tmuxDriver },
+      });
+
+      await seedLane(h, repo, wtDead, {
+        handle: "dead-mux",
+        branch: "dead-mux",
+        mux: "rex",
+        mode: "window",
+        session: "stale-rex-ref",
+        extraWindows: ["stale-rex-extra"],
+      });
+      await seedLane(h, repo, wtThrow, {
+        handle: "throw-mux",
+        branch: "throw-mux",
+        mux: "herdr",
+        mode: "window",
+        session: "stale-herdr-ref",
+      });
+
+      const resDead = await h.run(["open", "-b", "--mux", "tmux", "dead-mux"], repo);
+      expect(resDead.code).toBe(0);
+      expect(resDead.stderr).toContain("warning: could not close previous rex session(s): driver is unavailable");
+      const afterDead = await readLane(resDead.ctx.local, wtDead);
+      expect(afterDead.mux).toBe("tmux");
+      expect(afterDead.session).toBe(tmuxDriver.calls.open[0].session);
+      expect(afterDead.extraWindows).toEqual([]);
+
+      const resThrow = await h.run(["open", "-b", "--mux", "tmux", "throw-mux"], repo);
+      expect(resThrow.code).toBe(0);
+      expect(resThrow.stderr).toContain(
+        "warning: could not close previous herdr session(s): herdr inspect failed (4): connection refused",
+      );
+      const afterThrow = await readLane(resThrow.ctx.local, wtThrow);
+      expect(afterThrow.mux).toBe("tmux");
+      expect(afterThrow.session).toBe(tmuxDriver.calls.open[1].session);
+    });
+  });
+
+  test("--mux switch on a closed lane skips driverFor for an unavailable/unimplemented prior mux", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "closed-mux"), "closed-mux");
+
+      const tmuxDriver = createTestDriver({ id: "tmux", epoch: "tmux-boot-1" });
+      const requestedMuxes = [];
+      const h = await createHarness(tmp, {
+        driver: tmuxDriver,
+        drivers: { tmux: tmuxDriver },
+        contextOverrides: {
+          driverFor: async (mux) => {
+            requestedMuxes.push(mux);
+            if (mux === "tmux") return tmuxDriver;
+            throw new Error(`${mux} driver not implemented`);
+          },
+        },
+      });
+
+      await seedLane(h, repo, wt, {
+        handle: "closed-mux",
+        branch: "closed-mux",
+        mux: "tuios",
+        mode: "window",
+        session: null,
+        extraWindows: [],
+      });
+
+      const res = await h.run(["open", "-b", "--mux", "tmux", "closed-mux"], repo);
+      expect(res.code).toBe(0);
+      expect(res.stderr).toBe("");
+      expect(requestedMuxes).not.toContain("tuios");
+
+      const after = await readLane(res.ctx.local, wt);
+      expect(after.mux).toBe("tmux");
+      expect(after.session).toBe(tmuxDriver.calls.open[0].session);
+      expect(after.extraWindows).toEqual([]);
+    });
+  });
+
+  test("mode change without prompt fails on malformed pane command before closing live session", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      await writeFile(
+        join(repo, ".lane.yaml"),
+        ['panes:', '  - command: \'<agent> "unclosed\'', ""].join("\n"),
+        "utf8",
+      );
+      await git(repo, ["add", ".lane.yaml"]);
+      await git(repo, ["commit", "-m", "malformed pane command"]);
+
+      const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "bad-pane"), "bad-pane");
+      const h = await createHarness(tmp);
+      const liveRef = await h.driver.open(null, {
+        name: "wr-bad-pane",
+        cwd: wt,
+        windows: [{ panes: [{}] }],
+        mode: "window",
+        focus: false,
+      });
+      await seedLane(h, repo, wt, {
+        handle: "bad-pane",
+        branch: "bad-pane",
+        mode: "window",
+        session: liveRef,
+      });
+
+      const failed = await h.run(["open", "-s", "bad-pane"], repo);
+      expect(failed.code).toBe(1);
+      expect(failed.stderr).toContain("unclosed double quote");
+      expect(await h.driver.alive(liveRef)).toBe(true);
+      expect(h.driver.calls.close).toHaveLength(0);
+    });
+  });
+
+  test("mode change with failing --run-hooks fails before closing existing live session", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      await writeFile(
+        join(repo, ".lane.yaml"),
+        ["post_create:", "  - exit 42", ""].join("\n"),
+        "utf8",
+      );
+      await git(repo, ["add", ".lane.yaml"]);
+      await git(repo, ["commit", "-m", "failing hook"]);
+
+      const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "hook-wt"), "hook-wt");
+      const h = await createHarness(tmp);
+      const liveRef = await h.driver.open(null, {
+        name: "wr-hook-wt",
+        cwd: wt,
+        windows: [{ panes: [{}] }],
+        mode: "window",
+        focus: false,
+      });
+      await seedLane(h, repo, wt, {
+        handle: "hook-wt",
+        branch: "hook-wt",
+        mode: "window",
+        session: liveRef,
+      });
+
+      const failed = await h.run(["open", "-s", "--run-hooks", "hook-wt"], repo);
+      expect(failed.code).toBe(1);
+      expect(await h.driver.alive(liveRef)).toBe(true);
+      expect(h.driver.calls.close).toHaveLength(0);
+    });
+  });
+
+  test("cold server epoch fallback reads driver.epoch after startSession when pre-open epoch is null", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "cold-wt"), "cold-wt");
+      const baseDriver = createTestDriver({ id: "tmux", epoch: null });
+      const coldDriver = {
+        ...baseDriver,
+        async open(host, opts) {
+          const ref = await baseDriver.open(host, opts);
+          baseDriver.setEpoch("tmux-started-1");
+          return ref;
+        },
+      };
+      const h = await createHarness(tmp, {
+        driver: coldDriver,
+        drivers: { tmux: coldDriver },
+      });
+      await seedLane(h, repo, wt, {
+        handle: "cold-wt",
+        branch: "cold-wt",
+        mux: "tmux",
+        mode: "window",
+        session: null,
+      });
+
+      const res = await h.run(["open", "-b", "--mux", "tmux", "cold-wt"], repo);
+      expect(res.code).toBe(0);
+      const updated = await readLane(res.ctx.local, wt);
+      expect(updated.epoch).toBe("tmux-started-1");
+    });
+  });
 });
 
 describe("tools/lane-parity/cases/open.mjs static policy validation", () => {

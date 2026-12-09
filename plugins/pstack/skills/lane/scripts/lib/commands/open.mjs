@@ -406,10 +406,10 @@ async function findUnusedWindowName(driver, muxHost, prefix, baseTargetName) {
 }
 
 /**
- * @param {LaneDriver} driver
  * @param {Lane} lane
+ * @returns {string[]}
  */
-async function closeManagedSessions(driver, lane) {
+function managedSessionRefs(lane) {
   /** @type {string[]} */
   const refs = [];
   if (lane.session) refs.push(lane.session);
@@ -418,10 +418,44 @@ async function closeManagedSessions(driver, lane) {
       if (extra && !refs.includes(extra)) refs.push(extra);
     }
   }
+  return refs;
+}
+
+/**
+ * @param {LaneDriver} driver
+ * @param {string[]} refs
+ */
+async function closeManagedSessions(driver, refs) {
   for (const ref of refs) {
     if (await driver.alive(ref)) {
       await driver.close(ref);
     }
+  }
+}
+
+/**
+ * @param {Context} context
+ * @param {string} host
+ * @param {Lane} lane
+ * @param {string[]} refs
+ */
+async function closePriorMuxSessions(context, host, lane, refs) {
+  try {
+    const priorDriver = await context.driverFor(lane.mux);
+    const priorMuxHost = await context.hostName(host, lane.mux);
+    const available = await priorDriver.available(priorMuxHost);
+    if (!available) {
+      context.stderr.write(
+        `warning: could not close previous ${lane.mux} session(s): driver is unavailable\n`,
+      );
+      return;
+    }
+    await closeManagedSessions(priorDriver, refs);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    context.stderr.write(
+      `warning: could not close previous ${lane.mux} session(s): ${detail}\n`,
+    );
   }
 }
 
@@ -636,23 +670,16 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
       ? resolveAgent(config.agents, agentName, agentOpts)
       : null;
 
+  const rawWindows = Array.isArray(layout.windows) ? layout.windows : [];
+  const normalizedWindows = rawWindows.length === 0 ? [{ name: null, panes: [] }] : rawWindows;
+  const resolvedWindows = normalizedWindows.map((win) =>
+    resolvePaneConfiguration(win.panes ?? [], agentLaunch),
+  );
+  const classifiedWindows = resolvedWindows.map((panes) =>
+    panes.map((pane) => classifyPaneCommand(pane.command, agentLaunch, config.agents, agentOpts)),
+  );
   if (briefText !== null && !layout.promptFileOnly) {
-    const rawWindows = Array.isArray(layout.windows) ? layout.windows : [];
-    const normalizedWindows = rawWindows.length === 0 ? [{ name: null, panes: [] }] : rawWindows;
-    const resolvedWindows = normalizedWindows.map((win) =>
-      resolvePaneConfiguration(win.panes ?? [], agentLaunch),
-    );
-    const classifiedWindows = resolvedWindows.map((panes) =>
-      panes.map((pane) => classifyPaneCommand(pane.command, agentLaunch, config.agents, agentOpts)),
-    );
     validatePromptConsumption(classifiedWindows, resolvedWindows.flat(), agentLaunch, true);
-  }
-
-  const replaceManagedSessions =
-    existingLane !== null && !existingLane.headless && (modeChanged || !sameMux);
-  if (replaceManagedSessions) {
-    const priorDriver = sameMux ? driver : await context.driverFor(existingLane.mux);
-    await closeManagedSessions(priorDriver, existingLane);
   }
 
   const windowNameToOpen =
@@ -725,7 +752,18 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
     ? existingLane.base
     : await resolveUntrackedBase(io, target.worktree, target.branch, config);
 
-  const epoch = await driver.epoch(muxHost);
+  const replaceManagedSessions =
+    existingLane !== null && !existingLane.headless && (modeChanged || !sameMux);
+  const priorRefs = replaceManagedSessions ? managedSessionRefs(existingLane) : [];
+  if (priorRefs.length > 0) {
+    if (sameMux) {
+      await closeManagedSessions(driver, priorRefs);
+    } else {
+      await closePriorMuxSessions(context, target.host, existingLane, priorRefs);
+    }
+  }
+
+  let epoch = await driver.epoch(muxHost);
   const opened = await startSession(driver, io, {
     host: muxHost,
     name: windowNameToOpen,
@@ -741,6 +779,13 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
     project,
     now: context.now,
   });
+  if (epoch === null) {
+    try {
+      epoch = await driver.epoch(muxHost);
+    } catch {
+      epoch = null;
+    }
+  }
 
   const appendExtraWindow =
     request.newWindow &&

@@ -2392,6 +2392,64 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(stripped.some((sub) => sub[0] === "api" && sub[2] === "session.create")).toBe(false);
   });
 
+  test("fresh put recovers when the last persistent session exits between discovery and copy", async () => {
+    /** @type {Map<string, { label: string }>} */
+    const sessions = new Map([["session:user", { label: "user-work" }]]);
+    let lsCount = 0;
+
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        lsCount += 1;
+        const list = Array.from(sessions.entries()).map(([session_id, meta]) => ({
+          session_id,
+          label: meta.label,
+        }));
+        if (lsCount === 1) {
+          sessions.delete("session:user");
+        }
+        return { code: 0, stdout: JSON.stringify(list) };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        const payload = JSON.parse(sub[3] ?? "{}");
+        const sid = "session:temp-recover-1";
+        sessions.set(sid, { label: typeof payload.label === "string" ? payload.label : "" });
+        return { code: 0, stdout: JSON.stringify({ session_id: sid }) };
+      }
+      if (sub[0] === "cp" && sub[1] === "-s") {
+        const sid = sub[2];
+        if (!sessions.has(sid)) {
+          return { code: 3, stderr: `Error: session ${sid} not found` };
+        }
+        return { code: 0, stdout: "" };
+      }
+      if (sub[0] === "kill") {
+        sessions.delete(sub[1]);
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      existsLocal: (p) => p === "/local/src.txt",
+    });
+
+    await driver.put("linux-box", "/local/src.txt", "/remote/dest.txt");
+
+    expect(sessions.size).toBe(0);
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped).toEqual([
+      ["ls", "--json"],
+      ["cp", "-s", "session:user", "--", "/local/src.txt", ":/remote/dest.txt"],
+      ["ls", "--json"],
+      ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]{8}"\}$/)],
+      ["cp", "-s", "session:temp-recover-1", "--", "/local/src.txt", ":/remote/dest.txt"],
+      ["kill", "session:temp-recover-1"],
+    ]);
+  });
+
   test("put does not create a temporary session when defaultSession is explicitly configured", async () => {
     const { transport, calls } = createFakeTransport((args) => {
       const sub = stripHostPrefix(args);

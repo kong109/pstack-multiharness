@@ -4463,5 +4463,31 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
         "rex",
       ),
     ).rejects.toThrow(/session\.view\(s-user-rel\) failed/);
+
+    // A carrier-session capture failure on session.view must NOT be mistaken for disappearance of a leaked lane-tmp session.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [{ id: "session:leak", label: "lane-tmp-deadbeef", windows: [] }],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.view") {
+              throw new Error('rex capture failed (3): session "session:carrier" not found');
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/session:carrier/);
   });
 });

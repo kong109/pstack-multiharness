@@ -204,5 +204,5 @@ All other kinds (`vibe`, `muse`, `kiro-cli`, and unknown strings) return `false`
 
 Verified on the controller against `tuios` `0.13.3` via `bun test tests/lane-driver-tuios.test.mjs`:
 
-- Pure ordering-table (all 63 one-read and two-read interleavings plus sub-millisecond ordering), fake-transport, and mock-socket unit tests: 40 passed, 0 failed (asserting `changedAt <= activeAt <= now` on every returned observation).
-- Real-tuios `conformance()` suite inside an isolated `probe-62-*` session (with `readFocus`, live `set-agent-state` `triggerState`, `unreachableSession`, `scriptedAdoptId`, and `changedAt <= activeAt <= now` assertions on every `status` and `watch` observation): 22 passed, 0 failed, 0 skipped, with 0 leftover `probe-62-*` sessions verified afterward.
+- Pure ordering-table (all 63 one-read and two-read interleavings plus sub-millisecond ordering), fake-transport, and mock-socket unit tests: 42 passed, 0 failed (asserting `changedAt <= activeAt <= now` on every returned observation).
+- Real-tuios `conformance()` suite inside an isolated `probe-62-*` session (with `readFocus`, live `set-agent-state` `triggerState`, `unreachableSession`, `scriptedAdoptId`, and `changedAt <= activeAt <= now` assertions on every `status` and `watch` observation) plus a live `watch()` + `status()` title/app + shell-exit `waitFor()` regression test: 22/22 conformance passed, 0 failed, 0 skipped, with 0 leftover `probe-62-*` sessions verified afterward.

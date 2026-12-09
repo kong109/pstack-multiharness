@@ -3291,14 +3291,16 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(statusAfterLead?.title).toBe("my-agent");
     expect(statusAfterLead?.app).toBe("node");
 
-    liveComm = "zsh";
-    const exitOutcome = await waitFor(leadDriver, leadRef, {
+    const exitOutcomeP = waitFor(leadDriver, leadRef, {
       mode: "wait",
       until: ["done"],
       fence: null,
       launch: null,
       timeoutMs: 500,
     });
+    await new Promise((r) => setTimeout(r, 20));
+    liveComm = "zsh";
+    const exitOutcome = await exitOutcomeP;
     expect(exitOutcome).toEqual({ outcome: "gone" });
     expect(await leadDriver.status(leadRef)).toBeNull();
     leadAc.abort();
@@ -3314,13 +3316,14 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         if (verb === "get-agent-state") return stateA;
         if (verb === "get-window") return { window_id: "w-caseA", title: "sh", at_prompt: false };
         if (verb === "explain-agent-detect") {
+          const snapComm = commA;
           if (holdCaseA && !opts?.signal) {
             holdCaseA = false;
             await new Promise((resolve) => {
               releaseCaseA = resolve;
             });
           }
-          return { process: { comm: commA } };
+          return { process: { comm: snapComm } };
         }
         return {};
       },
@@ -3360,13 +3363,14 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         if (verb === "get-agent-state") return stateB;
         if (verb === "get-window") return { window_id: "w-caseB", title: "agent", at_prompt: false };
         if (verb === "explain-agent-detect") {
+          const snapComm = commB;
           if (holdCaseB) {
             holdCaseB = false;
             await new Promise((resolve) => {
               releaseCaseB = resolve;
             });
           }
-          return { process: { comm: commB } };
+          return { process: { comm: snapComm } };
         }
         return {};
       },
@@ -3775,6 +3779,8 @@ describe("applyStateObservation ordering table (Rule 3)", () => {
     expect(freshClear).toEqual({ state: null, at: T0 + 900, changedAt: null });
     const staleAfterClear = applyStateObservation(freshClear, { state: "done", at: T0 + 100 });
     expect(staleAfterClear).toEqual(freshClear);
+    const sameTsAfterClear = applyStateObservation(freshClear, { state: "done", at: T0 + 900 });
+    expect(sameTsAfterClear).toEqual(freshClear);
     const newerAfterClear = applyStateObservation(freshClear, { state: "done", at: T0 + 1_200 });
     expect(newerAfterClear).toEqual({ state: "done", at: T0 + 1_200, changedAt: T0 + 1_200 });
     const gapClear = applyStateObservation(repeat, { state: null, at: T0 + 1_000 });

@@ -4,7 +4,7 @@ Results from proving `lane --mux tuios` across the controller, the Linux host, t
 
 ## Summary
 
-- **Baselines:** Generated fresh Rex baselines with `bun tools/lane-parity.mjs --only lane --mux rex --write-baseline` on the controller (local cases), the Linux host (`{host}` cases), and the macOS host (`{host}` cases). Per the plan, the Windows host compares against the Linux host Rex baseline (for `{host}` cases) and the controller Rex baseline (for local cases).
+- **Baselines:** Generated fresh Rex baselines with `bun tools/lane-parity.mjs --only lane --mux rex --write-baseline <file>` on the controller (local cases), the Linux host (`{host}` cases), and the macOS host (`{host}` cases). Per the plan, the Windows host compares against the Linux host Rex baseline (for `{host}` cases) and the controller Rex baseline (for local cases).
 - **Driver fixes landed in `plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs`:**
   1. Append standard user bin directories (`$HOME/.local/bin`, `$HOME/.local/share/mise/shims`, `$HOME/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) as a fallback `PATH` on remote POSIX `exec` calls when `opts.env.PATH` is not explicitly set, so non-interactive SSH daemons find `node`, `gh`, `git`, and `bun`.
   2. Retry remote `tuios cp` once without `XDG_CONFIG_HOME` when an isolated XDG config directory hides the running daemon host table (`names the host ...`).
@@ -191,7 +191,7 @@ Run from the controller with `bun tools/lane-parity.mjs --mux tuios --host <host
 | `rebase-remote-host` | not possible (controller is local) | same | same | same |
 | `remote-doctor-host` | not possible (controller is local) | same | same | same |
 | `remote-gc-dry-run-host` | not possible (controller is local) | same | same | same |
-| `remote-gc-applied-host` | not possible (controller is local) | lane only | lane only | lane only |
+| `remote-gc-applied-host` | not possible (controller is local) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) |
 | `remove-remote-lane` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
 | `remove-remote-keep-branch` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
 | `rename-remote-refusal` | not possible (controller is local) | same | same | same |

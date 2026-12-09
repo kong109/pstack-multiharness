@@ -49,7 +49,7 @@ import { LaneError } from "../errors.mjs";
  * @typedef {{
  *   call: (host: string | null, verb: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number, signal?: AbortSignal }) => Promise<Record<string, any>>,
  *   subscribe: (host: string | null, params?: Record<string, unknown>, opts?: { signal?: AbortSignal }) => Promise<SubscribeHandle>,
- *   cli: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal }) => Promise<CliResult>,
+ *   cli: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal, stripXdgConfigHome?: boolean }) => Promise<CliResult>,
  * }} TuiosTransport
  */
 
@@ -1780,7 +1780,12 @@ export function createDriver(deps = {}) {
    */
   async function runTuiosCp(host, localPath, dst, opts = {}) {
     const args = ["cp", "--json", "--conflict", "replace", localPath, dst];
-    const first = await transport.cli(args, opts);
+    let first;
+    try {
+      first = await transport.cli(args, opts);
+    } catch (err) {
+      throw wrapTransportError(err, "tuios cp failed");
+    }
     if (
       host !== null &&
       first.code !== 0 &&
@@ -1788,11 +1793,32 @@ export function createDriver(deps = {}) {
       !first.timedOut &&
       typeof env?.XDG_CONFIG_HOME === "string" &&
       env.XDG_CONFIG_HOME.length > 0 &&
-      /names the host\b/i.test(`${first.stderr ?? ""}\n${first.stdout ?? ""}`)
+      /names the host "[^"]+", and no host has that name/i.test(`${first.stderr ?? ""}\n${first.stdout ?? ""}`)
     ) {
-      return transport.cli(args, { ...opts, stripXdgConfigHome: true });
+      try {
+        return await transport.cli(args, { ...opts, stripXdgConfigHome: true });
+      } catch (err) {
+        throw wrapTransportError(err, "tuios cp failed");
+      }
     }
     return first;
+  }
+
+  /**
+   * Best-effort removal of a staged remote Windows exec script when the main exec
+   * call threw or timed out before PowerShell could delete it.
+   *
+   * @param {string} host
+   * @param {string} targetScriptExpr
+   * @returns {Promise<void>}
+   */
+  async function cleanupRemoteStagedWindowsScript(host, targetScriptExpr) {
+    const rmScript = `Remove-Item -LiteralPath ${targetScriptExpr} -Force -ErrorAction SilentlyContinue`;
+    const rmEncoded = Buffer.from(rmScript, "utf16le").toString("base64");
+    const rmLine = `powershell -NoProfile -NonInteractive -EncodedCommand ${rmEncoded}`;
+    await transport
+      .call(host, "exec", { line: rmLine, timeout_ms: 5_000 }, { timeoutMs: 5_000 })
+      .catch(() => {});
   }
 
   /**
@@ -1817,35 +1843,41 @@ export function createDriver(deps = {}) {
 
     /** @type {string | null} */
     let localScriptDir = null;
+    /** @type {string | null} */
+    let stagedRemoteExpr = null;
     try {
       if (hostOs === "windows" && line.length > WINDOWS_EXEC_MAX_INLINE_LEN) {
         const scriptContent = buildPowerShellExecScript(argv, envEntries);
-        localScriptDir = await mkdtemp(join(tmpdir(), "lane-tuios-exec-"));
-        const scriptName = `lane-exec-${randomBytes(8).toString("hex")}.ps1`;
-        const localScriptPath = join(localScriptDir, scriptName);
-        await writeFile(localScriptPath, scriptContent, "utf8");
-
         /** @type {string} */
         let targetScriptExpr;
-        if (host === null) {
-          targetScriptExpr = toPowerShellPathExpr(localScriptPath);
-        } else {
-          const stageRes = await runTuiosCp(host, localScriptPath, `${host}:`, { signal: opts?.signal });
-          if (stageRes.code !== 0 || stageRes.spawnError || stageRes.timedOut) {
-            const detail = stageRes.stderr.trim() || stageRes.stdout.trim() || stageRes.spawnError || "unknown error";
-            throw new LaneError("error", `tuios exec staging failed (${stageRes.code}): ${detail}`);
+        try {
+          localScriptDir = await mkdtemp(join(tmpdir(), "lane-tuios-exec-"));
+          const scriptName = `lane-exec-${randomBytes(8).toString("hex")}.ps1`;
+          const localScriptPath = join(localScriptDir, scriptName);
+          await writeFile(localScriptPath, `\uFEFF${scriptContent}`, "utf8");
+
+          if (host === null) {
+            targetScriptExpr = toPowerShellPathExpr(localScriptPath);
+          } else {
+            const stageRes = await runTuiosCp(host, localScriptPath, `${host}:`, { signal: opts?.signal });
+            if (stageRes.code !== 0 || stageRes.spawnError || stageRes.timedOut) {
+              const detail = stageRes.stderr.trim() || stageRes.stdout.trim() || stageRes.spawnError || "unknown error";
+              throw new LaneError("error", `tuios exec staging failed (${stageRes.code}): ${detail}`);
+            }
+            const stageEvents = parseJsonLines(stageRes.stdout);
+            const doneEv = stageEvents.find((e) => e.event === "done");
+            const stagedPath = normalizeStagedDst(doneEv?.dst, scriptName, host);
+            targetScriptExpr = toPowerShellPathExpr(stagedPath);
+            stagedRemoteExpr = targetScriptExpr;
           }
-          const stageEvents = parseJsonLines(stageRes.stdout);
-          const doneEv = stageEvents.find((e) => e.event === "done");
-          const stagedPath = normalizeStagedDst(doneEv?.dst, scriptName, host);
-          targetScriptExpr = toPowerShellPathExpr(stagedPath);
+        } catch (err) {
+          throw wrapTransportError(err, "tuios exec staging failed");
         }
 
         const wrapperLines = [
           `$p = ${targetScriptExpr}`,
-          "$ec = 0",
-          "try { & $p; $ec = $LASTEXITCODE } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }",
-          "exit $ec",
+          "try { $code = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }",
+          "& ([scriptblock]::Create($code))",
         ];
         const wrapperEncoded = Buffer.from(wrapperLines.join("\n"), "utf16le").toString("base64");
         line = `powershell -NoProfile -NonInteractive -EncodedCommand ${wrapperEncoded}`;
@@ -1872,10 +1904,16 @@ export function createDriver(deps = {}) {
           signal: opts?.signal,
         });
       } catch (err) {
+        if (host !== null && stagedRemoteExpr !== null) {
+          await cleanupRemoteStagedWindowsScript(host, stagedRemoteExpr);
+        }
         throw wrapTransportError(err, "tuios exec failed");
       }
 
       if (res?.timed_out === true) {
+        if (host !== null && stagedRemoteExpr !== null) {
+          await cleanupRemoteStagedWindowsScript(host, stagedRemoteExpr);
+        }
         throw new LaneError("error", `tuios exec timed out${reqTimeoutMs ? ` after ${reqTimeoutMs}ms` : ""}`);
       }
 

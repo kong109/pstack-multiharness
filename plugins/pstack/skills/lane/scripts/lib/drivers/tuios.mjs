@@ -53,6 +53,9 @@ import { LaneError } from "../errors.mjs";
  */
 
 const REF_PREFIX = "tuios:1:";
+const FALLBACK_WINDOW_SESSION = "__lane_window_host__";
+const FALLBACK_WINDOW_SESSION_ALT = "__lane_window_host_2__";
+const FALLBACK_WINDOW_SESSIONS = new Set([FALLBACK_WINDOW_SESSION, FALLBACK_WINDOW_SESSION_ALT]);
 const VALID_REF_KINDS = new Set(["session", "window", "pane"]);
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -521,8 +524,14 @@ export function buildExecLine(hostOs, argv, env = {}) {
   }
 
   const parts = [];
-  for (const [k, v] of envEntries) {
-    parts.push(`${k}=${quotePosixSingle(v)}`);
+  if (envEntries.length > 0) {
+    parts.push("env");
+    for (const [k, v] of envEntries) {
+      parts.push(`${k}=${quotePosixSingle(v)}`);
+    }
+    if (argv[0].includes("=") || argv[0].startsWith("-")) {
+      parts.push("sh", "-c", quotePosixSingle('exec -- "$@"'), "_");
+    }
   }
   for (const arg of argv) {
     parts.push(quotePosixSingle(arg));
@@ -1358,7 +1367,7 @@ export function createDriver(deps = {}) {
     }
   }
 
-  /** @type {Map<string, { state: DriverState, changedAt: string | null }>} */
+  /** @type {Map<string, { state: DriverState, changedAt: string | null, atMs: number }>} */
   const changedAtTracker = new Map();
   /** @type {Map<string, number>} */
   const remoteClockOffsetCache = new Map();
@@ -1407,10 +1416,19 @@ export function createDriver(deps = {}) {
   function clearSessionAliases(host, name, opts = {}) {
     const prefix = `${hostKey(host)}\0`;
     sessionAliases.delete(`${prefix}${name}`);
-    if (opts.includeIncoming) {
+    if (!opts.includeIncoming) return;
+    const targets = new Set([name]);
+    let changed = true;
+    while (changed) {
+      changed = false;
       for (const [key, value] of sessionAliases.entries()) {
-        if (key.startsWith(prefix) && value === name) {
+        if (key.startsWith(prefix) && targets.has(value)) {
+          const source = key.slice(prefix.length);
           sessionAliases.delete(key);
+          if (!targets.has(source)) {
+            targets.add(source);
+            changed = true;
+          }
         }
       }
     }
@@ -1665,13 +1683,13 @@ export function createDriver(deps = {}) {
             "-EncodedCommand",
             encodePowerShellExec(pane.argv, envEntries),
           ];
-        } else if (pane.argv[0].includes("=")) {
+        } else if (pane.argv[0].includes("=") || pane.argv[0].startsWith("-")) {
           verbFields.command = [
             "env",
             ...envEntries.map(([k, v]) => `${k}=${v}`),
             "sh",
             "-c",
-            'exec "$@"',
+            'exec -- "$@"',
             "_",
             ...pane.argv,
           ];
@@ -1690,7 +1708,7 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {TuiosRef} ref
-   * @param {{ signal?: AbortSignal }} [opts]
+   * @param {{ signal?: AbortSignal, isStale?: () => boolean }} [opts]
    * @returns {Promise<AgentObservation | null>}
    */
   async function readStatus(ref, opts = {}) {
@@ -1698,6 +1716,7 @@ export function createDriver(deps = {}) {
     const sessionName = resolveSessionName(ref.host, ref.session);
     const tKey = trackerKey(ref.host, ref.windowId);
     const callOpts = { timeoutMs: timings.commandTimeoutMs, signal: opts.signal };
+    const isStale = () => Boolean(opts.isStale?.());
 
     const [stateSettled, winSettled, detectSettled] = await Promise.allSettled([
       transport.call(ref.host, "get-agent-state", { session: sessionName, window: ref.windowId }, callOpts),
@@ -1715,7 +1734,7 @@ export function createDriver(deps = {}) {
       (stateSettled.status === "rejected" && isNotFoundRpcError(stateSettled.reason)) ||
       (winSettled.status === "rejected" && isNotFoundRpcError(winSettled.reason))
     ) {
-      changedAtTracker.delete(tKey);
+      if (!isStale()) changedAtTracker.delete(tKey);
       return null;
     }
 
@@ -1740,14 +1759,14 @@ export function createDriver(deps = {}) {
           "",
       );
       if (fgName && (SHELL_NAMES.has(fgName) || LOGIN_WRAPPERS.has(fgName))) {
-        changedAtTracker.delete(tKey);
+        if (!isStale()) changedAtTracker.delete(tKey);
         return null;
       }
     } else if (
       win?.at_prompt === true ||
       (typeof detect?.verdict === "string" && /at its shell prompt/i.test(detect.verdict))
     ) {
-      changedAtTracker.delete(tKey);
+      if (!isStale()) changedAtTracker.delete(tKey);
       return null;
     }
 
@@ -1784,7 +1803,7 @@ export function createDriver(deps = {}) {
     }
 
     if (rawState === "none" || !(stateAtNs > 0)) {
-      changedAtTracker.delete(tKey);
+      if (!isStale()) changedAtTracker.delete(tKey);
       return {
         state: "unknown",
         changedAt: null,
@@ -1801,11 +1820,16 @@ export function createDriver(deps = {}) {
 
     const prev = changedAtTracker.get(tKey);
     let changedAt;
-    if (prev && prev.state === state && prev.changedAt !== null) {
+    if (prev && prev.atMs > 0 && activeMsRaw < prev.atMs) {
       changedAt = prev.changedAt;
+    } else if (prev && prev.state === state && prev.changedAt !== null) {
+      changedAt = prev.changedAt;
+      if (!isStale() && activeMsRaw > prev.atMs) {
+        changedAtTracker.set(tKey, { state, changedAt, atMs: activeMsRaw });
+      }
     } else {
       changedAt = activeAt;
-      changedAtTracker.set(tKey, { state, changedAt });
+      if (!isStale()) changedAtTracker.set(tKey, { state, changedAt, atMs: activeMsRaw });
     }
 
     const activeMs = activeAt ? Date.parse(activeAt) : Number.NEGATIVE_INFINITY;
@@ -2243,7 +2267,9 @@ export function createDriver(deps = {}) {
             } else if (sessions.length > 0 && typeof sessions[0].name === "string") {
               targetSession = sessions[0].name;
             } else {
-              const containerName = resolvedDef === opts.name ? (opts.name === "lane" ? "lane-host" : "lane") : resolvedDef;
+              const fallbackContainer =
+                opts.name === FALLBACK_WINDOW_SESSION ? FALLBACK_WINDOW_SESSION_ALT : FALLBACK_WINDOW_SESSION;
+              const containerName = resolvedDef === opts.name ? fallbackContainer : resolvedDef;
               const created = await transport
                 .call(host, "new-session", {
                   name: containerName,
@@ -2264,7 +2290,8 @@ export function createDriver(deps = {}) {
           } else if (sessions.length > 0 && typeof sessions[0].name === "string") {
             targetSession = sessions[0].name;
           } else {
-            const containerName = opts.name === "lane" ? "lane-host" : "lane";
+            const containerName =
+              opts.name === FALLBACK_WINDOW_SESSION ? FALLBACK_WINDOW_SESSION_ALT : FALLBACK_WINDOW_SESSION;
             const created = await transport
               .call(host, "new-session", {
                 name: containerName,
@@ -2765,6 +2792,9 @@ export function createDriver(deps = {}) {
         let pendingRefresh = false;
         let pendingEmitUnknown = false;
         let streamGen = 0;
+        let lastKnownSession = resolvedSession;
+        /** @type {Set<string>} */
+        const retiredSessions = new Set();
         /** @type {ReturnType<typeof setInterval> | null} */
         let livenessTimer = null;
 
@@ -2817,7 +2847,10 @@ export function createDriver(deps = {}) {
 
               let obs;
               try {
-                obs = await readStatus(ref, { signal: watchAc.signal });
+                obs = await readStatus(ref, {
+                  signal: watchAc.signal,
+                  isStale: () => streamGen !== genBefore,
+                });
               } catch (err) {
                 if (!finished && !watchAc.signal.aborted) {
                   finish(false, wrapTransportError(err, "tuios watch status refresh failed"));
@@ -2866,6 +2899,10 @@ export function createDriver(deps = {}) {
             recordRemoteClockSample(ref.host, Math.floor(ev.time / 1e6));
           }
           const currentSession = resolveSessionName(ref.host, ref.session);
+          if (currentSession !== lastKnownSession) {
+            retiredSessions.add(lastKnownSession);
+            lastKnownSession = currentSession;
+          }
           const evSess = typeof ev?.session === "string" && ev.session.length > 0 ? ev.session : null;
           const evType = typeof ev?.type === "string" ? ev.type : "";
           const evWin =
@@ -2873,9 +2910,17 @@ export function createDriver(deps = {}) {
             (typeof ev?.window_id === "string" && ev.window_id.length > 0 && ev.window_id) ||
             null;
 
-          if (evWin === ref.windowId && evSess && evSess !== currentSession) {
+          if (
+            evWin === ref.windowId &&
+            evSess &&
+            evSess !== currentSession &&
+            !retiredSessions.has(evSess) &&
+            resolveSessionName(ref.host, evSess) !== currentSession
+          ) {
+            retiredSessions.add(currentSession);
             recordSessionAlias(ref.host, currentSession, evSess);
             recordSessionAlias(ref.host, ref.session, evSess);
+            lastKnownSession = evSess;
           }
 
           if (evType === "session-closed") {
@@ -2920,10 +2965,16 @@ export function createDriver(deps = {}) {
                     : typeof ev?.agent_state_at === "number" && ev.agent_state_at > 0
                       ? ev.agent_state_at
                       : 0;
-                const evAt = rawNs > 0 ? truncateToWholeSecond(Math.floor(rawNs / 1e6)) : null;
+                const evMs = rawNs > 0 ? Math.floor(rawNs / 1e6) : 0;
+                const evAt = evMs > 0 ? truncateToWholeSecond(evMs) : null;
                 const prev = changedAtTracker.get(tKey);
-                if (!prev || prev.state !== evState || prev.changedAt === null) {
-                  changedAtTracker.set(tKey, { state: evState, changedAt: evAt });
+                const isOlderEvent = Boolean(prev && prev.atMs > 0 && evMs > 0 && evMs < prev.atMs);
+                if (!isOlderEvent) {
+                  if (!prev || prev.state !== evState || prev.changedAt === null) {
+                    changedAtTracker.set(tKey, { state: evState, changedAt: evAt, atMs: evMs });
+                  } else if (evMs > prev.atMs) {
+                    changedAtTracker.set(tKey, { state: prev.state, changedAt: prev.changedAt, atMs: evMs });
+                  }
                 }
               }
             }
@@ -3190,7 +3241,7 @@ export function createDriver(deps = {}) {
       );
 
       for (const s of sessions) {
-        if (typeof s.name === "string" && s.name === name) {
+        if (typeof s.name === "string" && s.name === name && !FALLBACK_WINDOW_SESSIONS.has(s.name)) {
           let windowId = null;
           let workspace = null;
           try {

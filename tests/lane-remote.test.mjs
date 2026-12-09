@@ -2,7 +2,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,6 +12,7 @@ import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import {
+  findLane,
   forgetPointer,
   listPointers,
   projectOf,
@@ -1037,6 +1038,9 @@ describe("round 2 regression coverage", () => {
       if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("os').homedir()")) {
         return { code: 0, stdout: remoteHome, stderr: "" };
       }
+      if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("XDG_DATA_HOME")) {
+        return { code: 0, stdout: join(remoteHome, ".local", "share", "opencode"), stderr: "" };
+      }
       return origExec(host, argv, opts);
     };
 
@@ -1256,6 +1260,399 @@ describe("round 2 regression coverage", () => {
     expect(await main(["remote", "pull", "leak-check"], leakRun.ctx)).toBe(1);
     expect(leakDriver.calls.open.length).toBeGreaterThan(0);
     expect(leakDriver.calls.close.length).toBeGreaterThan(0);
+  });
+});
+
+describe("round 3 regression coverage", () => {
+  test("gc keeps worktrees with showUntrackedFiles=no untracked files, detached HEAD unmerged commits, pushed-but-unmerged branches, and post-confirmation changes", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${hostProjects}`, "    rex: box.rex"].join("\n"),
+    );
+
+    const { ctx } = makeContext({ cwd: localRepo, home });
+    const hostIo = await ctx.ioFor("box", "rex");
+    const project = await projectOf(ctx.local, localRepo);
+
+    async function addOrphan(handle) {
+      const wt = join(root, "remote-wt", handle);
+      git(hostRepo, ["worktree", "add", "-b", handle, wt, "main"]);
+      const lane = {
+        handle,
+        project,
+        host: "box",
+        mux: "rex",
+        worktree: wt,
+        branch: handle,
+        base: "main",
+        agent: null,
+        session: null,
+        launch: null,
+        epoch: null,
+        extraWindows: [],
+        mode: "session",
+        target: null,
+        parentSession: null,
+        headless: false,
+        homecoming: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      await writeLane(hostIo, lane);
+      return { wt, lane };
+    }
+
+    const hiddenUntracked = await addOrphan("hidden-untracked");
+    git(hiddenUntracked.wt, ["config", "status.showUntrackedFiles", "no"]);
+    await writeFile(join(hiddenUntracked.wt, "secret.txt"), "untracked\n", "utf8");
+
+    const detached = await addOrphan("detached-orphan");
+    git(detached.wt, ["checkout", "--detach"]);
+    await writeFile(join(detached.wt, "det.txt"), "detached work\n", "utf8");
+    git(detached.wt, ["add", "det.txt"]);
+    git(detached.wt, ["commit", "-m", "detached unmerged"]);
+
+    const pushedNoUpstream = await addOrphan("pushed-no-u");
+    await writeFile(join(pushedNoUpstream.wt, "p1.txt"), "p1\n", "utf8");
+    git(pushedNoUpstream.wt, ["add", "p1.txt"]);
+    git(pushedNoUpstream.wt, ["commit", "-m", "pushed no upstream"]);
+    git(pushedNoUpstream.wt, ["push", "origin", "pushed-no-u"]);
+
+    const pushedWithUpstream = await addOrphan("pushed-with-u");
+    await writeFile(join(pushedWithUpstream.wt, "p2.txt"), "p2\n", "utf8");
+    git(pushedWithUpstream.wt, ["add", "p2.txt"]);
+    git(pushedWithUpstream.wt, ["commit", "-m", "pushed with upstream"]);
+    git(pushedWithUpstream.wt, ["push", "-u", "origin", "pushed-with-u"]);
+
+    const raceOrphan = await addOrphan("race-orphan");
+
+    const emitter = new EventEmitter();
+    /** @type {any} */ (emitter).isTTY = true;
+    /** @type {any} */ (emitter).resume = () => {
+      queueMicrotask(async () => {
+        await writeFile(join(raceOrphan.wt, "late.txt"), "late work\n", "utf8");
+        git(raceOrphan.wt, ["add", "late.txt"]);
+        git(raceOrphan.wt, ["commit", "-m", "late commit during prompt"]);
+        emitter.emit("data", "y\n");
+      });
+    };
+    /** @type {any} */ (emitter).pause = () => {};
+
+    const ttyRun = makeContext({ cwd: localRepo, home });
+    /** @type {any} */ (ttyRun.ctx).stdin = emitter;
+    expect(await main(["remote", "gc", "box"], ttyRun.ctx)).toBe(0);
+    expect(ttyRun.streams.out()).toContain("✓ Removed 0 item(s) from 'box'");
+    expect(existsSync(hiddenUntracked.wt)).toBe(true);
+    expect(existsSync(detached.wt)).toBe(true);
+    expect(existsSync(pushedNoUpstream.wt)).toBe(true);
+    expect(existsSync(pushedWithUpstream.wt)).toBe(true);
+    expect(existsSync(raceOrphan.wt)).toBe(true);
+  });
+
+  test("selectRemoteHostDriver reports clear doctor error without --mux or tmux when host is unreachable", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${join(root, "projects")}`, "    rex: box.rex"].join("\n"),
+    );
+
+    const deadRex = createTestDriver({ id: "rex", available: false });
+
+    const plainGc = makeContext({
+      cwd: root,
+      home,
+      env: { REX_BLOCK: "" },
+      drivers: { rex: deadRex },
+    });
+    expect(await main(["remote", "gc", "--dry-run", "box"], plainGc.ctx)).toBe(1);
+    expect(plainGc.streams.err()).toContain("box");
+    expect(plainGc.streams.err()).toContain("lane remote doctor box");
+    expect(plainGc.streams.err()).not.toContain("--mux");
+    expect(plainGc.streams.err()).not.toContain("tmux");
+
+    const tmuxLogin = makeContext({
+      cwd: root,
+      home,
+      env: { REX_BLOCK: "", TMUX: "/tmp/tmux-1000/default,1,0", TMUX_PANE: "%1" },
+      drivers: { rex: deadRex },
+    });
+    expect(await main(["remote", "login", "box", "claude"], tmuxLogin.ctx)).toBe(1);
+    expect(tmuxLogin.streams.err()).toContain("box");
+    expect(tmuxLogin.streams.err()).toContain("lane remote doctor box");
+    expect(tmuxLogin.streams.err()).not.toContain("--mux");
+    expect(tmuxLogin.streams.err()).not.toContain("tmux");
+  });
+
+  test("remote pull preserves diverged remote tree (showUntrackedFiles=no and failed git status) without ambiguity, and gc --force cleans it", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+    const localWorktreeDir = join(root, "local-wt");
+
+    await writeUserConfig(
+      home,
+      [
+        `worktree_dir: ${localWorktreeDir}`,
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        `    projects: ${hostProjects}`,
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+
+    const driver = createTestDriver({ id: "rex" });
+    const setupCtx = makeContext({ cwd: localRepo, home, drivers: { rex: driver } }).ctx;
+    const project = await projectOf(setupCtx.local, localRepo);
+    const hostIo = await setupCtx.ioFor("box", "rex");
+
+    const wt1 = join(root, "remote-wt", "div-untracked");
+    git(hostRepo, ["worktree", "add", "-b", "div-untracked", wt1, "main"]);
+    git(wt1, ["config", "status.showUntrackedFiles", "no"]);
+    const head1 = git(wt1, ["rev-parse", "HEAD"]);
+    const local1 = join(localWorktreeDir, "div-untracked");
+    git(localRepo, ["worktree", "add", "-b", "div-untracked", local1, "main"]);
+    const lane1 = {
+      handle: "div-untracked",
+      project,
+      host: "box",
+      mux: "rex",
+      worktree: wt1,
+      branch: "div-untracked",
+      base: "main",
+      agent: null,
+      session: null,
+      launch: null,
+      epoch: null,
+      extraWindows: [],
+      mode: "session",
+      target: null,
+      parentSession: null,
+      headless: false,
+      homecoming: {
+        stage: "pulled",
+        head: head1,
+        local: local1,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    await writeLane(hostIo, lane1);
+    await writePointer(setupCtx, lane1);
+    await writeLane(setupCtx.local, { ...lane1, host: "local", worktree: local1, homecoming: null });
+    await writePointer(setupCtx, { ...lane1, host: "local", worktree: local1, homecoming: null });
+    await writeFile(join(wt1, "concurrent.txt"), "edited\n", "utf8");
+
+    const divRun = makeContext({ cwd: localRepo, home, drivers: { rex: driver } });
+    expect(await main(["remote", "pull", "div-untracked"], divRun.ctx)).toBe(0);
+    expect(divRun.streams.err()).toContain("lane remote gc box --force");
+    expect(existsSync(wt1)).toBe(true);
+
+    const found = await findLane(divRun.ctx, "div-untracked");
+    expect(found.host).toBe("local");
+
+    const gcDry = makeContext({ cwd: localRepo, home, drivers: { rex: driver } });
+    expect(await main(["remote", "gc", "--dry-run", "box"], gcDry.ctx)).toBe(0);
+    expect(gcDry.streams.out()).toContain("lane 'div-untracked'");
+
+    const gcForce = makeContext({ cwd: localRepo, home, drivers: { rex: driver } });
+    expect(await main(["remote", "gc", "--force", "box"], gcForce.ctx)).toBe(0);
+    expect(existsSync(wt1)).toBe(false);
+
+    const wt2 = join(root, "remote-wt", "div-status-err");
+    git(hostRepo, ["worktree", "add", "-b", "div-status-err", wt2, "main"]);
+    const head2 = git(wt2, ["rev-parse", "HEAD"]);
+    const local2 = join(localWorktreeDir, "div-status-err");
+    git(localRepo, ["worktree", "add", "-b", "div-status-err", local2, "main"]);
+    const lane2 = {
+      ...lane1,
+      handle: "div-status-err",
+      worktree: wt2,
+      branch: "div-status-err",
+      homecoming: {
+        stage: "pulled",
+        head: head2,
+        local: local2,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    };
+    await writeLane(hostIo, lane2);
+    await writePointer(setupCtx, lane2);
+    await writeLane(setupCtx.local, { ...lane2, host: "local", worktree: local2, homecoming: null });
+    await writePointer(setupCtx, { ...lane2, host: "local", worktree: local2, homecoming: null });
+
+    const errDriver = createTestDriver({ id: "rex" });
+    const origExec = errDriver.exec.bind(errDriver);
+    errDriver.exec = async (host, argv, opts) => {
+      if (argv[0] === "git" && argv.includes("status") && argv.includes("--untracked-files=all")) {
+        return { code: 128, stdout: "", stderr: "fatal: index locked" };
+      }
+      return origExec(host, argv, opts);
+    };
+    const errRun = makeContext({ cwd: localRepo, home, drivers: { rex: errDriver } });
+    expect(await main(["remote", "pull", "div-status-err"], errRun.ctx)).toBe(0);
+    expect(errRun.streams.err()).toContain("lane remote gc box --force");
+    expect(existsSync(wt2)).toBe(true);
+  });
+
+  test("remote pull restores missing local pointer on crash recovery and supports short project qualifier", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+    const localWorktreeDir = join(root, "local-wt");
+
+    git(localRepo, ["remote", "set-url", "origin", "https://github.com/owner/demo.git"]);
+    const originDir = join(root, "origin.git");
+    git(localRepo, ["config", `url.${originDir}.insteadOf`, "https://github.com/owner/demo.git"]);
+    git(hostRepo, ["remote", "set-url", "origin", "https://github.com/owner/demo.git"]);
+    git(hostRepo, ["config", `url.${originDir}.insteadOf`, "https://github.com/owner/demo.git"]);
+
+    await writeUserConfig(
+      home,
+      [
+        `worktree_dir: ${localWorktreeDir}`,
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        `    projects: ${hostProjects}`,
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+
+    const driver = createTestDriver({ id: "rex" });
+    const setupCtx = makeContext({ cwd: localRepo, home, drivers: { rex: driver } }).ctx;
+    const project = await projectOf(setupCtx.local, localRepo);
+    expect(project).toBe("owner/demo");
+    const hostIo = await setupCtx.ioFor("box", "rex");
+
+    const wt = join(root, "remote-wt", "topic");
+    git(hostRepo, ["worktree", "add", "-b", "topic", wt, "main"]);
+    const head = git(wt, ["rev-parse", "HEAD"]);
+    const localWt = join(localWorktreeDir, "topic");
+    git(localRepo, ["worktree", "add", "-b", "topic", localWt, "main"]);
+    const remoteLane = {
+      handle: "topic",
+      project,
+      host: "box",
+      mux: "rex",
+      worktree: wt,
+      branch: "topic",
+      base: "main",
+      agent: null,
+      session: null,
+      launch: null,
+      epoch: null,
+      extraWindows: [],
+      mode: "session",
+      target: null,
+      parentSession: null,
+      headless: false,
+      homecoming: {
+        stage: "hydrating",
+        head,
+        local: localWt,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    await writeLane(hostIo, remoteLane);
+    await writePointer(setupCtx, remoteLane);
+    await writeLane(setupCtx.local, { ...remoteLane, host: "local", worktree: localWt, homecoming: null });
+
+    const run = makeContext({ cwd: localRepo, home, drivers: { rex: driver } });
+    expect(await main(["remote", "pull", "demo:topic"], run.ctx)).toBe(0);
+    expect(existsSync(wt)).toBe(false);
+
+    const pointers = await listPointers(run.ctx);
+    expect(pointers.some((p) => p.host === "local" && p.handle === "topic")).toBe(true);
+    const outsideCtx = makeContext({ cwd: root, home, drivers: { rex: driver } }).ctx;
+    const foundGlobally = await findLane(outsideCtx, "topic");
+    expect(foundGlobally.host).toBe("local");
+  });
+
+  test("remote login --import honors host XDG_DATA_HOME for opencode, preserves gemini settings.json 0600 mode, and fails on settings script error", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const remoteHome = join(root, "remote-home");
+    const hostXdgData = join(root, "host-xdg-data");
+    const localXdgData = join(root, "local-xdg-data");
+    await mkdir(join(localXdgData, "opencode"), { recursive: true });
+    await writeFile(join(localXdgData, "opencode", "auth.json"), '{"oc":1}\n', "utf8");
+    await mkdir(join(home, ".gemini"), { recursive: true });
+    await writeFile(join(home, ".gemini", "oauth_creds.json"), '{"g":1}\n', "utf8");
+    await mkdir(join(remoteHome, ".gemini"), { recursive: true });
+    const existingSettings = join(remoteHome, ".gemini", "settings.json");
+    await writeFile(existingSettings, '{"theme":"dark"}\n', { encoding: "utf8", mode: 0o600 });
+    await chmod(existingSettings, 0o600);
+
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${join(root, "projects")}`, "    rex: box.rex"].join("\n"),
+    );
+
+    const driver = createTestDriver({ id: "rex" });
+    const origExec = driver.exec.bind(driver);
+    driver.exec = async (host, argv, opts) => {
+      if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("os').homedir()")) {
+        return { code: 0, stdout: remoteHome, stderr: "" };
+      }
+      if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("XDG_DATA_HOME")) {
+        return origExec(host, argv, {
+          ...opts,
+          env: { ...(opts?.env ?? {}), XDG_DATA_HOME: hostXdgData },
+        });
+      }
+      return origExec(host, argv, opts);
+    };
+
+    const ocRun = makeContext({
+      cwd: root,
+      home,
+      env: { REX_BLOCK: "", XDG_DATA_HOME: localXdgData },
+      drivers: { rex: driver },
+    });
+    expect(await main(["remote", "login", "--import", "box", "opencode"], ocRun.ctx)).toBe(0);
+    expect(await readFile(join(hostXdgData, "opencode", "auth.json"), "utf8")).toBe('{"oc":1}\n');
+
+    const gemRun = makeContext({
+      cwd: root,
+      home,
+      env: { REX_BLOCK: "" },
+      drivers: { rex: driver },
+    });
+    expect(await main(["remote", "login", "--import", "box", "gemini"], gemRun.ctx)).toBe(0);
+    const st = await stat(existingSettings);
+    expect(st.mode & 0o777).toBe(0o600);
+    expect(JSON.parse(await readFile(existingSettings, "utf8")).security.auth.selectedType).toBe(
+      "oauth-personal",
+    );
+
+    const failingDriver = createTestDriver({ id: "rex" });
+    const origFailExec = failingDriver.exec.bind(failingDriver);
+    failingDriver.exec = async (host, argv, opts) => {
+      if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("os').homedir()")) {
+        return { code: 0, stdout: remoteHome, stderr: "" };
+      }
+      if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("selectedType")) {
+        return { code: 1, stdout: "", stderr: "EACCES: permission denied" };
+      }
+      return origFailExec(host, argv, opts);
+    };
+    const failRun = makeContext({
+      cwd: root,
+      home,
+      env: { REX_BLOCK: "" },
+      drivers: { rex: failingDriver },
+    });
+    expect(await main(["remote", "login", "--import", "box", "gemini"], failRun.ctx)).toBe(1);
+    expect(failRun.streams.err()).toContain("EACCES");
   });
 });
 

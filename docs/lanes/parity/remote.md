@@ -25,7 +25,7 @@ Every flag captured in `tests/fixtures/lane-parity/help/remote*.txt` is listed b
 |---|---|---|---|---|---|
 | `--help` | `-h` | none | `false` | Print help for `remote` and its subcommands. | `carry` |
 | `list --json` | none | none | `false` | Print a JSON array of placement targets (`local` and each configured host). | `carry` |
-| `login --import` | none | none | `false` | Copy local credential files for the agent onto the host instead of running interactive login. Conflicts with `--setup-token` and extra `-- <args>...`. | `carry` |
+| `login --import` | none | none | `false` | Copy local credential files for the agent onto the host instead of running the agent's login command on the host via `io.exec`. Conflicts with `--setup-token` and extra `-- <args>...`. | `carry` |
 | `login --setup-token` | none | none | `false` | Claude only: run `claude setup-token` on the host through `io.exec` (non-interactive; does not persist a Workrex node secret). | `carry` |
 | `pull --no-hooks` | none | none | `false` | Skip `post_create` hooks when creating the local worktree copy. | `carry` |
 | `gc --dry-run` | none | none | `false` | List unused lane worktrees and forgotten pointers without removing anything. Conflicts with `--force`. | `carry` |
@@ -69,7 +69,7 @@ Every flag captured in `tests/fixtures/lane-parity/help/remote*.txt` is listed b
 ## 4. Effects
 
 - `remote`, `remote list`, `remote logs`, `remote doctor`, and `remote gc --dry-run` perform no destructive writes to disk or multiplexers.
-- `remote login --import` creates the agent's config directory on the host if missing and writes the agent's credential files via `io.put`. Interactive `remote login` runs the agent's login command on the host via `io.exec`.
+- `remote login --import` creates the agent's config directory on the host if missing and writes the agent's credential files via `io.put`. Non-import `remote login` runs the agent's login command non-interactively on the host via `io.exec`.
 - `remote pull` fetches the lane's branch from GitHub (`comeHome`), creates the local worktree, syncs `files`, runs `post_create` hooks unless `--no-hooks`, preapproves agent trust (`preapprove`), opens a local multiplexer session (`startSession`), writes the local `Lane` record (`writeLane`) and pointer (`writePointer`), marks the remote `Lane` record `pulled`, and tears down the remote lane via `removeLane` (closing remote sessions, running `pre_remove`, removing worktree and branch, and clearing the remote pointer).
 - `remote gc <host>` (without `--dry-run`) removes orphaned and `forgotten` non-foreign lane worktrees on `<host>` through `removeLane` (`checked: false` by default, `checked: true` with `--force`) and deletes `forgotten` pointers through `removePointer` once their trees are gone.
 

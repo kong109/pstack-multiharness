@@ -134,6 +134,9 @@ const CHECK_DIR_SCRIPT =
 
 const HOMEDIR_SCRIPT = "process.stdout.write(require('node:os').homedir())";
 
+const OPENCODE_REMOTE_DIR_SCRIPT =
+  'const os=require("node:os"),path=require("node:path");const base=process.env.XDG_DATA_HOME&&process.env.XDG_DATA_HOME.trim()?process.env.XDG_DATA_HOME:path.join(os.homedir(),".local","share");process.stdout.write(path.join(base,"opencode"));';
+
 const MKDIR_700_SCRIPT =
   'require("node:fs").mkdirSync(process.argv[1],{recursive:true,mode:0o700});';
 
@@ -146,9 +149,14 @@ const path = require("node:path");
 const file = process.argv[1];
 let data = {};
 let exists = false;
+let target = file;
+let mode = 0o600;
 try {
-  const raw = fs.readFileSync(file, "utf8");
+  const st = fs.statSync(file);
   exists = true;
+  mode = st.mode & 0o777;
+  target = fs.realpathSync(file);
+  const raw = fs.readFileSync(target, "utf8");
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     process.stdout.write(JSON.stringify({ status: "warn", note: "settings.json is not a JSON object; left untouched" }));
@@ -157,8 +165,12 @@ try {
   data = parsed;
 } catch (e) {
   if (!e || e.code !== "ENOENT") {
-    process.stdout.write(JSON.stringify({ status: "warn", note: "settings.json could not be parsed as JSON; left untouched" }));
-    process.exit(0);
+    if (exists) {
+      process.stdout.write(JSON.stringify({ status: "warn", note: "settings.json could not be parsed as JSON; left untouched" }));
+      process.exit(0);
+    }
+    process.stderr.write(String((e && e.message) || e));
+    process.exit(1);
   }
 }
 const current = data?.security?.auth?.selectedType;
@@ -173,10 +185,11 @@ if (typeof current === "string" && current.length > 0) {
 if (!data.security || typeof data.security !== "object" || Array.isArray(data.security)) data.security = {};
 if (!data.security.auth || typeof data.security.auth !== "object" || Array.isArray(data.security.auth)) data.security.auth = {};
 data.security.auth.selectedType = "oauth-personal";
-fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-const tmp = file + ".tmp-" + process.pid;
-fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\\n", "utf8");
-fs.renameSync(tmp, file);
+fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+const tmp = target + ".tmp-" + process.pid;
+fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\\n", { encoding: "utf8", mode });
+fs.chmodSync(tmp, mode);
+fs.renameSync(tmp, target);
 process.stdout.write(JSON.stringify({ status: exists ? "updated" : "created" }));
 `;
 
@@ -269,10 +282,17 @@ async function dirExists(targetPath) {
  * @returns {Promise<import("../types.mjs").LaneDriver>}
  */
 async function selectRemoteHostDriver(context, hostName, host) {
+  const configuredMuxes = REMOTE_MUXES.filter((mux) => Boolean(host[mux]));
+  if (configuredMuxes.length === 0) {
+    throw new LaneError(
+      "error",
+      `no remote multiplexer configured for host '${hostName}' (add rex, tuios, or herdr under hosts.${hostName})`,
+    );
+  }
   try {
     return await selectDriver(context, { host: hostName });
-  } catch (primaryErr) {
-    for (const mux of REMOTE_MUXES) {
+  } catch {
+    for (const mux of configuredMuxes) {
       const target = host[mux];
       if (!target) continue;
       try {
@@ -284,9 +304,10 @@ async function selectRemoteHostDriver(context, hostName, host) {
         continue;
       }
     }
-    throw primaryErr instanceof LaneError
-      ? primaryErr
-      : new LaneError("error", `No available remote multiplexer for host '${hostName}'`);
+    throw new LaneError(
+      "error",
+      `no reachable multiplexer on '${hostName}' (${configuredMuxes.join(", ")}); run \`lane remote doctor ${hostName}\``,
+    );
   }
 }
 
@@ -676,45 +697,65 @@ async function diagnoseHost(context, config, hostKey, host) {
  * @param {Io} io
  * @param {string} cloneDir
  * @param {string} worktree
- * @param {Lane} lane
  * @param {string | null} branch
  * @returns {Promise<boolean>}
  */
-async function isWorktreeUnsaved(io, cloneDir, worktree, lane, branch) {
-  const statusRes = await io.exec(["git", "-C", worktree, "status", "--porcelain"]);
+async function isWorktreeUnsaved(io, cloneDir, worktree, branch) {
+  const statusRes = await io.exec([
+    "git",
+    "-C",
+    worktree,
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+  ]);
   if (statusRes.code !== 0 || statusRes.stdout.trim().length > 0) {
     return true;
   }
 
-  const branchRef = branch || lane.branch;
-  if (!branchRef) return false;
-
-  const candidates = [];
-  if (lane.base) {
-    candidates.push(lane.base, `refs/remotes/origin/${lane.base}`);
+  const headRes = await io.exec(["git", "-C", worktree, "rev-parse", "HEAD"]);
+  const worktreeHead = headRes.stdout.trim();
+  if (headRes.code !== 0 || worktreeHead.length === 0) {
+    return true;
   }
-  candidates.push(`refs/remotes/origin/${branchRef}`, "HEAD");
 
-  let checkedAnyRef = false;
-  for (const ref of candidates) {
-    const verify = await io.exec(["git", "-C", cloneDir, "rev-parse", "--verify", "--quiet", ref]);
-    if (verify.code !== 0) continue;
-    checkedAnyRef = true;
-    const anc = await io.exec([
+  const cloneHeadRes = await io.exec(["git", "-C", cloneDir, "rev-parse", "--verify", "--quiet", "HEAD"]);
+  const cloneHead = cloneHeadRes.stdout.trim();
+  if (cloneHeadRes.code !== 0 || cloneHead.length === 0) {
+    return true;
+  }
+
+  const ancRes = await io.exec([
+    "git",
+    "-C",
+    cloneDir,
+    "merge-base",
+    "--is-ancestor",
+    worktreeHead,
+    cloneHead,
+  ]);
+  if (ancRes.code !== 0) {
+    return true;
+  }
+
+  const symRes = await io.exec(["git", "-C", worktree, "symbolic-ref", "-q", "HEAD"]);
+  if (symRes.code === 0 && branch) {
+    const branchTipRes = await io.exec([
       "git",
       "-C",
       cloneDir,
-      "merge-base",
-      "--is-ancestor",
-      branchRef,
-      ref,
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `refs/heads/${branch}`,
     ]);
-    if (anc.code === 0) {
-      return false;
+    const branchTip = branchTipRes.stdout.trim();
+    if (branchTipRes.code !== 0 || branchTip !== worktreeHead) {
+      return true;
     }
   }
 
-  return checkedAnyRef;
+  return false;
 }
 
 /**
@@ -733,7 +774,7 @@ async function hostPathExists(io, targetPath) {
  * @param {Host} host
  * @param {Io} io
  * @returns {Promise<{
- *   orphans: Array<{ lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null, unsaved: boolean }>,
+ *   orphans: Array<{ cloneDir: string, lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null, unsaved: boolean }>,
  *   staleForgottenPointers: Pointer[],
  * }>}
  */
@@ -741,13 +782,13 @@ async function planGc(context, name, host, io) {
   const pointers = (await listPointers(context)).filter((p) => p.host === name);
   /** @type {Map<string, Pointer>} */
   const activeByKey = new Map();
-  /** @type {Map<string, Pointer>} */
-  const forgottenByKey = new Map();
+  /** @type {Pointer[]} */
+  const forgottenPointers = [];
 
   for (const ptr of pointers) {
     const key = `${ptr.project}\0${ptr.handle}`;
     if (ptr.forgotten) {
-      forgottenByKey.set(key, ptr);
+      forgottenPointers.push(ptr);
     } else {
       activeByKey.set(key, ptr);
     }
@@ -773,9 +814,9 @@ async function planGc(context, name, host, io) {
     );
   }
 
-  /** @type {Array<{ lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null, unsaved: boolean }>} */
+  /** @type {Array<{ cloneDir: string, lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null, unsaved: boolean }>} */
   const orphans = [];
-  /** @type {Set<string>} */
+  /** @type {Set<Pointer>} */
   const matchedForgotten = new Set();
   /** @type {Set<string>} */
   const seenWorktrees = new Set();
@@ -790,12 +831,19 @@ async function planGc(context, name, host, io) {
 
       const key = `${entry.lane.project}\0${entry.lane.handle}`;
       if (activeByKey.has(key)) continue;
-      const forgottenPointer = forgottenByKey.get(key) ?? null;
+      const forgottenPointer =
+        forgottenPointers.find(
+          (ptr) =>
+            ptr.project === entry.lane.project &&
+            ptr.handle === entry.lane.handle &&
+            normalizeGitPath(ptr.worktree) === normWt,
+        ) ?? null;
       if (forgottenPointer) {
-        matchedForgotten.add(key);
+        matchedForgotten.add(forgottenPointer);
       }
-      const unsaved = await isWorktreeUnsaved(io, cloneDir, entry.worktree, entry.lane, entry.branch);
+      const unsaved = await isWorktreeUnsaved(io, cloneDir, entry.worktree, entry.branch);
       orphans.push({
+        cloneDir,
         lane: entry.lane,
         worktree: entry.worktree,
         branch: entry.branch,
@@ -807,8 +855,8 @@ async function planGc(context, name, host, io) {
 
   /** @type {Pointer[]} */
   const staleForgottenPointers = [];
-  for (const [key, ptr] of forgottenByKey.entries()) {
-    if (matchedForgotten.has(key)) continue;
+  for (const ptr of forgottenPointers) {
+    if (matchedForgotten.has(ptr)) continue;
     if (!(await hostPathExists(io, ptr.worktree))) {
       staleForgottenPointers.push(ptr);
     }
@@ -1074,14 +1122,25 @@ const loginSubcommand = {
         );
       }
 
-      const homeRes = await io.exec(["node", "-e", HOMEDIR_SCRIPT]);
-      const remoteHome = homeRes.stdout.trim();
-      if (homeRes.code !== 0 || remoteHome.length === 0) {
-        const detail = homeRes.stderr.trim() || `exit ${homeRes.code}`;
-        throw new LaneError("error", `Failed to resolve home directory on '${name}': ${detail}`);
+      let remoteDir;
+      if (agent === "opencode") {
+        const dirRes = await io.exec(["node", "-e", OPENCODE_REMOTE_DIR_SCRIPT]);
+        const resolved = dirRes.stdout.trim();
+        if (dirRes.code !== 0 || resolved.length === 0) {
+          const detail = dirRes.stderr.trim() || `exit ${dirRes.code}`;
+          throw new LaneError("error", `Failed to resolve opencode directory on '${name}': ${detail}`);
+        }
+        remoteDir = resolved;
+      } else {
+        const homeRes = await io.exec(["node", "-e", HOMEDIR_SCRIPT]);
+        const remoteHome = homeRes.stdout.trim();
+        if (homeRes.code !== 0 || remoteHome.length === 0) {
+          const detail = homeRes.stderr.trim() || `exit ${homeRes.code}`;
+          throw new LaneError("error", `Failed to resolve home directory on '${name}': ${detail}`);
+        }
+        remoteDir = joinHostPath(remoteHome, spec.remoteRelDir, io.os);
       }
 
-      const remoteDir = joinHostPath(remoteHome, spec.remoteRelDir, io.os);
       const mkRes = await io.exec(["node", "-e", MKDIR_700_SCRIPT, "--", remoteDir]);
       if (mkRes.code !== 0) {
         const detail = mkRes.stderr.trim() || mkRes.stdout.trim() || `exit ${mkRes.code}`;
@@ -1101,7 +1160,14 @@ const loginSubcommand = {
       if (agent === "gemini" && presentFiles.includes("oauth_creds.json")) {
         const settingsPath = joinHostPath(remoteDir, "settings.json", io.os);
         const setRes = await io.exec(["node", "-e", GEMINI_AUTH_SETTINGS_SCRIPT, "--", settingsPath]);
-        if (setRes.code === 0 && setRes.stdout.trim()) {
+        if (setRes.code !== 0) {
+          const detail = setRes.stderr.trim() || setRes.stdout.trim() || `exit ${setRes.code}`;
+          throw new LaneError(
+            "error",
+            `Failed to update '${settingsPath}' on '${name}': ${detail}`,
+          );
+        }
+        if (setRes.stdout.trim()) {
           try {
             const parsed = JSON.parse(setRes.stdout.trim());
             if (parsed.status === "warn" && typeof parsed.note === "string") {
@@ -1125,6 +1191,17 @@ const loginSubcommand = {
 };
 
 /**
+ * @param {string} project
+ * @param {string} qualifier
+ * @returns {boolean}
+ */
+function projectMatchesQualifier(project, qualifier) {
+  if (project === qualifier) return true;
+  const slash = project.lastIndexOf("/");
+  return slash !== -1 && project.slice(slash + 1) === qualifier;
+}
+
+/**
  * @param {Lane} lane
  * @param {string} selector
  * @param {string} currentProject
@@ -1133,7 +1210,16 @@ const loginSubcommand = {
 function matchesPullSelector(lane, selector, currentProject) {
   if (lane.host === "local" || lane.project !== currentProject) return false;
   if (lane.handle === selector || lane.branch === selector) return true;
-  return `${lane.project}:${lane.handle}` === selector || `${lane.project}:${lane.branch}` === selector;
+  const colon = selector.lastIndexOf(":");
+  if (colon > 0) {
+    const projectPart = selector.slice(0, colon);
+    const namePart = selector.slice(colon + 1);
+    return (
+      projectMatchesQualifier(lane.project, projectPart) &&
+      (lane.handle === namePart || lane.branch === namePart)
+    );
+  }
+  return false;
 }
 
 /** @type {Command} */
@@ -1286,6 +1372,11 @@ const pullSubcommand = {
       },
     });
 
+    const landedLocal = await readLane(context.local, worktree);
+    if (landedLocal && landedLocal.host === "local") {
+      await writePointer(context, landedLocal);
+    }
+
     context.stdout.write(
       `✓ Brought '${remoteLane.handle}' home from '${remoteLane.host}'\n  Worktree: ${worktree}\n`,
     );
@@ -1304,16 +1395,43 @@ const pullSubcommand = {
     const expectedHead = updatedRemote.homecoming?.head;
     if (expectedHead && (await hostPathExists(hostIo, remoteLane.worktree))) {
       const [statusRes, headRes] = await Promise.all([
-        hostIo.exec(["git", "-C", remoteLane.worktree, "status", "--porcelain"]),
+        hostIo.exec([
+          "git",
+          "-C",
+          remoteLane.worktree,
+          "status",
+          "--porcelain",
+          "--untracked-files=all",
+        ]),
         hostIo.exec(["git", "-C", remoteLane.worktree, "rev-parse", "HEAD"]),
       ]);
+      const statusFailed = statusRes.code !== 0;
+      const headFailed = headRes.code !== 0;
       const dirty = statusRes.code === 0 && statusRes.stdout.trim().length > 0;
       const moved = headRes.code === 0 && headRes.stdout.trim() !== expectedHead;
-      if (dirty || moved) {
-        await writeLane(hostIo, { ...updatedRemote, homecoming: null });
+      if (statusFailed || headFailed || dirty || moved) {
+        if (updatedRemote.homecoming?.stage !== "pulled") {
+          await writeLane(hostIo, {
+            ...updatedRemote,
+            homecoming: {
+              ...(updatedRemote.homecoming ?? {
+                head: expectedHead,
+                createdBranch: false,
+                createdOnOrigin: false,
+              }),
+              stage: "pulled",
+              local: worktree,
+            },
+          });
+        }
+        await removePointer(context, {
+          project: remoteLane.project,
+          handle: remoteLane.handle,
+          host: remoteLane.host,
+        });
         const shortHead = expectedHead.slice(0, 7);
         context.stderr.write(
-          `lane: remote worktree on '${remoteLane.host}' changed after export. The local worktree has the work exported at ${shortHead}; the remote lane was kept (\`lane remove ${remoteLane.handle}\` deletes it)\n`,
+          `lane: remote worktree on '${remoteLane.host}' changed after export. The local worktree has the work exported at ${shortHead}; the remote lane was kept (\`lane remote gc ${remoteLane.host} --force\` deletes it)\n`,
         );
         return 0;
       }
@@ -1394,14 +1512,25 @@ const gcSubcommand = {
     const errors = [];
 
     for (const item of plan.orphans) {
-      if (item.unsaved && !force) {
-        continue;
+      if (!force) {
+        if (item.unsaved) {
+          continue;
+        }
+        const stillUnsaved = await isWorktreeUnsaved(io, item.cloneDir, item.worktree, item.branch);
+        if (stillUnsaved) {
+          context.stdout.write(
+            `  lane '${item.lane.handle}' (${item.worktree}) (kept without --force)\n`,
+          );
+          continue;
+        }
       }
+      const laneForRemove =
+        item.lane.session === null ? { ...item.lane, mux: driver.id } : item.lane;
       try {
         await removeLane(
           context,
           {
-            lane: item.lane,
+            lane: laneForRemove,
             worktree: item.worktree,
             branch: item.branch,
             host: name,

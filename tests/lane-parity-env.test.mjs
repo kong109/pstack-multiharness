@@ -175,4 +175,62 @@ describe("lane-parity env.mjs regressions (#294)", () => {
       expect(res.stdout).toBe("shim-ok");
     }
   });
+
+  test("Part 1: unshadowed $0-relative mux wrapper at existingIdx > 0 runs directly without symlinking into runBinDir", () => {
+    const root = makeTempDir("lp-294-p1-wrap-");
+    const earlierDir = join(root, "earlier-bin");
+    const pkgDir = join(root, "pkg-bin");
+    mkdirSync(earlierDir, { recursive: true });
+    mkdirSync(pkgDir, { recursive: true });
+
+    writeExecutable(join(earlierDir, "node"), "#!/bin/sh\necho caller-node\n");
+    writeExecutable(join(pkgDir, "node"), "#!/bin/sh\necho broken-node\nexit 1\n");
+    writeExecutable(join(pkgDir, "herdr-real"), '#!/bin/sh\nprintf "herdr-ok"\n');
+    const pkgHerdr = writeExecutable(join(pkgDir, "herdr"), '#!/bin/sh\nexec "${0%/*}/herdr-real" "$@"\n');
+
+    const runDirs = makeRunDirs(root);
+    const env = buildToolEnv({
+      runDirs,
+      mux: "herdr",
+      muxBin: pkgHerdr,
+      sourceEnv: {
+        HOME: root,
+        PATH: `${earlierDir}${PATH_DELIMITER}${pkgDir}`,
+      },
+    });
+
+    expect(existsSync(join(runDirs.muxBin, "herdr"))).toBe(false);
+    const resolvedHerdr = findOnPath(env.PATH, "herdr");
+    expect(resolvedHerdr).toBe(pkgHerdr);
+
+    const res = spawnSync(resolvedHerdr, [], { env, encoding: "utf8" });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("herdr-ok");
+  });
+
+  test("Part 1: passing a muxBin already inside runBinDir does not delete it or create a self-symlink", () => {
+    const root = makeTempDir("lp-294-p1-self-");
+    const earlierDir = join(root, "earlier-bin");
+    mkdirSync(earlierDir, { recursive: true });
+    writeExecutable(join(earlierDir, "herdr"), "#!/bin/sh\necho earlier\n");
+
+    const runDirs = makeRunDirs(root);
+    const inRunBin = writeExecutable(join(runDirs.muxBin, "herdr"), '#!/bin/sh\nprintf "in-run-bin"\n');
+
+    const env = buildToolEnv({
+      runDirs,
+      mux: "herdr",
+      muxBin: inRunBin,
+      sourceEnv: {
+        HOME: root,
+        PATH: `${earlierDir}${PATH_DELIMITER}${runDirs.muxBin}`,
+      },
+    });
+
+    const resolvedHerdr = findOnPath(env.PATH, "herdr");
+    expect(resolvedHerdr).toBe(inRunBin);
+    const res = spawnSync(resolvedHerdr, [], { env, encoding: "utf8" });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("in-run-bin");
+  });
 });

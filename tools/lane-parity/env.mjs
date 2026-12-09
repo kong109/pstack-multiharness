@@ -868,28 +868,45 @@ export function buildToolEnv({
       process.platform === "win32" && effectiveMuxBin?.toLowerCase().endsWith(".exe")
         ? `${mux}.exe`
         : mux;
+    const isSameBinSlot = (linkPath, targetPath) =>
+      resolve(linkPath) === resolve(targetPath) ||
+      (canonicalPath(dirname(linkPath)) === canonicalPath(dirname(targetPath)) &&
+        basename(linkPath) === basename(targetPath));
     const linkMuxBinary = () => {
       if (!runBinDir || !effectiveMuxBin || !existsSync(effectiveMuxBin)) return false;
       mkdirSync(runBinDir, { recursive: true });
       const linkPath = join(runBinDir, linkName);
+      if (isSameBinSlot(linkPath, effectiveMuxBin)) return true;
       rmSync(linkPath, { force: true });
       symlinkSync(effectiveMuxBin, linkPath);
       return true;
     };
 
     if (existingIdx !== -1) {
-      if (explicitBinOverride && (existingIdx > 0 || basename(effectiveMuxBin ?? "") !== linkName)) {
+      const shadowNames =
+        process.platform === "win32"
+          ? [...new Set([`${mux}.exe`, mux, linkName])]
+          : [linkName];
+      const shadowedEarlier =
+        existingIdx > 0 &&
+        pathEntries
+          .slice(0, existingIdx)
+          .some((entry) => shadowNames.some((name) => isExecutableFile(join(entry, name))));
+      if (explicitBinOverride && (shadowedEarlier || basename(effectiveMuxBin ?? "") !== linkName)) {
         linkMuxBinary();
       } else if (runBinDir) {
-        rmSync(join(runBinDir, linkName), { force: true });
+        const linkPath = join(runBinDir, linkName);
+        if (!effectiveMuxBin || !isSameBinSlot(linkPath, effectiveMuxBin)) {
+          rmSync(linkPath, { force: true });
+        }
       }
     } else {
       const forbiddenNode = isWorkrexNodePathEntry(effectiveMuxBinDir, canonMuxDir, normalizedRoots);
       const hasTools =
         dirContainsInstalledTools(effectiveMuxBinDir) || dirContainsInstalledTools(canonMuxDir);
 
-      if (!linkMuxBinary() && !forbiddenNode && !hasTools) {
-        pathEntries.unshift(effectiveMuxBinDir);
+      if (!linkMuxBinary() && !runBinDir && !forbiddenNode && !hasTools) {
+        pathEntries.push(effectiveMuxBinDir);
       }
     }
   }

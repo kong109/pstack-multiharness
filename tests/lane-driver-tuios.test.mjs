@@ -418,7 +418,11 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       expect(execCall?.host).toBe(host);
       expect(execCall?.params.cwd).toBe("/work");
       expect(execCall?.params.timeout_ms).toBe(5000);
-      expect(execCall?.params.line).toBe("env A='1' 'git' 'status'");
+      if (host === null) {
+        expect(execCall?.params.line).toBe("env A='1' 'git' 'status'");
+      } else {
+        expect(execCall?.params.line).toContain("export PATH; env A='1' 'git' 'status'");
+      }
 
       execMode = "timed_out";
       let caught = null;
@@ -441,6 +445,70 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       expect(caught).toBeInstanceOf(LaneError);
       expect(caught?.kind).toBe("error");
     });
+
+    if (host !== null) {
+      test("remote exec: fallback PATH only when env.PATH is unset; Windows long exec stages script; put retries without XDG_CONFIG_HOME", async () => {
+        const execCalls = [];
+        const cliCalls = [];
+        let cpAttempt = 0;
+        const { transport } = createFakeTransport({
+          call(h, verb, params) {
+            if (verb === "hello") return { os: h === "remote-win" ? "windows" : "linux" };
+            if (verb === "exec") {
+              execCalls.push({ host: h, params });
+              return { exit: 0, stdout: Buffer.from("ok", "utf8").toString("base64"), stderr: "" };
+            }
+            return {};
+          },
+          cli(args, opts) {
+            cliCalls.push({ args, opts });
+            cpAttempt += 1;
+            if (args[0] === "cp" && cpAttempt === 1) {
+              return {
+                code: 2,
+                stdout: "",
+                stderr: 'remote-linux:/tmp/f names the host "remote-linux", and no host has that name.',
+              };
+            }
+            if (args[0] === "cp" && args[5] === "remote-win:") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({ event: "done", dst: "remote-win:C:\\Users\\u\\Downloads\\tuios\\staged.ps1" }),
+                stderr: "",
+              };
+            }
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        });
+
+        const driver = createDriver({
+          transport,
+          env: { XDG_CONFIG_HOME: "/tmp/isolated-xdg" },
+          hostOsByHost: { "remote-linux": "linux", "remote-win": "windows" },
+        });
+
+        // 1. Explicit PATH on remote POSIX suppresses fallback PATH prefix
+        await driver.exec("remote-linux", ["node", "-v"], { env: { PATH: "/custom/bin" } });
+        expect(execCalls[0].params.line).toBe("env PATH='/custom/bin' 'node' '-v'");
+
+        // 2. put() retries without XDG_CONFIG_HOME when tuios cp reports "names the host"
+        await driver.put("remote-linux", "/tmp/local.txt", "/tmp/f");
+        expect(cliCalls.length).toBe(2);
+        expect(cliCalls[0].opts?.stripXdgConfigHome).toBeUndefined();
+        expect(cliCalls[1].opts?.stripXdgConfigHome).toBe(true);
+
+        // 3. Windows long exec stages script via tuios cp and sends short wrapper (< 6000 chars)
+        const bigScript = "x".repeat(4000);
+        await driver.exec("remote-win", ["node", "-e", bigScript]);
+        const winExec = execCalls.find((c) => c.host === "remote-win");
+        expect(winExec).toBeTruthy();
+        expect(winExec.params.line.length).toBeLessThan(6000);
+        const b64 = winExec.params.line.split("-EncodedCommand ")[1];
+        const decodedWrapper = Buffer.from(b64, "base64").toString("utf16le");
+        expect(decodedWrapper).toContain("staged.ps1");
+        expect(decodedWrapper).toContain("Remove-Item -LiteralPath $p -Force");
+      });
+    }
 
     test(`${label}: send (paste vs non-paste submit), keys, capture, alive, focus, rename, close`, async () => {
       const winRef = encodeRef({

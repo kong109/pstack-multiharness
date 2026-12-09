@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
-import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
+import { assertDriver, conformance, formatNodeRun } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
 import {
   buildStatusObservation,
@@ -3203,15 +3203,15 @@ describe("Rex driver real-Rex conformance on controller", () => {
           "setTimeout(()=>process.exit(0),60000);" +
           'rl.on("line",l=>{const m=/__LANE_TRIGGER__:([a-z]+)/.exec(l);' +
           'if(m)process.stdout.write("\\x1b]7501;state="+m[1]+":app=probe61\\x07");' +
-          "else console.log(l);});";
-        const quote = (arg) => "'" + arg.replaceAll("'", `'"'"'`) + "'";
-        const stayAliveRun = `${quote(process.execPath)} -e ${quote(stayAliveCode)}`;
+          'else console.log(l);});console.log("__LANE_"+"READY__");';
+        const stayAliveRun = formatNodeRun(process.execPath, stayAliveCode, process.platform === "win32");
 
         const summary = await conformance(makeIsolatedDriver, {
           host: null,
           timeoutMs: 10_000,
           nodeBin: process.execPath,
           stayAliveRun,
+          stayAliveReadyMarker: "__LANE_READY__",
           agentKind: "claude",
           unreachableSession,
           scriptedAdoptId: adoptBlockId,

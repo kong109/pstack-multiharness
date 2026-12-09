@@ -1,0 +1,1 @@
+Lane preserves the executable, environment overrides, and argument order in agent panes. Brief templates use a signed remainder for floats. An empty POSIX `PATH` searches the current directory for an editor, and the Linux editor fallback includes `gvim`.

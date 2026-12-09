@@ -17,6 +17,7 @@ import { defaultContext, shellArgvFor } from "../plugins/pstack/skills/lane/scri
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import {
+  classifyPaneCommand,
   deliverToAgent,
   formatAgentLaunchLine,
   placeBrief,
@@ -1810,7 +1811,7 @@ describe("startSession", () => {
     const linuxPanes = linuxDriver.calls.open[0].opts.windows[0].panes;
     expect(linuxPanes.map((p) => p.agent)).toEqual([true, true, true]);
     expect(linuxPanes[0].run).toBe(
-      'env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch claude --permission-mode plan --continue --model "$REVIEW_MODEL"',
+      'env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch "/path/to/claude" --model "$REVIEW_MODEL"',
     );
     expect(linuxPanes[1].run).toBe(
       "env SHARED_KEY=from-launch OVERRIDE_KEY=from-pane claude --permission-mode plan --continue --debug",
@@ -1852,7 +1853,7 @@ describe("startSession", () => {
     expect("run" in winPane).toBe(false);
     expect(winPane.agent).toBe(true);
     expect(winPane.env).toEqual({ CODEX_TOKEN: "secret" });
-    expect(winPane.argv).toEqual(["codex", "--no-daemon", "--model", "$M"]);
+    expect(winPane.argv).toEqual(["codex", "--no-daemon", "--profile", "fast", "--model", "$M"]);
   });
 
   test("preserves pre-resolved flags and fork/resume suffixes on <agent> <extra> when opts.agents omits launch.agent or agentOpts is empty", async () => {
@@ -2705,5 +2706,101 @@ describe("startSession", () => {
     expect(winPromptArg).toMatch(
       /^--flag=\$&-Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.-\$\$$/,
     );
+  });
+});
+
+describe("lane session parity", () => {
+  test("retains the literal executable when a known agent has a configured wrapper", () => {
+    const agents = {
+      claude: { command: "/bin/agent-wrapper", type: "claude", env: { MODE: "plan" } },
+    };
+    for (const launch of [resolveAgent(agents, "claude"), null]) {
+      const pane = classifyPaneCommand("claude --debug", launch, agents);
+      expect(pane.kind).toBe("agent");
+      expect(pane.rawCommand).toBe("env MODE=plan claude --debug");
+      expect(pane.launch.argv).toEqual(["claude", "--debug"]);
+    }
+    const bare = classifyPaneCommand("claude", null, agents);
+    expect(bare.launch.argv).toEqual(["claude"]);
+    expect(bare.launch.env).toEqual({ MODE: "plan" });
+  });
+
+  test("passes an explicit Codex daemon flag only once", () => {
+    const agents = { codex: { command: "codex", env: { MODE: "plan" } } };
+    const pane = classifyPaneCommand("codex --no-daemon --version", null, agents);
+    expect(pane.rawCommand).toBe("env MODE=plan codex --no-daemon --version");
+  });
+
+  test.skipIf(process.platform === "win32")("applies the pane override inside a clean agent environment", () => {
+    const agents = {
+      clean: { command: "env -i MODE=profile printenv", type: "claude", env: { EXTRA: "set" } },
+    };
+    const launch = resolveAgent(agents, "clean");
+    const pane = classifyPaneCommand("MODE=pane printenv MODE", launch);
+    const result = Bun.spawnSync(["sh", "-c", pane.rawCommand]);
+    expect(result.stdout.toString().trim()).toBe("pane");
+  });
+
+  test("inserts a brief after quoted hashes in a command substitution", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const command = `claude --append-system-prompt "$(printf '%s' "Review PR #67")"`;
+    await startSession(driver, io, {
+      host: null,
+      name: "nested-quotes",
+      cwd: dir,
+      worktree: dir,
+      launch: resolveAgent({}, "claude"),
+      brief: "Review",
+      layout: makeLayout({
+        windows: [{ name: null, panes: [makePane({ command: command + " # note" })] }],
+      }),
+    });
+    const run = driver.calls.open[0].opts.windows[0].panes[0].run;
+    expect(run.startsWith(command + " -- 'Read and follow")).toBe(true);
+    expect(run.endsWith("' # note")).toBe(true);
+  });
+
+  test("recognizes an agent followed immediately by a semicolon", () => {
+    const panes = [makePane({ command: "claude; printf done" }), makePane({ command: null })];
+    expect(resolvePaneConfiguration(panes, resolveAgent({}, "claude"))).toEqual(panes);
+  });
+
+  test("keeps a profile named resume and inserts pane positionals after the resume suffix", () => {
+    const agents = { worker: { command: "codex", args: ["--profile", "resume"] } };
+    const launch = resolveAgent(agents, "worker", { resume: true });
+    expect(classifyPaneCommand("<agent> --model small -- file", launch).launch.argv).toEqual([
+      "codex", "--no-daemon", "--profile", "resume", "--model", "small", "resume", "--last", "--", "file",
+    ]);
+  });
+
+  test("uses truncated remainder when either operand is a float", () => {
+    expect(renderBrief("{{ -7.5 % 2 }} {{ -7 % 2.0 }} {{ -7 % 2 }}")).toBe("-1.5 -1.0 1");
+  });
+
+  test.skipIf(process.platform === "win32")("searches the current directory for an entirely empty PATH", async () => {
+    const dir = await makeTempDir();
+    await writeEditorScript(dir, "edit-brief", `printf 'local' > "$1"`);
+    const cwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const brief = await loadBrief({ editor: true, env: { PATH: "", EDITOR: "edit-brief" } });
+      expect(brief.body).toBe("local");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("finds gvim on the Linux fallback list", async () => {
+    const dir = await makeTempDir();
+    await writeEditorScript(dir, "gvim", `printf 'gvim' > "$1"`);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    try {
+      expect((await loadBrief({ editor: true, env: { PATH: dir } })).body).toBe("gvim");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 });

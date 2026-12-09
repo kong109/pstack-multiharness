@@ -2657,7 +2657,7 @@ describe("comeHome", () => {
         argv[0] === "git" &&
         argv.includes("push") &&
         argv.includes("origin") &&
-        argv.includes(`refs/heads/${f.lane.branch}:refs/heads/${f.lane.branch}`)
+        argv.some((arg) => arg.endsWith(`:refs/heads/${f.lane.branch}`) && !arg.startsWith(":"))
       ) {
         const realRes = await origHostExec(argv, opts);
         expect(realRes.code).toBe(0);

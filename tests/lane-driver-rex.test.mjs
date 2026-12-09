@@ -153,6 +153,13 @@ describe("Rex driver pure helpers & contract shape", () => {
     };
     expect(decodeRef(encodeRef(localRef))).toEqual(localRef);
 
+    for (const blockIds of [null, "block:ccc", [""], ["block:ccc", 7]]) {
+      const malformed = { ...ref, blockIds };
+      expect(() => encodeRef(malformed)).toThrow(LaneError);
+      const wire = `rex:1:${Buffer.from(JSON.stringify(malformed)).toString("base64url")}`;
+      expect(() => decodeRef(wire)).toThrow(LaneError);
+    }
+
     for (const bad of [
       "",
       null,
@@ -690,9 +697,13 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     });
 
     test(`${label}: open (window + session + focus:false vs true + zoom + split + find + adopt)`, async () => {
+      let currentBlock = null;
       const { transport, calls } = createFakeTransport((args) => {
         const sub = stripHostPrefix(args);
         if (sub[0] === "whoami") {
+          if (currentBlock !== null) {
+            return { stdout: JSON.stringify({ session_id: "session:s1", window_id: "window:wnew", block_id: currentBlock }) };
+          }
           return { stdout: JSON.stringify({ api_revision: 31, session_id: "session:caller", window_id: "window:caller" }) };
         }
         if (sub[0] === "ls") {
@@ -788,6 +799,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         sessionId: "session:s1",
         windowId: "window:wnew",
         blockId: "block:p1",
+        blockIds: ["block:p0", "block:p1"],
       });
       const focusCallsAfterBgOpen = calls.filter((c) => {
         const sub = stripHostPrefix(c.args);
@@ -860,6 +872,14 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         blockId: "block:psplit",
       });
 
+      if (host === null) {
+        for (const block of ["block:p1", "block:p0", "block:psplit"]) {
+          currentBlock = block;
+          const reader = createDriver({ transport, env: { REX_BLOCK: block } });
+          expect(await reader.isCurrent(winRef)).toBe(block !== "block:psplit");
+        }
+        currentBlock = null;
+      }
       expect(await driver.find(host, "exact")).toBeNull();
       expect(await driver.find(host, "EXACT-WIN")).toBeNull();
       expect(decodeRef(await driver.find(host, "exact-win"))).toEqual({
@@ -993,6 +1013,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         sessionId: "session:created-1",
         windowId: "window:cw-1",
         blockId: "block:cb-1",
+        blockIds: ["block:cb-1"],
       });
       const createCall1 = calls.find((c) => stripHostPrefix(c.args)[2] === "session.create");
       expect(createCall1).toBeDefined();
@@ -1017,6 +1038,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         sessionId: "session:existing-parent",
         windowId: "window:nw",
         blockId: "block:nb",
+        blockIds: ["block:nb"],
       });
       const reuseCalls = calls.slice(callsBeforeReuse).map((c) => stripHostPrefix(c.args));
       expect(reuseCalls.some((sub) => sub[2] === "session.create")).toBe(false);
@@ -1585,6 +1607,13 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(await insideDriver.isCurrent(localWinRef)).toBe(false);
     expect(await insideDriver.isCurrent(localPrimaryWinRef)).toBe(true);
     expect(await insideDriver.isCurrent(localOtherWinRef)).toBe(false);
+    const degraded = { ...decodeRef(localWinRef), blockId: null };
+    expect(await insideDriver.isCurrent(encodeRef(degraded))).toBe(true);
+    for (const [blockId, expected] of [["block:me", true], ["block:other", false], [null, true]]) {
+      expect(await insideDriver.isCurrent(encodeRef({ ...degraded, blockIds: [], blockId }))).toBe(expected);
+    }
+    expect(await insideDriver.isCurrent(encodeRef({ ...degraded, windowId: "window:other" }))).toBe(false);
+    expect(await insideDriver.isCurrent(encodeRef({ ...degraded, sessionId: "session:other" }))).toBe(false);
     expect(await insideDriver.isCurrent(localPaneRef)).toBe(true);
     expect(await insideDriver.isCurrent(localOtherPaneRef)).toBe(false);
   });

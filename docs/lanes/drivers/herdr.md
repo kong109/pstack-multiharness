@@ -193,3 +193,51 @@ Nine installed agent CLIs were launched inside a freshly created linked git work
 | `pi` | No trust prompt. Opens directly at the interactive input prompt. | none | `idle` | Ready for input immediately after launch. |
 | `omp` | No trust prompt. Opens directly at the interactive input prompt. | none | `idle` | Ready for input immediately after launch. |
 | `grok` | Stopped at a browser OAuth sign-in screen when unsigned, so post-auth folder trust behavior was not observed. | none | `idle` (false idle) | Requires prior authentication. Herdr reports `idle` on the sign-in screen. |
+
+## Driver implementation
+
+`plugins/pstack/skills/lane/scripts/lib/drivers/herdr.mjs` implements the 19 required `LaneDriver` methods using explicit CLI argument lists (`shell: false`) with `--machine <host>` for remote hosts and optional `--session <name>` for isolated local sessions. Every session reference is an opaque `herdr:1:<base64url>` string carrying `kind` (`session`, `window`, or `pane`), `host`, `workspaceId`, `tabId`, and `paneId`.
+
+### `OpenOpts` approximations and platform workarounds
+
+- **`Pane.argv` launch**: Herdr protocol 22 has no native argv launch option on `workspace create`, `tab create`, or `pane split`. The driver passes the base64-encoded JSON argument array and a tiny runner script in `--env` (`LANE_HERDR_ARGV`, `LANE_HERDR_ARGV_S`, `LANE_HERDR_E`) and runs a constant shell-agnostic `node -e` bootstrap via `pane run` once `pane process-info` reports a ready shell. On POSIX shells the command prefixes `exec` so the pane closes when the program exits. On Windows PowerShell it appends `; exit $LASTEXITCODE`, and on `cmd` it appends `& exit`. No user argument enters a shell string on any host.
+- **`Pane.size`**: Herdr `pane split` accepts only fractional `--ratio`, not fixed cell counts. The driver converts `Pane.percentage` to `1 - percentage / 100` clamped to `[0.05, 0.95]`, and omits `--ratio` (using Herdr's 0.5 default) when only `size` is set.
+- **`OpenOpts.after`**: Herdr CLI has no relative tab placement flag (`tab create` appends to the target workspace). The driver ignores `after` and creates the tab at the workspace end.
+- **Window-mode workspace selection**: When `OpenOpts.group` is set, the driver computes the grouped workspace label from the caller's tab and workspace labels (`HERDR_TAB_ID`, `HERDR_WORKSPACE_ID`), falling back to `group.project` for empty or `Window <hex>` labels and appending ` (worktrees)` locally on collision. Without `group`, window mode creates a tab in the caller's or focused workspace. On an empty server with no workspaces, window mode creates a bootstrap workspace labeled `lane` (or `lane-workspace` if `opts.name` is `lane`) and renames its initial tab to `opts.name` so `find` resolves the tab.
+- **Focus and `focus: false`**: On local hosts, `focus` and `open` with `focus: true` call JSON-RPC `pane.focus` over the local Unix socket to focus workspace, tab, and pane in one request. On remote hosts (or if the local socket is unavailable), the driver runs `workspace focus`, `tab focus`, and best-effort `agent focus` (ignoring `agent_not_found` for non-agent panes because CLI `pane focus` requires `--direction`). With `focus: false`, the driver passes `--no-focus` and skips `focusTarget`. If a user enables a Herdr Sidebar plugin, that plugin may still move focus asynchronously after tab or workspace creation.
+- **Bracketed paste (`send`)**: Protocol 22 `pane.send_text` accepts raw terminal sequences. With `paste: true`, `send` wraps the text in `\x1b[200~...\x1b[201~` and pauses 100 ms before sending `enter` when `submit: true`. Multiline unpasted sends with `submit: true` also pause 100 ms before `enter`.
+- **Key translation (`keys`)**: `translateKey` maps tmux key names (`Enter`, `Escape`, `Tab`, `BTab`, `S-Tab`, `Space`, `BSpace`, `Up`, `Down`, `Left`, `Right`, `F1` to `F12`, and `C-`, `M-`, `S-` modifiers) to Herdr canonical names (`enter`, `esc`, `shift+tab`, `backspace`, `ctrl+c`, and so on). Herdr `0.9.5` rejects `delete`, `insert`, `home`, `end`, `pageup`, and `pagedown` with `invalid_key`, which the driver surfaces as a `LaneError`.
+
+### `exec` and `put`
+
+- **Local host (`host === null`)**: `exec` spawns `argv[0]` directly with `shell: false`, returns exit code `1` (never `124`) on `timeoutMs`, and throws `LaneError` on spawn errors. `put` writes a unique temporary file in the destination's parent directory, copies the file mode, and replaces the target atomically with `rename`.
+- **Remote hosts (`host !== null`)**: Herdr has no native `exec` or `put` RPC. `exec` creates a disposable `--no-focus` tab (or workspace on an empty server) carrying the base64-encoded JSON payload and runner script in `--env`, executes the constant `node -e` bootstrap, waits with `pane wait-output --match <endSentinel>`, reads the framed base64 envelope from `pane read --source recent-unwrapped`, and always closes the disposable tab or workspace in `finally`. Remote `put` runs an atomic temp-file and `renameSync` script through remote `exec`, splitting payloads larger than 16,384 base64 characters into aligned chunks and removing the temp file on mid-transfer failure.
+
+### `epoch` and `resurrect`
+
+`epoch(host)` returns `null` on every host because Herdr protocol 22 exposes no server boot ID, start time, or restart counter. Because `lane resurrect` reopens a lane only when `epoch` changes across a server restart, `resurrect` cannot distinguish a Herdr server restart from a manually closed window.
+
+### `status`, `watch`, and time resolution
+
+- **Liveness vs foreground shell**: `status` reads `pane get`, `pane process-info --pane`, and `agent get` in parallel. Connection failures throw `LaneError`. Missing panes or panes where all `foreground_processes` are known shells return `null`. Non-shell panes with no `agent get` record return `state: "unknown"` with `changedAt: null` and `activeAt: null`.
+- **Whole-second time resolution**: Herdr protocol 22 exposes only monotonic counters (`AgentInfo.state_change_seq` and `PaneInfo.revision`) and no wall-clock timestamps or host clock.
+	- `changedAt`: Synthesized at whole-second resolution when a reported agent state is first observed or changes, and held constant across repeated reads of the same state and across typed `send` calls.
+	- `activeAt`: Updated at whole-second resolution when `state`, `state_change_seq`, or `revision` changes, and held constant otherwise.
+	- `now`: Local host clock truncated to whole seconds when `host === null`. On remote hosts, the driver measures and caches the host clock offset once per host via `exec` (`Date.now()`), never caching failed probes, and floors `now` at `max(activeAt, changedAt)`.
+- **`statusMany` omitted**: Herdr has no scoped multi-session batch `process-info` RPC, and `api snapshot` walks every session on the server without foreground process lists. `drivers/herdr.mjs` omits optional `statusMany` so callers invoke `status` per session.
+- **`watch`**: On local hosts, `watch` subscribes to `events.subscribe` over the local Unix socket (`pane.agent_status_changed`, `pane.updated`, `pane.exited`, `pane.closed`, `tab.closed`, `workspace.closed`) paired with a 500 ms bounded safety poll to catch foreground shell exits, falling back cleanly to bounded polling if the socket is unavailable. On remote hosts, `watch` polls `status` every 1,000 ms. In both modes, `watch` deduplicates observations, emits `null` once when the agent exits or the target closes, and stops immediately on `AbortSignal`.
+
+### `reportsState(kind)`
+
+`reportsState(kind)` returns `true` for the 22 CLIs with built-in Herdr screen-detection manifests (plus the `kiro-cli` alias that `agents.mjs` uses as `AgentLaunch.kind`):
+
+`pi`, `claude`, `codex`, `gemini`, `cursor`, `devin`, `agy`, `cline`, `opencode`, `copilot`, `kimi`, `kiro`, `kiro-cli`, `droid`, `amp`, `grok`, `hermes`, `kilo`, `qodercli`, `qwen`, `letta`, `maki`, `muse`.
+
+Hook-only kinds (`omp`, `mastracode`) and unknown strings return `false` so lanes without installed hooks do not read as stalled.
+
+### Controller conformance result
+
+Verified on the controller against `herdr 0.9.5` (protocol 22) via `bun test tests/lane-driver-herdr.test.mjs`:
+
+- Unit and fake-transport tests: 28 passed, 0 failed.
+- Real-Herdr `conformance()` suite (inside an isolated `probe-63-*` named session with isolated `HOME` and empty `HERDR_CONFIG_PATH`, `readFocus`, `pane report-agent` `triggerState`, `unreachableSession`, and `scriptedAdoptId`): 22 passed, 0 failed, 0 skipped, with 0 leftover `probe-63-*` sessions or temporary directories verified afterward.

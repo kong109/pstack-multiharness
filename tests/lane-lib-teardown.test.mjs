@@ -943,6 +943,211 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
     if (state === "repopulated") expect(await readFile(join(worktree, "keep"), "utf8")).toBe("keep");
   });
 
+  test("round 2: surviving admin dir after worktree delete fails instead of masking permission error", async () => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
+      schedule(fn, Math.min(ms, 1), ...args));
+    let removedWorktree = false;
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (!removedWorktree && argv[0] === "git" && argv.includes("worktree") && argv.includes("remove")) {
+          removedWorktree = true;
+          await rm(worktree, { recursive: true, force: true });
+          return { code: 255, stdout: "", stderr: "error: failed to delete '.git/worktrees/topic': Permission denied" };
+        }
+        if (removedWorktree && argv[0] === "git" && argv.includes("worktree") && argv.includes("prune")) {
+          return { code: 0, stdout: "", stderr: "error: failed to delete '.git/worktrees/topic': Permission denied" };
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    try {
+      const error = await expectLaneError(() => finishDestructiveTeardown(ctx, targetIo, {
+        worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: true,
+      }));
+      expect(error.message).toMatch(/Permission denied|admin/i);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  test("round 2: transient cleanup-probe error does not permanently disable git worktree remove retries", async () => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
+      schedule(fn, Math.min(ms, 1), ...args));
+    let gitRemoveCalls = 0;
+    let probeCalls = 0;
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (argv[0] === "git" && argv.includes("worktree") && argv.includes("remove")) {
+          if (++gitRemoveCalls === 1) {
+            return { code: 128, stdout: "", stderr: `fatal: failed to delete '${worktree}': Permission denied` };
+          }
+        }
+        if (argv[1] === "-e" && argv[2].includes("still_worktree") && ++probeCalls === 1) {
+          return { code: 0, stdout: JSON.stringify({ status: "error", stage: "probe", code: "EBUSY", message: "EBUSY" }), stderr: "" };
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    try {
+      await finishDestructiveTeardown(ctx, targetIo, {
+        worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: false,
+      });
+      expect(gitRemoveCalls).toBe(2);
+      expect(probeCalls).toBe(1);
+      expect(existsSync(worktree)).toBe(false);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  test("round 2: permanent EIO recovery probe error surfaces instead of earlier Git error", async () => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (argv[0] === "git" && argv.includes("worktree") && argv.includes("remove")) {
+          return { code: 128, stdout: "", stderr: `fatal: failed to delete '${worktree}': Permission denied` };
+        }
+        if (argv[1] === "-e" && argv[2].includes("still_worktree")) {
+          return { code: 0, stdout: JSON.stringify({ status: "error", stage: "probe", code: "EIO", message: "I/O failure" }), stderr: "" };
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    const error = await expectLaneError(() => finishDestructiveTeardown(ctx, targetIo, {
+      worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: false,
+    }));
+    expect(error.message).toContain("EIO");
+  });
+
+  test("round 2: worktree path containing EBUSY still fails immediately when dirty", async () => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "fix-EBUSY";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
+    let gitRemoveCalls = 0;
+    let probeCalls = 0;
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (argv[0] === "git" && argv.includes("worktree") && argv.includes("remove")) {
+          gitRemoveCalls++;
+          return {
+            code: 128,
+            stdout: "",
+            stderr: `fatal: '${worktree}' contains modified or untracked files, use --force to delete it`,
+          };
+        }
+        if (argv[1] === "-e" && argv[2].includes("still_worktree")) {
+          probeCalls++;
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    const error = await expectLaneError(() => finishDestructiveTeardown(ctx, targetIo, {
+      worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: false,
+    }));
+    expect(error.message).toContain("contains modified or untracked files");
+    expect(gitRemoveCalls).toBe(1);
+    expect(probeCalls).toBe(0);
+  });
+
+  test("round 2: checked rename retry on Windows rejects replaced directory", async () => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
+      schedule(fn, Math.min(ms, 1), ...args));
+    let renameCalls = 0;
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (argv[1] === "-e" && argv[2].includes("fs.renameSync(worktree,") && ++renameCalls === 1) {
+          await rename(worktree, join(base, "original"));
+          await mkdir(worktree);
+          return { code: 0, stdout: JSON.stringify({ status: "error", code: "EBUSY", message: "EBUSY" }), stderr: "" };
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    try {
+      const error = await expectLaneError(() => finishDestructiveTeardown(ctx, targetIo, {
+        worktree, branch, repo: repoDir, host: "local", checked: true, keepBranch: false,
+      }));
+      expect(error.message).toContain("identity changed");
+      expect(renameCalls).toBe(2);
+      expect(existsSync(worktree)).toBe(true);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  test("round 2: remote batched rollback retries transient Windows lock and succeeds", async () => {
+    const base = await makeTempDir();
+    const projects = join(base, "projects");
+    const home = join(base, "home");
+    const { repoDir, io } = await createRepoWithCommit(projects);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const driver = createTestDriver({ env: cleanEnv({ HOME: home, USERPROFILE: home }) });
+    const config = makeBaseConfig({
+      hosts: { remote: { os: "windows", projects, tuios: "remote" } },
+    });
+    const { ctx } = makeTestContext({ cwd: repoDir, home, config, driver });
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
+      schedule(fn, Math.min(ms, 1), ...args));
+    const exec = driver.exec.bind(driver);
+    const { inflateRawSync } = await import("node:zlib");
+    let removalAttempts = 0;
+    driver.exec = async (host, argv, opts) => {
+      if (argv[1] === "-e" && argv[2].includes("inflateRawSync") && typeof argv[4] === "string") {
+        const unpacked = JSON.parse(inflateRawSync(Buffer.from(argv[4], "base64url")).toString("utf8"));
+        if (typeof unpacked[0] === "string" && unpacked[0].includes("worktree identity changed") && unpacked.length === 6) {
+          removalAttempts++;
+          if (removalAttempts <= 2) {
+            return { code: 1, stdout: "", stderr: `fatal: failed to delete '${worktree}': Permission denied` };
+          }
+        }
+      }
+      return exec(host, argv, opts);
+    };
+    try {
+      await removeLane(
+        ctx,
+        { lane: null, host: "remote", worktree, branch },
+        { hooks: false, keepBranch: false, checked: true },
+      );
+      expect(removalAttempts).toBe(3);
+      expect(existsSync(worktree)).toBe(false);
+      expect(await localBranchExists(io, repoDir, branch)).toBe(false);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
   test("converges on half-removed and already-gone lanes (including locked stale admin entry)", async () => {
     const base = await makeTempDir();
     const home = join(base, "home");

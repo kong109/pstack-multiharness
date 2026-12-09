@@ -67,7 +67,7 @@ Every tmux invocation passes explicit argument arrays with `shell: false` and es
 | `put` | local only | Atomic local temp write, `chmod`, and `rename` |
 | `epoch` | local server | `tmux display-message -p "#{pid}\t#{start_time}"` |
 | `find` | exact session or window name | `tmux list-panes -a -F "#{pid}-#{start_time}\t#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{window_active}\t#{pane_active}"` |
-| `adopt` | `%N`, `@N`, or `$N` | `tmux list-panes -a -F "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{window_active}\t#{pane_active}"` |
+| `adopt` | `%N` (`pane`), `@N` (`window`), or `$N` (`session`) | `tmux list-panes -a -F "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{window_active}\t#{pane_active}"` |
 | `open` | session or window | `display-message`, `list-windows`, `has-session`, `new-session`, `new-window`, `split-window`, `select-pane`, `resize-pane -Z`, `capture-pane`, `send-keys`, `select-window`, `switch-client` |
 | `send` | pane | Epoch check, then typed `tmux send-keys -t %P -l -- <text>` or pasted `tmux set-buffer -b <buf> -- <text>` and `tmux paste-buffer -p -d -b <buf> -t %P`. Submit appends `tmux send-keys -t %P Enter`. |
 | `keys` | pane | Epoch check, then `tmux send-keys -t %P <key...>` |

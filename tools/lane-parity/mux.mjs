@@ -498,8 +498,10 @@ function parseDriverRefIdentity(ref) {
   const tmux = parseTmuxSessionRef(ref);
   if (tmux) {
     return {
+      driver: "tmux",
       scope: tmux.scope,
-      sessionKey: null,
+      sessionKey: tmux.scope === "session" ? `tmux:${tmux.epoch}:${tmux.targetId}` : null,
+      windowKey: tmux.scope === "window" ? `tmux:${tmux.epoch}:${tmux.targetId}` : null,
       paneKey: `tmux:${tmux.epoch}:${tmux.paneId}`,
     };
   }
@@ -516,7 +518,7 @@ function parseDriverRefIdentity(ref) {
       : nonEmpty(herdr.tabId)
         ? `herdr:tab:${herdr.tabId}`
         : null;
-    return { scope, sessionKey, paneKey };
+    return { driver: "herdr", scope, sessionKey, windowKey: null, paneKey };
   }
 
   const tuios = parseEncodedJsonRef(ref, "tuios:1:");
@@ -530,7 +532,7 @@ function parseDriverRefIdentity(ref) {
     const paneKey = nonEmpty(tuios.windowId)
       ? `tuios:win:${hostPart}:${tuios.session ?? ""}:${tuios.windowId}`
       : null;
-    return { scope, sessionKey, paneKey };
+    return { driver: "tuios", scope, sessionKey, windowKey: null, paneKey };
   }
 
   return null;
@@ -538,6 +540,73 @@ function parseDriverRefIdentity(ref) {
 
 function refScopeRank(identity) {
   return identity?.scope ? (REF_SCOPE_RANK[identity.scope] ?? 0) : 0;
+}
+
+function addMapSetEntry(map, key, value) {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(value);
+}
+
+async function queryTmuxTopology(driver, muxServerEnv, sourceEnv) {
+  if (typeof driver?.exec !== "function") return null;
+  const tmuxSocketEnv = nonEmpty(muxServerEnv?.TMUX)
+    ? muxServerEnv.TMUX
+    : nonEmpty(sourceEnv?.TMUX)
+      ? sourceEnv.TMUX
+      : null;
+  const execOpts = tmuxSocketEnv ? { env: { TMUX: tmuxSocketEnv } } : {};
+  let res = null;
+  try {
+    res = await driver.exec(
+      null,
+      ["tmux", "list-panes", "-a", "-F", "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}"],
+      execOpts,
+    );
+  } catch {
+    return null;
+  }
+  if (!res || res.code !== 0 || typeof res.stdout !== "string") return null;
+
+  const sessionKeysByPane = new Map();
+  const sessionKeysByWindow = new Map();
+  const windowsBySession = new Map();
+  const panesBySession = new Map();
+  const panesByWindow = new Map();
+
+  for (const rawLine of res.stdout.replace(/\r\n/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const [epoch = "", sessionId = "", windowId = "", paneId = ""] = line.split("\t");
+    if (
+      !/^\d+-\d+$/.test(epoch) ||
+      !/^\$\d+$/.test(sessionId) ||
+      !/^@\d+$/.test(windowId) ||
+      !/^%\d+$/.test(paneId)
+    ) {
+      continue;
+    }
+    const sessionKey = `tmux:${epoch}:${sessionId}`;
+    const windowKey = `tmux:${epoch}:${windowId}`;
+    const paneKey = `tmux:${epoch}:${paneId}`;
+    addMapSetEntry(sessionKeysByPane, paneKey, sessionKey);
+    addMapSetEntry(sessionKeysByWindow, windowKey, sessionKey);
+    addMapSetEntry(windowsBySession, sessionKey, windowId);
+    addMapSetEntry(panesBySession, sessionKey, paneId);
+    addMapSetEntry(panesByWindow, windowKey, paneId);
+  }
+
+  if (windowsBySession.size === 0) return null;
+  return {
+    sessionKeysByPane,
+    sessionKeysByWindow,
+    windowsBySession,
+    panesBySession,
+    panesByWindow,
+  };
 }
 
 export function createDriverSessionAdapter({
@@ -627,6 +696,7 @@ export function createDriverSessionAdapter({
             : null;
       if (callerRef) seenRefs.add(callerRef);
       const callerIdentity = callerRef ? parseDriverRefIdentity(callerRef) : null;
+      const callerLabel = nonEmpty(callerSession?.label) ? callerSession.label : null;
 
       if (typeof driver.find === "function") {
         const names = new Set();
@@ -655,49 +725,107 @@ export function createDriverSessionAdapter({
           }
           if (!isAlive) continue;
           seenRefs.add(ref);
-          createdRefs.add(ref);
           const identity = parseDriverRefIdentity(ref);
+          const isCallerSession =
+            identity?.scope === "session" &&
+            ((callerIdentity?.sessionKey && identity.sessionKey === callerIdentity.sessionKey) ||
+              (callerRef !== null &&
+                (label === prefix || (callerLabel !== null && label === callerLabel))));
+          if (isCallerSession) continue;
           if (callerIdentity?.paneKey && identity?.paneKey === callerIdentity.paneKey) {
             continue;
           }
+          createdRefs.add(ref);
           resolved.push({ label, ref, identity });
         }
 
+        const tmuxTopology =
+          mux === "tmux" && resolved.some((entry) => entry.identity?.driver === "tmux")
+            ? await queryTmuxTopology(driver, muxServerEnv, sourceEnv)
+            : null;
+
         const ownedSessionKeys = new Set();
+        const ownedSessionPaneKeys = new Set();
         for (const entry of resolved) {
-          if (entry.identity?.scope === "session" && entry.identity.sessionKey) {
-            ownedSessionKeys.add(entry.identity.sessionKey);
+          if (entry.identity?.scope === "session") {
+            if (entry.identity.sessionKey) ownedSessionKeys.add(entry.identity.sessionKey);
+            if (entry.identity.paneKey) ownedSessionPaneKeys.add(entry.identity.paneKey);
           }
         }
 
+        const isOwnedByCollectedSession = (entry) => {
+          const identity = entry.identity;
+          if (!identity) return false;
+          if (identity.sessionKey && ownedSessionKeys.has(identity.sessionKey)) return true;
+          if (tmuxTopology) {
+            const winOwners = identity.windowKey
+              ? tmuxTopology.sessionKeysByWindow.get(identity.windowKey)
+              : null;
+            if (winOwners) {
+              for (const owner of winOwners) {
+                if (ownedSessionKeys.has(owner)) return true;
+              }
+            }
+            const paneOwners = identity.paneKey
+              ? tmuxTopology.sessionKeysByPane.get(identity.paneKey)
+              : null;
+            if (paneOwners) {
+              for (const owner of paneOwners) {
+                if (ownedSessionKeys.has(owner)) return true;
+              }
+            }
+          }
+          return Boolean(identity.paneKey && ownedSessionPaneKeys.has(identity.paneKey));
+        };
+
         const deduped = [];
-        const byPaneKey = new Map();
+        const seenSessionKeys = new Set();
+        const nonSessionByPaneKey = new Map();
         for (const entry of resolved) {
-          if (
-            entry.identity?.scope !== "session" &&
-            entry.identity?.sessionKey &&
-            ownedSessionKeys.has(entry.identity.sessionKey)
-          ) {
+          if (entry.identity?.scope === "session") {
+            if (entry.identity.sessionKey) {
+              if (seenSessionKeys.has(entry.identity.sessionKey)) continue;
+              seenSessionKeys.add(entry.identity.sessionKey);
+            }
+            deduped.push(entry);
             continue;
           }
+          if (isOwnedByCollectedSession(entry)) continue;
           const paneKey = entry.identity?.paneKey ?? null;
           if (!paneKey) {
             deduped.push(entry);
             continue;
           }
-          const existingIdx = byPaneKey.get(paneKey);
+          const existingIdx = nonSessionByPaneKey.get(paneKey);
           if (existingIdx === undefined) {
-            byPaneKey.set(paneKey, deduped.length);
+            nonSessionByPaneKey.set(paneKey, deduped.length);
             deduped.push(entry);
           } else if (refScopeRank(entry.identity) > refScopeRank(deduped[existingIdx].identity)) {
             deduped[existingIdx] = entry;
           }
         }
 
-        for (const { label, ref } of deduped) {
+        for (const { label, ref, identity } of deduped) {
           let kind = "session";
           let windowCount = 1;
           let blockCount = 1;
+          if (tmuxTopology) {
+            if (
+              identity?.scope === "session" &&
+              identity.sessionKey &&
+              tmuxTopology.windowsBySession.has(identity.sessionKey)
+            ) {
+              windowCount = tmuxTopology.windowsBySession.get(identity.sessionKey).size;
+              blockCount = tmuxTopology.panesBySession.get(identity.sessionKey).size;
+            } else if (
+              identity?.scope === "window" &&
+              identity.windowKey &&
+              tmuxTopology.panesByWindow.has(identity.windowKey)
+            ) {
+              windowCount = 1;
+              blockCount = tmuxTopology.panesByWindow.get(identity.windowKey).size;
+            }
+          }
           if (typeof driver.sessionStats === "function") {
             try {
               const stats = await driver.sessionStats(ref);

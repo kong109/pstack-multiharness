@@ -122,15 +122,14 @@ function raceWithDeadline(promise, remainingMs) {
 async function pollForExit(driver, session, attempts, intervalMs, deadlineMs) {
   const deadline = performance.now() + deadlineMs;
   for (let i = 0; i < attempts; i++) {
-    const remainingBefore = deadline - performance.now();
-    if (i > 0 && remainingBefore <= 0) break;
-    const budget = Math.max(1, remainingBefore);
+    const remainingBeforeSleep = deadline - performance.now();
+    if (remainingBeforeSleep <= 0) break;
+    await sleep(Math.min(intervalMs, remainingBeforeSleep));
+    const remainingBeforeStatus = deadline - performance.now();
+    const budget = Math.max(1, remainingBeforeStatus);
     const res = await raceWithDeadline(driver.status(session), budget);
     if (res.timedOut) return false;
     if (res.value === null) return true;
-    const remainingAfter = deadline - performance.now();
-    if (i + 1 >= attempts || remainingAfter <= 0) break;
-    await sleep(Math.min(intervalMs, remainingAfter));
   }
   return false;
 }
@@ -171,7 +170,8 @@ export async function runReapAgents(context, args, opts = {}) {
       : pollAttempts * pollIntervalMs);
   const thresholdSecs = hours * 3600;
 
-  const { lanes } = await allLanes(context, {});
+  const { lanes, unreachable } = await allLanes(context, {});
+  const localUnreachable = Array.isArray(unreachable) && unreachable.includes("local");
   const localLanes = lanes.filter(
     (lane) => lane.host === "local" && typeof lane.session === "string" && lane.session.length > 0,
   );
@@ -268,6 +268,10 @@ export async function runReapAgents(context, args, opts = {}) {
     if (inspectFailures > 0) {
       throw new LaneError("error", `failed to inspect ${inspectFailures} agent(s)`);
     }
+    if (localUnreachable) {
+      context.stderr.write("Error: incomplete local lane discovery (local host unreachable)\n");
+      return 1;
+    }
     context.stdout.write(`No agents older than ${formatElapsed(thresholdSecs * 1000, "coarse")}\n`);
     return 0;
   }
@@ -281,6 +285,10 @@ export async function runReapAgents(context, args, opts = {}) {
     context.stdout.write("Run with -f/--force to exit these agents.\n");
     if (inspectFailures > 0) {
       throw new LaneError("error", `failed to inspect ${inspectFailures} agent(s)`);
+    }
+    if (localUnreachable) {
+      context.stderr.write("Error: incomplete local lane discovery (local host unreachable)\n");
+      return 1;
     }
     return 0;
   }
@@ -320,6 +328,10 @@ export async function runReapAgents(context, args, opts = {}) {
   }
   if (exitFailures > 0) {
     throw new LaneError("error", `failed to exit ${exitFailures} agent(s)`);
+  }
+  if (localUnreachable) {
+    context.stderr.write("Error: incomplete local lane discovery (local host unreachable)\n");
+    return 1;
   }
   return 0;
 }

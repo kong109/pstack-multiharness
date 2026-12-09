@@ -833,4 +833,68 @@ describe("lane reap-agents", () => {
     expect(caught).toBeInstanceOf(LaneError);
     expect(caught?.message).toBe("failed to inspect 1 and exit 1 agent(s)");
   });
+
+  test("exits 1 and omits empty-state message when local discovery is unreachable", async () => {
+    const fx = await createFixture();
+    await fx.addLane("unreachable-local", {
+      observation: {
+        state: "working",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    const origCwd = fx.ctx.cwd;
+    const origIoFor = fx.ctx.ioFor;
+    fx.ctx.cwd = fx.ctx.dirs.state;
+    fx.ctx.ioFor = async (host, mux) => {
+      if (host === "local") throw new Error("local io unavailable");
+      return origIoFor(host, mux);
+    };
+    try {
+      const code = await runReapAgents(fx.ctx, {});
+      const { stdout, stderr } = fx.getOutput();
+      expect(code).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("Error: incomplete local lane discovery");
+    } finally {
+      fx.ctx.cwd = origCwd;
+      fx.ctx.ioFor = origIoFor;
+    }
+  });
+
+  test("sleeps before every poll so C-c waits the full attempts * intervalMs before escalating to C-d", async () => {
+    const fx = await createFixture({ driverOptions: { ignoreSigint: true } });
+    const stubborn = await fx.addLane("full-wait", {
+      observation: {
+        state: "working",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    let ccTime = 0;
+    let cdTime = 0;
+    const origKeys = fx.driver.keys.bind(fx.driver);
+    fx.driver.keys = async (session, keys) => {
+      if (keys[0] === "C-c") ccTime = performance.now();
+      if (keys[0] === "C-d") cdTime = performance.now();
+      return origKeys(session, keys);
+    };
+
+    let caught;
+    try {
+      await runReapAgents(
+        fx.ctx,
+        { force: true },
+        { pollAttempts: 5, pollIntervalMs: 40, pollDeadlineMs: 500 },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(LaneError);
+    expect(cdTime - ccTime).toBeGreaterThanOrEqual(185);
+    expect(fx.driver.calls.keys.filter((k) => k.session === stubborn.session)).toEqual([
+      { session: stubborn.session, keys: ["C-c"] },
+      { session: stubborn.session, keys: ["C-d"] },
+    ]);
+  });
 });

@@ -159,6 +159,7 @@ const DEFAULT_TIMINGS = Object.freeze({
   readyPollMs: 50,
   shellSettleMs: 200,
   clockProbeTimeoutMs: 2_000,
+  watchLivenessPollMs: 1_000,
 });
 
 const CONNECTION_RPC_CODES = new Set([
@@ -520,11 +521,8 @@ export function buildExecLine(hostOs, argv, env = {}) {
   }
 
   const parts = [];
-  if (envEntries.length > 0) {
-    parts.push("env");
-    for (const [k, v] of envEntries) {
-      parts.push(`${k}=${quotePosixSingle(v)}`);
-    }
+  for (const [k, v] of envEntries) {
+    parts.push(`${k}=${quotePosixSingle(v)}`);
   }
   for (const arg of argv) {
     parts.push(quotePosixSingle(arg));
@@ -583,6 +581,17 @@ export function wrapForNonPosixShell(command, shellName) {
   if (normalized === "fish") {
     const escaped = command.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     return `sh -c '${escaped}'`;
+  }
+  if (normalized === "csh" || normalized === "tcsh") {
+    let quoted = "'";
+    for (const ch of command) {
+      if (ch === "'") quoted += "'\\''";
+      else if (ch === "!") quoted += "'\\!'";
+      else if (ch === "\n") quoted += "\\\n";
+      else quoted += ch;
+    }
+    quoted += "'";
+    return `sh -c ${quoted}`;
   }
   const escaped = command.replace(/'/g, "'\\''");
   return `sh -c '${escaped}'`;
@@ -1384,8 +1393,27 @@ export function createDriver(deps = {}) {
    * @param {string} newName
    */
   function recordSessionAlias(host, oldName, newName) {
+    const prefix = `${hostKey(host)}\0`;
+    sessionAliases.delete(`${prefix}${newName}`);
     if (oldName === newName) return;
-    sessionAliases.set(`${hostKey(host)}\0${oldName}`, newName);
+    sessionAliases.set(`${prefix}${oldName}`, newName);
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {string} name
+   * @param {{ includeIncoming?: boolean }} [opts]
+   */
+  function clearSessionAliases(host, name, opts = {}) {
+    const prefix = `${hostKey(host)}\0`;
+    sessionAliases.delete(`${prefix}${name}`);
+    if (opts.includeIncoming) {
+      for (const [key, value] of sessionAliases.entries()) {
+        if (key.startsWith(prefix) && value === name) {
+          sessionAliases.delete(key);
+        }
+      }
+    }
   }
 
   /**
@@ -1636,6 +1664,16 @@ export function createDriver(deps = {}) {
             "-NonInteractive",
             "-EncodedCommand",
             encodePowerShellExec(pane.argv, envEntries),
+          ];
+        } else if (pane.argv[0].includes("=")) {
+          verbFields.command = [
+            "env",
+            ...envEntries.map(([k, v]) => `${k}=${v}`),
+            "sh",
+            "-c",
+            'exec "$@"',
+            "_",
+            ...pane.argv,
           ];
         } else {
           verbFields.command = ["env", ...envEntries.map(([k, v]) => `${k}=${v}`), ...pane.argv];
@@ -2125,6 +2163,8 @@ export function createDriver(deps = {}) {
             throw wrapTransportError(err, "tuios new-session failed");
           });
         sessionName = typeof created?.session === "string" && created.session.length > 0 ? created.session : opts.name;
+        clearSessionAliases(host, opts.name);
+        clearSessionAliases(host, sessionName);
         createdNewSession = true;
       } else {
         const sessions = extractSessions(
@@ -2185,6 +2225,8 @@ export function createDriver(deps = {}) {
               });
             targetSession =
               typeof created?.session === "string" && created.session.length > 0 ? created.session : groupLabel;
+            clearSessionAliases(host, groupLabel);
+            clearSessionAliases(host, targetSession);
             createdNewSession = true;
           }
         } else {
@@ -2201,9 +2243,10 @@ export function createDriver(deps = {}) {
             } else if (sessions.length > 0 && typeof sessions[0].name === "string") {
               targetSession = sessions[0].name;
             } else {
+              const containerName = resolvedDef === opts.name ? (opts.name === "lane" ? "lane-host" : "lane") : resolvedDef;
               const created = await transport
                 .call(host, "new-session", {
-                  name: resolvedDef,
+                  name: containerName,
                   window: false,
                   cwd: opts.cwd,
                   width: 120,
@@ -2213,15 +2256,18 @@ export function createDriver(deps = {}) {
                   throw wrapTransportError(err, "tuios new-session failed");
                 });
               targetSession =
-                typeof created?.session === "string" && created.session.length > 0 ? created.session : resolvedDef;
+                typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
+              clearSessionAliases(host, containerName);
+              clearSessionAliases(host, targetSession);
               createdNewSession = true;
             }
           } else if (sessions.length > 0 && typeof sessions[0].name === "string") {
             targetSession = sessions[0].name;
           } else {
+            const containerName = opts.name === "lane" ? "lane-host" : "lane";
             const created = await transport
               .call(host, "new-session", {
-                name: opts.name,
+                name: containerName,
                 window: false,
                 cwd: opts.cwd,
                 width: 120,
@@ -2231,7 +2277,9 @@ export function createDriver(deps = {}) {
                 throw wrapTransportError(err, "tuios new-session failed");
               });
             targetSession =
-              typeof created?.session === "string" && created.session.length > 0 ? created.session : opts.name;
+              typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
+            clearSessionAliases(host, containerName);
+            clearSessionAliases(host, targetSession);
             createdNewSession = true;
           }
         }
@@ -2400,7 +2448,9 @@ export function createDriver(deps = {}) {
           if (pane.focus || pane.zoom) {
             focusWindowId = wid;
             hasExplicitFocus = true;
-            zoomWindowId = pane.zoom ? wid : null;
+          }
+          if (pane.zoom) {
+            zoomWindowId = wid;
           }
         }
       }
@@ -2566,6 +2616,7 @@ export function createDriver(deps = {}) {
             text,
             paste: true,
             submit,
+            allow_blocked: true,
           });
         } else {
           if (text.length > 0) {
@@ -2575,6 +2626,7 @@ export function createDriver(deps = {}) {
               text,
               paste: false,
               submit: false,
+              allow_blocked: true,
             });
           }
           if (submit) {
@@ -2582,6 +2634,7 @@ export function createDriver(deps = {}) {
               session: sessionName,
               window: ref.windowId,
               keys: "Enter",
+              allow_blocked: true,
             });
           }
         }
@@ -2611,6 +2664,7 @@ export function createDriver(deps = {}) {
           session: sessionName,
           window: ref.windowId,
           keys: translated.join(" "),
+          allow_blocked: true,
         });
       } catch (err) {
         if (isNotFoundRpcError(err)) {
@@ -2710,6 +2764,9 @@ export function createDriver(deps = {}) {
         let refreshing = false;
         let pendingRefresh = false;
         let pendingEmitUnknown = false;
+        let streamGen = 0;
+        /** @type {ReturnType<typeof setInterval> | null} */
+        let livenessTimer = null;
 
         /**
          * @param {AgentObservation} obs
@@ -2725,6 +2782,10 @@ export function createDriver(deps = {}) {
         const finish = (emitNull, err = null) => {
           if (finished) return;
           finished = true;
+          if (livenessTimer !== null) {
+            clearInterval(livenessTimer);
+            livenessTimer = null;
+          }
           signal?.removeEventListener("abort", onAbort);
           signal?.removeEventListener("abort", onOuterAbort);
           watchAc.abort();
@@ -2750,6 +2811,7 @@ export function createDriver(deps = {}) {
           try {
             while (pendingRefresh && !finished && !watchAc.signal.aborted) {
               const emitUnknown = pendingEmitUnknown;
+              const genBefore = streamGen;
               pendingRefresh = false;
               pendingEmitUnknown = false;
 
@@ -2763,6 +2825,11 @@ export function createDriver(deps = {}) {
                 return;
               }
               if (finished || watchAc.signal.aborted) return;
+              if (streamGen !== genBefore) {
+                pendingRefresh = true;
+                if (emitUnknown) pendingEmitUnknown = true;
+                continue;
+              }
               if (obs === null) {
                 finish(true);
                 return;
@@ -2798,19 +2865,33 @@ export function createDriver(deps = {}) {
           if (typeof ev?.time === "number" && ev.time > 0) {
             recordRemoteClockSample(ref.host, Math.floor(ev.time / 1e6));
           }
+          const currentSession = resolveSessionName(ref.host, ref.session);
           const evSess = typeof ev?.session === "string" && ev.session.length > 0 ? ev.session : null;
-          if (evSess && evSess !== resolvedSession) return;
-
           const evType = typeof ev?.type === "string" ? ev.type : "";
           const evWin =
             (typeof ev?.window === "string" && ev.window.length > 0 && ev.window) ||
             (typeof ev?.window_id === "string" && ev.window_id.length > 0 && ev.window_id) ||
             null;
 
+          if (evWin === ref.windowId && evSess && evSess !== currentSession) {
+            recordSessionAlias(ref.host, currentSession, evSess);
+            recordSessionAlias(ref.host, ref.session, evSess);
+          }
+
           if (evType === "session-closed") {
-            finish(true);
+            const latestSession = resolveSessionName(ref.host, ref.session);
+            if (!evSess || evSess === latestSession) {
+              finish(true);
+            } else {
+              scheduleRefresh(true);
+            }
             return;
           }
+
+          if (!evWin && evSess && evSess !== resolveSessionName(ref.host, ref.session)) {
+            return;
+          }
+
           if (evType === "window-closed" && (!evWin || evWin === ref.windowId)) {
             finish(true);
             return;
@@ -2819,11 +2900,38 @@ export function createDriver(deps = {}) {
             scheduleRefresh(true);
             return;
           }
+          if (evType === "agent-state" && (!evWin || evWin === ref.windowId)) {
+            const evRawState =
+              typeof ev?.state === "string"
+                ? ev.state
+                : typeof ev?.new_state === "string"
+                  ? ev.new_state
+                  : null;
+            if (evRawState !== null) {
+              const tKey = trackerKey(ref.host, ref.windowId);
+              streamGen += 1;
+              if (evRawState === "none") {
+                changedAtTracker.delete(tKey);
+              } else {
+                const evState = mapTuiosState(evRawState);
+                const rawNs =
+                  typeof ev?.time === "number" && ev.time > 0
+                    ? ev.time
+                    : typeof ev?.agent_state_at === "number" && ev.agent_state_at > 0
+                      ? ev.agent_state_at
+                      : 0;
+                const evAt = rawNs > 0 ? truncateToWholeSecond(Math.floor(rawNs / 1e6)) : null;
+                const prev = changedAtTracker.get(tKey);
+                if (!prev || prev.state !== evState || prev.changedAt === null) {
+                  changedAtTracker.set(tKey, { state: evState, changedAt: evAt });
+                }
+              }
+            }
+            scheduleRefresh(true);
+            return;
+          }
           if (
-            (evType === "agent-state" ||
-              evType === "window-exit" ||
-              evType === "command-finished" ||
-              evType === "prompt") &&
+            (evType === "window-exit" || evType === "command-finished" || evType === "prompt") &&
             (!evWin || evWin === ref.windowId)
           ) {
             scheduleRefresh(true);
@@ -2854,6 +2962,15 @@ export function createDriver(deps = {}) {
             }
           })();
         });
+
+        if (typeof timings.watchLivenessPollMs === "number" && timings.watchLivenessPollMs > 0) {
+          livenessTimer = setInterval(() => {
+            if (!finished && !watchAc.signal.aborted && !refreshing && !pendingRefresh) {
+              scheduleRefresh(false);
+            }
+          }, timings.watchLivenessPollMs);
+          livenessTimer.unref?.();
+        }
 
         scheduleRefresh(false);
       });
@@ -2958,9 +3075,12 @@ export function createDriver(deps = {}) {
         try {
           await transport.call(ref.host, "kill-session", { session: sessionName });
         } catch (err) {
-          if (isNotFoundRpcError(err)) return;
-          throw wrapTransportError(err, "tuios kill-session failed");
+          if (!isNotFoundRpcError(err)) {
+            throw wrapTransportError(err, "tuios kill-session failed");
+          }
         }
+        clearSessionAliases(ref.host, ref.session, { includeIncoming: true });
+        clearSessionAliases(ref.host, sessionName, { includeIncoming: true });
         return;
       }
 
@@ -3013,7 +3133,6 @@ export function createDriver(deps = {}) {
       if (ref.host !== null) return false;
 
       let callerPaneId = typeof env.TUIOS_PANE_ID === "string" ? env.TUIOS_PANE_ID.trim() : "";
-      let callerSession = typeof env.TUIOS_SESSION === "string" ? env.TUIOS_SESSION.trim() : "";
       const inTuiosEnv = env.TUIOS_ENV === "1";
 
       if (!callerPaneId && !inTuiosEnv) return false;
@@ -3028,24 +3147,11 @@ export function createDriver(deps = {}) {
           (typeof parsed.pane?.window_id === "string" && parsed.pane.window_id) ||
           (typeof parsed.pane?.id === "string" && parsed.pane.id) ||
           "";
-        if (!callerSession) {
-          callerSession =
-            (typeof parsed.session === "string" && parsed.session) ||
-            (typeof parsed.pane?.session === "string" && parsed.pane.session) ||
-            "";
-        }
       }
 
       if (!callerPaneId) return false;
 
       const sessionName = resolveSessionName(null, ref.session);
-      if (
-        callerSession &&
-        callerSession !== sessionName &&
-        resolveSessionName(null, callerSession) !== sessionName
-      ) {
-        return false;
-      }
 
       let listRes;
       try {

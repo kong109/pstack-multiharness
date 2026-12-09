@@ -28,6 +28,10 @@ import {
  *   fence: SentTurn | null,
  *   seenAgent: boolean,
  *   watchAc: AbortController | null,
+ *   watchSeq: number,
+ *   watchTime: number | null,
+ *   watchStalled: boolean,
+ *   watchExited: boolean,
  * }} WaitEntry
  */
 
@@ -77,6 +81,26 @@ function dedupeNames(rawNames) {
  */
 function removalLabel(entry) {
   return entry.lane.host === "local" ? "merged" : "removed";
+}
+
+/**
+ * @param {string | null | undefined} iso
+ * @returns {number | null}
+ */
+function parseTimestampMs(iso) {
+  if (typeof iso !== "string") return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * @param {AgentObservation | null} read
+ * @param {number | null} watchTime
+ * @returns {boolean}
+ */
+function readIsNewer(read, watchTime) {
+  const readTime = parseTimestampMs(read?.now);
+  return readTime !== null && watchTime !== null && readTime > watchTime;
 }
 
 /**
@@ -156,19 +180,29 @@ function stopWatch(entry) {
  * @param {Context} context
  * @param {WaitEntry} entry
  * @param {Lane} fresh
- * @returns {Promise<void>}
+ * @param {AbortSignal} signal
+ * @returns {Promise<boolean>}
  */
-async function adoptLane(context, entry, fresh) {
-  const prevMux = entry.lane.mux;
-  const prevHost = entry.lane.host;
+async function adoptLane(context, entry, fresh, signal) {
+  let nextDriver = entry.driver;
+  let nextIo = entry.io;
+
+  if (fresh.mux !== entry.lane.mux) {
+    const driverRes = await raceWithSignal(context.driverFor(fresh.mux), signal);
+    if (!driverRes.ok) return false;
+    nextDriver = driverRes.value;
+  }
+  if (fresh.mux !== entry.lane.mux || fresh.host !== entry.lane.host) {
+    const ioRes = await raceWithSignal(context.ioFor(fresh.host, fresh.mux), signal);
+    if (!ioRes.ok) return false;
+    nextIo = ioRes.value;
+  }
+
   stopWatch(entry);
   entry.lane = fresh;
-  if (fresh.mux !== prevMux) {
-    entry.driver = await context.driverFor(fresh.mux);
-  }
-  if (fresh.mux !== prevMux || fresh.host !== prevHost) {
-    entry.io = await context.ioFor(fresh.host, fresh.mux);
-  }
+  entry.driver = nextDriver;
+  entry.io = nextIo;
+  return true;
 }
 
 /** @type {import("../types.mjs").Command} */
@@ -227,6 +261,10 @@ export const command = {
           fence: null,
           seenAgent: false,
           watchAc: null,
+          watchSeq: 0,
+          watchTime: null,
+          watchStalled: false,
+          watchExited: false,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -244,6 +282,11 @@ export const command = {
         : startPerfMs + (timeoutMs === 0 ? ROUND_READ_BUDGET_MS : timeoutMs);
 
     const deadlineAc = new AbortController();
+    const runAc = new AbortController();
+    let finished = false;
+    let inPollRound = false;
+    let pendingWatchInspects = 0;
+    let lastPollStartPerfMs = -Infinity;
     /** @type {(() => void) | null} */
     let cancelDeadline = null;
     /** @type {(() => void) | null} */
@@ -253,6 +296,7 @@ export const command = {
       cancelDeadline = armDeadlineTimer(deadlinePerfMs, () => {
         cancelDeadline = null;
         deadlineAc.abort();
+        runAc.abort();
         wakeSleep?.();
       });
     }
@@ -262,7 +306,19 @@ export const command = {
       timeoutMs > 0 &&
       (deadlineAc.signal.aborted || performance.now() >= deadlinePerfMs);
 
+    const isDone = () =>
+      any
+        ? entries.some((e) => e.phase === "reached")
+        : entries.every((e) => e.phase === "reached");
+
+    const hasImmediateWatchFailure = () =>
+      !inPollRound &&
+      pendingWatchInspects === 0 &&
+      entries.some((e) => e.phase !== "reached" && (e.watchExited || e.watchStalled));
+
     const cleanup = () => {
+      finished = true;
+      runAc.abort();
       if (cancelDeadline !== null) {
         cancelDeadline();
         cancelDeadline = null;
@@ -272,20 +328,22 @@ export const command = {
       }
     };
 
-    const isDone = () =>
-      any
-        ? entries.some((e) => e.phase === "reached")
-        : entries.every((e) => e.phase === "reached");
-
     /**
      * @param {WaitEntry} entry
      * @param {string} label
      */
     const markReached = (entry, label) => {
-      if (entry.phase === "reached") return;
+      if (finished || entry.phase === "reached") return;
+      if (any && isDone()) return;
       entry.phase = "reached";
+      entry.watchStalled = false;
+      entry.watchExited = false;
       stopWatch(entry);
       context.stderr.write(`${entry.name}: ${label} (${formatElapsed(elapsedMs(), "precise")})\n`);
+      if (isDone()) {
+        runAc.abort();
+        wakeSleep?.();
+      }
     };
 
     /**
@@ -295,6 +353,7 @@ export const command = {
      * @returns {"reached" | "stalled" | null}
      */
     const evaluateSeen = (entry, seen, evalNow) => {
+      if (finished || entry.phase === "reached") return null;
       entry.seenAgent = true;
       const effectiveFence =
         entry.fence !== null && fenceLapsed(entry.fence, evalNow) ? null : entry.fence;
@@ -317,7 +376,7 @@ export const command = {
      */
     const startWatch = (entry) => {
       stopWatch(entry);
-      if (entry.phase !== "attached" || entry.lane.session === null) return;
+      if (finished || entry.phase !== "attached" || entry.lane.session === null) return;
       if (typeof entry.driver.watch !== "function") return;
 
       const ac = new AbortController();
@@ -326,7 +385,9 @@ export const command = {
 
       /** @param {AgentObservation | null} seen */
       const onWatchChange = (seen) => {
-        if (ac.signal.aborted || entry.phase !== "attached") return;
+        if (finished || ac.signal.aborted || entry.phase !== "attached") return;
+        entry.watchSeq++;
+        entry.watchTime = parseTimestampMs(seen?.now);
         if (isTimedOut()) {
           wakeSleep?.();
           return;
@@ -335,23 +396,33 @@ export const command = {
           stopWatch(entry);
           if (entry.seenAgent) {
             entry.phase = "inspect_gone";
-            void raceWithSignal(inspectPath(entry.io, entry.lane.worktree), deadlineAc.signal).then(
+            pendingWatchInspects++;
+            void raceWithSignal(inspectPath(entry.io, entry.lane.worktree), runAc.signal).then(
               (pathRes) => {
-                if (!pathRes.ok || isTimedOut() || entry.phase !== "inspect_gone") return;
+                pendingWatchInspects--;
+                if (finished || entry.phase === "reached") return;
+                if (!pathRes.ok || isTimedOut()) {
+                  if (hasImmediateWatchFailure()) wakeSleep?.();
+                  return;
+                }
+                if (entry.phase !== "inspect_gone") return;
                 if (pathRes.value === "missing") {
                   markReached(entry, removalLabel(entry));
-                  if (isDone()) wakeSleep?.();
-                } else if (entries.length === 1) {
-                  wakeSleep?.();
+                } else {
+                  entry.watchExited = true;
+                  if (hasImmediateWatchFailure()) wakeSleep?.();
                 }
               },
             );
           }
           return;
         }
+        entry.watchStalled = false;
+        entry.watchExited = false;
         const res = evaluateSeen(entry, seen, context.now());
-        if (res === "reached" && isDone()) {
-          wakeSleep?.();
+        if (res === "stalled") {
+          entry.watchStalled = true;
+          if (hasImmediateWatchFailure()) wakeSleep?.();
         }
       };
 
@@ -368,14 +439,16 @@ export const command = {
      * @returns {Promise<void>}
      */
     const resolveUnattached = async (entry) => {
-      const readRes = await raceWithSignal(readLane(entry.io, entry.lane.worktree), deadlineAc.signal);
-      if (!readRes.ok) return;
+      if (finished || entry.phase !== "unattached") return;
+      const readRes = await raceWithSignal(readLane(entry.io, entry.lane.worktree), runAc.signal);
+      if (finished || entry.phase !== "unattached" || !readRes.ok) return;
       const fresh = readRes.value;
       if (fresh === null) {
         const pathRes = await raceWithSignal(
           inspectPath(entry.io, entry.lane.worktree),
-          deadlineAc.signal,
+          runAc.signal,
         );
+        if (finished || entry.phase !== "unattached") return;
         if (pathRes.ok && pathRes.value === "missing" && !isTimedOut()) {
           markReached(entry, removalLabel(entry));
         }
@@ -385,7 +458,8 @@ export const command = {
         entry.lane = fresh;
         return;
       }
-      await adoptLane(context, entry, fresh);
+      const adopted = await adoptLane(context, entry, fresh, runAc.signal);
+      if (finished || !adopted || entry.phase !== "unattached") return;
       entry.phase = "pending_fence";
     };
 
@@ -394,8 +468,9 @@ export const command = {
      * @returns {Promise<void>}
      */
     const loadFence = async (entry) => {
-      const sentRes = await raceWithSignal(readSent(entry.io, entry.lane.worktree), deadlineAc.signal);
-      if (!sentRes.ok) return;
+      if (finished || entry.phase !== "pending_fence") return;
+      const sentRes = await raceWithSignal(readSent(entry.io, entry.lane.worktree), runAc.signal);
+      if (finished || entry.phase !== "pending_fence" || !sentRes.ok) return;
       entry.fence = sentRes.value;
       entry.phase = "attached";
       startWatch(entry);
@@ -407,10 +482,12 @@ export const command = {
      * @returns {Promise<void>}
      */
     const inspectGoneEntry = async (entry, exitedCandidates) => {
+      if (finished || entry.phase === "reached") return;
       const pathRes = await raceWithSignal(
         inspectPath(entry.io, entry.lane.worktree),
-        deadlineAc.signal,
+        runAc.signal,
       );
+      if (finished || entry.phase === "reached") return;
       if (!pathRes.ok) {
         entry.phase = "inspect_gone";
         return;
@@ -428,41 +505,77 @@ export const command = {
      * @returns {Promise<void>}
      */
     const inspectUnseenNull = async (entry) => {
-      const readRes = await raceWithSignal(readLane(entry.io, entry.lane.worktree), deadlineAc.signal);
-      if (!readRes.ok) return;
+      if (finished || entry.phase === "reached") return;
+      const readRes = await raceWithSignal(readLane(entry.io, entry.lane.worktree), runAc.signal);
+      if (finished || entry.phase === "reached" || !readRes.ok) return;
       const fresh = readRes.value;
       if (fresh === null) {
         const pathRes = await raceWithSignal(
           inspectPath(entry.io, entry.lane.worktree),
-          deadlineAc.signal,
+          runAc.signal,
         );
+        if (finished || entry.phase === "reached") return;
         if (pathRes.ok && pathRes.value === "missing" && !isTimedOut()) {
           markReached(entry, removalLabel(entry));
         }
         return;
       }
       if (fresh.session === null) {
-        await adoptLane(context, entry, fresh);
+        const adopted = await adoptLane(context, entry, fresh, runAc.signal);
+        if (finished || !adopted || entry.phase === "reached") return;
         entry.phase = "unattached";
         entry.fence = null;
         return;
       }
       if (fresh.session !== entry.lane.session || fresh.mux !== entry.lane.mux) {
-        await adoptLane(context, entry, fresh);
+        const adopted = await adoptLane(context, entry, fresh, runAc.signal);
+        if (finished || !adopted || entry.phase === "reached") return;
         entry.phase = "pending_fence";
         entry.fence = null;
         await loadFence(entry);
       }
     };
 
+    /**
+     * @param {WaitEntry} entry
+     * @param {number} seqBefore
+     * @param {{ unobserved: true } | { unobserved: false, seen: AgentObservation | null }} result
+     * @returns {boolean}
+     */
+    const isFreshPollResult = (entry, seqBefore, result) => {
+      if (entry.watchSeq === seqBefore) return true;
+      if (result.unobserved || result.seen === null) return false;
+      return readIsNewer(result.seen, entry.watchTime);
+    };
+
+    /** @returns {number | null} */
+    const settleTerminalWatchFailure = () => {
+      if (isDone()) return 0;
+      const exited = entries.find((e) => e.phase !== "reached" && e.watchExited);
+      if (exited) {
+        context.stderr.write(`${exited.name}: agent exited unexpectedly\n`);
+        return 3;
+      }
+      const stalled = entries.find((e) => e.phase !== "reached" && e.watchStalled);
+      if (stalled) {
+        context.stderr.write(
+          `${stalled.name}: stalled: no status hook ${STALL_GRACE_SECS}s after launch. Run \`lane capture ${stalled.name}\` to see its screen, and answer any prompt with \`lane send ${stalled.name}\`.\n`,
+        );
+        return 4;
+      }
+      return null;
+    };
+
     /** @param {number} delayMs */
     const sleepFor = (delayMs) =>
       new Promise((resolve) => {
-        if (isTimedOut() || isDone()) {
+        if (isDone() || isTimedOut() || hasImmediateWatchFailure()) {
           resolve(undefined);
           return;
         }
-        const targetMs = Math.min(deadlinePerfMs, performance.now() + delayMs);
+        const minNextStart = lastPollStartPerfMs + POLL_INTERVAL_MS.wait;
+        const desiredMs = Math.max(performance.now() + delayMs, minNextStart);
+        const targetMs = Math.min(deadlinePerfMs, desiredMs);
         if (targetMs <= performance.now()) {
           resolve(undefined);
           return;
@@ -488,30 +601,36 @@ export const command = {
 
     try {
       while (true) {
-        if (isTimedOut()) return writeTimeout();
         if (isDone()) return 0;
+        const earlyFailure = settleTerminalWatchFailure();
+        if (earlyFailure !== null) return earlyFailure;
+        if (isTimedOut()) return writeTimeout();
 
+        inPollRound = true;
         const unattached = entries.filter((e) => e.phase === "unattached");
         if (unattached.length > 0) {
           await Promise.all(unattached.map((e) => resolveUnattached(e)));
         }
-        if (isTimedOut()) return writeTimeout();
         if (isDone()) return 0;
+        if (isTimedOut()) return writeTimeout();
 
         const pendingFence = entries.filter((e) => e.phase === "pending_fence");
         if (pendingFence.length > 0) {
           await Promise.all(pendingFence.map((e) => loadFence(e)));
         }
-        if (isTimedOut()) return writeTimeout();
         if (isDone()) return 0;
+        if (isTimedOut()) return writeTimeout();
 
         /** @type {WaitEntry[]} */
         const exitedCandidates = [];
         const pollable = entries.filter((e) => e.phase === "attached" || e.phase === "inspect_gone");
+        /** @type {Map<WaitEntry, number>} */
+        const seqBeforeRead = new Map(pollable.map((e) => [e, e.watchSeq]));
         /** @type {Map<WaitEntry, { unobserved: true } | { unobserved: false, seen: AgentObservation | null }>} */
         const pollResults = new Map();
 
         if (pollable.length > 0) {
+          lastPollStartPerfMs = performance.now();
           /** @type {Map<LaneDriver, WaitEntry[]>} */
           const byDriver = new Map();
           for (const entry of pollable) {
@@ -523,19 +642,43 @@ export const command = {
             group.push(entry);
           }
 
+          /**
+           * @param {WaitEntry} entry
+           * @param {{ unobserved: true } | { unobserved: false, seen: AgentObservation | null }} result
+           */
+          const recordPollResult = (entry, result) => {
+            pollResults.set(entry, result);
+            if (!any || result.unobserved || result.seen === null) return;
+            if (isDone() || isTimedOut()) return;
+            const seqBefore = seqBeforeRead.get(entry) ?? 0;
+            if (!isFreshPollResult(entry, seqBefore, result)) return;
+            const evalNow = context.now();
+            const mapped = laneStatus(result.seen, null, evalNow);
+            const effectiveFence =
+              entry.fence !== null && fenceLapsed(entry.fence, evalNow) ? null : entry.fence;
+            if (mapped === targetStatus && fenceAdmits(effectiveFence, result.seen)) {
+              evaluateSeen(entry, result.seen, evalNow);
+            }
+          };
+
           await Promise.all(
             Array.from(byDriver.entries(), async ([driver, group]) => {
               if (typeof driver.statusMany === "function") {
                 const sessions = [...new Set(group.map((e) => /** @type {string} */ (e.lane.session)))];
-                const batchRes = await raceWithSignal(driver.statusMany(sessions), deadlineAc.signal);
-                if (!batchRes.ok || batchRes.value == null || typeof batchRes.value !== "object" || Array.isArray(batchRes.value)) {
+                const batchRes = await raceWithSignal(driver.statusMany(sessions), runAc.signal);
+                if (
+                  !batchRes.ok ||
+                  batchRes.value == null ||
+                  typeof batchRes.value !== "object" ||
+                  Array.isArray(batchRes.value)
+                ) {
                   for (const entry of group) {
-                    pollResults.set(entry, { unobserved: true });
+                    recordPollResult(entry, { unobserved: true });
                   }
                   return;
                 }
                 for (const entry of group) {
-                  pollResults.set(entry, {
+                  recordPollResult(entry, {
                     unobserved: false,
                     seen: readBatchObservation(batchRes.value, /** @type {string} */ (entry.lane.session)),
                   });
@@ -547,12 +690,12 @@ export const command = {
                 group.map(async (entry) => {
                   const res = await raceWithSignal(
                     driver.status(/** @type {string} */ (entry.lane.session)),
-                    deadlineAc.signal,
+                    runAc.signal,
                   );
                   if (!res.ok) {
-                    pollResults.set(entry, { unobserved: true });
+                    recordPollResult(entry, { unobserved: true });
                   } else {
-                    pollResults.set(entry, { unobserved: false, seen: res.value });
+                    recordPollResult(entry, { unobserved: false, seen: res.value });
                   }
                 }),
               );
@@ -560,6 +703,7 @@ export const command = {
           );
         }
 
+        if (isDone()) return 0;
         if (isTimedOut()) return writeTimeout();
 
         const evalNow = context.now();
@@ -573,7 +717,11 @@ export const command = {
         for (const entry of pollable) {
           if (entry.phase !== "attached" && entry.phase !== "inspect_gone") continue;
           const result = pollResults.get(entry);
-          if (!result || result.unobserved) {
+          if (!result) continue;
+          const seqBefore = seqBeforeRead.get(entry) ?? 0;
+          if (!isFreshPollResult(entry, seqBefore, result)) continue;
+
+          if (result.unobserved) {
             if (entry.phase === "inspect_gone") {
               newlyGone.push(entry);
             }
@@ -592,31 +740,44 @@ export const command = {
           if (entry.phase === "inspect_gone") {
             entry.phase = "attached";
           }
+          entry.watchStalled = false;
+          entry.watchExited = false;
           const evalRes = evaluateSeen(entry, result.seen, evalNow);
           if (evalRes === "stalled") {
             stalledKey ??= entry.name;
           }
+          if (any && isDone()) break;
         }
+
+        if (isDone()) return 0;
 
         if (newlyGone.length > 0) {
           await Promise.all(newlyGone.map((e) => inspectGoneEntry(e, exitedCandidates)));
         }
+        if (isDone()) return 0;
+
         if (unseenNull.length > 0 && !isTimedOut()) {
           await Promise.all(unseenNull.map((e) => inspectUnseenNull(e)));
         }
 
-        if (isTimedOut()) return writeTimeout();
-        if (isDone()) return 0;
+        inPollRound = false;
 
-        if (exitedCandidates.length > 0) {
-          const orderedExited = entries.find((e) => exitedCandidates.includes(e)) ?? exitedCandidates[0];
-          context.stderr.write(`${orderedExited.name}: agent exited unexpectedly\n`);
+        if (isDone()) return 0;
+        if (isTimedOut()) return writeTimeout();
+
+        const exited =
+          entries.find((e) => e.phase !== "reached" && (exitedCandidates.includes(e) || e.watchExited)) ??
+          null;
+        if (exited) {
+          context.stderr.write(`${exited.name}: agent exited unexpectedly\n`);
           return 3;
         }
 
-        if (stalledKey !== null) {
+        const watchStalled = entries.find((e) => e.phase !== "reached" && e.watchStalled);
+        const finalStalledKey = stalledKey ?? watchStalled?.name ?? null;
+        if (finalStalledKey !== null) {
           context.stderr.write(
-            `${stalledKey}: stalled: no status hook ${STALL_GRACE_SECS}s after launch. Run \`lane capture ${stalledKey}\` to see its screen, and answer any prompt with \`lane send ${stalledKey}\`.\n`,
+            `${finalStalledKey}: stalled: no status hook ${STALL_GRACE_SECS}s after launch. Run \`lane capture ${finalStalledKey}\` to see its screen, and answer any prompt with \`lane send ${finalStalledKey}\`.\n`,
           );
           return 4;
         }

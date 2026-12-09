@@ -806,12 +806,17 @@ describe("lane-parity closed per-OS shell, SystemRoot, PATH, and env refusal tab
     const lines = written[0].split("\r\n").filter(Boolean);
     expect(lines.some((line) => line.includes("where workrex"))).toBe(true);
     expect(lines.some((line) => line.includes("where lane"))).toBe(true);
-    expect(lines.some((line) => line.includes("if defined _LP_W"))).toBe(true);
-    expect(lines.some((line) => line.includes("if defined _LP_L"))).toBe(true);
+    expect(lines.some((line) => line.startsWith("if defined _LP_W >> "))).toBe(true);
+    expect(lines.some((line) => line.startsWith("if not defined _LP_W >> "))).toBe(true);
+    expect(lines.some((line) => line.startsWith("if defined _LP_L >> "))).toBe(true);
+    expect(lines.some((line) => line.startsWith("if not defined _LP_L >> "))).toBe(true);
     for (const line of lines) {
       if (line.includes("echo ")) {
         expect(line.endsWith(" ")).toBe(false);
         expect(line).not.toMatch(/echo [^&]+ &/);
+      }
+      if (line.includes("%_LP_W%") || line.includes("%_LP_L%")) {
+        expect(line).not.toMatch(/[()]/);
       }
     }
   });

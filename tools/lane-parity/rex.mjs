@@ -796,8 +796,10 @@ export async function verifyRexPaneIsolation({
           `>> "${tmpFile}" echo REX_SERVER=%REX_SERVER%`,
           `>> "${tmpFile}" echo GIT_CONFIG_GLOBAL=%GIT_CONFIG_GLOBAL%`,
           `>> "${tmpFile}" echo GIT_CONFIG_NOSYSTEM=%GIT_CONFIG_NOSYSTEM%`,
-          `if defined _LP_W (>> "${tmpFile}" echo WORKREX=%_LP_W%) else (>> "${tmpFile}" echo WORKREX=)`,
-          `if defined _LP_L (>> "${tmpFile}" echo LANE=%_LP_L%) else (>> "${tmpFile}" echo LANE=)`,
+          `if defined _LP_W >> "${tmpFile}" echo WORKREX=%_LP_W%`,
+          `if not defined _LP_W >> "${tmpFile}" echo WORKREX=`,
+          `if defined _LP_L >> "${tmpFile}" echo LANE=%_LP_L%`,
+          `if not defined _LP_L >> "${tmpFile}" echo LANE=`,
           `move /Y "${tmpFile}" "${outFile}"`,
         ].join("\r\n");
       } else {

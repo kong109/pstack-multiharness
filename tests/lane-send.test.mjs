@@ -70,9 +70,6 @@ async function addWorktree(repoDir, wtDir, branch) {
   return realpath(wtDir);
 }
 
-/**
- * Create a test context + driver + repo + lane with an open agent session.
- */
 async function setupLane(tmp, opts = {}) {
   const repoName = opts.repoName ?? "main-repo";
   const repo = await initRepo(join(tmp, repoName), opts.repoFiles ?? {});
@@ -269,7 +266,6 @@ test("delivers --file, -f, stdin, and multiline inline text via .lane/brief-*.md
     const excludeContent = await readFile(join(commonDir, "info/exclude"), "utf8");
     expect(excludeContent).toContain(".lane/");
 
-    // Short flag -f
     await writeRelFile(env.repo, "short.txt", "short flag prompt\n");
     const codeShort = await main(["send", "-f", "short.txt", "alpha"], env.ctx);
     expect(codeShort).toBe(0);
@@ -279,7 +275,6 @@ test("delivers --file, -f, stdin, and multiline inline text via .lane/brief-*.md
     expect(matchShort).not.toBeNull();
     expect(await readFile(join(env.wt, matchShort[1]), "utf8")).toBe("short flag prompt");
 
-    // Piped stdin
     /** @type {any} */ (env.ctx).stdin = Readable.from(["piped from stdin\n"]);
     const codeStdin = await main(["send", "alpha"], env.ctx);
     expect(codeStdin).toBe(0);
@@ -289,7 +284,6 @@ test("delivers --file, -f, stdin, and multiline inline text via .lane/brief-*.md
     expect(matchStdin).not.toBeNull();
     expect(await readFile(join(env.wt, matchStdin[1]), "utf8")).toBe("piped from stdin");
 
-    // Multiline inline text
     const codeMulti = await main(["send", "alpha", "first line\nsecond line"], env.ctx);
     expect(codeMulti).toBe(0);
     const matchMulti = /^Read and follow the instructions in (\.lane\/brief-[^.]+\.md)\.$/.exec(
@@ -331,24 +325,20 @@ test("exit 1 plain errors for empty input, TTY stdin, empty stdin, and unreadabl
   await withTempDir(async (tmp) => {
     const env = await setupLane(tmp);
 
-    // Empty inline text (only newlines)
     env.resetOutput();
     expect(await main(["send", "alpha", "\n\r\n"], env.ctx)).toBe(1);
     expect(env.getStderr()).toContain("No content to send");
 
-    // TTY stdin
     env.resetOutput();
     /** @type {any} */ (env.ctx).stdin = { isTTY: true };
     expect(await main(["send", "alpha"], env.ctx)).toBe(1);
     expect(env.getStderr()).toContain("No content to send");
 
-    // Empty piped stdin
     env.resetOutput();
     /** @type {any} */ (env.ctx).stdin = Readable.from(["\n"]);
     expect(await main(["send", "alpha"], env.ctx)).toBe(1);
     expect(env.getStderr()).toContain("No content to send");
 
-    // Unreadable --file
     env.resetOutput();
     expect(await main(["send", "--file", "does-not-exist.txt", "alpha"], env.ctx)).toBe(1);
     expect(env.getStderr()).toContain("Failed to read file");
@@ -361,23 +351,19 @@ test("exit 5 agent_not_found for unknown lane, headless lane, closed session, an
   await withTempDir(async (tmp) => {
     const env = await setupLane(tmp);
 
-    // Unknown lane
     env.resetOutput();
     expect(await main(["send", "no-such-lane", "hi"], env.ctx)).toBe(5);
     expect(env.getStderr()).toContain("agent_not_found");
 
-    // Headless lane (session: null)
     const headlessEnv = await setupLane(tmp, { repoName: "repo-hl", handle: "hl", headless: true });
     expect(await main(["send", "hl", "hi"], headlessEnv.ctx)).toBe(5);
     expect(headlessEnv.getStderr()).toContain("agent_not_found");
 
-    // Agent at shell (status returns null)
     env.driver.setStatus(env.session, null);
     env.resetOutput();
     expect(await main(["send", "alpha", "hi"], env.ctx)).toBe(5);
     expect(env.getStderr()).toContain("agent_not_found");
 
-    // Closed session
     await env.driver.close(env.session);
     env.resetOutput();
     expect(await main(["send", "alpha", "hi"], env.ctx)).toBe(5);
@@ -391,19 +377,16 @@ test("exit 3 agent_waiting and exit 8 agent_status_unknown", async () => {
   await withTempDir(async (tmp) => {
     const env = await setupLane(tmp);
 
-    // Waiting (blocked) -> exit 3
     env.driver.setStatus(env.session, { state: "blocked" });
     expect(await main(["send", "alpha", "hi"], env.ctx)).toBe(3);
     expect(env.getStderr()).toContain("agent_waiting");
 
-    // Unknown status with --wait -> exit 8
     env.driver.setStatus(env.session, { state: "unknown", changedAt: null });
     env.resetOutput();
     expect(await main(["send", "--wait", "alpha", "hi"], env.ctx)).toBe(8);
     expect(env.getStderr()).toContain("agent_status_unknown");
     expect(env.driver.calls.send).toHaveLength(0);
 
-    // Unknown status WITHOUT --wait -> allowed (exit 0) and null baseline in sent.json
     env.resetOutput();
     expect(await main(["send", "alpha", "hi"], env.ctx)).toBe(0);
     expect(env.driver.calls.send).toHaveLength(1);
@@ -430,7 +413,6 @@ test("exit 4 ambiguous_target when two lanes share a handle across projects", as
     await writeLane(env1.ctx.local, lane2);
     await writePointer(env1.ctx, lane2);
 
-    // Run outside both repos so neither is preferred as current repo
     const outsideDir = join(tmp, "outside");
     await mkdir(outsideDir, { recursive: true });
     const ctxOutside = defaultContext({
@@ -451,7 +433,6 @@ test("exit 4 ambiguous_target when two lanes share a handle across projects", as
 
 test("pre-input check fails before reading stdin; post-input check catches state change during stdin read", async () => {
   await withTempDir(async (tmp) => {
-    // 1. Pre-input check: agent already waiting -> fails without reading stdin
     const envPre = await setupLane(tmp, { repoName: "repo-pre", handle: "pre" });
     envPre.driver.setStatus(envPre.session, { state: "blocked" });
     let stdinTouched = false;
@@ -466,7 +447,6 @@ test("pre-input check fails before reading stdin; post-input check catches state
     expect(stdinTouched).toBe(false);
     expect(envPre.driver.calls.send).toHaveLength(0);
 
-    // 2. Post-input check: agent becomes waiting while stdin is streaming
     const envPost = await setupLane(tmp, { repoName: "repo-post", handle: "post" });
     const stream = new PassThrough();
     /** @type {any} */ (envPost.ctx).stdin = stream;
@@ -480,7 +460,6 @@ test("pre-input check fails before reading stdin; post-input check catches state
     expect(envPost.getStderr()).toContain("agent_waiting");
     expect(envPost.driver.calls.send).toHaveLength(0);
 
-    // 3. Post-input check: agent exits while stdin is streaming
     const envExit = await setupLane(tmp, { repoName: "repo-exit", handle: "ex" });
     const stream2 = new PassThrough();
     /** @type {any} */ (envExit.ctx).stdin = stream2;
@@ -498,7 +477,6 @@ test("pre-input check fails before reading stdin; post-input check catches state
 
 test("same-second rule sleeps to next second, and falls back to null baseline after 3 retries", async () => {
   await withTempDir(async (tmp) => {
-    // Case A: clears on first retry when clock advances
     const env1 = await setupLane(tmp, { repoName: "repo-ss1", handle: "ss1" });
     const t0 = env1.now().toISOString();
     env1.driver.setStatus(env1.session, { state: "done", changedAt: t0, now: t0 });
@@ -523,7 +501,6 @@ test("same-second rule sleeps to next second, and falls back to null baseline af
       changedAt: t0,
     });
 
-    // Case B: still same-second after 3 retries -> null baseline in sent.json
     const env2 = await setupLane(tmp, { repoName: "repo-ss2", handle: "ss2" });
     const t2 = env2.now().toISOString();
     env2.driver.setStatus(env2.session, { state: "done", changedAt: t2, now: t2 });
@@ -535,7 +512,6 @@ test("same-second rule sleeps to next second, and falls back to null baseline af
       {
         sleepToNextSecond: async () => {
           sleepCalls2++;
-          // Clock does not advance -> still same second
         },
       },
     );
@@ -554,7 +530,6 @@ test("remote startup wait sleeps remaining ms up to 5s for remote lane without s
   await withTempDir(async (tmp) => {
     const startMs = Date.parse("2026-06-01T12:00:10.000Z");
 
-    // Remote lane launched 2s ago with unknown state -> sleeps 3000ms
     const remoteEnv = await setupLane(tmp, {
       repoName: "repo-remote",
       handle: "rem",
@@ -580,7 +555,6 @@ test("remote startup wait sleeps remaining ms up to 5s for remote lane without s
     expect(sleptRemote).toEqual([3000]);
     expect(remoteEnv.driver.calls.send).toHaveLength(1);
 
-    // Local lane launched 2s ago with unknown state -> does NOT sleep
     const localEnv = await setupLane(tmp, {
       repoName: "repo-local",
       handle: "loc",
@@ -611,7 +585,6 @@ test("--wait prints '<name>: <status> (<elapsed>)' to stderr on reaching --until
     const startMs = Date.parse("2026-06-01T12:00:10.000Z");
     const env = await setupLane(tmp, { startMs });
 
-    // Default --until (done,waiting): transitions working -> done after 65s
     const origSend = env.driver.send.bind(env.driver);
     env.driver.send = async (session, text, opts) => {
       await origSend(session, text, opts);
@@ -627,7 +600,6 @@ test("--wait prints '<name>: <status> (<elapsed>)' to stderr on reaching --until
     expect(env.getStdout()).toBe("");
     expect(env.getStderr()).toBe("alpha: done (1m 05s)\n");
 
-    // Repeated & comma-separated --until: reaches waiting (blocked)
     env.resetOutput();
     const tBase = env.now().getTime();
     env.driver.setStatus(env.session, {
@@ -655,13 +627,11 @@ test("--wait prints '<name>: <status> (<elapsed>)' to stderr on reaching --until
 
 test("--wait exit 6 send_stalled, exit 7 agent_gone, and exit 124 timeout", async () => {
   await withTempDir(async (tmp) => {
-    // Exit 6: send_stalled (baseline done, clock advances >= 5s with no new state)
     const stallEnv = await setupLane(tmp, { repoName: "repo-stall", handle: "st" });
     let pollCount = 0;
     const origStatus = stallEnv.driver.status.bind(stallEnv.driver);
     stallEnv.driver.status = async (session) => {
       pollCount++;
-      // Calls 1 & 2 are pre/post-input checks; call 3 is first waitFor observation; call 4 advances 5s
       if (pollCount >= 4) {
         stallEnv.advanceNow(5_500);
       }
@@ -681,7 +651,6 @@ test("--wait exit 6 send_stalled, exit 7 agent_gone, and exit 124 timeout", asyn
     expect(stallErr.kind).toBe("stalled");
     expect(stallErr.message).toContain("showed no activity within 5s");
 
-    // Exit 6 through CLI main() (real 250ms send poll interval, clock jumps 5.5s on second waitFor poll)
     let stallCliPolls = 0;
     const origStatusCli = stallEnv.driver.status.bind(stallEnv.driver);
     stallEnv.driver.status = async (session) => {
@@ -696,7 +665,6 @@ test("--wait exit 6 send_stalled, exit 7 agent_gone, and exit 124 timeout", asyn
     expect(stallCode).toBe(6);
     expect(stallEnv.getStderr()).toContain("send_stalled");
 
-    // Exit 7: agent_gone (agent exits while waiting)
     const goneEnv = await setupLane(tmp, { repoName: "repo-gone", handle: "gn" });
     const origSendGone = goneEnv.driver.send.bind(goneEnv.driver);
     goneEnv.driver.send = async (session, text, opts) => {
@@ -709,7 +677,6 @@ test("--wait exit 6 send_stalled, exit 7 agent_gone, and exit 124 timeout", asyn
     expect(goneCode).toBe(7);
     expect(goneEnv.getStderr()).toContain("agent_gone");
 
-    // Exit 124: timeout (baseline working so it does not stall, --timeout 0 expires immediately)
     const toEnv = await setupLane(tmp, { repoName: "repo-to", handle: "to" });
     const nowIso = toEnv.now().toISOString();
     toEnv.driver.setStatus(toEnv.session, {

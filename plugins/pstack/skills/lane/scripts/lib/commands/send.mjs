@@ -52,8 +52,6 @@ function defaultSleep(ms) {
 }
 
 /**
- * Parse and validate `--until` flag values.
- *
  * @param {string[]} rawValues
  * @returns {TargetStatus[]}
  */
@@ -88,8 +86,6 @@ function parseUntil(rawValues) {
 }
 
 /**
- * Parse and validate `--timeout` seconds value.
- *
  * @param {string | undefined} raw
  * @returns {number | null}
  */
@@ -106,8 +102,6 @@ function parseTimeoutSecs(raw) {
 }
 
 /**
- * Verify that an observed agent can receive a prompt.
- *
  * @param {AgentObservation | null} seen
  * @param {string} handle
  * @param {boolean} wait
@@ -128,8 +122,6 @@ function assertSendable(seen, handle, wait, now) {
 }
 
 /**
- * Read prompt input from positional text, `--file`, or standard input.
- *
  * @param {Context & { stdin?: unknown }} context
  * @param {{ text: string | undefined, file: string | undefined }} input
  * @returns {Promise<{ source: "inline" | "file" | "stdin", content: string }>}

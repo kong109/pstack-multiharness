@@ -15,6 +15,14 @@ import { LaneError } from "../errors.mjs";
 
 /**
  * @typedef {{
+ *   state: DriverState | null,
+ *   at: number,
+ *   changedAt: number | null,
+ * }} StateRecord
+ */
+
+/**
+ * @typedef {{
  *   v: 1,
  *   kind: "session" | "window" | "pane",
  *   host: string | null,
@@ -162,7 +170,7 @@ const DEFAULT_TIMINGS = Object.freeze({
   readyPollMs: 50,
   shellSettleMs: 200,
   clockProbeTimeoutMs: 2_000,
-  watchLivenessPollMs: 1_000,
+  watchLivenessPollMs: 2_000,
 });
 
 const CONNECTION_RPC_CODES = new Set([
@@ -431,6 +439,63 @@ export function mapTuiosState(rawState) {
 }
 
 /**
+ * Pure state-record reducer for tracked per-window agent state.
+ * Guarantees `changedAt <= at`, ignores older observations at or before
+ * `changedAt`, advances `changedAt` when a late intervening observation
+ * disproves continuity, and keeps a timed `none` watermark so older reads
+ * cannot resurrect cleared state.
+ *
+ * @param {StateRecord | null | undefined} record
+ * @param {{ state: DriverState | null, at: number | null }} obs
+ * @returns {StateRecord | null}
+ */
+export function applyStateObservation(record, obs) {
+  const current = record ?? null;
+  if (obs.state === null) {
+    if (typeof obs.at !== "number" || !Number.isFinite(obs.at) || obs.at <= 0) {
+      return null;
+    }
+    if (!current) {
+      return { state: null, at: obs.at, changedAt: null };
+    }
+    if (obs.at < current.at) {
+      if (current.state !== null && current.changedAt !== null && obs.at > current.changedAt) {
+        return { state: current.state, at: current.at, changedAt: current.at };
+      }
+      return current;
+    }
+    if (current.state === null && obs.at === current.at) {
+      return current;
+    }
+    return { state: null, at: obs.at, changedAt: null };
+  }
+  if (typeof obs.at !== "number" || !Number.isFinite(obs.at) || obs.at <= 0) {
+    return current;
+  }
+  if (!current) {
+    return { state: obs.state, at: obs.at, changedAt: obs.at };
+  }
+  if (obs.at < current.at) {
+    if (
+      current.state !== null &&
+      current.changedAt !== null &&
+      obs.state !== current.state &&
+      obs.at > current.changedAt
+    ) {
+      return { state: current.state, at: current.at, changedAt: current.at };
+    }
+    return current;
+  }
+  if (obs.state !== current.state) {
+    return { state: obs.state, at: obs.at, changedAt: obs.at };
+  }
+  if (obs.at === current.at) {
+    return current;
+  }
+  return { state: current.state, at: obs.at, changedAt: current.changedAt };
+}
+
+/**
  * @param {string} value
  * @returns {string}
  */
@@ -530,7 +595,7 @@ export function buildExecLine(hostOs, argv, env = {}) {
       parts.push(`${k}=${quotePosixSingle(v)}`);
     }
     if (argv[0].includes("=") || argv[0].startsWith("-")) {
-      parts.push("sh", "-c", quotePosixSingle('exec -- "$@"'), "_");
+      parts.push("/bin/sh", "-c", quotePosixSingle('exec -- "$@"'), "_");
     }
   }
   for (const arg of argv) {
@@ -1367,12 +1432,60 @@ export function createDriver(deps = {}) {
     }
   }
 
-  /** @type {Map<string, { state: DriverState, changedAt: string | null, atMs: number }>} */
-  const changedAtTracker = new Map();
+  /** @type {Map<string, StateRecord>} */
+  const stateRecords = new Map();
   /** @type {Map<string, number>} */
   const remoteClockOffsetCache = new Map();
   /** @type {Map<string, string>} */
   const sessionAliases = new Map();
+
+  /**
+   * @param {string} key
+   * @param {{ state: DriverState | null, at: number | null }} obs
+   * @returns {StateRecord | null}
+   */
+  function writeStateRecord(key, obs) {
+    const next = applyStateObservation(stateRecords.get(key) ?? null, obs);
+    if (next === null) {
+      stateRecords.delete(key);
+    } else {
+      stateRecords.set(key, next);
+    }
+    return next;
+  }
+
+  /**
+   * @param {string | null} host
+   * @returns {number}
+   */
+  function estimateHostNowMs(host) {
+    if (host === null) return now().getTime();
+    if (remoteClockOffsetCache.has(hostKey(host))) {
+      return now().getTime() + /** @type {number} */ (remoteClockOffsetCache.get(hostKey(host)));
+    }
+    return now().getTime();
+  }
+
+  /**
+   * @param {StateRecord & { state: DriverState, changedAt: number }} record
+   * @param {number} hostNowMs
+   * @param {{ title?: string, app?: string }} [meta]
+   * @returns {AgentObservation}
+   */
+  function observationFromRecord(record, hostNowMs, meta = {}) {
+    const safeHostNowMs = Number.isFinite(hostNowMs) ? hostNowMs : now().getTime();
+    const flooredNowMs = Math.max(safeHostNowMs, record.at, record.changedAt);
+    return {
+      state: record.state,
+      changedAt: truncateToWholeSecond(record.changedAt),
+      activeAt: truncateToWholeSecond(record.at),
+      now:
+        truncateToWholeSecond(flooredNowMs) ??
+        new Date(Math.floor(now().getTime() / 1000) * 1000).toISOString(),
+      ...(meta.title ? { title: meta.title } : {}),
+      ...(meta.app ? { app: meta.app } : {}),
+    };
+  }
 
   /**
    * @param {string | null} host
@@ -1687,7 +1800,7 @@ export function createDriver(deps = {}) {
           verbFields.command = [
             "env",
             ...envEntries.map(([k, v]) => `${k}=${v}`),
-            "sh",
+            "/bin/sh",
             "-c",
             'exec -- "$@"',
             "_",
@@ -1708,7 +1821,7 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {TuiosRef} ref
-   * @param {{ signal?: AbortSignal, isStale?: () => boolean }} [opts]
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<AgentObservation | null>}
    */
   async function readStatus(ref, opts = {}) {
@@ -1716,7 +1829,7 @@ export function createDriver(deps = {}) {
     const sessionName = resolveSessionName(ref.host, ref.session);
     const tKey = trackerKey(ref.host, ref.windowId);
     const callOpts = { timeoutMs: timings.commandTimeoutMs, signal: opts.signal };
-    const isStale = () => Boolean(opts.isStale?.());
+    const recordBefore = stateRecords.get(tKey) ?? null;
 
     const [stateSettled, winSettled, detectSettled] = await Promise.allSettled([
       transport.call(ref.host, "get-agent-state", { session: sessionName, window: ref.windowId }, callOpts),
@@ -1734,7 +1847,9 @@ export function createDriver(deps = {}) {
       (stateSettled.status === "rejected" && isNotFoundRpcError(stateSettled.reason)) ||
       (winSettled.status === "rejected" && isNotFoundRpcError(winSettled.reason))
     ) {
-      if (!isStale()) changedAtTracker.delete(tKey);
+      if ((stateRecords.get(tKey) ?? null) === recordBefore) {
+        writeStateRecord(tKey, { state: null, at: null });
+      }
       return null;
     }
 
@@ -1750,6 +1865,7 @@ export function createDriver(deps = {}) {
     const detect = detectSettled.status === "fulfilled" ? detectSettled.value : null;
 
     const proc = isPlainObject(detect?.process) ? detect.process : null;
+    let isAtShell = false;
     if (proc) {
       const fgName = normalizeExeName(
         (typeof proc.comm === "string" && proc.comm) ||
@@ -1759,14 +1875,23 @@ export function createDriver(deps = {}) {
           "",
       );
       if (fgName && (SHELL_NAMES.has(fgName) || LOGIN_WRAPPERS.has(fgName))) {
-        if (!isStale()) changedAtTracker.delete(tKey);
-        return null;
+        isAtShell = true;
       }
     } else if (
       win?.at_prompt === true ||
       (typeof detect?.verdict === "string" && /at its shell prompt/i.test(detect.verdict))
     ) {
-      if (!isStale()) changedAtTracker.delete(tKey);
+      isAtShell = true;
+    }
+
+    if (isAtShell) {
+      const current = stateRecords.get(tKey) ?? null;
+      if (current !== recordBefore && current !== null && current.state !== null) {
+        return observationFromRecord(current, estimateHostNowMs(ref.host));
+      }
+      if (current === recordBefore && current !== null && current.state !== null) {
+        writeStateRecord(tKey, { state: null, at: null });
+      }
       return null;
     }
 
@@ -1803,7 +1928,13 @@ export function createDriver(deps = {}) {
     }
 
     if (rawState === "none" || !(stateAtNs > 0)) {
-      if (!isStale()) changedAtTracker.delete(tKey);
+      const current = stateRecords.get(tKey) ?? null;
+      if (current !== recordBefore && current !== null && current.state !== null) {
+        return observationFromRecord(current, hostNowMs, rawTitle ? { title: rawTitle } : {});
+      }
+      if (current === recordBefore && current !== null && current.state !== null) {
+        writeStateRecord(tKey, { state: null, at: null });
+      }
       return {
         state: "unknown",
         changedAt: null,
@@ -1816,34 +1947,23 @@ export function createDriver(deps = {}) {
 
     const state = mapTuiosState(rawState);
     const activeMsRaw = Math.floor(stateAtNs / 1e6);
-    const activeAt = truncateToWholeSecond(activeMsRaw);
-
-    const prev = changedAtTracker.get(tKey);
-    let changedAt;
-    if (prev && prev.atMs > 0 && activeMsRaw < prev.atMs) {
-      changedAt = prev.changedAt;
-    } else if (prev && prev.state === state && prev.changedAt !== null) {
-      changedAt = prev.changedAt;
-      if (!isStale() && activeMsRaw > prev.atMs) {
-        changedAtTracker.set(tKey, { state, changedAt, atMs: activeMsRaw });
-      }
-    } else {
-      changedAt = activeAt;
-      if (!isStale()) changedAtTracker.set(tKey, { state, changedAt, atMs: activeMsRaw });
+    const record = writeStateRecord(tKey, { state, at: activeMsRaw });
+    if (!record || record.state === null) {
+      const flooredNowMs = record ? Math.max(hostNowMs, record.at) : hostNowMs;
+      return {
+        state: "unknown",
+        changedAt: null,
+        activeAt: null,
+        now: truncateToWholeSecond(flooredNowMs) ?? new Date(Math.floor(now().getTime() / 1000) * 1000).toISOString(),
+        ...(rawTitle ? { title: rawTitle } : {}),
+        ...(rawApp ? { app: rawApp } : {}),
+      };
     }
 
-    const activeMs = activeAt ? Date.parse(activeAt) : Number.NEGATIVE_INFINITY;
-    const changedMs = changedAt ? Date.parse(changedAt) : Number.NEGATIVE_INFINITY;
-    const flooredNowMs = Math.max(hostNowMs, activeMs, changedMs);
-
-    return {
-      state,
-      changedAt,
-      activeAt,
-      now: truncateToWholeSecond(flooredNowMs) ?? new Date(Math.floor(now().getTime() / 1000) * 1000).toISOString(),
+    return observationFromRecord(record, hostNowMs, {
       ...(rawTitle ? { title: rawTitle } : {}),
       ...(rawApp ? { app: rawApp } : {}),
-    };
+    });
   }
 
   /**
@@ -2847,10 +2967,7 @@ export function createDriver(deps = {}) {
 
               let obs;
               try {
-                obs = await readStatus(ref, {
-                  signal: watchAc.signal,
-                  isStale: () => streamGen !== genBefore,
-                });
+                obs = await readStatus(ref, { signal: watchAc.signal });
               } catch (err) {
                 if (!finished && !watchAc.signal.aborted) {
                   finish(false, wrapTransportError(err, "tuios watch status refresh failed"));
@@ -2926,6 +3043,7 @@ export function createDriver(deps = {}) {
           if (evType === "session-closed") {
             const latestSession = resolveSessionName(ref.host, ref.session);
             if (!evSess || evSess === latestSession) {
+              writeStateRecord(trackerKey(ref.host, ref.windowId), { state: null, at: null });
               finish(true);
             } else {
               scheduleRefresh(true);
@@ -2938,6 +3056,7 @@ export function createDriver(deps = {}) {
           }
 
           if (evType === "window-closed" && (!evWin || evWin === ref.windowId)) {
+            writeStateRecord(trackerKey(ref.host, ref.windowId), { state: null, at: null });
             finish(true);
             return;
           }
@@ -2955,27 +3074,17 @@ export function createDriver(deps = {}) {
             if (evRawState !== null) {
               const tKey = trackerKey(ref.host, ref.windowId);
               streamGen += 1;
-              if (evRawState === "none") {
-                changedAtTracker.delete(tKey);
-              } else {
-                const evState = mapTuiosState(evRawState);
-                const rawNs =
-                  typeof ev?.time === "number" && ev.time > 0
+              const rawNs =
+                typeof ev?.agent_state_at === "number" && ev.agent_state_at > 0
+                  ? ev.agent_state_at
+                  : typeof ev?.time === "number" && ev.time > 0
                     ? ev.time
-                    : typeof ev?.agent_state_at === "number" && ev.agent_state_at > 0
-                      ? ev.agent_state_at
-                      : 0;
-                const evMs = rawNs > 0 ? Math.floor(rawNs / 1e6) : 0;
-                const evAt = evMs > 0 ? truncateToWholeSecond(evMs) : null;
-                const prev = changedAtTracker.get(tKey);
-                const isOlderEvent = Boolean(prev && prev.atMs > 0 && evMs > 0 && evMs < prev.atMs);
-                if (!isOlderEvent) {
-                  if (!prev || prev.state !== evState || prev.changedAt === null) {
-                    changedAtTracker.set(tKey, { state: evState, changedAt: evAt, atMs: evMs });
-                  } else if (evMs > prev.atMs) {
-                    changedAtTracker.set(tKey, { state: prev.state, changedAt: prev.changedAt, atMs: evMs });
-                  }
-                }
+                    : 0;
+              const evMs = rawNs > 0 ? Math.floor(rawNs / 1e6) : 0;
+              if (evRawState === "none") {
+                writeStateRecord(tKey, { state: null, at: evMs > 0 ? evMs : null });
+              } else if (evMs > 0) {
+                writeStateRecord(tKey, { state: mapTuiosState(evRawState), at: evMs });
               }
             }
             scheduleRefresh(true);
@@ -3117,9 +3226,9 @@ export function createDriver(deps = {}) {
       const ref = decodeRef(session);
       const sessionName = resolveSessionName(ref.host, ref.session);
 
-      if (ref.windowId) changedAtTracker.delete(trackerKey(ref.host, ref.windowId));
+      if (ref.windowId) writeStateRecord(trackerKey(ref.host, ref.windowId), { state: null, at: null });
       if (Array.isArray(ref.paneIds)) {
-        for (const pid of ref.paneIds) changedAtTracker.delete(trackerKey(ref.host, pid));
+        for (const pid of ref.paneIds) writeStateRecord(trackerKey(ref.host, pid), { state: null, at: null });
       }
 
       if (ref.kind === "session") {

@@ -1639,6 +1639,65 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     ]);
   });
 
+  test("collectHostFacts keeps tool=lane window inside an existing hashed Rex session as kind window", async () => {
+    const runPrefix = "probe-336";
+    const sessionsState = new Map([
+      [
+        "session:11111111-1111-1111-1111-111111111111",
+        {
+          id: "session:11111111-1111-1111-1111-111111111111",
+          label: "wrdeadbeef.x1234-0",
+          windows: [
+            { id: "window:other", label: "unrelated", blocks: [{ id: "block:1" }] },
+            { id: "window:lane", label: `wr-${runPrefix}-rem`, blocks: [{ id: "block:2" }] },
+          ],
+        },
+      ],
+    ]);
+
+    const fakeDriver = {
+      async exec(_host, argv) {
+        if (argv[0] === "rex") {
+          if (argv[4] === "session.list") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                sessions: [...sessionsState.values()].map((s) => ({ id: s.id, label: s.label })),
+              }),
+              stderr: "",
+            };
+          }
+          if (argv[4] === "session.view") {
+            const { session_id } = JSON.parse(argv[5]);
+            return { code: 0, stdout: JSON.stringify(sessionsState.get(session_id) ?? {}), stderr: "" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+          stderr: "",
+        };
+      },
+    };
+
+    const facts = await collectHostFacts({
+      driver: fakeDriver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsRunDir: "/srv/projects/probe-336", hostWorkrexRunRoot: null },
+      slotId: "0l",
+      tool: "lane",
+      repoName: "scratch-repo",
+      runPrefix,
+      compare: ["session"],
+      mux: "rex",
+    });
+
+    expect(facts.session).toEqual([
+      { kind: "window", label: `wr-${runPrefix}-rem`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+
   test("normalizes Workrex node-root worktrees and lane __worktrees to identical <HOST_WORKTREES> paths", () => {
     const wxNorm = normalizeValue(
       "/home/dev/.workrex-parity-probe-85-aaaa/0w/projects/r-709a894079fb/worktrees/probe-85-aaaa-remote",

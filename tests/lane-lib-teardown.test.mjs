@@ -1692,7 +1692,11 @@ describe("removeLane: remote lanes", () => {
       home,
       config,
       driverFor: async (mux) => (mux === "rex" ? rexDriver : tuiosUnreachable),
-      hostName: async (host, mux) => (mux === "rex" ? "box-rex" : "box-tuios"),
+      hostName: async (host, mux) => {
+        if (mux === "rex") return "box-rex";
+        if (mux === "tuios") return "box-tuios";
+        throw new LaneError("error", `host "${host}" has no "${mux}" name configured`);
+      },
       ioFor: async () => {
         ioForCalled = true;
         throw new Error("should not call ioFor when all muxes are unreachable");
@@ -1747,6 +1751,16 @@ describe("removeLane: remote lanes", () => {
       "Cannot reach 'box' to remove 'tracked-rex'; nothing was removed (pass --force to forget it locally)",
     );
     expect(trackedDriverCalls).toEqual(["rex"]);
+    expect(ioForCalled).toBe(false);
+
+    const uncfgMuxErr = await expectLaneError(() =>
+      removeLane(
+        allDownCtx,
+        { lane: null, worktree: "/remote/projects/demo__worktrees/stale-wt", branch: "stale-wt", host: "box" },
+        { hooks: false, keepBranch: false, checked: false, mux: "herdr" },
+      ),
+    );
+    expect(uncfgMuxErr.message).toContain("Cannot remove 'stale-wt'; pass --force to forget it locally");
     expect(ioForCalled).toBe(false);
   });
 });

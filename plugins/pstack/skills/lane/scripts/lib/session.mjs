@@ -305,9 +305,6 @@ export function formatAgentLaunchLine(agentLaunch, promptSentence = null) {
 }
 
 /**
- * Format a POSIX shell launch line for a literal agent command while preserving
- * shell expansions in `rawCommand`.
- *
  * @param {string} rawCommand
  * @param {Record<string, string> | undefined} envPrefix
  * @param {string[] | null} promptTemplate
@@ -523,8 +520,6 @@ export function validateWindowsConfig(windows) {
 }
 
 /**
- * Return `true` if `cmd` contains an unquoted shell operator (`;`, `|`, `&`, or `\n`).
- *
  * @param {string} cmd
  * @returns {boolean}
  */

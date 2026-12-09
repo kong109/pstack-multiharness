@@ -5,9 +5,9 @@ function encodeRef(prefix, payload) {
   return `${prefix}${Buffer.from(JSON.stringify(payload), "utf8").toString("base64url")}`;
 }
 
-function makeFakeDriver(refByLabel, { aliveRefs = null, statsByRef = {} } = {}) {
+function makeFakeDriver(refByLabel, { aliveRefs = null, statsByRef = {}, exec = null } = {}) {
   const closed = [];
-  return {
+  const driver = {
     closed,
     async find(_host, label) {
       return Object.hasOwn(refByLabel, label) ? refByLabel[label] : null;
@@ -23,6 +23,10 @@ function makeFakeDriver(refByLabel, { aliveRefs = null, statsByRef = {} } = {}) 
       closed.push(ref);
     },
   };
+  if (typeof exec === "function") {
+    driver.exec = exec;
+  }
+  return driver;
 }
 
 describe("createDriverSessionAdapter.collectSessions deduplication", () => {
@@ -364,6 +368,206 @@ describe("createDriverSessionAdapter.collectSessions deduplication", () => {
 
     expect(collected).toEqual([
       { kind: "session", label: `${prefix}-parent`, windowCount: 2, blockCount: 3 },
+    ]);
+  });
+
+  test("tmux: deduplicates inactive and detached child windows in the same parent session via tmux topology", async () => {
+    const prefix = "lp-295";
+    const epoch = "1234-567890";
+    const driver = makeFakeDriver(
+      {
+        [`${prefix}-parent`]: `tmux:session:$4:%10:${epoch}`,
+        [`wr-${prefix}-child1`]: `tmux:window:@10:%10:${epoch}`,
+        [`wr-${prefix}-child2`]: `tmux:window:@11:%11:${epoch}`,
+        [`${prefix}-preexisting`]: `tmux:session:$5:%20:${epoch}`,
+        [`wr-${prefix}-detached`]: `tmux:window:@21:%21:${epoch}`,
+      },
+      {
+        exec: async (_host, argv) => {
+          if (argv[0] === "tmux" && argv[1] === "list-panes") {
+            return {
+              code: 0,
+              stdout: [
+                `${epoch}\t$0\t@0\t%0`,
+                `${epoch}\t$4\t@10\t%10`,
+                `${epoch}\t$4\t@11\t%11`,
+                `${epoch}\t$5\t@20\t%20`,
+                `${epoch}\t$5\t@21\t%21`,
+              ].join("\n"),
+              stderr: "",
+            };
+          }
+          return { code: 1, stdout: "", stderr: "" };
+        },
+      },
+    );
+    const adapter = createDriverSessionAdapter({
+      mux: "tmux",
+      driver,
+      runPrefix: prefix,
+    });
+
+    const collected = await adapter.collectSessions(
+      { ref: `tmux:session:$0:%0:${epoch}`, label: prefix },
+      prefix,
+      [
+        `${prefix}-parent`,
+        `wr-${prefix}-child1`,
+        `wr-${prefix}-child2`,
+        `${prefix}-preexisting`,
+        `wr-${prefix}-detached`,
+      ],
+    );
+
+    expect(collected).toEqual([
+      { kind: "session", label: `${prefix}-parent`, windowCount: 2, blockCount: 2 },
+      { kind: "session", label: `${prefix}-preexisting`, windowCount: 2, blockCount: 2 },
+    ]);
+  });
+
+  test("tmux: preserves focused new window in caller session when runPrefix is in candidateNames", async () => {
+    const prefix = "lp-295";
+    const epoch = "1234-567890";
+    const driver = makeFakeDriver({
+      [prefix]: `tmux:session:$0:%1:${epoch}`,
+      [`wr-${prefix}-child`]: `tmux:window:@1:%1:${epoch}`,
+    });
+    const adapter = createDriverSessionAdapter({
+      mux: "tmux",
+      driver,
+      runPrefix: prefix,
+    });
+
+    const collected = await adapter.collectSessions(
+      { ref: `tmux:session:$0:%0:${epoch}`, label: prefix },
+      prefix,
+      [prefix, `wr-${prefix}-child`],
+    );
+
+    expect(collected).toEqual([
+      { kind: "session", label: `wr-${prefix}-child`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+
+  test("herdr: preserves focused new window in caller session when runPrefix is in candidateNames", async () => {
+    const prefix = "lp-295";
+    const callerInitialRef = encodeRef("herdr:1:", {
+      v: 1,
+      kind: "session",
+      host: null,
+      workspaceId: "ws-caller",
+      tabId: "tab-0",
+      paneId: "pane-0",
+    });
+    const callerFocusedRef = encodeRef("herdr:1:", {
+      v: 1,
+      kind: "session",
+      host: null,
+      workspaceId: "ws-caller",
+      tabId: "tab-1",
+      paneId: "pane-1",
+    });
+    const childWindowRef = encodeRef("herdr:1:", {
+      v: 1,
+      kind: "window",
+      host: null,
+      workspaceId: "ws-caller",
+      tabId: "tab-1",
+      paneId: "pane-1",
+    });
+
+    const driver = makeFakeDriver({
+      [prefix]: callerFocusedRef,
+      [`wr-${prefix}-child`]: childWindowRef,
+    });
+    const adapter = createDriverSessionAdapter({
+      mux: "herdr",
+      driver,
+      runPrefix: prefix,
+    });
+
+    const collected = await adapter.collectSessions(
+      { ref: callerInitialRef, label: prefix },
+      prefix,
+      [prefix, `wr-${prefix}-child`],
+    );
+
+    expect(collected).toEqual([
+      { kind: "session", label: `wr-${prefix}-child`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+
+  test("tuios: preserves focused new window in caller session when runPrefix is in candidateNames", async () => {
+    const prefix = "lp-295";
+    const callerInitialRef = encodeRef("tuios:1:", {
+      v: 1,
+      kind: "session",
+      host: null,
+      session: prefix,
+      windowId: "w-0",
+      workspace: 1,
+    });
+    const callerFocusedRef = encodeRef("tuios:1:", {
+      v: 1,
+      kind: "session",
+      host: null,
+      session: prefix,
+      windowId: "w-1",
+      workspace: 2,
+    });
+    const childWindowRef = encodeRef("tuios:1:", {
+      v: 1,
+      kind: "window",
+      host: null,
+      session: prefix,
+      windowId: "w-1",
+      workspace: 2,
+    });
+
+    const driver = makeFakeDriver({
+      [prefix]: callerFocusedRef,
+      [`wr-${prefix}-child`]: childWindowRef,
+    });
+    const adapter = createDriverSessionAdapter({
+      mux: "tuios",
+      driver,
+      runPrefix: prefix,
+    });
+
+    const collected = await adapter.collectSessions(
+      { ref: callerInitialRef, label: prefix },
+      prefix,
+      [prefix, `wr-${prefix}-child`],
+    );
+
+    expect(collected).toEqual([
+      { kind: "session", label: `wr-${prefix}-child`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+
+  test("tmux: preserves grouped sessions with distinct session IDs sharing a pane while deduplicating child window", async () => {
+    const prefix = "lp-295";
+    const epoch = "1234-567890";
+    const driver = makeFakeDriver({
+      [`${prefix}-a`]: `tmux:session:$2:%4:${epoch}`,
+      [`${prefix}-b`]: `tmux:session:$3:%4:${epoch}`,
+      [`wr-${prefix}-shared-win`]: `tmux:window:@4:%4:${epoch}`,
+    });
+    const adapter = createDriverSessionAdapter({
+      mux: "tmux",
+      driver,
+      runPrefix: prefix,
+    });
+
+    const collected = await adapter.collectSessions(
+      { ref: `tmux:session:$0:%0:${epoch}`, label: prefix },
+      prefix,
+      [`${prefix}-a`, `${prefix}-b`, `wr-${prefix}-shared-win`],
+    );
+
+    expect(collected).toEqual([
+      { kind: "session", label: `${prefix}-a`, windowCount: 1, blockCount: 1 },
+      { kind: "session", label: `${prefix}-b`, windowCount: 1, blockCount: 1 },
     ]);
   });
 });

@@ -1,0 +1,1 @@
+`lane add` now forwards `--parent-session` (and a lane's saved `parentSession` when reopening in window mode) to `startSession`, placing window-mode lanes in the requested parent multiplexer session. Removes the `#220` `expectedDifference` on `add-local-parent-session` in `tools/lane-parity/cases/add.mjs`.

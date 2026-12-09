@@ -2033,6 +2033,8 @@ export const command = {
 
           const epoch = driver ? await driver.epoch(muxHost) : null;
           const openTargetName = options.targetName ?? existingLane?.target ?? handle;
+          const reopenParentSession =
+            reopenMode === "session" ? null : (options.parentSession ?? existingLane?.parentSession ?? null);
           const started = await startSession(/** @type {LaneDriver} */ (driver), context.local, {
             host: muxHost,
             name: openTargetName,
@@ -2050,6 +2052,7 @@ export const command = {
             runCommands: !options.noPaneCmds,
             focus,
             project: repoDirName,
+            parentSession: reopenParentSession,
             now: context.now,
           });
           /** @type {Lane} */
@@ -2068,7 +2071,7 @@ export const command = {
             extraWindows: existingLane?.extraWindows ?? [],
             mode: reopenMode,
             target: options.targetName ?? existingLane?.target ?? null,
-            parentSession: options.parentSession ?? existingLane?.parentSession ?? null,
+            parentSession: reopenParentSession,
             headless: false,
             homecoming: null,
             createdAt: existingLane?.createdAt ?? context.now().toISOString(),
@@ -2141,6 +2144,8 @@ export const command = {
                 config,
               );
               const epoch = await driver.epoch(muxHost);
+              const reopenParentSession =
+                reopenMode === "session" ? null : (options.parentSession ?? existingLane.parentSession ?? null);
               const started = await startSession(driver, context.local, {
                 host: muxHost,
                 name: options.targetName ?? existingLane.target ?? handle,
@@ -2157,6 +2162,7 @@ export const command = {
                 runCommands: !options.noPaneCmds,
                 focus,
                 project: repoDirName,
+                parentSession: reopenParentSession,
                 now: context.now,
               });
               /** @type {Lane} */
@@ -2167,6 +2173,7 @@ export const command = {
                 launch: started.launch,
                 epoch,
                 mode: reopenMode,
+                parentSession: reopenParentSession,
                 headless: false,
               };
               try {
@@ -2219,6 +2226,8 @@ export const command = {
               );
               const remoteWorkingDir = await resolveWorkingDir(hostIo, remoteWtDir, config);
               const epoch = await driver.epoch(muxHost);
+              const reopenParentSession =
+                reopenMode === "session" ? null : (options.parentSession ?? existingLane.parentSession ?? null);
               const started = await startSession(driver, hostIo, {
                 host: muxHost,
                 name: handle,
@@ -2232,6 +2241,7 @@ export const command = {
                 runCommands: !options.noPaneCmds,
                 focus,
                 project: repoDirName,
+                parentSession: reopenParentSession,
                 now: context.now,
               });
               /** @type {Lane} */
@@ -2242,6 +2252,7 @@ export const command = {
                 launch: started.launch,
                 epoch,
                 mode: reopenMode,
+                parentSession: reopenParentSession,
                 headless: false,
               };
               try {
@@ -2725,6 +2736,7 @@ async function createLocalLane(context, params) {
       runCommands: !options.noPaneCmds,
       focus,
       project: repoDirName,
+      parentSession: effectiveMode === "session" ? null : options.parentSession,
       now: context.now,
     });
 
@@ -2977,6 +2989,7 @@ async function createRemoteLane(context, params) {
       runCommands: !options.noPaneCmds,
       focus,
       project: repoDirName,
+      parentSession: effectiveMode === "session" ? null : options.parentSession,
       now: context.now,
     });
 

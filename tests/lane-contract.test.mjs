@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
+import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 
 test("background session focus checks work without an attached client", async () => {
   const summary = await conformance(() => {
@@ -233,7 +234,7 @@ test("opaque window refs, delayed startup and watch lasting until abort satisfy 
   let checkedWindowFocus = false;
   let delayedStatus = false;
   const summary = await conformance(() => {
-    const driver = createTestDriver({ id: "rex", reportsState: false });
+    const driver = createTestDriver({ id: "rex", reportsState: false, statusMany: false });
     const aliases = new Map();
     let readyAt;
     const pane = (ref) => aliases.get(ref) ?? ref;
@@ -455,4 +456,255 @@ test("conformance rejects a driver that only splits argv panes", async () => {
       },
     };
   })).rejects.toThrow(/run split unsupported/);
+});
+
+test("assertDriver accepts drivers with or without statusMany and rejects non-function statusMany", () => {
+  const withoutBatch = createTestDriver({ statusMany: false });
+  expect("statusMany" in withoutBatch).toBe(false);
+  expect(() => assertDriver(withoutBatch)).not.toThrow();
+
+  const withBatch = createTestDriver();
+  expect(typeof withBatch.statusMany).toBe("function");
+  expect(() => assertDriver(withBatch)).not.toThrow();
+
+  for (const invalid of [null, "nope", {}]) {
+    let caught;
+    try {
+      assertDriver({ ...withoutBatch, statusMany: invalid });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(LaneError);
+    expect(caught.kind).toBe("error");
+    expect(caught.message).toContain("statusMany");
+  }
+});
+
+test("conformance passes on a driver without statusMany and does not call it", async () => {
+  let sawStatusMany = false;
+  const summary = await conformance(() => {
+    const driver = createTestDriver({ statusMany: false });
+    if ("statusMany" in driver) sawStatusMany = true;
+    return driver;
+  });
+  expect(summary.failed).toBe(0);
+  expect(summary.passed).toBe(22);
+  expect(sawStatusMany).toBe(false);
+});
+
+test("conformance passes on createTestDriver with statusMany and exercises it", async () => {
+  const drivers = [];
+  const summary = await conformance(() => {
+    const driver = createTestDriver();
+    drivers.push(driver);
+    return driver;
+  });
+  expect(summary.failed).toBe(0);
+  expect(summary.passed).toBe(22);
+  const totalStatusManyCalls = drivers.reduce((sum, d) => sum + d.calls.statusMany.length, 0);
+  expect(totalStatusManyCalls).toBeGreaterThan(0);
+});
+
+test("conformance accepts statusMany returning keys in reversed order", async () => {
+  const summary = await conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async statusMany(sessions) {
+        const result = await driver.statusMany(sessions);
+        return new Map([...result.entries()].reverse());
+      },
+    };
+  });
+  expect(summary.failed).toBe(0);
+  expect(summary.passed).toBe(22);
+});
+
+test("conformance rejects statusMany returning a plain object instead of a Map", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async statusMany(sessions) {
+        if (sessions.length === 0) return new Map();
+        const result = await driver.statusMany(sessions);
+        return Object.fromEntries(result);
+      },
+    };
+  })).rejects.toThrow(/statusMany must return a Map/);
+});
+
+test.each([
+  ["non-empty Map", () => new Map([["stray", null]])],
+  ["plain object", () => ({})],
+])("conformance rejects statusMany([]) returning a %s", async (_label, badEmpty) => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async statusMany(sessions) {
+        if (sessions.length === 0) return badEmpty();
+        return driver.statusMany(sessions);
+      },
+    };
+  })).rejects.toThrow(/statusMany\(\[\]\)/);
+});
+
+test("conformance rejects statusMany that omits gone sessions instead of mapping to null", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async statusMany(sessions) {
+        const result = await driver.statusMany(sessions);
+        for (const [ref, obs] of result) {
+          if (obs === null) result.delete(ref);
+        }
+        return result;
+      },
+    };
+  })).rejects.toThrow(/missing requested session/);
+});
+
+test("conformance rejects statusMany that includes an unrequested live session", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    const opened = [];
+    return {
+      ...driver,
+      async open(host, opts) {
+        const ref = await driver.open(host, opts);
+        opened.push(ref);
+        return ref;
+      },
+      async statusMany(sessions) {
+        const result = await driver.statusMany(sessions);
+        if (sessions.length > 0) {
+          for (const ref of opened) {
+            if (!result.has(ref)) {
+              const obs = await driver.status(ref);
+              if (obs !== null) result.set(ref, obs);
+            }
+          }
+        }
+        return result;
+      },
+    };
+  })).rejects.toThrow(/must not include unrequested sessions/);
+});
+
+test.each(["state", "changedAt"])("conformance rejects statusMany when %s disagrees with status", async (field) => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async statusMany(sessions) {
+        const result = await driver.statusMany(sessions);
+        for (const [ref, obs] of result) {
+          if (obs !== null) {
+            result.set(
+              ref,
+              field === "state"
+                ? { ...obs, state: obs.state === "idle" ? "working" : "idle" }
+                : { ...obs, changedAt: "2026-06-01T00:00:00.000Z" },
+            );
+          }
+        }
+        return result;
+      },
+    };
+  })).rejects.toThrow(new RegExp(`${field} mismatch`));
+});
+
+test.each(["null-entry", "partial"])("conformance rejects statusMany returning %s for an unreachable session", async (mode) => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      async statusMany(sessions) {
+        if (sessions.length === 0) return new Map();
+        const out = new Map();
+        for (const ref of sessions) {
+          try {
+            out.set(ref, await driver.status(ref));
+          } catch {
+            if (mode === "null-entry") out.set(ref, null);
+          }
+        }
+        return out;
+      },
+    };
+  })).rejects.toThrow(/status handles gone/);
+});
+
+test("createTestDriver.statusMany handles empty, batched, duplicate, and unreachable requests", async () => {
+  const driver = createTestDriver();
+  const a = await driver.open(null, {
+    name: "batch-a",
+    cwd: process.cwd(),
+    mode: "window",
+    focus: false,
+    windows: [{ panes: [{ run: "agent-a", agent: true }] }],
+  });
+  const b = await driver.open(null, {
+    name: "batch-b",
+    cwd: process.cwd(),
+    mode: "window",
+    focus: false,
+    windows: [{ panes: [{ run: "agent-b", agent: true }] }],
+  });
+  const remote = await driver.open("remote-host", {
+    name: "batch-remote",
+    cwd: process.cwd(),
+    mode: "window",
+    focus: false,
+    windows: [{ panes: [{ run: "agent-r", agent: true }] }],
+  });
+
+  driver.setUnreachable("remote-host", true);
+  const empty = await driver.statusMany([]);
+  expect(empty).toBeInstanceOf(Map);
+  expect(empty.size).toBe(0);
+  expect(driver.calls.statusMany).toEqual([]);
+  expect(driver.calls.status).toEqual([]);
+
+  driver.enqueueStatus(a, [
+    { state: "working", changedAt: "2026-01-01T00:00:01.000Z" },
+    { state: "done", changedAt: "2026-01-01T00:00:02.000Z" },
+    { state: "idle", changedAt: "2026-01-01T00:00:03.000Z" },
+    { state: "error", changedAt: "2026-01-01T00:00:04.000Z" },
+  ]);
+  driver.enqueueStatus(b, [{ state: "blocked", changedAt: "2026-01-01T00:00:10.000Z" }]);
+
+  const batch = await driver.statusMany([a, b, "missing-ref"]);
+  expect(batch).toBeInstanceOf(Map);
+  expect([...batch.keys()]).toEqual([a, b, "missing-ref"]);
+  expect(batch.get(a)?.state).toBe("working");
+  expect(batch.get(b)?.state).toBe("blocked");
+  expect(batch.get("missing-ref")).toBeNull();
+  expect(driver.calls.statusMany).toEqual([{ sessions: [a, b, "missing-ref"] }]);
+  expect(driver.calls.status).toEqual([]);
+
+  const dedup = await driver.statusMany([a, a]);
+  expect(dedup).toBeInstanceOf(Map);
+  expect(dedup.size).toBe(1);
+  expect(dedup.get(a)?.state).toBe("done");
+  expect(driver.calls.statusMany.length).toBe(2);
+  expect(driver.calls.status).toEqual([]);
+
+  let caught;
+  try {
+    await driver.statusMany([a, remote]);
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(LaneError);
+  expect(caught.kind).toBe("error");
+  expect(driver.calls.status).toEqual([]);
+
+  const afterFailure = await driver.statusMany([a]);
+  expect(afterFailure.get(a)?.state).toBe("idle");
+  const nextAfterFailure = await driver.statusMany([a]);
+  expect(nextAfterFailure.get(a)?.state).toBe("error");
+  expect(driver.calls.status).toEqual([]);
 });

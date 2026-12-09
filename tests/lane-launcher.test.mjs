@@ -20,6 +20,8 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as cli from "../installer/lib/cli.mjs";
+import { HARNESSES } from "../installer/lib/harnesses.mjs";
 import {
   LAUNCHER_MARKER,
   ensureLaneLauncher,
@@ -746,13 +748,14 @@ describe("installer lane launcher support", () => {
     expect(readlinkSync(symlinkDest)).toBe(customTarget);
   });
 
-  test("execute skips launcher when ctx has no home and installs on manual steps when home is set", () => {
+  test("ensureLaneLauncher skips when ctx has no home and execute runs steps without writing the launcher", () => {
     const dir = makeTempDir();
     const src = join(dir, "src");
     const dst = join(dir, "dst");
     mkdirSync(src);
     writeFileSync(join(src, "a.txt"), "ok");
 
+    expect(ensureLaneLauncher({})).toBeNull();
     expect(execute({ kind: "copy", from: src, to: dst }, {})).toEqual({ ok: true });
 
     const home = makeTempDir();
@@ -760,7 +763,7 @@ describe("installer lane launcher support", () => {
       ok: true,
       manual: true,
     });
-    expect(existsSync(join(home, ".local", "bin", "lane"))).toBe(true);
+    expect(existsSync(join(home, ".local", "bin", "lane"))).toBe(false);
   });
 
   test("formatLauncherReport and ensureLaneLauncher report status, PATH guidance, and write failures without throwing", () => {
@@ -937,5 +940,191 @@ describe("installer lane launcher support", () => {
     const installedLauncher = join(home, ".local", "bin", onWindows ? "lane.cmd" : "lane");
     expect(existsSync(installedLauncher)).toBe(true);
     expect(res.stdout).toContain(`lane launcher: written to ${installedLauncher}`);
+  }, 30000);
+
+  test("open-pstack --only kimi --dry-run lists the lane launcher write and writes nothing", () => {
+    const root = makeTempDir("open-pstack-dry-run-");
+    const home = join(root, "home");
+    mkdirSync(home);
+
+    const res = spawnSync(nodePath(), [openPstackCli, "--only", "kimi", "--dry-run"], {
+      env: fakeEnv(home),
+      encoding: "utf8",
+      input: "",
+    });
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" });
+    const expectedDest = join(home, ".local", "bin", onWindows ? "lane.cmd" : "lane");
+    expect(res.stdout).toContain(`write the lane launcher: ${expectedDest}`);
+    expect(existsSync(expectedDest)).toBe(false);
+    expect(existsSync(join(home, ".local"))).toBe(false);
+  }, 30000);
+
+  test("formatPlan lists lane.cmd on win32 and lane on POSIX", () => {
+    const kimi = HARNESSES.find((h) => h.id === "kimi");
+    const home = join(tmpdir(), "plan-home");
+    expect(typeof cli.formatPlan).toBe("function");
+
+    const winLines = cli.formatPlan([kimi], { home, env: {}, platform: "win32", pluginDir: null }, { dryRun: true });
+    expect(winLines[0]).toBe("\nPlanned steps (dry run, nothing will change):");
+    expect(winLines.at(-1)).toBe(`\nwrite the lane launcher: ${join(launcherBinDir({ home }), "lane.cmd")}`);
+
+    const posixLines = cli.formatPlan(
+      [kimi],
+      { home, env: {}, platform: "linux", pluginDir: "/staged/pstack" },
+      { dryRun: false, source: "/src/pstack" },
+    );
+    expect(posixLines[0]).toBe("\nPlanned steps:");
+    expect(posixLines[1]).toBe("\nstage the bundled plugin: /src/pstack -> /staged/pstack");
+    expect(posixLines.at(-1)).toBe(`\nwrite the lane launcher: ${join(launcherBinDir({ home }), "lane")}`);
+  });
+
+  test("open-pstack --only claude prints the lane launcher report once after all harness steps and before Summary", () => {
+    const root = makeTempDir("open-pstack-claude-order-");
+    const home = join(root, "home");
+    const stubBin = join(root, "stub-bin");
+    mkdirSync(home);
+    mkdirSync(stubBin);
+
+    if (onWindows) {
+      writeFileSync(join(stubBin, "claude.cmd"), "@exit /b 0\r\n", "utf8");
+    } else {
+      writeFileSync(join(stubBin, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+
+    const baseEnv = fakeEnv(home);
+    const env = { ...baseEnv, PATH: [stubBin, baseEnv.PATH].join(delimiter) };
+    const res = spawnSync(nodePath(), [openPstackCli, "--only", "claude"], {
+      env,
+      encoding: "utf8",
+      input: "",
+    });
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" });
+
+    const installedLauncher = join(home, ".local", "bin", onWindows ? "lane.cmd" : "lane");
+    expect(existsSync(installedLauncher)).toBe(true);
+
+    const execIdx = res.stdout.indexOf("== claude ==");
+    expect(execIdx).toBeGreaterThan(-1);
+    const runOut = res.stdout.slice(execIdx);
+
+    const installStepIdx = runOut.indexOf("claude plugin install pstack@pstack-multiharness");
+    const launcherHeaderIdx = runOut.indexOf("== lane launcher ==");
+    const launcherReport = `lane launcher: written to ${installedLauncher}`;
+    const launcherReportIdx = runOut.indexOf(launcherReport);
+    const summaryIdx = runOut.indexOf("\nSummary\n");
+
+    expect(installStepIdx).toBeGreaterThan(-1);
+    expect(launcherHeaderIdx).toBeGreaterThan(installStepIdx);
+    expect(launcherReportIdx).toBeGreaterThan(launcherHeaderIdx);
+    expect(summaryIdx).toBeGreaterThan(launcherReportIdx);
+    expect(runOut.match(/lane launcher:/g)).toHaveLength(1);
+  }, 30000);
+
+  test("open-pstack does not write the lane launcher when every selected harness fails", () => {
+    const root = makeTempDir("open-pstack-all-fail-");
+    const home = join(root, "home");
+    const stubBin = join(root, "stub-bin");
+    mkdirSync(home);
+    mkdirSync(stubBin);
+
+    const failSecond = join(root, "fail-install.mjs");
+    writeFileSync(
+      failSecond,
+      'process.exit(process.argv.slice(2).includes("install") ? 1 : 0);\n',
+      "utf8",
+    );
+    if (onWindows) {
+      writeFileSync(
+        join(stubBin, "claude.cmd"),
+        `@"${nodePath()}" "${failSecond}" %*\r\n@exit /b %ERRORLEVEL%\r\n`,
+        "utf8",
+      );
+    } else {
+      writeFileSync(join(stubBin, "claude"), `#!/bin/sh\nexec "${nodePath()}" "${failSecond}" "$@"\n`, {
+        mode: 0o755,
+      });
+    }
+
+    const baseEnv = fakeEnv(home);
+    const failRes = spawnSync(nodePath(), [openPstackCli, "--only", "claude"], {
+      env: { ...baseEnv, PATH: [stubBin, baseEnv.PATH].join(delimiter) },
+      encoding: "utf8",
+      input: "",
+    });
+    expect(failRes.status).toBe(1);
+    expect(failRes.stdout).toMatch(/claude\s+failed/);
+    const launcherPath = join(home, ".local", "bin", onWindows ? "lane.cmd" : "lane");
+    expect(existsSync(launcherPath)).toBe(false);
+    const failExecIdx = failRes.stdout.indexOf("== claude ==");
+    expect(failExecIdx).toBeGreaterThan(-1);
+    const failRunOut = failRes.stdout.slice(failExecIdx);
+    expect(failRunOut).not.toContain("== lane launcher ==");
+    expect(failRunOut).not.toContain("lane launcher:");
+
+    const missingHome = join(root, "missing-home");
+    const emptyBin = join(root, "empty-bin");
+    mkdirSync(missingHome);
+    mkdirSync(emptyBin);
+    const missingRes = spawnSync(nodePath(), [openPstackCli, "--only", "claude"], {
+      env: fakeEnv(missingHome, { PATH: emptyBin }),
+      encoding: "utf8",
+      input: "",
+    });
+    expect(missingRes.status).toBe(1);
+    expect(missingRes.stdout).toMatch(/claude\s+failed \(claude not found on PATH\)/);
+    const missingLauncher = join(missingHome, ".local", "bin", onWindows ? "lane.cmd" : "lane");
+    expect(existsSync(missingLauncher)).toBe(false);
+    const missingExecIdx = missingRes.stdout.indexOf("== claude ==");
+    expect(missingExecIdx).toBeGreaterThan(-1);
+    const missingRunOut = missingRes.stdout.slice(missingExecIdx);
+    expect(missingRunOut).not.toContain("== lane launcher ==");
+    expect(missingRunOut).not.toContain("lane launcher:");
+  }, 30000);
+
+  test("omits lane launcher plan and section when home is missing or empty", () => {
+    const kimi = HARNESSES.find((h) => h.id === "kimi");
+
+    expect(cli.laneLauncherDest({})).toBeNull();
+    expect(cli.laneLauncherDest({ home: "", platform: "linux" })).toBeNull();
+    expect(cli.laneLauncherDest(null)).toBeNull();
+
+    for (const ctx of [
+      { env: {}, platform: "linux", pluginDir: null },
+      { home: "", env: {}, platform: "linux", pluginDir: null },
+    ]) {
+      const lines = cli.formatPlan([kimi], ctx, { dryRun: true });
+      expect(lines.join("\n")).not.toContain("write the lane launcher:");
+    }
+
+    if (!onWindows) {
+      const root = makeTempDir("open-pstack-empty-home-");
+      const stubBin = join(root, "stub-bin");
+      mkdirSync(stubBin);
+      writeFileSync(join(stubBin, "kimi"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const env = { HOME: "", PATH: [stubBin, "/usr/bin", "/bin"].join(delimiter) };
+      const dry = spawnSync(nodePath(), [openPstackCli, "--only", "kimi", "--dry-run"], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+        input: "",
+      });
+      expect({ status: dry.status, stderr: dry.stderr }).toEqual({ status: 0, stderr: "" });
+      expect(dry.stdout).not.toContain("write the lane launcher:");
+      expect(existsSync(join(root, ".local"))).toBe(false);
+
+      const real = spawnSync(nodePath(), [openPstackCli, "--only", "kimi"], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+        input: "",
+      });
+      expect({ status: real.status, stderr: real.stderr }).toEqual({ status: 0, stderr: "" });
+      expect(real.stdout).toMatch(/kimi\s+manual/);
+      expect(real.stdout).not.toContain("write the lane launcher:");
+      expect(real.stdout).not.toContain("== lane launcher ==");
+      expect(real.stdout).not.toContain("lane launcher:");
+      expect(existsSync(join(root, ".local"))).toBe(false);
+    }
   }, 30000);
 });

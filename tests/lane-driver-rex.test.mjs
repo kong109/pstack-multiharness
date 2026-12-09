@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
 import {
+  buildStatusObservation,
   buildWindowLayout,
   createDriver,
   decodeRef,
@@ -993,7 +994,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     ]);
   });
 
-  test("status preserves changedAt across repeat reads, advances activeAt, truncates to whole seconds, and handles null/unreachable", async () => {
+  test("status derives changedAt and activeAt from a single read reply, matches fresh driver instances, truncates to whole seconds, and handles null/unreachable", async () => {
     let clockMs = Date.parse("2026-06-01T12:00:05.789Z");
     let phase = "working-1";
     const { transport } = createFakeTransport((args) => {
@@ -1048,7 +1049,8 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       return { code: 0, stdout: "{}" };
     });
 
-    const driver = createDriver({ transport, env: {}, now: () => new Date(clockMs) });
+    const makeDriver = () => createDriver({ transport, env: {}, now: () => new Date(clockMs) });
+    const sharedDriver = makeDriver();
     const ref = encodeRef({
       v: 1,
       kind: "window",
@@ -1058,7 +1060,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       blockId: "block:b1",
     });
 
-    const obs1 = await driver.status(ref);
+    const obs1 = await sharedDriver.status(ref);
     expect(obs1).toEqual({
       state: "working",
       changedAt: "2026-06-01T12:00:05.000Z",
@@ -1067,24 +1069,34 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       title: "Agent Pane",
       app: "claude",
     });
+    expect(await makeDriver().status(ref)).toEqual(obs1);
+
+    clockMs = Date.parse("2026-06-01T12:00:09.100Z");
+    const obs1Repeat = await sharedDriver.status(ref);
+    expect(obs1Repeat?.changedAt).toBe("2026-06-01T12:00:05.000Z");
+    expect(obs1Repeat?.activeAt).toBe("2026-06-01T12:00:05.000Z");
+    expect(obs1Repeat?.now).toBe("2026-06-01T12:00:09.000Z");
+    expect(await makeDriver().status(ref)).toEqual(obs1Repeat);
 
     phase = "working-2";
     clockMs = Date.parse("2026-06-01T12:00:15.400Z");
-    const obs2 = await driver.status(ref);
+    const obs2 = await sharedDriver.status(ref);
     expect(obs2?.state).toBe("working");
-    expect(obs2?.changedAt).toBe("2026-06-01T12:00:05.000Z");
+    expect(obs2?.changedAt).toBe("2026-06-01T12:00:12.000Z");
     expect(obs2?.activeAt).toBe("2026-06-01T12:00:12.000Z");
     expect(obs2?.now).toBe("2026-06-01T12:00:15.000Z");
+    expect(await makeDriver().status(ref)).toEqual(obs2);
 
     phase = "done";
     clockMs = Date.parse("2026-06-01T12:00:25.100Z");
-    const obs3 = await driver.status(ref);
+    const obs3 = await sharedDriver.status(ref);
     expect(obs3?.state).toBe("done");
     expect(obs3?.changedAt).toBe("2026-06-01T12:00:20.000Z");
     expect(obs3?.activeAt).toBe("2026-06-01T12:00:20.000Z");
+    expect(await makeDriver().status(ref)).toEqual(obs3);
 
     phase = "unreported";
-    const obs4 = await driver.status(ref);
+    const obs4 = await sharedDriver.status(ref);
     expect(obs4).toEqual({
       state: "unknown",
       changedAt: null,
@@ -1093,16 +1105,21 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       title: "Agent Pane",
       app: "claude",
     });
+    expect(await makeDriver().status(ref)).toEqual(obs4);
 
     phase = "shell";
-    expect(await driver.status(ref)).toBeNull();
+    expect(await sharedDriver.status(ref)).toBeNull();
+    expect(await makeDriver().status(ref)).toBeNull();
     phase = "exited";
-    expect(await driver.status(ref)).toBeNull();
+    expect(await sharedDriver.status(ref)).toBeNull();
+    expect(await makeDriver().status(ref)).toBeNull();
     phase = "gone";
-    expect(await driver.status(ref)).toBeNull();
+    expect(await sharedDriver.status(ref)).toBeNull();
+    expect(await makeDriver().status(ref)).toBeNull();
 
     phase = "unreachable";
-    await expect(driver.status(ref)).rejects.toThrow(LaneError);
+    await expect(sharedDriver.status(ref)).rejects.toThrow(LaneError);
+    await expect(makeDriver().status(ref)).rejects.toThrow(LaneError);
   });
 
   test("watch streams events, emits observations, emits null once on close, and kills stream on abort", async () => {
@@ -2301,6 +2318,252 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         expect(obs.changedAt).toBe(obs.activeAt);
       }
     }
+  });
+
+  test("buildStatusObservation maps one reply to one observation with changedAt <= activeAt <= now on every row", () => {
+    const fg = { foreground: { pid: 42, name: "claude" } };
+    const rows = [
+      {
+        name: "working record",
+        input: {
+          programStatus: { records: [{ state: "working", updated_at: "2026-06-01T12:00:05.900Z", owner: { pid: 42, name: "claude" } }] },
+          process: fg,
+          title: "Agent",
+          hostNowMs: Date.parse("2026-06-01T12:00:08.200Z"),
+        },
+        expected: {
+          state: "working",
+          changedAt: "2026-06-01T12:00:05.000Z",
+          activeAt: "2026-06-01T12:00:05.000Z",
+          now: "2026-06-01T12:00:08.000Z",
+          title: "Agent",
+          app: "claude",
+        },
+      },
+      {
+        name: "host clock behind updated_at floors now at activeAt",
+        input: {
+          programStatus: [{ state: "done", updated_at: "2026-06-01T12:00:20.400Z", owner: { pid: 42, name: "claude" } }],
+          process: fg,
+          title: undefined,
+          hostNowMs: Date.parse("2026-06-01T12:00:19.100Z"),
+        },
+        expected: {
+          state: "done",
+          changedAt: "2026-06-01T12:00:20.000Z",
+          activeAt: "2026-06-01T12:00:20.000Z",
+          now: "2026-06-01T12:00:20.000Z",
+          app: "claude",
+        },
+      },
+      {
+        name: "unrecognized state normalizes to unknown",
+        input: {
+          programStatus: { statuses: [{ state: "bogus", updated_at: "2026-06-01T12:00:10.000Z", owner: { pid: 42, name: "claude" } }] },
+          process: fg,
+          title: "T",
+          hostNowMs: Date.parse("2026-06-01T12:00:11.000Z"),
+        },
+        expected: {
+          state: "unknown",
+          changedAt: "2026-06-01T12:00:10.000Z",
+          activeAt: "2026-06-01T12:00:10.000Z",
+          now: "2026-06-01T12:00:11.000Z",
+          title: "T",
+          app: "claude",
+        },
+      },
+      {
+        name: "no eligible record returns unknown with null timestamps",
+        input: {
+          programStatus: { records: [] },
+          process: fg,
+          title: "T",
+          hostNowMs: Date.parse("2026-06-01T12:00:11.999Z"),
+        },
+        expected: {
+          state: "unknown",
+          changedAt: null,
+          activeAt: null,
+          now: "2026-06-01T12:00:11.000Z",
+          title: "T",
+          app: "claude",
+        },
+      },
+      {
+        name: "shell foreground returns null",
+        input: {
+          programStatus: { records: [{ state: "working", updated_at: "2026-06-01T12:00:10.000Z" }] },
+          process: { foreground: { pid: 10, name: "bash" } },
+          title: "Shell",
+          hostNowMs: Date.parse("2026-06-01T12:00:11.000Z"),
+        },
+        expected: null,
+      },
+      {
+        name: "last_exit returns null",
+        input: {
+          programStatus: { records: [{ state: "done", updated_at: "2026-06-01T12:00:10.000Z" }] },
+          process: { foreground: { pid: 42, name: "claude" }, last_exit: { exit_code: 0 } },
+          title: "Done",
+          hostNowMs: Date.parse("2026-06-01T12:00:11.000Z"),
+        },
+        expected: null,
+      },
+    ];
+
+    for (const row of rows) {
+      const obs = buildStatusObservation(row.input);
+      expect(obs).toEqual(row.expected);
+      if (obs && obs.changedAt !== null && obs.activeAt !== null) {
+        expect(Date.parse(obs.changedAt)).toBeLessThanOrEqual(Date.parse(obs.activeAt));
+        expect(Date.parse(obs.activeAt)).toBeLessThanOrEqual(Date.parse(obs.now));
+      }
+    }
+  });
+
+  test("watch treats events strictly as wake-ups (ignores wrong event states/times) and coalesces bursts to one in-flight and one pending read", async () => {
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    const runWithPayloads = async (eventPayloads) => {
+      let current = { state: "working", updated_at: "2026-06-01T12:00:10.000Z" };
+      const { transport, streams } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] !== "block" || sub[1] !== "call") return { code: 0, stdout: "{}" };
+        const method = sub[6];
+        if (method.endsWith("process")) return { stdout: JSON.stringify({ foreground: { pid: 42, name: "claude" } }) };
+        if (method.endsWith("title")) return { stdout: JSON.stringify({ title: "Claude" }) };
+        if (method.endsWith("program_status")) {
+          return { stdout: JSON.stringify({ records: [{ ...current, owner: { pid: 42, name: "claude" } }] }) };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({
+        transport,
+        env: {},
+        now: () => new Date("2026-06-01T12:00:30.000Z"),
+        timings: { watchAttachSyncMs: 0 },
+      });
+
+      const seen = [];
+      const ac = new AbortController();
+      const watchP = driver.watch(ref, (obs) => seen.push(obs), ac.signal);
+      await new Promise((r) => setTimeout(r, 10));
+
+      current = { state: "done", updated_at: "2026-06-01T12:00:20.000Z" };
+      streams[0].emitLine(
+        JSON.stringify({
+          type: "session_event",
+          payload: {
+            session_id: "session:s1",
+            event: {
+              type: "block_event",
+              payload: { block_id: "block:b1", name: "program_status_changed", payload: eventPayloads[0] },
+            },
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      current = { state: "blocked", updated_at: "2026-06-01T12:00:25.000Z" };
+      streams[0].emitLine(
+        JSON.stringify({
+          type: "session_event",
+          payload: {
+            session_id: "session:s1",
+            event: {
+              type: "block_event",
+              payload: { block_id: "block:b1", name: "program_status_changed", payload: eventPayloads[1] },
+            },
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      ac.abort();
+      await watchP;
+      return seen;
+    };
+
+    const withCorrectEvents = await runWithPayloads([
+      { record: { state: "done", updated_at: "2026-06-01T12:00:20.000Z" } },
+      { record: { state: "blocked", updated_at: "2026-06-01T12:00:25.000Z" } },
+    ]);
+    const withWrongEvents = await runWithPayloads([
+      { record: { state: "error", updated_at: "1999-01-01T00:00:00.000Z" } },
+      { record: { state: "idle", updated_at: "2099-01-01T00:00:00.000Z" } },
+    ]);
+
+    expect(withWrongEvents).toEqual(withCorrectEvents);
+    expect(withWrongEvents.map((o) => [o.state, o.changedAt, o.activeAt])).toEqual([
+      ["working", "2026-06-01T12:00:10.000Z", "2026-06-01T12:00:10.000Z"],
+      ["done", "2026-06-01T12:00:20.000Z", "2026-06-01T12:00:20.000Z"],
+      ["blocked", "2026-06-01T12:00:25.000Z", "2026-06-01T12:00:25.000Z"],
+    ]);
+
+    let statusReads = 0;
+    let releaseFirst = null;
+    const { transport: burstTransport, streams: burstStreams } = createFakeTransport(async (args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] !== "block" || sub[1] !== "call") return { code: 0, stdout: "{}" };
+      const method = sub[6];
+      if (method.endsWith("process")) return { stdout: JSON.stringify({ foreground: { pid: 42, name: "claude" } }) };
+      if (method.endsWith("title")) return { stdout: JSON.stringify({ title: "Claude" }) };
+      if (method.endsWith("program_status")) {
+        statusReads += 1;
+        if (statusReads === 1) {
+          await new Promise((r) => {
+            releaseFirst = r;
+          });
+        }
+        return {
+          stdout: JSON.stringify({
+            records: [{ state: "working", updated_at: "2026-06-01T12:00:10.000Z", owner: { pid: 42, name: "claude" } }],
+          }),
+        };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const burstDriver = createDriver({
+      transport: burstTransport,
+      env: {},
+      now: () => new Date("2026-06-01T12:00:15.000Z"),
+      timings: { watchAttachSyncMs: 0 },
+    });
+    const acBurst = new AbortController();
+    const burstWatch = burstDriver.watch(ref, () => {}, acBurst.signal);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(releaseFirst).not.toBeNull();
+
+    for (let i = 0; i < 5; i += 1) {
+      burstStreams[0].emitLine(
+        JSON.stringify({
+          type: "session_event",
+          payload: {
+            session_id: "session:s1",
+            event: {
+              type: "block_event",
+              payload: { block_id: "block:b1", name: "program_status_changed", payload: {} },
+            },
+          },
+        }),
+      );
+    }
+
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 20));
+    acBurst.abort();
+    await burstWatch;
+    expect(statusReads).toBe(2);
   });
 });
 

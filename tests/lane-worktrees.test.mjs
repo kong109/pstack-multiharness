@@ -753,6 +753,8 @@ describe("lane worktrees", () => {
         if (!raced && argv[0] === "git" && argv.includes("worktree") && argv.includes("remove")) {
           raced = true;
           await rm(wtRace, { recursive: true, force: true });
+          git(repoDir, ["worktree", "prune"]);
+          git(repoDir, ["branch", "-d", "feat/race"]);
           return { code: 128, stdout: "", stderr: "fatal: worktree already removed" };
         }
         return undefined;
@@ -883,5 +885,264 @@ describe("lane worktrees", () => {
     expect(res.code).toBe(0);
     expect(res.stderr).toBe("");
     expect(existsSync(wtReady)).toBe(false);
+  });
+
+  test("linked worktree on default branch is never pruned even when main checkout is on another branch", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+    await initRepo(repoDir);
+
+    git(repoDir, ["checkout", "-q", "-b", "other-branch"]);
+    const wtMain = join(tmp, "wt-main-branch");
+    git(repoDir, ["worktree", "add", "-q", wtMain, "main"]);
+
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir });
+    const res = await harness.run(["worktrees", "--prune"]);
+
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(existsSync(wtMain)).toBe(true);
+    const branches = await branchList(harness.context.local, repoDir);
+    expect(branches).toContain("main");
+  });
+
+  test("remote clonePath belonging to a different project with the same basename is skipped", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir, { remoteUrl: "https://github.com/demo/app.git" });
+    await initRepo(remoteRepo, { remoteUrl: "https://github.com/other/app.git" });
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtOther = join(tmp, "wt-other-project");
+    await addWorktreeWithCommit(remoteRepo, wtOther, "feat/other");
+    mergeBranchIntoMain(remoteRepo, "feat/other");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+    const foreignProjectLane = makeLane({
+      handle: "other-lane",
+      project: "other/app",
+      host: "remote-a",
+      worktree: wtOther,
+      branch: "feat/other",
+    });
+    await writeLane(harness.context.local, foreignProjectLane);
+
+    const report = await harness.run(["worktrees"]);
+    expect(report.code).toBe(0);
+    expect(report.stdout).not.toContain("remote-a");
+    expect(report.stdout).not.toContain("feat/other");
+    expect(await listPointers(harness.context)).toHaveLength(0);
+
+    const prune = await harness.run(["worktrees", "--prune"]);
+    expect(prune.code).toBe(0);
+    expect(existsSync(wtOther)).toBe(true);
+  });
+
+  test("branch delete failure after worktree removal reports error on stderr and exits 1", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+    await initRepo(repoDir);
+
+    const wtFailBranch = join(tmp, "wt-branch-fail");
+    await addWorktreeWithCommit(repoDir, wtFailBranch, "feat/branch-fail");
+    mergeBranchIntoMain(repoDir, "feat/branch-fail");
+
+    const harness = await makeHarness({
+      cwd: repoDir,
+      configDir,
+      stateDir,
+      async onExec(argv) {
+        if (argv[0] === "git" && argv.includes("branch") && argv.includes("-d")) {
+          return { code: 1, stdout: "", stderr: "error: the branch 'feat/branch-fail' is not fully merged" };
+        }
+        return undefined;
+      },
+    });
+
+    const res = await harness.run(["worktrees", "--prune"]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("Error removing");
+    expect(res.stdout).not.toContain("already removed");
+    const branches = await branchList(harness.context.local, repoDir);
+    expect(branches).toContain("feat/branch-fail");
+  });
+
+  test("--keep and --no-keep work for remote worktree paths including untracked remote worktrees", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtRemoteUntracked = join(tmp, "wt-remote-untracked");
+    await addWorktreeWithCommit(remoteRepo, wtRemoteUntracked, "feat/remote-untracked");
+    mergeBranchIntoMain(remoteRepo, "feat/remote-untracked");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const keepRes = await harness.run(["worktrees", "--keep", wtRemoteUntracked]);
+    expect(keepRes.code).toBe(0);
+    expect(keepRes.stdout).toContain("remote-a");
+    const wtDir = await gitDir(harness.context.local, wtRemoteUntracked);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(true);
+
+    const pruneKept = await harness.run(["worktrees", "--prune"]);
+    expect(pruneKept.code).toBe(0);
+    expect(existsSync(wtRemoteUntracked)).toBe(true);
+
+    const unkeepRes = await harness.run(["worktrees", "--no-keep", wtRemoteUntracked]);
+    expect(unkeepRes.code).toBe(0);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
+
+    const pruneUnkept = await harness.run(["worktrees", "--prune"]);
+    expect(pruneUnkept.code).toBe(0);
+    expect(existsSync(wtRemoteUntracked)).toBe(false);
+  });
+
+  test("forgotten lane with unavailable mux and one corrupt worktree do not abort the host scan", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+    await initRepo(repoDir);
+
+    const wtForgotten = join(tmp, "wt-forgotten-mux");
+    await addWorktreeWithCommit(repoDir, wtForgotten, "feat/forgotten-mux");
+    mergeBranchIntoMain(repoDir, "feat/forgotten-mux");
+
+    const wtCorrupt = join(tmp, "wt-corrupt");
+    await addWorktreeWithCommit(repoDir, wtCorrupt, "feat/corrupt");
+    mergeBranchIntoMain(repoDir, "feat/corrupt");
+
+    const wtGood = join(tmp, "wt-good");
+    await addWorktreeWithCommit(repoDir, wtGood, "feat/good");
+    mergeBranchIntoMain(repoDir, "feat/good");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({
+      cwd: repoDir,
+      configDir,
+      stateDir,
+      driver,
+      async onExec(argv) {
+        if (argv[0] === "git" && argv.includes(wtCorrupt) && argv.includes("status")) {
+          return { code: 128, stdout: "", stderr: "fatal: index file corrupt" };
+        }
+        return undefined;
+      },
+    });
+
+    const origDriverFor = harness.context.driverFor;
+    harness.context.driverFor = async (mux) => {
+      if (mux === "herdr") {
+        throw new LaneError("error", "herdr server unavailable");
+      }
+      return origDriverFor(mux);
+    };
+
+    const forgottenLane = makeLane({
+      handle: "forgotten-herdr",
+      mux: "herdr",
+      session: "herdr-session-1",
+      headless: false,
+      worktree: wtForgotten,
+      branch: "feat/forgotten-mux",
+    });
+    await writeLane(harness.context.local, forgottenLane);
+    await writePointer(harness.context, forgottenLane);
+    await forgetPointer(harness.context, forgottenLane);
+
+    const res = await harness.run(["worktrees", "--prune"]);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(existsSync(wtForgotten)).toBe(true);
+    expect(existsSync(wtCorrupt)).toBe(true);
+    expect(existsSync(wtGood)).toBe(false);
+  });
+
+  test("unborn local repository lists worktree without unreachable-host warning and prunes nothing", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "unborn");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+    await mkdir(repoDir, { recursive: true });
+    git(repoDir, ["init", "-q", "-b", "main"]);
+
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, ghShouldFail: true });
+
+    const report = await harness.run(["worktrees"]);
+    expect(report.code).toBe(0);
+    expect(report.stderr).toBe("");
+    expect(report.stdout).toContain("local");
+    expect(report.stdout).toContain("unmerged");
+
+    const prune = await harness.run(["worktrees", "--prune"]);
+    expect(prune.code).toBe(0);
+    expect(prune.stderr).toBe("");
+    expect(existsSync(repoDir)).toBe(true);
+  });
+
+  test("reconciling a moved remote lane writes pointer with actual wt.path", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtMoved = join(tmp, "wt-moved-actual");
+    await addWorktreeWithCommit(remoteRepo, wtMoved, "feat/moved");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+    const staleLane = makeLane({
+      handle: "moved-lane",
+      host: "remote-a",
+      worktree: join(tmp, "wt-old-stale-path"),
+      branch: "feat/moved",
+    });
+    const dir = await gitDir(harness.context.local, wtMoved);
+    await writeFile(join(dir, "lane.json"), `${JSON.stringify(staleLane, null, 2)}\n`, "utf8");
+
+    const report = await harness.run(["worktrees"]);
+    expect(report.code).toBe(0);
+    const pointers = await listPointers(harness.context);
+    const ptr = pointers.find((p) => p.handle === "moved-lane" && p.host === "remote-a");
+    expect(ptr?.worktree).toBe(wtMoved);
   });
 });

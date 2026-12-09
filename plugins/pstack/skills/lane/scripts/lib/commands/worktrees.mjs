@@ -12,6 +12,7 @@ import {
   inspectPath,
   isClean,
   isMerged,
+  localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
   probeGitDir,
@@ -48,10 +49,13 @@ import { removeLane } from "../teardown.mjs";
  * @typedef {object} WorktreeFact
  * @property {string} host
  * @property {Io} io
+ * @property {string} repo
  * @property {string} worktree
  * @property {string | null} branch
  * @property {string | null} head
  * @property {boolean} isMain
+ * @property {boolean} isDefaultBranch
+ * @property {boolean} corrupt
  * @property {Lane | null} lane
  * @property {WorktreeOwnership} ownership
  * @property {MergeState} mergeState
@@ -79,6 +83,15 @@ const UNLINK_IF_EXISTS_SCRIPT =
  */
 function errMessage(err) {
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isLocalGitFailure(err) {
+  if (!(err instanceof LaneError)) return false;
+  return /^(?:git |Target ref |Could not )/.test(err.message);
 }
 
 /**
@@ -173,12 +186,15 @@ async function removeKeepMark(io, keepPath) {
 /**
  * @param {Context} context
  * @param {string} rawTarget
+ * @param {string | undefined} explicitMux
  * @returns {Promise<{ lane: Lane | null, worktree: string, branch: string | null, host: string, io: Io }>}
  */
-async function resolveKeepTarget(context, rawTarget) {
+async function resolveKeepTarget(context, rawTarget, explicitMux) {
   const probedLocal = await probeGitDir(context.local, context.cwd);
+  /** @type {string | null} */
+  let mainRoot = null;
   if (probedLocal !== null) {
-    const mainRoot = await mainWorktreeRoot(context.local, context.cwd);
+    mainRoot = await mainWorktreeRoot(context.local, context.cwd);
     const worktrees = await worktreeList(context.local, mainRoot);
     const resolvedInput = normalizeGitPath(resolve(context.cwd, rawTarget));
     const canonInput = canonOrSelf(resolvedInput);
@@ -211,24 +227,81 @@ async function resolveKeepTarget(context, rawTarget) {
     }
   }
 
-  const target = await findTarget(context, rawTarget);
-  if (target.host === "local") {
-    return { ...target, io: context.local };
+  /** @type {LaneError | null} */
+  let notFoundErr = null;
+  try {
+    const target = await findTarget(context, rawTarget);
+    if (target.host === "local") {
+      return { ...target, io: context.local };
+    }
+    if (!target.lane) {
+      throw new LaneError(
+        "error",
+        `Cannot resolve multiplexer for remote worktree '${target.worktree}'`,
+      );
+    }
+    const io = await context.ioFor(target.host, target.lane.mux);
+    return { ...target, io };
+  } catch (err) {
+    if (err instanceof LaneError && err.kind === "notFound") {
+      notFoundErr = err;
+    } else {
+      throw err;
+    }
   }
-  if (!target.lane) {
-    throw new LaneError(
-      "error",
-      `Cannot resolve multiplexer for remote worktree '${target.worktree}'`,
-    );
+
+  if (mainRoot !== null) {
+    const project = await projectOf(context.local, mainRoot);
+    const config = await context.config();
+    const normInput = normalizeGitPath(rawTarget);
+    const remoteHosts = Object.keys(config.hosts ?? {})
+      .filter((host) => host !== "local")
+      .sort();
+
+    for (const host of remoteHosts) {
+      try {
+        const driver = await selectDriver(context, { host, mux: explicitMux });
+        const io = await context.ioFor(host, driver.id);
+        const repo = clonePath(config.hosts[host], project);
+        const probed = await probeGitDir(io, repo);
+        if (probed === null) continue;
+        if ((await projectOf(io, repo)) !== project) continue;
+
+        const worktrees = await worktreeList(io, repo);
+        for (const wt of worktrees) {
+          if (wt.bare) continue;
+          if (normalizeGitPath(wt.path) === normInput) {
+            const lane = await readLane(io, wt.path);
+            if (lane && lane.host !== host) {
+              throw new LaneError(
+                "error",
+                `Worktree '${wt.path}' is managed elsewhere (host '${lane.host}')`,
+              );
+            }
+            return {
+              lane,
+              worktree: wt.path,
+              branch: wt.branch,
+              host,
+              io,
+            };
+          }
+        }
+      } catch (err) {
+        if (err instanceof LaneError && err.message.includes("is managed elsewhere")) {
+          throw err;
+        }
+      }
+    }
   }
-  const io = await context.ioFor(target.host, target.lane.mux);
-  return { ...target, io };
+
+  throw notFoundErr;
 }
 
 /**
  * Pure classification of a worktree against the clean-up pass rules.
  *
- * @param {Pick<WorktreeFact, "isMain" | "ownership" | "lane" | "mergeState" | "clean" | "agentRunning" | "ageSecs" | "kept">} entry
+ * @param {Pick<WorktreeFact, "isMain" | "isDefaultBranch" | "corrupt" | "ownership" | "lane" | "mergeState" | "clean" | "agentRunning" | "ageSecs" | "kept">} entry
  * @param {{ minAgeSecs: number, lanesOnly: boolean }} opts
  * @returns {WorktreeClassification}
  */
@@ -237,6 +310,8 @@ export function classifyWorktree(entry, { minAgeSecs, lanesOnly }) {
   const reasons = [];
 
   if (entry.isMain) reasons.push("main worktree");
+  if (entry.isDefaultBranch) reasons.push("default branch");
+  if (entry.corrupt) reasons.push("corrupt worktree");
   if (entry.ownership === "foreign") reasons.push("managed elsewhere");
   if (entry.ownership === "forgotten") reasons.push("forgotten");
   if (lanesOnly && entry.lane === null) reasons.push("no lane record");
@@ -280,7 +355,19 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     });
   }
 
-  const defaultBranchName = config.main_branch?.trim() || (await defaultBranch(io, repo));
+  /** @type {string | null} */
+  let defaultBranchName = config.main_branch?.trim() || null;
+  if (!defaultBranchName) {
+    try {
+      defaultBranchName = await defaultBranch(io, repo);
+    } catch (err) {
+      if (err instanceof LaneError && err.message.includes("no commits yet")) {
+        defaultBranchName = null;
+      } else {
+        throw err;
+      }
+    }
+  }
 
   /** @type {WorktreeFact[]} */
   const entries = [];
@@ -305,19 +392,33 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
       } else {
         ownership = "lane";
         if (!existing) {
-          missingPointers.push(lane);
+          missingPointers.push({ ...lane, worktree: wt.path });
         }
       }
     } else {
       ownership = "untracked";
     }
 
+    const isDefaultBranch = Boolean(defaultBranchName && wt.branch === defaultBranchName);
+    let corrupt = false;
+
     /** @type {MergeState} */
     let mergeState = "unmerged";
-    if (wt.branch) {
-      if (await isMerged(io, repo, { branch: wt.branch, into: defaultBranchName })) {
+    if (wt.branch && defaultBranchName !== null) {
+      let mergedInGit = false;
+      try {
+        mergedInGit = await isMerged(io, repo, { branch: wt.branch, into: defaultBranchName });
+      } catch (err) {
+        if (isLocalGitFailure(err)) {
+          corrupt = true;
+        } else {
+          throw err;
+        }
+      }
+      if (mergedInGit) {
         mergeState = "merged";
       } else if (
+        !corrupt &&
         Boolean(wt.head) &&
         prs.some(
           (pr) => pr.state === "merged" && pr.branch === wt.branch && pr.head === wt.head,
@@ -333,17 +434,27 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     let ageSecs = null;
     let kept = false;
     if (wtGitDir !== null) {
-      const status = await isClean(io, wt.path);
-      clean =
-        status.staged.length === 0 &&
-        status.unstaged.length === 0 &&
-        status.untracked.length === 0;
-      ageSecs = await readCommitAgeSecs(io, wt.path, context.now());
+      try {
+        const status = await isClean(io, wt.path);
+        clean =
+          status.staged.length === 0 &&
+          status.unstaged.length === 0 &&
+          status.untracked.length === 0;
+        ageSecs = await readCommitAgeSecs(io, wt.path, context.now());
+      } catch (err) {
+        if (isLocalGitFailure(err)) {
+          corrupt = true;
+          clean = false;
+          ageSecs = null;
+        } else {
+          throw err;
+        }
+      }
       kept = (await io.read(joinNormalized(wtGitDir, KEEP_FILE))) !== null;
     }
 
     let agentRunning = false;
-    if (lane !== null && !foreign && lane.session !== null) {
+    if (lane !== null && !foreign && ownership !== "forgotten" && lane.session !== null) {
       const laneDriver = await context.driverFor(lane.mux);
       const obs = await laneDriver.status(lane.session);
       agentRunning = obs !== null;
@@ -352,10 +463,13 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     entries.push({
       host,
       io,
+      repo,
       worktree: wt.path,
       branch: wt.branch,
       head: wt.head,
       isMain: wt.isMain,
+      isDefaultBranch,
+      corrupt,
       lane,
       ownership,
       mergeState,
@@ -366,17 +480,23 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     });
   }
 
-  for (const lane of missingPointers) {
-    const key = pointerKey(lane);
-    if (!pointerMap.has(key)) {
-      await writePointer(context, lane);
-      pointerMap.set(key, {
-        handle: lane.handle,
-        project: lane.project,
-        host: lane.host,
-        mux: lane.mux,
-        worktree: normalizeGitPath(lane.worktree),
-      });
+  if (missingPointers.length > 0) {
+    const freshPointers = await listPointers(context);
+    for (const p of freshPointers) {
+      pointerMap.set(pointerKey(p), p);
+    }
+    for (const lane of missingPointers) {
+      const key = pointerKey(lane);
+      if (!pointerMap.has(key)) {
+        await writePointer(context, lane);
+        pointerMap.set(key, {
+          handle: lane.handle,
+          project: lane.project,
+          host: lane.host,
+          mux: lane.mux,
+          worktree: normalizeGitPath(lane.worktree),
+        });
+      }
     }
   }
 
@@ -446,15 +566,20 @@ function formatReport(entries, lanesOnly) {
 
 /**
  * @param {Io} io
+ * @param {string} repo
  * @param {string} worktree
+ * @param {string | null} branch
  * @returns {Promise<boolean>}
  */
-async function isWorktreeGone(io, worktree) {
+async function isRemovalAlreadyComplete(io, repo, worktree, branch) {
   try {
     const state = await inspectPath(io, worktree);
-    if (state === "missing") return true;
-    const dir = await probeGitDir(io, worktree);
-    return dir === null;
+    const treeGone = state === "missing" || (await probeGitDir(io, worktree)) === null;
+    if (!treeGone) return false;
+    if (branch !== null && (await localBranchExists(io, repo, branch))) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -514,7 +639,7 @@ export const command = {
       if (keepTarget.trim().length === 0) {
         throw new UsageError('flag "--keep" requires a non-empty target');
       }
-      const target = await resolveKeepTarget(context, keepTarget);
+      const target = await resolveKeepTarget(context, keepTarget, explicitMux);
       const dir = await gitDir(target.io, target.worktree);
       await writeKeepMark(target.io, joinNormalized(dir, KEEP_FILE));
       const label = target.lane ? target.lane.handle : target.worktree;
@@ -526,7 +651,7 @@ export const command = {
       if (noKeepTarget.trim().length === 0) {
         throw new UsageError('flag "--no-keep" requires a non-empty target');
       }
-      const target = await resolveKeepTarget(context, noKeepTarget);
+      const target = await resolveKeepTarget(context, noKeepTarget, explicitMux);
       const dir = await gitDir(target.io, target.worktree);
       await removeKeepMark(target.io, joinNormalized(dir, KEEP_FILE));
       const label = target.lane ? target.lane.handle : target.worktree;
@@ -585,6 +710,9 @@ export const command = {
         if (probed === null) {
           continue;
         }
+        if ((await projectOf(io, repo)) !== project) {
+          continue;
+        }
         const hostEntries = await inspectHost(context, {
           host,
           io,
@@ -640,7 +768,7 @@ export const command = {
           `Removed ${label} (${entry.host}) branch=${branchLabel} commit=${commitLabel}\n`,
         );
       } catch (err) {
-        if (await isWorktreeGone(entry.io, entry.worktree)) {
+        if (await isRemovalAlreadyComplete(entry.io, entry.repo, entry.worktree, entry.branch)) {
           if (entry.lane) {
             await removePointer(context, entry.lane).catch(() => {});
           }

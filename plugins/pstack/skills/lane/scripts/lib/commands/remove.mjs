@@ -1288,9 +1288,6 @@ async function loadCallerConfig(context, force) {
 }
 
 /**
- * Compute one TargetContext per target so every later step reads only its values
- * (never the caller's cwd or repository directly).
- *
  * @param {Context} context
  * @param {Config} callerConfig
  * @param {LocalRepoInfo} localRepo

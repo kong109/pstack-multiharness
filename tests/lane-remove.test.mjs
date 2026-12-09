@@ -1703,12 +1703,6 @@ test("--force batch with invalid cross-repo .lane.yaml removes both valid siblin
   });
 }, 15_000);
 
-/**
- * Target-context matrix covering caller location (main worktree, lane worktree,
- * monorepo subdirectory with its own .lane.yaml, another repository) x target state
- * (same repo, another repo, detached HEAD, already gone, invalid .lane.yaml,
- * cross-project remote ignore) with and without --force.
- */
 const TARGET_CONTEXT_ROWS = [
   {
     name: "main-wt -> same-repo branch-local pre_remove runs caller hook, not target branch hook (no --force)",

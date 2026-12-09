@@ -82,6 +82,9 @@ try {
   if (lst && !(lst.isSymbolicLink() ? fs.statSync(target) : lst).isFile()) {
     throw new Error("trust store path is a directory or special file");
   }
+  if (lst && process.argv[2] === "check-utf8" && !require("node:buffer").isUtf8(fs.readFileSync(target))) {
+    throw new Error("invalid UTF-8");
+  }
   const scratch = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "lane-trust-"));
   console.log(JSON.stringify({ target, stage: path.join(scratch, "upload") }));
 } catch (err) {
@@ -108,12 +111,12 @@ use Errno qw(ENOENT);
 my ($store, $target, $expected, $size, $tmp) = @ARGV;
 binmode(STDIN);
 my $content = do { local $/; <STDIN> };
-length($content) == $size or die "incomplete trust store upload";
+length($content) == $size or die "incomplete trust store upload\n";
 my $dir = dirname($target);
-sysopen(my $lock, $dir, O_RDONLY) or die "$dir: $!";
-$SIG{ALRM} = sub { die "$dir is locked by another writer" };
+sysopen(my $lock, $dir, O_RDONLY) or die "$dir: $!\n";
+$SIG{ALRM} = sub { die "$dir is locked by another writer\n" };
 alarm 10;
-flock($lock, LOCK_EX) or die "flock $dir: $!";
+flock($lock, LOCK_EX) or die "flock $dir: $!\n";
 alarm 0;
 my $resolved = -l $store ? realpath($store) : $store;
 if (!defined($resolved) || $resolved ne $target) { print "retry"; exit }
@@ -123,18 +126,18 @@ if (sysopen(my $in, $target, O_RDONLY)) {
   binmode($in);
   $actual = Digest::SHA->new(256)->addfile($in)->hexdigest;
   $mode = (stat($in))[2] & 0777;
-  close($in) or die "$target: $!";
-} elsif ($! != ENOENT) { die "$target: $!" }
+  close($in) or die "$target: $!\n";
+} elsif ($! != ENOENT) { die "$target: $!\n" }
 if ($actual ne $expected) { print "retry"; exit }
-$SIG{INT} = $SIG{TERM} = 'IGNORE';
-unlink($tmp) or $! == ENOENT or die "$tmp: $!";
-sysopen(my $out, $tmp, O_WRONLY | O_CREAT | O_EXCL, 0600) or die "$tmp: $!";
+$SIG{HUP} = $SIG{QUIT} = $SIG{INT} = $SIG{TERM} = 'IGNORE';
+unlink($tmp) or $! == ENOENT or die "$tmp: $!\n";
+sysopen(my $out, $tmp, O_WRONLY | O_CREAT | O_EXCL, 0600) or die "$tmp: $!\n";
 eval {
   binmode($out);
-  print {$out} $content or die "$tmp: $!";
-  chmod($mode, $tmp) or die "$tmp: $!";
-  close($out) or die "$tmp: $!";
-  rename($tmp, $target) or die "$target: $!";
+  print {$out} $content or die "$tmp: $!\n";
+  chmod($mode, $tmp) or die "$tmp: $!\n";
+  close($out) or die "$tmp: $!\n";
+  rename($tmp, $target) or die "$target: $!\n";
 };
 if ($@) { unlink($tmp); die $@ }
 print "published";
@@ -142,6 +145,7 @@ print "published";
 
 const WINDOWS_PUBLISH = String.raw`
 $ErrorActionPreference = 'Stop'
+trap { [Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 1 }
 $data = $env:LANE_TRUST_PUBLISH | ConvertFrom-Json
 $store, $target, $expected, $tmp = $data.store, $data.target, $data.expected, $data.tmp
 $content = [IO.MemoryStream]::new()
@@ -152,7 +156,7 @@ $gate = [IO.Path]::Combine($dir, '.lane-trust.guard')
 $timer = [Diagnostics.Stopwatch]::StartNew()
 while ($true) {
   try {
-    $lock = [IO.FileStream]::new($gate, 'CreateNew', 'ReadWrite', 'None', 4096, [IO.FileOptions]::DeleteOnClose)
+    $lock = [IO.FileStream]::new($gate, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
     break
   } catch {
     $code = $_.Exception.GetBaseException().HResult -band 65535
@@ -205,7 +209,7 @@ try {
     const data = { store, target, expected, tmp, size: input.length, runtime: process.execPath };
     env = { ...process.env, LANE_TRUST_PUBLISH: JSON.stringify(data) };
     cmd = "powershell.exe";
-    args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(${JSON.stringify(WINDOWS_PUBLISH)}, "utf16le").toString("base64")];
+    args = ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", Buffer.from(${JSON.stringify(WINDOWS_PUBLISH)}, "utf16le").toString("base64")];
   } else {
     cmd = fs.existsSync("/usr/bin/perl") ? "/usr/bin/perl" : "perl";
     args = ["-e", ${JSON.stringify(POSIX_PUBLISH)}, "--", store, target, expected, String(input.length), tmp];
@@ -219,8 +223,8 @@ try {
 }
 `;
 
-/** @type {WeakSet<Io>} */
-const executableHosts = new WeakSet();
+/** @type {WeakMap<Io, string>} */
+const hostRuntimes = new WeakMap();
 
 /**
  * Run a small Node/JS helper script via `io.exec`, falling back to `process.execPath`
@@ -233,33 +237,21 @@ const executableHosts = new WeakSet();
  */
 async function execJs(io, script, args = []) {
   const tail = args.length > 0 ? ["-e", script, "--", ...args] : ["-e", script];
-  const run = async (binary) => {
-    const res = await io.exec([binary, ...tail], {});
-    if (res.code === 0) executableHosts.add(io);
-    return res;
-  };
+  const cached = hostRuntimes.get(io);
+  if (cached) return io.exec([cached, ...tail], {});
+  let binary = "node";
+  let res;
   try {
-    const res = await run("node");
-    if (res.code === 0) return res;
-    if (process.execPath && process.execPath !== "node") {
-      try {
-        const fallback = await run(process.execPath);
-        if (fallback.code === 0) return fallback;
-      } catch {
-        // Ignore fallback failure and return the primary result.
-      }
-    }
-    return res;
+    res = await io.exec([binary, ...tail], {});
   } catch (err) {
-    if (process.execPath && process.execPath !== "node") {
-      try {
-        return await run(process.execPath);
-      } catch {
-        // Rethrow primary error below.
-      }
-    }
-    throw err;
+    if (err.code !== "ENOENT" && !/ENOENT|executable not found/i.test(err.message)) throw err;
   }
+  if (!res || res.code === 127) {
+    binary = process.execPath;
+    res = await io.exec([binary, ...tail], {});
+  }
+  if (res.code === 0) hostRuntimes.set(io, binary);
+  return res;
 }
 
 /**
@@ -430,12 +422,13 @@ async function publishEdit(io, store, edit) {
     const existing = await io.read(store);
     const result = edit(existing);
     if (!result?.changed) return;
-    const inspection = await execJs(io, INSPECT_PATH_SCRIPT, [store]).catch(() => null);
+    const inspectArgs = existing?.includes("\uFFFD") ? [store, "check-utf8"] : [store];
+    const inspection = await execJs(io, INSPECT_PATH_SCRIPT, inspectArgs).catch(() => null);
     if (!inspection || inspection.code !== 0) {
-      if (!executableHosts.has(io)) {
+      if (!hostRuntimes.has(io)) {
         await execJs(io, 'process.stdout.write("ready")').catch(() => {});
       }
-      if (executableHosts.has(io)) throw new Error(`cannot inspect "${store}"`);
+      if (hostRuntimes.has(io)) throw new Error(`cannot inspect "${store}"`);
       await upload(io, store, result.content);
       return;
     }
@@ -455,7 +448,7 @@ async function publishEdit(io, store, edit) {
         store, target, stage, expected, key.toString("hex"), iv.toString("hex"),
         cipher.getAuthTag().toString("hex"),
       ]);
-      if (published.code !== 0) throw new Error("publisher interrupted");
+      if (published.code !== 0) throw new Error(published.stderr.trim() || "publisher interrupted");
       const reply = JSON.parse(published.stdout);
       if (reply.status === "published") return;
       if (reply.status !== "retry") throw new Error(reply.error || "invalid publisher response");

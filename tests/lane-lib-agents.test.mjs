@@ -1617,6 +1617,100 @@ describe("preapprove and forgetTrust", () => {
     }
   }, 20000);
 
+  test("invalid UTF-8 skips approval and teardown without retrying or rewriting the store", async () => {
+    const home = await makeTempDir();
+    const tracked = createTrackedLocalIo(home);
+    const files = [
+      [join(home, ".codex"), "config.toml", "# caf", "\n"],
+      [join(home, ".gemini", "antigravity-cli"), "settings.json",
+        '{"trustedWorkspaces":["/work"],"label":"caf', '"}'],
+    ];
+    for (const [dir, file, start, end] of files) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, file), Buffer.concat([Buffer.from(start), Buffer.from([0xe9]), Buffer.from(end)]));
+    }
+    const paths = files.map(([dir, file]) => join(dir, file));
+    const original = await Promise.all(paths.map(file => readFile(file)));
+    const options = { kind: "codex", repo: "/repo", worktree: "/work", env: tracked.env };
+    const io = {
+      ...tracked.io,
+      async put(source, target) {
+        if (tracked.getPutCount() > 1) throw new Error("repeated upload");
+        await tracked.io.put(source, target);
+      },
+    };
+    const warnings = await preapprove(io, options);
+    await forgetTrust(io, options);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("invalid UTF-8");
+    expect(tracked.getPutCount()).toBe(0);
+    expect(await Promise.all(paths.map(file => readFile(file)))).toEqual(original);
+    await writeFile(paths[0], "# genuine replacement character: \uFFFD\n");
+    expect(await preapprove(io, options)).toEqual([]);
+    expect(await readFile(paths[0], "utf8")).toContain("\uFFFD");
+  });
+
+  test("Windows publisher selects typed guard enums and plain PowerShell errors", async () => {
+    const home = await makeTempDir();
+    const { io, env } = createTrackedLocalIo(home);
+    const captured = join(home, "powershell-args.json");
+    const transport = {
+      ...io,
+      exec(argv, opts) {
+        if (!argv[2].includes("createDecipheriv")) return io.exec(argv, opts);
+        const capture = `
+          Object.defineProperty(process, "platform", {value:"win32"});
+          require("node:child_process").spawnSync = (cmd, args) => {
+            require("node:fs").writeFileSync(${JSON.stringify(captured)}, JSON.stringify(args));
+            return { status: 1, stderr: "access denied" };
+          };
+        `;
+        return io.exec([argv[0], argv[1], capture + argv[2], ...argv.slice(3)], opts);
+      },
+    };
+    const warnings = await preapprove(transport, { kind: "claude", repo: "/repo", env });
+    expect(warnings[0]).toEndWith("access denied");
+    const args = JSON.parse(await readFile(captured, "utf8"));
+    expect(args[args.indexOf("-OutputFormat") + 1]).toBe("Text");
+    const script = Buffer.from(args[args.indexOf("-EncodedCommand") + 1], "base64").toString("utf16le");
+    expect(script).toContain("[IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None");
+  });
+
+  test.skipIf(process.platform === "win32")("SIGHUP during rename leaves only the published store", async () => {
+    const home = await makeTempDir();
+    const modules = await makeTempDir();
+    await writeFile(join(modules, "Hangup.pm"), `package Hangup;
+      BEGIN { *CORE::GLOBAL::rename = sub { kill 'HUP', $$; CORE::rename($_[0], $_[1]) } }
+      1;`);
+    const { io, env } = createTrackedLocalIo(home, { PERL5LIB: modules, PERL5OPT: "-MHangup" });
+    const warnings = await preapprove(io, { kind: "claude", repo: "/repo", env });
+    expect(await readdir(home)).toEqual([".claude.json"]);
+    expect(warnings).toEqual([]);
+    expect(JSON.parse(await readFile(join(home, ".claude.json"), "utf8")).projects["/repo"])
+      .toEqual({ hasTrustDialogAccepted: true });
+  });
+
+  test.each(["timeout", "signal"])("publisher %s preserves the error and runs only once", async (failure) => {
+    const home = await makeTempDir();
+    const { io, env } = createTrackedLocalIo(home);
+    let attempts = 0;
+    const message = failure === "timeout" ? "publication timed out" : "publication interrupted by SIGTERM";
+    const transport = {
+      ...io,
+      async exec(argv, opts) {
+        if (!argv[2].includes("createDecipheriv")) return io.exec(argv, opts);
+        attempts++;
+        const result = await io.exec(argv, opts);
+        if (attempts > 1) return result;
+        if (failure === "timeout") throw new LaneError("timeout", message);
+        return { code: 143, stdout: "", stderr: message };
+      },
+    };
+    const warnings = await preapprove(transport, { kind: "claude", repo: "/repo", env });
+    expect(warnings[0]).toEndWith(message);
+    expect(attempts).toBe(1);
+  });
+
   test("a command outage on an established store host leaves the live store untouched", async () => {
     const home = await makeTempDir("lane-trust-outage-");
     const tracked = createTrackedLocalIo(home);

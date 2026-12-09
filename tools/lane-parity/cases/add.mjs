@@ -139,7 +139,6 @@ export const cases = [
     setup: [],
     argv: ["add", "--mode", "window", "--parent-session", "{prefix}-parent", "{prefix}-child"],
     compare: ["exit", "worktrees", "branches", "session"],
-    expectedDifference: "lane records parentSession in lane.json but driver.open does not forward parentSession yet (issue #220)",
   },
   {
     name: "add-refuse-headless-with-agent",

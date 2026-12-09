@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants as fsConstants, fstatSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, fstatSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { basename, delimiter, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import {
   extractExecutableStem,
   parseAgentCommand,
@@ -349,11 +349,13 @@ export function parseAndValidateOptions(args) {
   };
 }
 
+const MAX_STDIN_BYTES = 10 * 1024 * 1024;
+
 /**
  * @param {Context & { stdin?: string }} context
- * @returns {string}
+ * @returns {Promise<string>}
  */
-function readPipedStdin(context) {
+async function readPipedStdin(context) {
   if (typeof context.stdin === "string") {
     return context.stdin;
   }
@@ -365,10 +367,22 @@ function readPipedStdin(context) {
     if (!st.isFile() && !st.isFIFO() && !st.isSocket()) {
       return "";
     }
-    return readFileSync(0, "utf8");
   } catch {
     return "";
   }
+
+  let data = "";
+  let totalBytes = 0;
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) {
+    const text = typeof chunk === "string" ? chunk : String(chunk);
+    totalBytes += Buffer.byteLength(text, "utf8");
+    if (totalBytes > MAX_STDIN_BYTES) {
+      throw new LaneError("error", "Piped stdin exceeds 10MB limit");
+    }
+    data += text;
+  }
+  return data;
 }
 
 /**
@@ -873,14 +887,15 @@ function isExecutableFile(filePath, isWin) {
 
 /**
  * Validate that an explicitly requested `--agent` executable is available locally.
- * Skips shell expressions and relative paths (`./`, `../`).
+ * Skips shell expressions.
  *
  * @param {string} specAgent
  * @param {AgentLaunch} launch
  * @param {Record<string, string>} env
  * @param {Io["os"]} os
+ * @param {string} cwd
  */
-function validateExplicitAgentExecutable(specAgent, launch, env, os) {
+function validateExplicitAgentExecutable(specAgent, launch, env, os, cwd) {
   if (/[|&;`$()<>]/.test(specAgent)) {
     return;
   }
@@ -888,18 +903,11 @@ function validateExplicitAgentExecutable(specAgent, launch, env, os) {
   if (typeof program !== "string" || program.length === 0) {
     return;
   }
-  if (
-    program.startsWith("./") ||
-    program.startsWith("../") ||
-    program.startsWith(".\\") ||
-    program.startsWith("..\\")
-  ) {
-    return;
-  }
 
   const isWin = os === "windows";
+  const pathDelimiter = isWin ? ";" : ":";
   const pathExts = isWin
-    ? (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+    ? (launch.env?.PATHEXT ?? env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
         .split(";")
         .map((ext) => ext.trim())
         .filter((ext) => ext.length > 0)
@@ -919,8 +927,17 @@ function validateExplicitAgentExecutable(specAgent, launch, env, os) {
     return false;
   };
 
-  if (isAbsolute(program) || /^[A-Za-z]:[\\/]/.test(program)) {
-    if (!existsWithExts(program)) {
+  if (
+    isAbsolute(program) ||
+    /^[A-Za-z]:[\\/]/.test(program) ||
+    program.includes("/") ||
+    program.includes("\\")
+  ) {
+    const resolved =
+      isAbsolute(program) || /^[A-Za-z]:[\\/]/.test(program)
+        ? program
+        : resolve(cwd, program);
+    if (!existsWithExts(resolved)) {
       throw new LaneError(
         "error",
         `Agent executable '${program}' not found or not executable. Check --agent or your agent configuration.`,
@@ -929,12 +946,10 @@ function validateExplicitAgentExecutable(specAgent, launch, env, os) {
     return;
   }
 
-  if (program.includes("/") || program.includes("\\")) {
-    return;
-  }
-
-  const rawPath = env.PATH ?? (isWin ? env.Path : undefined) ?? "";
-  for (const dir of rawPath.split(delimiter)) {
+  const launchPath = launch.env?.PATH ?? (isWin ? launch.env?.Path : undefined) ?? "";
+  const envPath = env.PATH ?? (isWin ? env.Path : undefined) ?? "";
+  const combinedPath = [launchPath, envPath].filter((p) => p.length > 0).join(pathDelimiter);
+  for (const dir of combinedPath.split(pathDelimiter)) {
     if (!dir) continue;
     if (existsWithExts(join(dir, program))) {
       return;
@@ -1048,6 +1063,7 @@ function resolveEffectiveLayout(config, options, host, savedMode = null) {
   const keepSourceTab =
     host === "local" &&
     !modeOverride &&
+    savedMode === null &&
     options.parentSession === null &&
     !config.layout.fromWindowsKey;
 
@@ -1552,7 +1568,7 @@ export const command = {
     const project = await projectOf(context.local, localMainRoot);
     const repoDirName = basename(localMainRoot);
 
-    const rawStdin = readPipedStdin(/** @type {Context & { stdin?: string }} */ (context));
+    const rawStdin = await readPipedStdin(/** @type {Context & { stdin?: string }} */ (context));
     const stdinRows = parseStdinRows(rawStdin);
     const hasStdin = stdinRows.length > 0;
 
@@ -1704,6 +1720,9 @@ export const command = {
         if (options.headless) {
           throw new LaneError("error", "Remote branch references cannot be used with --headless");
         }
+        if (options.withChanges) {
+          throw new LaneError("error", "--with-changes cannot be used with a remote branch reference");
+        }
         if (!prelimMulti) {
           remoteBranchSpec = parsedRemote;
         }
@@ -1713,18 +1732,33 @@ export const command = {
       }
     }
 
-    const deferAutoName = options.autoName && (foreachRows.length > 0 || hasFrontmatterForeach);
-    if (options.autoName && !deferAutoName) {
+    if (options.autoName) {
+      const firstRow = foreachRows.length > 0 ? foreachRows[0] : null;
+      const firstRowAgent =
+        firstRow && Object.hasOwn(firstRow, "agent") && firstRow.agent.length > 0
+          ? firstRow.agent
+          : null;
+      /** @type {Record<string, string>} */
+      const firstForeachVars = {};
+      if (firstRow) {
+        for (const key of Object.keys(firstRow).sort(compareAscii)) {
+          if (key === "agent" && firstRowAgent !== null) continue;
+          firstForeachVars[key] = firstRow[key];
+        }
+      }
       const initialLaunch = resolveAgent(initialConfig.agents, initialConfig.agent, {
         env: context.env,
       });
-      const renderedInitial = briefDoc ? renderBrief(briefDoc.body, {
-        base_name: "",
-        agent: agentLabelForTemplate(initialConfig.agent),
-        num: null,
-        index: 1,
-        foreach_vars: {},
-      }) : "";
+      const renderedInitial = briefDoc
+        ? renderBrief(briefDoc.body, {
+            base_name: "",
+            agent: agentLabelForTemplate(firstRowAgent ?? initialConfig.agent),
+            num: null,
+            index: 1,
+            foreach_vars: firstForeachVars,
+            ...(firstRow ?? {}),
+          })
+        : "";
       baseName = await generateBranchName(
         context,
         localMainRoot,
@@ -1735,7 +1769,7 @@ export const command = {
     }
 
     const { isMulti, specs } = generateWorktreeSpecs({
-      baseName: deferAutoName ? null : baseName,
+      baseName,
       agents: options.agents,
       count: options.count,
       foreachRows,
@@ -1771,8 +1805,6 @@ export const command = {
         local: options.local,
       });
 
-      const { layout, effectiveMode } = resolveEffectiveLayout(config, options, laneHost);
-
       const renderedBrief =
         briefDoc !== null ? renderBrief(briefDoc.body, spec.templateVars) : null;
 
@@ -1788,7 +1820,13 @@ export const command = {
         !options.dryRun &&
         !options.headless
       ) {
-        validateExplicitAgentExecutable(spec.agent, preForkLaunch, context.env, context.local.os);
+        validateExplicitAgentExecutable(
+          spec.agent,
+          preForkLaunch,
+          context.env,
+          context.local.os,
+          context.cwd || localMainRoot,
+        );
       }
 
       let laneBranch = spec.branch;
@@ -1809,6 +1847,52 @@ export const command = {
         throw new LaneError("error", `Invalid git branch name '${laneBranch}'`);
       }
 
+      let handle = deriveHandle(laneBranch, {
+        name: options.name,
+        naming: config.worktree_naming,
+        prefix: config.worktree_prefix,
+      });
+
+      /** @type {import("../types.mjs").Worktree | null} */
+      let existingOpenWt = null;
+      /** @type {Lane | null} */
+      let existingOpenLane = null;
+      if (laneHost === "local" && options.openIfExists) {
+        const existingWorktrees = await worktreeList(context.local, localMainRoot);
+        const candidateWtDir = worktreePath(localMainRoot, handle, {
+          worktreeDir: config.worktree_dir,
+          home: context.home,
+          projectName: repoDirName,
+        });
+        const wtAtPath = existingWorktrees.find(
+          (wt) => !wt.bare && normalizeGitPath(wt.path) === normalizeGitPath(candidateWtDir),
+        );
+        if (wtAtPath && wtAtPath.branch !== laneBranch) {
+          throw new LaneError(
+            "error",
+            `Worktree at '${wtAtPath.path}' is on branch '${wtAtPath.branch ?? "(detached)"}', not '${laneBranch}'`,
+          );
+        }
+        existingOpenWt =
+          wtAtPath ?? existingWorktrees.find((wt) => !wt.bare && wt.branch === laneBranch) ?? null;
+        if (existingOpenWt) {
+          existingOpenLane = await readLane(context.local, existingOpenWt.path);
+          if (existingOpenLane && existingOpenLane.branch && existingOpenLane.branch !== laneBranch) {
+            throw new LaneError(
+              "error",
+              `Lane at '${existingOpenWt.path}' is on branch '${existingOpenLane.branch}', not '${laneBranch}'`,
+            );
+          }
+        }
+      }
+
+      const { layout, effectiveMode } = resolveEffectiveLayout(
+        config,
+        options,
+        laneHost,
+        existingOpenLane?.mode ?? null,
+      );
+
       if (options.withChanges) {
         await validateWithChangesPreflight(
           context,
@@ -1819,7 +1903,7 @@ export const command = {
         );
       }
 
-      if (!options.headless && !options.openIfExists) {
+      if (!options.headless && (!options.openIfExists || !existingOpenLane?.session)) {
         validateLayoutAndBrief({
           layout,
           effectiveMode,
@@ -1842,17 +1926,13 @@ export const command = {
       const base =
         prRecord !== null
           ? prRecord.base
-          : await resolveBase(context.local, sourceWorktree, {
-              base: options.base,
-              configBase: options.withChanges ? null : config.base_branch,
-              mainBranch: config.main_branch,
-            });
-
-      let handle = deriveHandle(laneBranch, {
-        name: options.name,
-        naming: config.worktree_naming,
-        prefix: config.worktree_prefix,
-      });
+          : remoteBranchSpec !== null && options.base === null
+            ? `${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`
+            : await resolveBase(context.local, sourceWorktree, {
+                base: options.base,
+                configBase: options.withChanges ? null : config.base_branch,
+                mainBranch: config.main_branch,
+              });
 
       const relDir = config.location?.relDir ?? "";
       const localFileOpsSource = relDir ? join(localMainRoot, relDir) : localMainRoot;
@@ -1900,31 +1980,9 @@ export const command = {
       }
 
       if (laneHost === "local" && options.openIfExists) {
-        const existingWorktrees = await worktreeList(context.local, localMainRoot);
-        const candidateWtDir = worktreePath(localMainRoot, handle, {
-          worktreeDir: config.worktree_dir,
-          home: context.home,
-          projectName: repoDirName,
-        });
-        const wtAtPath = existingWorktrees.find(
-          (wt) => !wt.bare && normalizeGitPath(wt.path) === normalizeGitPath(candidateWtDir),
-        );
-        if (wtAtPath && wtAtPath.branch !== laneBranch) {
-          throw new LaneError(
-            "error",
-            `Worktree at '${wtAtPath.path}' is on branch '${wtAtPath.branch ?? "(detached)"}', not '${laneBranch}'`,
-          );
-        }
-        const existingWt =
-          wtAtPath ?? existingWorktrees.find((wt) => !wt.bare && wt.branch === laneBranch);
+        const existingWt = existingOpenWt;
         if (existingWt) {
-          const existingLane = await readLane(context.local, existingWt.path);
-          if (existingLane && existingLane.branch && existingLane.branch !== laneBranch) {
-            throw new LaneError(
-              "error",
-              `Lane at '${existingWt.path}' is on branch '${existingLane.branch}', not '${laneBranch}'`,
-            );
-          }
+          const existingLane = existingOpenLane;
           if (existingLane?.session && driver && (await driver.alive(existingLane.session))) {
             await writeLane(context.local, existingLane);
             await writePointer(context, existingLane);
@@ -1939,12 +1997,8 @@ export const command = {
             continue;
           }
 
-          const { layout: reopenLayout, effectiveMode: reopenMode } = resolveEffectiveLayout(
-            config,
-            options,
-            laneHost,
-            existingLane?.mode ?? null,
-          );
+          const reopenLayout = layout;
+          const reopenMode = effectiveMode;
           validateLayoutAndBrief({
             layout: reopenLayout,
             effectiveMode: reopenMode,
@@ -2019,8 +2073,13 @@ export const command = {
             homecoming: null,
             createdAt: existingLane?.createdAt ?? context.now().toISOString(),
           };
-          await writeLane(context.local, updatedLane);
-          await writePointer(context, updatedLane);
+          try {
+            await writeLane(context.local, updatedLane);
+            await writePointer(context, updatedLane);
+          } catch (err) {
+            await /** @type {LaneDriver} */ (driver).close(started.session).catch(() => {});
+            throw err;
+          }
           createdSessions.push({ driver: /** @type {LaneDriver} */ (driver), session: started.session });
           context.stdout.write(
             `✓ Successfully opened ${muxId} ${reopenMode} for '${laneBranch}'\n`,
@@ -2028,15 +2087,6 @@ export const command = {
           context.stdout.write(`  Worktree: ${existingWt.path}\n`);
           continue;
         }
-        validateLayoutAndBrief({
-          layout,
-          effectiveMode,
-          launch: preForkLaunch,
-          agents: config.agents,
-          agentOpts: { resume: options.continueAgent, env: context.env },
-          brief: renderedBrief,
-          runCommands: !options.noPaneCmds,
-        });
       }
 
       if (specs.length > 1 && laneHost === "local" && !options.openIfExists) {
@@ -2057,7 +2107,8 @@ export const command = {
           if (
             existingLane &&
             existingLane.handle === handle &&
-            existingLane.branch === laneBranch
+            existingLane.branch === laneBranch &&
+            existingLane.agent === config.agent
           ) {
             if (options.headless && existingLane.headless) {
               await writePointer(context, existingLane);
@@ -2075,6 +2126,135 @@ export const command = {
                 `✓ Reused existing ${muxId} ${existingLane.mode} for '${laneBranch}'\n`,
               );
               createdSessions.push({ driver, session: existingLane.session });
+              continue;
+            }
+            if (!options.headless && driver) {
+              const { layout: reopenLayout, effectiveMode: reopenMode } = resolveEffectiveLayout(
+                config,
+                options,
+                laneHost,
+                existingLane.mode ?? null,
+              );
+              const existingWorkingDir = await resolveWorkingDir(
+                context.local,
+                matchedWt.path,
+                config,
+              );
+              const epoch = await driver.epoch(muxHost);
+              const started = await startSession(driver, context.local, {
+                host: muxHost,
+                name: options.targetName ?? existingLane.target ?? handle,
+                cwd: existingWorkingDir,
+                worktree: matchedWt.path,
+                launch: preForkLaunch,
+                agents: config.agents,
+                agentOpts: {
+                  resume: options.continueAgent,
+                  env: context.env,
+                },
+                brief: renderedBrief,
+                layout: reopenLayout,
+                runCommands: !options.noPaneCmds,
+                focus,
+                project: repoDirName,
+                now: context.now,
+              });
+              /** @type {Lane} */
+              const updatedLane = {
+                ...existingLane,
+                mux: muxId,
+                session: started.session,
+                launch: started.launch,
+                epoch,
+                mode: reopenMode,
+                headless: false,
+              };
+              try {
+                await writeLane(context.local, updatedLane);
+                await writePointer(context, updatedLane);
+              } catch (err) {
+                await driver.close(started.session).catch(() => {});
+                throw err;
+              }
+              context.stdout.write(
+                `✓ Reopened existing ${muxId} ${reopenMode} for '${laneBranch}'\n`,
+              );
+              createdSessions.push({ driver, session: started.session });
+              continue;
+            }
+          }
+        }
+      }
+
+      if (specs.length > 1 && laneHost !== "local" && !options.openIfExists && driver) {
+        const hostObj = hostFor(config, laneHost);
+        if (hostObj) {
+          const hostIo = await context.ioFor(laneHost, driver.id);
+          const remoteRepo = clonePath(hostObj, project);
+          const remoteWtDir = worktreePath(remoteRepo, handle, {
+            worktreeDir: null,
+            projectName: repoDirName,
+          });
+          if ((await inspectPath(hostIo, remoteWtDir)) !== "missing") {
+            const existingLane = await readLane(hostIo, remoteWtDir);
+            if (
+              existingLane &&
+              existingLane.handle === handle &&
+              existingLane.branch === laneBranch &&
+              existingLane.agent === config.agent
+            ) {
+              if (existingLane.session && (await driver.alive(existingLane.session))) {
+                await writePointer(context, existingLane);
+                context.stdout.write(
+                  `✓ Reused existing ${driver.id} ${existingLane.mode} for '${laneBranch}' on '${laneHost}'\n`,
+                );
+                createdSessions.push({ driver, session: existingLane.session });
+                continue;
+              }
+              const { layout: reopenLayout, effectiveMode: reopenMode } = resolveEffectiveLayout(
+                config,
+                options,
+                laneHost,
+                existingLane.mode ?? null,
+              );
+              const remoteWorkingDir = await resolveWorkingDir(hostIo, remoteWtDir, config);
+              const epoch = await driver.epoch(muxHost);
+              const started = await startSession(driver, hostIo, {
+                host: muxHost,
+                name: handle,
+                cwd: remoteWorkingDir,
+                worktree: remoteWtDir,
+                launch: preForkLaunch,
+                agents: config.agents,
+                agentOpts: { env: context.env },
+                brief: renderedBrief,
+                layout: reopenLayout,
+                runCommands: !options.noPaneCmds,
+                focus,
+                project: repoDirName,
+                now: context.now,
+              });
+              /** @type {Lane} */
+              const updatedLane = {
+                ...existingLane,
+                mux: driver.id,
+                session: started.session,
+                launch: started.launch,
+                epoch,
+                mode: reopenMode,
+                headless: false,
+              };
+              try {
+                await writeLane(hostIo, updatedLane);
+                await writePointer(context, updatedLane);
+              } catch (err) {
+                await driver.close(started.session).catch(() => {});
+                throw err;
+              }
+              context.stdout.write(
+                `✓ Reopened existing ${driver.id} ${reopenMode} for '${laneBranch}' on '${laneHost}'\n`,
+              );
+              createdSessions.push({ driver, session: started.session });
               continue;
             }
           }
@@ -2130,6 +2310,7 @@ export const command = {
           localFileOpsSource,
           branch: laneBranch,
           base,
+          remoteBranchSpec,
           handle,
           preForkLaunch,
           renderedBrief,
@@ -2174,6 +2355,17 @@ export const command = {
     return 0;
   },
 };
+
+/**
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} ref
+ * @returns {Promise<string | null>}
+ */
+async function revParse(io, repo, ref) {
+  const res = await io.exec(["git", "-C", repo, "rev-parse", "--verify", "--quiet", ref]);
+  return res.code === 0 ? res.stdout.trim() : null;
+}
 
 /**
  * @param {Context} context
@@ -2284,7 +2476,10 @@ async function createLocalLane(context, params) {
     try {
       await fetchRemote(context.local, localMainRoot, "origin", { refspec: prFetchRef });
       fetchedViaPrRef = true;
-    } catch {
+    } catch (err) {
+      if (prRecord.fork) {
+        throw err;
+      }
       await fetchRemote(context.local, localMainRoot, "origin", {
         refspec: `refs/heads/${prRecord.branch}:${originBranchRef}`,
       });
@@ -2308,15 +2503,26 @@ async function createLocalLane(context, params) {
     if (!prRecord.fork && (await branchExists(context.local, localMainRoot, originBranchRef))) {
       prUpstreamRef = `origin/${prRecord.branch}`;
     }
-  } else if (remoteBranchSpec !== null && !branchAlreadyExisted) {
+  } else if (remoteBranchSpec !== null) {
     const remoteTrackingRef = `refs/remotes/${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
     if (!(await branchExists(context.local, localMainRoot, remoteTrackingRef))) {
       await fetchRemote(context.local, localMainRoot, remoteBranchSpec.remote, {
         refspec: `refs/heads/${remoteBranchSpec.branch}:${remoteTrackingRef}`,
       });
     }
-    startRef = `${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
-    trackUpstream = true;
+    if (branchAlreadyExisted) {
+      const localSha = await revParse(context.local, localMainRoot, `refs/heads/${branch}`);
+      const remoteSha = await revParse(context.local, localMainRoot, remoteTrackingRef);
+      if (localSha && remoteSha && localSha !== remoteSha) {
+        throw new LaneError(
+          "error",
+          `Local branch '${branch}' already exists and points to a different commit than '${remoteBranchSpec.remote}/${remoteBranchSpec.branch}'. Delete or rename the local branch first.`,
+        );
+      }
+    } else {
+      startRef = `${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
+      trackUpstream = true;
+    }
   }
 
   /** @type {ProvisionedState} */
@@ -2595,6 +2801,7 @@ async function createLocalLane(context, params) {
  *   localFileOpsSource: string,
  *   branch: string,
  *   base: string,
+ *   remoteBranchSpec: { remote: string, branch: string } | null,
  *   handle: string,
  *   preForkLaunch: AgentLaunch,
  *   renderedBrief: string | null,
@@ -2617,6 +2824,7 @@ async function createRemoteLane(context, params) {
     localFileOpsSource,
     branch,
     base,
+    remoteBranchSpec,
     handle,
     preForkLaunch,
     renderedBrief,
@@ -2658,7 +2866,28 @@ async function createRemoteLane(context, params) {
 
   const remoteBranchExisted = await localBranchExists(hostIo, remoteRepo, branch);
   let remoteStartRef = base;
-  if (!remoteBranchExisted) {
+  let trackUpstream = false;
+  if (remoteBranchSpec !== null) {
+    const remoteTrackingRef = `refs/remotes/${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
+    if (!(await branchExists(hostIo, remoteRepo, remoteTrackingRef))) {
+      await fetchRemote(hostIo, remoteRepo, remoteBranchSpec.remote, {
+        refspec: `refs/heads/${remoteBranchSpec.branch}:${remoteTrackingRef}`,
+      });
+    }
+    if (remoteBranchExisted) {
+      const localSha = await revParse(hostIo, remoteRepo, `refs/heads/${branch}`);
+      const remoteSha = await revParse(hostIo, remoteRepo, remoteTrackingRef);
+      if (localSha && remoteSha && localSha !== remoteSha) {
+        throw new LaneError(
+          "error",
+          `Local branch '${branch}' already exists on '${host}' and points to a different commit than '${remoteBranchSpec.remote}/${remoteBranchSpec.branch}'`,
+        );
+      }
+    } else {
+      remoteStartRef = `${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
+      trackUpstream = true;
+    }
+  } else if (!remoteBranchExisted) {
     if (await branchExists(hostIo, remoteRepo, `refs/remotes/origin/${base}`)) {
       remoteStartRef = `refs/remotes/origin/${base}`;
     } else if (await branchExists(hostIo, remoteRepo, base)) {
@@ -2685,6 +2914,7 @@ async function createRemoteLane(context, params) {
       branch,
       base: createBranch ? remoteStartRef : null,
       createBranch,
+      trackUpstream,
     });
     state.createdWorktree = true;
     state.createdBranch = createBranch;

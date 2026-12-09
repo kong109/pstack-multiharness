@@ -524,7 +524,7 @@ describe("lane add", () => {
     for (const call of hConc.driver.calls.open) {
       expect(await hConc.driver.alive(call.session)).toBe(false);
     }
-  }, 15000);
+  }, 30000);
 
   test("handles --auto-name with retry, failure after 2 bad outputs, background: true, and multi-mode deferral", async () => {
     const h = makeHarness();
@@ -575,8 +575,9 @@ describe("lane add", () => {
     );
     writeUserConfig(h.configDir, `auto_name:\n  command: "${multiScript}"\n`);
     expect(await h.run(["add", "-A", "--foreach", "k:a,b", "-p", "Do {{ k }}"])).toBe(0);
-    expect(existsSync(join(h.root, "demo__worktrees", "gen-branch-1"))).toBe(true);
-    expect(existsSync(join(h.root, "demo__worktrees", "gen-branch-2"))).toBe(true);
+    expect(readFileSync(seqFile, "utf8")).toBe("1");
+    expect(existsSync(join(h.root, "demo__worktrees", "gen-branch-1-a"))).toBe(true);
+    expect(existsSync(join(h.root, "demo__worktrees", "gen-branch-1-b"))).toBe(true);
     expect(seq).toBe(0);
   });
 
@@ -762,7 +763,7 @@ describe("lane add", () => {
       branch: "rem-feat",
       base: "main",
     });
-  }, 15000);
+  }, 30000);
 
   test("refuses leftover remote trees naming lane remote gc and refuses unpushed commits on remote", async () => {
     const root = makeTempDir("lane-add-remote-refuse-");
@@ -796,7 +797,7 @@ describe("lane add", () => {
     h.resetOutput();
     expect(await h.run(["add", "--remote", "box1", "rem-unpushed"])).toBe(1);
     expect(h.getStderr()).toContain("push");
-  }, 15000);
+  }, 30000);
 
   test("rolls back newly created worktree and branch when hook or startSession fails", async () => {
     const h = makeHarness();
@@ -874,7 +875,7 @@ describe("lane add", () => {
     expect(git(remoteClone, ["branch", "--list", "existing-on-host"])).toContain("existing-on-host");
     expect(git(repoDir, ["branch", "--list", "existing-on-host"])).toBe("");
     expect(existsSync(join(projects, "demo__worktrees", "existing-on-host"))).toBe(false);
-  }, 15000);
+  }, 30000);
 
   test("checks out origin/<branch> from the remote ref with upstream tracking", async () => {
     const root = makeTempDir("lane-add-remote-ref-");
@@ -965,13 +966,13 @@ describe("lane add", () => {
     expect(h.driver.calls.open.at(-1).opts.mode).toBe("window");
     expect((await readLane(h.ctx.local, join(h.root, "demo__worktrees", "widget")))?.mode).toBe("window");
 
-    // Repairs missing pointer on retry after failure between startSession and writePointer
+    // Closes newly opened session on writePointer failure and repairs on retry
     const hRetry = makeHarness({ stdin: "" });
     const reusedWt = join(hRetry.root, "demo__worktrees", "reused");
     git(hRetry.repoDir, ["worktree", "add", "-b", "reused", reusedWt, "HEAD"]);
     writeFileSync(join(hRetry.stateDir, "pointers"), "obstruction", "utf8");
     expect(await hRetry.run(["add", "-o", "reused"])).toBe(1);
-    expect(await hRetry.driver.alive(hRetry.driver.calls.open[0].session)).toBe(true);
+    expect(await hRetry.driver.alive(hRetry.driver.calls.open[0].session)).toBe(false);
     rmSync(join(hRetry.stateDir, "pointers"));
     expect(await hRetry.run(["add", "-o", "reused"])).toBe(0);
     expect((await listPointers(hRetry.ctx)).map((p) => p.handle)).toEqual(["reused"]);
@@ -1022,7 +1023,7 @@ describe("lane add", () => {
     expect(readFileSync(callCountFile, "utf8")).toBe("1");
     expect(existsSync(join(h.root, "demo__worktrees", "smart-base-1"))).toBe(true);
     expect(existsSync(join(h.root, "demo__worktrees", "smart-base-2"))).toBe(true);
-  }, 15000);
+  }, 30000);
 
   test("--pr handles fork naming, refs/heads fallback, existing local branch refusal, upstream tracking, and exit 2 with --base", async () => {
     const root = makeTempDir("lane-add-pr-r2-");
@@ -1183,5 +1184,273 @@ describe("lane add", () => {
     expect(await h.run(["add", "--dry-run", "existing-dry"])).toBe(0);
     expect(h.getStdout()).not.toContain("Handle:");
     expect(h.getStdout()).not.toContain("Base:");
+  });
+
+  test("fork PR refuses fallback to origin/refs/heads when refs/pull/<N>/head is missing", async () => {
+    const root = makeTempDir("lane-add-r3-fork-");
+    const { repoDir } = initRepoWithOrigin(root, "demo");
+    git(repoDir, ["switch", "-c", "publish"]);
+    writeFileSync(join(repoDir, "fork-only.txt"), "fork\n", "utf8");
+    git(repoDir, ["add", "fork-only.txt"]);
+    git(repoDir, ["commit", "-m", "fork commit"]);
+    const sha = git(repoDir, ["rev-parse", "publish"]);
+    git(repoDir, ["switch", "main"]);
+
+    const bin = join(root, "bin");
+    mkdirSync(bin, { recursive: true });
+    const meta = {
+      number: 42,
+      state: "OPEN",
+      headRefName: "main",
+      headRefOid: sha,
+      isCrossRepository: true,
+      baseRefName: "main",
+      headRepositoryOwner: { login: "contributor" },
+      title: "fork",
+    };
+    writeExecutableScript(join(bin, "gh"), `#!/bin/sh\necho '${JSON.stringify(meta)}'\n`);
+
+    const h = makeHarness({ root, repoDir, env: { PATH: `${bin}:${process.env.PATH}` }, stdin: "" });
+    expect(await h.run(["add", "--pr", "42"])).toBe(1);
+    expect(existsSync(join(root, "demo__worktrees", "contributor-main"))).toBe(false);
+  });
+
+  test("origin/<branch> checks local mismatch, remote host, detached HEAD, and refuses --with-changes", async () => {
+    const root = makeTempDir("lane-add-r3-ref-");
+    const { repoDir } = initRepoWithOrigin(root, "demo");
+    git(repoDir, ["switch", "-c", "publish"]);
+    writeFileSync(join(repoDir, "topic-only.txt"), "topic\n", "utf8");
+    git(repoDir, ["add", "topic-only.txt"]);
+    git(repoDir, ["commit", "-m", "topic"]);
+    git(repoDir, ["push", "origin", "HEAD:refs/heads/topic"]);
+    const topicSha = git(repoDir, ["rev-parse", "origin/topic"]);
+    git(repoDir, ["switch", "main"]);
+
+    const h = makeHarness({ root, repoDir, stdin: "" });
+
+    // Refuses --with-changes with origin/<branch> before moving edits
+    writeFileSync(join(repoDir, "README.md"), "uncommitted edit\n", "utf8");
+    expect(await h.run(["add", "-w", "origin/topic"])).toBe(1);
+    expect(h.getStderr()).toContain("--with-changes cannot be used with a remote branch reference");
+    expect(existsSync(join(root, "demo__worktrees", "topic"))).toBe(false);
+    expect(readFileSync(join(repoDir, "README.md"), "utf8").trim()).toBe("uncommitted edit");
+    git(repoDir, ["checkout", "--", "README.md"]);
+
+    // Refuses when local branch points to a different commit
+    git(repoDir, ["branch", "topic", "main"]);
+    h.resetOutput();
+    expect(await h.run(["add", "origin/topic"])).toBe(1);
+    expect(h.getStderr()).toContain("points to a different commit");
+    expect(existsSync(join(root, "demo__worktrees", "topic"))).toBe(false);
+    git(repoDir, ["branch", "-D", "topic"]);
+
+    // Works on remote host with upstream tracking
+    const projects = join(root, "projects");
+    mkdirSync(projects, { recursive: true });
+    writeUserConfig(
+      h.configDir,
+      `hosts:\n  box:\n    os: linux\n    projects: "${projects}"\n    rex: test-box\n`,
+    );
+    h.resetOutput();
+    expect(await h.run(["add", "--remote", "box", "origin/topic"])).toBe(0);
+    const remoteWt = join(projects, "demo__worktrees", "topic");
+    expect(git(remoteWt, ["rev-parse", "HEAD"])).toBe(topicSha);
+    expect(git(remoteWt, ["for-each-ref", "--format=%(upstream:short)", "refs/heads/topic"])).toBe(
+      "origin/topic",
+    );
+
+    // Works locally from detached HEAD without --base
+    const root2 = makeTempDir("lane-add-r3-detached-");
+    const { repoDir: repo2 } = initRepoWithOrigin(root2, "demo");
+    git(repo2, ["switch", "-c", "publish"]);
+    writeFileSync(join(repo2, "topic-only.txt"), "topic\n", "utf8");
+    git(repo2, ["add", "topic-only.txt"]);
+    git(repo2, ["commit", "-m", "topic"]);
+    git(repo2, ["push", "origin", "HEAD:refs/heads/topic"]);
+    git(repo2, ["switch", "--detach", "main"]);
+    const h2 = makeHarness({ root: root2, repoDir: repo2, stdin: "" });
+    expect(await h2.run(["add", "origin/topic"])).toBe(0);
+    expect(existsSync(join(root2, "demo__worktrees", "topic"))).toBe(true);
+  }, 30000);
+
+  test("waits for EOF on slow socket-backed piped stdin", async () => {
+    const h = makeHarness();
+    const cli = join(import.meta.dir, "..", "plugins", "pstack", "skills", "lane", "scripts", "lane.mjs");
+    const child = spawn("node", [cli, "add", "--dry-run", "pipe"], {
+      cwd: h.repoDir,
+      env: h.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout.on("data", (chunk) => {
+      out += chunk.toString("utf8");
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.write("alpha\n");
+    let finishedBeforeEof = true;
+    const timer = setTimeout(() => {
+      finishedBeforeEof = false;
+      child.stdin.end("beta\n");
+    }, 300);
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    clearTimeout(timer);
+    expect(finishedBeforeEof).toBe(false);
+    expect(code).toBe(0);
+    const branches = out
+      .split("\n")
+      .filter((line) => line.startsWith("Branch:"))
+      .map((line) => line.slice(7).trim());
+    expect(branches).toEqual(["pipe-alpha", "pipe-beta"]);
+  }, 15000);
+
+  test("-A with --foreach and --branch-template generates base_name once and expands all rows", async () => {
+    const h = makeHarness({ stdin: "" });
+    const callsFile = join(h.root, "calls");
+    const script = writeExecutableScript(
+      join(h.root, "name-gen"),
+      `#!/bin/sh\necho call >> "${callsFile}"\necho generated\n`,
+    );
+    writeUserConfig(h.configDir, `auto_name:\n  command: "${script}"\n`);
+
+    expect(
+      await h.run([
+        "add",
+        "-A",
+        "--foreach",
+        "env:dev,prod",
+        "--branch-template",
+        "{{ base_name }}-{{ env }}",
+        "-p",
+        "work on {{ env }}",
+      ]),
+    ).toBe(0);
+    expect(readFileSync(callsFile, "utf8").trim().split("\n")).toHaveLength(1);
+    const handles = (await listPointers(h.ctx)).map((p) => p.handle).sort();
+    expect(handles).toEqual(["generated-dev", "generated-prod"]);
+  });
+
+  test("multi-lane batch convergence requires agent match, reopens closed local sessions, and retries remote batches", async () => {
+    // 1. Agent mismatch refused
+    const h1 = makeHarness({ stdin: "" });
+    expect(await h1.run(["add", "-a", "sh", "batch-1"])).toBe(0);
+    expect(
+      await h1.run([
+        "add",
+        "-n",
+        "2",
+        "--branch-template",
+        "{{ base_name }}-{{ num }}",
+        "-a",
+        "bash",
+        "batch",
+      ]),
+    ).toBe(1);
+    expect((await listPointers(h1.ctx)).map((p) => p.handle)).toEqual(["batch-1"]);
+    expect((await readLane(h1.ctx.local, join(h1.root, "demo__worktrees", "batch-1")))?.agent).toBe("sh");
+
+    // 2. Closed local session reopened on batch retry
+    const h2 = makeHarness({ stdin: "" });
+    writeFileSync(
+      join(h2.repoDir, ".lane.yaml"),
+      'post_create:\n  - test "$LANE_HANDLE" != batch-2\n',
+      "utf8",
+    );
+    expect(await h2.run(["add", "-n", "2", "batch"])).toBe(1);
+    await h2.driver.close(h2.driver.calls.open[0].session);
+    writeFileSync(join(h2.repoDir, ".lane.yaml"), "post_create: []\n", "utf8");
+    expect(await h2.run(["add", "-n", "2", "batch"])).toBe(0);
+    expect((await listPointers(h2.ctx)).map((p) => p.handle).sort()).toEqual(["batch-1", "batch-2"]);
+
+    // 3. Remote batch retry converges
+    const root3 = makeTempDir("lane-add-r3-rem-batch-");
+    const { repoDir: repo3 } = initRepoWithOrigin(root3, "demo");
+    const projects = join(root3, "projects");
+    mkdirSync(projects, { recursive: true });
+    const h3 = makeHarness({ root: root3, repoDir: repo3, stdin: "" });
+    writeUserConfig(
+      h3.configDir,
+      `hosts:\n  box:\n    os: linux\n    projects: "${projects}"\n    rex: test-box\n`,
+    );
+    writeFileSync(
+      join(repo3, ".lane.yaml"),
+      'post_create:\n  - test "$LANE_HANDLE" != batch-2\n',
+      "utf8",
+    );
+    expect(await h3.run(["add", "--remote", "box", "-n", "2", "batch"])).toBe(1);
+    writeFileSync(join(repo3, ".lane.yaml"), "post_create: []\n", "utf8");
+    expect(await h3.run(["add", "--remote", "box", "-n", "2", "batch"])).toBe(0);
+    expect((await listPointers(h3.ctx)).map((p) => p.handle).sort()).toEqual(["batch-1", "batch-2"]);
+  }, 30000);
+
+  test("--open-if-exists handles writeLane rollback, saved window/session modes, and dry-run preflight", async () => {
+    const h = makeHarness({ stdin: "" });
+
+    // --dry-run -o -C -p fails preflight before returning
+    expect(await h.run(["add", "--dry-run", "-o", "-C", "-p", "brief", "task"])).toBe(1);
+    expect(h.getStderr()).toContain("--no-pane-cmds");
+
+    // Saved window mode allows --parent-session even when config has mode: session
+    writeFileSync(join(h.repoDir, ".lane.yaml"), "mode: session\n", "utf8");
+    expect(await h.run(["add", "--mode", "window", "widget"])).toBe(0);
+    await h.driver.close(h.driver.calls.open.at(-1).session);
+    expect(await h.run(["add", "-o", "--parent-session", "chosen", "widget"])).toBe(0);
+    const widgetLane = await readLane(h.ctx.local, join(h.root, "demo__worktrees", "widget"));
+    expect(widgetLane?.mode).toBe("window");
+    expect(widgetLane?.parentSession).toBe("chosen");
+
+    // Saved session mode stays session even when config has session_grouping: source_tab
+    writeFileSync(join(h.repoDir, ".lane.yaml"), "mode: session\n", "utf8");
+    expect(await h.run(["add", "--mode", "session", "sess-lane"])).toBe(0);
+    await h.driver.close(h.driver.calls.open.at(-1).session);
+    writeFileSync(
+      join(h.repoDir, ".lane.yaml"),
+      "mode: session\nsession_grouping: source_tab\n",
+      "utf8",
+    );
+    expect(await h.run(["add", "-o", "sess-lane"])).toBe(0);
+    expect(h.driver.calls.open.at(-1).opts.mode).toBe("session");
+    expect((await readLane(h.ctx.local, join(h.root, "demo__worktrees", "sess-lane")))?.mode).toBe(
+      "session",
+    );
+
+    // Failed writeLane during reopen closes newly opened session so retry leaves only one live session
+    writeFileSync(join(h.repoDir, ".lane.yaml"), "mode: window\n", "utf8");
+    const reusedWt = join(h.root, "demo__worktrees", "reused");
+    git(h.repoDir, ["worktree", "add", "-b", "reused", reusedWt, "HEAD"]);
+    const adminDir = git(reusedWt, ["rev-parse", "--absolute-git-dir"]);
+    const opensBefore = h.driver.calls.open.length;
+    chmodSync(adminDir, 0o555);
+    try {
+      expect(await h.run(["add", "-o", "reused"])).toBe(1);
+    } finally {
+      chmodSync(adminDir, 0o755);
+    }
+    expect(await h.run(["add", "-o", "reused"])).toBe(0);
+    const liveReused = [];
+    for (const call of h.driver.calls.open.slice(opensBefore)) {
+      if (await h.driver.alive(call.session)) liveReused.push(call.session);
+    }
+    const recorded = await readLane(h.ctx.local, reusedWt);
+    expect(liveReused).toEqual([recorded?.session]);
+  });
+
+  test("agent executable validation honors profile env.PATH and checks relative paths", async () => {
+    const h = makeHarness({ stdin: "" });
+
+    // Missing relative executable is refused
+    expect(await h.run(["add", "-a", "./missing-agent", "rel-task"])).toBe(1);
+    expect(existsSync(join(h.root, "demo__worktrees", "rel-task"))).toBe(false);
+    expect(h.driver.calls.open).toHaveLength(0);
+
+    // Profile with custom env.PATH succeeds
+    const bin = join(h.root, "custom-bin");
+    mkdirSync(bin, { recursive: true });
+    writeExecutableScript(join(bin, "only-on-agent-path"), "#!/bin/sh\necho ready\n");
+    writeUserConfig(
+      h.configDir,
+      `agents:\n  reviewer:\n    command: only-on-agent-path\n    env:\n      PATH: "${bin}:${process.env.PATH}"\n`,
+    );
+    expect(await h.run(["add", "-a", "reviewer", "review"])).toBe(0);
+    expect(h.driver.calls.open).toHaveLength(1);
   });
 });

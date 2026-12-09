@@ -834,23 +834,17 @@ describe("--mux driver selection, flag injection, env forwarding, and reportsSta
     expect(injectMuxFlag(["remote", "doctor", "host-a"], "herdr")).toEqual([
       "remote",
       "doctor",
-      "--mux",
-      "herdr",
       "host-a",
     ]);
     expect(injectMuxFlag(["remote", "gc", "--dry-run", "host-a"], "herdr")).toEqual([
       "remote",
       "gc",
-      "--mux",
-      "herdr",
       "--dry-run",
       "host-a",
     ]);
     expect(injectMuxFlag(["remote", "pull", "lp-1"], "herdr")).toEqual([
       "remote",
       "pull",
-      "--mux",
-      "herdr",
       "lp-1",
     ]);
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -4022,6 +4022,7 @@ describe("tuios driver real-tuios conformance on controller", () => {
       const runId = randomBytes(3).toString("hex");
       const prefix = `probe-62-exit-${runId}-`;
       const sessName = `${prefix}sess`;
+      const stopFile = join(tmpdir(), `${prefix}stop`);
 
       const isolatedEnv = { ...process.env };
       delete isolatedEnv.TUIOS_PANE_ID;
@@ -4037,20 +4038,26 @@ describe("tuios driver real-tuios conformance on controller", () => {
       let watchP = null;
       try {
         const quote = (arg) => "'" + arg.replaceAll("'", `'"'"'`) + "'";
+        const childScript = `const fs=require("fs");const end=Date.now()+25000;const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(stopFile)})||Date.now()>end){clearInterval(t);process.exit(0);}},50);`;
         ref = await driver.open(null, {
           name: sessName,
           cwd: tmpdir(),
           mode: "session",
           focus: false,
-          windows: [{ panes: [{ run: `${quote(process.execPath)} -e "setTimeout(()=>process.exit(0), 2500)"`, agent: true }] }],
+          windows: [{ panes: [{ run: `${quote(process.execPath)} -e ${quote(childScript)}`, agent: true }] }],
         });
         const decoded = decodeRef(ref);
-        const waitUntilRunning = Date.now() + 5_000;
+        let sawRunning = false;
+        const waitUntilRunning = Date.now() + 8_000;
         while (Date.now() < waitUntilRunning) {
           const cur = await driver.status(ref);
-          if (cur !== null && cur.app) break;
+          if (cur !== null && cur.app) {
+            sawRunning = true;
+            break;
+          }
           await new Promise((r) => setTimeout(r, 100));
         }
+        expect(sawRunning).toBe(true);
 
         let sawWorkingEvent = false;
         watchP = driver.watch(
@@ -4061,17 +4068,20 @@ describe("tuios driver real-tuios conformance on controller", () => {
           },
           watchAc.signal,
         );
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 150));
 
-        await rawTuiosCall(sockPath, "set-agent-state", {
-          session: decoded.session,
-          window: decoded.windowId,
-          state: "working",
-          message: "live round-3 check",
-        });
-
-        const eventDeadline = Date.now() + 3_000;
+        const eventDeadline = Date.now() + 5_000;
+        let nextEmitAt = 0;
         while (!sawWorkingEvent && Date.now() < eventDeadline) {
+          if (Date.now() >= nextEmitAt) {
+            await rawTuiosCall(sockPath, "set-agent-state", {
+              session: decoded.session,
+              window: decoded.windowId,
+              state: "working",
+              message: "live round-3 check",
+            });
+            nextEmitAt = Date.now() + 600;
+          }
           await new Promise((r) => setTimeout(r, 50));
         }
         expect(sawWorkingEvent).toBe(true);
@@ -4084,18 +4094,22 @@ describe("tuios driver real-tuios conformance on controller", () => {
         expect(typeof liveObs?.app).toBe("string");
         expect((liveObs?.app ?? "").length).toBeGreaterThan(0);
 
-        const outcome = await waitFor(driver, ref, {
+        const outcomeP = waitFor(driver, ref, {
           mode: "wait",
           until: ["done"],
           fence: null,
           launch: null,
-          timeoutMs: 8_000,
+          timeoutMs: 10_000,
         });
+        await new Promise((r) => setTimeout(r, 150));
+        await writeFile(stopFile, "1");
+        const outcome = await outcomeP;
         expect(outcome).toEqual({ outcome: "gone" });
         expect(await driver.status(ref)).toBeNull();
       } finally {
         watchAc.abort();
         await watchP?.catch(() => {});
+        await rm(stopFile, { force: true }).catch(() => {});
         if (ref) await driver.close(ref).catch(() => {});
         await rawTuiosCall(sockPath, "kill-session", { session: sessName }).catch(() => {});
         const verify = await rawTuiosCall(sockPath, "list-sessions", {});

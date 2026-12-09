@@ -2038,6 +2038,9 @@ function pickDeferredSpawnCwd(context, isRemote, repo, worktree) {
 /** @type {readonly Lane["mux"][]} */
 const REMOTE_MUX_ORDER = ["rex", "tuios", "herdr"];
 
+/** @type {ReadonlySet<string>} */
+const REMOTE_MUX_SET = new Set(REMOTE_MUX_ORDER);
+
 /**
  * @param {Config["hosts"][string] | null | undefined} entry
  * @returns {Lane["mux"][]}
@@ -2092,7 +2095,7 @@ export async function removeLane(context, target, opts) {
   const handle = lane?.handle || pathBaseName(worktree) || worktree;
   let branch = target.branch ?? lane?.branch ?? null;
   const config = await context.config();
-  const explicitMux = optionalMux(opts?.mux ?? target?.mux ?? null);
+  const explicitMux = optionalMux(opts?.mux) ?? optionalMux(target?.mux);
   /** @type {Lane["mux"] | null} */
   let mux = lane?.mux ?? null;
   const homecomingStage = lane?.homecoming?.stage ?? null;
@@ -2105,6 +2108,19 @@ export async function removeLane(context, target, opts) {
   let io;
 
   if (isRemote) {
+    if (explicitMux !== null && !REMOTE_MUX_SET.has(explicitMux)) {
+      if (explicitMux === "tmux") {
+        throw new LaneError(
+          "error",
+          `tmux hosts local lanes only and cannot remove a worktree on "${host}"; valid remote multiplexers are ${REMOTE_MUX_ORDER.join(", ")}`,
+        );
+      }
+      throw new LaneError(
+        "error",
+        `unknown multiplexer "${explicitMux}"; valid remote multiplexers are ${REMOTE_MUX_ORDER.join(", ")}`,
+      );
+    }
+
     /**
      * @param {string} reason
      * @param {string} refusalMessage
@@ -2147,6 +2163,11 @@ export async function removeLane(context, target, opts) {
         muxHost = await context.hostName(host, candidateMux);
       } catch (err) {
         configReason = err instanceof Error ? err.message : String(err);
+        continue;
+      }
+
+      if (typeof muxHost !== "string" || muxHost.trim().length === 0) {
+        configReason = `host "${host}" has no "${candidateMux}" name configured`;
         continue;
       }
 

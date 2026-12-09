@@ -354,6 +354,46 @@ function runSafeGit(execCommand, repoDir, args, helperEnv) {
   });
 }
 
+const PARITY_AGENT_DIR_NAME = ".lane-parity-agent";
+const PARITY_GIT_EXCLUDE_LINE = `${PARITY_AGENT_DIR_NAME}/`;
+const PARITY_TREE_SKIP_NAMES = Object.freeze(new Set([".git", PARITY_AGENT_DIR_NAME]));
+const ENSURE_REMOTE_GIT_EXCLUDE_SCRIPT = [
+  'const fs=require("node:fs"),path=require("node:path");',
+  "const repoDir=process.argv[1],entry=process.argv[2];",
+  'const gitDir=path.join(repoDir,".git");',
+  "if(!fs.existsSync(gitDir))process.exit(0);",
+  'const excludePath=path.join(gitDir,"info","exclude");',
+  "fs.mkdirSync(path.dirname(excludePath),{recursive:true});",
+  'const existing=fs.existsSync(excludePath)?fs.readFileSync(excludePath,"utf8"):"";',
+  'const lines=existing.split(/\\r?\\n/).map((l)=>l.trim());',
+  "if(lines.includes(entry))process.exit(0);",
+  'const prefix=existing.length>0&&!existing.endsWith("\\n")?"\\n":"";',
+  'fs.appendFileSync(excludePath,prefix+entry+"\\n","utf8");',
+].join("");
+
+function ensureParityGitExclude(repoDir) {
+  const excludePath = join(repoDir, ".git", "info", "exclude");
+  mkdirSync(dirname(excludePath), { recursive: true });
+  const existing = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+  const lines = existing.split(/\r?\n/).map((line) => line.trim());
+  if (lines.includes(PARITY_GIT_EXCLUDE_LINE)) return;
+  const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+  appendFileSync(excludePath, `${prefix}${PARITY_GIT_EXCLUDE_LINE}\n`, "utf8");
+}
+
+async function ensureRemoteParityGitExclude({ driver, muxHost, remoteRepoDir }) {
+  const res = await driver.exec(
+    muxHost,
+    ["node", "-e", ENSURE_REMOTE_GIT_EXCLUDE_SCRIPT, "--", remoteRepoDir, PARITY_GIT_EXCLUDE_LINE],
+    {},
+  );
+  if (!res || res.code !== 0) {
+    throw new Error(
+      `failed to update remote git exclude at "${remoteRepoDir}" on "${muxHost}" (exit ${res?.code ?? "?"}): ${(res?.stderr || res?.stdout || "").trim()}`,
+    );
+  }
+}
+
 function initTempGitRepo(repoDir, helperEnv, execCommand) {
   runSafeGit(execCommand, repoDir, ["init", "-b", "main"], helperEnv);
   appendFileSync(
@@ -432,7 +472,7 @@ function collectFilesInTree(rootDir, labelPrefix, out) {
       a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
-      if (entry.name === ".git") continue;
+      if (PARITY_TREE_SKIP_NAMES.has(entry.name)) continue;
       const fullPath = join(dir, entry.name);
       if (entry.isSymbolicLink()) {
         const rel = relative(rootDir, fullPath).split(sep).join("/");
@@ -1068,6 +1108,7 @@ export async function runParity(options = {}) {
           execCommand,
         );
       }
+      ensureParityGitExclude(templateRepoDir);
     }
 
     const runSingleTool = async (tool, parityCase, caseIdx) => {
@@ -1316,6 +1357,13 @@ export async function runParity(options = {}) {
                 },
               };
               return slotResult;
+            }
+            if (hostSession && hostPlan && tool === "lane" && hostRepoName) {
+              await ensureRemoteParityGitExclude({
+                driver: activeDriver,
+                muxHost: hostPlan.muxHost,
+                remoteRepoDir: `${hostSession.hostProjectsRunDir}/${slotId}/${hostRepoName}`,
+              });
             }
           } else {
             validateSetupStep(step, { nodePath: agentNodePath, stubPath: agentStubPath });

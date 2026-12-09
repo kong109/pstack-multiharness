@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -180,37 +179,20 @@ export async function cleanupRun(runDir) {
 }
 
 /**
- * @param {string} filePath
- * @returns {Promise<import("node:fs").WriteStream>}
- */
-function openAppendStream(filePath) {
-  return new Promise((resolveStream, rejectStream) => {
-    const stream = createWriteStream(filePath, { flags: "a" });
-    const onError = (err) => {
-      stream.destroy();
-      rejectStream(err);
-    };
-    stream.once("error", onError);
-    stream.once("open", () => {
-      stream.off("error", onError);
-      resolveStream(stream);
-    });
-  });
-}
-
-/**
- * @param {import("node:fs").WriteStream} stream
+ * @param {import("node:fs/promises").FileHandle} handle
+ * @param {string | Uint8Array} chunk
  * @returns {Promise<void>}
  */
-function closeStream(stream) {
-  return new Promise((resolveStream, rejectStream) => {
-    if (stream.destroyed || stream.writableEnded) {
-      resolveStream();
-      return;
+async function writeAll(handle, chunk) {
+  const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+  let offset = 0;
+  while (offset < buf.length) {
+    const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
+    if (bytesWritten <= 0) {
+      throw new Error("short write to run output file");
     }
-    stream.once("error", rejectStream);
-    stream.end(() => resolveStream());
-  });
+    offset += bytesWritten;
+  }
 }
 
 /**
@@ -239,17 +221,17 @@ export const command = {
       throw new UsageError('missing required flag "--run-dir"');
     }
 
-    /** @type {import("node:fs").WriteStream | null} */
-    let stdoutStream = null;
-    /** @type {import("node:fs").WriteStream | null} */
-    let stderrStream = null;
+    /** @type {import("node:fs/promises").FileHandle | null} */
+    let stdoutHandle = null;
+    /** @type {import("node:fs/promises").FileHandle | null} */
+    let stderrHandle = null;
     /** @type {(() => void) | null} */
     let onSigint = null;
 
     try {
       const spec = await readSpec(runDir);
-      stdoutStream = await openAppendStream(join(runDir, "stdout"));
-      stderrStream = await openAppendStream(join(runDir, "stderr"));
+      stdoutHandle = await open(join(runDir, "stdout"), "a");
+      stderrHandle = await open(join(runDir, "stderr"), "a");
 
       let spawnCmd;
       let spawnArgs;
@@ -281,10 +263,12 @@ export const command = {
       };
       process.on("SIGINT", onSigint);
 
-      const outStream = stdoutStream;
-      const errStream = stderrStream;
+      const outFh = stdoutHandle;
+      const errFh = stderrHandle;
       const stdoutDecoder = new StringDecoder("utf8");
       const stderrDecoder = new StringDecoder("utf8");
+      let outWriteChain = Promise.resolve();
+      let errWriteChain = Promise.resolve();
 
       const { code, signal } = await new Promise((resolveChild, rejectChild) => {
         let settled = false;
@@ -296,15 +280,15 @@ export const command = {
           } catch {}
           rejectChild(err);
         };
-        outStream.on("error", fail);
-        errStream.on("error", fail);
         child.stdout.on("data", (chunk) => {
-          outStream.write(chunk);
+          outWriteChain = outWriteChain.then(() => writeAll(outFh, chunk));
+          outWriteChain.catch(fail);
           const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
           if (text.length > 0) context.stdout.write(text);
         });
         child.stderr.on("data", (chunk) => {
-          errStream.write(chunk);
+          errWriteChain = errWriteChain.then(() => writeAll(errFh, chunk));
+          errWriteChain.catch(fail);
           const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
           if (text.length > 0) context.stderr.write(text);
         });
@@ -312,8 +296,6 @@ export const command = {
         child.on("close", (exitCode, exitSignal) => {
           if (settled) return;
           settled = true;
-          outStream.off("error", fail);
-          errStream.off("error", fail);
           resolveChild({ code: exitCode, signal: exitSignal });
         });
       });
@@ -328,9 +310,10 @@ export const command = {
       const tailErr = stderrDecoder.end();
       if (tailErr.length > 0) context.stderr.write(tailErr);
 
-      await Promise.all([closeStream(stdoutStream), closeStream(stderrStream)]);
-      stdoutStream = null;
-      stderrStream = null;
+      await Promise.all([outWriteChain, errWriteChain]);
+      await Promise.all([stdoutHandle.close(), stderrHandle.close()]);
+      stdoutHandle = null;
+      stderrHandle = null;
 
       await writeResult(runDir, {
         exitCode: typeof code === "number" ? code : null,
@@ -342,8 +325,8 @@ export const command = {
         process.off("SIGINT", onSigint);
         onSigint = null;
       }
-      stdoutStream?.destroy();
-      stderrStream?.destroy();
+      await stdoutHandle?.close().catch(() => {});
+      await stderrHandle?.close().catch(() => {});
 
       const msg = err instanceof Error ? err.message : String(err);
       context.stderr.write(`Execution failed: ${msg}\n`);

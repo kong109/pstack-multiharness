@@ -492,3 +492,29 @@ test("run executes Unix commands through bash -c", async () => {
     expect(res.stdout).toBe("one\ntwo\n");
   });
 });
+
+test("_exec catches EFBIG write errors cleanly across repeated runs and writes failure result", async () => {
+  if (process.platform === "win32") return;
+  await withTempDir(async (tmp) => {
+    const { stateDir } = await setupHarness(tmp);
+    const laneScript = join(import.meta.dir, "../plugins/pstack/skills/lane/scripts/lane.mjs");
+    for (let i = 0; i < 5; i++) {
+      const runDir = await createRun(stateDir, `efbig-${i}`, {
+        command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('x'.repeat(8192))"`,
+        worktreePath: tmp,
+      });
+      const res = spawnSync(
+        "bash",
+        [
+          "-c",
+          `ulimit -f 2 && exec ${JSON.stringify(process.execPath)} ${JSON.stringify(laneScript)} _exec --run-dir ${JSON.stringify(runDir)}`,
+        ],
+        { cwd: tmp, encoding: "utf8" },
+      );
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain("Execution failed:");
+      expect(res.stderr).not.toContain("Unhandled 'error' event");
+      expect(await readResult(runDir)).toEqual({ exitCode: 1, signal: null });
+    }
+  });
+});

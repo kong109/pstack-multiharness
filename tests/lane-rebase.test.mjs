@@ -140,8 +140,13 @@ async function createContext(cwd, rootDir, overrides = {}) {
   };
 }
 
-async function runLane(argv, { cwd, rootDir, overrides = {} }) {
-  const { ctx, driver, getStdout, getStderr } = await createContext(cwd, rootDir, overrides);
+async function runLane(argv, { cwd, rootDir, env = {}, ioFor = undefined, overrides = {} }) {
+  const mergedOverrides = {
+    ...overrides,
+    ...(Object.keys(env).length > 0 ? { env: { ...GIT_ENV, ...env, ...(overrides.env ?? {}) } } : {}),
+    ...(ioFor ? { ioFor } : {}),
+  };
+  const { ctx, driver, getStdout, getStderr } = await createContext(cwd, rootDir, mergedOverrides);
   const code = await main(argv, ctx);
   return { code, stdout: getStdout(), stderr: getStderr(), driver, ctx };
 }
@@ -1231,6 +1236,82 @@ test(
           branch: "same-offline",
         }),
       );
+      await writePointer(
+        seedCtx,
+        makeLaneRecord({
+          handle: "foreign-only-offline",
+          project: projB,
+          host: "foreign-offline",
+          mux: "rex",
+          worktree: "/remote/projects/proj-b__worktrees/foreign-only-offline",
+          branch: "foreign-only-offline",
+        }),
+      );
+      const pulledAOfflineBWt = await addWorktree(
+        cloneA,
+        join(tmp, "host-wt", "pulled-a-offline-b"),
+        "feat/pulled-a-offline-b",
+      );
+      const pulledAOfflineBLane = makeLaneRecord({
+        handle: "pulled-a-offline-b",
+        project: projA,
+        host: "buildbox",
+        mux: "rex",
+        worktree: pulledAOfflineBWt,
+        branch: "feat/pulled-a-offline-b",
+        homecoming: {
+          stage: "pulled",
+          head: git(pulledAOfflineBWt, ["rev-parse", "HEAD"]),
+          local: join(tmp, "absent-pulled-a-offline-b"),
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+      await writeLane(seedCtx.local, pulledAOfflineBLane);
+      await writePointer(seedCtx, pulledAOfflineBLane);
+      await writePointer(
+        seedCtx,
+        makeLaneRecord({
+          handle: "pulled-a-offline-b",
+          project: projB,
+          host: "foreign-offline",
+          mux: "rex",
+          worktree: "/remote/projects/proj-b__worktrees/pulled-a-offline-b",
+          branch: "pulled-a-offline-b",
+        }),
+      );
+
+      const foreignAmbigBWt = await addWorktree(
+        cloneB,
+        join(tmp, "host-wt", "foreign-ambig-b"),
+        "foreign-ambig",
+      );
+      const foreignAmbigBLane = makeLaneRecord({
+        handle: "foreign-ambig",
+        project: projB,
+        host: "buildbox",
+        mux: "rex",
+        worktree: foreignAmbigBWt,
+        branch: "foreign-ambig",
+      });
+      await writeLane(seedCtx.local, foreignAmbigBLane);
+      await writePointer(seedCtx, foreignAmbigBLane);
+
+      const repoC = await initRepo(join(tmp, "proj-c"));
+      const foreignAmbigCWt = await addWorktree(
+        repoC,
+        worktreePath(repoC, "foreign-ambig"),
+        "foreign-ambig",
+      );
+      const foreignAmbigCLane = makeLaneRecord({
+        handle: "foreign-ambig",
+        project: await projectOf(seedCtx.local, repoC),
+        host: "local",
+        worktree: foreignAmbigCWt,
+        branch: "foreign-ambig",
+      });
+      await writeLane(seedCtx.local, foreignAmbigCLane);
+      await writePointer(seedCtx, foreignAmbigCLane);
 
       const rows = [
         {
@@ -1292,6 +1373,30 @@ test(
           expectProject: projA,
         },
         {
+          caseName: "unqualified handle pulled in Project A with offline pointer in Project B resolves A without contacting B host",
+          cwd: repoA,
+          selector: "pulled-a-offline-b",
+          expectHost: "buildbox",
+          expectHandle: "pulled-a-offline-b",
+          expectProject: projA,
+          forbidContactHost: "foreign-offline",
+        },
+        {
+          caseName: "unqualified handle missing in Project A with offline pointer in Project B returns notFound without contacting B host",
+          cwd: repoA,
+          selector: "foreign-only-offline",
+          expectErrorKind: "error",
+          expectErrorContains: "Worktree 'foreign-only-offline' not found",
+          forbidContactHost: "foreign-offline",
+        },
+        {
+          caseName: "unqualified handle missing in Project A with active lanes in Projects B and C returns notFound",
+          cwd: repoA,
+          selector: "foreign-ambig",
+          expectErrorKind: "error",
+          expectErrorContains: "Worktree 'foreign-ambig' not found",
+        },
+        {
           caseName: "unqualified handle inside Project A ignores pulled lane only in Project B",
           cwd: repoA,
           selector: "pulled-only-b",
@@ -1325,10 +1430,13 @@ test(
 
       for (const action of /** @type {const} */ (["merge", "rebase"])) {
         for (const row of rows) {
+          /** @type {string[]} */
+          const contactedHosts = [];
           const { ctx } = await createContext(row.cwd, tmp, {
             ioFor: async (host) => {
-              if (host === "downbox") {
-                throw new Error("host 'downbox' is unreachable");
+              contactedHosts.push(host);
+              if (host === "downbox" || host === "foreign-offline") {
+                throw new Error(`host '${host}' is unreachable`);
               }
               return seedCtx.local;
             },
@@ -1359,9 +1467,50 @@ test(
               expect(target.lane?.project, `${action} / ${row.caseName}`).toBe(row.expectProject);
             }
           }
+          if (row.forbidContactHost) {
+            expect(contactedHosts, `${action} / ${row.caseName}`).not.toContain(
+              row.forbidContactHost,
+            );
+          }
         }
       }
     });
   },
   60_000,
 );
+
+test("tag sharing the base branch name does not shadow refs/heads during rebase", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-tag-rebase"), "feat-tag");
+    git(repo, ["tag", "main", "HEAD"]);
+    await commitFile(repo, "advanced.txt", "new main\n", "advance main");
+    await commitFile(wt, "feat.txt", "feat work\n", "feat commit");
+
+    const res = await runLane(["rebase", "feat-tag"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(await readFile(join(wt, "advanced.txt"), "utf8")).toBe("new main\n");
+    expect(await readFile(join(wt, "feat.txt"), "utf8")).toBe("feat work\n");
+  });
+});
+
+test("cross-project qualified remote rebase from another repo refuses clearly", async () => {
+  await withTempDir(async (tmp) => {
+    const { hostWorktree, project } = await setupRemoteFixture(tmp, {
+      handle: "rem-other-proj",
+      branch: "feat/other-proj",
+      base: "main",
+    });
+    const beforeSha = git(hostWorktree, ["rev-parse", "HEAD"]);
+    const otherLocalRepo = await initRepo(join(tmp, "other-local"));
+
+    const res = await runLane(["rebase", `${project}:rem-other-proj`], {
+      cwd: otherLocalRepo,
+      rootDir: tmp,
+    });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(`for project '${project}'`);
+    expect(res.stderr).toContain(`run from a checkout of '${project}'`);
+    expect(git(hostWorktree, ["rev-parse", "HEAD"])).toBe(beforeSha);
+  });
+});

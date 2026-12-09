@@ -20,7 +20,7 @@ import {
 } from "../git.mjs";
 import { comeHome } from "../homecoming.mjs";
 import { runHooks } from "../hooks.mjs";
-import { readLane, sessionName, writeLane } from "../lanes.mjs";
+import { projectOf, readLane, sessionName, writeLane } from "../lanes.mjs";
 import { removeLane } from "../teardown.mjs";
 import { hasRebaseConflict, hasUnmergedEntries, resolveCommandTarget } from "./rebase.mjs";
 
@@ -77,17 +77,20 @@ function errorDetail(err) {
 
 /**
  * Determine from repository state whether a merge stopped on a conflict
- * (unmerged index entries or `MERGE_HEAD` present).
+ * (unmerged index entries, `MERGE_HEAD`, or `SQUASH_MSG` for `--squash`).
  *
  * @param {import("../types.mjs").Io} io
  * @param {string} worktree
+ * @param {{ squash?: boolean }} [opts]
  * @returns {Promise<boolean>}
  */
-async function hasMergeConflict(io, worktree) {
+async function hasMergeConflict(io, worktree, opts = {}) {
   if (await hasUnmergedEntries(io, worktree)) return true;
   const dir = await probeGitDir(io, worktree);
   if (!dir) return false;
-  return (await io.read(resolve(dir, "MERGE_HEAD"))) !== null;
+  if ((await io.read(resolve(dir, "MERGE_HEAD"))) !== null) return true;
+  if (opts.squash && (await io.read(resolve(dir, "SQUASH_MSG"))) !== null) return true;
+  return false;
 }
 
 /**
@@ -388,7 +391,7 @@ export async function executeLocalMerge(context, opts) {
   if (strategy === "rebase") {
     context.stdout.write(`Rebasing '${branch}' onto '${targetBranch}'...\n`);
     try {
-      await rebaseOnto(context.local, sourceWorktree, targetBranch);
+      await rebaseOnto(context.local, sourceWorktree, `refs/heads/${targetBranch}`);
     } catch (err) {
       if (await hasRebaseConflict(context.local, sourceWorktree)) {
         throw new MergeConflictError(
@@ -398,7 +401,9 @@ export async function executeLocalMerge(context, opts) {
       throw new LaneError("error", errorDetail(err));
     }
     try {
-      await mergeInWorktree(context.local, targetWorktree, branch, { noEdit: true });
+      await mergeInWorktree(context.local, targetWorktree, `refs/heads/${branch}`, {
+        noEdit: true,
+      });
     } catch (err) {
       if (await hasMergeConflict(context.local, targetWorktree)) {
         try {
@@ -411,9 +416,11 @@ export async function executeLocalMerge(context, opts) {
     }
   } else if (strategy === "squash") {
     try {
-      await mergeInWorktree(context.local, targetWorktree, branch, { squash: true });
+      await mergeInWorktree(context.local, targetWorktree, `refs/heads/${branch}`, {
+        squash: true,
+      });
     } catch (err) {
-      if (await hasMergeConflict(context.local, targetWorktree)) {
+      if (await hasMergeConflict(context.local, targetWorktree, { squash: true })) {
         try {
           await resetHard(context.local, targetWorktree, "HEAD");
         } catch {}
@@ -426,7 +433,9 @@ export async function executeLocalMerge(context, opts) {
     await runGitCommit(context, targetWorktree, "Failed to commit squashed changes");
   } else {
     try {
-      await mergeInWorktree(context.local, targetWorktree, branch, { noEdit: true });
+      await mergeInWorktree(context.local, targetWorktree, `refs/heads/${branch}`, {
+        noEdit: true,
+      });
     } catch (err) {
       if (await hasMergeConflict(context.local, targetWorktree)) {
         try {
@@ -527,6 +536,20 @@ export const command = {
       const branch = target.branch ?? lane.branch;
       if (!branch) {
         throw new LaneError("error", "Cannot merge a worktree in detached HEAD state.");
+      }
+
+      if (lane.homecoming?.stage !== "pulled") {
+        const cwdMainRoot = (await probeGitDir(context.local, context.cwd))
+          ? await mainWorktreeRoot(context.local, context.cwd)
+          : null;
+        const cwdProject = cwdMainRoot ? await projectOf(context.local, cwdMainRoot) : null;
+        if (!cwdMainRoot || cwdProject !== lane.project) {
+          const fromLabel = cwdProject ?? "outside any git repository";
+          throw new LaneError(
+            "error",
+            `Cannot merge remote lane '${lane.handle}' for project '${lane.project}' from ${fromLabel}; run from a checkout of '${lane.project}'.`,
+          );
+        }
       }
 
       const resumingConflicted =

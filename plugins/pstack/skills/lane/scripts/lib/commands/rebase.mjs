@@ -17,6 +17,7 @@ import {
   allLanes,
   findLane,
   findTarget,
+  listLanes,
   listPointers,
   projectOf,
   worktreePath,
@@ -175,84 +176,140 @@ export async function resolveCommandTarget(context, name, opts) {
 
   /** @type {Target | null} */
   let target = null;
-  let notFound = false;
 
-  try {
-    const found = await findTarget(context, name);
-    let inCurrentProject = true;
-    if (
-      currentProject !== null &&
-      name !== null &&
-      !isQualified &&
-      found.lane &&
-      found.lane.project !== currentProject
-    ) {
-      if (found.host === "local" && cwdMainRoot !== null) {
-        try {
-          const foundMainRoot = await mainWorktreeRoot(context.local, found.worktree);
-          inCurrentProject = await samePath(foundMainRoot, cwdMainRoot);
-        } catch {
-          inCurrentProject = false;
-        }
-      } else {
-        inCurrentProject = false;
+  if (currentProject !== null && cwdMainRoot !== null && name !== null && !isQualified) {
+    const localItems = await listLanes(context.local, cwdMainRoot, { host: "local" });
+    const { lanes: projLanes, unreachable } = await allLanes(context, {
+      project: currentProject,
+      pulled: true,
+    });
+
+    /** @type {Map<string, Lane>} */
+    const trackedByKey = new Map();
+    for (const l of projLanes) {
+      const key = `${l.host}\0${normalizeGitPath(l.worktree)}`;
+      trackedByKey.set(key, l);
+    }
+    for (const item of localItems) {
+      if (item.foreign || !item.lane) continue;
+      const key = `local\0${normalizeGitPath(item.worktree)}`;
+      if (!trackedByKey.has(key)) {
+        trackedByKey.set(key, item.lane);
       }
     }
-    if (!inCurrentProject) {
-      notFound = true;
-    } else {
-      target = found;
+
+    const tracked = [...trackedByKey.values()];
+    const trackedByHandle = tracked.filter((l) => l.handle === name);
+    const trackedMatches =
+      trackedByHandle.length > 0 ? trackedByHandle : tracked.filter((l) => l.branch === name);
+
+    if (trackedMatches.length > 1) {
+      throw new LaneError("ambiguous", `Ambiguous target '${name}'`);
     }
-  } catch (err) {
-    if (err instanceof LaneError && err.kind === "ambiguous" && name !== null) {
-      let candidate = null;
-      try {
-        const found = await findLane(context, name);
-        const projectAllowed =
-          currentProject === null || isQualified || found.project === currentProject;
-        if (found.host !== "local" && found.homecoming !== null && projectAllowed) {
-          candidate = found;
+    if (trackedMatches.length === 1) {
+      const matched = trackedMatches[0];
+      target = {
+        lane: matched,
+        worktree: matched.worktree,
+        branch: matched.branch,
+        host: matched.host,
+      };
+    } else {
+      const untracked = localItems.filter((item) => !item.foreign && !item.lane);
+      const untrackedByDir = untracked.filter(
+        (item) => basename(normalizeGitPath(item.worktree)) === name,
+      );
+      const untrackedMatches =
+        untrackedByDir.length > 0
+          ? untrackedByDir
+          : untracked.filter((item) => item.branch === name);
+
+      if (untrackedMatches.length > 1) {
+        throw new LaneError("ambiguous", `Ambiguous target '${name}'`);
+      }
+      if (untrackedMatches.length === 1) {
+        const matched = untrackedMatches[0];
+        target = {
+          lane: null,
+          worktree: matched.worktree,
+          branch: matched.branch,
+          host: "local",
+        };
+      } else {
+        if (unreachable.length > 0) {
+          const unreachableSet = new Set(unreachable);
+          for (const ptr of await listPointers(context)) {
+            if (
+              ptr.host === "local" ||
+              ptr.forgotten ||
+              ptr.project !== currentProject ||
+              !unreachableSet.has(ptr.host)
+            ) {
+              continue;
+            }
+            if (ptr.handle === name || ptr.branch === name) {
+              throw new LaneError(
+                "error",
+                `Cannot reach '${ptr.host}' for lane '${ptr.handle}'`,
+              );
+            }
+          }
         }
-      } catch {}
-      if (!candidate) {
+        throw new LaneError(
+          "error",
+          `Worktree '${name}' not found. Use 'lane list' to see available worktrees.`,
+        );
+      }
+    }
+  } else {
+    let notFound = false;
+    try {
+      target = await findTarget(context, name);
+    } catch (err) {
+      if (err instanceof LaneError && err.kind === "ambiguous" && name !== null) {
+        let candidate = null;
+        try {
+          const found = await findLane(context, name);
+          if (found.host !== "local" && found.homecoming !== null) {
+            candidate = found;
+          }
+        } catch {}
+        if (!candidate) {
+          throw err;
+        }
+        target = {
+          lane: candidate,
+          worktree: candidate.worktree,
+          branch: candidate.branch,
+          host: candidate.host,
+        };
+      } else if (err instanceof LaneError && err.kind === "notFound") {
+        notFound = true;
+      } else {
         throw err;
       }
-      target = {
-        lane: candidate,
-        worktree: candidate.worktree,
-        branch: candidate.branch,
-        host: candidate.host,
-      };
-    } else if (err instanceof LaneError && err.kind === "notFound") {
-      notFound = true;
-    } else {
-      throw err;
     }
-  }
 
-  if (notFound) {
-    let pulled = null;
-    if (name !== null) {
-      const laneQuery =
-        !isQualified && currentProject !== null
-          ? { project: currentProject, pulled: true }
-          : { pulled: true };
-      const { lanes } = await allLanes(context, laneQuery);
-      pulled = matchPulledLane(lanes, name, currentProject, mainRootBase);
-    }
-    if (pulled) {
-      target = {
-        lane: pulled,
-        worktree: pulled.worktree,
-        branch: pulled.branch,
-        host: pulled.host,
-      };
-    } else {
-      const label = name ?? context.cwd;
-      throw new LaneError(
-        "error",
-        `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
-      );
+    if (notFound) {
+      let pulled = null;
+      if (name !== null) {
+        const { lanes } = await allLanes(context, { pulled: true });
+        pulled = matchPulledLane(lanes, name, currentProject, mainRootBase);
+      }
+      if (pulled) {
+        target = {
+          lane: pulled,
+          worktree: pulled.worktree,
+          branch: pulled.branch,
+          host: pulled.host,
+        };
+      } else {
+        const label = name ?? context.cwd;
+        throw new LaneError(
+          "error",
+          `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
+        );
+      }
     }
   }
 
@@ -394,7 +451,18 @@ export const command = {
       }
 
       const config = await context.config();
-      const mainRoot = await mainWorktreeRoot(context.local, context.cwd);
+      const cwdMainRoot = (await probeGitDir(context.local, context.cwd))
+        ? await mainWorktreeRoot(context.local, context.cwd)
+        : null;
+      const cwdProject = cwdMainRoot ? await projectOf(context.local, cwdMainRoot) : null;
+      if (!cwdMainRoot || cwdProject !== lane.project) {
+        const fromLabel = cwdProject ?? "outside any git repository";
+        throw new LaneError(
+          "error",
+          `Cannot rebase remote lane '${lane.handle}' for project '${lane.project}' from ${fromLabel}; run from a checkout of '${lane.project}'.`,
+        );
+      }
+      const mainRoot = cwdMainRoot;
       const baseBranch = await resolveRebaseBase(context, mainRoot, config, typedTarget);
 
       await ensurePushed(context.local, mainRoot, baseBranch);
@@ -419,7 +487,7 @@ export const command = {
         refspec: `refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`,
       });
       try {
-        await rebaseOnto(hostIo, lane.worktree, `origin/${baseBranch}`);
+        await rebaseOnto(hostIo, lane.worktree, `refs/remotes/origin/${baseBranch}`);
       } catch (err) {
         if (await hasRebaseConflict(hostIo, lane.worktree)) {
           throw rebaseConflictError(lane.worktree);
@@ -437,7 +505,7 @@ export const command = {
 
     context.stdout.write(`Rebasing '${branch}' onto '${baseBranch}'...\n`);
     try {
-      await rebaseOnto(context.local, target.worktree, baseBranch);
+      await rebaseOnto(context.local, target.worktree, `refs/heads/${baseBranch}`);
     } catch (err) {
       if (await hasRebaseConflict(context.local, target.worktree)) {
         throw rebaseConflictError(target.worktree);

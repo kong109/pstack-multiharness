@@ -1482,3 +1482,75 @@ test(
   },
   30_000,
 );
+
+test(
+  "merge --squash with rerere.enabled=true and rerere.autoupdate=true resets clean and enters conflicted stage for remote",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"), { "shared.txt": "base\n" });
+      git(repo, ["config", "rerere.enabled", "true"]);
+      git(repo, ["config", "rerere.autoupdate", "true"]);
+      const wt = await addWorktree(repo, join(tmp, "wt-autoupdate"), "feat-autoupdate");
+      await commitFile(wt, "shared.txt", "branch-side\n", "branch edit");
+      await commitFile(repo, "shared.txt", "main-side\n", "main edit");
+
+      // Record a rerere resolution for this exact conflict
+      spawnSync("git", ["merge", "feat-autoupdate"], { cwd: repo, env: GIT_ENV });
+      await writeRelFile(repo, "shared.txt", "resolved\n");
+      git(repo, ["add", "shared.txt"]);
+      git(repo, ["commit", "-m", "record rerere"]);
+      git(repo, ["reset", "--hard", "HEAD~1"]);
+
+      const sqRes = await runLane(["merge", "--squash", "feat-autoupdate"], {
+        cwd: repo,
+        rootDir: tmp,
+      });
+      expect(sqRes.code).toBe(1);
+      expect(sqRes.stderr).toContain("Merge failed due to conflicts. Target worktree kept clean.");
+      expect(git(repo, ["status", "--porcelain"])).toBe("");
+      expect(existsSync(join(repo, ".git", "SQUASH_MSG"))).toBe(false);
+      expect(existsSync(wt)).toBe(true);
+    });
+  },
+  30_000,
+);
+
+test("tag sharing a branch name does not shadow the branch during merge", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-topic"), "topic");
+    git(repo, ["tag", "topic", "HEAD"]);
+    await commitFile(wt, "topic.txt", "real-topic-work\n", "topic commit");
+
+    const res = await runLane(["merge", "topic"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(await readFile(join(repo, "topic.txt"), "utf8")).toBe("real-topic-work\n");
+    expect(existsSync(wt)).toBe(false);
+  });
+});
+
+test(
+  "cross-project qualified remote merge from another repo refuses clearly",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { remoteWt, driver, lane } = await setupRemoteFixture(
+        tmp,
+        "rem-other-proj",
+        "rem-other-proj",
+      );
+      await commitFile(remoteWt, "rem.txt", "remote work\n", "remote work");
+      const otherLocalRepo = await initRepo(join(tmp, "other-local"));
+
+      const res = await runLane(["merge", `${lane.project}:rem-other-proj`], {
+        cwd: otherLocalRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain(`for project '${lane.project}'`);
+      expect(res.stderr).toContain(`run from a checkout of '${lane.project}'`);
+      expect(existsSync(remoteWt)).toBe(true);
+    });
+  },
+  30_000,
+);

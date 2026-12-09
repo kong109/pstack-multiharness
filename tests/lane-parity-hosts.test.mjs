@@ -3953,3 +3953,196 @@ describe("PR #217 round 2 review fixes (9 act-on + 1 consider)", () => {
     expect(existsSync(join(root, ".local"))).toBe(false);
   });
 });
+
+describe("issue #361: remote-doctor-host isolated projects dir and active-mux filtering", () => {
+  test("buildHostLaneTable scopes host mux keys to the active mux when mux is provided", () => {
+    const operatorHosts = {
+      "linux-host": {
+        os: "linux",
+        projects: "/srv/projects/",
+        rex: "linux-host",
+        tuios: "linux-tuios",
+        herdr: "linux-herdr",
+      },
+      "macos-host": {
+        os: "macos",
+        projects: "~/projects",
+        rex: "macos-host",
+        herdr: "macos-herdr",
+      },
+    };
+
+    const rexTable = buildHostLaneTable(operatorHosts, "lp-361", "0l", {
+      targetHostName: "linux-host",
+      targetHostHome: "/home/dev",
+      mux: "rex",
+    });
+    expect(rexTable["linux-host"]).toEqual({
+      os: "linux",
+      projects: "/srv/projects/lp-361/0l",
+      rex: "linux-host",
+    });
+    expect(rexTable["macos-host"]).toEqual({
+      os: "macos",
+      projects: "~/projects/lp-361/0l",
+      rex: "macos-host",
+    });
+
+    const herdrTable = buildHostLaneTable(operatorHosts, "lp-361", "0l", {
+      targetHostName: "linux-host",
+      targetHostHome: "/home/dev",
+      mux: "herdr",
+    });
+    expect(herdrTable["linux-host"]).toEqual({
+      os: "linux",
+      projects: "/srv/projects/lp-361/0l",
+      herdr: "linux-herdr",
+    });
+    expect(herdrTable["linux-host"].rex).toBeUndefined();
+    expect(herdrTable["linux-host"].tuios).toBeUndefined();
+
+    const tuiosTable = buildHostLaneTable(operatorHosts, "lp-361", "0l", {
+      targetHostName: "linux-host",
+      targetHostHome: "/home/dev",
+      mux: "tuios",
+    });
+    expect(tuiosTable["linux-host"]).toEqual({
+      os: "linux",
+      projects: "/srv/projects/lp-361/0l",
+      tuios: "linux-tuios",
+    });
+    expect(tuiosTable["linux-host"].rex).toBeUndefined();
+    expect(tuiosTable["linux-host"].herdr).toBeUndefined();
+  });
+
+  test("remote-doctor-host creates run-scoped projects dir before lane runs, scopes mux keys to active mux, and cleans up with zero leftovers", async () => {
+    const fx = setupHostFixture({
+      hostMuxMappings: { rex: "linux-host", tuios: "linux-tuios", herdr: "linux-herdr" },
+      includeWorkrexRemote: false,
+      includeHostBinary: false,
+      shimMode: "absent",
+    });
+
+    let inspectedLaneConfig = null;
+    let slotProjectsDirExistedDuringRun = false;
+    let slotProjectsDirIsDirectory = false;
+    let slotProjectsDir = null;
+
+    const res = await runParity({
+      host: "linux-host",
+      mux: "rex",
+      only: "lane",
+      prefix: "probe-361",
+      cases: [
+        {
+          name: "remote-doctor-host",
+          command: "remote",
+          setup: [],
+          argv: ["remote", "doctor", "{host}"],
+          compare: ["exit"],
+        },
+      ],
+      laneEntry: { path: fx.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: fx.driver,
+      operatorConfigDir: fx.opConfigDir,
+      operatorWorkrexConfigPath: fx.opWxConfigPath,
+      execCommand: fx.baseExecCommand,
+      execTool: async ({ env }) => {
+        inspectedLaneConfig = parseYaml(
+          readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"),
+        );
+        slotProjectsDir = inspectedLaneConfig.hosts["linux-host"].projects;
+        slotProjectsDirExistedDuringRun = existsSync(slotProjectsDir);
+        slotProjectsDirIsDirectory =
+          slotProjectsDirExistedDuringRun && lstatSync(slotProjectsDir).isDirectory();
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(inspectedLaneConfig.hosts["linux-host"]).toEqual({
+      os: "linux",
+      projects: join(fx.fakeHostProjects, res.runPrefix, "0l").replace(/\\/g, "/"),
+      rex: "linux-host",
+    });
+    expect(inspectedLaneConfig.hosts["linux-host"].herdr).toBeUndefined();
+    expect(inspectedLaneConfig.hosts["linux-host"].tuios).toBeUndefined();
+    expect(slotProjectsDirExistedDuringRun).toBe(true);
+    expect(slotProjectsDirIsDirectory).toBe(true);
+    expect(existsSync(slotProjectsDir)).toBe(false);
+    expect(existsSync(join(fx.fakeHostProjects, res.runPrefix))).toBe(false);
+  });
+
+  test("prepareHostProjectsSlot enforces U03 run-prefix and slotId path containment refusals", async () => {
+    const hostsMod = await import("../tools/lane-parity/hosts.mjs");
+    expect(typeof hostsMod.prepareHostProjectsSlot).toBe("function");
+
+    const root = makeTempDir("lp-361-guard-");
+    const driver = createTestDriver({ id: "rex" });
+    const base = join(root, "projects").replace(/\\/g, "/");
+    const runDir = `${base}/lp-361`;
+    mkdirSync(runDir, { recursive: true });
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: runDir },
+        slotId: "../escape",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: base },
+        slotId: "0l",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: "~/projects/lp-361" },
+        slotId: "0l",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: `${base}/other-prefix` },
+        slotId: "0l",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: runDir },
+        slotId: "0l",
+        runPrefix: "",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    const created = await hostsMod.prepareHostProjectsSlot({
+      driver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsBase: base, hostProjectsRunDir: runDir },
+      slotId: "0l",
+      runPrefix: "lp-361",
+    });
+    expect(created).toBe(`${runDir}/0l`);
+    expect(existsSync(created)).toBe(true);
+    expect(lstatSync(created).isDirectory()).toBe(true);
+  });
+});

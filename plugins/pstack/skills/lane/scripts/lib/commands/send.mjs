@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { resolveAgent } from "../agents.mjs";
 import { UsageError } from "../cli.mjs";
 import { LaneError } from "../errors.mjs";
-import { findLane, writeSent } from "../lanes.mjs";
+import { findLane, projectOf, writeSent } from "../lanes.mjs";
 import { deliverToAgent, placeBrief } from "../session.mjs";
 import {
   formatElapsed,
@@ -24,7 +24,9 @@ import {
 
 export const AGENT_STARTUP_MS = 5_000;
 const MAX_SAME_SECOND_RETRIES = 3;
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const IS_DIR_SCRIPT =
+  'const fs=require("node:fs");try{process.exit(fs.statSync(process.argv[1]).isDirectory()?0:44)}catch{process.exit(44)}';
 
 /** @type {ReadonlySet<TargetStatus>} */
 const VALID_UNTIL = new Set(["working", "waiting", "done"]);
@@ -136,23 +138,65 @@ function decodeUtf8Strict(bytes, label) {
 }
 
 /**
- * @param {string} worktree
- * @param {string | undefined} relDir
- * @param {"macos" | "linux" | "windows"} os
- * @returns {string}
+ * @param {AgentObservation | null | undefined} seen
+ * @returns {boolean}
  */
-function resolveWorkingDir(worktree, relDir, os) {
-  const cleaned =
-    typeof relDir === "string"
-      ? relDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
-      : "";
-  if (!cleaned || cleaned === ".") {
-    return worktree;
+function isSameHostSecond(seen) {
+  if (sameSecond(seen)) return true;
+  if (
+    seen == null ||
+    seen.state === "working" ||
+    typeof seen.changedAt !== "string" ||
+    typeof seen.now !== "string"
+  ) {
+    return false;
   }
-  const sep = os === "windows" ? "\\" : "/";
-  const base = worktree.replace(/[\\/]+$/, "");
-  const rel = os === "windows" ? cleaned.replace(/\//g, "\\") : cleaned;
-  return `${base}${sep}${rel}`;
+  const changedMs = Date.parse(seen.changedAt);
+  const nowMs = Date.parse(seen.now);
+  if (!Number.isFinite(changedMs) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  return Math.floor(changedMs / 1000) >= Math.floor(nowMs / 1000);
+}
+
+/**
+ * @param {Context} context
+ * @param {import("../types.mjs").Io} io
+ * @param {import("../types.mjs").Lane} lane
+ * @param {import("../types.mjs").Config} cfg
+ * @returns {Promise<string>}
+ */
+async function resolveWorkingDir(context, io, lane, cfg) {
+  const loc = cfg.location;
+  if (!loc || typeof loc.dir !== "string" || typeof loc.relDir !== "string") {
+    return lane.worktree;
+  }
+
+  let cfgProject = null;
+  try {
+    cfgProject = await projectOf(context.local, loc.dir);
+  } catch {
+    return lane.worktree;
+  }
+  if (cfgProject !== lane.project) {
+    return lane.worktree;
+  }
+
+  const rawParts = io.os === "windows" ? loc.relDir.split(/[\\/]+/) : loc.relDir.split("/");
+  const parts = rawParts.filter((seg) => seg.length > 0 && seg !== ".");
+  if (parts.length === 0 || parts.includes("..")) {
+    return lane.worktree;
+  }
+
+  const sep = io.os === "windows" ? "\\" : "/";
+  const base =
+    io.os === "windows"
+      ? lane.worktree.replace(/[\\/]+$/, "")
+      : lane.worktree.replace(/\/+$/, "");
+  const candidate = `${base}${sep}${parts.join(sep)}`;
+
+  const res = await io.exec(["node", "-e", IS_DIR_SCRIPT, "--", candidate]);
+  return res.code === 0 ? candidate : lane.worktree;
 }
 
 /**
@@ -266,7 +310,7 @@ export async function sendToLane(context, opts, hooks = {}) {
   let deliveryText = content;
   if (!isInlineSingleLine) {
     io = await context.ioFor(lane.host, lane.mux);
-    const workingDir = resolveWorkingDir(lane.worktree, cfg.location?.relDir, io.os);
+    const workingDir = await resolveWorkingDir(context, io, lane, cfg);
     deliveryText = await placeBrief(io, {
       workingDir,
       text: content,
@@ -296,7 +340,7 @@ export async function sendToLane(context, opts, hooks = {}) {
   }
 
   for (let attempt = 0; attempt < MAX_SAME_SECOND_RETRIES; attempt++) {
-    if (!sameSecond(seen)) break;
+    if (!isSameHostSecond(seen)) break;
     await sleepNext({ now: context.now });
     seen = await driver.status(lane.session);
     if (seen === null) {
@@ -308,7 +352,7 @@ export async function sendToLane(context, opts, hooks = {}) {
   await deliverToAgent(driver, lane.session, deliveryText, agentLaunch);
 
   const sentNow = context.now();
-  const hasBaseline = !sameSecond(seen) && seen.changedAt !== null;
+  const hasBaseline = !isSameHostSecond(seen) && seen.changedAt !== null;
   /** @type {SentTurn} */
   const fence = {
     at: sentNow.toISOString(),
@@ -316,10 +360,10 @@ export async function sendToLane(context, opts, hooks = {}) {
     changedAt: hasBaseline ? seen.changedAt : null,
   };
 
-  if (io === null) {
-    io = await context.ioFor(lane.host, lane.mux);
-  }
   try {
+    if (io === null) {
+      io = await context.ioFor(lane.host, lane.mux);
+    }
     await writeSent(io, lane.worktree, fence);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);

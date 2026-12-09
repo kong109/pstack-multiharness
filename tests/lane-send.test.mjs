@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -732,7 +733,7 @@ test("re-checks status after placeBrief so a transition to blocked aborts delive
         ...io,
         async put(localPath, hostPath) {
           await origPut(localPath, hostPath);
-          if (hostPath.includes(".lane/brief-")) {
+          if (hostPath.replace(/\\/g, "/").includes(".lane/brief-")) {
             env.driver.setStatus(env.session, {
               state: "blocked",
               changedAt: env.now().toISOString(),
@@ -831,5 +832,160 @@ test("rejects whitespace-padded --until values with exit 2 before lane lookup", 
     );
     expect(code).toBe(2);
     expect(env.getStderr()).toContain("invalid --until status");
+  });
+});
+
+test("same-second timestamped idle retries and omits baseline after 3 retries", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-idle-ss", handle: "iss" });
+    const sameSecIso = env.now().toISOString();
+    env.driver.setStatus(env.session, {
+      state: "idle",
+      changedAt: sameSecIso,
+      now: sameSecIso,
+    });
+
+    let sleeps = 0;
+    const code = await sendToLane(
+      env.ctx,
+      { name: "iss", text: "go", wait: false, until: ["done", "waiting"], timeoutSecs: null },
+      {
+        sleepToNextSecond: async () => {
+          sleeps++;
+          env.advanceNow(1_000);
+          env.driver.setStatus(env.session, {
+            state: "idle",
+            changedAt: sameSecIso,
+            now: env.now().toISOString(),
+          });
+        },
+      },
+    );
+    expect(code).toBe(0);
+    expect(sleeps).toBe(1);
+    const sent = await readSent(env.ctx.local, env.wt);
+    expect(sent.state).toBe("idle");
+    expect(sent.changedAt).toBe(sameSecIso);
+
+    const envRetry = await setupLane(tmp, { repoName: "repo-idle-ss-max", handle: "ism" });
+    const stuckIso = envRetry.now().toISOString();
+    envRetry.driver.setStatus(envRetry.session, {
+      state: "idle",
+      changedAt: stuckIso,
+      now: stuckIso,
+    });
+    let maxSleeps = 0;
+    const codeMax = await sendToLane(
+      envRetry.ctx,
+      { name: "ism", text: "go", wait: false, until: ["done", "waiting"], timeoutSecs: null },
+      {
+        sleepToNextSecond: async () => {
+          maxSleeps++;
+        },
+      },
+    );
+    expect(codeMax).toBe(0);
+    expect(maxSleeps).toBe(3);
+    const sentNull = await readSent(envRetry.ctx.local, envRetry.wt);
+    expect(sentNull.state).toBeNull();
+    expect(sentNull.changedAt).toBeNull();
+  });
+});
+
+test("resolveWorkingDir falls back on missing subdir, ignores cross-project relDir, and keeps POSIX backslash", async () => {
+  await withTempDir(async (tmp) => {
+    const envMissing = await setupLane(tmp, { repoName: "repo-miss-sub", handle: "ms" });
+    const origCfgMiss = envMissing.ctx.config.bind(envMissing.ctx);
+    envMissing.ctx.config = async (opts) => {
+      const cfg = await origCfgMiss(opts);
+      return {
+        ...cfg,
+        location: { file: join(envMissing.repo, "missing-app/.lane.yaml"), dir: envMissing.repo, relDir: "missing-app" },
+      };
+    };
+    const missCode = await main(["send", "ms", "line1\nline2"], envMissing.ctx);
+    expect(missCode).toBe(0);
+    expect(existsSync(join(envMissing.wt, "missing-app"))).toBe(false);
+    const missMatch = envMissing.driver.calls.send[0].text.match(/(\.lane\/brief-[^.\s]+\.md)/);
+    expect(missMatch).not.toBeNull();
+    expect(await readFile(join(envMissing.wt, missMatch[1]), "utf8")).toBe("line1\nline2");
+
+    const envOther = await setupLane(tmp, { repoName: "repo-other", handle: "ot" });
+    const otherApp = join(envOther.wt, "app");
+    await mkdir(otherApp, { recursive: true });
+    const callerRepo = join(tmp, "repo-caller");
+    await mkdir(join(callerRepo, "app"), { recursive: true });
+    git(callerRepo, ["init", "-b", "main"]);
+    await writeFile(join(callerRepo, "README.md"), "caller\n", "utf8");
+    git(callerRepo, ["add", "."]);
+    git(callerRepo, ["commit", "-m", "init"]);
+
+    const origCfgOther = envOther.ctx.config.bind(envOther.ctx);
+    envOther.ctx.config = async (opts) => {
+      const cfg = await origCfgOther(opts);
+      return {
+        ...cfg,
+        location: { file: join(callerRepo, "app/.lane.yaml"), dir: join(callerRepo, "app"), relDir: "app" },
+      };
+    };
+    const crossCode = await main(["send", "ot", "cross1\ncross2"], envOther.ctx);
+    expect(crossCode).toBe(0);
+    const crossMatch = envOther.driver.calls.send[0].text.match(/(\.lane\/brief-[^.\s]+\.md)/);
+    expect(crossMatch).not.toBeNull();
+    expect(existsSync(join(otherApp, crossMatch[1]))).toBe(false);
+    expect(await readFile(join(envOther.wt, crossMatch[1]), "utf8")).toBe("cross1\ncross2");
+
+    if (process.platform !== "win32") {
+      const envBs = await setupLane(tmp, { repoName: "repo-bs", handle: "bs" });
+      const bsDir = join(envBs.wt, "pkg\\api");
+      await mkdir(bsDir, { recursive: true });
+      const origCfgBs = envBs.ctx.config.bind(envBs.ctx);
+      envBs.ctx.config = async (opts) => {
+        const cfg = await origCfgBs(opts);
+        return {
+          ...cfg,
+          location: { file: join(bsDir, ".lane.yaml"), dir: bsDir, relDir: "pkg\\api" },
+        };
+      };
+      const bsCode = await main(["send", "bs", "bs1\nbs2"], envBs.ctx);
+      expect(bsCode).toBe(0);
+      const bsMatch = envBs.driver.calls.send[0].text.match(/(\.lane\/brief-[^.\s]+\.md)/);
+      expect(bsMatch).not.toBeNull();
+      expect(await readFile(join(bsDir, bsMatch[1]), "utf8")).toBe("bs1\nbs2");
+    }
+  });
+});
+
+test("warns and succeeds when context.ioFor fails after inline delivery", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-iofor-err", handle: "ioe" });
+    env.ctx.ioFor = async () => {
+      throw new Error("ioFor unavailable");
+    };
+    const code = await main(["send", "ioe", "inline message"], env.ctx);
+    expect(code).toBe(0);
+    expect(env.driver.calls.send.length).toBe(1);
+    expect(env.getStderr()).toContain("Warning: failed to record the sent turn: ioFor unavailable");
+  });
+});
+
+test("preserves leading UTF-8 BOM from --file and stdin including BOM-only input", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-bom", handle: "bm" });
+    const bomFile = join(tmp, "bom.txt");
+    await writeFile(bomFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("hello\n")]));
+
+    const fileCode = await main(["send", "--file", bomFile, "bm"], env.ctx);
+    expect(fileCode).toBe(0);
+    const fileMatch = env.driver.calls.send[0].text.match(/(\.lane\/brief-[^.\s]+\.md)/);
+    expect(fileMatch).not.toBeNull();
+    expect(await readFile(join(env.wt, fileMatch[1]), "utf8")).toBe("\uFEFFhello");
+
+    env.ctx.stdin = Readable.from([Buffer.from([0xef, 0xbb, 0xbf])]);
+    const bomOnlyCode = await main(["send", "bm"], env.ctx);
+    expect(bomOnlyCode).toBe(0);
+    const bomMatch = env.driver.calls.send[1].text.match(/(\.lane\/brief-[^.\s]+\.md)/);
+    expect(bomMatch).not.toBeNull();
+    expect(await readFile(join(env.wt, bomMatch[1]), "utf8")).toBe("\uFEFF");
   });
 });

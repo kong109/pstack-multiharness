@@ -164,10 +164,14 @@ export const command = {
   positionals: [{ name: "name", required: false }],
   subcommands: [],
   async run(context, args) {
-    const rawName =
-      typeof args?.positionals?.name === "string" && args.positionals.name.length > 0
-        ? args.positionals.name
-        : null;
+    const hasName = typeof args?.positionals?.name === "string";
+    const rawName = hasName ? /** @type {string} */ (args.positionals.name) : null;
+    if (rawName === "") {
+      throw new LaneError(
+        "error",
+        "Worktree '' not found. Use 'lane list' to see available worktrees.",
+      );
+    }
 
     const lane = await resolveLaneForClose(context, rawName);
 

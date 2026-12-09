@@ -1212,3 +1212,285 @@ test("unconfigured remote host refuses without --force and forgets with --force"
     expect(pointers[0].forgotten).toBe(true);
   });
 });
+
+test("cross-repo local remove resolves target repo for unmerged checks and main-branch guard", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "repo-a"));
+
+    const repoB = join(tmp, "repo-b");
+    await mkdir(repoB, { recursive: true });
+    git(repoB, ["init", "-b", "master"]);
+    await writeRelFile(repoB, "README.md", "repo b\n");
+    git(repoB, ["add", "."]);
+    git(repoB, ["commit", "-m", "init b"]);
+    const repoBReal = await realpath(repoB);
+
+    const featB = await addWorktree(
+      repoBReal,
+      join(tmp, "repo-b__worktrees", "feat-b"),
+      "feat-b",
+      "master",
+    );
+    await commitFile(featB, "b.txt", "unmerged b\n", "unmerged work on b");
+
+    git(repoBReal, ["checkout", "-b", "side"]);
+    const masterWt = await addWorktree(
+      repoBReal,
+      join(tmp, "repo-b__worktrees", "master-wt"),
+      "temp-master",
+      "master",
+    );
+    git(masterWt, ["checkout", "master"]);
+    git(repoBReal, ["branch", "-D", "temp-master"]);
+
+    const setup = await makeContext({ cwd: repoBReal, rootDir: tmp });
+    const projB = await projectOf(setup.ctx.local, repoBReal);
+    const laneFeat = makeLaneRecord({
+      handle: "feat-b",
+      project: projB,
+      worktree: featB,
+      branch: "feat-b",
+      base: "master",
+    });
+    const laneMaster = makeLaneRecord({
+      handle: "master-wt",
+      project: projB,
+      worktree: masterWt,
+      branch: "master",
+      base: "master",
+    });
+    await writeLane(setup.ctx.local, laneFeat);
+    await writePointer(setup.ctx, laneFeat);
+    await writeLane(setup.ctx.local, laneMaster);
+    await writePointer(setup.ctx, laneMaster);
+
+    const unmergedPrompt = await runLane(["remove", "repo-b:feat-b"], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(unmergedPrompt.code).toBe(0);
+    expect(unmergedPrompt.stdout).toContain("  - feat-b (base: master)\n");
+    expect(unmergedPrompt.stdout).toContain("Aborted.\n");
+    expect(existsSync(featB)).toBe(true);
+    expect(branchExistsLocal(repoBReal, "feat-b")).toBe(true);
+
+    const masterGuard = await runLane(["remove", "repo-b:master-wt"], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(masterGuard.code).toBe(1);
+    expect(masterGuard.stderr).toContain("Cannot delete the main branch ('master')");
+    expect(existsSync(masterWt)).toBe(true);
+    expect(branchExistsLocal(repoBReal, "master")).toBe(true);
+  });
+}, 15_000);
+
+test("managed lane switched to detached HEAD removes worktree and preserves former branch", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "main-repo__worktrees", "feature"), "feature");
+    const setup = await makeContext({ cwd: repo, rootDir: tmp });
+    const lane = makeLaneRecord({
+      handle: "feature",
+      project: await projectOf(setup.ctx.local, repo),
+      worktree: wt,
+      branch: "feature",
+    });
+    await writeLane(setup.ctx.local, lane);
+    await writePointer(setup.ctx, lane);
+
+    git(wt, ["switch", "--detach"]);
+
+    const res = await runLane(["remove", "feature"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe("✓ Removed worktree 'feature'\n");
+    expect(existsSync(wt)).toBe(false);
+    expect(branchExistsLocal(repo, "feature")).toBe(true);
+  });
+}, 15_000);
+
+test("cross-project remote remove does not apply caller repo .gitignore to remote untracked files", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, { handle: "rem-a", branch: "rem-a" });
+    const unrelatedRepo = await initRepo(join(tmp, "repo-b"), {
+      ".gitignore": "notes.txt\n",
+    });
+    await writeRelFile(remote.hostWorktree, "notes.txt", "important remote draft\n");
+
+    const res = await runLane(["remove", `${remote.project}:rem-a`], {
+      cwd: unrelatedRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+    });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("Remote workspace 'rem-a' on 'box' has uncommitted changes:");
+    expect(res.stderr).toContain("  - notes.txt");
+    expect(existsSync(remote.hostWorktree)).toBe(true);
+  });
+}, 15_000);
+
+test("removing two already-gone local lanes in one batch cleans up both branches", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt1 = await addWorktree(repo, join(tmp, "main-repo__worktrees", "feature"), "feature");
+    const wt2 = await addWorktree(repo, join(tmp, "main-repo__worktrees", "second"), "second");
+    const setup = await makeContext({ cwd: repo, rootDir: tmp });
+    const project = await projectOf(setup.ctx.local, repo);
+
+    for (const [handle, wt] of [
+      ["feature", wt1],
+      ["second", wt2],
+    ]) {
+      const lane = makeLaneRecord({ handle, project, worktree: wt, branch: handle });
+      await writeLane(setup.ctx.local, lane);
+      await writePointer(setup.ctx, lane);
+      await rm(wt, { recursive: true, force: true });
+    }
+    git(repo, ["worktree", "prune"]);
+
+    const res = await runLane(["remove", "feature", "second"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("✓ Removed worktree 'feature' and branch 'feature'\n");
+    expect(res.stdout).toContain("✓ Removed worktree 'second' and branch 'second'\n");
+    expect(branchExistsLocal(repo, "feature")).toBe(false);
+    expect(branchExistsLocal(repo, "second")).toBe(false);
+    expect(await listPointers(res.ctx)).toHaveLength(0);
+  });
+}, 15_000);
+
+test("mixed batches remove valid targets alongside protected or broken-metadata targets", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+
+    const wtFeat = await addWorktree(repo, join(tmp, "main-repo__worktrees", "feature"), "feature");
+    const forceMainFirst = await runLane(["remove", "--force", "main", "feature"], {
+      cwd: repo,
+      rootDir: tmp,
+    });
+    expect(forceMainFirst.code).toBe(1);
+    expect(forceMainFirst.stdout).toContain("✓ Removed worktree 'feature' and branch 'feature'\n");
+    expect(forceMainFirst.stderr).toContain("Failed to remove 1 worktree(s):");
+    expect(existsSync(wtFeat)).toBe(false);
+    expect(branchExistsLocal(repo, "feature")).toBe(false);
+
+    const wtPa = await addWorktree(repo, join(tmp, "main-repo__worktrees", "p-a"), "p-a");
+    const forceMainSecond = await runLane(["remove", "--force", "p-a", "main"], {
+      cwd: repo,
+      rootDir: tmp,
+    });
+    expect(forceMainSecond.code).toBe(1);
+    expect(forceMainSecond.stdout).toContain("✓ Removed worktree 'p-a' and branch 'p-a'\n");
+    expect(forceMainSecond.stderr).toContain("Failed to remove 1 worktree(s):");
+    expect(existsSync(wtPa)).toBe(false);
+
+    const wtPb = await addWorktree(repo, join(tmp, "main-repo__worktrees", "p-b"), "p-b");
+    const nonForceMainSecond = await runLane(["remove", "p-b", "main"], {
+      cwd: repo,
+      rootDir: tmp,
+    });
+    expect(nonForceMainSecond.code).toBe(1);
+    expect(nonForceMainSecond.stdout).toContain("✓ Removed worktree 'p-b' and branch 'p-b'\n");
+    expect(nonForceMainSecond.stderr).toContain("because it is checked out in the main worktree");
+    expect(existsSync(wtPb)).toBe(false);
+
+    const wtGood = await addWorktree(repo, join(tmp, "main-repo__worktrees", "p-good"), "p-good");
+    const wtBroken = await addWorktree(
+      repo,
+      join(tmp, "main-repo__worktrees", "p-broken"),
+      "p-broken",
+    );
+    const dotGit = (await readFile(join(wtBroken, ".git"), "utf8")).trim();
+    await rm(dotGit.replace(/^gitdir:\s*/, ""), { recursive: true, force: true });
+
+    const forceGoodBroken = await runLane(["remove", "--force", "p-good", "p-broken"], {
+      cwd: repo,
+      rootDir: tmp,
+    });
+    expect(forceGoodBroken.code).toBe(1);
+    expect(forceGoodBroken.stdout).toContain("✓ Removed worktree 'p-good' and branch 'p-good'\n");
+    expect(forceGoodBroken.stderr).toContain("Failed to remove 1 worktree(s):");
+    expect(forceGoodBroken.stderr).toContain("p-broken");
+    expect(existsSync(wtGood)).toBe(false);
+    expect(existsSync(wtBroken)).toBe(true);
+  });
+}, 15_000);
+
+test("--gone fetches the tracked non-origin remote and also removes local gone upstreams with no remotes", async () => {
+  await withTempDir(async (tmp) => {
+    const bareOrigin = join(tmp, "origin.git");
+    const bareFork = join(tmp, "fork.git");
+    await mkdir(bareOrigin, { recursive: true });
+    await mkdir(bareFork, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+    git(bareFork, ["init", "--bare", "-b", "main"]);
+
+    const repo = await initRepo(join(tmp, "fork-repo"));
+    git(repo, ["remote", "add", "origin", bareOrigin]);
+    git(repo, ["remote", "add", "fork", bareFork]);
+    git(repo, ["push", "-u", "origin", "main"]);
+    git(repo, ["push", "-u", "fork", "main"]);
+
+    const wtFork = await addWorktree(repo, join(tmp, "fork-repo__worktrees", "fork-feat"), "fork-feat");
+    await commitFile(wtFork, "f.txt", "fork work\n", "fork feat");
+    git(wtFork, ["push", "-u", "fork", "fork-feat"]);
+    git(bareFork, ["branch", "-D", "fork-feat"]);
+
+    const resFork = await runLane(["remove", "--gone", "--force"], { cwd: repo, rootDir: tmp });
+    expect(resFork.code).toBe(0);
+    expect(resFork.stdout).toContain("✓ Removed worktree 'fork-feat' and branch 'fork-feat'\n");
+    expect(existsSync(wtFork)).toBe(false);
+    expect(branchExistsLocal(repo, "fork-feat")).toBe(false);
+
+    const localOnly = await initRepo(join(tmp, "local-only"));
+    git(localOnly, ["branch", "upstream-local"]);
+    const wtLocalGone = await addWorktree(
+      localOnly,
+      join(tmp, "local-only__worktrees", "local-gone"),
+      "local-gone",
+      "upstream-local",
+    );
+    git(wtLocalGone, ["branch", "--set-upstream-to=upstream-local"]);
+    git(localOnly, ["branch", "-D", "upstream-local"]);
+
+    const resLocal = await runLane(["remove", "--gone", "--force"], {
+      cwd: localOnly,
+      rootDir: tmp,
+    });
+    expect(resLocal.code).toBe(0);
+    expect(resLocal.stdout).toContain("✓ Removed worktree 'local-gone' and branch 'local-gone'\n");
+    expect(existsSync(wtLocalGone)).toBe(false);
+    expect(branchExistsLocal(localOnly, "local-gone")).toBe(false);
+  });
+}, 15_000);
+
+test("explicit empty string target refuses not-found and leaves current worktree untouched", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "main-repo__worktrees", "current-wt"), "current-wt");
+
+    const res = await runLane(["remove", ""], { cwd: wt, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("Worktree '' not found. Use 'lane list' to see available worktrees.");
+    expect(existsSync(wt)).toBe(true);
+    expect(branchExistsLocal(repo, "current-wt")).toBe(true);
+  });
+});
+
+test("bulk --all --force reports per-worktree pre_remove hook failure and exits 0 matching Workrex", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"), {
+      ".lane.yaml": 'pre_remove:\n  - \'[ "$LANE_HANDLE" != "hook-fail" ]\'\n',
+    });
+    const wtFail = await addWorktree(repo, join(tmp, "main-repo__worktrees", "hook-fail"), "hook-fail");
+    const wtOk = await addWorktree(repo, join(tmp, "main-repo__worktrees", "hook-ok"), "hook-ok");
+
+    const res = await runLane(["remove", "--all", "--force"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("✓ Successfully removed 1 worktree(s)\n");
+    expect(res.stderr).toContain("Failed to remove 1 worktree(s):");
+    expect(res.stderr).toContain("  - hook-fail:");
+    expect(existsSync(wtFail)).toBe(true);
+    expect(existsSync(wtOk)).toBe(false);
+  });
+}, 15_000);

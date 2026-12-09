@@ -2808,23 +2808,39 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(recovered?.app).toBeUndefined();
 
     const ref4 = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-f1d", workspace: 4 });
+    let holdShellSplit = false;
+    /** @type {(() => void) | null} */
+    let releaseShellSplit = null;
     let stateResp4 = { state: "working", agent_state_at: T0_NS, evidence_age_ms: 50 };
     let procComm4 = "claude";
     const sim4 = createFakeTransport({
-      call(_host, verb) {
+      async call(_host, verb, _params, opts) {
         if (verb === "get-agent-state") return stateResp4;
         if (verb === "get-window") return { window_id: "w-f1d", title: "agent", at_prompt: false };
-        if (verb === "explain-agent-detect") return { process: { comm: procComm4 } };
+        if (verb === "explain-agent-detect") {
+          if (holdShellSplit && !opts?.signal) {
+            holdShellSplit = false;
+            await new Promise((resolve) => {
+              releaseShellSplit = resolve;
+            });
+          }
+          return { process: { comm: procComm4 } };
+        }
         return {};
       },
     });
     const driver4 = createDriver({ transport: sim4.transport, timings: { watchLivenessPollMs: 0 } });
     expect((await driver4.status(ref4))?.changedAt).toBe(T0_ISO);
-    stateResp4 = { state: "working", agent_state_at: T2_NS, evidence_age_ms: 50 };
-    expect((await driver4.status(ref4))?.changedAt).toBe(T0_ISO);
     stateResp4 = { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
     procComm4 = "zsh";
-    const staleShellWork = await driver4.status(ref4);
+    holdShellSplit = true;
+    const staleShellWorkP = driver4.status(ref4);
+    await new Promise((r) => setTimeout(r, 15));
+    stateResp4 = { state: "working", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    procComm4 = "claude";
+    expect((await driver4.status(ref4))?.changedAt).toBe(T0_ISO);
+    releaseShellSplit?.();
+    const staleShellWork = await staleShellWorkP;
     assertObservationInvariants(staleShellWork);
     expect(staleShellWork?.state).toBe("working");
     expect(staleShellWork?.changedAt).toBe(T0_ISO);
@@ -3236,6 +3252,326 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       errDriver.split(splitTargetRef, { cwd: "/repo", run: "echo hi", split: "horizontal" }),
     ).rejects.toBeInstanceOf(LaneError);
     await expect(errDriver.put(null, "/tmp/src", "/no/perm/dst")).rejects.toBeInstanceOf(LaneError);
+  });
+
+  test("round 3 group 1: ev.time leading agent_state_at by 19-100us preserves title/app and allows shell exit, plus isAtShell non-none Cases A/B/C", async () => {
+    const T0_NS = 1_760_000_000_000_000_000;
+    const T1_NS = 1_760_000_005_000_000_000;
+    const T1_LEAD_NS = T1_NS + 19_000;
+    const T2_NS = 1_760_000_010_000_000_000;
+    const T0_ISO = new Date(1_760_000_000_000).toISOString();
+    const T2_ISO = new Date(1_760_000_010_000).toISOString();
+
+    let liveComm = "node";
+    const leadSim = createFakeTransport({
+      call(_host, verb) {
+        if (verb === "get-agent-state") return { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
+        if (verb === "get-window") return { window_id: "w-lead", title: "my-agent", at_prompt: false };
+        if (verb === "explain-agent-detect") return { process: { comm: liveComm } };
+        return {};
+      },
+    });
+    const leadDriver = createDriver({ transport: leadSim.transport, timings: { watchLivenessPollMs: 25 } });
+    const leadRef = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-lead", workspace: 1 });
+    const leadAc = new AbortController();
+    const leadWatchP = leadDriver.watch(leadRef, assertObservationInvariants, leadAc.signal);
+    await new Promise((r) => setTimeout(r, 15));
+    leadSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-lead",
+      state: "working",
+      time: T1_LEAD_NS,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const statusAfterLead = await leadDriver.status(leadRef);
+    assertObservationInvariants(statusAfterLead);
+    expect(statusAfterLead?.state).toBe("working");
+    expect(statusAfterLead?.title).toBe("my-agent");
+    expect(statusAfterLead?.app).toBe("node");
+
+    liveComm = "zsh";
+    const exitOutcome = await waitFor(leadDriver, leadRef, {
+      mode: "wait",
+      until: ["done"],
+      fence: null,
+      launch: null,
+      timeoutMs: 500,
+    });
+    expect(exitOutcome).toEqual({ outcome: "gone" });
+    expect(await leadDriver.status(leadRef)).toBeNull();
+    leadAc.abort();
+    await leadWatchP;
+
+    let holdCaseA = false;
+    /** @type {(() => void) | null} */
+    let releaseCaseA = null;
+    let stateA = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    let commA = "zsh";
+    const simA = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") return stateA;
+        if (verb === "get-window") return { window_id: "w-caseA", title: "sh", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdCaseA && !opts?.signal) {
+            holdCaseA = false;
+            await new Promise((resolve) => {
+              releaseCaseA = resolve;
+            });
+          }
+          return { process: { comm: commA } };
+        }
+        return {};
+      },
+    });
+    const driverA = createDriver({ transport: simA.transport, timings: { watchLivenessPollMs: 0 } });
+    const refA = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-caseA", workspace: 1 });
+    stateA = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    commA = "claude";
+    await driverA.status(refA);
+    const acA = new AbortController();
+    const watchAP = driverA.watch(refA, assertObservationInvariants, acA.signal);
+    await new Promise((r) => setTimeout(r, 15));
+    stateA = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    commA = "zsh";
+    holdCaseA = true;
+    const newerExitP = driverA.status(refA);
+    await new Promise((r) => setTimeout(r, 15));
+    simA.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-caseA",
+      state: "working",
+      time: T1_NS,
+    });
+    releaseCaseA?.();
+    expect(await newerExitP).toBeNull();
+    acA.abort();
+    await watchAP;
+
+    let holdCaseB = false;
+    /** @type {(() => void) | null} */
+    let releaseCaseB = null;
+    let stateB = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    let commB = "claude";
+    const simB = createFakeTransport({
+      async call(_host, verb) {
+        if (verb === "get-agent-state") return stateB;
+        if (verb === "get-window") return { window_id: "w-caseB", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdCaseB) {
+            holdCaseB = false;
+            await new Promise((resolve) => {
+              releaseCaseB = resolve;
+            });
+          }
+          return { process: { comm: commB } };
+        }
+        return {};
+      },
+    });
+    const driverB = createDriver({ transport: simB.transport, timings: { watchLivenessPollMs: 0 } });
+    const refB = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-caseB", workspace: 1 });
+    expect((await driverB.status(refB))?.changedAt).toBe(T0_ISO);
+    holdCaseB = true;
+    const staleB = driverB.status(refB);
+    await new Promise((r) => setTimeout(r, 15));
+    stateB = { state: "done", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    commB = "zsh";
+    expect(await driverB.status(refB)).toBeNull();
+    releaseCaseB?.();
+    const afterB = await staleB;
+    assertObservationInvariants(afterB);
+    expect(afterB?.state).toBe("unknown");
+    stateB = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    commB = "claude";
+    const nextB = await driverB.status(refB);
+    assertObservationInvariants(nextB);
+    expect(nextB?.changedAt).toBe(T2_ISO);
+
+    let stateC = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    let commC = "claude";
+    const simC = createFakeTransport({
+      call(_host, verb) {
+        if (verb === "get-agent-state") return stateC;
+        if (verb === "get-window") return { window_id: "w-caseC", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") return { process: { comm: commC } };
+        return {};
+      },
+    });
+    const driverC = createDriver({ transport: simC.transport, timings: { watchLivenessPollMs: 0 } });
+    const refC = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-caseC", workspace: 1 });
+    expect((await driverC.status(refC))?.changedAt).toBe(T0_ISO);
+    stateC = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    expect((await driverC.status(refC))?.changedAt).toBe(T0_ISO);
+    stateC = { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    commC = "zsh";
+    const recoveredC = await driverC.status(refC);
+    assertObservationInvariants(recoveredC);
+    expect(recoveredC?.state).toBe("done");
+    expect(recoveredC?.changedAt).toBe(T2_ISO);
+    expect(recoveredC?.title).toBeUndefined();
+    expect(recoveredC?.app).toBeUndefined();
+  });
+
+  test("round 3 group 2: find() session-vs-container precedence, cross-session matchDisplay order, and __lane_window_host__ focus switch", async () => {
+    /** @type {Map<string, Map<string, { workspace: number, customName: string, displayName: string }>>} */
+    const sessions = new Map();
+    /** @type {Map<string, Map<number, string>>} */
+    const wsNames = new Map();
+    const switchCalls = [];
+    let seq = 0;
+    const sim = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "list-sessions") return { sessions: [...sessions.keys()].map((name) => ({ name })) };
+        if (verb === "new-session") {
+          sessions.set(params.name, new Map());
+          wsNames.set(params.name, new Map());
+          return { session: params.name };
+        }
+        if (verb === "list-workspaces") {
+          const wins = sessions.get(params.session) ?? new Map();
+          const wsMap = wsNames.get(params.session) ?? new Map();
+          return {
+            current_workspace: 1,
+            workspaces: Array.from({ length: 9 }, (_, i) => {
+              const ws = i + 1;
+              const wsWins = [...wins.entries()].filter(([, w]) => w.workspace === ws);
+              return { workspace: ws, name: wsMap.get(ws) ?? "", window_count: wsWins.length, focused_window_id: wsWins[0]?.[0] ?? "" };
+            }),
+          };
+        }
+        if (verb === "set-workspace-name") {
+          wsNames.get(params.session)?.set(params.workspace, params.name);
+          return {};
+        }
+        if (verb === "new-window") {
+          const id = `r3w-${++seq}`;
+          sessions.get(params.session)?.set(id, {
+            workspace: params.workspace ?? 1,
+            customName: params.name ?? "",
+            displayName: params.name ?? "",
+          });
+          return { window_id: id, workspace: params.workspace ?? 1 };
+        }
+        if (verb === "list-windows") {
+          const wins = sessions.get(params.session);
+          if (!wins) throw rpcError("session_not_found", "gone");
+          return {
+            shell: "zsh",
+            windows: [...wins.entries()].map(([id, w]) => ({
+              window_id: id,
+              workspace: w.workspace,
+              custom_name: w.customName,
+              display_name: w.displayName,
+            })),
+          };
+        }
+        if (verb === "get-window") {
+          const wins = sessions.get(params.session);
+          if (!wins || !wins.has(params.window)) throw rpcError("window_not_found", "gone");
+          return { window_id: params.window };
+        }
+        if (verb === "close-window") {
+          sessions.get(params.session)?.delete(params.window);
+          return {};
+        }
+        if (verb === "kill-session") {
+          sessions.delete(params.session);
+          wsNames.delete(params.session);
+          return {};
+        }
+        if (verb === "switch-session") {
+          switchCalls.push(params.name);
+          return {};
+        }
+        return {};
+      },
+    });
+
+    const driver = createDriver({ transport: sim.transport, env: {} });
+
+    const sessBoth = await driver.open(null, {
+      name: "feat-both",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ name: "feat-both", panes: [{ name: "feat-both", agent: true }] }, { name: "logs", panes: [{}] }],
+    });
+    const foundBoth = await driver.find(null, "feat-both");
+    expect(foundBoth).not.toBeNull();
+    expect(decodeRef(foundBoth).kind).toBe("session");
+    await driver.close(foundBoth);
+    expect(await driver.alive(sessBoth)).toBe(false);
+
+    await driver.open(null, {
+      name: "grp-pane",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      group: { project: "grp-pane" },
+      windows: [{ panes: [{ name: "editor", agent: true }] }],
+    });
+    const grpSib = await driver.open(null, {
+      name: "grp-sib",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      group: { project: "grp-pane" },
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const foundGrpPane = await driver.find(null, "grp-pane");
+    expect(foundGrpPane).not.toBeNull();
+    expect(decodeRef(foundGrpPane).kind).toBe("window");
+    await driver.close(foundGrpPane);
+    expect(await driver.alive(grpSib)).toBe(true);
+
+    sessions.set("full-proj", new Map());
+    wsNames.set("full-proj", new Map());
+    for (let ws = 1; ws <= 9; ws += 1) {
+      sessions.get("full-proj").set(`occ-${ws}`, { workspace: ws, customName: `occ-${ws}`, displayName: `occ-${ws}` });
+    }
+    await driver.open(null, {
+      name: "full-proj",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      group: { project: "full-proj" },
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const foundFull = await driver.find(null, "full-proj");
+    expect(foundFull).not.toBeNull();
+    expect(decodeRef(foundFull).kind).toBe("window");
+    await driver.close(foundFull);
+    expect(sessions.has("full-proj")).toBe(true);
+
+    sessions.set("caller-sess", new Map([["w-disp", { workspace: 1, customName: "", displayName: "target-lane" }]]));
+    wsNames.set("caller-sess", new Map());
+    const firstFallback = await driver.open(null, {
+      name: "first-fb",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    expect(decodeRef(firstFallback).session).toBe("__lane_window_host__");
+    switchCalls.length = 0;
+    const targetLane = await driver.open(null, {
+      name: "target-lane",
+      cwd: "/repo",
+      mode: "window",
+      focus: true,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    expect(decodeRef(targetLane).session).toBe("__lane_window_host__");
+    expect(switchCalls).toContain("__lane_window_host__");
+
+    const callerDriver = createDriver({ transport: sim.transport, env: { TUIOS_SESSION: "caller-sess" } });
+    const foundTarget = await callerDriver.find(null, "target-lane");
+    expect(foundTarget).not.toBeNull();
+    expect(decodeRef(foundTarget).session).toBe("__lane_window_host__");
+    expect(decodeRef(foundTarget).windowId).toBe(decodeRef(targetLane).windowId);
   });
 });
 
@@ -3667,5 +4003,102 @@ describe("tuios driver real-tuios conformance on controller", () => {
       }
     },
     120_000,
+  );
+
+  const liveExitTitle = localTuios.available
+    ? "live tuios: watch() + set-agent-state preserves title/app on status() and resolves waitFor() to gone after shell exit"
+    : `live tuios: watch() + shell exit [skipped: ${localTuios.reason}]`;
+
+  test.skipIf(!localTuios.available)(
+    liveExitTitle,
+    async () => {
+      const sockPath = /** @type {string} */ (localTuios.socket);
+      const runId = randomBytes(3).toString("hex");
+      const prefix = `probe-62-exit-${runId}-`;
+      const sessName = `${prefix}sess`;
+
+      const isolatedEnv = { ...process.env };
+      delete isolatedEnv.TUIOS_PANE_ID;
+      delete isolatedEnv.TUIOS_SESSION;
+      delete isolatedEnv.TUIOS_ENV;
+      isolatedEnv.TUIOS_SOCKET = sockPath;
+
+      const driver = createDriver({ env: isolatedEnv, timings: { watchLivenessPollMs: 2_000 } });
+      /** @type {string | null} */
+      let ref = null;
+      const watchAc = new AbortController();
+      /** @type {Promise<void> | null} */
+      let watchP = null;
+      try {
+        const quote = (arg) => "'" + arg.replaceAll("'", `'"'"'`) + "'";
+        ref = await driver.open(null, {
+          name: sessName,
+          cwd: tmpdir(),
+          mode: "session",
+          focus: false,
+          windows: [{ panes: [{ run: `${quote(process.execPath)} -e "setTimeout(()=>process.exit(0), 2500)"`, agent: true }] }],
+        });
+        const decoded = decodeRef(ref);
+        const waitUntilRunning = Date.now() + 5_000;
+        while (Date.now() < waitUntilRunning) {
+          const cur = await driver.status(ref);
+          if (cur !== null && cur.app) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+
+        let sawWorkingEvent = false;
+        watchP = driver.watch(
+          ref,
+          (obs) => {
+            assertObservationInvariants(obs);
+            if (obs?.state === "working") sawWorkingEvent = true;
+          },
+          watchAc.signal,
+        );
+        await new Promise((r) => setTimeout(r, 100));
+
+        await rawTuiosCall(sockPath, "set-agent-state", {
+          session: decoded.session,
+          window: decoded.windowId,
+          state: "working",
+          message: "live round-3 check",
+        });
+
+        const eventDeadline = Date.now() + 3_000;
+        while (!sawWorkingEvent && Date.now() < eventDeadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(sawWorkingEvent).toBe(true);
+
+        const liveObs = await driver.status(ref);
+        assertObservationInvariants(liveObs);
+        expect(liveObs?.state).toBe("working");
+        expect(typeof liveObs?.title).toBe("string");
+        expect((liveObs?.title ?? "").length).toBeGreaterThan(0);
+        expect(typeof liveObs?.app).toBe("string");
+        expect((liveObs?.app ?? "").length).toBeGreaterThan(0);
+
+        const outcome = await waitFor(driver, ref, {
+          mode: "wait",
+          until: ["done"],
+          fence: null,
+          launch: null,
+          timeoutMs: 8_000,
+        });
+        expect(outcome).toEqual({ outcome: "gone" });
+        expect(await driver.status(ref)).toBeNull();
+      } finally {
+        watchAc.abort();
+        await watchP?.catch(() => {});
+        if (ref) await driver.close(ref).catch(() => {});
+        await rawTuiosCall(sockPath, "kill-session", { session: sessName }).catch(() => {});
+        const verify = await rawTuiosCall(sockPath, "list-sessions", {});
+        const remaining = (Array.isArray(verify?.sessions) ? verify.sessions : []).filter(
+          (s) => typeof s?.name === "string" && s.name.startsWith(prefix),
+        );
+        expect(remaining).toEqual([]);
+      }
+    },
+    30_000,
   );
 });

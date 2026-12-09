@@ -23,6 +23,7 @@ import { loadCases } from "../tools/lane-parity/cases.mjs";
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const COMMANDS_DIR = join(REPO_ROOT, "plugins/pstack/skills/lane/scripts/lib/commands");
 const PARITY_CASES_FILE = join(REPO_ROOT, "tools/lane-parity/cases/completions.mjs");
+const hasZsh = spawnSync("zsh", ["--version"]).status === 0;
 
 const EXPECTED_VISIBLE_COMMANDS = [
   "add",
@@ -305,7 +306,7 @@ describe("lane completions <shell>", () => {
     }
   });
 
-  test("shell-specific structural requirements and real bash -n / zsh -n syntax checks", async () => {
+  test("shell-specific structural requirements and real bash -n syntax checks", async () => {
     const commands = await loadCommands(COMMANDS_DIR);
 
     const bashScript = generateCompletions("bash", commands);
@@ -332,7 +333,6 @@ describe("lane completions <shell>", () => {
     expect(zshScript).toContain("_arguments -s -S");
     expect(zshScript).toContain('if [ "$funcstack[1]" = "_lane" ]; then');
     expect(zshScript).toContain("compdef _lane lane");
-    checkShellSyntax("zsh", zshScript);
 
     const fishScript = generateCompletions("fish", commands);
     expect(fishScript).toContain("function __lane_handles");
@@ -354,6 +354,39 @@ describe("lane completions <shell>", () => {
     expect(elvishScript).toContain("lane _complete handles");
     expect(elvishScript).toContain("lane _complete branches");
   });
+
+  test.skipIf(!hasZsh)(
+    "generated zsh scripts pass zsh -n across live, synthetic, dynamic-flag, and empty tables",
+    async () => {
+      const commands = await loadCommands(COMMANDS_DIR);
+      const noop = async () => 0;
+      const dynamicFlagCmds = [
+        {
+          name: "merge",
+          aliases: [],
+          summary: "Merge a lane",
+          flags: [{ long: "--into", value: "branch", summary: "Target branch" }],
+          positionals: [],
+          subcommands: [],
+          run: noop,
+        },
+        {
+          name: "add",
+          aliases: ["a"],
+          summary: "Add a lane",
+          flags: [{ long: "--base", value: "ref", summary: "Base branch" }],
+          positionals: [],
+          subcommands: [],
+          run: noop,
+        },
+      ];
+
+      checkShellSyntax("zsh", generateCompletions("zsh", commands));
+      checkShellSyntax("zsh", generateCompletions("zsh", makeSyntheticCommands()));
+      checkShellSyntax("zsh", generateCompletions("zsh", dynamicFlagCmds));
+      checkShellSyntax("zsh", generateCompletions("zsh", []));
+    },
+  );
 
   test("generateCompletions dynamically reflects synthetic commands, omits hidden entries, and never leaks unlisted commands", () => {
     const synthetic = makeSyntheticCommands();
@@ -381,10 +414,7 @@ describe("lane completions <shell>", () => {
     }
 
     checkShellSyntax("bash", generateCompletions("bash", synthetic));
-    checkShellSyntax("zsh", generateCompletions("zsh", synthetic));
-
     checkShellSyntax("bash", generateCompletions("bash", []));
-    checkShellSyntax("zsh", generateCompletions("zsh", []));
     const emptyElvish = generateCompletions("elvish", []);
     expect(emptyElvish).toContain("[&]");
   });
@@ -422,7 +452,6 @@ describe("lane completions <shell>", () => {
 
     const bashScript = generateCompletions("bash", cmds);
     checkShellSyntax("bash", bashScript);
-    checkShellSyntax("zsh", generateCompletions("zsh", cmds));
 
     expect(
       evalBashCompletion(bashScript, ["lane", "merge", "--into", ""], 3, {

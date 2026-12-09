@@ -1,0 +1,594 @@
+import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
+import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
+import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import { gitDir } from "../plugins/pstack/skills/lane/scripts/lib/git.mjs";
+import { projectOf, writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_AUTHOR_NAME: "Lane Test",
+  GIT_AUTHOR_EMAIL: "lane-test@example.com",
+  GIT_COMMITTER_NAME: "Lane Test",
+  GIT_COMMITTER_EMAIL: "lane-test@example.com",
+};
+
+function git(cwd, args) {
+  const res = spawnSync("git", args, {
+    cwd,
+    env: GIT_ENV,
+    encoding: "utf8",
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (${res.status}): ${res.stderr || res.stdout}`);
+  }
+  return res.stdout.trim();
+}
+
+async function writeRelFile(root, relPath, content) {
+  const full = join(root, relPath);
+  await mkdir(dirname(full), { recursive: true });
+  await writeFile(full, content, "utf8");
+  return full;
+}
+
+async function commitFile(repoDir, relPath, content, message) {
+  await writeRelFile(repoDir, relPath, content);
+  git(repoDir, ["add", relPath]);
+  git(repoDir, ["commit", "-m", message]);
+  return git(repoDir, ["rev-parse", "HEAD"]);
+}
+
+async function withTempDir(fn) {
+  const dir = await mkdtemp(join(tmpdir(), "lane-rebase-"));
+  try {
+    await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function initRepo(repoDir, files = {}, branch = "main") {
+  await mkdir(repoDir, { recursive: true });
+  git(repoDir, ["init", "-b", branch]);
+  await writeRelFile(repoDir, "README.md", "hello\n");
+  for (const [relPath, content] of Object.entries(files)) {
+    await writeRelFile(repoDir, relPath, content);
+  }
+  git(repoDir, ["add", "."]);
+  git(repoDir, ["commit", "-m", "init"]);
+  return realpath(repoDir);
+}
+
+async function addWorktree(repoDir, wtDir, branch, startPoint = null) {
+  const args = ["worktree", "add", "-b", branch, wtDir];
+  if (startPoint) args.push(startPoint);
+  git(repoDir, args);
+  return realpath(wtDir);
+}
+
+function makeLaneRecord(overrides) {
+  return {
+    handle: "feat",
+    project: "owner/repo",
+    host: "local",
+    mux: "rex",
+    worktree: "/tmp/wt",
+    branch: "feat",
+    base: "main",
+    agent: null,
+    session: null,
+    launch: null,
+    epoch: null,
+    extraWindows: [],
+    mode: "window",
+    target: null,
+    parentSession: null,
+    headless: true,
+    homecoming: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+async function createContext(cwd, rootDir, overrides = {}) {
+  const configDir = join(rootDir, ".xdg-config", "lane");
+  const stateDir = join(rootDir, ".xdg-state", "lane");
+  await mkdir(configDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+
+  let stdout = "";
+  let stderr = "";
+  const driver = overrides.driver ?? createTestDriver({ env: GIT_ENV });
+  const ctx = defaultContext({
+    cwd,
+    env: GIT_ENV,
+    dirs: { config: configDir, state: stateDir },
+    driverFor: async () => driver,
+    stdout: {
+      write(chunk) {
+        stdout += String(chunk);
+        return true;
+      },
+    },
+    stderr: {
+      write(chunk) {
+        stderr += String(chunk);
+        return true;
+      },
+    },
+    ...overrides,
+  });
+
+  return {
+    ctx,
+    driver,
+    getStdout: () => stdout,
+    getStderr: () => stderr,
+  };
+}
+
+async function runLane(argv, { cwd, rootDir, overrides = {} }) {
+  const { ctx, driver, getStdout, getStderr } = await createContext(cwd, rootDir, overrides);
+  const code = await main(argv, ctx);
+  return { code, stdout: getStdout(), stderr: getStderr(), driver, ctx };
+}
+
+async function setupRemoteFixture(tmp, { handle = "remote-feat", branch = "feat/remote", base = "main", homecoming = null } = {}) {
+  const bareOrigin = join(tmp, "origin.git");
+  await mkdir(bareOrigin, { recursive: true });
+  git(bareOrigin, ["init", "--bare", "-b", "main"]);
+
+  const localRepo = await initRepo(join(tmp, "local-repo"));
+  git(localRepo, ["remote", "add", "origin", bareOrigin]);
+  git(localRepo, ["push", "-u", "origin", "main"]);
+
+  const hostProjects = join(tmp, "host-projects");
+  const hostClone = join(hostProjects, "local-repo");
+  await mkdir(hostProjects, { recursive: true });
+  git(hostProjects, ["clone", bareOrigin, hostClone]);
+
+  const hostWorktree = join(tmp, "host-worktrees", handle);
+  await mkdir(dirname(hostWorktree), { recursive: true });
+  git(hostClone, ["worktree", "add", "-b", branch, hostWorktree, "origin/main"]);
+  const realHostWorktree = await realpath(hostWorktree);
+
+  const hostConfigDir = join(tmp, ".xdg-config", "lane");
+  await mkdir(hostConfigDir, { recursive: true });
+  await writeRelFile(
+    hostConfigDir,
+    "config.yaml",
+    `hosts:\n  buildbox:\n    os: linux\n    projects: ${hostProjects}\n    rex: buildbox\n`,
+  );
+
+  const { ctx } = await createContext(localRepo, tmp);
+  const project = await projectOf(ctx.local, localRepo);
+  const lane = makeLaneRecord({
+    handle,
+    project,
+    host: "buildbox",
+    mux: "rex",
+    worktree: realHostWorktree,
+    branch,
+    base,
+    homecoming,
+  });
+
+  await writeLane(ctx.local, lane);
+  await writePointer(ctx, lane);
+
+  return { bareOrigin, localRepo, hostClone, hostWorktree: realHostWorktree, lane, project };
+}
+
+test("local rebase by explicit handle replays commits onto updated main", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "main-repo__worktrees", "alpha"), "feat/alpha");
+    await commitFile(wt, "feature.txt", "feat\n", "add feature");
+    const mainHead = await commitFile(repo, "base.txt", "base\n", "advance main");
+
+    const { ctx } = await createContext(repo, tmp);
+    const project = await projectOf(ctx.local, repo);
+    await writeLane(
+      ctx.local,
+      makeLaneRecord({ handle: "alpha", project, worktree: wt, branch: "feat/alpha", base: "main" }),
+    );
+
+    const res = await runLane(["rebase", "alpha"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toBe(
+      "Rebasing 'feat/alpha' onto 'main'...\n✓ Rebased 'feat/alpha' onto 'main'\n",
+    );
+    expect(git(wt, ["merge-base", "main", "HEAD"])).toBe(mainHead);
+    expect(await readFile(join(wt, "base.txt"), "utf8")).toBe("base\n");
+    expect(await readFile(join(wt, "feature.txt"), "utf8")).toBe("feat\n");
+    expect(res.driver.calls.open).toHaveLength(0);
+  });
+});
+
+test("local rebase by branch name works when handle differs from branch", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "main-repo__worktrees", "custom-handle"), "topic/beta");
+    await commitFile(wt, "beta.txt", "beta\n", "add beta");
+    const mainHead = await commitFile(repo, "main-update.txt", "up\n", "update main");
+
+    const { ctx } = await createContext(repo, tmp);
+    const project = await projectOf(ctx.local, repo);
+    await writeLane(
+      ctx.local,
+      makeLaneRecord({ handle: "custom-handle", project, worktree: wt, branch: "topic/beta", base: "main" }),
+    );
+
+    const res = await runLane(["rebase", "topic/beta"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe(
+      "Rebasing 'topic/beta' onto 'main'...\n✓ Rebased 'topic/beta' onto 'main'\n",
+    );
+    expect(git(wt, ["merge-base", "main", "HEAD"])).toBe(mainHead);
+  });
+});
+
+test("local rebase by cwd with no argument rebases the current worktree", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "main-repo__worktrees", "cwd-lane"), "feat-cwd");
+    await commitFile(wt, "cwd.txt", "cwd\n", "add cwd file");
+    const mainHead = await commitFile(repo, "main.txt", "m\n", "main change");
+
+    const res = await runLane(["rebase"], { cwd: wt, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toBe(
+      "Rebasing 'feat-cwd' onto 'main'...\n✓ Rebased 'feat-cwd' onto 'main'\n",
+    );
+    expect(git(wt, ["merge-base", "main", "HEAD"])).toBe(mainHead);
+  });
+});
+
+test("record-less worktree without lane.json can be rebased by worktree name or branch", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "main-repo__worktrees", "untracked-wt"), "feat-untracked");
+    await commitFile(wt, "u.txt", "u\n", "untracked commit");
+    const mainHead = await commitFile(repo, "m.txt", "m\n", "main commit");
+
+    const res = await runLane(["rebase", "untracked-wt"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe(
+      "Rebasing 'feat-untracked' onto 'main'...\n✓ Rebased 'feat-untracked' onto 'main'\n",
+    );
+    expect(git(wt, ["merge-base", "main", "HEAD"])).toBe(mainHead);
+  });
+});
+
+test("Lane.base is used when it exists locally, and falls back to config.main_branch or defaultBranch when missing or remote-only", async () => {
+  await withTempDir(async (tmp) => {
+    const bareOrigin = join(tmp, "origin.git");
+    await mkdir(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+
+    const repo = await initRepo(join(tmp, "main-repo"), {
+      ".lane.yaml": "main_branch: develop\n",
+    });
+    git(repo, ["remote", "add", "origin", bareOrigin]);
+    git(repo, ["push", "-u", "origin", "main"]);
+
+    git(repo, ["checkout", "-b", "develop"]);
+    const developHead = await commitFile(repo, "dev.txt", "dev\n", "develop commit");
+
+    git(repo, ["checkout", "-b", "release-1", "main"]);
+    const wtLocalBase = await addWorktree(repo, join(tmp, "wt-local-base"), "feat-on-release", "release-1");
+    await commitFile(wtLocalBase, "rel-feat.txt", "rf\n", "feat on release");
+    const releaseHead = await commitFile(repo, "release.txt", "r1\n", "advance release-1");
+
+    const wtMissingBase = await addWorktree(repo, join(tmp, "wt-missing-base"), "feat-missing-base", "main");
+    await commitFile(wtMissingBase, "mb.txt", "mb\n", "feat missing base");
+
+    const wtRemoteOnlyBase = await addWorktree(repo, join(tmp, "wt-remote-base"), "feat-remote-base", "main");
+    await commitFile(wtRemoteOnlyBase, "rb.txt", "rb\n", "feat remote base");
+
+    const { ctx } = await createContext(repo, tmp);
+    const project = await projectOf(ctx.local, repo);
+
+    await writeLane(
+      ctx.local,
+      makeLaneRecord({ handle: "on-release", project, worktree: wtLocalBase, branch: "feat-on-release", base: "release-1" }),
+    );
+    await writeLane(
+      ctx.local,
+      makeLaneRecord({ handle: "missing-base", project, worktree: wtMissingBase, branch: "feat-missing-base", base: "deleted-branch" }),
+    );
+    await writeLane(
+      ctx.local,
+      makeLaneRecord({ handle: "remote-base", project, worktree: wtRemoteOnlyBase, branch: "feat-remote-base", base: "origin/main" }),
+    );
+
+    const res1 = await runLane(["rebase", "on-release"], { cwd: repo, rootDir: tmp });
+    expect(res1.code).toBe(0);
+    expect(res1.stdout).toBe(
+      "Rebasing 'feat-on-release' onto 'release-1'...\n✓ Rebased 'feat-on-release' onto 'release-1'\n",
+    );
+    expect(git(wtLocalBase, ["merge-base", "release-1", "HEAD"])).toBe(releaseHead);
+
+    const res2 = await runLane(["rebase", "missing-base"], { cwd: repo, rootDir: tmp });
+    expect(res2.code).toBe(0);
+    expect(res2.stdout).toBe(
+      "Rebasing 'feat-missing-base' onto 'develop'...\n✓ Rebased 'feat-missing-base' onto 'develop'\n",
+    );
+    expect(git(wtMissingBase, ["merge-base", "develop", "HEAD"])).toBe(developHead);
+
+    const res3 = await runLane(["rebase", "remote-base"], { cwd: repo, rootDir: tmp });
+    expect(res3.code).toBe(0);
+    expect(res3.stdout).toBe(
+      "Rebasing 'feat-remote-base' onto 'develop'...\n✓ Rebased 'feat-remote-base' onto 'develop'\n",
+    );
+    expect(git(wtRemoteOnlyBase, ["merge-base", "develop", "HEAD"])).toBe(developHead);
+  });
+});
+
+test("falls back to defaultBranch when config.main_branch is unset and Lane.base is missing", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-fallback"), "feat-fallback");
+    await commitFile(wt, "f.txt", "f\n", "feat commit");
+    const mainHead = await commitFile(repo, "m.txt", "m\n", "main commit");
+
+    const { ctx } = await createContext(repo, tmp);
+    const project = await projectOf(ctx.local, repo);
+    await writeLane(
+      ctx.local,
+      makeLaneRecord({ handle: "fallback-lane", project, worktree: wt, branch: "feat-fallback", base: "gone-base" }),
+    );
+
+    const res = await runLane(["rebase", "fallback-lane"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe(
+      "Rebasing 'feat-fallback' onto 'main'...\n✓ Rebased 'feat-fallback' onto 'main'\n",
+    );
+    expect(git(wt, ["merge-base", "main", "HEAD"])).toBe(mainHead);
+  });
+});
+
+test("ambiguous target propagates exit 4", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "repo-a"));
+    const repoB = await initRepo(join(tmp, "repo-b"));
+    const wtA = await addWorktree(repoA, join(tmp, "repo-a__worktrees", "shared"), "feat-a");
+    const wtB = await addWorktree(repoB, join(tmp, "repo-b__worktrees", "shared"), "feat-b");
+
+    const plainDir = join(tmp, "outside");
+    await mkdir(plainDir, { recursive: true });
+    const { ctx } = await createContext(plainDir, tmp);
+
+    const laneA = makeLaneRecord({
+      handle: "shared",
+      project: await projectOf(ctx.local, repoA),
+      worktree: wtA,
+      branch: "feat-a",
+    });
+    const laneB = makeLaneRecord({
+      handle: "shared",
+      project: await projectOf(ctx.local, repoB),
+      worktree: wtB,
+      branch: "feat-b",
+    });
+    await writeLane(ctx.local, laneA);
+    await writeLane(ctx.local, laneB);
+    await writePointer(ctx, laneA);
+    await writePointer(ctx, laneB);
+
+    const res = await runLane(["rebase", "shared"], { cwd: plainDir, rootDir: tmp });
+    expect(res.code).toBe(4);
+    expect(res.stderr).toContain("ambiguous_target");
+  });
+});
+
+test("refuses self-rebase on main worktree with exit 1", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const res = await runLane(["rebase"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("Cannot rebase branch 'main' onto itself.");
+  });
+});
+
+test("refuses when configured main_branch does not exist locally", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"), {
+      ".lane.yaml": "main_branch: nonexistent-base\n",
+    });
+    const wt = await addWorktree(repo, join(tmp, "wt-nobase"), "feat-nobase");
+    const res = await runLane(["rebase", "feat-nobase"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("Base branch 'nonexistent-base' does not exist");
+  });
+});
+
+test("refuses nonexistent worktree with exit 1 (matching Workrex)", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const res = await runLane(["rebase", "does-not-exist"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      "Error: Worktree 'does-not-exist' not found. Use 'lane list' to see available worktrees.\n",
+    );
+  });
+});
+
+test("refuses detached HEAD worktree with exit 1", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = join(tmp, "wt-detached");
+    git(repo, ["worktree", "add", "--detach", wt, "HEAD"]);
+    const realWt = await realpath(wt);
+
+    const res = await runLane(["rebase"], { cwd: realWt, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("detached HEAD");
+  });
+});
+
+test("local rebase conflict exits 1 with guidance and leaves rebase state in progress", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-conflict"), "feat-conflict");
+    await commitFile(wt, "README.md", "feature side\n", "feature edit");
+    await commitFile(repo, "README.md", "main side\n", "main edit");
+
+    const res = await runLane(["rebase", "feat-conflict"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("Rebasing 'feat-conflict' onto 'main'...\n");
+    expect(res.stderr).toContain("Rebase failed, likely due to conflicts.");
+    expect(res.stderr).toContain(`Please resolve them manually inside the worktree at '${wt}'.`);
+    expect(res.stderr).toContain(
+      "Then, run 'git rebase --continue' to proceed or 'git rebase --abort' to cancel.",
+    );
+
+    const wtGitDir = await gitDir(res.ctx.local, wt);
+    expect(existsSync(join(wtGitDir, "rebase-merge")) || existsSync(join(wtGitDir, "rebase-apply"))).toBe(
+      true,
+    );
+  });
+});
+
+test("returns usage error (exit 2) for unknown flag or extra positional", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+
+    const badFlag = await runLane(["rebase", "--bogus"], { cwd: repo, rootDir: tmp });
+    expect(badFlag.code).toBe(2);
+    expect(badFlag.stderr).toContain("unknown flag");
+
+    const badPos = await runLane(["rebase", "one", "two"], { cwd: repo, rootDir: tmp });
+    expect(badPos.code).toBe(2);
+    expect(badPos.stderr).toContain("unexpected argument");
+  });
+});
+
+test("remote rebase refuses homecoming.stage === 'merged' with exact message", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo } = await setupRemoteFixture(tmp, {
+      handle: "merged-lane",
+      branch: "feat/merged",
+      homecoming: {
+        stage: "merged",
+        head: "deadbeef",
+        local: "/tmp/local",
+        createdBranch: false,
+        createdOnOrigin: false,
+      },
+    });
+
+    const res = await runLane(["rebase", "merged-lane"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      "Error: 'merged-lane' is already merged; `lane merge merged-lane` finishes removing its remote workspace\n",
+    );
+  });
+});
+
+test("remote rebase refuses non-null homecoming stages (hydrating, conflicted, pulled)", async () => {
+  for (const stage of ["hydrating", "conflicted", "pulled"]) {
+    await withTempDir(async (tmp) => {
+      const { localRepo } = await setupRemoteFixture(tmp, {
+        handle: `hc-${stage}`,
+        branch: `feat/${stage}`,
+        homecoming: {
+          stage,
+          head: "deadbeef",
+          local: "/tmp/local",
+          createdBranch: false,
+          createdOnOrigin: false,
+        },
+      });
+
+      const res = await runLane(["rebase", `hc-${stage}`], { cwd: localRepo, rootDir: tmp });
+      expect(res.code).toBe(1);
+      expect(res.stdout).toBe("");
+      if (stage !== "pulled") {
+        expect(res.stderr).toBe(
+          `Error: 'hc-${stage}' is being merged or pulled; \`lane merge hc-${stage}\` or \`lane remote pull hc-${stage}\` finishes that first\n`,
+        );
+      }
+    });
+  }
+});
+
+test("remote rebase refuses when base branch has unpushed local commits (ensurePushed)", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo } = await setupRemoteFixture(tmp, {
+      handle: "unpushed-base",
+      branch: "feat/unpushed",
+    });
+
+    await commitFile(localRepo, "unpushed.txt", "not pushed\n", "local-only main commit");
+
+    const res = await runLane(["rebase", "unpushed-base"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("not pushed to origin");
+  });
+});
+
+test("remote rebase fetches pushed base from origin and rebases host worktree onto origin/<base>", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, hostWorktree } = await setupRemoteFixture(tmp, {
+      handle: "remote-ok",
+      branch: "feat/remote-ok",
+    });
+
+    await commitFile(hostWorktree, "remote-only.txt", "from remote\n", "remote feature commit");
+    const newMainHead = await commitFile(localRepo, "upstream.txt", "from main\n", "advance main");
+    git(localRepo, ["push", "origin", "main"]);
+
+    const res = await runLane(["rebase", "remote-ok"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toBe(
+      "Rebasing 'feat/remote-ok' onto 'main' on 'buildbox'...\n✓ Rebased 'feat/remote-ok' onto 'main'\n",
+    );
+    expect(git(hostWorktree, ["merge-base", "origin/main", "HEAD"])).toBe(newMainHead);
+    expect(await readFile(join(hostWorktree, "upstream.txt"), "utf8")).toBe("from main\n");
+    expect(await readFile(join(hostWorktree, "remote-only.txt"), "utf8")).toBe("from remote\n");
+  });
+});
+
+test("remote rebase conflict exits 1 with guidance and leaves rebase state in progress on host", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, hostWorktree } = await setupRemoteFixture(tmp, {
+      handle: "remote-conflict",
+      branch: "feat/remote-conflict",
+    });
+
+    await commitFile(hostWorktree, "README.md", "remote change\n", "remote edit");
+    await commitFile(localRepo, "README.md", "main change\n", "main edit");
+    git(localRepo, ["push", "origin", "main"]);
+
+    const res = await runLane(["rebase", "remote-conflict"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("Rebasing 'feat/remote-conflict' onto 'main' on 'buildbox'...\n");
+    expect(res.stderr).toContain("Rebase failed, likely due to conflicts.");
+    expect(res.stderr).toContain(`Please resolve them manually inside the worktree at '${hostWorktree}'.`);
+    expect(res.stderr).toContain(
+      "Then, run 'git rebase --continue' to proceed or 'git rebase --abort' to cancel.",
+    );
+
+    const wtGitDir = await gitDir(res.ctx.local, hostWorktree);
+    expect(existsSync(join(wtGitDir, "rebase-merge")) || existsSync(join(wtGitDir, "rebase-apply"))).toBe(
+      true,
+    );
+  });
+});

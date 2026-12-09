@@ -205,6 +205,7 @@
  * @property {"window" | "session"} mode
  * @property {"current" | "last"} [after]
  * @property {{ project: string }} [group]
+ * @property {string | null} [parentSession]
  * @property {boolean} focus
  */
 

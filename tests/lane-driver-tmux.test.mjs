@@ -962,6 +962,29 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
     expect(await driver.status("invalid-ref")).toBeNull();
   });
 
+  test.each([
+    [undefined, 2000],
+    [250, 2000],
+    [NaN, 2000],
+    [Infinity, 2000],
+    [2 ** 31, 2000],
+    [5000, 5000],
+  ])("watch with interval %s waits %i ms before reading again", async (pollIntervalMs, expectedDelay) => {
+    const events = [];
+    const fake = makeFakeRunner((_argv, _opts, index) =>
+      index === 0
+        ? { stdout: `${E}\t%5\t0\t99999999\tnode\tenv -- /bin/bash\t1700000001\tt1\n` }
+        : { code: 1 },
+    );
+    const driver = createDriver({
+      run: fake.run,
+      pollIntervalMs,
+      sleep: async (ms) => { events.push(ms); },
+    });
+    await driver.watch(`tmux:window:@1:%5:${E}`, (obs) => events.push(obs?.title ?? null));
+    expect(events).toEqual(["t1", expectedDelay, null]);
+  });
+
   test("watch emits initial, changes, null on gone, and stops immediately on AbortSignal", async () => {
     const seq = [
       { code: 0, stdout: `${E}\t%5\t0\t99999999\tnode\tenv -- /bin/bash\t1700000001\tt1\n` },

@@ -1494,3 +1494,247 @@ test("bulk --all --force reports per-worktree pre_remove hook failure and exits 
     expect(existsSync(wtOk)).toBe(false);
   });
 }, 15_000);
+
+test("cross-repo removal of a managed detached-HEAD lane preserves its former branch", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "repo-a"));
+    const repoB = await initRepo(join(tmp, "repo-b"));
+    const wtB = await addWorktree(repoB, join(tmp, "repo-b__worktrees", "feature"), "feature");
+    const setup = await makeContext({ cwd: repoB, rootDir: tmp });
+    const lane = makeLaneRecord({
+      handle: "feature",
+      project: await projectOf(setup.ctx.local, repoB),
+      worktree: wtB,
+      branch: "feature",
+    });
+    await writeLane(setup.ctx.local, lane);
+    await writePointer(setup.ctx, lane);
+
+    git(wtB, ["switch", "--detach"]);
+
+    const res = await runLane(["remove", "repo-b:feature"], { cwd: repoA, rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe("✓ Removed worktree 'feature'\n");
+    expect(existsSync(wtB)).toBe(false);
+    expect(branchExistsLocal(repoB, "feature")).toBe(true);
+    expect(await listPointers(res.ctx)).toHaveLength(0);
+  });
+}, 15_000);
+
+test("cross-repo removal of vanished lanes deletes their branches in the target repository", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "repo-a"));
+    const repoB = await initRepo(join(tmp, "repo-b"));
+    const wtOne = await addWorktree(repoB, join(tmp, "repo-b__worktrees", "one"), "one");
+    const wtTwo = await addWorktree(repoB, join(tmp, "repo-b__worktrees", "two"), "two");
+    const setup = await makeContext({ cwd: repoB, rootDir: tmp });
+    const projB = await projectOf(setup.ctx.local, repoB);
+
+    for (const [handle, wt] of [
+      ["one", wtOne],
+      ["two", wtTwo],
+    ]) {
+      const lane = makeLaneRecord({ handle, project: projB, worktree: wt, branch: handle });
+      await writeLane(setup.ctx.local, lane);
+      await writePointer(setup.ctx, lane);
+      await rm(wt, { recursive: true, force: true });
+    }
+    git(repoB, ["worktree", "prune"]);
+
+    const res = await runLane(["remove", "repo-b:one", "repo-b:two"], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("✓ Removed worktree 'one' and branch 'one'\n");
+    expect(res.stdout).toContain("✓ Removed worktree 'two' and branch 'two'\n");
+    expect(branchExistsLocal(repoB, "one")).toBe(false);
+    expect(branchExistsLocal(repoB, "two")).toBe(false);
+    expect(await listPointers(res.ctx)).toHaveLength(0);
+  });
+}, 15_000);
+
+test("cross-repo config loads from target worktree for bare repos and branch-local .lane.yaml", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "repo-a"));
+
+    const seed = join(tmp, "seed-bare");
+    await mkdir(seed, { recursive: true });
+    git(seed, ["init", "-b", "trunk"]);
+    const hookMarkerBare = join(tmp, "bare-hook.txt");
+    await writeRelFile(
+      seed,
+      ".lane.yaml",
+      `main_branch: trunk\npre_remove:\n  - 'printf "%s" "$LANE_HANDLE" > "${hookMarkerBare}"'\n`,
+    );
+    git(seed, ["add", "."]);
+    git(seed, ["commit", "-m", "init trunk"]);
+
+    const bareRepo = join(tmp, "repo-bare.git");
+    git(tmp, ["clone", "--bare", seed, bareRepo]);
+    const bareReal = await realpath(bareRepo);
+
+    const bareTrunkWt = join(tmp, "repo-bare__worktrees", "trunk-wt");
+    git(bareReal, ["worktree", "add", bareTrunkWt, "trunk"]);
+    const bareTrunkReal = await realpath(bareTrunkWt);
+
+    const bareFeatWt = join(tmp, "repo-bare__worktrees", "feat-bare");
+    git(bareReal, ["worktree", "add", "-b", "feat-bare", bareFeatWt, "trunk"]);
+    const bareFeatReal = await realpath(bareFeatWt);
+
+    const setupBare = await makeContext({ cwd: bareTrunkReal, rootDir: tmp });
+    const projBare = await projectOf(setupBare.ctx.local, bareReal);
+    for (const [handle, wt, branch] of [
+      ["trunk-wt", bareTrunkReal, "trunk"],
+      ["feat-bare", bareFeatReal, "feat-bare"],
+    ]) {
+      const lane = makeLaneRecord({ handle, project: projBare, worktree: wt, branch, base: "trunk" });
+      await writeLane(setupBare.ctx.local, lane);
+      await writePointer(setupBare.ctx, lane);
+    }
+
+    const refuseTrunk = await runLane(["remove", `${projBare}:trunk-wt`], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(refuseTrunk.code).toBe(1);
+    expect(refuseTrunk.stderr).toContain("Cannot delete the main branch ('trunk')");
+    expect(existsSync(bareTrunkReal)).toBe(true);
+
+    const removeBareFeat = await runLane(["remove", `${projBare}:feat-bare`], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(removeBareFeat.code).toBe(0);
+    expect(removeBareFeat.stdout).toContain("Running pre-remove commands...\n");
+    expect(existsSync(bareFeatReal)).toBe(false);
+    expect(await readFile(hookMarkerBare, "utf8")).toBe("feat-bare");
+
+    const repoBranch = await initRepo(join(tmp, "repo-branch"));
+    const wtBranch = await addWorktree(
+      repoBranch,
+      join(tmp, "repo-branch__worktrees", "branch-cfg"),
+      "branch-cfg",
+    );
+    const hookMarkerBranch = join(tmp, "branch-hook.txt");
+    await commitFile(
+      wtBranch,
+      ".lane.yaml",
+      `pre_remove:\n  - 'printf "%s" "$LANE_HANDLE" > "${hookMarkerBranch}"'\n`,
+      "branch-local config",
+    );
+    const setupBranch = await makeContext({ cwd: repoBranch, rootDir: tmp });
+    const laneBranch = makeLaneRecord({
+      handle: "branch-cfg",
+      project: await projectOf(setupBranch.ctx.local, repoBranch),
+      worktree: wtBranch,
+      branch: "branch-cfg",
+    });
+    await writeLane(setupBranch.ctx.local, laneBranch);
+    await writePointer(setupBranch.ctx, laneBranch);
+
+    const resBranch = await runLane(["remove", "--force", "repo-branch:branch-cfg"], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(resBranch.code).toBe(0);
+    expect(resBranch.stdout).toContain("Running pre-remove commands...\n");
+    expect(existsSync(wtBranch)).toBe(false);
+    expect(await readFile(hookMarkerBranch, "utf8")).toBe("branch-cfg");
+  });
+}, 15_000);
+
+test("cross-repo vanished lane with null targetMainRoot does not leak caller repo main_branch", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "repo-a"), {
+      ".lane.yaml": "main_branch: develop\n",
+    });
+    const setup = await makeContext({ cwd: repoA, rootDir: tmp });
+    const customMissingWt = join(tmp, "custom-dir", "develop");
+    const ptrLane = makeLaneRecord({
+      handle: "develop",
+      project: "other-org/repo-b",
+      worktree: customMissingWt,
+      branch: "develop",
+    });
+    await writePointer(setup.ctx, ptrLane);
+
+    const res = await runLane(["remove", "other-org/repo-b:develop"], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toBe("✓ Removed worktree 'develop' and branch 'develop'\n");
+    expect(await listPointers(res.ctx)).toHaveLength(0);
+  });
+}, 15_000);
+
+test("--force batch with invalid cross-repo .lane.yaml still removes valid sibling and reports bad target", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "repo-a"));
+    const goodWt = await addWorktree(repoA, join(tmp, "repo-a__worktrees", "good"), "good");
+
+    const repoB = await initRepo(join(tmp, "repo-b"));
+    const badWt = await addWorktree(repoB, join(tmp, "repo-b__worktrees", "bad"), "bad");
+    await writeRelFile(badWt, ".lane.yaml", "main_branch: [broken\n");
+    const setupB = await makeContext({ cwd: repoB, rootDir: tmp });
+    const badLane = makeLaneRecord({
+      handle: "bad",
+      project: await projectOf(setupB.ctx.local, repoB),
+      worktree: badWt,
+      branch: "bad",
+    });
+    await writeLane(setupB.ctx.local, badLane);
+    await writePointer(setupB.ctx, badLane);
+
+    const res = await runLane(["remove", "--force", "good", "repo-b:bad"], {
+      cwd: repoA,
+      rootDir: tmp,
+    });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toContain("✓ Removed worktree 'good' and branch 'good'\n");
+    expect(res.stderr).toContain("Failed to remove 1 worktree(s):");
+    expect(res.stderr).toContain("  - bad:");
+    expect(existsSync(goodWt)).toBe(false);
+    expect(branchExistsLocal(repoA, "good")).toBe(false);
+    expect(existsSync(badWt)).toBe(true);
+  });
+}, 15_000);
+
+test("unmerged branch in main worktree refuses exit 1 without prompting; confirmed unmerged runs after safe targets", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"));
+    const wtGood = await addWorktree(repo, join(tmp, "main-repo__worktrees", "good"), "good");
+
+    git(repo, ["checkout", "-b", "side"]);
+    await commitFile(repo, "side.txt", "ahead of main\n", "unmerged main worktree commit");
+
+    const res = await runLane(["remove", "good", "side"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).not.toContain("Are you sure you want to continue?");
+    expect(res.stdout).toContain("✓ Removed worktree 'good' and branch 'good'\n");
+    expect(res.stderr).toContain("because it is checked out in the main worktree");
+    expect(existsSync(wtGood)).toBe(false);
+    expect(branchExistsLocal(repo, "good")).toBe(false);
+    expect(existsSync(repo)).toBe(true);
+
+    git(repo, ["checkout", "main"]);
+    const wtUnmerged = await addWorktree(
+      repo,
+      join(tmp, "main-repo__worktrees", "unmerged-x"),
+      "unmerged-x",
+    );
+    await commitFile(wtUnmerged, "x.txt", "wip\n", "unmerged x");
+
+    const resOrder = await runLane(["remove", "unmerged-x", "main"], {
+      cwd: repo,
+      rootDir: tmp,
+      stdin: async () => "y",
+    });
+    expect(resOrder.code).toBe(1);
+    expect(resOrder.stderr).toContain("because it is checked out in the main worktree");
+    expect(existsSync(wtUnmerged)).toBe(true);
+    expect(branchExistsLocal(repo, "unmerged-x")).toBe(true);
+  });
+}, 15_000);

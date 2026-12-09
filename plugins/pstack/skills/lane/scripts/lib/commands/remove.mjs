@@ -1,10 +1,12 @@
 import { existsSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageError } from "../cli.mjs";
 import { loadConfig } from "../config.mjs";
 import { LaneError } from "../errors.mjs";
 import {
   branchExists,
+  currentBranch,
   defaultBranch,
   goneBranches,
   isClean,
@@ -528,6 +530,7 @@ async function inspectLocalSessionState(context, lane) {
  * @param {Context} context
  * @param {Config} config
  * @param {Config} targetConfig
+ * @param {string | null} mainRoot
  * @param {string} mainBranch
  * @param {{
  *   handle: string,
@@ -539,7 +542,7 @@ async function inspectLocalSessionState(context, lane) {
  * @param {{ keepBranch: boolean }} opts
  * @returns {Promise<{ scheduled: boolean }>}
  */
-async function executeLocalRemoval(context, config, targetConfig, mainBranch, target, opts) {
+async function executeLocalRemoval(context, config, targetConfig, mainRoot, mainBranch, target, opts) {
   const { driver, willSchedule, closingRefs } = await inspectLocalSessionState(
     context,
     target.lane,
@@ -551,8 +554,16 @@ async function executeLocalRemoval(context, config, targetConfig, mainBranch, ta
 
   const effectiveKeepBranch = opts.keepBranch || !target.branch;
 
+  const needsCwdOverride = Boolean(mainRoot && existsSync(mainRoot));
+  const needsConfigOverride = targetConfig !== config;
   const effectiveContext =
-    targetConfig === config ? context : { ...context, config: async () => targetConfig };
+    needsCwdOverride || needsConfigOverride
+      ? {
+          ...context,
+          ...(needsCwdOverride && mainRoot ? { cwd: mainRoot } : {}),
+          ...(needsConfigOverride ? { config: async () => targetConfig } : {}),
+        }
+      : context;
 
   await removeLane(
     effectiveContext,
@@ -778,6 +789,7 @@ async function runBulkRemoval(context, mode, { force, keepBranch }) {
         context,
         config,
         config,
+        mainRoot,
         mainBranch,
         {
           handle,
@@ -860,7 +872,7 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config, point
       pathBaseName(found.worktree) ||
       String(rawName ?? "");
     const branch = existsWithGitDir
-      ? (found.branch ?? null)
+      ? await currentBranch(context.local, found.worktree)
       : (found.branch ?? found.lane?.branch ?? null);
 
     return {
@@ -1242,6 +1254,84 @@ async function resolveTargetMainRoot(context, target, localRepo) {
 }
 
 /**
+ * @param {Context} context
+ * @returns {Promise<Config>}
+ */
+async function loadUserOnlyConfig(context) {
+  /** @type {string[]} */
+  const candidates = [context.dirs.config, tmpdir(), "/"];
+  for (const dir of candidates) {
+    if (dir && existsSync(dir) && (await probeGitDir(context.local, dir)) === null) {
+      return loadConfig(context.local, { configDir: context.dirs.config, cwd: dir });
+    }
+  }
+  return loadConfig(context.local, { configDir: context.dirs.config, cwd: context.dirs.config });
+}
+
+/**
+ * @param {Context} context
+ * @param {Config} callerConfig
+ * @param {LocalRepoInfo} localRepo
+ * @param {Extract<ResolvedTarget, { kind: "local" }>} target
+ * @param {string | null} targetMainRoot
+ * @param {boolean} wtExists
+ * @param {boolean} isWin
+ * @returns {Promise<Config>}
+ */
+async function loadTargetConfig(
+  context,
+  callerConfig,
+  localRepo,
+  target,
+  targetMainRoot,
+  wtExists,
+  isWin,
+) {
+  const sameRepo = Boolean(
+    targetMainRoot &&
+      localRepo.mainRoot &&
+      sameLocalPath(targetMainRoot, localRepo.mainRoot, isWin),
+  );
+
+  if (wtExists) {
+    if (sameRepo && sameLocalPath(target.worktree, context.cwd, isWin)) {
+      return callerConfig;
+    }
+    return loadConfig(context.local, { configDir: context.dirs.config, cwd: target.worktree });
+  }
+
+  if (targetMainRoot) {
+    if (sameRepo) {
+      return callerConfig;
+    }
+    return loadConfig(context.local, { configDir: context.dirs.config, cwd: targetMainRoot });
+  }
+
+  const isOtherProject = Boolean(
+    target.lane?.project && localRepo.project && target.lane.project !== localRepo.project,
+  );
+  if (isOtherProject || !localRepo.inRepo) {
+    return loadUserOnlyConfig(context);
+  }
+  return callerConfig;
+}
+
+/**
+ * @param {{
+ *   target: Extract<ResolvedTarget, { kind: "local" }>,
+ *   mainRoot: string | null,
+ * }} item
+ * @param {boolean} isWin
+ * @returns {boolean}
+ */
+function isMainWorktreeTarget(item, isWin) {
+  return Boolean(
+    item.target.isMain ||
+      (item.mainRoot && sameLocalPath(item.target.worktree, item.mainRoot, isWin)),
+  );
+}
+
+/**
  * @param {{
  *   target: Extract<ResolvedTarget, { kind: "local" }>,
  *   mainRoot: string | null,
@@ -1251,7 +1341,7 @@ async function resolveTargetMainRoot(context, target, localRepo) {
  */
 function assertLocalTargetRemovable(item, { keepBranch, isWin }) {
   const { target, mainRoot, mainBranch } = item;
-  if (target.isMain || (mainRoot && sameLocalPath(target.worktree, mainRoot, isWin))) {
+  if (isMainWorktreeTarget(item, isWin)) {
     const msg =
       target.branch && mainRoot
         ? `Cannot remove branch '${target.branch}' because it is checked out in the main worktree at '${mainRoot}'. Switch the main worktree to a different branch first, or create a linked worktree for '${target.branch}'.`
@@ -1328,36 +1418,74 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
   }
 
   if (localTargets.length > 0) {
-    /** @type {Array<{ target: Extract<ResolvedTarget, { kind: "local" }>, mainRoot: string | null, mainBranch: string, targetConfig: Config }>} */
+    /**
+     * @type {Array<{
+     *   target: Extract<ResolvedTarget, { kind: "local" }>,
+     *   mainRoot: string | null,
+     *   mainBranch: string,
+     *   targetConfig: Config | null,
+     *   configError: Error | null,
+     *   wtExists: boolean,
+     * }>}
+     */
     const preparedLocals = [];
 
     for (const t of localTargets) {
       const targetMainRoot = await resolveTargetMainRoot(context, t, localRepo);
-      const targetConfig =
-        targetMainRoot && (!localRepo.mainRoot || !sameLocalPath(targetMainRoot, localRepo.mainRoot, isWin))
-          ? await loadConfig(context.local, { configDir: context.dirs.config, cwd: targetMainRoot })
-          : config;
-      const targetMainBranch = targetMainRoot
-        ? await resolveMainBranch(context.local, targetMainRoot, targetConfig)
-        : targetConfig.main_branch || "main";
+      const wtExists = !t.brokenAdmin && (await probeGitDir(context.local, t.worktree)) !== null;
+
+      /** @type {Config | null} */
+      let targetConfig = null;
+      /** @type {Error | null} */
+      let configError = null;
+      try {
+        targetConfig = await loadTargetConfig(
+          context,
+          config,
+          localRepo,
+          t,
+          targetMainRoot,
+          wtExists,
+          isWin,
+        );
+      } catch (err) {
+        if (!force) {
+          throw err;
+        }
+        configError = err instanceof Error ? err : new Error(String(err));
+      }
+
+      const targetMainBranch =
+        targetConfig !== null
+          ? targetMainRoot
+            ? await resolveMainBranch(context.local, targetMainRoot, targetConfig)
+            : targetConfig.main_branch || "main"
+          : "main";
 
       preparedLocals.push({
         target: t,
         mainRoot: targetMainRoot,
         mainBranch: targetMainBranch,
         targetConfig,
+        configError,
+        wtExists,
       });
     }
+
+    /** @type {typeof preparedLocals} */
+    let executionQueue = preparedLocals;
 
     if (!force) {
       /** @type {Array<Extract<ResolvedTarget, { kind: "local" }>>} */
       const uncommitted = [];
-      /** @type {Array<{ target: Extract<ResolvedTarget, { kind: "local" }>, base: string }>} */
+      /** @type {Array<{ item: (typeof preparedLocals)[number], base: string }>} */
       const unmerged = [];
+      /** @type {typeof preparedLocals} */
+      const safe = [];
 
       for (const item of preparedLocals) {
-        const { target, mainRoot, mainBranch, targetConfig } = item;
-        if (!target.brokenAdmin && (await probeGitDir(context.local, target.worktree)) !== null) {
+        const { target, mainRoot, mainBranch, targetConfig, wtExists } = item;
+        if (wtExists) {
           const status = await isClean(context.local, target.worktree);
           if (hasDirtyEntries(status)) {
             uncommitted.push(target);
@@ -1371,7 +1499,9 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
           );
         }
         if (
+          !isMainWorktreeTarget(item, isWin) &&
           !keepBranch &&
+          targetConfig &&
           targetConfig.confirm_unmerged_removal &&
           target.branch &&
           mainRoot &&
@@ -1387,9 +1517,11 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
             target.branch === base ||
             (await isMerged(context.local, mainRoot, { branch: target.branch, into: base }));
           if (!merged) {
-            unmerged.push({ target, base });
+            unmerged.push({ item, base });
+            continue;
           }
         }
+        safe.push(item);
       }
 
       if (uncommitted.length > 0) {
@@ -1405,8 +1537,8 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
 
       if (unmerged.length > 0) {
         context.stdout.write("The following branches have commits not merged into their base:\n");
-        for (const item of unmerged) {
-          context.stdout.write(`  - ${item.target.branch} (base: ${item.base})\n`);
+        for (const entry of unmerged) {
+          context.stdout.write(`  - ${entry.item.target.branch} (base: ${entry.base})\n`);
         }
         context.stdout.write("\nThis will delete the worktree, window, and local branch.\n");
         const confirmed = await confirmPrompt(
@@ -1423,14 +1555,19 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
           }
           return 0;
         }
+        for (const entry of unmerged) {
+          safe.push(entry.item);
+        }
       }
+
+      executionQueue = safe;
     }
 
     /** @type {typeof preparedLocals} */
     const nonCurrent = [];
     /** @type {typeof preparedLocals} */
     const currentLast = [];
-    for (const item of preparedLocals) {
+    for (const item of executionQueue) {
       const { willSchedule } = await inspectLocalSessionState(context, item.target.lane);
       if (willSchedule) currentLast.push(item);
       else nonCurrent.push(item);
@@ -1442,10 +1579,19 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
       const failed = [];
       for (const item of orderedLocals) {
         try {
+          if (item.configError) {
+            throw item.configError;
+          }
           assertLocalTargetRemovable(item, { keepBranch, isWin });
-          await executeLocalRemoval(context, config, item.targetConfig, item.mainBranch, item.target, {
-            keepBranch,
-          });
+          await executeLocalRemoval(
+            context,
+            config,
+            /** @type {Config} */ (item.targetConfig),
+            item.mainRoot,
+            item.mainBranch,
+            item.target,
+            { keepBranch },
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           failed.push({ handle: item.target.handle, error: msg });
@@ -1460,10 +1606,19 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
       }
     } else {
       for (const item of orderedLocals) {
+        if (item.configError) {
+          throw item.configError;
+        }
         assertLocalTargetRemovable(item, { keepBranch, isWin });
-        await executeLocalRemoval(context, config, item.targetConfig, item.mainBranch, item.target, {
-          keepBranch,
-        });
+        await executeLocalRemoval(
+          context,
+          config,
+          /** @type {Config} */ (item.targetConfig),
+          item.mainRoot,
+          item.mainBranch,
+          item.target,
+          { keepBranch },
+        );
       }
     }
   }

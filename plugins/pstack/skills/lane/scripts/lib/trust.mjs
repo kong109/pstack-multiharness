@@ -242,7 +242,8 @@ async function execJs(io, script, args = []) {
   try {
     res = await io.exec([binary, ...tail], {});
   } catch (err) {
-    if (err.code !== "ENOENT" && !/ENOENT|executable not found/i.test(err.message)) throw err;
+    if (!["ENOENT", "ENOEXEC", "EACCES"].includes(err.code) &&
+        !/ENOENT|ENOEXEC|EACCES|executable not found/i.test(err.message)) throw err;
   }
   if (!res || res.code === 127 || (!cached && res.code !== 0)) {
     binary = process.execPath;

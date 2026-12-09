@@ -1676,6 +1676,41 @@ describe("preapprove and forgetTrust", () => {
     expect(JSON.parse(await readFile(store, "utf8")).projects["/second"].hasTrustDialogAccepted).toBe(true);
   });
 
+  test.each([
+    ["ENOEXEC", "code"], ["EACCES", "code"],
+    ["ENOEXEC", "message"], ["EACCES", "message"],
+  ])("%s in the spawn error %s preserves invalid bytes and stages valid edits", async (code, field) => {
+    const error = field === "code"
+      ? Object.assign(new Error("failed to run node"), { code })
+      : new LaneError("error", `failed to run "node": spawn ${code}`);
+    const home = await makeTempDir();
+    const tracked = createTrackedLocalIo(home);
+    const io = {
+      ...tracked.io,
+      async exec(argv, opts) {
+        if (argv[0] === "node") throw error;
+        return tracked.io.exec(argv, opts);
+      },
+    };
+    const opts = { kind: "codex", repo: "/repo", env: tracked.env };
+    const dir = join(home, ".codex");
+    const store = join(dir, "config.toml");
+    await mkdir(dir);
+    const original = Buffer.from("# caf\xe9\n", "latin1");
+    await writeFile(store, original);
+    const warnings = await preapprove(io, opts);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("invalid UTF-8");
+    expect(await readFile(store)).toEqual(original);
+    expect(tracked.getPutCount()).toBe(0);
+
+    await writeFile(store, "# valid\n");
+    expect(await preapprove(io, opts)).toEqual([]);
+    expect(tracked.getPutCount()).toBe(1);
+    expect(tracked.getPutTargets()).not.toContain(store);
+    expect(await readFile(store, "utf8")).toContain('trust_level = "trusted"');
+  });
+
   test("Windows publisher selects typed guard enums and plain PowerShell errors", async () => {
     const home = await makeTempDir();
     const { io, env } = createTrackedLocalIo(home);

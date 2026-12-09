@@ -3586,7 +3586,6 @@ describe("Issue #107 non-scrubbing open, find, isCurrent, close, and cleanup reg
           if (sawSess1 && !sawSess1PostWhoami && rest[0] === "whoami") {
             sawSess1PostWhoami = true;
             const res = await next();
-            // After session 1's post-create check succeeds on win-a, caller moves to win-b before session 2.
             srv.spec.callerLocation = {
               session_id: "sess-caller",
               window_id: "win-b",
@@ -3595,7 +3594,6 @@ describe("Issue #107 non-scrubbing open, find, isCurrent, close, and cleanup reg
             return res;
           }
           if (rest[0] === "api" && rest[2] === "session.create") {
-            // Session 2 steals caller back to win-a (matching session 1's old baseline, but NOT session 2's fresh baseline win-b).
             const res = await next();
             srv.spec.callerLocation = {
               session_id: "sess-caller",
@@ -3625,7 +3623,6 @@ describe("Issue #107 non-scrubbing open, find, isCurrent, close, and cleanup reg
       expect(freshOpen.data.sessionTwoPanesCreated).toBe(false);
       expect(freshOpen.ok).toBe(false);
 
-      // timedOut: true with code: 0 must not count as completed in open or find.
       let openInOpen = false;
       let openInspectCount = 0;
       const openTimeoutZeroFake = createFakeRexCluster({
@@ -3802,7 +3799,6 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
         ].join("\n"),
       );
 
-      // 1) Full success path with marker in every reply field, title, app, version, path, stdout, stderr, watch event.
       const successFake = createFakeRexCluster({
         hosts: {
           local: {
@@ -3891,7 +3887,6 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
             }
           }
           if (rest[0] === "capture" && res.code === 0) {
-            // Append marker to captured tool versions / gh auth / git ls-remote without breaking probe assertions.
             if (
               res.stdout.includes("v22.12.0") ||
               res.stdout.includes("git version") ||
@@ -3906,7 +3901,6 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
         },
       });
 
-      // Also inject a watch event whose state contains MARKER.
       const origSpawnStreaming = successFake.runner.spawnStreaming.bind(successFake.runner);
       const markerRunner = {
         ...successFake.runner,
@@ -3963,7 +3957,6 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
         expect(statusOp.data?.app?.observed).toBeUndefined();
       }
 
-      // 2) Early failure before home discovery (whoami fails with marker + spaces/non-ASCII unlearned home).
       const earlyFake = createFakeRexCluster({
         hosts: {
           local: {
@@ -3997,7 +3990,6 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
       expect(JSON.stringify(earlyReport)).not.toContain("Jane Doe");
       expect(JSON.stringify(earlyReport)).not.toContain("jörg");
 
-      // 3) Mid-probe failures (put fails, cleanup kill fails, operation throws, keys returns non-numeric exit_code).
       const midFailFake = createFakeRexCluster({
         hosts: {
           local: {
@@ -4052,7 +4044,6 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
       expect(JSON.stringify(midFailReport)).not.toContain(MARKER);
       expect(formatMarkdownReport(midFailReport)).not.toContain(MARKER);
 
-      // 4) Abort with a create in flight containing marker in stderr/error.
       const aborter = new AbortController();
       const abortFake = createFakeRexCluster({
         hosts: {
@@ -4205,7 +4196,6 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
       });
       expect(findDisallowedReportStrings(failReport, { allowedRoleNames })).toEqual([]);
 
-      // Self-test: injecting a free-text field must be caught by the allowlist helper.
       const tampered = {
         ...okReport,
         hosts: [

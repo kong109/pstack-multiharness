@@ -208,6 +208,14 @@ Rex does not expose every `OpenOpts` field directly. `drivers/rex.mjs` applies t
 - **`OpenOpts.after: "current"`**: In window mode, when the caller's window is in the target session, the driver runs `rex window move --after <callerWindowId>` on a best-effort basis. Older servers without `window move` or callers outside that session keep the window at the end.
 - **API revision 24 default-shell `env`**: API revision 24 lacks `options.env` on `com.superlogical.terminal.shell`. `argv` panes wrap with `env K=V ...` and `run` panes prefix POSIX `export` statements before typing the command. Plain default-shell panes (neither `run` nor `argv`) require API revision 31 or newer to carry `OpenOpts.env` or `Pane.env`.
 
+### `OpenOpts.parentSession`
+
+In `mode: "window"`, a non-empty `OpenOpts.parentSession` string (after trimming leading and trailing Unicode `White_Space` to match Rex's Rust `str::trim()`, which strips `U+0085` and preserves `U+FEFF`) overrides `OpenOpts.group`, any configured `defaultSession`, and the caller's session:
+
+- **Reuse or create**: The driver trims leading and trailing Unicode `White_Space` from `parentSession` (matching Rex's Rust `str::trim()`, stripping `U+0085` and preserving `U+FEFF`), lists sessions on the target host, and matches `(session.label ?? session.name) === trimmedParent`. If a matching session exists, it adds the new window(s) there with `session.new_window`. Otherwise it creates a new session with `label: trimmedParent` and `initial_windows[0].window_label: opts.name`, passing the label literally inside the JSON payload argument (never shell-interpolated). The returned `kind: "window"` reference encodes the target `sessionId` so closing the window leaves sibling windows in that parent session alive.
+- **Omitted, `null`, `""`, or Unicode `White_Space`-only**: Preserves the default window-mode resolution order (`opts.group`, then `defaultSession`, then caller session, then first existing session or a new unlabeled session).
+- **Validation**: Non-string, non-nullish values and any non-empty (after Unicode `White_Space` trimming) `parentSession` with `mode: "session"` reject immediately with `LaneError("error", ...)` before making any Rex transport call. `mode: "session"` with `parentSession: null`, omitted, `""`, or Unicode `White_Space`-only succeeds normally.
+
 ### `epoch` and `resurrect`
 
 `epoch(host)` reads `boot_id` or `instance_id` from `rex --autostart=false whoami --json`, falling back to `rex api call server.status '{}'`. Rex keeps this value stable while the server runs and generates a new one on restart, so `resurrect` reopens a lane only after a server restart.
@@ -236,7 +244,7 @@ All other agent kinds (`gemini`, `grok`, `muse`, `opencode`, `copilot`, `omp`, a
 
 ### Controller conformance result
 
-Verified on the controller against Rex `1.0.2-preview.2` (API revision 37) via `bun test tests/lane-driver-rex.test.mjs`:
+Verified via `bun test tests/lane-driver-rex.test.mjs`:
 
-- Fake-transport unit tests: 46 passed, 0 failed.
-- Real-Rex `conformance()` suite (with `readFocus`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-61-*` session): 22 passed, 0 failed, 0 skipped, with 0 leftover `probe-61-*` sessions verified afterward.
+- Pure-helper and fake-transport unit tests: 51 passed, 0 failed.
+- Real-Rex `conformance()` suite (with `readFocus`, `readParentSession`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-61-*` session): 23 passed, 0 failed, 0 skipped, with 0 leftover `probe-61-*` sessions verified afterward.

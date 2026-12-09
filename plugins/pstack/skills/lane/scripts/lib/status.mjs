@@ -41,6 +41,7 @@ export const FIRST_HOOK_GRACE_MS = 30_000;
 export const SEND_STALL_MS = 5_000;
 export const FENCE_LAPSE_MS = 120_000;
 
+const ROUND_READ_BUDGET_MS = 1_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** @type {Readonly<{ send: 250, wait: 2000 }>} */
@@ -83,43 +84,25 @@ function defaultNow() {
   return new Date();
 }
 
+/** @param {number | undefined} timeoutMs */
+function waitDeadline(timeoutMs) {
+  if (timeoutMs === undefined) return Infinity;
+  return performance.now() + (timeoutMs === 0 ? ROUND_READ_BUDGET_MS : timeoutMs);
+}
+
 /**
- * @param {number} timeoutMs
+ * @param {number} deadlineMs
  * @param {() => void} onTimeout
  * @returns {() => void}
  */
-function armDeadlineTimer(timeoutMs, onTimeout) {
-  let cancelled = false;
-  /** @type {ReturnType<typeof setTimeout> | null} */
-  let timer = null;
-  const startWallMs = Date.now();
-  const targetWallMs = startWallMs + timeoutMs;
-
-  /** @param {number} nowMs */
-  const schedule = (nowMs) => {
-    if (cancelled) return;
-    const remaining = targetWallMs - nowMs;
-    if (remaining <= 0) {
-      timer = null;
-      onTimeout();
-      return;
-    }
-    const step = Math.min(remaining, MAX_TIMEOUT_MS);
-    timer = setTimeout(() => {
-      timer = null;
-      schedule(Date.now());
-    }, step);
+function armDeadlineTimer(deadlineMs, onTimeout) {
+  const delay = () => Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.ceil(deadlineMs - performance.now())));
+  const check = () => {
+    if (performance.now() >= deadlineMs) onTimeout();
+    else timer = setTimeout(check, delay());
   };
-
-  schedule(startWallMs);
-
-  return () => {
-    cancelled = true;
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  };
+  let timer = setTimeout(check, delay());
+  return () => clearTimeout(timer);
 }
 
 /**
@@ -139,6 +122,15 @@ function parseTimestampMs(iso) {
   if (typeof iso !== "string") return null;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * @param {AgentObservation | null} read
+ * @param {number | null} watchTime
+ */
+function readIsNewer(read, watchTime) {
+  const readTime = parseTimestampMs(read?.now);
+  return readTime !== null && watchTime !== null && readTime > watchTime;
 }
 
 /**
@@ -319,15 +311,15 @@ function parseWaitOptions(opts, fnName = "waitFor") {
   }
   if (
     opts.timeoutMs !== undefined &&
-    (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)
+    (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || (opts.timeoutMs !== 0 && opts.timeoutMs < 1))
   ) {
-    throw new LaneError("error", `${fnName} timeoutMs must be a finite number >= 0`);
+    throw new LaneError("error", `${fnName} timeoutMs must be zero or a finite number >= 1`);
   }
   if (
     opts.pollIntervalMs !== undefined &&
-    (typeof opts.pollIntervalMs !== "number" || !Number.isFinite(opts.pollIntervalMs) || opts.pollIntervalMs <= 0)
+    (typeof opts.pollIntervalMs !== "number" || !Number.isFinite(opts.pollIntervalMs) || opts.pollIntervalMs < 1)
   ) {
-    throw new LaneError("error", `${fnName} pollIntervalMs must be a finite number > 0`);
+    throw new LaneError("error", `${fnName} pollIntervalMs must be a finite number >= 1`);
   }
   if (opts.now !== undefined && typeof opts.now !== "function") {
     throw new LaneError("error", `${fnName} now must be a function`);
@@ -352,13 +344,10 @@ function parseWaitOptions(opts, fnName = "waitFor") {
  *   untilSet: ReadonlySet<TargetStatus>,
  *   fence: SentTurn | null,
  *   launch: Lane["launch"],
- *   startMs: number,
- *   timeoutMs: number | undefined,
  * }} config
  */
 function createWaitMachine(config) {
-  const { policy, untilSet, fence, launch, startMs, timeoutMs } = config;
-  const deadlineMs = timeoutMs !== undefined ? startMs + timeoutMs : null;
+  const { policy, untilSet, fence, launch } = config;
 
   let seenAgent = false;
   let active = fence?.state === "working";
@@ -366,20 +355,11 @@ function createWaitMachine(config) {
   let seenSinceMs = null;
 
   /**
-   * @param {Date} nowDate
-   * @returns {boolean}
-   */
-  function isTimedOut(nowDate) {
-    return deadlineMs !== null && nowDate.getTime() >= deadlineMs;
-  }
-
-  /**
    * @param {AgentObservation | null} seen
    * @param {Date} nowDate
-   * @param {boolean} checkTimeout
    * @returns {WaitOutcome | null}
    */
-  function evaluate(seen, nowDate, checkTimeout) {
+  function evaluate(seen, nowDate) {
     const nowMs = nowDate.getTime();
 
     if (seen !== null) {
@@ -401,10 +381,6 @@ function createWaitMachine(config) {
       return { outcome: "stalled" };
     }
 
-    if (checkTimeout && isTimedOut(nowDate)) {
-      return { outcome: "timeout" };
-    }
-
     return null;
   }
 
@@ -412,34 +388,30 @@ function createWaitMachine(config) {
     /**
      * @param {AgentObservation | null} seen
      * @param {Date} nowDate
-     * @param {boolean} checkTimeout
      * @returns {WaitOutcome | null}
      */
-    onObservation(seen, nowDate, checkTimeout) {
+    onObservation(seen, nowDate) {
       if (seen === null) {
         if (policy.goneBeforeSeen || seenAgent) {
           return { outcome: "gone" };
         }
-        return evaluate(null, nowDate, checkTimeout);
+        return evaluate(null, nowDate);
       }
 
       seenAgent = true;
       if (seenSinceMs === null) {
         seenSinceMs = nowDate.getTime();
       }
-      return evaluate(seen, nowDate, checkTimeout);
+      return evaluate(seen, nowDate);
     },
 
     /**
      * @param {Date} nowDate
-     * @param {boolean} checkTimeout
      * @returns {WaitOutcome | null}
      */
-    onUnobserved(nowDate, checkTimeout) {
-      return evaluate(null, nowDate, checkTimeout);
+    onUnobserved(nowDate) {
+      return evaluate(null, nowDate);
     },
-
-    isTimedOut,
   };
 }
 
@@ -467,20 +439,19 @@ export async function waitFor(driver, session, opts) {
   }
 
   const { now, pollIntervalMs, signal, timeoutMs } = parsed;
-  const startMs = now().getTime();
-  const deadlineMs = timeoutMs !== undefined ? startMs + timeoutMs : null;
+  const deadlineMs = waitDeadline(timeoutMs);
   const machine = createWaitMachine({
     policy: parsed.policy,
     untilSet: parsed.untilSet,
     fence: parsed.fence,
     launch: parsed.launch,
-    startMs,
-    timeoutMs,
   });
 
   return new Promise((resolve) => {
     let settled = false;
     let watchSeq = 0;
+    /** @type {number | null} */
+    let watchTime = null;
     const watchAc = new AbortController();
     /** @type {(() => void) | null} */
     let cancelTimeout = null;
@@ -525,7 +496,7 @@ export async function waitFor(driver, session, opts) {
           return;
         }
         wakeSleep = () => wake(undefined);
-        cancelSleep = armDeadlineTimer(delayMs, () => {
+        cancelSleep = armDeadlineTimer(performance.now() + delayMs, () => {
           cancelSleep = null;
           const finish = wakeSleep;
           wakeSleep = null;
@@ -533,15 +504,8 @@ export async function waitFor(driver, session, opts) {
         });
       });
 
-    /**
-     * @param {Date} evalNow
-     * @returns {boolean}
-     */
-    const pastDeadline = (evalNow) =>
-      deadlineMs !== null && timeoutMs !== undefined && timeoutMs > 0 && evalNow.getTime() > deadlineMs;
-
-    if (timeoutMs !== undefined && timeoutMs > 0) {
-      cancelTimeout = armDeadlineTimer(timeoutMs, () => {
+    if (timeoutMs !== undefined) {
+      cancelTimeout = armDeadlineTimer(deadlineMs, () => {
         cancelTimeout = null;
         settle({ outcome: "timeout" });
       });
@@ -553,15 +517,16 @@ export async function waitFor(driver, session, opts) {
     const onWatchChange = (seen) => {
       if (settled || watchAc.signal.aborted) return;
       watchSeq++;
+      watchTime = parseTimestampMs(seen?.now);
       if (seen === null) {
         watchAc.abort();
       }
       const evalNow = now();
-      if (pastDeadline(evalNow)) {
+      if (performance.now() >= deadlineMs) {
         settle({ outcome: "timeout" });
         return;
       }
-      const outcome = machine.onObservation(seen, evalNow, false);
+      const outcome = machine.onObservation(seen, evalNow);
       if (outcome !== null) {
         settle(outcome);
       }
@@ -588,31 +553,27 @@ export async function waitFor(driver, session, opts) {
           const seen = await driver.status(session);
           if (settled) return;
           const evalNow = now();
-          if (pastDeadline(evalNow)) {
+          if (performance.now() >= deadlineMs) {
             settle({ outcome: "timeout" });
             return;
           }
-          if (watchSeq === seqBeforeRead) {
-            outcome = machine.onObservation(seen, evalNow, true);
-          } else if (machine.isTimedOut(evalNow)) {
-            outcome = { outcome: "timeout" };
+          if (watchSeq === seqBeforeRead || readIsNewer(seen, watchTime)) {
+            outcome = machine.onObservation(seen, evalNow);
           }
         } catch {
           if (settled) return;
           const evalNow = now();
-          if (pastDeadline(evalNow)) {
+          if (performance.now() >= deadlineMs) {
             settle({ outcome: "timeout" });
             return;
           }
           if (watchSeq === seqBeforeRead) {
-            outcome = machine.onUnobserved(evalNow, true);
-          } else if (machine.isTimedOut(evalNow)) {
-            outcome = { outcome: "timeout" };
+            outcome = machine.onUnobserved(evalNow);
           }
         }
 
-        if (outcome !== null) {
-          settle(outcome);
+        if (outcome !== null || timeoutMs === 0) {
+          settle(outcome ?? { outcome: "timeout" });
           return;
         }
 
@@ -729,12 +690,10 @@ export async function waitForMany(targets, opts) {
   }
 
   const { now, pollIntervalMs, signal, policy, untilSet, timeoutMs } = parsed;
-  const startMs = now().getTime();
-  const deadlineMs = timeoutMs !== undefined ? startMs + timeoutMs : null;
+  const deadlineMs = waitDeadline(timeoutMs);
 
   /**
    * @typedef {{
-   *   index: number,
    *   key: string,
    *   driver: BatchCapableLaneDriver,
    *   session: string,
@@ -742,13 +701,13 @@ export async function waitForMany(targets, opts) {
    *   machine: ReturnType<typeof createWaitMachine>,
    *   pending: boolean,
    *   watchSeq: number,
+   *   watchTime: number | null,
    *   deferredOutcome: WaitOutcome | null,
    * }} WaitManyEntry
    */
 
   /** @type {WaitManyEntry[]} */
-  const entries = validatedTargets.map((target, index) => ({
-    index,
+  const entries = validatedTargets.map((target) => ({
     key: target.key,
     driver: target.driver,
     session: target.session,
@@ -758,17 +717,18 @@ export async function waitForMany(targets, opts) {
       untilSet,
       fence: target.fence,
       launch: target.launch,
-      startMs,
-      timeoutMs: undefined,
     }),
     pending: true,
     watchSeq: 0,
+    watchTime: null,
     deferredOutcome: null,
   }));
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
-    let firstPollDone = false;
+    let polling = true;
+    /** @type {(() => void) | null} */
+    let cancelFailureGrace = null;
     let pendingCount = entries.length;
     /** @type {(() => void) | null} */
     let cancelTimeout = null;
@@ -789,19 +749,24 @@ export async function waitForMany(targets, opts) {
       }
     };
 
-    /** @param {WaitManyOutcome} outcome */
-    const settle = (outcome) => {
+    const cleanup = () => {
       if (settled) return;
       settled = true;
       if (cancelTimeout !== null) {
         cancelTimeout();
         cancelTimeout = null;
       }
+      cancelFailureGrace?.();
       for (const entry of entries) {
         entry.watchAc.abort();
       }
       signal?.removeEventListener("abort", onExternalAbort);
       clearSleep();
+    };
+
+    /** @param {WaitManyOutcome} outcome */
+    const settle = (outcome) => {
+      cleanup();
       resolve(outcome);
     };
 
@@ -827,20 +792,13 @@ export async function waitForMany(targets, opts) {
           return;
         }
         wakeSleep = () => wake(undefined);
-        cancelSleep = armDeadlineTimer(delayMs, () => {
+        cancelSleep = armDeadlineTimer(performance.now() + delayMs, () => {
           cancelSleep = null;
           const finish = wakeSleep;
           wakeSleep = null;
           finish?.();
         });
       });
-
-    /**
-     * @param {Date} evalNow
-     * @returns {boolean}
-     */
-    const pastDeadline = (evalNow) =>
-      deadlineMs !== null && timeoutMs !== undefined && timeoutMs > 0 && evalNow.getTime() > deadlineMs;
 
     /**
      * @param {WaitManyEntry} entry
@@ -851,86 +809,71 @@ export async function waitForMany(targets, opts) {
       pendingCount--;
       entry.watchAc.abort();
       results.set(entry.key, outcome);
-      onTargetOutcome?.(entry.key, outcome);
+      try {
+        onTargetOutcome?.(entry.key, outcome);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    };
+
+    const flushFailures = () => {
+      cancelFailureGrace?.();
+      cancelFailureGrace = null;
+      for (const kind of /** @type {const} */ (["gone", "stalled"])) {
+        let firstKey;
+        for (const entry of entries) {
+          if (!entry.pending || entry.deferredOutcome?.outcome !== kind) continue;
+          firstKey ??= entry.key;
+          recordTargetOutcome(entry, entry.deferredOutcome);
+          if (settled) return;
+        }
+        if (firstKey !== undefined) {
+          settle({ outcome: kind, key: firstKey, results });
+          return;
+        }
+      }
+    };
+
+    const finishDeadline = () => {
+      flushFailures();
+      if (!settled) settlePendingTimeout();
     };
 
     /**
-     * @param {Array<{ entry: WaitManyEntry, outcome: WaitOutcome, watchSeq?: number }>} passOutcomes
-     * @param {Date} evalNow
-     * @param {boolean} checkTimeout
-     * @returns {boolean}
+     * @param {WaitManyEntry} entry
+     * @param {WaitOutcome | null} outcome
+     * @param {boolean} fromWatch
      */
-    const applyPassOutcomes = (passOutcomes, evalNow, checkTimeout) => {
-      /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
-      const reached = [];
-      /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
-      const gone = [];
-      /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome }>} */
-      const stalled = [];
-
-      for (const item of passOutcomes) {
-        if (!item.entry.pending || (item.watchSeq !== undefined && item.entry.watchSeq !== item.watchSeq)) continue;
-        if (item.outcome.outcome === "reached") {
-          reached.push(item);
-        } else if (item.outcome.outcome === "gone") {
-          gone.push(item);
-        } else if (item.outcome.outcome === "stalled") {
-          stalled.push(item);
+    const acceptOutcome = (entry, outcome, fromWatch) => {
+      if (entry.deferredOutcome !== null && (outcome === null || outcome.outcome === "reached")) {
+        entry.deferredOutcome = null;
+        if (!entries.some((lane) => lane.pending && lane.deferredOutcome !== null)) {
+          cancelFailureGrace?.();
+          cancelFailureGrace = null;
         }
       }
-
-      for (const { entry, outcome } of reached) {
+      if (outcome === null) return;
+      if (outcome.outcome === "reached") {
         recordTargetOutcome(entry, outcome);
-        if (settled) return true;
-      }
-
-      if (reached.length > 0) {
+        if (settled) return;
         if (any) {
-          settle({ outcome: "reached", key: reached[0].entry.key, results });
-          return true;
-        }
-        if (pendingCount === 0) {
+          settle({ outcome: "reached", key: entry.key, results });
+        } else if (pendingCount === 0) {
           settle({ outcome: "reached", results });
-          return true;
         }
+        return;
       }
-
-      if (gone.length > 0) {
-        gone.sort((a, b) => a.entry.index - b.entry.index);
-        for (const { entry, outcome } of gone) {
-          if (!entry.pending) continue;
-          recordTargetOutcome(entry, outcome);
-          if (settled) return true;
-        }
-        settle({ outcome: "gone", key: gone[0].entry.key, results });
-        return true;
+      entry.deferredOutcome = outcome;
+      if (!polling || (fromWatch && (!any || entries.length === 1))) {
+        flushFailures();
+      } else {
+        cancelFailureGrace ??= armDeadlineTimer(performance.now() + ROUND_READ_BUDGET_MS, flushFailures);
       }
-
-      if (stalled.length > 0) {
-        stalled.sort((a, b) => a.entry.index - b.entry.index);
-        for (const { entry, outcome } of stalled) {
-          if (!entry.pending) continue;
-          recordTargetOutcome(entry, outcome);
-          if (settled) return true;
-        }
-        settle({ outcome: "stalled", key: stalled[0].entry.key, results });
-        return true;
-      }
-
-      if (checkTimeout && deadlineMs !== null && evalNow.getTime() >= deadlineMs) {
-        settlePendingTimeout();
-        return true;
-      }
-
-      return false;
     };
 
-    /**
-     * @param {WaitManyEntry[]} toPoll
-     * @param {Array<{ entry: WaitManyEntry, outcome: WaitOutcome, watchSeq?: number }>} passOutcomes
-     * @returns {Promise<void>}
-     */
-    const pollPendingTargets = async (toPoll, passOutcomes) => {
+    /** @param {WaitManyEntry[]} toPoll */
+    const pollPendingTargets = async (toPoll) => {
       /** @type {Map<string, number>} */
       const seqBeforeRead = new Map();
       /** @type {Map<BatchCapableLaneDriver, WaitManyEntry[]>} */
@@ -951,27 +894,17 @@ export async function waitForMany(targets, opts) {
        */
       const evaluatePolledEntry = (entry, obsResult) => {
         if (settled || !entry.pending) return;
-        if (entry.watchSeq !== seqBeforeRead.get(entry.key)) return;
+        if (entry.watchSeq !== seqBeforeRead.get(entry.key) &&
+            (obsResult.unobserved || !readIsNewer(obsResult.seen, entry.watchTime))) return;
         const evalNow = now();
-        if (pastDeadline(evalNow)) {
-          settlePendingTimeout();
+        if (performance.now() >= deadlineMs) {
+          finishDeadline();
           return;
         }
         const outcome = obsResult.unobserved
-          ? entry.machine.onUnobserved(evalNow, false)
-          : entry.machine.onObservation(obsResult.seen, evalNow, false);
-        if (outcome === null) return;
-        if (outcome.outcome === "reached") {
-          recordTargetOutcome(entry, outcome);
-          if (settled) return;
-          if (any) {
-            settle({ outcome: "reached", key: entry.key, results });
-          } else if (pendingCount === 0) {
-            settle({ outcome: "reached", results });
-          }
-          return;
-        }
-        passOutcomes.push({ entry, outcome, watchSeq: entry.watchSeq });
+          ? entry.machine.onUnobserved(evalNow)
+          : entry.machine.onObservation(obsResult.seen, evalNow);
+        acceptOutcome(entry, outcome, false);
       };
 
       await Promise.all(
@@ -1018,10 +951,10 @@ export async function waitForMany(targets, opts) {
       );
     };
 
-    if (timeoutMs !== undefined && timeoutMs > 0) {
-      cancelTimeout = armDeadlineTimer(timeoutMs, () => {
+    if (timeoutMs !== undefined) {
+      cancelTimeout = armDeadlineTimer(deadlineMs, () => {
         cancelTimeout = null;
-        settlePendingTimeout();
+        finishDeadline();
       });
     }
 
@@ -1035,39 +968,17 @@ export async function waitForMany(targets, opts) {
       const onWatchChange = (seen) => {
         if (settled || !entry.pending || entry.watchAc.signal.aborted) return;
         entry.watchSeq++;
+        entry.watchTime = parseTimestampMs(seen?.now);
         if (seen === null) {
           entry.watchAc.abort();
         }
         const evalNow = now();
-        if (pastDeadline(evalNow)) {
-          settlePendingTimeout();
+        if (performance.now() >= deadlineMs) {
+          finishDeadline();
           return;
         }
-        const outcome = entry.machine.onObservation(seen, evalNow, false);
-        if (outcome === null) {
-          entry.deferredOutcome = null;
-          return;
-        }
-        if (outcome.outcome === "reached") {
-          entry.deferredOutcome = null;
-          recordTargetOutcome(entry, outcome);
-          if (settled) return;
-          if (any) {
-            settle({ outcome: "reached", key: entry.key, results });
-          } else if (pendingCount === 0) {
-            settle({ outcome: "reached", results });
-          }
-          return;
-        }
-        if (outcome.outcome === "gone" || outcome.outcome === "stalled") {
-          if (!firstPollDone && entries.length > 1) {
-            entry.deferredOutcome = outcome;
-            return;
-          }
-          recordTargetOutcome(entry, outcome);
-          if (settled) return;
-          settle({ outcome: outcome.outcome, key: entry.key, results });
-        }
+        const outcome = entry.machine.onObservation(seen, evalNow);
+        acceptOutcome(entry, outcome, true);
       };
 
       try {
@@ -1089,25 +1000,14 @@ export async function waitForMany(targets, opts) {
         }
 
         const toPoll = pending.filter((e) => e.deferredOutcome === null);
-        /** @type {Array<{ entry: WaitManyEntry, outcome: WaitOutcome, watchSeq?: number }>} */
-        const passOutcomes = [];
-
-        if (toPoll.length > 0) {
-          await pollPendingTargets(toPoll, passOutcomes);
-          if (settled) return;
-        }
-
-        firstPollDone = true;
-        const evalNow = now();
-
-        for (const entry of entries) {
-          if (entry.pending && entry.deferredOutcome !== null) {
-            passOutcomes.push({ entry, outcome: entry.deferredOutcome });
-            entry.deferredOutcome = null;
-          }
-        }
-
-        if (applyPassOutcomes(passOutcomes, evalNow, true)) {
+        polling = true;
+        await pollPendingTargets(toPoll);
+        if (settled) return;
+        polling = false;
+        flushFailures();
+        if (settled) return;
+        if (timeoutMs === 0 || performance.now() >= deadlineMs) {
+          settlePendingTimeout();
           return;
         }
 

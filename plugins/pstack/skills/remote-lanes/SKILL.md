@@ -1,0 +1,93 @@
+---
+name: remote-lanes
+description: Run GitHub issues in parallel as unattended coordinator lanes on remote hosts with lane and tackle, then monitor, recover, and land them. Use when asked to open lanes, deploy remote agents, work a wave plan overnight, or resume and monitor running lanes.
+---
+
+# Remote lanes
+
+One lane is one coordinator agent on a remote host, started by `lane add --remote`, that runs tackle over an ordered list of issues and edits no code itself. You are the parent coordinator. You write briefs, open lanes, answer prompts, keep hosts healthy, and run the landers.
+
+Read host definitions and GitHub accounts from `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml`. Run `lane config path` to print the active config file path on the controller. The `hosts` table names each remote host, and `github.author` and `github.reviewer` hold the authoring and reviewing accounts.
+
+## Before the first lane
+
+Check each host in the `hosts` table once before opening lanes, because a lane cannot repair host setup itself.
+
+- Confirm `gh auth status` shows both the `github.author` and `github.reviewer` logins from `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml`. On a macOS host, `gh` reads the macOS keychain, so run the check inside a multiplexer session (for example `rex -S <host> run ...`) instead of plain SSH.
+- Confirm the `tackle` skill is installed on each host.
+- Confirm the owner's pstack model sheet is present in the user config on each host. A repository's `.pstack/models.md` is untracked, so a fresh remote checkout falls back to the user sheet.
+- Create `~/lanes` on each host with `mkdir -p ~/lanes` for status files.
+- Verify `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml` defines the `hosts` table, `github.author`, `github.reviewer`, and the agent profile with model, effort, and `--permission-mode auto` in `args`. Check your own session model as well, because it is separate from the lane profile.
+
+## Write the brief
+
+Start from [templates/lane-brief.md](templates/lane-brief.md). Include these items in every brief.
+
+- The exact command to run (`/tackle --worktrees <root> <issues in merge order>`), and the rule that the lane delegates fixes through `poteto-mode` and edits no code itself.
+- A reminder to verify that `origin` is configured in the anchor checkout, and to add `origin` if missing.
+- The repository house rules for unattended work, including CI as the merge gate, no `git stash`, and worktrees only.
+- The memory cap and build concurrency limits for the target host OS (see [Outages](#outages)).
+- The procedure when blocked. Comment on the issue as `github.author`, append `STOPPED` to the status file, run `lane worktrees --prune --lanes`, and continue with independent issues.
+- Any owner rulings for the lane's issues, quoted with links to where they are posted.
+- The rule never to run `rm -rf "$VAR/..."`, which triggers an unanswered permission prompt. Use a literal path or `"${VAR:?}"`.
+- The rule to rerun a timing test alone when it fails on a busy host before trusting the failure.
+- The status file path under `~/lanes/` and its line vocabulary (`START`, `PR`, `MERGED`, `LANDING`, `DONE`, `STOPPED`).
+
+## Open lanes
+
+Set `handle`, `host`, `profile`, and `brief` for each lane, then start it with `lane add`.
+
+```sh
+lane add "$handle" --remote "$host" -a "$profile" --base origin/main -b -P "$brief"
+```
+
+- Run one `lane add` per shell command. Pass a host key from the `hosts` table to `--remote`.
+- On `lane open`, do not pass `--target-name`, `-c`, or `-P` for a remote lane.
+- Open one lane per host first and inspect its screen with `lane capture <handle> -n 40` until it passes its initial prompts, then open the remaining lanes.
+- Split a wave across hosts by component or module boundary. Lanes that modify the same module conflict with each other, so run those sequentially in one lane.
+- Size concurrency to each host's memory, CPU, and CI load. A 16-core, 32 GB Linux host that also runs CI holds about four lanes under the memory and build limits below. A smaller macOS host holds at least two lanes. Plan for 60 to 90 minutes per issue.
+
+## Monitor
+
+Run [scripts/poll.sh](scripts/poll.sh) in the background (`scripts/poll.sh <state-dir> <project-dir> <handle-prefix> 90 300 <ssh-host>...`). It exits on a lane event so the runtime wakes you. Start it again after each wake.
+
+- Watch status files rather than CI runs. Lanes repair their own red CI and review rounds, so waking on every check transition wastes turns.
+- Ignore progress-only wakes (`PR <n>`, `MERGED <n>`). Act only on `DONE`, `LANDING`, `BLOCKED`, `IDLE`, a waiting prompt, or a dialog. On a progress-only wake, restart the poller without taking action.
+- Keep the state directory, briefs, and helper scripts outside the session scratchpad. A session restart clears a scratchpad and breaks the poller with exit code `127`.
+- Wait on a single CI run in the background with `gh run watch <id> --interval 60 --exit-status`.
+- Read `lane status` accurately. Valid status values are `working`, `waiting`, `done`, `stalled`, and `-`. A `-` means the lane has no reported status, which is neither an error nor finished. Treat a lane as finished only when its status column is `done`, and keep in mind that `done` on a coordinator lane means only that the coordinator is idle while a background owner may still be working.
+- Answer prompts and dialogs through the right channel. `lane send` refuses an agent whose status is `waiting` and exits with code `3` (`agent_waiting`). Permission prompts show `waiting` in `lane status` and must be answered through the host's multiplexer, for example `scripts/remote-rex.sh <ssh-host> send <handle> "<option number>"` on a Rex host. Tip dialogs do not show `waiting` in `lane status`. The poller detects them from `lane capture <handle> -n 25`, and you answer them with `lane send <handle> "<option number>"`.
+- Expect common startup prompts such as directory read approval (allow all) and auto-mode environment prompts (dismiss). Autocompact suggestions need no reply. Full-screen views such as a usage screen need `Escape` sent via the multiplexer (on Rex, inspect with `rex -S <host> session inspect <session>` and send `escape` with `rex -S <host> send-key -s <session> -b <block> escape`).
+- Capture the screen with `lane capture <handle> -n 40` before every send. A session may have exited to its shell, and a resumed session can hold multiple panes (agent, editor, shell). Text sent to the wrong pane types into a shell or editor buffer. The agent pane shows `auto mode on` or `esc to interrupt`, and [scripts/remote-rex.sh](scripts/remote-rex.sh) selects it on a Rex host. Restart an exited agent in its worktree with the profile's continue command.
+- Filter `~/lanes` status files by handle prefix and leave other sessions' files alone.
+- Never brief a "wait while load exceeds N" rule on a Linux or WSL host. Background polling holds WSL load averages high even when the CPU is mostly idle, stalling lanes indefinitely. Cap concurrency with build flags (`-j`), build slots, and memory limits instead.
+- Handle pane-agent questions directly. A pane agent writes `[pane-agent NAME] question ID: .../question.md` to the lead's prompt instead of waking a background subagent. Brief the lead to answer with `pane-agent.mjs send --name NAME --text ... --answer ID`. When a lane goes quiet, check `/tmp/pstack-panes/*/` for any `question.md` that has no newer `result.md`.
+- Wait for a GitHub Actions run to finish before reading failure logs. GitHub serves no job log while a run is in progress and cancels superseded runs.
+
+## Land
+
+Each host stores its tackle landing queue under `~/.agents/tackle/<owner>-<repo>`.
+
+- Run one lander lane per host from [templates/lander-brief.md](templates/lander-brief.md), which runs `/tackle land`.
+- Start the lander when a lane writes `LANDING`. When it writes `IDLE`, it has released its claim. Send `/tackle land` again when the next landing PR is ready.
+- Land one PR at a time across all hosts when lanes edit shared files such as a ledger or changelog, because each merge to `main` puts other open landing PRs behind and triggers another CI run.
+- To land in parallel instead, brief lanes not to edit shared prose or ledger files, and update those shared files once at the end in a separate PR. An approved, green landing PR without merge conflicts can then merge while behind `main`.
+- When a macOS CI job fails on timing tests, inspect the job's `runner_name` before spending a review round or failure strike. Running `gh run rerun --failed` reuses the original runner selection. Cancel a stuck attempt and run `gh run rerun <id>` to request a fresh runner assignment. Use [scripts/wait-lateness.py](scripts/wait-lateness.py) to measure timer overshoot on a suspect macOS host, because a utility QoS clamp delays timed waits and trips timing tests.
+- If a lander merges `main` into a landing branch and re-approves, its safety check refuses to merge as self-approval. Brief the lander to write `BLOCKED <pr-url> merge-ready at <full sha>`, run `lane worktrees --prune --lanes`, and stop. From the parent coordinator, verify that `github.reviewer` approved that head SHA, every CI check is green, and `gh api repos/<owner>/<repo>/compare/main...<sha>` shows `behind_by` 0. Then merge as `github.author` with `gh pr merge <n> -R <owner>/<repo> --squash --match-head-commit <sha> --delete-branch`, instruct the lander to remove `landing.blocked` from `run.json`, and run `/tackle land` again to record the landing.
+
+## Outages
+
+A runaway test or probe can exhaust memory on a Linux or WSL host, causing the OOM killer to terminate the multiplexer service and end every lane on that host.
+
+- Cap tests, probes, and fuzz binaries in every brief. On Linux or WSL, run them under `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 <cmd>` (or `ulimit -v 6291456` when `systemd-run` is unavailable). On macOS, enforce an explicit size ceiling inside tests that exercise unbounded allocations. Cap build parallelism (for example `cargo -j 4`) and run one build at a time per lane.
+- Diagnose a Windows host over SSH with `ssh <host> 'powershell -NoProfile -Command -' < scripts/winhealth.ps1` using [scripts/winhealth.ps1](scripts/winhealth.ps1). Once WSL answers, run `dmesg | grep -i oom` to find the killed process.
+- Wait before running `wsl --shutdown`, because it terminates every session in WSL across all projects.
+- Recover after a multiplexer restart with `lane resurrect`, or reopen lanes one per command with `lane open <handle>` (with no flags). Then send [templates/resume-after-outage.md](templates/resume-after-outage.md) via `lane send <handle> -f <skill>/templates/resume-after-outage.md` so each coordinator rebuilds state from `run.json`, its worktrees, and GitHub instead of waiting on dead subagents.
+- After a Windows reboot, a WSL distro stops if no holder process is running. Run `ssh <host> 'powershell -NoProfile -Command -' < scripts/wslhold.ps1` using [scripts/wslhold.ps1](scripts/wslhold.ps1) before reopening lanes, and leave the holder running after the run ends.
+
+## Finish
+
+- Remove each finished lane workspace with `lane remove <handle> -f` after its landing PR merges and its checkout is clean and not ahead of `origin/main`. Remove lander lanes last.
+- Run repository post-merge chores once at the end.
+- End every run path with `lane worktrees --prune --lanes`, including after a failure, outage, or early stop.
+- Report per lane which issues landed, which issues stopped and why, and what remains running.

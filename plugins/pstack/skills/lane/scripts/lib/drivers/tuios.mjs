@@ -66,6 +66,7 @@ const FALLBACK_WINDOW_SESSION_ALT = "__lane_window_host_2__";
 const FALLBACK_WINDOW_SESSIONS = new Set([FALLBACK_WINDOW_SESSION, FALLBACK_WINDOW_SESSION_ALT]);
 const VALID_REF_KINDS = new Set(["session", "window", "pane"]);
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const POSIX_EXEC_SH_SCRIPT = 'if (exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
 
 /**
  * AgentLaunch.kind values whose state tuios reports via hooks, program rules, or detection.
@@ -595,7 +596,7 @@ export function buildExecLine(hostOs, argv, env = {}) {
       parts.push(`${k}=${quotePosixSingle(v)}`);
     }
     if (argv[0].includes("=") || argv[0].startsWith("-")) {
-      parts.push("/bin/sh", "-c", quotePosixSingle('exec -- "$@"'), "_");
+      parts.push("/bin/sh", "-c", quotePosixSingle(POSIX_EXEC_SH_SCRIPT), "_");
     }
   }
   for (const arg of argv) {
@@ -1802,7 +1803,7 @@ export function createDriver(deps = {}) {
             ...envEntries.map(([k, v]) => `${k}=${v}`),
             "/bin/sh",
             "-c",
-            'exec -- "$@"',
+            POSIX_EXEC_SH_SCRIPT,
             "_",
             ...pane.argv,
           ];

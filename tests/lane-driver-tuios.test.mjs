@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1561,8 +1561,9 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
   });
 
   test("round 2 regressions: exec/remote argv with '=', empty-server window container, alias clearing, zoom+focus, isCurrent after rename, watch rename/fast-transition/non-OSC133, and tcsh quoting", async () => {
+    const expectedShExec = 'if (exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
     const eqLine = buildExecLine("linux", ["/tmp/no-such-dir=1/tool.sh", "echo", "HIJACKED_EXEC"], { FOO: "bar" });
-    expect(eqLine).toBe("env FOO='bar' /bin/sh -c 'exec -- \"$@\"' _ '/tmp/no-such-dir=1/tool.sh' 'echo' 'HIJACKED_EXEC'");
+    expect(eqLine).toBe(`env FOO='bar' /bin/sh -c '${expectedShExec}' _ '/tmp/no-such-dir=1/tool.sh' 'echo' 'HIJACKED_EXEC'`);
     if (process.platform !== "win32") {
       const shRes = spawnSync("/bin/sh", ["-c", eqLine], { encoding: "utf8" });
       expect(shRes.status).not.toBe(0);
@@ -1595,7 +1596,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       "FOO=bar",
       "/bin/sh",
       "-c",
-      'exec -- "$@"',
+      expectedShExec,
       "_",
       "/tmp/dir=1/tool.sh",
       "echo",
@@ -1613,7 +1614,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       "FOO=baz",
       "/bin/sh",
       "-c",
-      'exec -- "$@"',
+      expectedShExec,
       "_",
       "-a=1",
       "echo",
@@ -2604,18 +2605,34 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
 
   test("open notes & controller load rule: /bin/sh survives stripped PATH and default watch poll >= 2s", async () => {
     const T1_NS = 1_760_000_005_000_000_000;
+    const expectedShExec = 'if (exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
     const strippedPathLine = buildExecLine("linux", ["-a=1", "echo", "HIJACKED"], { PATH: "/nonexistent" });
-    expect(strippedPathLine).toBe("env PATH='/nonexistent' /bin/sh -c 'exec -- \"$@\"' _ '-a=1' 'echo' 'HIJACKED'");
+    expect(strippedPathLine).toBe(`env PATH='/nonexistent' /bin/sh -c '${expectedShExec}' _ '-a=1' 'echo' 'HIJACKED'`);
     if (process.platform !== "win32") {
       const tmpEqDir = await mkdtemp(join(tmpdir(), "lane-eq=1-"));
       try {
         const scriptPath = join(tmpEqDir, "ok.sh");
         await Bun.write(scriptPath, "#!/bin/sh\necho RAN_OK\n");
-        spawnSync("/bin/chmod", ["+x", scriptPath]);
+        await chmod(scriptPath, 0o755);
+        const dashScriptPath = join(tmpEqDir, "-a=1");
+        await Bun.write(dashScriptPath, "#!/bin/sh\necho DASH_OK\n");
+        await chmod(dashScriptPath, 0o755);
+
         const okLine = buildExecLine("linux", [scriptPath], { PATH: "/nonexistent" });
-        const okRes = spawnSync("/bin/sh", ["-c", okLine], { encoding: "utf8" });
-        expect(okRes.status).toBe(0);
-        expect(okRes.stdout.trim()).toBe("RAN_OK");
+        const dashArgvLine = buildExecLine("linux", ["-a=1"], { PATH: tmpEqDir });
+        for (const shBin of ["/bin/sh", "/bin/dash"]) {
+          const probe = spawnSync(shBin, ["-c", ":"], { encoding: "utf8" });
+          if (probe.error) continue;
+          const okRes = spawnSync(shBin, ["-c", okLine], { encoding: "utf8" });
+          expect(okRes.status).toBe(0);
+          expect(okRes.stdout.trim()).toBe("RAN_OK");
+          const dashRes = spawnSync(shBin, ["-c", dashArgvLine], { encoding: "utf8" });
+          expect(dashRes.status).toBe(0);
+          expect(dashRes.stdout.trim()).toBe("DASH_OK");
+          const missingRes = spawnSync(shBin, ["-c", strippedPathLine], { encoding: "utf8" });
+          expect(missingRes.status).not.toBe(0);
+          expect(missingRes.stdout).not.toContain("HIJACKED");
+        }
       } finally {
         await rm(tmpEqDir, { recursive: true, force: true });
       }

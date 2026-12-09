@@ -6011,7 +6011,6 @@ await runParity({
       try {
         expect(res.status).toBe(42);
         expect(observed?.serverPid).toBeGreaterThan(0);
-        // Wait briefly for OS to reap the SIGKILLed server
         const deadline = Date.now() + 2_000;
         while (Date.now() < deadline && isPidAlive(observed.serverPid)) {
           await new Promise((r) => setTimeout(r, 25));
@@ -6128,7 +6127,6 @@ await runParity({
       "invalid-project-config",
     );
 
-    // Custom --config written in setup is also validated statically
     expectRefusal(
       () =>
         validateCase({
@@ -6141,7 +6139,6 @@ await runParity({
       "disallowed-project-command",
     );
 
-    // Unknown --layout is caught statically at load time
     expectRefusal(
       () =>
         validateCase(
@@ -6154,7 +6151,6 @@ await runParity({
       "unknown-layout",
     );
 
-    // Valid project config and pane command still pass validateCase
     expect(() =>
       validateCase(
         makeCfgCase(
@@ -6402,7 +6398,6 @@ describe("issue #179 follow-ups: items 6-12", () => {
       "invalid-workrex-binary",
     );
 
-    // Wrapper pointing at a non-workrex binary is also refused
     const shimDir = join(dir, "shim");
     mkdirSync(shimDir, { recursive: true });
     writeWrapperScript(join(shimDir, "workrex"), `#!/bin/sh\nexec "${wrongBin}" "$@"\n`);
@@ -6411,7 +6406,6 @@ describe("issue #179 follow-ups: items 6-12", () => {
       "invalid-workrex-binary",
     );
 
-    // assertLaunchGuard accepts a workrex-* binary and refuses a non-workrex binary name
     const runRoot = ensureRealDir(makeTempDir("lp-179-guard-wx-"));
     const runDirs = {
       config: ensureRealDir(join(runRoot, "c")),
@@ -6573,7 +6567,6 @@ describe("issue #179 follow-ups: items 6-12", () => {
       "unsafe-option-path",
     );
 
-    // Passing a symlink base path without pre-resolving keeps that path verbatim (no per-check realpathSync)
     const linkParent = makeTempDir("lp-179-linkparent-");
     const symlinkBase = join(linkParent, "alias");
     symlinkSync(dir, symlinkBase);

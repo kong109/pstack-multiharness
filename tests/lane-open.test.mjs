@@ -1035,6 +1035,263 @@ describe("lane open multi-worktree batch and remote lane behavior", () => {
       expect(updatedRemote.epoch).toBe("test-epoch-1");
     });
   });
+
+  test("--force-files sources from mainRoot + relDir when run from a linked worktree or with external --config", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      await mkdir(join(repo, "sub"), { recursive: true });
+      await writeFile(join(repo, ".gitignore"), ".env\nsub/.env\n", "utf8");
+      await writeFile(
+        join(repo, ".lane.yaml"),
+        ["files:", "  copy:", "    - .env", ""].join("\n"),
+        "utf8",
+      );
+      await writeFile(
+        join(repo, "sub", ".lane.yaml"),
+        ["files:", "  copy:", "    - .env", ""].join("\n"),
+        "utf8",
+      );
+      await git(repo, ["add", ".gitignore", ".lane.yaml", "sub/.lane.yaml"]);
+      await git(repo, ["commit", "-m", "add root and sub lane configs"]);
+
+      await writeFile(join(repo, ".env"), "ROOT_SECRET=from-main\n", "utf8");
+      await writeFile(join(repo, "sub", ".env"), "SUB_SECRET=from-main-sub\n", "utf8");
+
+      const wt1 = await addWorktree(repo, join(tmp, "repo__worktrees", "wt-1"), "wt-1");
+      const wt2 = await addWorktree(repo, join(tmp, "repo__worktrees", "wt-2"), "wt-2");
+      const wt3 = await addWorktree(repo, join(tmp, "repo__worktrees", "wt-3"), "wt-3");
+
+      const extDir = join(tmp, "external-cfg");
+      await mkdir(extDir, { recursive: true });
+      const extConfig = join(extDir, "custom.yaml");
+      await writeFile(extConfig, ["files:", "  copy:", "    - .env", ""].join("\n"), "utf8");
+      await writeFile(join(extDir, ".env"), "WRONG=from-external-dir\n", "utf8");
+
+      const h = await createHarness(tmp);
+      await seedLane(h, repo, wt1, { handle: "wt-1", branch: "wt-1", session: null });
+      await seedLane(h, repo, wt2, { handle: "wt-2", branch: "wt-2", session: null });
+      await seedLane(h, repo, wt3, { handle: "wt-3", branch: "wt-3", session: null });
+
+      const fromLinked = await h.run(["open", "-b", "--force-files", "wt-2"], join(wt1, "sub"));
+      expect(fromLinked.code).toBe(0);
+      expect(await readFile(join(wt2, "sub", ".env"), "utf8")).toBe("SUB_SECRET=from-main-sub\n");
+
+      const withExternal = await h.run(
+        ["open", "-b", "--force-files", "--config", extConfig, "wt-3"],
+        wt1,
+      );
+      expect(withExternal.code).toBe(0);
+      expect(await readFile(join(wt3, ".env"), "utf8")).toBe("ROOT_SECRET=from-main\n");
+    });
+  });
+
+  test("remote preapprove does not leak controller HOME or CLAUDE_CONFIG_DIR onto remote host", async () => {
+    await withTempDir(async (tmp) => {
+      const localRepo = await initRepo(join(tmp, "local-repo"));
+      const remoteRepo = await initRepo(join(tmp, "remote-repo"));
+      const remoteWt = await addWorktree(
+        remoteRepo,
+        join(tmp, "remote-repo__worktrees", "rem-trust"),
+        "rem-trust",
+      );
+      const remoteHome = join(tmp, "remote-home");
+      await mkdir(remoteHome, { recursive: true });
+
+      const remoteDriver = createTestDriver({
+        id: "rex",
+        env: { ...process.env, HOME: remoteHome, CLAUDE_CONFIG_DIR: "" },
+      });
+      const h = await createHarness(tmp, { driver: remoteDriver });
+      await writeRelFile(
+        h.configDir,
+        "config.yaml",
+        [
+          "hosts:",
+          "  box:",
+          "    os: linux",
+          `    projects: ${join(tmp, "remote-projects")}`,
+          "    rex: rex-box",
+          "",
+        ].join("\n"),
+      );
+
+      const localProject = await projectOf(
+        h.makeContext(localRepo, { stdout: "", stderr: "" }).local,
+        localRepo,
+      );
+      await seedLane(h, localRepo, remoteWt, {
+        handle: "rem-trust",
+        branch: "rem-trust",
+        project: localProject,
+        host: "box",
+        agent: "claude",
+        session: null,
+        mode: "session",
+      });
+
+      const res = await h.run(["open", "-b", "rem-trust"], localRepo);
+      expect(res.code).toBe(0);
+
+      expect(existsSync(join(h.claudeDir, ".claude.json"))).toBe(false);
+      const remoteClaudePath = join(remoteHome, ".claude.json");
+      expect(existsSync(remoteClaudePath)).toBe(true);
+      const remoteTrust = JSON.parse(await readFile(remoteClaudePath, "utf8"));
+      expect(remoteTrust.projects[remoteRepo]?.hasTrustDialogAccepted).toBe(true);
+    });
+  });
+
+  test("closed lane with stored target refuses --target-name collision instead of hijacking another lane's live session", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      const wt1 = await addWorktree(repo, join(tmp, "repo__worktrees", "wt-1"), "wt-1");
+      const wt2 = await addWorktree(repo, join(tmp, "repo__worktrees", "wt-2"), "wt-2");
+      const h = await createHarness(tmp);
+
+      await seedLane(h, repo, wt1, {
+        handle: "wt-1",
+        branch: "wt-1",
+        mode: "window",
+        target: "shared",
+        session: null,
+      });
+      const liveWt2Ref = await h.driver.open(null, {
+        name: "wr-shared",
+        cwd: wt2,
+        windows: [{ panes: [{}] }],
+        mode: "window",
+        focus: false,
+      });
+      await seedLane(h, repo, wt2, {
+        handle: "wt-2",
+        branch: "wt-2",
+        mode: "window",
+        target: "shared",
+        session: liveWt2Ref,
+      });
+
+      const hijack = await h.run(["open", "--target-name", "shared", "wt-1"], repo);
+      expect(hijack.code).toBe(1);
+      expect(hijack.stderr).toContain(
+        "A Rex window named 'wr-shared' already exists. Use a different target name.",
+      );
+      expect(h.driver.calls.focus).toHaveLength(0);
+
+      const wt1After = await readLane(hijack.ctx.local, wt1);
+      expect(wt1After.session).toBeNull();
+    });
+  });
+
+  test("--mux switch in the same mode closes prior-driver sessions and clears extraWindows", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "mux-wt"), "mux-wt");
+      const rexDriver = createTestDriver({ id: "rex", epoch: "rex-epoch" });
+      const tmuxDriver = createTestDriver({ id: "tmux", epoch: null });
+      const h = await createHarness(tmp, {
+        driver: rexDriver,
+        drivers: { rex: rexDriver, tmux: tmuxDriver },
+      });
+      await seedLane(h, repo, wt, {
+        handle: "mux-wt",
+        branch: "mux-wt",
+        mux: "rex",
+        mode: "window",
+        session: null,
+      });
+
+      const first = await h.run(["open", "-b", "mux-wt"], repo);
+      expect(first.code).toBe(0);
+      const second = await h.run(["open", "-b", "-n", "mux-wt"], repo);
+      expect(second.code).toBe(0);
+
+      const beforeSwitch = await readLane(second.ctx.local, wt);
+      expect(beforeSwitch.mux).toBe("rex");
+      expect(beforeSwitch.extraWindows).toHaveLength(1);
+      const rexPrimary = beforeSwitch.session;
+      const rexExtra = beforeSwitch.extraWindows[0];
+
+      const switched = await h.run(["open", "-b", "--mux", "tmux", "mux-wt"], repo);
+      expect(switched.code).toBe(0);
+      expect(await rexDriver.alive(rexPrimary)).toBe(false);
+      expect(await rexDriver.alive(rexExtra)).toBe(false);
+
+      const afterSwitch = await readLane(switched.ctx.local, wt);
+      expect(afterSwitch.mux).toBe("tmux");
+      expect(afterSwitch.session).toBe(tmuxDriver.calls.open[0].session);
+      expect(afterSwitch.extraWindows).toEqual([]);
+    });
+  });
+
+  test("--target-name matching an extraWindows entry focuses it without overwriting Lane.session or Lane.target", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "extra-wt"), "extra-wt");
+      const h = await createHarness(tmp);
+      await seedLane(h, repo, wt, {
+        handle: "extra-wt",
+        branch: "extra-wt",
+        mode: "window",
+        session: null,
+      });
+
+      const first = await h.run(["open", "-b", "--target-name", "shared", "extra-wt"], repo);
+      expect(first.code).toBe(0);
+      const extra = await h.run(["open", "-b", "-n", "extra-wt"], repo);
+      expect(extra.code).toBe(0);
+
+      const beforeFocus = await readLane(extra.ctx.local, wt);
+      const primaryRef = beforeFocus.session;
+      const extraRef = beforeFocus.extraWindows[0];
+      expect(beforeFocus.target).toBe("shared");
+      expect(extraRef).toBeTruthy();
+      expect(extraRef).not.toBe(primaryRef);
+
+      const focusExtra = await h.run(["open", "--target-name", "shared-2", "extra-wt"], repo);
+      expect(focusExtra.code).toBe(0);
+      expect(h.driver.calls.focus).toEqual([{ session: extraRef }]);
+      expect(h.driver.calls.open).toHaveLength(2);
+
+      const afterFocus = await readLane(focusExtra.ctx.local, wt);
+      expect(afterFocus.session).toBe(primaryRef);
+      expect(afterFocus.target).toBe("shared");
+      expect(afterFocus.extraWindows).toEqual([extraRef]);
+    });
+  });
+
+  test("mode change with unconsumed prompt fails before closing the existing live session", async () => {
+    await withTempDir(async (tmp) => {
+      const repo = await initRepo(join(tmp, "repo"));
+      await writeFile(
+        join(repo, ".lane.yaml"),
+        ["panes:", "  - command: echo not-an-agent", ""].join("\n"),
+        "utf8",
+      );
+      await git(repo, ["add", ".lane.yaml"]);
+      await git(repo, ["commit", "-m", "non-agent pane layout"]);
+
+      const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "prompt-wt"), "prompt-wt");
+      const h = await createHarness(tmp);
+      const liveRef = await h.driver.open(null, {
+        name: "wr-prompt-wt",
+        cwd: wt,
+        windows: [{ panes: [{}] }],
+        mode: "window",
+        focus: false,
+      });
+      await seedLane(h, repo, wt, {
+        handle: "prompt-wt",
+        branch: "prompt-wt",
+        mode: "window",
+        session: liveRef,
+      });
+
+      const failed = await h.run(["open", "-s", "-p", "hi", "prompt-wt"], repo);
+      expect(failed.code).toBe(1);
+      expect(failed.stderr).toContain("no pane is configured to run the agent");
+      expect(await h.driver.alive(liveRef)).toBe(true);
+      expect(h.driver.calls.close).toHaveLength(0);
+    });
+  });
 });
 
 describe("tools/lane-parity/cases/open.mjs static policy validation", () => {

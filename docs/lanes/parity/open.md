@@ -71,7 +71,7 @@ This reference documents the Workrex `open` command at tag `v0.1.284-rex.2` (`sr
 
 ### On disk
 
-- With `--force-files`: runs `syncFiles` from `files.mjs` (`from` is `config.location?.dir ?? mainRoot`, `to` is the effective working directory inside the worktree; also calls `symlinkClaudeLocalMd` from `mainRoot` first when `from !== mainRoot`).
+- With `--force-files`: runs `syncFiles` from `files.mjs` (`from` is `mainRoot`, or `<mainRoot>/<relDir>` when `config.location.relDir` is non-empty, `to` is the effective working directory inside the worktree; also calls `symlinkClaudeLocalMd` from `mainRoot` first when `from !== mainRoot`).
 - With `--run-hooks`: runs `config.hooks.post_create` via `runHooks` from `hooks.mjs` with `HookVars` (`kind: "post_create"`, `handle`, `worktreePath`, `projectRoot`, `configDir`).
 - Pre-approves folder trust via `preapprove` from `trust.mjs` for the resolved `AgentLaunch.kind` (never stops the open on failure).
 - With a brief (`-p`, `-P`, `-e`): `startSession` places `.lane/brief-<compactIso>-<seq>-<16hex>.md` in the effective working directory and ensures `.lane/` is listed in the repository's `info/exclude`.
@@ -84,7 +84,7 @@ This reference documents the Workrex `open` command at tag `v0.1.284-rex.2` (`sr
 ### In the multiplexer
 
 - Checks explicit `--target-name` collision via `driver.find(host, sessionName(prefix, targetName))`.
-- On mode change for a managed lane (`!headless` and `priorMode !== mode`), closes the lane's alive `session` and every alive entry in `extraWindows` via `driver.close` before opening in the new mode.
+- On mode change or `--mux` driver switch for a managed lane (`!headless` and `priorMode !== mode` or `priorMux !== driver.id`), validates layout and prompt consumption first, then closes the lane's alive `session` and every alive entry in `extraWindows` via the prior driver's `close` before opening in the new mode or driver and resetting `extraWindows` to `[]`.
 - When the target session is already alive and `--new` is not set, calls `driver.focus(session)` unless `--background` is set, and does not open a new session.
 - When opening a new session or `--new` window, reads `driver.epoch(host)` and calls `startSession` from `session.mjs`, which invokes `driver.open` (and `driver.send` if deferred prompt delivery is needed).
 - With `--new` on a lane whose target window already exists, probes `<target>-2`, `<target>-3`, ... via `driver.find` for the first unused full window name.
@@ -110,14 +110,14 @@ This reference documents the Workrex `open` command at tag `v0.1.284-rex.2` (`sr
 | `hooks.post_create`, `hooks.shell` | Executed when `--run-hooks` is passed. | carry |
 | `files.copy`, `files.symlink` | Applied when `--force-files` is passed. | carry |
 | `main_branch` | Used as `Lane.base` fallback when creating a new `Lane` record for an untracked worktree. | carry |
-| `location` (`dir`, `relDir`) | Determines monorepo effective working directory (`<worktree>/<relDir>` when present) and file-ops source directory. | carry |
+| `location` (`relDir`) | Determines monorepo effective working directory (`<worktree>/<relDir>` when present) and main-worktree file-ops source directory (`<mainRoot>/<relDir>`). | carry |
 | `hosts` | Used by `context.hostName` and `context.ioFor` for remote lanes. | carry |
 
 ## Behavior no flag shows
 
 - **Worktree resolution via `findTarget` (`lifecycle.md` S3, S4).** Accepts a handle, branch name, `project:handle`, or session reference. Matches any git worktree of the current project even with no `lane.json`, and writes a `Lane` record and pointer when opening it. With `--new` and no positional names, infers the target from `context.cwd` via `findTarget(context, null)`.
 - **Headless promotion (`lifecycle.md` S1).** A lane created with `add --headless` (`headless: true`, `session: null`) receives a live session, `launch`, `epoch`, and `headless: false`.
-- **Mode precedence and conversion (`config.md` S14, `src/workflow/open.rs:68-205`).** Resolved mode is `--mode`/`-s` > `Lane.mode` > `config.layout.mode`. Changing a managed lane's mode closes its previous session and `extraWindows` first, then opens in the new mode. Layout validation (`fromWindowsKey` in window mode, `validatePanesConfig`, `validateWindowsConfig`) runs before closing previous targets so an invalid config never destroys a live session.
+- **Mode precedence and conversion (`config.md` S14, `src/workflow/open.rs:68-205`).** Resolved mode is `--mode`/`-s` > `Lane.mode` > `config.layout.mode`. Changing a managed lane's mode or multiplexer driver closes its previous session and `extraWindows` first, then opens in the new mode or driver. Layout, agent resolution, and prompt-consumption validation (`fromWindowsKey` in window mode, `validatePanesConfig`, `validateWindowsConfig`, `validatePromptConsumption`) run before closing previous targets so an invalid invocation never destroys a live session.
 - **No standard-input brief (`config.md` W5).** Standard input is never read as a brief. Brief text is passed verbatim without MiniJinja rendering (`open` is single-lane).
 - **Multi-worktree batch semantics (`src/command/open.rs:48-54, 126-248`).** Multiple names can be opened in one invocation (without prompt flags, `--target-name`, or `--parent-session`). Remote-unsupported flags are checked across all resolved targets before opening any; per-target errors are printed to stderr and do not stop remaining targets.
 - **`--mux` override (`docs/lanes/plan.md`, decision 7).** `lane open` accepts `--mux <rex|tuios|herdr|tmux>`. When omitted on an existing lane, `open` reuses `context.driverFor(lane.mux)`; when omitted on an untracked worktree or when `--mux` is passed, `open` uses `selectDriver(context, { mux, host })`.

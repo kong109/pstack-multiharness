@@ -187,20 +187,28 @@ async function classifyLane(context, lane, isMain, { hostErrors, serverErrors, c
     return { kind: "skip_unavailable", error: cachedServerErr };
   }
 
+  /** @type {string | null} */
+  let currentEpoch;
   try {
-    if (await driver.alive(/** @type {string} */ (lane.session))) {
-      return isMain ? { kind: "skip_main" } : { kind: "skip_already_open" };
-    }
-    const currentEpoch = await cachedEpoch(driver, lane.mux, muxHost);
-    if (!serverLifecycleChanged(lane.epoch, currentEpoch)) {
-      return null;
-    }
-    return isMain ? { kind: "skip_main" } : { kind: "restore" };
+    currentEpoch = await cachedEpoch(driver, lane.mux, muxHost);
   } catch (err) {
     const msg = errorMessage(err);
     serverErrors.set(serverKey, msg);
     return { kind: "skip_unavailable", error: msg };
   }
+
+  try {
+    if (await driver.alive(/** @type {string} */ (lane.session))) {
+      return isMain ? { kind: "skip_main" } : { kind: "skip_already_open" };
+    }
+  } catch (err) {
+    return { kind: "skip_unavailable", error: errorMessage(err) };
+  }
+
+  if (!serverLifecycleChanged(lane.epoch, currentEpoch)) {
+    return null;
+  }
+  return isMain ? { kind: "skip_main" } : { kind: "restore" };
 }
 
 /**
@@ -371,7 +379,10 @@ export const command = {
             repo: trustRepo,
             worktree: lane.worktree,
             workingDir: effectiveWorkingDir,
-            env: { ...context.env, ...agentLaunch.env },
+            env:
+              lane.host !== "local"
+                ? { ...agentLaunch.env }
+                : { ...context.env, ...agentLaunch.env },
           });
           for (const warning of warnings) {
             context.stderr.write(`warning: ${warning}\n`);

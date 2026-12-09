@@ -907,6 +907,114 @@ test("preserves stored mode: session even when config enables session_grouping: 
   });
 });
 
+test("remote preapprove in resurrect does not leak controller HOME or CLAUDE_CONFIG_DIR", async () => {
+  await withTempDir(async (tmp) => {
+    const localRepo = await initRepo(join(tmp, "local-repo"));
+    const remoteRepo = await initRepo(join(tmp, "remote-repo"));
+    const remoteWt = await addWorktree(remoteRepo, join(tmp, "remote-wt"), "feat-rem-trust");
+    const remoteHome = join(tmp, "remote-home");
+    await mkdir(remoteHome, { recursive: true });
+
+    const remoteDriver = createTestDriver({
+      id: "rex",
+      epoch: "remote-boot-2",
+      env: { ...process.env, HOME: remoteHome, CLAUDE_CONFIG_DIR: "" },
+    });
+    const env = await makeTestEnv(tmp, {
+      cwd: localRepo,
+      driver: remoteDriver,
+      hostName: async (host) => (host === "box" ? "rex-box" : null),
+      ioFor: async (host) => {
+        if (host === "box") {
+          return {
+            os: "linux",
+            exec: (argv, opts) => remoteDriver.exec("rex-box", argv, opts),
+            put: (localPath, hostPath) => remoteDriver.put("rex-box", localPath, hostPath),
+            read: env.ctx.local.read,
+            shellArgv: (text) => ["sh", "-c", text],
+          };
+        }
+        return env.ctx.local;
+      },
+    });
+    const project = await projectOf(env.ctx.local, localRepo);
+    const remoteLane = makeLane({
+      handle: "feat-rem-trust",
+      project,
+      host: "box",
+      worktree: remoteWt,
+      branch: "feat-rem-trust",
+      agent: "claude",
+      session: "dead-remote-trust",
+      epoch: "remote-boot-1",
+      mode: "session",
+    });
+    const remoteIo = await env.ctx.ioFor("box", "rex");
+    await writeLane(remoteIo, remoteLane);
+    await writePointer(env.ctx, remoteLane);
+
+    const code = await main(["resurrect"], env.ctx);
+    expect(code).toBe(0);
+    expect(existsSync(join(env.claudeConfigDir, ".claude.json"))).toBe(false);
+    const remoteClaudePath = join(remoteHome, ".claude.json");
+    expect(existsSync(remoteClaudePath)).toBe(true);
+    const remoteTrust = JSON.parse(await readFile(remoteClaudePath, "utf8"));
+    expect(remoteTrust.projects[remoteRepo]?.hasTrustDialogAccepted).toBe(true);
+  });
+});
+
+test("per-lane driver.alive() error does not poison serverErrors for sibling healthy lanes", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "demo-repo"));
+    const wtBad = await addWorktree(repo, join(tmp, "wt-a-bad"), "a-bad");
+    const wtGood = await addWorktree(repo, join(tmp, "wt-b-good"), "b-good");
+
+    const baseDriver = createTestDriver({ id: "rex", epoch: "boot-2" });
+    const driver = {
+      ...baseDriver,
+      async alive(sessionRef) {
+        if (sessionRef === "malformed-ref") {
+          throw new LaneError("error", "malformed session reference");
+        }
+        return baseDriver.alive(sessionRef);
+      },
+    };
+    const env = await makeTestEnv(tmp, { cwd: repo, driver });
+    const project = await projectOf(env.ctx.local, repo);
+
+    await writeLane(
+      env.ctx.local,
+      makeLane({
+        handle: "a-bad",
+        project,
+        worktree: wtBad,
+        branch: "a-bad",
+        session: "malformed-ref",
+        epoch: "boot-1",
+      }),
+    );
+    await writeLane(
+      env.ctx.local,
+      makeLane({
+        handle: "b-good",
+        project,
+        worktree: wtGood,
+        branch: "b-good",
+        session: "dead-good",
+        epoch: "boot-1",
+      }),
+    );
+
+    const code = await main(["resurrect"], env.ctx);
+    expect(code).toBe(0);
+    const out = env.getStdout();
+    expect(out).toContain("a-bad                -> skipping (Rex unavailable: malformed session reference)");
+    expect(out).toContain("b-good               -> restoring");
+    expect(out).toContain("✓ Restored 1 worktree(s): b-good");
+    expect(baseDriver.calls.open).toHaveLength(1);
+  });
+});
+
 test("help flag documents --dry-run and exits 0", async () => {
   await withTempDir(async (tmp) => {
     const repo = await initRepo(join(tmp, "demo-repo"));

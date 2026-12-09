@@ -24,7 +24,14 @@ import {
   writeLane,
   writePointer,
 } from "../lanes.mjs";
-import { startSession, validatePanesConfig, validateWindowsConfig } from "../session.mjs";
+import {
+  classifyPaneCommand,
+  resolvePaneConfiguration,
+  startSession,
+  validatePanesConfig,
+  validatePromptConsumption,
+  validateWindowsConfig,
+} from "../session.mjs";
 import { preapprove } from "../trust.mjs";
 
 /**
@@ -265,7 +272,7 @@ function validateLayoutForOpen(layout) {
  *   epoch: string | null,
  *   appendExtraWindow: boolean,
  *   existingSessionRef: string | null,
- *   modeChanged: boolean,
+ *   resetExtraWindows: boolean,
  *   createdAt: string,
  * }} params
  * @returns {Lane}
@@ -287,7 +294,7 @@ function buildUpdatedLane(params) {
     epoch,
     appendExtraWindow,
     existingSessionRef,
-    modeChanged,
+    resetExtraWindows,
     createdAt,
   } = params;
 
@@ -335,7 +342,7 @@ function buildUpdatedLane(params) {
     session,
     launch,
     epoch,
-    extraWindows: modeChanged
+    extraWindows: resetExtraWindows
       ? []
       : Array.isArray(existingLane.extraWindows)
         ? [...existingLane.extraWindows]
@@ -494,45 +501,48 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
 
   /** @type {string | null} */
   let explicitFoundRef = null;
+  let explicitMatchesExtra = false;
   if (request.targetName !== null) {
     explicitFoundRef = await driver.find(muxHost, sessionName(prefix, request.targetName));
     if (explicitFoundRef !== null) {
-      const ownsTarget =
+      const matchesPrimary =
         existingLane !== null &&
         !existingLane.headless &&
         sameMux &&
-        (explicitFoundRef === existingLane.session ||
-          (Array.isArray(existingLane.extraWindows) &&
-            existingLane.extraWindows.includes(explicitFoundRef)) ||
-          (existingLane.target !== null && existingLane.target === request.targetName));
-      if (!ownsTarget) {
+        explicitFoundRef === existingLane.session;
+      const matchesExtra =
+        existingLane !== null &&
+        !existingLane.headless &&
+        sameMux &&
+        Array.isArray(existingLane.extraWindows) &&
+        existingLane.extraWindows.includes(explicitFoundRef);
+      if (!matchesPrimary && !matchesExtra) {
         const fullName = sessionName(prefix, request.targetName);
         throw new LaneError(
           "error",
           `A ${muxLabel(driver.id)} ${effectiveMode} named '${fullName}' already exists. Use a different target name.`,
         );
       }
+      explicitMatchesExtra = matchesExtra && !matchesPrimary;
     }
   }
 
   /** @type {string | null} */
   let existingSessionRef = null;
   let primaryAlive = false;
+  let focusedExtraWindow = false;
   if (!modeChanged && !(existingLane?.headless)) {
     if (existingLane !== null && sameMux && existingLane.session) {
       primaryAlive = await driver.alive(existingLane.session);
     }
-    if (request.targetName !== null && request.targetName !== (existingLane?.target ?? null)) {
+    if (explicitMatchesExtra) {
+      existingSessionRef = explicitFoundRef;
+      focusedExtraWindow = true;
+    } else if (request.targetName !== null && request.targetName !== (existingLane?.target ?? null)) {
       existingSessionRef = explicitFoundRef;
     } else if (existingLane !== null) {
       if (primaryAlive) {
         existingSessionRef = existingLane.session;
-      } else if (
-        request.targetName !== null &&
-        request.targetName === existingLane.target &&
-        explicitFoundRef !== null
-      ) {
-        existingSessionRef = explicitFoundRef;
       }
     } else {
       existingSessionRef = await driver.find(muxHost, sessionName(prefix, openTargetName));
@@ -566,31 +576,35 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
         epoch,
         appendExtraWindow: false,
         existingSessionRef: null,
-        modeChanged: false,
+        resetExtraWindows: false,
         createdAt: context.now().toISOString(),
       });
       await writeLane(io, createdLane);
       await writePointer(context, createdLane);
-    } else if (
-      laneMetadataChanged(existingLane, {
-        session: existingSessionRef,
-        mode: effectiveMode,
-        target: persistedTarget,
-        parentSession: effectiveParentSession,
-        mux: driver.id,
-      })
-    ) {
-      const updatedLane = {
-        ...existingLane,
-        session: existingSessionRef,
-        mode: effectiveMode,
-        target: persistedTarget,
-        parentSession: effectiveParentSession,
-        mux: driver.id,
-        headless: false,
-      };
-      await writeLane(io, updatedLane);
-      await writePointer(context, updatedLane);
+    } else {
+      const nextSession = focusedExtraWindow ? existingLane.session : existingSessionRef;
+      const nextTarget = focusedExtraWindow ? (existingLane.target ?? null) : persistedTarget;
+      if (
+        laneMetadataChanged(existingLane, {
+          session: nextSession,
+          mode: effectiveMode,
+          target: nextTarget,
+          parentSession: effectiveParentSession,
+          mux: driver.id,
+        })
+      ) {
+        const updatedLane = {
+          ...existingLane,
+          session: nextSession,
+          mode: effectiveMode,
+          target: nextTarget,
+          parentSession: effectiveParentSession,
+          mux: driver.id,
+          headless: false,
+        };
+        await writeLane(io, updatedLane);
+        await writePointer(context, updatedLane);
+      }
     }
 
     const label = muxLabel(driver.id);
@@ -615,7 +629,28 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
 
   validateLayoutForOpen(layout);
 
-  if (modeChanged && existingLane !== null) {
+  const agentName = existingLane?.agent ?? config.agent ?? null;
+  const agentOpts = { resume: request.continueSession, env: context.env };
+  const agentLaunch =
+    agentName !== null && agentName.length > 0
+      ? resolveAgent(config.agents, agentName, agentOpts)
+      : null;
+
+  if (briefText !== null && !layout.promptFileOnly) {
+    const rawWindows = Array.isArray(layout.windows) ? layout.windows : [];
+    const normalizedWindows = rawWindows.length === 0 ? [{ name: null, panes: [] }] : rawWindows;
+    const resolvedWindows = normalizedWindows.map((win) =>
+      resolvePaneConfiguration(win.panes ?? [], agentLaunch),
+    );
+    const classifiedWindows = resolvedWindows.map((panes) =>
+      panes.map((pane) => classifyPaneCommand(pane.command, agentLaunch, config.agents, agentOpts)),
+    );
+    validatePromptConsumption(classifiedWindows, resolvedWindows.flat(), agentLaunch, true);
+  }
+
+  const replaceManagedSessions =
+    existingLane !== null && !existingLane.headless && (modeChanged || !sameMux);
+  if (replaceManagedSessions) {
     const priorDriver = sameMux ? driver : await context.driverFor(existingLane.mux);
     await closeManagedSessions(priorDriver, existingLane);
   }
@@ -642,7 +677,7 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
   }
 
   if (request.forceFiles) {
-    const fileOpsSource = config.location?.dir ?? mainRoot;
+    const fileOpsSource = relDir.length > 0 ? resolveGitRelative(mainRoot, relDir) : mainRoot;
     if (!(await sameLocalPath(fileOpsSource, mainRoot))) {
       await symlinkClaudeLocalMd(io, { from: mainRoot, to: effectiveWorkingDir });
     }
@@ -672,22 +707,13 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
     hooksRun = config.hooks.post_create.length;
   }
 
-  const agentName = existingLane?.agent ?? config.agent ?? null;
-  const agentLaunch =
-    agentName !== null && agentName.length > 0
-      ? resolveAgent(config.agents, agentName, {
-          resume: request.continueSession,
-          env: context.env,
-        })
-      : null;
-
   if (agentLaunch !== null) {
     const trustWarnings = await preapprove(io, {
       kind: agentLaunch.kind,
       repo: mainRoot,
       worktree: target.worktree,
       workingDir: effectiveWorkingDir,
-      env: { ...context.env, ...agentLaunch.env },
+      env: isRemote ? { ...agentLaunch.env } : { ...context.env, ...agentLaunch.env },
     });
     for (const warning of trustWarnings) {
       context.stderr.write(`warning: ${warning}\n`);
@@ -707,7 +733,7 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
     worktree: target.worktree,
     launch: agentLaunch,
     agents: config.agents,
-    agentOpts: { resume: request.continueSession, env: context.env },
+    agentOpts,
     brief: briefText,
     layout,
     runCommands: true,
@@ -738,7 +764,7 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
     epoch,
     appendExtraWindow,
     existingSessionRef,
-    modeChanged,
+    resetExtraWindows: modeChanged || !sameMux,
     createdAt: context.now().toISOString(),
   });
 

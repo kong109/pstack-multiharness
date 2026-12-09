@@ -71,7 +71,7 @@ Remote entries add `"remote": "<host>"` (omitted on local entries), set `"is_mai
 
 ## Effects
 
-Read-only. Writes nothing to disk, git configuration, pointers, or multiplexers.
+Mostly read-only: writes nothing to git configuration, worktrees, or multiplexers, except that `list` calls `allLanes`, which prunes stale pointers whose worktree is missing (`docs/lanes/plan.md:381`).
 
 ## Inputs
 

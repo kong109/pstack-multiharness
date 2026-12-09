@@ -8,10 +8,9 @@ import {
   isMerged,
   mainWorktreeRoot,
   normalizeGitPath,
-  probeGitDir,
 } from "../git.mjs";
 import { listPrs } from "../github.mjs";
-import { allLanes, listLanes, projectOf } from "../lanes.mjs";
+import { allLanes, listLanes, listPointers, projectOf } from "../lanes.mjs";
 import { laneStatus } from "../status.mjs";
 
 /**
@@ -129,15 +128,20 @@ export function formatAgentStatus(statuses, config, useIcons) {
     counts.set(s, (counts.get(s) ?? 0) + 1);
   }
 
+  const orderedKeys = ["working", "waiting", "done"];
+  for (const key of counts.keys()) {
+    if (!orderedKeys.includes(key)) {
+      orderedKeys.push(key);
+    }
+  }
+
   /** @type {string[]} */
   const parts = [];
-  for (const [status, count] of counts) {
+  for (const status of orderedKeys) {
+    const count = counts.get(status);
+    if (!count) continue;
     const label = labelFor(status);
-    if (count > 1) {
-      parts.push(useIcons ? `${count}${label}` : `${count} ${label}`);
-    } else {
-      parts.push(label);
-    }
+    parts.push(`${count}${label}`);
   }
   return parts.join(" ");
 }
@@ -161,9 +165,10 @@ export function formatRemotePlace(homecoming, connected) {
 
 /**
  * Filter rows by `[FILTER]...` tokens with handle-first precedence per token.
- * Each token matches `row.handle` first; only if no row's handle matches does it match `row.branch`.
+ * Each token matches `row.handle` first (preferring linked worktrees over `is_main`);
+ * only if no row's handle matches does it match `row.branch`.
  *
- * @template {{ handle: string, branch: string | null }} T
+ * @template {{ handle: string, branch: string | null, is_main?: boolean }} T
  * @param {T[]} rows
  * @param {string[]} filter
  * @returns {T[]}
@@ -176,7 +181,9 @@ export function filterLocalRows(rows, filter) {
   for (const token of filter) {
     const byHandle = rows.filter((row) => row.handle === token);
     if (byHandle.length > 0) {
-      for (const row of byHandle) matched.add(row);
+      const linked = byHandle.filter((row) => !row.is_main);
+      const chosen = linked.length > 0 ? linked : byHandle;
+      for (const row of chosen) matched.add(row);
       continue;
     }
     for (const row of rows) {
@@ -193,15 +200,19 @@ export function filterLocalRows(rows, filter) {
  * @param {string} text
  * @returns {number}
  */
-function visibleWidth(text) {
+export function visibleWidth(text) {
   const plain = text.replace(ANSI_ESCAPE_RE, "");
   let width = 0;
   for (const ch of plain) {
     const cp = ch.codePointAt(0) ?? 0;
     if (cp === 0xfe0f || cp === 0xfe0e || cp === 0x200d) continue;
     if (
+      (cp >= 0x23f0 && cp <= 0x23ff) ||
+      cp === 0x26a0 ||
+      cp === 0x26a1 ||
+      cp === 0x2705 ||
+      cp === 0x274c ||
       (cp >= 0x1f300 && cp <= 0x1faff) ||
-      (cp >= 0x2600 && cp <= 0x27bf && (cp === 0x2705 || cp === 0x26a0 || cp === 0x23f3)) ||
       (cp >= 0x1100 && cp <= 0x115f) ||
       (cp >= 0x2e80 && cp <= 0xa4cf) ||
       (cp >= 0xac00 && cp <= 0xd7a3) ||
@@ -379,10 +390,7 @@ function indexPrsByBranch(prs) {
   /** @type {Map<string, Pr>} */
   const byBranch = new Map();
   for (const pr of prs) {
-    const existing = byBranch.get(pr.branch);
-    if (!existing || (existing.state !== "open" && pr.state === "open")) {
-      byBranch.set(pr.branch, pr);
-    }
+    byBranch.set(pr.branch, pr);
   }
   return byBranch;
 }
@@ -429,11 +437,11 @@ async function collectRepoRows(context, config, mainRoot) {
       hasUncommittedChanges =
         clean.staged.length > 0 || clean.unstaged.length > 0 || clean.untracked.length > 0;
     } catch {
-      hasUncommittedChanges = false;
+      hasUncommittedChanges = true;
     }
 
     let unmerged = false;
-    if (!isMain && !detached && mainBranch && item.branch !== mainBranch) {
+    if (!detached && mainBranch && item.branch !== mainBranch) {
       try {
         unmerged = !(await isMerged(context.local, normMainRoot, {
           branch: /** @type {string} */ (item.branch),
@@ -445,11 +453,9 @@ async function collectRepoRows(context, config, mainRoot) {
     }
 
     /** @type {number | null} */
-    let createdAt = null;
-    if (item.lane) {
+    let createdAt = await readDirCreatedUnixSecs(normWt);
+    if (createdAt === null && item.lane) {
       createdAt = parseIsoUnixSecs(item.lane.createdAt);
-    } else {
-      createdAt = await readDirCreatedUnixSecs(normWt);
     }
 
     /** @type {ListRow} */
@@ -511,7 +517,11 @@ async function populateMuxAndStatuses(context, rows, laneForRow) {
     const lane = laneForRow.get(row) ?? null;
     const refs = sessionRefsFor(lane);
     if (!lane || refs.length === 0) {
-      row.is_open = false;
+      if (lane === null && row.remote !== undefined && !row.connected) {
+        row.is_open = null;
+      } else {
+        row.is_open = false;
+      }
       continue;
     }
 
@@ -602,6 +612,67 @@ async function populateMuxAndStatuses(context, rows, laneForRow) {
   }
 }
 
+/**
+ * Populate `has_uncommitted_changes` and `unmerged` for reachable remote rows
+ * that are not in homecoming.
+ *
+ * @param {Context} context
+ * @param {ListRow[]} rows
+ * @param {Map<ListRow, Lane | null>} laneForRow
+ * @returns {Promise<void>}
+ */
+async function populateRemoteGitStatus(context, rows, laneForRow) {
+  /** @type {Map<string, import("../types.mjs").Io | null>} */
+  const hostIos = new Map();
+
+  /**
+   * @param {string} host
+   * @param {Lane["mux"]} mux
+   * @returns {Promise<import("../types.mjs").Io | null>}
+   */
+  const getHostIo = async (host, mux) => {
+    const key = `${host}\0${mux}`;
+    if (hostIos.has(key)) return hostIos.get(key) ?? null;
+    try {
+      const io = await context.ioFor(host, mux);
+      hostIos.set(key, io);
+      return io;
+    } catch {
+      hostIos.set(key, null);
+      return null;
+    }
+  };
+
+  for (const row of rows) {
+    const lane = laneForRow.get(row) ?? null;
+    if (row.remote === undefined || !row.connected || !lane || lane.homecoming !== null) {
+      continue;
+    }
+
+    const hostIo = await getHostIo(lane.host, lane.mux);
+    if (!hostIo) continue;
+
+    try {
+      const clean = await isClean(hostIo, lane.worktree);
+      row.has_uncommitted_changes =
+        clean.staged.length > 0 || clean.unstaged.length > 0 || clean.untracked.length > 0;
+    } catch {
+      row.has_uncommitted_changes = false;
+    }
+
+    if (lane.branch && lane.base && lane.branch !== lane.base) {
+      try {
+        row.unmerged = !(await isMerged(hostIo, lane.worktree, {
+          branch: lane.branch,
+          into: lane.base,
+        }));
+      } catch {
+        row.unmerged = false;
+      }
+    }
+  }
+}
+
 /** @type {Command} */
 export const command = {
   name: "list",
@@ -658,25 +729,18 @@ export const command = {
         config,
         rows,
         remoteLanes,
+        allRes.unreachable,
         laneForRow,
         projectIdToMainRoot,
-        { showPr, json, all, filter },
+        { showPr, json, all, filter, projectId },
       );
     }
 
-    const config = await context.config();
+    const displayConfig = await context.config();
     const allRes = await allLanes(context, { pulled: true });
 
     /** @type {Map<string, string>} */
     const localRoots = new Map();
-    const cwdGitDir = await probeGitDir(context.local, context.cwd);
-    if (cwdGitDir) {
-      try {
-        const cwdMain = await mainWorktreeRoot(context.local, context.cwd);
-        localRoots.set(canonOrNormalized(cwdMain), normalizeGitPath(cwdMain));
-      } catch {}
-    }
-
     for (const lane of allRes.lanes) {
       if (lane.host !== "local") continue;
       try {
@@ -695,7 +759,13 @@ export const command = {
           projectIdToMainRoot.set(projectId, mainRoot);
         }
       } catch {}
-      const repoData = await collectRepoRows(context, config, mainRoot);
+      let repoConfig = displayConfig;
+      try {
+        repoConfig = await context.config(/** @type {any} */ ({ cwd: mainRoot }));
+      } catch {
+        repoConfig = displayConfig;
+      }
+      const repoData = await collectRepoRows(context, repoConfig, mainRoot);
       rows.push(...repoData.rows);
       for (const [r, l] of repoData.laneForRow) laneForRow.set(r, l);
     }
@@ -704,12 +774,13 @@ export const command = {
 
     return await finishList(
       context,
-      config,
+      displayConfig,
       rows,
       remoteLanes,
+      allRes.unreachable,
       laneForRow,
       projectIdToMainRoot,
-      { showPr, json, all, filter },
+      { showPr, json, all, filter, projectId: null },
     );
   },
 };
@@ -719,9 +790,10 @@ export const command = {
  * @param {Config} config
  * @param {ListRow[]} localRows
  * @param {Lane[]} remoteLanes
+ * @param {string[]} unreachable
  * @param {Map<ListRow, Lane | null>} laneForRow
  * @param {Map<string, string>} projectIdToMainRoot
- * @param {{ showPr: boolean, json: boolean, all: boolean, filter: string[] }} opts
+ * @param {{ showPr: boolean, json: boolean, all: boolean, filter: string[], projectId: string | null }} opts
  * @returns {Promise<number>}
  */
 async function finishList(
@@ -729,14 +801,19 @@ async function finishList(
   config,
   localRows,
   remoteLanes,
+  unreachable,
   laneForRow,
   projectIdToMainRoot,
   opts,
 ) {
   /** @type {ListRow[]} */
-  const allRows = [...localRows];
+  const remoteRows = [];
+  /** @type {Set<string>} */
+  const seenRemoteKeys = new Set();
 
   for (const lane of remoteLanes) {
+    const normWt = normalizeGitPath(lane.worktree);
+    seenRemoteKeys.add(`${lane.host}\0${normWt}`);
     const controllerRoot = projectIdToMainRoot.get(lane.project) ?? "";
     const projectName = controllerRoot
       ? basename(controllerRoot)
@@ -749,7 +826,7 @@ async function finishList(
       handle: lane.handle,
       branch: lane.branch,
       detached: false,
-      path: normalizeGitPath(lane.worktree),
+      path: normWt,
       is_main: false,
       mode: "session",
       has_uncommitted_changes: false,
@@ -762,11 +839,79 @@ async function finishList(
       connected: true,
       pr: null,
     };
-    allRows.push(row);
+    remoteRows.push(row);
     laneForRow.set(row, lane);
   }
 
-  const filtered = filterLocalRows(allRows, opts.filter);
+  if (Array.isArray(unreachable) && unreachable.length > 0) {
+    const unreachableHosts = new Set(unreachable);
+    const pointers = await listPointers(context);
+    for (const pointer of pointers) {
+      if (pointer.forgotten) continue;
+      if (pointer.host === "local") continue;
+      if (!unreachableHosts.has(pointer.host)) continue;
+      if (!opts.all && opts.projectId && pointer.project !== opts.projectId) continue;
+
+      const normWt = normalizeGitPath(pointer.worktree);
+      const key = `${pointer.host}\0${normWt}`;
+      if (seenRemoteKeys.has(key)) continue;
+      seenRemoteKeys.add(key);
+
+      const controllerRoot = projectIdToMainRoot.get(pointer.project) ?? "";
+      const projectName = controllerRoot
+        ? basename(controllerRoot)
+        : shortProjectName(pointer.project);
+      const rawBranch = /** @type {{ branch?: unknown }} */ (pointer).branch;
+      const branch =
+        typeof rawBranch === "string" && rawBranch.length > 0 ? rawBranch : pointer.handle;
+
+      /** @type {ListRow} */
+      const row = {
+        project: projectName,
+        project_path: controllerRoot,
+        handle: pointer.handle,
+        branch,
+        detached: false,
+        path: normWt,
+        is_main: false,
+        mode: "session",
+        has_uncommitted_changes: false,
+        is_open: null,
+        agent_statuses: [],
+        created_at: null,
+        remote: pointer.host,
+        unmerged: false,
+        homecoming: null,
+        connected: false,
+        pr: null,
+      };
+      remoteRows.push(row);
+      laneForRow.set(row, null);
+    }
+  }
+
+  /** @type {Map<string, ListRow[]>} */
+  const localByRepo = new Map();
+  for (const row of localRows) {
+    let group = localByRepo.get(row.project_path);
+    if (!group) {
+      group = [];
+      localByRepo.set(row.project_path, group);
+    }
+    group.push(row);
+  }
+  /** @type {ListRow[]} */
+  const filteredLocal = [];
+  for (const repoRows of localByRepo.values()) {
+    filteredLocal.push(...filterLocalRows(repoRows, opts.filter));
+  }
+  const filteredRemote =
+    opts.filter.length === 0
+      ? remoteRows
+      : remoteRows.filter((row) =>
+          opts.filter.some((tok) => tok === row.handle || tok === row.branch),
+        );
+  const filtered = [...filteredLocal, ...filteredRemote];
 
   if (filtered.length === 0) {
     context.stdout.write(opts.json ? "[]\n" : "No worktrees found\n");
@@ -774,6 +919,7 @@ async function finishList(
   }
 
   await populateMuxAndStatuses(context, filtered, laneForRow);
+  await populateRemoteGitStatus(context, filtered, laneForRow);
 
   if (opts.showPr && !opts.json) {
     /** @type {Set<string>} */

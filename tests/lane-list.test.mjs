@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
@@ -11,9 +11,11 @@ import {
   formatPrStatus,
   formatRemotePlace,
   renderTable,
+  visibleWidth,
 } from "../plugins/pstack/skills/lane/scripts/lib/commands/list.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import { writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 
 const FIXED_NOW = new Date("2026-06-01T12:00:00.000Z");
@@ -144,8 +146,10 @@ function makePrFixture(spec) {
  *   isTTY?: boolean,
  *   now?: () => Date,
  *   configOverrides?: Partial<import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Config>,
+ *   configByCwd?: Record<string, Partial<import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Config>>,
  *   ghHandler?: (argv: string[], opts?: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
- *   remoteIos?: Record<string, import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io>,
+ *   execWrapper?: (baseExec: import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io["exec"]) => import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io["exec"],
+ *   remoteIos?: Record<string, import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io | (() => Promise<never>)>,
  * }} opts
  */
 function createTestContext(opts) {
@@ -172,7 +176,7 @@ function createTestContext(opts) {
     now: opts.now ?? (() => FIXED_NOW),
   });
 
-  const local = opts.ghHandler
+  let local = opts.ghHandler
     ? {
         ...base.local,
         exec(argv, execOpts) {
@@ -183,6 +187,14 @@ function createTestContext(opts) {
         },
       }
     : base.local;
+
+  if (opts.execWrapper) {
+    const prevExec = local.exec.bind(local);
+    local = {
+      ...local,
+      exec: opts.execWrapper(prevExec),
+    };
+  }
 
   const driver = opts.driver ?? createTestDriver({ id: "rex", now: opts.now ?? (() => FIXED_NOW) });
 
@@ -196,12 +208,19 @@ function createTestContext(opts) {
     driverFor: async () => driver,
     config: async (cfgOpts) => {
       const loaded = await base.config(cfgOpts);
-      return { ...loaded, ...(opts.configOverrides ?? {}) };
+      const cwdKey = /** @type {{ cwd?: string } | undefined} */ (cfgOpts)?.cwd;
+      const perCwd =
+        cwdKey && opts.configByCwd && Object.hasOwn(opts.configByCwd, cwdKey)
+          ? opts.configByCwd[cwdKey]
+          : {};
+      return { ...loaded, ...(opts.configOverrides ?? {}), ...perCwd };
     },
     ioFor: async (host, mux) => {
       if (host === "local") return local;
       if (opts.remoteIos && Object.hasOwn(opts.remoteIos, host)) {
-        return opts.remoteIos[host];
+        const entry = opts.remoteIos[host];
+        if (typeof entry === "function") return await entry();
+        return entry;
       }
       return base.ioFor(host, mux);
     },
@@ -298,7 +317,11 @@ describe("list pure helpers", () => {
     expect(formatAgentStatus(["stalled"], cfg, true)).toBe("stalled");
     expect(formatAgentStatus(["working"], cfg, false)).toBe("working");
     expect(formatAgentStatus(["working", "working"], cfg, true)).toBe("2W");
-    expect(formatAgentStatus(["working", "working", "waiting"], cfg, false)).toBe("2 working waiting");
+    expect(formatAgentStatus(["working", "working", "waiting"], cfg, false)).toBe("2working 1waiting");
+    expect(formatAgentStatus(["done", "working"], cfg, false)).toBe("1working 1done");
+    expect(formatAgentStatus(["stalled", "done", "waiting", "working"], cfg, false)).toBe(
+      "1working 1waiting 1done 1stalled",
+    );
   });
 
   test("formatRemotePlace maps homecoming stages and disconnected state", () => {
@@ -330,17 +353,34 @@ describe("list pure helpers", () => {
     expect(formatRemotePlace(null, true)).toBe("");
   });
 
-  test("filterLocalRows applies handle-first precedence per token", () => {
+  test("filterLocalRows applies handle-first precedence and prefers linked worktrees over is_main", () => {
     const rows = [
-      { handle: "alpha", branch: "feat/one" },
-      { handle: "beta", branch: "alpha" },
-      { handle: "gamma", branch: "feat/three" },
+      { handle: "alpha", branch: "feat/one", is_main: false },
+      { handle: "beta", branch: "alpha", is_main: false },
+      { handle: "gamma", branch: "feat/three", is_main: false },
     ];
     expect(filterLocalRows(rows, [])).toEqual(rows);
     expect(filterLocalRows(rows, ["alpha"])).toEqual([rows[0]]);
     expect(filterLocalRows(rows, ["feat/three"])).toEqual([rows[2]]);
     expect(filterLocalRows(rows, ["alpha", "feat/three"])).toEqual([rows[0], rows[2]]);
     expect(filterLocalRows(rows, ["nonexistent"])).toEqual([]);
+
+    const withMainCollision = [
+      { handle: "repo", branch: "main", is_main: true },
+      { handle: "repo", branch: "feat/repo", is_main: false },
+    ];
+    expect(filterLocalRows(withMainCollision, ["repo"])).toEqual([withMainCollision[1]]);
+    expect(filterLocalRows([withMainCollision[0]], ["repo"])).toEqual([withMainCollision[0]]);
+  });
+
+  test("visibleWidth treats hourglass and emoji icons as width 2", () => {
+    expect(visibleWidth("⏳")).toBe(2);
+    expect(visibleWidth("⚠")).toBe(2);
+    expect(visibleWidth("⚡")).toBe(2);
+    expect(visibleWidth("✅")).toBe(2);
+    expect(visibleWidth("❌")).toBe(2);
+    expect(visibleWidth("🤖")).toBe(2);
+    expect(visibleWidth("\x1b[32m⏳\x1b[0m")).toBe(2);
   });
 
   test("renderTable strips ANSI when measuring column widths", () => {
@@ -382,7 +422,13 @@ describe("lane list command", () => {
     const untrackedWt = await addWorktree(repoDir, "untracked-wt", "chore/untracked");
     const trackedWt = await addWorktree(repoDir, "feat-x", "feat/x", { commitFile: "x.txt" });
 
-    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const trackedStat = await stat(trackedWt);
+    const nowForTest =
+      trackedStat.birthtimeMs > 0
+        ? new Date(Math.floor(trackedStat.birthtimeMs / 1000) * 1000 + 2 * 3600 * 1000)
+        : FIXED_NOW;
+
+    const driver = createTestDriver({ id: "rex", now: () => nowForTest });
     const session = await driver.open(null, {
       name: "wr-feat-x",
       cwd: trackedWt,
@@ -390,13 +436,14 @@ describe("lane list command", () => {
       mode: "window",
       focus: false,
     });
-    driver.setStatus(session, { state: "working", now: FIXED_NOW.toISOString() });
+    driver.setStatus(session, { state: "working", now: nowForTest.toISOString() });
 
     const t1 = createTestContext({
       cwd: repoDir,
       stateDir: join(root, "state"),
       configDir: join(root, "config"),
       driver,
+      now: () => nowForTest,
     });
     await writeLane(
       t1.ctx.local,
@@ -426,6 +473,7 @@ describe("lane list command", () => {
       stateDir: join(root, "state"),
       configDir: join(root, "config"),
       driver,
+      now: () => nowForTest,
     });
     expect(await main(["ls"], t2.ctx)).toBe(0);
     expect(t2.stdout).toBe(t1.stdout);
@@ -487,6 +535,12 @@ describe("lane list command", () => {
     });
     expect(Object.hasOwn(mainEntry, "remote")).toBe(false);
 
+    const featStat = await stat(featWt);
+    const expectedCreatedAt =
+      featStat.birthtimeMs > 0
+        ? Math.floor(featStat.birthtimeMs / 1000)
+        : Math.floor(Date.parse("2026-06-01T11:00:00.000Z") / 1000);
+
     const featEntry = parsed.find((e) => e.handle === "feat-json");
     expect(featEntry).toEqual({
       project: "demo-repo",
@@ -499,7 +553,7 @@ describe("lane list command", () => {
       has_uncommitted_changes: true,
       is_open: true,
       agent_statuses: ["done"],
-      created_at: Math.floor(Date.parse("2026-06-01T11:00:00.000Z") / 1000),
+      created_at: expectedCreatedAt,
     });
     expect(Object.hasOwn(featEntry, "remote")).toBe(false);
   });
@@ -661,7 +715,13 @@ describe("lane list command", () => {
     const wtExtra = await addWorktree(repoDir, "extra-lane", "feat/extra");
     const wtNull = await addWorktree(repoDir, "null-lane", "feat/null");
 
-    const driver = createTestDriver({ id: "rex", statusMany: true, now: () => FIXED_NOW });
+    const nullStat = await stat(wtNull);
+    const nowForMux =
+      nullStat.birthtimeMs > 0
+        ? new Date(Math.floor(nullStat.birthtimeMs / 1000) * 1000 + 2 * 3600 * 1000)
+        : FIXED_NOW;
+
+    const driver = createTestDriver({ id: "rex", statusMany: true, now: () => nowForMux });
     const sActive = await driver.open(null, {
       name: "wr-active",
       cwd: wtActive,
@@ -669,7 +729,7 @@ describe("lane list command", () => {
       mode: "window",
       focus: false,
     });
-    driver.setStatus(sActive, { state: "blocked", now: FIXED_NOW.toISOString() });
+    driver.setStatus(sActive, { state: "blocked", now: nowForMux.toISOString() });
 
     const sClosed = await driver.open(null, {
       name: "wr-closed",
@@ -686,7 +746,7 @@ describe("lane list command", () => {
       mode: "window",
       focus: false,
     });
-    driver.setStatus(sExtra, { state: "working", now: FIXED_NOW.toISOString() });
+    driver.setStatus(sExtra, { state: "working", now: nowForMux.toISOString() });
 
     const sNull = await driver.open(null, {
       name: "wr-null",
@@ -704,6 +764,7 @@ describe("lane list command", () => {
       stateDir,
       configDir,
       driver,
+      now: () => nowForMux,
       isTTY: true,
       configOverrides: { status_icons: { working: "WRK", waiting: "WAT", done: "DON" } },
     });
@@ -742,6 +803,7 @@ describe("lane list command", () => {
       stateDir,
       configDir,
       driver,
+      now: () => nowForMux,
       isTTY: false,
     });
     expect(await main(["list"], tPiped.ctx)).toBe(0);
@@ -753,6 +815,7 @@ describe("lane list command", () => {
       stateDir,
       configDir,
       driver,
+      now: () => nowForMux,
     });
     expect(await main(["list", "--json"], tJson.ctx)).toBe(0);
     const jsonRows = JSON.parse(tJson.stdout);
@@ -870,5 +933,336 @@ describe("lane list command", () => {
     const code = await main(["list"], t.ctx);
     expect(code).toBe(1);
     expect(t.stderr).toContain("Error:");
+  });
+
+  test("synthesizes disconnected remote rows from pointers when ioFor(host) throws", async () => {
+    const root = await makeTempDir("lane-list-unreach-");
+    const repoDir = await createRepo(root, "local-repo");
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+
+    const tSetup = createTestContext({ cwd: repoDir, stateDir, configDir });
+    await writePointer(
+      tSetup.ctx,
+      makeLane({
+        handle: "down-lane",
+        project: "local-repo",
+        host: "box-down",
+        worktree: "/remote/local-repo__worktrees/down-lane",
+        branch: "feat/down",
+        mode: "session",
+      }),
+    );
+    await writePointer(
+      tSetup.ctx,
+      makeLane({
+        handle: "other-proj-lane",
+        project: "other-repo",
+        host: "box-down",
+        worktree: "/remote/other-repo__worktrees/other-proj-lane",
+        branch: "feat/other",
+        mode: "session",
+      }),
+    );
+    const forgottenPath = join(stateDir, "pointers", "forgotten-ptr.json");
+    await writeFile(
+      forgottenPath,
+      JSON.stringify({
+        handle: "forgotten-lane",
+        project: "local-repo",
+        host: "box-down",
+        mux: "rex",
+        worktree: "/remote/local-repo__worktrees/forgotten-lane",
+        forgotten: true,
+      }),
+      "utf8",
+    );
+
+    const throwIo = async () => {
+      throw new LaneError("error", "ssh: host box-down unreachable");
+    };
+
+    const tText = createTestContext({
+      cwd: repoDir,
+      stateDir,
+      configDir,
+      remoteIos: { "box-down": throwIo },
+    });
+    expect(await main(["list"], tText.ctx)).toBe(0);
+    const downLine = tText.stdout.split("\n").find((l) => l.includes("feat/down"));
+    expect(downLine).toBeDefined();
+    expect(downLine).toContain("?");
+    expect(downLine).toContain("remote:box-down (disconnected)");
+    expect(tText.stdout).not.toContain("forgotten-lane");
+    expect(tText.stdout).not.toContain("feat/other");
+
+    const tJson = createTestContext({
+      cwd: repoDir,
+      stateDir,
+      configDir,
+      remoteIos: { "box-down": throwIo },
+    });
+    expect(await main(["list", "--json"], tJson.ctx)).toBe(0);
+    const entries = JSON.parse(tJson.stdout);
+    const downEntry = entries.find((e) => e.handle === "down-lane");
+    expect(downEntry).toEqual({
+      project: "local-repo",
+      project_path: repoDir,
+      handle: "down-lane",
+      branch: "feat/down",
+      path: "/remote/local-repo__worktrees/down-lane",
+      is_main: false,
+      mode: "session",
+      has_uncommitted_changes: false,
+      is_open: null,
+      agent_statuses: [],
+      created_at: null,
+      remote: "box-down",
+    });
+
+    const tAll = createTestContext({
+      cwd: repoDir,
+      stateDir,
+      configDir,
+      remoteIos: { "box-down": throwIo },
+    });
+    expect(await main(["list", "--all", "--json"], tAll.ctx)).toBe(0);
+    const allEntries = JSON.parse(tAll.stdout);
+    expect(allEntries.some((e) => e.handle === "down-lane")).toBe(true);
+    expect(allEntries.some((e) => e.handle === "other-proj-lane")).toBe(true);
+    expect(allEntries.some((e) => e.handle === "forgotten-lane")).toBe(false);
+  });
+
+  test("queries git dirty and unmerged status for reachable remote lanes (and skips homecoming)", async () => {
+    const root = await makeTempDir("lane-list-rem-git-");
+    const repoDir = await createRepo(root, "rem-git-repo");
+    const remoteRepoDir = await createRepo(root, "remote-host-repo");
+
+    const dirtyWt = await addWorktree(remoteRepoDir, "rem-dirty", "feat/rem-dirty", {
+      commitFile: "remote-change.txt",
+    });
+    await writeFile(join(dirtyWt, "uncommitted.txt"), "wip\n", "utf8");
+
+    const homecomingWt = await addWorktree(remoteRepoDir, "rem-hc", "feat/rem-hc", {
+      commitFile: "hc-change.txt",
+    });
+    await writeFile(join(homecomingWt, "hc-wip.txt"), "wip\n", "utf8");
+
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const baseCtx = defaultContext({ cwd: repoDir, dirs: { config: configDir, state: stateDir } });
+
+    const dirtyLane = makeLane({
+      handle: "rem-dirty",
+      project: "rem-git-repo",
+      host: "box1",
+      worktree: dirtyWt,
+      branch: "feat/rem-dirty",
+      base: "main",
+      mode: "session",
+    });
+    const hcLane = makeLane({
+      handle: "rem-hc",
+      project: "rem-git-repo",
+      host: "box1",
+      worktree: homecomingWt,
+      branch: "feat/rem-hc",
+      base: "main",
+      mode: "session",
+      homecoming: {
+        stage: "merged",
+        head: "abc123",
+        local: join(repoDir, "rem-hc"),
+        createdBranch: false,
+        createdOnOrigin: false,
+      },
+    });
+    await writeLane(baseCtx.local, dirtyLane);
+    await writeLane(baseCtx.local, hcLane);
+    await writePointer(baseCtx, dirtyLane);
+    await writePointer(baseCtx, hcLane);
+
+    const tText = createTestContext({
+      cwd: repoDir,
+      stateDir,
+      configDir,
+      remoteIos: { box1: baseCtx.local },
+    });
+    expect(await main(["list"], tText.ctx)).toBe(0);
+    const dirtyLine = tText.stdout.split("\n").find((l) => l.includes("feat/rem-dirty"));
+    expect(dirtyLine).toBeDefined();
+    expect(dirtyLine).toContain("●");
+    const hcLine = tText.stdout.split("\n").find((l) => l.includes("feat/rem-hc"));
+    expect(hcLine).toBeDefined();
+    expect(hcLine).not.toContain("●");
+
+    const tJson = createTestContext({
+      cwd: repoDir,
+      stateDir,
+      configDir,
+      remoteIos: { box1: baseCtx.local },
+    });
+    expect(await main(["list", "--json"], tJson.ctx)).toBe(0);
+    const entries = JSON.parse(tJson.stdout);
+    expect(entries.find((e) => e.handle === "rem-dirty").has_uncommitted_changes).toBe(true);
+    expect(entries.find((e) => e.handle === "rem-hc").has_uncommitted_changes).toBe(false);
+  });
+
+  test("list --all loads per-repo config and excludes untracked cwd", async () => {
+    const root = await makeTempDir("lane-list-all-cfg-");
+    const untrackedCwd = await createRepo(root, "untracked-cwd");
+    const repoA = await createRepo(root, "repo-a");
+    const repoB = await createRepo(root, "repo-b");
+    git(repoB, ["checkout", "-b", "trunk"]);
+    await writeFile(join(repoB, "trunk.txt"), "trunk\n", "utf8");
+    git(repoB, ["add", "trunk.txt"]);
+    git(repoB, ["commit", "-m", "trunk commit"]);
+
+    const wtA = await addWorktree(repoA, "feat-a", "feat/a", { commitFile: "a.txt" });
+    const wtBRoot = `${repoB}__worktrees`;
+    await mkdir(wtBRoot, { recursive: true });
+    const wtB = join(wtBRoot, "feat-b");
+    git(repoB, ["worktree", "add", "-b", "feat/b", wtB, "trunk"]);
+
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const tSetup = createTestContext({ cwd: untrackedCwd, stateDir, configDir });
+    const laneA = makeLane({ handle: "feat-a", project: "repo-a", worktree: wtA, branch: "feat/a" });
+    const laneB = makeLane({
+      handle: "feat-b",
+      project: "repo-b",
+      worktree: wtB,
+      branch: "feat/b",
+      base: "trunk",
+    });
+    await writeLane(tSetup.ctx.local, laneA);
+    await writeLane(tSetup.ctx.local, laneB);
+    await writePointer(tSetup.ctx, laneA);
+    await writePointer(tSetup.ctx, laneB);
+
+    const tAll = createTestContext({
+      cwd: untrackedCwd,
+      stateDir,
+      configDir,
+      configByCwd: {
+        [repoA]: { main_branch: "main" },
+        [repoB]: { main_branch: "trunk" },
+      },
+    });
+    expect(await main(["list", "--all"], tAll.ctx)).toBe(0);
+    expect(tAll.stdout).not.toContain("untracked-cwd");
+    expect(tAll.stdout).toContain("repo-a");
+    expect(tAll.stdout).toContain("repo-b");
+    const featBLine = tAll.stdout.split("\n").find((l) => l.includes("feat/b"));
+    expect(featBLine).toBeDefined();
+    expect(featBLine).not.toContain("●");
+    const featALine = tAll.stdout.split("\n").find((l) => l.includes("feat/a"));
+    expect(featALine).toBeDefined();
+    expect(featALine).toContain("●");
+  });
+
+  test("applies filter precedence per repository and independently for remote rows", async () => {
+    const root = await makeTempDir("lane-list-per-repo-filter-");
+    const repoA = await createRepo(root, "repo-a");
+    const repoB = await createRepo(root, "repo-b");
+    const remoteRepo = await createRepo(root, "remote-repo");
+
+    const wtA = await addWorktree(repoA, "shared", "feat/only-a");
+    const wtB = await addWorktree(repoB, "other-b", "shared");
+    const wtRem = await addWorktree(remoteRepo, "rem-other", "shared");
+
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const baseCtx = defaultContext({ cwd: repoA, dirs: { config: configDir, state: stateDir } });
+
+    const laneA = makeLane({ handle: "shared", project: "repo-a", worktree: wtA, branch: "feat/only-a" });
+    const laneB = makeLane({ handle: "other-b", project: "repo-b", worktree: wtB, branch: "shared" });
+    const laneRem = makeLane({
+      handle: "rem-other",
+      project: "remote-repo",
+      host: "box1",
+      worktree: wtRem,
+      branch: "shared",
+      mode: "session",
+    });
+    await writeLane(baseCtx.local, laneA);
+    await writeLane(baseCtx.local, laneB);
+    await writeLane(baseCtx.local, laneRem);
+    await writePointer(baseCtx, laneA);
+    await writePointer(baseCtx, laneB);
+    await writePointer(baseCtx, laneRem);
+
+    const t = createTestContext({
+      cwd: repoA,
+      stateDir,
+      configDir,
+      remoteIos: { box1: baseCtx.local },
+    });
+    expect(await main(["list", "--all", "--json", "shared"], t.ctx)).toBe(0);
+    const entries = JSON.parse(t.stdout);
+    const handles = entries.map((e) => e.handle).sort();
+    expect(handles).toEqual(["other-b", "rem-other", "shared"]);
+  });
+
+  test("treats isClean failure conservatively as has_uncommitted_changes: true", async () => {
+    const root = await makeTempDir("lane-list-clean-err-");
+    const repoDir = await createRepo(root, "clean-err-repo");
+    const wt = await addWorktree(repoDir, "wt-err", "feat/err");
+
+    const t = createTestContext({
+      cwd: repoDir,
+      stateDir: join(root, "state"),
+      configDir: join(root, "config"),
+      execWrapper: (baseExec) => async (argv, opts) => {
+        if (argv[0] === "git" && argv.includes("status") && argv.includes(wt)) {
+          throw new LaneError("error", "git status failed");
+        }
+        return baseExec(argv, opts);
+      },
+    });
+    expect(await main(["list", "--json"], t.ctx)).toBe(0);
+    const entries = JSON.parse(t.stdout);
+    expect(entries.find((e) => e.handle === "wt-err").has_uncommitted_changes).toBe(true);
+    expect(entries.find((e) => e.is_main).has_uncommitted_changes).toBe(false);
+  });
+
+  test("marks main worktree unmerged when checked out on a non-default branch", async () => {
+    const root = await makeTempDir("lane-list-main-unmerged-");
+    const repoDir = await createRepo(root, "main-unmerged-repo");
+    git(repoDir, ["checkout", "-b", "feat/on-main-wt"]);
+    await writeFile(join(repoDir, "main-wt.txt"), "ahead\n", "utf8");
+    git(repoDir, ["add", "main-wt.txt"]);
+    git(repoDir, ["commit", "-m", "commit on main wt"]);
+
+    const t = createTestContext({
+      cwd: repoDir,
+      stateDir: join(root, "state"),
+      configDir: join(root, "config"),
+      configOverrides: { main_branch: "main" },
+    });
+    expect(await main(["list"], t.ctx)).toBe(0);
+    const line = t.stdout.split("\n").find((l) => l.includes("feat/on-main-wt"));
+    expect(line).toBeDefined();
+    expect(line).toContain("●");
+  });
+
+  test("indexPrsByBranch keeps the later PR entry for the same branch", async () => {
+    const root = await makeTempDir("lane-list-pr-later-");
+    const repoDir = await createRepo(root, "pr-later-repo");
+    await addWorktree(repoDir, "wt-dup", "feat/dup");
+
+    const fixtures = [
+      makePrFixture({ number: 20, state: "open", branch: "feat/dup" }).ghJson,
+      makePrFixture({ number: 21, state: "merged", branch: "feat/dup" }).ghJson,
+    ];
+    const t = createTestContext({
+      cwd: repoDir,
+      stateDir: join(root, "state"),
+      configDir: join(root, "config"),
+      ghHandler: async () => ({ code: 0, stdout: JSON.stringify(fixtures), stderr: "" }),
+    });
+    expect(await main(["list", "--pr"], t.ctx)).toBe(0);
+    expect(t.stdout).toContain("#21");
+    expect(t.stdout).not.toContain("#20");
   });
 });

@@ -420,6 +420,50 @@ export function resolveLaneEntry(repoRoot) {
   return { path, exists: existsSync(path) };
 }
 
+export function resolveMuxBinary({ mux = "rex", muxBin = null, sourceEnv = {} } = {}) {
+  const binName = typeof mux === "string" && mux.length > 0 ? mux : "rex";
+  const pathEntries = (sourceEnv.PATH ?? "").split(PATH_DELIMITER).filter(Boolean);
+
+  if (typeof muxBin === "string" && muxBin.length > 0) {
+    if (isAbsolute(muxBin) || muxBin.includes("/") || muxBin.includes("\\")) {
+      const resolved = resolve(muxBin);
+      return isExecutableFile(resolved) ? resolved : null;
+    }
+    for (const dir of pathEntries) {
+      const candidate = join(dir, muxBin);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
+    return null;
+  }
+
+  const binNames = process.platform === "win32" ? [`${binName}.exe`, binName] : [binName];
+  for (const dir of pathEntries) {
+    for (const name of binNames) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
+  }
+
+  if (binName === "rex" && typeof sourceEnv.HOME === "string" && sourceEnv.HOME.length > 0) {
+    const macBundle = join(
+      sourceEnv.HOME,
+      "Library",
+      "Application Support",
+      "com.superlogical.rex",
+      "RexServer",
+      "Versions",
+      "Current",
+      "Rex Server.app",
+      "Contents",
+      "MacOS",
+      "rex",
+    );
+    if (isExecutableFile(macBundle)) return macBundle;
+  }
+
+  return null;
+}
+
 function formatYamlKey(key) {
   return /^[A-Za-z0-9._-]+$/.test(key) ? key : JSON.stringify(key);
 }
@@ -731,6 +775,7 @@ export function buildToolEnv({
   nodeRoots = [],
   rexBinDir = null,
   rexBin = null,
+  muxBin = null,
 }) {
   const allRoots = [
     ...nodeRoots,
@@ -776,38 +821,56 @@ export function buildToolEnv({
     .split(PATH_DELIMITER)
     .filter(Boolean);
 
+  let effectiveMuxBin = null;
+  let effectiveMuxBinDir = null;
   if (mux === "rex") {
-    const effectiveRexBin = rexBin
-      ? resolve(rexBin)
+    const explicitBin = muxBin ?? rexBin;
+    effectiveMuxBin = explicitBin
+      ? resolve(explicitBin)
       : rexBinDir
         ? join(resolve(rexBinDir), "rex")
         : null;
-    const effectiveRexBinDir = rexBinDir
+    effectiveMuxBinDir = rexBinDir && !explicitBin
       ? resolve(rexBinDir)
-      : effectiveRexBin
-        ? dirname(effectiveRexBin)
+      : effectiveMuxBin
+        ? dirname(effectiveMuxBin)
         : null;
+  } else {
+    const resolvedBin = muxBin
+      ? resolve(muxBin)
+      : resolveMuxBinary({ mux, sourceEnv });
+    effectiveMuxBin = resolvedBin;
+    effectiveMuxBinDir = effectiveMuxBin ? dirname(effectiveMuxBin) : null;
+  }
 
-    if (effectiveRexBinDir) {
-      const canonRexDir = canonicalPath(effectiveRexBinDir);
-      const alreadyOnPath = pathEntries.some((entry) => {
-        const r = resolve(entry);
-        const c = canonicalPath(entry);
-        return r === effectiveRexBinDir || c === canonRexDir;
-      });
-      if (!alreadyOnPath) {
-        const forbiddenNode = isWorkrexNodePathEntry(effectiveRexBinDir, canonRexDir, normalizedRoots);
-        const hasTools =
-          dirContainsInstalledTools(effectiveRexBinDir) || dirContainsInstalledTools(canonRexDir);
-        if (!forbiddenNode && !hasTools) {
-          pathEntries.push(effectiveRexBinDir);
-        } else if (runDirs?.rexBin && effectiveRexBin && existsSync(effectiveRexBin)) {
-          mkdirSync(runDirs.rexBin, { recursive: true });
-          const linkPath = join(runDirs.rexBin, "rex");
-          rmSync(linkPath, { force: true });
-          symlinkSync(effectiveRexBin, linkPath);
-          pathEntries.push(runDirs.rexBin);
-        }
+  if (effectiveMuxBinDir) {
+    const canonMuxDir = canonicalPath(effectiveMuxBinDir);
+    const alreadyOnPath = pathEntries.some((entry) => {
+      const r = resolve(entry);
+      const c = canonicalPath(entry);
+      return r === effectiveMuxBinDir || c === canonMuxDir;
+    });
+    if (!alreadyOnPath) {
+      const forbiddenNode = isWorkrexNodePathEntry(effectiveMuxBinDir, canonMuxDir, normalizedRoots);
+      const hasTools =
+        dirContainsInstalledTools(effectiveMuxBinDir) || dirContainsInstalledTools(canonMuxDir);
+      const symlinkDir =
+        mux === "rex"
+          ? (runDirs?.rexBin ?? runDirs?.muxBin)
+          : (runDirs?.muxBin ?? runDirs?.rexBin);
+      const linkName =
+        process.platform === "win32" && effectiveMuxBin?.toLowerCase().endsWith(".exe")
+          ? `${mux}.exe`
+          : mux;
+
+      if (!forbiddenNode && !hasTools) {
+        pathEntries.push(effectiveMuxBinDir);
+      } else if (symlinkDir && effectiveMuxBin && existsSync(effectiveMuxBin)) {
+        mkdirSync(symlinkDir, { recursive: true });
+        const linkPath = join(symlinkDir, linkName);
+        rmSync(linkPath, { force: true });
+        symlinkSync(effectiveMuxBin, linkPath);
+        pathEntries.push(symlinkDir);
       }
     }
   }

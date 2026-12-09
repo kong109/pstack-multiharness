@@ -43,6 +43,81 @@ function nonEmpty(val) {
   return typeof val === "string" && val.length > 0;
 }
 
+export function pathBase(p) {
+  return String(p ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+}
+
+export function extractPrefixedSessionCandidates({
+  expandedCase = null,
+  worktrees = [],
+  branches = [],
+  runPrefix = "",
+} = {}) {
+  if (!nonEmpty(runPrefix)) return [];
+  const candidates = new Set();
+
+  const addName = (raw) => {
+    if (typeof raw !== "string" || raw.length === 0 || !raw.includes(runPrefix)) return;
+    const base = raw.startsWith("wr-") && raw.slice(3).includes(runPrefix) ? raw.slice(3) : raw;
+    candidates.add(base);
+    candidates.add(`wr-${base}`);
+    if (raw !== base) {
+      candidates.add(raw);
+    }
+  };
+
+  const addToken = (tok) => {
+    if (typeof tok !== "string" || !tok.includes(runPrefix)) return;
+    if (tok.startsWith("-")) {
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx !== -1) {
+        const val = tok.slice(eqIdx + 1);
+        if (val.includes(runPrefix)) addName(val);
+      }
+      return;
+    }
+    addName(tok);
+  };
+
+  addName(runPrefix);
+
+  for (const tok of expandedCase?.argv ?? []) {
+    addToken(tok);
+  }
+  for (const step of expandedCase?.setup ?? []) {
+    if (!Array.isArray(step) || step.length === 0) continue;
+    if (step[0] === "{tool}") {
+      for (const tok of step.slice(1)) {
+        addToken(tok);
+      }
+    } else if (step[0] === "branch") {
+      for (const tok of step.slice(1)) {
+        if (typeof tok === "string" && tok.includes(runPrefix)) {
+          addName(tok);
+        }
+      }
+    }
+  }
+
+  for (const wt of worktrees ?? []) {
+    const wtPath = typeof wt === "string" ? wt : wt?.path;
+    const base = pathBase(wtPath);
+    if (base.includes(runPrefix)) addName(base);
+    if (wt && typeof wt.branch === "string" && wt.branch.includes(runPrefix)) {
+      addName(wt.branch);
+    }
+  }
+
+  for (const br of branches ?? []) {
+    const name = typeof br === "string" ? br : br?.name;
+    if (typeof name === "string" && name.includes(runPrefix)) {
+      addName(name);
+    }
+  }
+
+  return [...candidates];
+}
+
 export function injectMuxFlag(argv, mux) {
   if (!Array.isArray(argv)) return argv;
   if (argv.length === 0 || !nonEmpty(mux)) return [...argv];
@@ -99,29 +174,6 @@ function isNonHeadlessAgentCreate(argv) {
   return true;
 }
 
-function isWaitStateDependent(argv, setupCreatesLane) {
-  if (setupCreatesLane) return true;
-  const sepIdx = argv.indexOf("--");
-  const limit = sepIdx === -1 ? argv.length : sepIdx;
-  const valueFlags = new Set(["--status", "--timeout"]);
-
-  for (let i = 1; i < limit; i += 1) {
-    const tok = argv[i];
-    if (typeof tok !== "string") continue;
-    if (tok.includes("{prefix}")) return true;
-    if (valueFlags.has(tok)) {
-      i += 1;
-      continue;
-    }
-    if (tok.startsWith("--status=") || tok.startsWith("--timeout=")) {
-      continue;
-    }
-    if (tok === "--any") return true;
-    if (!tok.startsWith("-")) return true;
-  }
-  return false;
-}
-
 function isSendStateDependent(argv) {
   const sepIdx = argv.indexOf("--");
   const limit = sepIdx === -1 ? argv.length : sepIdx;
@@ -158,13 +210,14 @@ function isSendStateDependent(argv) {
 
 export function caseNeedsAgentState(parityCase) {
   const { setupToolArgvs, mainArgv } = extractToolInvocations(parityCase);
-  const setupCreatesLane = setupToolArgvs.some(
-    (inv) => inv[0] === "add" || inv[0] === "open",
-  );
+  const setupCreatesLiveAgent = setupToolArgvs.some(isNonHeadlessAgentCreate);
+  if (!setupCreatesLiveAgent) {
+    return false;
+  }
 
   for (const inv of [...setupToolArgvs, mainArgv]) {
     if (!Array.isArray(inv) || inv.length === 0) continue;
-    if (inv[0] === "wait" && isWaitStateDependent(inv, setupCreatesLane)) {
+    if (inv[0] === "wait") {
       return true;
     }
     if (inv[0] === "send" && isSendStateDependent(inv)) {
@@ -172,7 +225,7 @@ export function caseNeedsAgentState(parityCase) {
     }
   }
 
-  if (parityCase?.command === "status" && setupToolArgvs.some(isNonHeadlessAgentCreate)) {
+  if (parityCase?.command === "status") {
     return true;
   }
 
@@ -199,6 +252,9 @@ export function resolveCaseAgentKind(parityCase, agents = {}) {
     }
   }
 
+  if (agentName === "stub") {
+    return "stub";
+  }
   const resolvedName = nonEmpty(agentName) ? agentName : "claude";
   if (agents && typeof agents === "object" && Object.hasOwn(agents, resolvedName)) {
     const entry = agents[resolvedName];
@@ -417,11 +473,25 @@ export function createDriverSessionAdapter({
           if (!isAlive) continue;
           seenRefs.add(ref);
           createdRefs.add(ref);
+          let kind = "session";
+          let windowCount = 1;
+          let blockCount = 1;
+          if (typeof driver.sessionStats === "function") {
+            try {
+              const stats = await driver.sessionStats(ref);
+              if (stats && typeof stats === "object") {
+                if (typeof stats.kind === "string" && stats.kind.length > 0) kind = stats.kind;
+                if (typeof stats.windowCount === "number") windowCount = stats.windowCount;
+                if (typeof stats.blockCount === "number") blockCount = stats.blockCount;
+              }
+            } catch {
+            }
+          }
           descriptors.push({
-            kind: "session",
+            kind,
             label,
-            windowCount: 1,
-            blockCount: 1,
+            windowCount,
+            blockCount,
           });
         }
       }
@@ -432,8 +502,31 @@ export function createDriverSessionAdapter({
       return descriptors;
     },
 
-    async resetSessions() {
-      const refs = [...createdRefs];
+    async resetSessions(candidateNames = []) {
+      const namesToCheck = new Set();
+      if (nonEmpty(runPrefix)) {
+        namesToCheck.add(runPrefix);
+        namesToCheck.add(`wr-${runPrefix}`);
+      }
+      for (const name of candidateNames ?? []) {
+        if (typeof name === "string" && name.length > 0 && (!runPrefix || name.includes(runPrefix))) {
+          namesToCheck.add(name);
+        }
+      }
+
+      const refs = new Set(createdRefs);
+      if (typeof driver.find === "function") {
+        for (const name of namesToCheck) {
+          let ref = null;
+          try {
+            ref = await driver.find(null, name);
+          } catch {
+            ref = null;
+          }
+          if (ref) refs.add(ref);
+        }
+      }
+
       createdRefs.clear();
       activeRef = null;
       const errors = [];
@@ -447,10 +540,40 @@ export function createDriverSessionAdapter({
           }
         }
       }
-      if (errors.length > 0) {
-        throw new Error(
-          `driver "${mux}" session reset failed: ${errors.map((e) => e?.message ?? String(e)).join("; ")}`,
-        );
+
+      const survivors = [];
+      if (typeof driver.find === "function") {
+        for (const name of namesToCheck) {
+          let ref = null;
+          try {
+            ref = await driver.find(null, name);
+          } catch {
+            ref = null;
+          }
+          if (!ref) continue;
+          let stillAlive = true;
+          if (typeof driver.alive === "function") {
+            try {
+              stillAlive = Boolean(await driver.alive(ref));
+            } catch {
+              stillAlive = false;
+            }
+          }
+          if (stillAlive) {
+            survivors.push(`${name} (${ref})`);
+          }
+        }
+      }
+
+      if (errors.length > 0 || survivors.length > 0) {
+        const parts = [];
+        if (errors.length > 0) {
+          parts.push(errors.map((e) => e?.message ?? String(e)).join("; "));
+        }
+        if (survivors.length > 0) {
+          parts.push(`surviving local sessions: ${survivors.join(", ")}`);
+        }
+        throw new Error(`driver "${mux}" session reset failed: ${parts.join("; ")}`);
       }
     },
   };

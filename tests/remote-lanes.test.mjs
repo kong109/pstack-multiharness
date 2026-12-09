@@ -1,0 +1,1176 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+const skillRoot = join(repoRoot, "plugins/pstack/skills/remote-lanes");
+const scriptsDir = join(skillRoot, "scripts");
+const templatesDir = join(skillRoot, "templates");
+const pollScript = join(scriptsDir, "poll.sh");
+const remoteRexScript = join(scriptsDir, "remote-rex.sh");
+const waitLatenessScript = join(scriptsDir, "wait-lateness.py");
+const skillDocPath = join(skillRoot, "SKILL.md");
+const changeFragmentPath = join(repoRoot, "changes/add-remote-lanes-skill.md");
+
+const LEGACY_TOOL_PATTERN = new RegExp(`\\b${["work", "rex"].join("")}\\b`, "gi");
+
+const PRIVACY_RULES = [
+  { rule: "legacy-tool", pattern: LEGACY_TOOL_PATTERN },
+  {
+    rule: "host-suffix",
+    pattern: /(?<![-/])\b(?!(?:rex|remote-rex)\b)[a-z][a-z0-9_-]*(?:box|rex)(?:-\d+)?\b/gi,
+  },
+  {
+    rule: "ssh-literal-host",
+    pattern: /\bssh\b(?:\s+(?:-[oipFlJ]\s+\S+|-[46AaCfGgKkMNnqsTtVvXxYy]+))*\s+([a-zA-Z][a-zA-Z0-9._-]*)\b/g,
+  },
+  {
+    rule: "remote-flag-literal-host",
+    pattern: /--remote\s+(?!local\b)([a-zA-Z][a-zA-Z0-9._-]*)\b/g,
+  },
+  {
+    rule: "rex-server-literal-host",
+    pattern: /\brex\s+-S\s+([a-zA-Z][a-zA-Z0-9._-]*)\b/g,
+  },
+  { rule: "wsl-ssh-host", pattern: /\b[a-z0-9_-]+-wsl-ssh\b/gi },
+  {
+    rule: "tilde-user-path",
+    pattern: /(?:^|[\s"'`(])~[A-Za-z_][A-Za-z0-9._-]*(?:\/|(?=$|[\s"'`),.;:]))/g,
+  },
+  { rule: "unix-home-path", pattern: /\/(?:Users|home)\/[A-Za-z0-9._-]+/g },
+  { rule: "windows-drive-path", pattern: /\b[A-Za-z]:\\[^\s"'`)]+/g },
+  {
+    rule: "account-login",
+    pattern:
+      /\b(?!(?:base64|sha256|sha512|sha1|utf16|utf32|win32|x86_64|python3|iso8601|md011|sc2029)\b)[a-z]{4,}\d{2,}\b/gi,
+  },
+  {
+    rule: "github-repo-url",
+    pattern: /https?:\/\/github\.com\/(?!<)[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/g,
+  },
+  {
+    rule: "private-repo-slug",
+    pattern:
+      /(?<![a-zA-Z0-9/.~$-])\b(?!origin\/|templates\/|scripts\/|plugins\/|lanes\/|dev\/|bin\/|tmp\/|usr\/|repos\/|pstack\/|skills\/|remote-lanes\/)[a-z][a-z0-9_-]+\/[A-Z][A-Za-z0-9._-]+\b/g,
+  },
+  { rule: "issue-number", pattern: /(?:^|[\s(])#\d{2,}\b/g },
+  { rule: "historical-date", pattern: /\b20\d{2}-\d{2}(?:-\d{2})?\b/g },
+  { rule: "tailscale-domain", pattern: /\b[a-z0-9][a-z0-9.-]*\.ts\.net\b/gi },
+  { rule: "loose-external-skill-path", pattern: /~\/\.(?:claude|agents)\/skills\//g },
+];
+
+export function findPrivacyViolations(text) {
+  const violations = [];
+  for (const { rule, pattern } of PRIVACY_RULES) {
+    const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+    const re = new RegExp(pattern.source, flags);
+    for (const match of text.matchAll(re)) {
+      violations.push({ rule, match: match[0].trim() });
+    }
+  }
+  return violations;
+}
+
+function walkFiles(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+function writeExecutable(filePath, content) {
+  writeFileSync(filePath, content, "utf8");
+  chmodSync(filePath, 0o755);
+}
+
+const tempDirs = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe("poll.sh behavior", () => {
+  function setupPollSandbox({ laneStatusOutput, captureByHandle = {}, sshHosts = {}, failSshHosts = new Set() }) {
+    const root = makeTempDir("remote-lanes-poll-");
+    const binDir = join(root, "bin");
+    const stateDir = join(root, "state");
+    const projDir = join(root, "proj");
+    const captureLog = join(root, "capture.log");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(projDir, { recursive: true });
+
+    const captureMapPath = join(root, "captures.json");
+    writeFileSync(captureMapPath, JSON.stringify(captureByHandle), "utf8");
+    const statusPath = join(root, "lane-status.txt");
+    writeFileSync(statusPath, laneStatusOutput, "utf8");
+
+    writeExecutable(
+      join(binDir, "lane"),
+      `#!/usr/bin/env bash
+cmd="$1"
+shift
+if [ "$cmd" = "status" ]; then
+  cat ${JSON.stringify(statusPath)}
+  exit 0
+fi
+if [ "$cmd" = "capture" ]; then
+  printf '%s\\n' "capture $*" >> ${JSON.stringify(captureLog)}
+  handle="$1"
+  node -e '
+    const fs = require("node:fs");
+    const map = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    process.stdout.write(map[process.argv[2]] || "");
+  ' ${JSON.stringify(captureMapPath)} "$handle"
+  exit 0
+fi
+exit 1
+`,
+    );
+
+    const homesDir = join(root, "remote-homes");
+    mkdirSync(homesDir, { recursive: true });
+    for (const [host, files] of Object.entries(sshHosts)) {
+      const lanesDir = join(homesDir, host, "lanes");
+      mkdirSync(lanesDir, { recursive: true });
+      for (const [name, body] of Object.entries(files)) {
+        writeFileSync(join(lanesDir, name), body, "utf8");
+      }
+    }
+
+    const failListPath = join(root, "fail-hosts.txt");
+    writeFileSync(failListPath, [...failSshHosts].join("\n") + "\n", "utf8");
+
+    writeExecutable(
+      join(binDir, "ssh"),
+      `#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    *) break ;;
+  esac
+done
+host="$1"
+shift
+if grep -qxF "$host" ${JSON.stringify(failListPath)} 2>/dev/null; then
+  exit 255
+fi
+fake_home=${JSON.stringify(homesDir)}"/$host"
+mkdir -p "$fake_home"
+HOME="$fake_home" "$@"
+`,
+    );
+
+    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+    return { root, stateDir, projDir, captureLog, homesDir, env };
+  }
+
+  test("detects new lines in remote ~/lanes/*.status files and prints diff", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1@host-a working 1m\n",
+      sshHosts: { "host-a": { "wave-1.status": "START\n" } },
+    });
+
+    const first = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-a"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain("CHANGED at ");
+    expect(first.stdout).toContain("> host-a:wave-1.status START");
+
+    writeFileSync(join(sb.homesDir, "host-a/lanes/wave-1.status"), "START\nLANDING https://example.test/pr/1\n", "utf8");
+    const second = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-a"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toContain("> host-a:wave-1.status LANDING https://example.test/pr/1");
+    expect(second.stdout).not.toContain("> host-a:wave-1.status START");
+  });
+
+  test("reports WAITING for both plain rows and rows with a (branch) or ((detached)) column", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: [
+        "NAME STATUS AGE",
+        "wave-plain@h1 waiting 2m -",
+        "wave-branch@h1 (feat/x) waiting 2m -",
+        "wave-detached ((detached)) waiting 1m -",
+        "wave-branch-work@h1 (waiting) working 2m -",
+        "wave-branch-extra@h1 (feat/x) waiting-extra 2m -",
+      ].join("\n") + "\n",
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> wave-plain@h1 waiting");
+    expect(res.stdout).toContain("> wave-branch@h1 waiting");
+    expect(res.stdout).toContain("> wave-detached waiting");
+    expect(res.stdout).not.toContain("wave-branch-work@h1");
+    expect(res.stdout).not.toContain("wave-branch-extra@h1");
+  });
+
+  test("fails non-zero without printing CHANGED when state dir cannot be created or written", () => {
+    const sb1 = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1@h1 waiting 1m\n",
+    });
+    const blockedStatePath = join(sb1.root, "not-a-dir");
+    writeFileSync(blockedStatePath, "blocker", "utf8");
+    const mkdirFail = spawnSync("bash", [pollScript, blockedStatePath, sb1.projDir, "wave-", "1", "1"], {
+      env: sb1.env,
+      encoding: "utf8",
+    });
+    expect(mkdirFail.status).not.toBe(0);
+    expect(mkdirFail.stdout).not.toContain("CHANGED");
+
+    const sb2 = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1@h1 waiting 1m\n",
+    });
+    mkdirSync(join(sb2.stateDir, "poll-prev"), { recursive: true });
+    const writeFail = spawnSync("bash", [pollScript, sb2.stateDir, sb2.projDir, "wave-", "1", "1"], {
+      env: sb2.env,
+      encoding: "utf8",
+    });
+    expect(writeFail.status).not.toBe(0);
+    expect(writeFail.stdout).not.toContain("CHANGED");
+  });
+
+  test("handles leading-zero minutes and interval without bash octal parse error", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1@h1 waiting 1m\n",
+    });
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "08", "09"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toContain("CHANGED at ");
+    expect(res.stdout).toContain("> wave-1@h1 waiting");
+
+    const sbZero = setupPollSandbox({ laneStatusOutput: "" });
+    const zero = spawnSync("bash", [pollScript, sbZero.stateDir, sbZero.projDir, "wave-", "00", "08"], {
+      env: sbZero.env,
+      encoding: "utf8",
+    });
+    expect(zero.status).toBe(0);
+    expect(zero.stderr).toBe("");
+    expect(zero.stdout).toMatch(/^NO CHANGE after 0m at \d{2}:\d{2}\n$/);
+  });
+
+  test("reports WAITING only for exact waiting status and ignores working, done, stalled, and -", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: [
+        "NAME STATUS AGE",
+        "wave-work@h1 working 5m",
+        "wave-wait@h1 waiting 2m",
+        "wave-done@h1 done 1m",
+        "wave-stall@h1 stalled 40s",
+        "wave-none@h1 - 10s",
+        "wave-prefix@h1 waiting-extra 1m",
+      ].join("\n") + "\n",
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> wave-wait@h1 waiting");
+    expect(res.stdout).not.toContain("wave-work@h1");
+    expect(res.stdout).not.toContain("wave-done@h1");
+    expect(res.stdout).not.toContain("wave-stall@h1");
+    expect(res.stdout).not.toContain("wave-none@h1");
+    expect(res.stdout).not.toContain("wave-prefix@h1");
+  });
+
+  test("detects DIALOGS and strips @host before calling lane capture", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: [
+        "NAME STATUS AGE",
+        "wave-a@host-a working 1m",
+        "wave-b@host-b working 1m",
+        "wave-c@host-a working 1m",
+        "wave-d@host-b working 1m",
+      ].join("\n") + "\n",
+      captureByHandle: {
+        "wave-a": "Choose an option\nEsc to cancel\n",
+        "wave-b": "Proceed?\nEnter to confirm\n",
+        "wave-c": "Do you want to continue?\n",
+        "wave-d": "All tests passed\n",
+      },
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> wave-a dialog");
+    expect(res.stdout).toContain("> wave-b dialog");
+    expect(res.stdout).toContain("> wave-c dialog");
+    expect(res.stdout).not.toContain("wave-d dialog");
+
+    const capturedArgs = readFileSync(sb.captureLog, "utf8").trim().split("\n");
+    expect(capturedArgs).toEqual([
+      "capture wave-a -n 25",
+      "capture wave-b -n 25",
+      "capture wave-c -n 25",
+      "capture wave-d -n 25",
+    ]);
+  });
+
+  test("reports UNREACHABLE when ssh fails", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      failSshHosts: new Set(["host-down"]),
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-down"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> UNREACHABLE host-down");
+  });
+
+  test("matches prefix literally and skips header rows", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: [
+        "NAME waiting 0s",
+        "WORKTREE waiting 0s",
+        "No waiting 0s",
+        "v1.2-a@host waiting 1m",
+        "v1x2-b@host waiting 1m",
+      ].join("\n") + "\n",
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "v1.2-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> v1.2-a@host waiting");
+    expect(res.stdout).not.toContain("v1x2-b@host");
+
+    const headerRes = spawnSync("bash", [pollScript, makeTempDir("poll-hdr-"), sb.projDir, "N", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(headerRes.status).toBe(0);
+    expect(headerRes.stdout).not.toContain("NAME waiting");
+    expect(headerRes.stdout).not.toContain("No waiting");
+  });
+
+  test("exits 2 on missing arguments and exits 0 with NO CHANGE when MAX=0", () => {
+    const bad = spawnSync("bash", [pollScript, "/tmp/state", "/tmp/proj"], { encoding: "utf8" });
+    expect(bad.status).toBe(2);
+    expect(bad.stderr).toContain("Usage:");
+
+    const sb = setupPollSandbox({ laneStatusOutput: "" });
+    const zero = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "0", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(zero.status).toBe(0);
+    expect(zero.stdout).toMatch(/^NO CHANGE after 0m at \d{2}:\d{2}\n$/);
+  });
+});
+
+describe("remote-rex.sh behavior", () => {
+  function setupRemoteRexSandbox({ sessionsJson, inspectBySession, captureByBlock }) {
+    const root = makeTempDir("remote-lanes-rex-");
+    const binDir = join(root, "bin");
+    const sendLog = join(root, "rex-send.jsonl");
+    mkdirSync(binDir, { recursive: true });
+
+    const fixturePath = join(root, "rex-fixture.json");
+    writeFileSync(
+      fixturePath,
+      JSON.stringify({ sessionsJson, inspectBySession, captureByBlock }),
+      "utf8",
+    );
+
+    writeExecutable(
+      join(binDir, "rex"),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const fixture = JSON.parse(fs.readFileSync(${JSON.stringify(fixturePath)}, "utf8"));
+const sendLog = ${JSON.stringify(sendLog)};
+const args = process.argv.slice(2);
+if (args[0] === "ls") {
+  process.stdout.write(fixture.sessionsJson);
+  process.exit(0);
+}
+if (args[0] === "session" && args[1] === "inspect") {
+  process.stdout.write(fixture.inspectBySession[args[2]] || "");
+  process.exit(0);
+}
+if (args[0] === "capture") {
+  const bIdx = args.indexOf("-b");
+  const block = bIdx >= 0 ? args[bIdx + 1] : "";
+  process.stdout.write(fixture.captureByBlock[block] || "");
+  process.exit(0);
+}
+if (args[0] === "send") {
+  let session = "";
+  let block = "";
+  let sawDoubleDash = false;
+  const positional = [];
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (!sawDoubleDash && a === "--") {
+      sawDoubleDash = true;
+      continue;
+    }
+    if (!sawDoubleDash && (a === "-s" || a === "-b")) {
+      if (a === "-s") session = args[++i] || "";
+      else block = args[++i] || "";
+      continue;
+    }
+    if (!sawDoubleDash && a.startsWith("-")) {
+      process.stderr.write("Error: unknown shorthand flag: " + a + "\\n");
+      process.exit(2);
+    }
+    positional.push(a);
+  }
+  const text = positional[positional.length - 1] ?? "";
+  fs.appendFileSync(sendLog, JSON.stringify({ session, block, text, sawDoubleDash }) + "\\n");
+  process.exit(0);
+}
+process.exit(1);
+`,
+    );
+
+    writeExecutable(
+      join(binDir, "ssh"),
+      `#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    *) break ;;
+  esac
+done
+host="$1"
+shift
+exec "$@"
+`,
+    );
+
+    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+    return { root, sendLog, env };
+  }
+
+  test("capture selects the agent pane and ignores shell and editor panes", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: '[{"id":"session:aaaa-1111"},{"id":"session:bbbb-2222"}]',
+      inspectBySession: {
+        "session:aaaa-1111": '{"name":"other-lane","blocks":["block:1111-aaaa"]}',
+        "session:bbbb-2222":
+          '{"name":"lane-alpha","blocks":["block:2222-0001","block:2222-0002","block:2222-0003"]}',
+      },
+      captureByBlock: {
+        "block:2222-0001": "$ git status\nnothing to commit\n",
+        "block:2222-0002": "vim buffer line 1\n",
+        "block:2222-0003": "line 1\n\nline 2\nagent prompt\nauto mode on\n",
+      },
+    });
+
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "lane-alpha", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("agent prompt\nauto mode on\n");
+  });
+
+  test("send decodes base64 payload with spaces and special characters and sends CR to agent pane", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: '[{"id":"session:cccc-3333"}]',
+      inspectBySession: {
+        "session:cccc-3333": '{"name":"lane-beta","blocks":["block:3333-0001","block:3333-0002"]}',
+      },
+      captureByBlock: {
+        "block:3333-0001": "$ ls\n",
+        "block:3333-0002": "working...\nesc to interrupt\n",
+      },
+    });
+
+    const payload = `answer "1" & 'ok' $HOME`;
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "send", "lane-beta", payload], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("sent to lane-beta (block:3333-0002)\n");
+
+    const sends = readFileSync(sb.sendLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(sends).toEqual([
+      { session: "session:cccc-3333", block: "block:3333-0002", text: payload, sawDoubleDash: true },
+      { session: "session:cccc-3333", block: "block:3333-0002", text: "\r", sawDoubleDash: true },
+    ]);
+  });
+
+  test("targets exact window in multi-window Rex session and avoids suffix handle collision", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [
+          { session_id: "session:1111", label: "old-wave-1" },
+          { session_id: "session:2222", label: "work" },
+        ],
+      }),
+      inspectBySession: {
+        "session:1111": JSON.stringify({
+          session_id: "session:1111",
+          label: "old-wave-1",
+          windows: [
+            {
+              window_id: "window:1111-0",
+              label: "old-wave-1",
+              layers: [{ blocks: [{ block_id: "block:1111-0001" }] }],
+            },
+          ],
+        }),
+        "session:2222": JSON.stringify({
+          session_id: "session:2222",
+          label: "work",
+          windows: [
+            {
+              window_id: "window:2222-0",
+              label: "wave-0",
+              layers: [{ blocks: [{ block_id: "block:2222-0001" }, { block_id: "block:2222-0002" }] }],
+            },
+            {
+              window_id: "window:2222-1",
+              label: "wave-1",
+              layers: [{ blocks: [{ block_id: "block:2222-0003" }, { block_id: "block:2222-0004" }] }],
+            },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:1111-0001": "wrong old-wave-1\nauto mode on\n",
+        "block:2222-0001": "$ pwd\n",
+        "block:2222-0002": "wrong wave-0\nauto mode on\n",
+        "block:2222-0003": "$ git status\n",
+        "block:2222-0004": "right wave-1\nauto mode on\n",
+      },
+    });
+
+    const cap = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(cap.status).toBe(0);
+    expect(cap.stdout).toBe("right wave-1\nauto mode on\n");
+
+    const send = spawnSync("bash", [remoteRexScript, "linux-host", "send", "wave-1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(send.status).toBe(0);
+    expect(send.stdout).toBe("sent to wave-1 (block:2222-0004)\n");
+    const sends = readFileSync(sb.sendLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(sends).toEqual([
+      { session: "session:2222", block: "block:2222-0004", text: "1", sawDoubleDash: true },
+      { session: "session:2222", block: "block:2222-0004", text: "\r", sawDoubleDash: true },
+    ]);
+  });
+
+  test("send passes -- before leading-hyphen payloads", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({ sessions: [{ session_id: "session:eeee-5555", label: "lane-flag" }] }),
+      inspectBySession: {
+        "session:eeee-5555": JSON.stringify({
+          session_id: "session:eeee-5555",
+          label: "lane-flag",
+          windows: [{ label: "main", layers: [{ blocks: [{ block_id: "block:5555-0001" }] }] }],
+        }),
+      },
+      captureByBlock: { "block:5555-0001": "prompt\nauto mode on\n" },
+    });
+
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "send", "lane-flag", "-ready"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe("");
+    const sends = readFileSync(sb.sendLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(sends).toEqual([
+      { session: "session:eeee-5555", block: "block:5555-0001", text: "-ready", sawDoubleDash: true },
+      { session: "session:eeee-5555", block: "block:5555-0001", text: "\r", sawDoubleDash: true },
+    ]);
+  });
+
+  test("matches status-icon and wr- prefixed labels while rejecting alphanumeric prefixes", () => {
+    const matchCases = [
+      "wave-1",
+      "wr-wave-1",
+      "🤖\u2002wave-1",
+      "🤖\u2002wr-wave-1",
+      "⏳ wave-1",
+      "💬 wave-1",
+      "\uf120 wave-1",
+    ];
+    for (const label of matchCases) {
+      const sb = setupRemoteRexSandbox({
+        sessionsJson: JSON.stringify({
+          sessions: [{ session_id: "session:icon", label: "work" }],
+        }),
+        inspectBySession: {
+          "session:icon": JSON.stringify({
+            session_id: "session:icon",
+            label: "work",
+            windows: [
+              {
+                window_id: "window:other",
+                label: "🤖\u2002old-wave-1",
+                layers: [{ blocks: [{ block_id: "block:wrong" }] }],
+              },
+              {
+                window_id: "window:target",
+                label,
+                layers: [{ blocks: [{ block_id: "block:right" }] }],
+              },
+            ],
+          }),
+        },
+        captureByBlock: {
+          "block:wrong": "wrong window\nauto mode on\n",
+          "block:right": `matched ${label}\nauto mode on\n`,
+        },
+      });
+      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+        env: sb.env,
+        encoding: "utf8",
+      });
+      expect(res.status, `expected match for label ${JSON.stringify(label)}, stderr: ${res.stderr}`).toBe(0);
+      expect(res.stdout).toBe(`matched ${label}\nauto mode on\n`);
+    }
+
+    const rejectCases = [
+      "old-wave-1",
+      "🤖\u2002old-wave-1",
+      "wr-old-wave-1",
+      "project wave-1",
+      "release-wave-1",
+    ];
+    for (const label of rejectCases) {
+      const sb = setupRemoteRexSandbox({
+        sessionsJson: JSON.stringify({
+          sessions: [{ session_id: "session:rej", label: "work" }],
+        }),
+        inspectBySession: {
+          "session:rej": JSON.stringify({
+            session_id: "session:rej",
+            label: "work",
+            windows: [
+              {
+                window_id: "window:rej",
+                label,
+                layers: [{ blocks: [{ block_id: "block:rej" }] }],
+              },
+            ],
+          }),
+        },
+        captureByBlock: { "block:rej": "should not match\nauto mode on\n" },
+      });
+      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+        env: sb.env,
+        encoding: "utf8",
+      });
+      expect(res.status, `expected rejection for label ${JSON.stringify(label)}`).toBe(1);
+      expect(res.stderr).toContain("no session for wave-1");
+    }
+
+    const ambig = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:ambig", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:ambig": JSON.stringify({
+          session_id: "session:ambig",
+          label: "work",
+          windows: [
+            { window_id: "window:1", label: "wave-1", layers: [{ blocks: [{ block_id: "block:1" }] }] },
+            { window_id: "window:2", label: "🤖\u2002wr-wave-1", layers: [{ blocks: [{ block_id: "block:2" }] }] },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:1": "auto mode on\n",
+        "block:2": "auto mode on\n",
+      },
+    });
+    const ambigRes = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1"], {
+      env: ambig.env,
+      encoding: "utf8",
+    });
+    expect(ambigRes.status).toBe(1);
+    expect(ambigRes.stderr).toContain("ambiguous match for wave-1");
+  });
+
+  test("resolves single matching session with multiple windows in session mode", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:sess-mode", label: "🤖\u2002wave-1" }],
+      }),
+      inspectBySession: {
+        "session:sess-mode": JSON.stringify({
+          session_id: "session:sess-mode",
+          label: "🤖\u2002wave-1",
+          active_window_id: "window:shell",
+          windows: [
+            {
+              window_id: "window:shell",
+              label: "shell",
+              focused_block_id: "block:shell-1",
+              layers: [{ blocks: [{ block_id: "block:shell-1" }] }],
+            },
+            {
+              window_id: "window:agent",
+              label: "agent",
+              focused_block_id: "block:agent-2",
+              layers: [{ blocks: [{ block_id: "block:agent-1" }, { block_id: "block:agent-2" }] }],
+            },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:shell-1": "$ git status\nnothing to commit\n",
+        "block:agent-1": "secondary agent\nesc to interrupt\n",
+        "block:agent-2": "focused session agent\nauto mode on\n",
+      },
+    });
+
+    const cap = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(cap.status).toBe(0);
+    expect(cap.stdout).toBe("focused session agent\nauto mode on\n");
+
+    const sbActiveWins = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:sess-active", label: "wr-wave-1" }],
+      }),
+      inspectBySession: {
+        "session:sess-active": JSON.stringify({
+          session_id: "session:sess-active",
+          label: "wr-wave-1",
+          active_window_id: "window:second",
+          windows: [
+            {
+              window_id: "window:first",
+              label: "win-1",
+              layers: [{ blocks: [{ block_id: "block:first-agent" }] }],
+            },
+            {
+              window_id: "window:second",
+              label: "win-2",
+              layers: [{ blocks: [{ block_id: "block:second-agent" }] }],
+            },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:first-agent": "first window agent\nauto mode on\n",
+        "block:second-agent": "active window agent\nauto mode on\n",
+      },
+    });
+    const activeRes = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sbActiveWins.env,
+      encoding: "utf8",
+    });
+    expect(activeRes.status).toBe(0);
+    expect(activeRes.stdout).toBe("active window agent\nauto mode on\n");
+
+    const sbTwoSessions = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [
+          { session_id: "session:s1", label: "wave-1" },
+          { session_id: "session:s2", label: "wr-wave-1" },
+        ],
+      }),
+      inspectBySession: {
+        "session:s1": JSON.stringify({
+          session_id: "session:s1",
+          label: "wave-1",
+          windows: [{ window_id: "w1", label: "shell", layers: [{ blocks: [{ block_id: "b1" }] }] }],
+        }),
+        "session:s2": JSON.stringify({
+          session_id: "session:s2",
+          label: "wr-wave-1",
+          windows: [{ window_id: "w2", label: "agent", layers: [{ blocks: [{ block_id: "b2" }] }] }],
+        }),
+      },
+      captureByBlock: {
+        b1: "auto mode on\n",
+        b2: "auto mode on\n",
+      },
+    });
+    const twoSessRes = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1"], {
+      env: sbTwoSessions.env,
+      encoding: "utf8",
+    });
+    expect(twoSessRes.status).toBe(1);
+    expect(twoSessRes.stderr).toContain("ambiguous match for wave-1");
+  });
+
+  test("checks focused_block_id first in split windows with multiple agent blocks", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:split", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:split": JSON.stringify({
+          session_id: "session:split",
+          label: "work",
+          windows: [
+            {
+              window_id: "window:split-1",
+              label: "wave-1",
+              focused_block_id: "block:focused-agent",
+              layers: [
+                {
+                  blocks: [
+                    { block_id: "block:first-agent" },
+                    { block_id: "block:focused-agent" },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      },
+      captureByBlock: {
+        "block:first-agent": "unfocused agent\nesc to interrupt\n",
+        "block:focused-agent": "focused agent\nauto mode on\n",
+      },
+    });
+
+    const cap = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(cap.status).toBe(0);
+    expect(cap.stdout).toBe("focused agent\nauto mode on\n");
+
+    const send = spawnSync("bash", [remoteRexScript, "linux-host", "send", "wave-1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(send.status).toBe(0);
+    expect(send.stdout).toBe("sent to wave-1 (block:focused-agent)\n");
+    const sends = readFileSync(sb.sendLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(sends).toEqual([
+      { session: "session:split", block: "block:focused-agent", text: "1", sawDoubleDash: true },
+      { session: "session:split", block: "block:focused-agent", text: "\r", sawDoubleDash: true },
+    ]);
+  });
+
+  test("exits 1 when handle matches ambiguously across windows or sessions", () => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [
+          { session_id: "session:a1", label: "work-a" },
+          { session_id: "session:a2", label: "work-b" },
+        ],
+      }),
+      inspectBySession: {
+        "session:a1": JSON.stringify({
+          session_id: "session:a1",
+          label: "work-a",
+          windows: [{ label: "dup-lane", layers: [{ blocks: [{ block_id: "block:a1-1" }] }] }],
+        }),
+        "session:a2": JSON.stringify({
+          session_id: "session:a2",
+          label: "work-b",
+          windows: [{ label: "dup-lane", layers: [{ blocks: [{ block_id: "block:a2-1" }] }] }],
+        }),
+      },
+      captureByBlock: {
+        "block:a1-1": "auto mode on\n",
+        "block:a2-1": "auto mode on\n",
+      },
+    });
+
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "dup-lane"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("ambiguous");
+  });
+
+  test("exits non-zero when no session matches or no agent block exists", () => {
+    const noSession = setupRemoteRexSandbox({
+      sessionsJson: '[{"id":"session:aaaa-1111"}]',
+      inspectBySession: { "session:aaaa-1111": '{"name":"different-lane","blocks":["block:1111"]}' },
+      captureByBlock: { "block:1111": "auto mode on\n" },
+    });
+    const r1 = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "missing-lane"], {
+      env: noSession.env,
+      encoding: "utf8",
+    });
+    expect(r1.status).toBe(1);
+    expect(r1.stderr).toContain("no session for missing-lane");
+
+    const noAgent = setupRemoteRexSandbox({
+      sessionsJson: '[{"id":"session:dddd-4444"}]',
+      inspectBySession: { "session:dddd-4444": '{"name":"lane-shell-only","blocks":["block:4444"]}' },
+      captureByBlock: { "block:4444": "$ bash\n" },
+    });
+    const r2 = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "lane-shell-only"], {
+      env: noAgent.env,
+      encoding: "utf8",
+    });
+    expect(r2.status).toBe(1);
+    expect(r2.stderr).toContain("no agent block for lane-shell-only");
+  });
+
+  test("exits 2 on invalid operation or missing arguments", () => {
+    const missing = spawnSync("bash", [remoteRexScript, "linux-host", "capture"], { encoding: "utf8" });
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain("Usage:");
+
+    const badOp = spawnSync("bash", [remoteRexScript, "linux-host", "restart", "lane-a"], { encoding: "utf8" });
+    expect(badOp.status).toBe(2);
+
+    const missingText = spawnSync("bash", [remoteRexScript, "linux-host", "send", "lane-a"], { encoding: "utf8" });
+    expect(missingText.status).toBe(2);
+
+    const badLines = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "lane-a", "zero"], {
+      encoding: "utf8",
+    });
+    expect(badLines.status).toBe(2);
+  });
+});
+
+describe("wait-lateness.py behavior", () => {
+  test("measures sleep and condvar overshoot with custom --samples and --delay", () => {
+    const res = spawnSync("python3", [waitLatenessScript, "--samples", "2", "--delay", "0.01"], {
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(
+      /^sleep\(10ms\) overshoot ms: median -?\d+\.\d max -?\d+\.\d \| condvar wait overshoot ms: median -?\d+\.\d max -?\d+\.\d\n$/,
+    );
+
+    const bad = spawnSync("python3", [waitLatenessScript, "--samples", "0"], { encoding: "utf8" });
+    expect(bad.status).not.toBe(0);
+
+    for (const badDelay of ["0", "-1", "nan", "inf", "-inf", "9.3e9", "3601"]) {
+      const resBad = spawnSync("python3", [waitLatenessScript, "--samples", "1", "--delay", badDelay], {
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      expect(resBad.status, `expected exit 2 for --delay ${badDelay}`).toBe(2);
+      expect(resBad.stderr).toContain("--delay");
+    }
+  });
+});
+
+describe("SKILL.md fenced shell examples", () => {
+  test("execute cleanly under bash and zsh with expected lane argv", () => {
+    const content = readFileSync(skillDocPath, "utf8");
+    const blocks = [...content.matchAll(/```(?:sh|bash|zsh)\n([\s\S]*?)```/g)].map((m) => m[1]);
+    expect(blocks.length).toBeGreaterThan(0);
+
+    const shells = ["bash"];
+    const hasZsh = spawnSync("zsh", ["--version"], { encoding: "utf8" }).status === 0;
+    if (hasZsh) shells.push("zsh");
+
+    for (const shell of shells) {
+      const root = makeTempDir(`remote-lanes-${shell}-`);
+      const binDir = join(root, "bin");
+      const argvLog = join(root, "lane-argv.jsonl");
+      mkdirSync(binDir, { recursive: true });
+
+      writeExecutable(
+        join(binDir, "lane"),
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+`,
+      );
+
+      for (const block of blocks) {
+        const res = spawnSync(shell, ["-eu", "-c", block], {
+          env: {
+            ...process.env,
+            PATH: `${binDir}:${process.env.PATH}`,
+            handle: "lane-a",
+            host: "linux-host",
+            profile: "default",
+            brief: "brief.md",
+          },
+          encoding: "utf8",
+        });
+        expect(res.stderr).toBe("");
+        expect(res.status).toBe(0);
+      }
+
+      const calls = readFileSync(argvLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(calls).toEqual([
+        ["add", "lane-a", "--remote", "linux-host", "-a", "default", "--base", "origin/main", "-b", "-P", "brief.md"],
+      ]);
+    }
+  });
+});
+
+describe("privacy and packaging checks", () => {
+  test("findPrivacyViolations catches every forbidden leak class", () => {
+    const legacy = ["work", "rex"].join("");
+    const samples = [
+      ["host name without digits", "deploy lanes to hostbox"],
+      ["ssh literal host without digits", "ssh buildhost 'ls'"],
+      ["ssh boolean flag with literal host", "ssh -T workstation 'ls'"],
+      ["--remote literal host without digits", "lane add foo --remote buildhost"],
+      ["~user home path", "cat ~alice/lanes/a.status"],
+      ["bare ~user home path", "cd ~alice"],
+      ["account login", "merge as user123"],
+      ["/Users/ path", "cd /Users/alice/repo"],
+      ["/home/ path", "cat /home/bob/lanes/lander.status"],
+      ["Windows drive path", "dumps in C:\\Windows\\Minidump"],
+      ["legacy tool mention", `run ${legacy} status`],
+      ["private GitHub URL", "clone https://github.com/acme-corp/PrivateApp.git"],
+      ["private repo slug", "in acme-corp/PrivateApp"],
+      ["hardcoded issue number", "for issue #463"],
+      ["historical date", "first run on 2026-11-17"],
+      ["Tailscale domain", "connect to host.tail1234.ts.net"],
+      ["loose external skill path", "read ~/.claude/skills/foo/SKILL.md"],
+    ];
+
+    for (const [label, sample] of samples) {
+      const found = findPrivacyViolations(sample);
+      expect(found.length, `expected privacy violation for ${label}: ${sample}`).toBeGreaterThan(0);
+    }
+
+    const tailscaleViolations = findPrivacyViolations("connect to host.tail1234.ts.net");
+    expect(tailscaleViolations.some((v) => v.rule === "tailscale-domain")).toBe(true);
+
+    const cleanSamples = [
+      "mkdir -p ~/lanes",
+      "read ${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml",
+      "lane add \"$handle\" --remote \"$host\" -a \"$profile\" --base origin/main -b -P \"$brief\"",
+      "ssh <host> 'powershell -NoProfile -Command -' < scripts/winhealth.ps1",
+      "scripts/remote-rex.sh <ssh-host> send <handle> \"1\"",
+      "rex -S <host> run gh auth status",
+    ];
+    for (const clean of cleanSamples) {
+      expect(findPrivacyViolations(clean), `unexpected violation for clean sample: ${clean}`).toEqual([]);
+    }
+  });
+
+  test("all bundled remote-lanes files and change fragment pass privacy and LF checks", () => {
+    const files = [...walkFiles(skillRoot), changeFragmentPath];
+    expect(files.length).toBeGreaterThanOrEqual(10);
+
+    for (const file of files) {
+      const text = readFileSync(file, "utf8");
+      const rel = relative(repoRoot, file);
+      expect(text.includes("\r"), `${rel} must use LF line endings only`).toBe(false);
+      expect(findPrivacyViolations(text), `${rel} has privacy violations`).toEqual([]);
+    }
+
+    for (const execScript of [pollScript, remoteRexScript, waitLatenessScript]) {
+      const mode = statSync(execScript).mode;
+      expect(mode & 0o111, `${relative(repoRoot, execScript)} must be executable`).not.toBe(0);
+    }
+  });
+
+  test("SKILL.md and templates satisfy structural contract and shell syntax", () => {
+    const skillText = readFileSync(skillDocPath, "utf8");
+    const laneBrief = readFileSync(join(templatesDir, "lane-brief.md"), "utf8");
+    const landerBrief = readFileSync(join(templatesDir, "lander-brief.md"), "utf8");
+    const resumeTemplate = readFileSync(join(templatesDir, "resume-after-outage.md"), "utf8");
+
+    expect(skillText).toMatch(/^---\nname: remote-lanes\ndescription: .+\n---/);
+    expect(skillText).toContain("github.author");
+    expect(skillText).toContain("github.reviewer");
+    expect(skillText).toContain("${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml");
+    expect(skillText).toContain("lane config path");
+    for (const fileText of [skillText, laneBrief, landerBrief, resumeTemplate]) {
+      for (const [, subcmd] of fileText.matchAll(/\blane config\s+([a-z0-9_-]+)/g)) {
+        expect(["edit", "path", "reference", "help"]).toContain(subcmd);
+      }
+    }
+    expect(skillText).toContain("`hosts` table");
+    expect(skillText).toContain("agent_waiting");
+    expect(skillText).toMatch(/exit(?:s)?(?: with)? code `3`|exit `3`/);
+    expect(skillText).toMatch(/`-`.*no (?:reported )?status/i);
+
+    const sectionBody = (md, heading) => {
+      const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = md.match(new RegExp(`(?:^|\\n)## ${escaped}\\n([\\s\\S]*?)(?=\\n## |$)`));
+      return match ? match[1] : "";
+    };
+
+    expect(sectionBody(skillText, "Write the brief")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(skillText, "Land")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(skillText, "Finish")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(laneBrief, "When something stops you")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(laneBrief, "Finish")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(landerBrief, "Your job")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(landerBrief, "Standing rules")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(landerBrief, "Status file")).toContain("lane worktrees --prune --lanes");
+    expect(resumeTemplate).toContain("lane worktrees --prune --lanes");
+
+    for (const mdFile of [skillDocPath, join(templatesDir, "lane-brief.md"), join(templatesDir, "lander-brief.md"), join(templatesDir, "resume-after-outage.md")]) {
+      const md = readFileSync(mdFile, "utf8");
+      for (const [, target] of md.matchAll(/\]\(([^)]+)\)/g)) {
+        if (target.startsWith("#") || /^[a-z]+:/i.test(target)) continue;
+        const resolved = resolve(dirname(mdFile), target.split("#")[0]);
+        expect(existsSync(resolved), `${relative(repoRoot, mdFile)} link missing: ${target}`).toBe(true);
+      }
+    }
+
+    const shScripts = walkFiles(scriptsDir).filter((f) => f.endsWith(".sh"));
+    expect(shScripts.length).toBeGreaterThanOrEqual(2);
+    for (const script of shScripts) {
+      const syntax = spawnSync("bash", ["-n", script], { encoding: "utf8" });
+      expect(syntax.stderr, `bash -n failed for ${relative(repoRoot, script)}`).toBe("");
+      expect(syntax.status).toBe(0);
+    }
+  });
+});

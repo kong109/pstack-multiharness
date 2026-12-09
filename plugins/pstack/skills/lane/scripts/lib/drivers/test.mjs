@@ -171,12 +171,15 @@ async function runLocalPut(localPath, hostPath) {
  *   unreachableHosts?: Iterable<string | null>,
  *   onKeys?: (session: string, keys: string[]) => void,
  *   ignoreSigint?: boolean,
+ *   statusMany?: boolean,
  * }} [options]
  * @returns {LaneDriver & {
  *   calls: {
  *     open: Array<{ host: string | null, opts: OpenOpts, session: string }>,
  *     send: Array<{ session: string, text: string, opts: { submit: boolean, paste: boolean } }>,
  *     keys: Array<{ session: string, keys: string[] }>,
+ *     status: Array<{ session: string }>,
+ *     statusMany: Array<{ sessions: string[] }>,
  *     focus: Array<{ session: string }>,
  *     rename: Array<{ session: string, name: string }>,
  *     close: Array<{ session: string }>,
@@ -258,6 +261,10 @@ export function createTestDriver(options = {}) {
     send: [],
     /** @type {Array<{ session: string, keys: string[] }>} */
     keys: [],
+    /** @type {Array<{ session: string }>} */
+    status: [],
+    /** @type {Array<{ sessions: string[] }>} */
+    statusMany: [],
     /** @type {Array<{ session: string }>} */
     focus: [],
     /** @type {Array<{ session: string, name: string }>} */
@@ -376,6 +383,37 @@ export function createTestDriver(options = {}) {
       pane.observation = null;
       notifyWatchers(pane, null, true);
     }
+  }
+
+  function advancePaneStatus(pane) {
+    if (pane.closed) return null;
+
+    const queue = statusQueues.get(pane.ref);
+    if (queue && queue.length > 0) {
+      const nextEntry = queue.shift();
+      if (nextEntry === null || nextEntry === undefined) {
+        pane.atShell = true;
+        pane.observation = null;
+        notifyWatchers(pane, null, true);
+        return null;
+      }
+      const next = applyObservation(pane, nextEntry);
+      notifyWatchers(pane, next, false);
+      return { ...next };
+    }
+
+    if (pane.atShell) return null;
+
+    if (pane.observation) {
+      return { ...pane.observation, now: now().toISOString() };
+    }
+
+    return {
+      state: "unknown",
+      changedAt: null,
+      activeAt: null,
+      now: now().toISOString(),
+    };
   }
 
   /**
@@ -601,37 +639,11 @@ export function createTestDriver(options = {}) {
     },
 
     async status(sessionRef) {
+      calls.status.push({ session: sessionRef });
       const pane = panes.get(sessionRef);
       if (!pane) return null;
       assertReachable(pane.host);
-      if (pane.closed) return null;
-
-      const queue = statusQueues.get(sessionRef);
-      if (queue && queue.length > 0) {
-        const nextEntry = queue.shift();
-        if (nextEntry === null || nextEntry === undefined) {
-          pane.atShell = true;
-          pane.observation = null;
-          notifyWatchers(pane, null, true);
-          return null;
-        }
-        const next = applyObservation(pane, nextEntry);
-        notifyWatchers(pane, next, false);
-        return { ...next };
-      }
-
-      if (pane.atShell) return null;
-
-      if (pane.observation) {
-        return { ...pane.observation, now: now().toISOString() };
-      }
-
-      return {
-        state: "unknown",
-        changedAt: null,
-        activeAt: null,
-        now: now().toISOString(),
-      };
+      return advancePaneStatus(pane);
     },
 
     async watch(sessionRef, onChange, signal) {
@@ -788,6 +800,25 @@ export function createTestDriver(options = {}) {
       return null;
     },
   };
+
+  if (options.statusMany !== false) {
+    driver.statusMany = async function statusMany(sessions) {
+      if (sessions.length === 0) return new Map();
+      const unique = [...new Set(sessions)];
+      calls.statusMany.push({ sessions: [...sessions] });
+      const targets = unique.map((sessionRef) => {
+        const pane = panes.get(sessionRef) ?? null;
+        if (pane) assertReachable(pane.host);
+        return { sessionRef, pane };
+      });
+      /** @type {Map<string, AgentObservation | null>} */
+      const out = new Map();
+      for (const { sessionRef, pane } of targets) {
+        out.set(sessionRef, pane ? advancePaneStatus(pane) : null);
+      }
+      return out;
+    };
+  }
 
   return driver;
 }

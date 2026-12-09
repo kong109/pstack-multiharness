@@ -91,6 +91,11 @@
         "enabledDefault": true
       },
       {
+        "id": "coordinator",
+        "path": "skills/coordinator/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "correct",
         "path": "skills/correct/SKILL.md",
         "enabledDefault": true
@@ -343,6 +348,11 @@
       {
         "id": "reframe",
         "path": "skills/reframe/SKILL.md",
+        "enabledDefault": true
+      },
+      {
+        "id": "remote-lanes",
+        "path": "skills/remote-lanes/SKILL.md",
         "enabledDefault": true
       },
       {

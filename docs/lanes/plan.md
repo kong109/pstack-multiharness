@@ -280,6 +280,8 @@ interface LaneDriver {
   capture(session: string, opts: { lines?: number }): Promise<string>;
   /** null when no agent runs in the pane: the pane is gone, or its program exited and the pane's shell has the foreground. Throws when the host cannot be reached, never null. The driver's doc says how closely it knows each time. */
   status(session: string): Promise<AgentObservation | null>;
+  /** Optional. A driver without `statusMany` is complete. Callers use `statusMany` when present and otherwise call `status` once for each session. The result is a `Map`, not a record. Its keys are the given sessions, each once, in any order. An empty list returns an empty `Map` and makes no request. Each value has the same meaning as `status(session)` for that session, `null` included. `statusMany` queries only the given sessions and must not list or walk every session on the server. If the one request fails, `statusMany` rejects as `status` would. It does not fall back to single calls, because the caller decides. */
+  statusMany?(sessions: string[]): Promise<Map<string, AgentObservation | null>>;
   /** Calls onChange with each new observation, and with null once the agent is gone. A driver with an event stream subscribes; one without polls. */
   watch(session: string, onChange: (seen: AgentObservation | null) => void, signal: AbortSignal): Promise<void>;
   /** Whether the session exists. It says nothing about the agent in it, or about why it is gone: `epoch` tells a restart. */

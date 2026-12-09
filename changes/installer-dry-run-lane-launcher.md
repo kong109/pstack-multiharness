@@ -1,0 +1,1 @@
+`open-pstack --dry-run` now lists the `lane` launcher write and its target path in the planned steps without writing any files. During an install, `open-pstack` writes the launcher once after all selected harnesses finish and skips it when every selected harness fails.

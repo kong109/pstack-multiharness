@@ -163,7 +163,7 @@ async function assertStatusManyMatches(driver, sessions, expectedByRef, unreques
  *   timeoutMs?: number,
  *   caseTimeoutMs?: number,
  *   readFocus?: (driver: LaneDriver, host: string | null) => string | null | Promise<string | null>,
- *   readParentSession?: (driver: LaneDriver, host: string | null, ref: string) => string | null | Promise<string | null>,
+ *   readParentSession?: (driver: LaneDriver, host: string | null, ref: string) => string | null | { name: string | null, id?: string | null } | Promise<string | null | { name: string | null, id?: string | null }>,
  *   hostOs?: "macos" | "linux" | "windows",
  *   unreachableHost?: string,
  *   unreachableSession?: string | ((driver: LaneDriver) => string | Promise<string>),
@@ -312,6 +312,16 @@ export async function conformance(makeDriver, options = {}) {
 
   function readFocus(driver) {
     return options.readFocus ? options.readFocus(driver, host) : driver.readFocus?.(host);
+  }
+
+  /**
+   * @param {string | null | { name: string | null, id?: string | null } | undefined} value
+   * @returns {{ name: string | null, id: string | null }}
+   */
+  function normalizeParentSession(value) {
+    if (value == null) return { name: null, id: null };
+    if (typeof value === "string") return { name: value, id: null };
+    return { name: value.name ?? null, id: value.id ?? null };
   }
 
   async function checkFoundSession(driver, name, opened) {
@@ -684,6 +694,18 @@ export async function conformance(makeDriver, options = {}) {
 
     if (typeof options.readParentSession === "function") {
       await runCase("open honors parentSession in window mode and rejects it in session mode", async (driver, track) => {
+        const baselineRef = track(
+          await driver.open(host, {
+            name: uniqueName("parent-baseline"),
+            cwd: workCwd,
+            mode: "window",
+            focus: false,
+            windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
+          }),
+        );
+        assert.equal(await driver.alive(baselineRef), true);
+        const baselineDefault = normalizeParentSession(await options.readParentSession(driver, host, baselineRef));
+
         const parentName = uniqueName("parent");
         const ref1 = track(
           await driver.open(host, {
@@ -696,8 +718,9 @@ export async function conformance(makeDriver, options = {}) {
           }),
         );
         assert.equal(await driver.alive(ref1), true);
+        const first = normalizeParentSession(await options.readParentSession(driver, host, ref1));
         assert.equal(
-          await options.readParentSession(driver, host, ref1),
+          first.name,
           parentName,
           "open in window mode must place the window in the requested parentSession",
         );
@@ -713,22 +736,38 @@ export async function conformance(makeDriver, options = {}) {
           }),
         );
         assert.equal(await driver.alive(ref2), true);
+        const second = normalizeParentSession(await options.readParentSession(driver, host, ref2));
         assert.equal(
-          await options.readParentSession(driver, host, ref2),
+          second.name,
           parentName,
           "open in window mode must reuse an existing parentSession",
         );
+        if (first.id !== null || second.id !== null) {
+          assert.equal(
+            second.id,
+            first.id,
+            "open in window mode must reuse the existing parentSession instance",
+          );
+        }
 
         await driver.close(ref1);
         assert.equal(await driver.alive(ref1), false);
         assert.equal(await driver.alive(ref2), true, "closing one window must leave sibling windows in the parentSession alive");
+        const afterClose = normalizeParentSession(await options.readParentSession(driver, host, ref2));
         assert.equal(
-          await options.readParentSession(driver, host, ref2),
+          afterClose.name,
           parentName,
           "sibling window must remain in the parentSession after another window closes",
         );
+        if (first.id !== null) {
+          assert.equal(
+            afterClose.id,
+            first.id,
+            "sibling window must remain in the same parentSession instance after another window closes",
+          );
+        }
 
-        const literalParent = `${uniqueName("parent")} '$HOME' ; echo`;
+        const literalParent = `${uniqueName("parent")} $(echo x) ; echo`;
         const literalRef = track(
           await driver.open(host, {
             name: uniqueName("parent-literal"),
@@ -740,8 +779,9 @@ export async function conformance(makeDriver, options = {}) {
           }),
         );
         assert.equal(await driver.alive(literalRef), true);
+        const literalActual = normalizeParentSession(await options.readParentSession(driver, host, literalRef));
         assert.equal(
-          await options.readParentSession(driver, host, literalRef),
+          literalActual.name,
           literalParent,
           "open must pass parentSession literally without shell interpolation",
         );
@@ -756,10 +796,28 @@ export async function conformance(makeDriver, options = {}) {
           }),
         );
         assert.equal(await driver.alive(defaultOmittedRef), true);
-        assert.notEqual(
-          await options.readParentSession(driver, host, defaultOmittedRef),
-          parentName,
+        const omittedActual = normalizeParentSession(await options.readParentSession(driver, host, defaultOmittedRef));
+        assert.equal(
+          omittedActual.name,
+          baselineDefault.name,
           "omitting parentSession must keep default session behavior",
+        );
+        if (baselineDefault.id !== null) {
+          assert.equal(
+            omittedActual.id,
+            baselineDefault.id,
+            "omitting parentSession must keep default session instance",
+          );
+        }
+        assert.notEqual(
+          omittedActual.name,
+          parentName,
+          "omitting parentSession must not reuse a prior named parentSession",
+        );
+        assert.notEqual(
+          omittedActual.name,
+          literalParent,
+          "omitting parentSession must not reuse a prior literal parentSession",
         );
 
         const defaultNullRef = track(
@@ -773,22 +831,41 @@ export async function conformance(makeDriver, options = {}) {
           }),
         );
         assert.equal(await driver.alive(defaultNullRef), true);
-        assert.notEqual(
-          await options.readParentSession(driver, host, defaultNullRef),
-          parentName,
+        const nullActual = normalizeParentSession(await options.readParentSession(driver, host, defaultNullRef));
+        assert.equal(
+          nullActual.name,
+          baselineDefault.name,
           "parentSession: null must keep default session behavior",
         );
+        if (baselineDefault.id !== null) {
+          assert.equal(
+            nullActual.id,
+            baselineDefault.id,
+            "parentSession: null must keep default session instance",
+          );
+        }
+        assert.notEqual(
+          nullActual.name,
+          parentName,
+          "parentSession: null must not reuse a prior named parentSession",
+        );
+        assert.notEqual(
+          nullActual.name,
+          literalParent,
+          "parentSession: null must not reuse a prior literal parentSession",
+        );
 
-        await assert.rejects(() =>
-          driver.open(host, {
-            name: uniqueName("parent-session-reject"),
+        await assert.rejects(async () => {
+          const leaked = await driver.open(host, {
+            name: uniqueName("parent-session-mode"),
             cwd: workCwd,
             mode: "session",
             parentSession: parentName,
             focus: false,
             windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
-          }),
-        );
+          });
+          track(leaked);
+        });
 
         const sessionNullRef = track(
           await driver.open(host, {

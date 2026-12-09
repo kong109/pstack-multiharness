@@ -222,6 +222,7 @@ export function createTestDriver(options = {}) {
 
   let sessionSeq = 0;
   let paneSeq = 0;
+  let parentSessionSeq = 0;
 
   /**
    * @typedef {{
@@ -251,9 +252,17 @@ export function createTestDriver(options = {}) {
    * }} PaneRecord
    */
 
+  /**
+   * @typedef {{
+   *   id: string,
+   *   ownerSessionId: string | null,
+   *   children: Set<string>,
+   * }} ParentSessionRecord
+   */
+
   /** @type {Map<string, SessionRecord>} */
   const sessions = new Map();
-  /** @type {Map<string, Set<string>>} */
+  /** @type {Map<string | null, Map<string, ParentSessionRecord>>} */
   const parentSessions = new Map();
   /** @type {Map<string | null, string>} */
   const focusedSessions = new Map();
@@ -287,11 +296,50 @@ export function createTestDriver(options = {}) {
 
   /**
    * @param {string | null} host
-   * @param {string} name
-   * @returns {string}
+   * @param {boolean} [create]
+   * @returns {Map<string, ParentSessionRecord> | undefined}
    */
-  function parentSessionKey(host, name) {
-    return `${host ?? "local"}\0${name}`;
+  function getHostParentSessions(host, create = false) {
+    let byName = parentSessions.get(host);
+    if (!byName && create) {
+      byName = new Map();
+      parentSessions.set(host, byName);
+    }
+    return byName;
+  }
+
+  /**
+   * @param {SessionRecord} sess
+   */
+  function closeSessionRecord(sess) {
+    if (sess.closed) return;
+    sess.closed = true;
+
+    for (const pRef of sess.paneRefs) {
+      const p = panes.get(pRef);
+      if (p && !p.closed) {
+        p.closed = true;
+        p.observation = null;
+        notifyWatchers(p, null, true);
+      }
+    }
+
+    if (sess.opts.mode === "window" && sess.parentSession !== null) {
+      parentSessions.get(sess.host)?.get(sess.parentSession)?.children.delete(sess.id);
+    } else if (sess.opts.mode === "session") {
+      const byName = parentSessions.get(sess.host);
+      const entry = byName?.get(sess.name);
+      if (entry && entry.ownerSessionId === sess.id) {
+        byName.delete(sess.name);
+        if (byName.size === 0) parentSessions.delete(sess.host);
+        for (const childId of [...entry.children]) {
+          const child = sessions.get(childId);
+          if (child && !child.closed) {
+            closeSessionRecord(child);
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -396,10 +444,7 @@ export function createTestDriver(options = {}) {
           return p && !p.closed;
         });
         if (!anyAlive) {
-          sess.closed = true;
-          if (sess.parentSession !== null) {
-            parentSessions.get(parentSessionKey(sess.host, sess.parentSession))?.delete(sess.id);
-          }
+          closeSessionRecord(sess);
         }
       }
     } else {
@@ -504,7 +549,7 @@ export function createTestDriver(options = {}) {
       return sess && !sess.closed ? sess.parentSession : null;
     },
     hasParentSession(host, name) {
-      return parentSessions.has(parentSessionKey(host, name));
+      return parentSessions.get(host)?.has(name) ?? false;
     },
     setDefaultSession(name) {
       defaultSession = name ?? null;
@@ -638,14 +683,30 @@ export function createTestDriver(options = {}) {
         closed: false,
       });
 
-      if (resolvedParent !== null) {
-        const key = parentSessionKey(host, resolvedParent);
-        let members = parentSessions.get(key);
-        if (!members) {
-          members = new Set();
-          parentSessions.set(key, members);
+      if (opts.mode === "session") {
+        const byName = getHostParentSessions(host, true);
+        const existing = byName.get(opts.name);
+        if (existing) {
+          existing.ownerSessionId = sessionId;
+        } else {
+          byName.set(opts.name, {
+            id: sessionId,
+            ownerSessionId: sessionId,
+            children: new Set(),
+          });
         }
-        members.add(sessionId);
+      } else if (resolvedParent !== null) {
+        const byName = getHostParentSessions(host, true);
+        let entry = byName.get(resolvedParent);
+        if (!entry) {
+          entry = {
+            id: `test-parent-${++parentSessionSeq}`,
+            ownerSessionId: null,
+            children: new Set(),
+          };
+          byName.set(resolvedParent, entry);
+        }
+        entry.children.add(sessionId);
       }
 
       if (opts.focus) focusedSessions.set(host, sessionId);
@@ -786,18 +847,7 @@ export function createTestDriver(options = {}) {
       assertReachable(pane.host);
 
       if (sess) {
-        sess.closed = true;
-        if (sess.parentSession !== null) {
-          parentSessions.get(parentSessionKey(sess.host, sess.parentSession))?.delete(sess.id);
-        }
-        for (const pRef of sess.paneRefs) {
-          const p = panes.get(pRef);
-          if (p && !p.closed) {
-            p.closed = true;
-            p.observation = null;
-            notifyWatchers(p, null, true);
-          }
-        }
+        closeSessionRecord(sess);
       } else {
         pane.closed = true;
         pane.observation = null;

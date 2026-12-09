@@ -741,15 +741,20 @@ test("conformance rejects a driver that ignores parentSession in window mode", a
   })).rejects.toThrow(/open honors parentSession/);
 });
 
-test("conformance rejects a driver that allows non-empty parentSession in session mode", async () => {
+test("conformance rejects a driver that allows non-empty parentSession in session mode and closes the leaked ref", async () => {
+  let leakedDriver = null;
+  let leakedRef = null;
   await expect(conformance(() => {
     const driver = createTestDriver();
     return {
       ...driver,
-      open(host, opts) {
+      async open(host, opts) {
         if (opts.mode === "session" && opts.parentSession) {
           const { parentSession: _ignored, ...rest } = opts;
-          return driver.open(host, rest);
+          const ref = await driver.open(host, rest);
+          leakedDriver = driver;
+          leakedRef = ref;
+          return ref;
         }
         return driver.open(host, opts);
       },
@@ -757,6 +762,8 @@ test("conformance rejects a driver that allows non-empty parentSession in sessio
   }, {
     readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
   })).rejects.toThrow(/open honors parentSession/);
+  expect(leakedRef).not.toBeNull();
+  expect(await leakedDriver.alive(leakedRef)).toBe(false);
 });
 
 test("conformance rejects a driver that interpolates shell metacharacters in parentSession", async () => {
@@ -766,7 +773,7 @@ test("conformance rejects a driver that interpolates shell metacharacters in par
       ...driver,
       open(host, opts) {
         if (opts.mode === "window" && typeof opts.parentSession === "string") {
-          const mangled = opts.parentSession.replaceAll("$HOME", "/expanded");
+          const mangled = opts.parentSession.replaceAll("$(echo x)", "x");
           return driver.open(host, { ...opts, parentSession: mangled });
         }
         return driver.open(host, opts);
@@ -775,6 +782,73 @@ test("conformance rejects a driver that interpolates shell metacharacters in par
   }, {
     readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
   })).rejects.toThrow(/without shell interpolation/);
+});
+
+test("conformance rejects a driver that coerces parentSession: null to the string \"null\"", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      open(host, opts) {
+        if (opts.mode === "window" && opts.parentSession === null) {
+          return driver.open(host, { ...opts, parentSession: "null" });
+        }
+        return driver.open(host, opts);
+      },
+    };
+  }, {
+    readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
+  })).rejects.toThrow(/parentSession: null must keep default session behavior/);
+});
+
+test("conformance rejects a sticky driver that routes omitted or null parentSession to the last named session", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    let lastNamed = null;
+    return {
+      ...driver,
+      open(host, opts) {
+        if (opts.mode === "window") {
+          if (typeof opts.parentSession === "string" && opts.parentSession.length > 0) {
+            lastNamed = opts.parentSession;
+          } else if (lastNamed !== null) {
+            return driver.open(host, { ...opts, parentSession: lastNamed });
+          }
+        }
+        return driver.open(host, opts);
+      },
+    };
+  }, {
+    readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
+  })).rejects.toThrow(/omitting parentSession must keep default session behavior/);
+});
+
+test("conformance verifies parentSession instance id reuse when readParentSession returns { name, id }", async () => {
+  const idsByName = new Map();
+  let nextId = 0;
+  const passing = await conformance(() => createTestDriver(), {
+    readParentSession: (driver, _host, ref) => {
+      const name = driver.readParentSession(ref);
+      if (name === null) return { name: null, id: null };
+      let id = idsByName.get(name);
+      if (!id) {
+        id = `$${++nextId}`;
+        idsByName.set(name, id);
+      }
+      return { name, id };
+    },
+  });
+  expect(passing.failed).toBe(0);
+  expect(passing.passed).toBe(23);
+
+  let duplicateSeq = 0;
+  await expect(conformance(() => createTestDriver(), {
+    readParentSession: (driver, _host, ref) => {
+      const name = driver.readParentSession(ref);
+      if (name === null) return { name: null, id: null };
+      return { name, id: `$${++duplicateSeq}` };
+    },
+  })).rejects.toThrow(/reuse the existing parentSession instance/);
 });
 
 test("createTestDriver resolves parentSession defaults, reuse, lifecycle, and validation", async () => {
@@ -846,4 +920,53 @@ test("createTestDriver resolves parentSession defaults, reuse, lifecycle, and va
     expect(typeErr).toBeInstanceOf(LaneError);
     expect(typeErr.kind).toBe("error");
   }
+});
+
+test("createTestDriver isolates parentSessions between null host and literal \"local\" host", async () => {
+  const driver = createTestDriver();
+  const baseWin = {
+    cwd: process.cwd(),
+    mode: "window",
+    focus: false,
+    windows: [{ panes: [{ run: "agent", agent: true }] }],
+  };
+
+  await driver.open(null, { ...baseWin, name: "null-host-win", parentSession: "shared" });
+  expect(driver.hasParentSession(null, "shared")).toBe(true);
+  expect(driver.hasParentSession("local", "shared")).toBe(false);
+
+  await driver.open("local", { ...baseWin, name: "local-host-win", parentSession: "remote-named-local" });
+  expect(driver.hasParentSession("local", "remote-named-local")).toBe(true);
+  expect(driver.hasParentSession(null, "remote-named-local")).toBe(false);
+});
+
+test("createTestDriver registers mode: session as parentSession and cascades close to child windows", async () => {
+  const driver = createTestDriver();
+  const base = {
+    cwd: process.cwd(),
+    focus: false,
+    windows: [{ panes: [{ run: "agent", agent: true }] }],
+  };
+
+  const ownerRef = await driver.open(null, { ...base, name: "existing", mode: "session" });
+  expect(driver.hasParentSession(null, "existing")).toBe(true);
+
+  const child1 = await driver.open(null, { ...base, name: "child-1", mode: "window", parentSession: "existing" });
+  const child2 = await driver.open(null, { ...base, name: "child-2", mode: "window", parentSession: "existing" });
+  expect(driver.readParentSession(child1)).toBe("existing");
+  expect(driver.readParentSession(child2)).toBe("existing");
+
+  await driver.close(child1);
+  expect(await driver.alive(child1)).toBe(false);
+  expect(driver.readParentSession(child1)).toBeNull();
+  expect(await driver.alive(child2)).toBe(true);
+  expect(driver.readParentSession(child2)).toBe("existing");
+  expect(await driver.alive(ownerRef)).toBe(true);
+  expect(driver.hasParentSession(null, "existing")).toBe(true);
+
+  await driver.close(ownerRef);
+  expect(await driver.alive(ownerRef)).toBe(false);
+  expect(await driver.alive(child2)).toBe(false);
+  expect(driver.readParentSession(child2)).toBeNull();
+  expect(driver.hasParentSession(null, "existing")).toBe(false);
 });

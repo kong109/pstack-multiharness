@@ -116,17 +116,20 @@ function raceWithDeadline(promise, remainingMs) {
  * @param {string} session
  * @param {number} attempts
  * @param {number} intervalMs
- * @param {number} deadlineMs
+ * @param {number | undefined} deadlineMs
  * @returns {Promise<boolean>}
  */
 async function pollForExit(driver, session, attempts, intervalMs, deadlineMs) {
-  const deadline = performance.now() + deadlineMs;
+  const deadline = deadlineMs === undefined ? null : performance.now() + deadlineMs;
   for (let i = 0; i < attempts; i++) {
-    const remainingBeforeSleep = deadline - performance.now();
-    if (remainingBeforeSleep <= 0) break;
-    await sleep(Math.min(intervalMs, remainingBeforeSleep));
-    const remainingBeforeStatus = deadline - performance.now();
-    const budget = Math.max(1, remainingBeforeStatus);
+    if (deadline !== null) {
+      const remainingBeforeSleep = deadline - performance.now();
+      if (remainingBeforeSleep <= 0) break;
+      await sleep(Math.min(intervalMs, remainingBeforeSleep));
+    } else {
+      await sleep(intervalMs);
+    }
+    const budget = deadline === null ? EXIT_POLL_DEADLINE_MS : Math.max(1, deadline - performance.now());
     const res = await raceWithDeadline(driver.status(session), budget);
     if (res.timedOut) return false;
     if (res.value === null) return true;
@@ -137,7 +140,7 @@ async function pollForExit(driver, session, attempts, intervalMs, deadlineMs) {
 /**
  * @param {LaneDriver} driver
  * @param {string} session
- * @param {{ pollAttempts: number, pollIntervalMs: number, pollDeadlineMs: number }} opts
+ * @param {{ pollAttempts: number, pollIntervalMs: number, pollDeadlineMs: number | undefined }} opts
  * @returns {Promise<boolean>}
  */
 async function exitAgent(driver, session, opts) {
@@ -163,11 +166,7 @@ export async function runReapAgents(context, args, opts = {}) {
   const force = Boolean(args.force ?? flags.force);
   const pollAttempts = opts.pollAttempts ?? EXIT_POLL_ATTEMPTS;
   const pollIntervalMs = opts.pollIntervalMs ?? EXIT_POLL_INTERVAL_MS;
-  const pollDeadlineMs =
-    opts.pollDeadlineMs ??
-    (opts.pollAttempts === undefined && opts.pollIntervalMs === undefined
-      ? EXIT_POLL_DEADLINE_MS
-      : pollAttempts * pollIntervalMs);
+  const pollDeadlineMs = opts.pollDeadlineMs;
   const thresholdSecs = hours * 3600;
 
   const { lanes, unreachable } = await allLanes(context, {});

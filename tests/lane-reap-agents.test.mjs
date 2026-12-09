@@ -897,4 +897,40 @@ describe("lane reap-agents", () => {
       { session: stubborn.session, keys: ["C-d"] },
     ]);
   });
+
+  test("default pollForExit lets the 20th slow status call finish without sending C-d", async () => {
+    const fx = await createFixture({ driverOptions: { ignoreSigint: true } });
+    const graceful = await fx.addLane("graceful-20th", {
+      observation: {
+        state: "working",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    let pollsAfterCc = 0;
+    let ccSent = false;
+    const origKeys = fx.driver.keys.bind(fx.driver);
+    fx.driver.keys = async (session, keys) => {
+      if (keys[0] === "C-c") ccSent = true;
+      return origKeys(session, keys);
+    };
+    const origStatus = fx.driver.status.bind(fx.driver);
+    fx.driver.status = async (session) => {
+      if (ccSent) {
+        pollsAfterCc++;
+        if (pollsAfterCc === 20) {
+          await new Promise((r) => setTimeout(r, 25));
+          return null;
+        }
+      }
+      return origStatus(session);
+    };
+
+    const code = await runReapAgents(fx.ctx, { force: true });
+    expect(code).toBe(0);
+    expect(pollsAfterCc).toBe(20);
+    expect(fx.driver.calls.keys.filter((k) => k.session === graceful.session)).toEqual([
+      { session: graceful.session, keys: ["C-c"] },
+    ]);
+  });
 });

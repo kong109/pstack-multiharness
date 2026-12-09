@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { harnesses, native, parseEntry, providers, resolveEntry } from "../../poteto-mode/scripts/resolve-models.mjs";
 import { checkForeignTarget } from "../../poteto-mode/scripts/foreign-launch.mjs";
+import { decodeRef } from "../../lane/scripts/lib/drivers/rex.mjs";
 
 const run = (command, args, opts = {}) => spawnSync(command, args, { encoding: "utf8", ...opts });
 const json = (r) => { try { return JSON.parse(r.stdout); } catch { return null; } };
@@ -102,7 +103,36 @@ function readStates(panes) {
   });
 }
 
-export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 1000 }) {
+function windowBlockIds(win) {
+  if (!win || typeof win !== "object") return [];
+  if (Array.isArray(win.block_ids) && win.block_ids.length > 0) {
+    return win.block_ids.filter((id) => typeof id === "string" && id.length > 0);
+  }
+  if (Array.isArray(win.blocks) && win.blocks.length > 0) {
+    return win.blocks
+      .map((b) => (typeof b === "string" ? b : b?.block_id ?? b?.id))
+      .filter((id) => typeof id === "string" && id.length > 0);
+  }
+  if (Array.isArray(win.layers)) {
+    const ids = win.layers
+      .flatMap((layer) => (Array.isArray(layer?.blocks) ? layer.blocks : []))
+      .map((b) => (typeof b === "string" ? b : b?.block_id ?? b?.id))
+      .filter((id) => typeof id === "string" && id.length > 0);
+    if (ids.length > 0) return ids;
+  }
+  return typeof win.focused_block_id === "string" && win.focused_block_id.length > 0 ? [win.focused_block_id] : [];
+}
+
+function decodeRexRef(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    return decodeRef(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 1000, rex = rexJson, workrex = () => json(run("workrex", ["status", "--all", "--json"])) }) {
   const seen = new Map();
   const emit = (key, value, event) => {
     const text = JSON.stringify(value);
@@ -112,19 +142,31 @@ export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 
   };
   const end = Date.now() + maxMs;
   while (Date.now() < end && !existsSync(stop)) {
-    for (const { session_id: session, label: sessionLabel } of rexJson(["session", "list"]).sessions ?? []) {
+    for (const { session_id: session, label: sessionLabel } of rex(["session", "list"]).sessions ?? []) {
       emit(`session ${session}`, sessionLabel, { kind: "session", session, label: sessionLabel });
-      for (const w of rexJson(["window", "ls", "-s", session]).windows ?? []) {
-        emit(`window ${w.window_id}`, w.label, { kind: "tab", session, window: w.window_id, label: w.label });
+      const windows = rex(["window", "ls", "-s", session]).windows ?? [];
+      let blocksByWindow = null;
+      for (const w of windows) {
+        let paneIds = windowBlockIds(w);
+        if (paneIds.length === 0) {
+          if (!blocksByWindow) {
+            const inspected = rex(["session", "inspect", session]);
+            const list = Array.isArray(inspected?.windows) ? inspected.windows : [];
+            blocksByWindow = new Map(list.map((iw) => [iw?.window_id ?? iw?.id, windowBlockIds(iw)]));
+          }
+          paneIds = blocksByWindow.get(w.window_id) ?? [];
+        }
+        emit(`window ${w.window_id}`, { label: w.label, panes: paneIds }, { kind: "tab", session, window: w.window_id, panes: paneIds, label: w.label });
       }
     }
-    for (const a of json(run("workrex", ["status", "--all", "--json"]))?.agents ?? []) {
+    for (const a of workrex()?.agents ?? []) {
       emit(`agent ${a.pane_id}`, a.status, { kind: "status", pane: a.pane_id, worktree: a.worktree, workdir: a.workdir, status: a.status });
     }
     for (const s of readStates(panes)) {
-      const { name, harness, model, effort, access, worktree, ids, result } = s;
-      emit(`seat ${name}`, { worktree, ids, result }, { kind: "seat", name, harness, model, effort, access, worktree, ids, result });
+      const { name, mux, harness, model, effort, access, worktree, ids, result } = s;
+      emit(`seat ${name}`, { mux, worktree, ids, result }, { kind: "seat", name, mux, harness, model, effort, access, worktree, ids, result });
     }
+    if (existsSync(stop)) break;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, intervalMs);
   }
 }
@@ -132,18 +174,30 @@ export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 
 export const ICONS = { done: "✅", working: "🤖", waiting: "💬" };
 
 // The worktree list is shared by every checkout, so it also catches an Agent-tool worktree under the coordinator's own checkout.
-export function judge(events, seats, { sandboxDir, userSession, worktrees = [], icons = ICONS }) {
+export function judge(events, seats, { sandboxDir, userSession, worktrees = [], icons = ICONS, mux } = {}) {
   const seen = new Map();
   for (const e of events.filter((e) => e.kind === "seat")) seen.set(e.name, { ...seen.get(e.name), ...e });
   const launched = [...seen.values()];
-  const tabs = (window) => events.filter((e) => e.kind === "tab" && e.window === window).map((e) => e.label);
+  const tabs = (ref) => events
+    .filter((e) => e.kind === "tab" && (
+      ref.windowId ? e.window === ref.windowId : Boolean(ref.blockId) && Array.isArray(e.panes) && e.panes.includes(ref.blockId)
+    ))
+    .map((e) => e.label);
   const statuses = (pane) => events.filter((e) => e.kind === "status" && e.pane === pane).map((e) => e.status);
   const unclaimed = new Set(launched.map((s) => s.name));
   const rows = seats.map((seat) => {
     const match = launched.find((s) => unclaimed.has(s.name) && s.harness === seat.harness && s.model === seat.model);
     if (!match) return { entry: seat.entry, ok: false, checks: { launched: false } };
     unclaimed.delete(match.name);
-    const labels = tabs(match.ids?.window);
+    const effectiveMux = match.mux ?? mux;
+    if (effectiveMux && effectiveMux !== "rex") {
+      return { entry: seat.entry, name: match.name, status: "not checked", reason: `multiplexer is ${effectiveMux}, not rex` };
+    }
+    const decoded = decodeRexRef(match.ids?.pane);
+    if (!decoded) {
+      return { entry: seat.entry, name: match.name, status: "not checked", reason: "pane reference could not be decoded as a Rex reference" };
+    }
+    const labels = tabs(decoded);
     const firstDone = labels.findIndex((l) => l.startsWith(icons.done));
     const checks = {
       launched: true,
@@ -152,7 +206,7 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
       tabShown: labels.length > 0,
       tabDone: firstDone >= 0,
       tabStayedDone: firstDone >= 0 && labels.slice(firstDone).every((l) => l.startsWith(icons.done)),
-      statusDone: statuses(match.ids?.pane).includes("done"),
+      statusDone: Boolean(decoded.blockId) && statuses(decoded.blockId).includes("done"),
       result: Boolean(match.result),
     };
     return { entry: seat.entry, name: match.name, ok: Object.values(checks).every(Boolean), checks, labels };
@@ -167,7 +221,7 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
     noPlainWorktrees: plainWorktrees.length === 0,
     noStraySeats: unclaimed.size === 0,
   };
-  return { ok: rows.every((r) => r.ok) && Object.values(run).every(Boolean), seats: rows, run, strays: [...unclaimed], plainWorktrees };
+  return { ok: rows.every((r) => r.ok === true) && Object.values(run).every(Boolean), seats: rows, run, strays: [...unclaimed], plainWorktrees };
 }
 
 export const readLog = (log) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));

@@ -531,21 +531,30 @@ export function validateWindowsConfig(windows) {
 
 /**
  * @param {string} cmd
- * @returns {{ code: string, comment: string, firstOperator: number }}
+ * @returns {{ code: string, comment: string, firstOperator: number, raw: string }}
  */
 function scanShellCommand(cmd) {
   let quote = "";
   const outerQuotes = [];
   let firstOperator = -1;
-  let lastEscape = -1;
+  let afterSpace = false;
+  let afterDollar = false;
+  let prefix = "";
+  let segmentStart = 0;
   for (let i = 0; i < cmd.length; i++) {
     const ch = cmd[i];
     if (quote !== "'" && ch === "\\") {
-      lastEscape = ++i;
-    } else if (quote !== "'" && ch === "$" && cmd[i + 1] === "(") {
+      const next = cmd[i + 1];
+      if (next === "\n" || (next === "\r" && cmd[i + 2] === "\n")) {
+        prefix += cmd.slice(segmentStart, i);
+        i += next === "\n" ? 1 : 2;
+        segmentStart = i + 1;
+        continue;
+      }
+      i++;
+    } else if (afterDollar && ch === "(") {
       outerQuotes.push(quote);
       quote = "";
-      i++;
     } else if (quote) {
       if (ch === quote) quote = "";
     } else if (ch === "'" || ch === '"') {
@@ -554,20 +563,28 @@ function scanShellCommand(cmd) {
       outerQuotes.push("");
     } else if (outerQuotes.length && ch === ")") {
       quote = outerQuotes.pop() ?? "";
-    } else if (ch === "#" && i > 0 && i - 1 !== lastEscape && /\s/.test(cmd[i - 1])) {
+    } else if (ch === "#" && afterSpace) {
       const newline = cmd.indexOf("\n", i);
       if (newline === -1) {
         if (!outerQuotes.length) {
-          return { code: cmd.slice(0, i).trimEnd(), comment: cmd.slice(i), firstOperator };
+          return {
+            code: (prefix + cmd.slice(segmentStart, i)).trimEnd(),
+            comment: cmd.slice(i),
+            firstOperator,
+            raw: prefix + cmd.slice(segmentStart),
+          };
         }
         break;
       }
       i = newline - 1;
     } else if (!outerQuotes.length && firstOperator === -1 && ";|&\n".includes(ch)) {
-      firstOperator = i;
+      firstOperator = prefix.length + i - segmentStart;
     }
+    afterSpace = !quote && /\s/.test(ch);
+    afterDollar = quote !== "'" && ch === "$";
   }
-  return { code: cmd, comment: "", firstOperator };
+  const raw = prefix + cmd.slice(segmentStart);
+  return { code: raw, comment: "", firstOperator, raw };
 }
 
 /**
@@ -714,13 +731,15 @@ function scanLiteralCommandSpan(code) {
  * @param {ReturnType<typeof parseAgentCommand>} configured
  * @param {NonNullable<ReturnType<typeof scanLiteralCommandSpan>>} span
  * @param {ReturnType<typeof parseAgentCommand>} literal
+ * @param {AgentLaunch} resolved
+ * @param {string[]} sessionArgs
  * @param {string} comment
  */
-function renderRawAgentPrefix(baseLaunch, configured, span, literal, comment) {
+function renderRawAgentPrefix(baseLaunch, configured, span, literal, resolved, sessionArgs, comment) {
   const matches = span.programRaw === literal.program && literal.program === configured.program;
-  const envPrefix = matches ? configured.prefixArgv : [];
+  const envPrefix = matches || configured.envIgnores ? configured.prefixArgv : [];
   const env = {
-    ...(matches ? Object.fromEntries(configured.postEnvAssignments) : {}),
+    ...(envPrefix.length ? Object.fromEntries(configured.postEnvAssignments) : {}),
     ...baseLaunch.env,
   };
   const envEntries = Object.entries(env).filter(([key]) => !span.leadingEnvKeys.has(key));
@@ -730,13 +749,16 @@ function renderRawAgentPrefix(baseLaunch, configured, span, literal, comment) {
     ...envEntries.map(([key, value]) => `${key}=${shellQuote(value)}`),
     ...span.leadingEnvRaw,
   ];
-  const args = matches
+  const subcommand = baseLaunch.kind && PROFILES[baseLaunch.kind]?.defaultSubcommand;
+  const firstArg = literal.args[0];
+  const differentSubcommand = subcommand && configured.args[0] === subcommand &&
+    firstArg !== undefined && !firstArg.startsWith("-") && firstArg !== subcommand;
+  const args = matches && !differentSubcommand
     ? filterDuplicateLaunchFlags(
         { ...baseLaunch, argv: [literal.program, ...literal.args] },
         configured.args,
       )
     : [];
-  const subcommand = baseLaunch.kind && PROFILES[baseLaunch.kind]?.defaultSubcommand;
   const repeated = subcommand && args[0] === subcommand && literal.args[0] === subcommand
     ? readNextShellToken(span.tail, 0)
     : null;
@@ -749,9 +771,19 @@ function renderRawAgentPrefix(baseLaunch, configured, span, literal, comment) {
   const assignments = envPrefix.length
     ? [...envEntries, ...literal.inlineEnv].map(([key, value]) => `${key}=${value}`)
     : [];
+  let argv = resolved.argv;
+  if (matches && !differentSubcommand) {
+    const endsWithSession = sessionArgs.length > 0 && sessionArgs.length <= args.length &&
+      sessionArgs.every((token, i) => token === args[args.length - sessionArgs.length + i]);
+    const configuredArgs = endsWithSession ? args.slice(0, -sessionArgs.length) : args;
+    const separator = literalArgs.indexOf("--");
+    const before = separator < 0 ? literalArgs : literalArgs.slice(0, separator);
+    const after = separator < 0 ? [] : literalArgs.slice(separator);
+    argv = [literal.program, ...configuredArgs, ...before, ...sessionArgs, ...after];
+  }
   return {
     rawCommand: comment.length > 0 ? `${rendered} ${comment}` : rendered,
-    argv: matches ? [...envPrefix, ...assignments, literal.program, ...args, ...literalArgs] : null,
+    argv: [...envPrefix, ...assignments, ...argv],
   };
 }
 
@@ -1042,6 +1074,23 @@ export function resolvePaneConfiguration(panes, launch) {
 }
 
 /**
+ * @param {Config["agents"]} agents
+ * @param {string} name
+ * @param {string[]} extra
+ * @param {Parameters<typeof resolveAgent>[2]} agentOpts
+ */
+function resolveWithPaneOptions(agents, name, extra, agentOpts) {
+  const entry = agents && Object.hasOwn(agents, name) ? agents[name] : { command: name };
+  const configured = entry.args ?? [];
+  const separator = configured.indexOf("--");
+  const options = separator < 0 ? configured : configured.slice(0, separator);
+  const merged = { ...entry, args: [...options, ...extra] };
+  const launch = resolveAgent({ [name]: merged }, name, agentOpts);
+  if (separator >= 0) launch.argv.push(...configured.slice(separator));
+  return launch;
+}
+
+/**
  * Classify a pane command into a plain shell, a resolved agent launch, or a raw non-agent command.
  *
  * @param {string | null | undefined} rawCommand
@@ -1059,7 +1108,7 @@ export function classifyPaneCommand(rawCommand, launch, agents = {}, agentOpts =
     return { kind: "shell" };
   }
 
-  const { code, comment, firstOperator } = scanShellCommand(trimmed);
+  const { code, comment, firstOperator, raw } = scanShellCommand(trimmed);
   if (code.length === 0) {
     return { kind: "command", raw: trimmed };
   }
@@ -1089,12 +1138,7 @@ export function classifyPaneCommand(rawCommand, launch, agents = {}, agentOpts =
 
       if (inAgents && (hasAgentOpts || !hasPreResolvedSuffix)) {
         const filteredExtra = filterDuplicateLaunchFlags(launch, extra);
-        const mergedEntry = {
-          ...agents[launch.agent],
-          args: [...(agents[launch.agent].args ?? []), ...filteredExtra],
-        };
-        const mergedAgents = { ...agents, [launch.agent]: mergedEntry };
-        resolved = resolveAgent(mergedAgents, launch.agent, agentOpts);
+        resolved = resolveWithPaneOptions(agents, launch.agent, filteredExtra, agentOpts);
       } else if (!inAgents && hasAgentOpts && !hasPreResolvedSuffix) {
         const filteredExtra = filterDuplicateLaunchFlags(launch, extra);
         if (Array.isArray(launch.argv) && launch.argv.length > 0) {
@@ -1119,24 +1163,7 @@ export function classifyPaneCommand(rawCommand, launch, agents = {}, agentOpts =
       }
       if (launch.prompt === null) resolved = { ...resolved, prompt: null };
     } else {
-      const hasConfigured =
-        agents !== null &&
-        agents !== undefined &&
-        typeof agents === "object" &&
-        Object.hasOwn(agents, placeholder.name);
-      const mergedEntry = hasConfigured
-        ? {
-            ...agents[placeholder.name],
-            args: [...(agents[placeholder.name].args ?? []), ...extra],
-          }
-        : {
-            command: placeholder.name,
-            type: null,
-            args: extra,
-            env: {},
-          };
-      const mergedAgents = { ...(agents ?? {}), [placeholder.name]: mergedEntry };
-      resolved = resolveAgent(mergedAgents, placeholder.name, agentOpts);
+      resolved = resolveWithPaneOptions(agents, placeholder.name, extra, agentOpts);
     }
     if (separator !== -1) {
       const hasSeparator = resolved.argv.includes("--", getArgvArgsStart(resolved.argv));
@@ -1162,31 +1189,41 @@ export function classifyPaneCommand(rawCommand, launch, agents = {}, agentOpts =
   const parsed = parseAgentCommand(code);
   const stem = extractExecutableStem(parsed.program);
   let baseLaunch = matchesLaunch ? launch : null;
-  if (!matchesLaunch && agents && Object.hasOwn(agents, stem)) {
-    baseLaunch = resolveAgent(agents, stem, agentOpts);
+  let configKey;
+  if (!matchesLaunch && agents) {
+    const basename = parsed.program.split(/[\\/]/).pop();
+    configKey = [parsed.program, basename, stem].find((name) => name && Object.hasOwn(agents, name));
+    if (configKey) baseLaunch = resolveAgent(agents, configKey, agentOpts);
   }
   const key = matchesLaunch ? launch.agent || code : code;
-  const inheritedEnv = { ...baseLaunch?.env };
-  for (const [key] of parsed.inlineEnv) delete inheritedEnv[key];
-  const resolved = resolveAgent(
-    { [key]: { command: code, type: matchesLaunch ? launch.kind : null, env: inheritedEnv } },
-    key,
-    agentOpts,
-  );
+  const literalEntry = { command: code, type: matchesLaunch ? launch.kind : null };
+  const resolved = resolveAgent({ [key]: literalEntry }, key, agentOpts);
+  resolved.env = { ...baseLaunch?.env, ...resolved.env };
 
   if (baseLaunch?.argv.length && parsed.envFlags.length === 0) {
     const configured = parseAgentCommand(baseLaunch.argv.map(shellQuote).join(" "));
     if (configured.envIgnores || Object.keys(baseLaunch.env ?? {}).length > 0) {
       const span = scanLiteralCommandSpan(code);
       if (span) {
-        const { rawCommand, argv } = renderRawAgentPrefix(baseLaunch, configured, span, parsed, comment);
-        return { kind: "agent", launch: argv ? { ...resolved, argv } : resolved, rawCommand };
+        let sessionArgs = [];
+        if (agentOpts?.resume || agentOpts?.fork) {
+          // resolveAgent appends its session suffix after supplied arguments, including this boundary.
+          const session = resolveAgent(
+            { [key]: { command: shellQuote(parsed.program), type: resolved.kind, args: ["--"] } },
+            key, agentOpts,
+          );
+          sessionArgs = session.argv.slice(session.argv.indexOf("--") + 1);
+        }
+        const { rawCommand, argv } = renderRawAgentPrefix(
+          baseLaunch, configured, span, parsed, resolved, sessionArgs, comment,
+        );
+        return { kind: "agent", launch: { ...resolved, argv }, rawCommand };
       }
-    } else if (!matchesLaunch && code === stem && configured.program === code) {
-      return { kind: "agent", launch: baseLaunch, rawCommand: trimmed };
+    } else if (!matchesLaunch && code === configKey && configured.program === code) {
+      return { kind: "agent", launch: baseLaunch, rawCommand: raw };
     }
   }
-  return { kind: "agent", launch: resolved, rawCommand: trimmed };
+  return { kind: "agent", launch: resolved, rawCommand: raw };
 }
 
 /**

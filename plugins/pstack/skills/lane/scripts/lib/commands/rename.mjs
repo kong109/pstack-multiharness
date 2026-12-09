@@ -470,6 +470,16 @@ export const command = {
       driver = await context.driverFor(target.lane.mux);
       driverAvailable = await driver.available(null);
       if (driverAvailable) {
+        if (context.local.os === "windows") {
+          for (const { ref } of muxRenames) {
+            if (await driver.alive(ref)) {
+              throw new LaneError(
+                "error",
+                `Cannot move worktree '${oldHandle}' while its session is open on Windows. Run 'lane close ${oldHandle}', then rename again.`,
+              );
+            }
+          }
+        }
         for (const { ref, destName } of muxRenames) {
           const existingSession = await driver.find(null, destName);
           if (existingSession !== null && existingSession !== ref) {

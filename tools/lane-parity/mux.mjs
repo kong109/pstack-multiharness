@@ -3,7 +3,6 @@ import { COMMAND_SCHEMAS } from "./policy.mjs";
 
 export const VALID_MUXES = Object.freeze(["rex", "tuios", "herdr", "tmux"]);
 export const MUX_TOP_COMMANDS = new Set(["add", "open", "worktrees"]);
-export const MUX_REMOTE_SUBCOMMANDS = new Set(["doctor", "gc", "pull"]);
 
 export const MUX_ENV_ALLOWLIST = Object.freeze({
   rex: Object.freeze(["REX_SERVER", "REX_SESSION", "REX_BLOCK"]),
@@ -139,10 +138,6 @@ export function injectMuxFlag(argv, mux) {
   const cmd = argv[0];
   if (MUX_TOP_COMMANDS.has(cmd)) {
     return [cmd, "--mux", mux, ...argv.slice(1)];
-  }
-
-  if (cmd === "remote" && limit >= 2 && MUX_REMOTE_SUBCOMMANDS.has(argv[1])) {
-    return [cmd, argv[1], "--mux", mux, ...argv.slice(2)];
   }
 
   return [...argv];

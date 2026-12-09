@@ -892,20 +892,29 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
     const from = join(base, "from");
     const to = join(base, "to");
     const original = join(to, "original");
+    const origFile = join(to, "orig.txt");
     await mkdir(from, { recursive: true });
     await mkdir(original, { recursive: true });
     await writeFile(join(original, "notes.txt"), "chained-notes");
+    await writeFile(origFile, "chained-file");
 
     await symlink(original, join(to, "D"));
     await symlink(join(to, "D"), join(from, "D"));
+    await symlink(origFile, join(to, "f"));
+    await symlink(join(to, "f"), join(from, "f"));
 
     const io = makeLocalIo(base);
-    await syncFiles(io, { from, to, copy: ["D"], symlink: [] });
+    await syncFiles(io, { from, to, copy: ["D", "f"], symlink: [] });
 
     const destMeta = await lstat(join(to, "D"));
     expect(destMeta.isSymbolicLink()).toBe(false);
     expect(destMeta.isDirectory()).toBe(true);
     expect(await readFile(join(to, "D", "notes.txt"), "utf8")).toBe("chained-notes");
+
+    const fileMeta = await lstat(join(to, "f"));
+    expect(fileMeta.isSymbolicLink()).toBe(false);
+    expect(fileMeta.isFile()).toBe(true);
+    expect(await readFile(join(to, "f"), "utf8")).toBe("chained-file");
   });
 
   test("copies files whose names contain a colon on POSIX in resolveFileOperations, syncFiles, and sendFiles", async () => {
@@ -1075,6 +1084,42 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
     expect(meta.isFile()).toBe(true);
     expect(meta.isSymbolicLink()).toBe(false);
     expect(await readFile(join(realDir, "same.txt"), "utf8")).toBe("original");
+  });
+
+  test("self-sync guard skips case-variant aliases in syncFiles for copied file symlinks, symlinked files, and copied directories", async () => {
+    const base = await makeTempDir();
+    const sharedDir = join(base, "shared");
+    const caseAlias = join(base, "Shared");
+    await mkdir(join(sharedDir, "dir"), { recursive: true });
+    await writeFile(join(sharedDir, "target.txt"), "real-target");
+    await symlink("target.txt", join(sharedDir, "link.txt"));
+    await writeFile(join(sharedDir, "dir", "nested.txt"), "nested-content");
+
+    let isCaseInsensitive = false;
+    try {
+      const [s1, s2] = await Promise.all([
+        stat(sharedDir, { bigint: true }),
+        stat(caseAlias, { bigint: true }),
+      ]);
+      isCaseInsensitive = s1.dev === s2.dev && s1.ino === s2.ino;
+    } catch {
+      isCaseInsensitive = false;
+    }
+    if (!isCaseInsensitive) return;
+
+    const io = makeLocalIo(base);
+    await syncFiles(io, {
+      from: sharedDir,
+      to: caseAlias,
+      copy: ["link.txt", "dir"],
+      symlink: ["target.txt"],
+    });
+
+    expect((await lstat(join(sharedDir, "link.txt"))).isSymbolicLink()).toBe(true);
+    expect(await readlink(join(sharedDir, "link.txt"))).toBe("target.txt");
+    expect((await lstat(join(sharedDir, "target.txt"))).isSymbolicLink()).toBe(false);
+    expect(await readFile(join(sharedDir, "target.txt"), "utf8")).toBe("real-target");
+    expect(await readFile(join(sharedDir, "dir", "nested.txt"), "utf8")).toBe("nested-content");
   });
 
   test("auto-links CLAUDE.local.md only when git-ignored and absent at destination", async () => {

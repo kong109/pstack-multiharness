@@ -2212,6 +2212,17 @@ test("cross-repo reachable remote remove from caller with invalid .lane.yaml suc
       ".lane.yaml": "main_branch: [broken\n",
     });
 
+    await writeRelFile(remote.hostWorktree, "dirty.txt", "uncommitted\n");
+    const dirtyRefused = await runLane(["remove", `${remote.project}:rem-cross-badcaller`], {
+      cwd: repoB,
+      rootDir: tmp,
+      driver: remote.driver,
+    });
+    expect(dirtyRefused.code).toBe(1);
+    expect(dirtyRefused.stderr).toContain("has uncommitted changes:");
+    expect(existsSync(remote.hostWorktree)).toBe(true);
+
+    await rm(join(remote.hostWorktree, "dirty.txt"));
     const res = await runLane(["remove", `${remote.project}:rem-cross-badcaller`], {
       cwd: repoB,
       rootDir: tmp,

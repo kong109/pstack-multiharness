@@ -3,7 +3,12 @@
 import { isMain } from "./plugin.mjs";
 import { ParityLeakError } from "./lane-parity/compare.mjs";
 import { ParityRefusalError } from "./lane-parity/policy.mjs";
-import { ParityTimeoutError, runParity } from "./lane-parity/runner.mjs";
+import {
+  MAX_TOOL_TIMEOUT_MS,
+  ParityTimeoutError,
+  resolveToolTimeoutMs,
+  runParity,
+} from "./lane-parity/runner.mjs";
 
 export { ParityTimeoutError, runParity };
 
@@ -20,8 +25,19 @@ Options:
   --strict                  Exit non-zero if any case reports missing
   --cases <path>            Directory or .mjs file of parity cases
   --filter <pattern>        Run only cases whose name or command contains pattern
+  --tool-timeout-ms <ms>    Per-tool timeout in ms (default: 30000 local, 90000 --host, 120000 --host --mux herdr; max 600000)
   -h, --help                Show this help
 `;
+
+function parseCliTimeoutMs(raw) {
+  if (typeof raw !== "string" || !/^[0-9]+$/.test(raw)) {
+    throw new ParityRefusalError(
+      "invalid-timeout",
+      `option "--tool-timeout-ms" must be a positive integer between 1 and ${MAX_TOOL_TIMEOUT_MS}, got "${raw}"`,
+    );
+  }
+  return resolveToolTimeoutMs({ toolTimeoutMs: Number(raw) });
+}
 
 export function parseCliArgs(argv) {
   const opts = {
@@ -35,6 +51,7 @@ export function parseCliArgs(argv) {
     strict: false,
     casesPath: undefined,
     filter: undefined,
+    toolTimeoutMs: undefined,
     help: false,
   };
 
@@ -48,6 +65,7 @@ export function parseCliArgs(argv) {
     ["--baseline", "baseline"],
     ["--cases", "casesPath"],
     ["--filter", "filter"],
+    ["--tool-timeout-ms", "toolTimeoutMs"],
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -72,17 +90,18 @@ export function parseCliArgs(argv) {
       if (!val) {
         throw new ParityRefusalError("missing-flag-value", `option "${flag}" requires a value`);
       }
-      opts[field] = val;
+      opts[field] = field === "toolTimeoutMs" ? parseCliTimeoutMs(val) : val;
       continue;
     }
 
     const field = valueFlags.get(arg);
     if (field) {
       const val = argv[i + 1];
-      if (!val || val.startsWith("-")) {
+      const isNegativeNumber = field === "toolTimeoutMs" && typeof val === "string" && /^-\d/.test(val);
+      if (!val || (val.startsWith("-") && !isNegativeNumber)) {
         throw new ParityRefusalError("missing-flag-value", `option "${arg}" requires a value`);
       }
-      opts[field] = val;
+      opts[field] = field === "toolTimeoutMs" ? parseCliTimeoutMs(val) : val;
       i += 1;
       continue;
     }

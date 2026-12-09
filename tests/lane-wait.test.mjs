@@ -2526,6 +2526,73 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
     const r3StillAlive = step(r3WatchNull.state, { type: "confirm_result", laneIndex: 0, seq: confirmCmd.seq, ok: true, seen: makeObs("working", ORDER_T0_MS + 30), wallNowMs: ORDER_T0_MS + 30 });
     expect(r3StillAlive.state.lanes[0].phase).toBe("watching");
     expect(r3StillAlive.commands).toEqual([]);
+
+    let sPartial = createInitialState({
+      targetStatus: "done",
+      any: true,
+      timeoutMs: undefined,
+      startWallMs: ORDER_T0_MS + 35_000,
+      lanes: [
+        { name: "staller", session: "sa", launch: { at: new Date(ORDER_T0_MS).toISOString(), prompted: true } },
+        { name: "missing-b", session: "sb" },
+      ],
+    });
+    const tP = step(sPartial, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS + 35_000 });
+    sPartial = tP.state;
+    const pP = tP.commands.find((c) => c.type === "start_poll_round").lanes;
+    for (const fc of tP.commands.filter((c) => c.type === "read_fence")) {
+      sPartial = step(sPartial, { type: "fence_result", laneIndex: fc.laneIndex, watchGen: fc.watchGen, ok: true, fence: null, wallNowMs: ORDER_T0_MS + 35_005 }).state;
+    }
+    sPartial = step(sPartial, { type: "watch", laneIndex: 1, watchGen: 0, seen: makeObs("working", ORDER_T0_MS + 35_010), wallNowMs: ORDER_T0_MS + 35_010 }).state;
+    const rPartial = step(sPartial, {
+      type: "status_batch",
+      items: [
+        {
+          laneIndex: 0,
+          seq: pP[0].seq,
+          ok: true,
+          seen: { state: "idle", changedAt: null, activeAt: null, now: new Date(ORDER_T0_MS + 35_020).toISOString() },
+        },
+      ],
+      fallbackItems: [{ laneIndex: 1, seq: pP[1].seq, sessionGen: 0 }],
+      wallNowMs: ORDER_T0_MS + 35_020,
+    });
+    expect(rPartial.commands.some((c) => c.type === "exit")).toBe(false);
+    const fbCmd = rPartial.commands.find((c) => c.type === "poll_lanes_fallback");
+    expect(fbCmd).toBeDefined();
+    expect(fbCmd.lanes).toHaveLength(1);
+    expect(fbCmd.lanes[0].laneIndex).toBe(1);
+    expect(fbCmd.lanes[0].seq).toBeGreaterThan(sPartial.lanes[1].lastSeq);
+    const rPartialDone = step(rPartial.state, {
+      type: "status_result",
+      laneIndex: 1,
+      seq: fbCmd.lanes[0].seq,
+      ok: true,
+      seen: makeObs("done", ORDER_T0_MS + 35_030),
+      wallNowMs: ORDER_T0_MS + 35_030,
+    });
+    expect(rPartialDone.commands.some((c) => c.type === "exit" && c.code === 0)).toBe(true);
+
+    let sFifo = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 4000,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "tmux-fifo", session: "sf", mux: "tmux" }],
+    });
+    const tFifo0 = step(sFifo, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS });
+    const pFifo0 = tFifo0.commands.find((c) => c.type === "start_poll_round").lanes[0].seq;
+    const rFifoWatchNull = step(tFifo0.state, { type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 10 });
+    expect(rFifoWatchNull.state.lanes[0].lastSeq).toBe(tFifo0.state.lanes[0].watchStartSeq);
+    const rFifoPollClaude = step(rFifoWatchNull.state, {
+      type: "status_result",
+      laneIndex: 0,
+      seq: pFifo0,
+      ok: true,
+      seen: makeObs("working", ORDER_T0_MS + 20),
+      wallNowMs: ORDER_T0_MS + 20,
+    });
+    expect(rFifoPollClaude.state.lanes[0].seenAgent).toBe(true);
   });
 });
 
@@ -5251,6 +5318,129 @@ describe("lane wait", () => {
     expect(await wait3b).toBe(1);
     expect(statusCalls3b).toBe(3);
     expect(run3b.getStderr()).toBe("Timeout waiting for: r2-tmux-stale-repl\n");
+
+    const vClockPart = createVirtualClock(T0_MS + 35_000);
+    const wtPartA = addGitWorktree(repo, "r2-part-a");
+    const wtPartB = addGitWorktree(repo, "r2-part-b");
+    const partIso = new Date(T0_MS + 35_000).toISOString();
+    const partBatchStarted = createDeferred();
+    const releasePartBatch = createDeferred();
+    const partWatchB = createDeferred();
+    /** @type {((obs: unknown) => void) | null} */
+    let partCbB = null;
+    /** @type {string[]} */
+    const partFallbackCalls = [];
+    const partDriver = {
+      id: "rex",
+      async statusMany() {
+        partBatchStarted.resolve();
+        await releasePartBatch.promise;
+        return new Map([["s-part-a", { state: "idle", changedAt: null, activeAt: null, now: partIso }]]);
+      },
+      async status(session) {
+        partFallbackCalls.push(session);
+        return { state: "done", changedAt: partIso, activeAt: partIso, now: partIso };
+      },
+      async watch(session, onChange, signal) {
+        if (session === "s-part-b") {
+          partCbB = onChange;
+          partWatchB.resolve();
+        }
+        await new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    };
+    const partBase = makeContext({ cwd: repo, rootDir: root, driver: partDriver, clock: vClockPart });
+    let partFenceReads = 0;
+    const partFencesDone = createDeferred();
+    const partIo = wrapIo(partBase.ctx.local, {
+      async onRead(hostPath, orig) {
+        const res = await orig();
+        if ((hostPath.includes("r2-part-a") || hostPath.includes("r2-part-b")) && hostPath.endsWith("/sent.json")) {
+          partFenceReads++;
+          if (partFenceReads === 2) partFencesDone.resolve();
+        }
+        return res;
+      },
+    });
+    const runPart = makeContext({ cwd: repo, rootDir: root, driver: partDriver, clock: vClockPart, ioFor: async () => partIo });
+    await writeLane(
+      runPart.ctx.local,
+      makeLane({
+        handle: "r2-part-a",
+        worktree: wtPartA,
+        branch: "r2-part-a",
+        session: "s-part-a",
+        launch: { at: new Date(T0_MS).toISOString(), prompted: true },
+      }),
+    );
+    await writeLane(
+      runPart.ctx.local,
+      makeLane({ handle: "r2-part-b", worktree: wtPartB, branch: "r2-part-b", session: "s-part-b" }),
+    );
+    const waitPart = main(["wait", "--any", "r2-part-a", "r2-part-b"], runPart.ctx);
+    await Promise.all([partBatchStarted.promise, partWatchB.promise, partFencesDone.promise]);
+    await flushMicrotasks(16);
+    partCbB?.({ state: "working", changedAt: partIso, activeAt: partIso, now: partIso });
+    releasePartBatch.resolve();
+    expect(await waitPart).toBe(0);
+    expect(partFallbackCalls).toEqual(["s-part-b"]);
+    expect(runPart.getStderr()).toBe("r2-part-b: done (0s)\n");
+
+    const vClockFifo = createVirtualClock(T0_MS);
+    const wtFifo = addGitWorktree(repo, "r2-tmux-fifo");
+    const tmuxSessionFifo = "tmux:pane:%3:%3:100-200";
+    let displayCallsFifo = 0;
+    const fifoWatch1Started = createDeferred();
+    const fifoPoll0Started = createDeferred();
+    const releaseFifoWatch1 = createDeferred();
+    const releaseFifoPoll0 = createDeferred();
+    const tmuxDriverFifo = createTmuxDriver({
+      now: vClockFifo.nowDate,
+      pollIntervalMs: 60_000,
+      async run(argv) {
+        if (argv[0] === "ps") return { code: 0, stdout: "", stderr: "" };
+        if (argv.includes("display-message")) {
+          displayCallsFifo++;
+          if (displayCallsFifo === 1) {
+            fifoWatch1Started.resolve();
+            await releaseFifoWatch1.promise;
+            return { code: 0, stdout: "100-200\t%3\t0\t999999\tbash\tbash\t1700000000\tshell\n", stderr: "" };
+          }
+          if (displayCallsFifo === 2) {
+            fifoPoll0Started.resolve();
+            await releaseFifoPoll0.promise;
+            return { code: 0, stdout: "100-200\t%3\t0\t999999\tclaude\tbash\t1700000000\tClaude\n", stderr: "" };
+          }
+          return { code: 0, stdout: "100-200\t%3\t0\t999999\tbash\tbash\t1700000000\tshell\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const poll0FifoDone = createDeferred();
+    const origFifoStatus = tmuxDriverFifo.status.bind(tmuxDriverFifo);
+    let fifoStatusCount = 0;
+    tmuxDriverFifo.status = async (session) => {
+      const idx = ++fifoStatusCount;
+      const res = await origFifoStatus(session);
+      if (idx === 1) poll0FifoDone.resolve();
+      return res;
+    };
+    const runFifo = makeContext({ cwd: repo, rootDir: root, driver: tmuxDriverFifo, clock: vClockFifo });
+    await writeLane(
+      runFifo.ctx.local,
+      { ...makeLane({ handle: "r2-tmux-fifo", worktree: wtFifo, branch: "r2-tmux-fifo", session: tmuxSessionFifo }), mux: "tmux" },
+    );
+    const waitFifo = main(["wait", "--timeout", "4", "r2-tmux-fifo"], runFifo.ctx);
+    await Promise.all([fifoWatch1Started.promise, fifoPoll0Started.promise]);
+    await flushMicrotasks(16);
+    releaseFifoWatch1.resolve();
+    await flushMicrotasks(16);
+    releaseFifoPoll0.resolve();
+    await poll0FifoDone.promise;
+    await flushMicrotasks(16);
+    await vClockFifo.advanceBy(2000);
+    expect(await waitFifo).toBe(3);
+    expect(runFifo.getStderr()).toBe("r2-tmux-fifo: agent exited unexpectedly\n");
   });
 
   test("real-clock smoke check exercises production defaultClock with --timeout 0", async () => {

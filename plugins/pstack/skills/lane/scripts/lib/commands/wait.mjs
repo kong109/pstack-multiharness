@@ -78,7 +78,7 @@ import {
  *   | { type: "tick", monoNowMs: number, wallNowMs: number }
  *   | { type: "deadline", monoNowMs: number, wallNowMs: number }
  *   | { type: "status_result", laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null, wallNowMs: number }
- *   | { type: "status_batch", items: Array<{ laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null }>, wallNowMs: number }
+ *   | { type: "status_batch", items: Array<{ laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null }>, fallbackItems?: Array<{ laneIndex: number, seq: number, sessionGen: number }>, wallNowMs: number }
  *   | { type: "status_batch_fallback", items: Array<{ laneIndex: number, seq: number, sessionGen: number }>, wallNowMs: number }
  *   | { type: "confirm_result", laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null, wallNowMs: number }
  *   | { type: "watch", laneIndex: number, watchGen?: number, seq?: number, seen: AgentObservation | null, wallNowMs: number }
@@ -624,6 +624,44 @@ function finalizeStep(nextState, commands) {
 }
 
 /**
+ * @param {WaitState} state
+ * @param {Set<number>} cloned
+ * @param {Array<{ laneIndex: number, seq: number, sessionGen: number }>} items
+ * @param {WaitCommand[]} commands
+ */
+function applyBatchFallback(state, cloned, items, commands) {
+  /** @type {Array<{ laneIndex: number, seq: number }>} */
+  const fallbackLanes = [];
+
+  for (const item of items) {
+    const existing = state.lanes[item.laneIndex];
+    if (!existing) continue;
+    const lane = mutableLane(state, cloned, item.laneIndex);
+    if (lane.pollInFlightSeq === item.seq) {
+      lane.pollInFlightSeq = null;
+    }
+    if (
+      lane.phase === "reached" ||
+      lane.phase === "exited" ||
+      lane.phase === "unattached" ||
+      lane.session === null ||
+      lane.sessionGen !== item.sessionGen
+    ) {
+      continue;
+    }
+    if (lane.pollInFlightSeq === null && lane.confirmInFlightSeq === null) {
+      const freshSeq = state.nextSeq++;
+      lane.pollInFlightSeq = freshSeq;
+      fallbackLanes.push({ laneIndex: item.laneIndex, seq: freshSeq });
+    }
+  }
+
+  if (fallbackLanes.length > 0) {
+    commands.push({ type: "poll_lanes_fallback", lanes: fallbackLanes });
+  }
+}
+
+/**
  * Pure, immutable state transition for `lane wait`.
  *
  * @param {WaitState} state
@@ -755,6 +793,10 @@ export function step(state, event) {
       );
     }
 
+    if (event.fallbackItems && event.fallbackItems.length > 0) {
+      applyBatchFallback(nextState, cloned, event.fallbackItems, commands);
+    }
+
     return finalizeStep(nextState, commands);
   }
 
@@ -764,35 +806,8 @@ export function step(state, event) {
     const cloned = new Set();
     /** @type {WaitCommand[]} */
     const commands = [];
-    /** @type {Array<{ laneIndex: number, seq: number }>} */
-    const fallbackLanes = [];
 
-    for (const item of event.items) {
-      const existing = nextState.lanes[item.laneIndex];
-      if (!existing) continue;
-      const lane = mutableLane(nextState, cloned, item.laneIndex);
-      if (lane.pollInFlightSeq === item.seq) {
-        lane.pollInFlightSeq = null;
-      }
-      if (
-        lane.phase === "reached" ||
-        lane.phase === "exited" ||
-        lane.phase === "unattached" ||
-        lane.session === null ||
-        lane.sessionGen !== item.sessionGen
-      ) {
-        continue;
-      }
-      if (lane.pollInFlightSeq === null && lane.confirmInFlightSeq === null) {
-        const freshSeq = nextState.nextSeq++;
-        lane.pollInFlightSeq = freshSeq;
-        fallbackLanes.push({ laneIndex: item.laneIndex, seq: freshSeq });
-      }
-    }
-
-    if (fallbackLanes.length > 0) {
-      commands.push({ type: "poll_lanes_fallback", lanes: fallbackLanes });
-    }
+    applyBatchFallback(nextState, cloned, event.items, commands);
 
     return finalizeStep(nextState, commands);
   }
@@ -840,7 +855,16 @@ export function step(state, event) {
     /** @type {WaitCommand[]} */
     const commands = [];
 
-    const seq = event.seq !== undefined ? event.seq : nextState.nextSeq++;
+    const seq =
+      event.seq !== undefined
+        ? event.seq
+        : event.seen === null &&
+            !existing.seenAgent &&
+            !existing.watchSeenNonNull &&
+            existing.pollInFlightSeq !== null &&
+            existing.pollInFlightSeq > existing.watchStartSeq
+          ? existing.watchStartSeq
+          : nextState.nextSeq++;
     if (seq < existing.lastSeq) {
       return { state, commands: [] };
     }
@@ -985,9 +1009,6 @@ export function step(state, event) {
     }
 
     if (event.lane === null) {
-      if (event.reason === "unseen_null" && lane.seenAgent) {
-        return finalizeStep(nextState, commands);
-      }
       if (lane.inspectInFlightSeq === null) {
         const inspectSeq = nextState.nextSeq++;
         lane.inspectInFlightSeq = inspectSeq;
@@ -1885,10 +1906,18 @@ export async function runWait(context, args, opts = {}) {
                   enqueue({
                     type: "status_batch",
                     items: presentItems,
+                    ...(missingItems.length > 0
+                      ? {
+                          fallbackItems: missingItems.map((g) => ({
+                            laneIndex: g.laneIndex,
+                            seq: g.seq,
+                            sessionGen: g.sessionGen,
+                          })),
+                        }
+                      : {}),
                     wallNowMs: clock.wallNowMs(),
                   });
-                }
-                if (missingItems.length > 0) {
+                } else if (missingItems.length > 0) {
                   enqueueBatchFallback(missingItems);
                 }
               },

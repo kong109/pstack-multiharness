@@ -1454,9 +1454,13 @@ export function createDriver(deps = {}) {
         const fgNorm = normalizeExeName(fgName);
         const childNorm = normalizeExeName(childName);
 
+        if (fgNorm && SHELL_NAMES.has(fgNorm)) {
+          shellName = fgName;
+          break;
+        }
         if (childNorm && SHELL_NAMES.has(childNorm)) {
           shellName = childName;
-          if (!fgNorm || SHELL_NAMES.has(fgNorm)) {
+          if (!fgNorm) {
             break;
           }
         } else if (fgNorm && !LOGIN_WRAPPERS.has(fgNorm)) {

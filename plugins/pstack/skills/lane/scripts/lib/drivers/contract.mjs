@@ -226,12 +226,16 @@ export async function conformance(makeDriver, options = {}) {
   async function waitForStatus(driver, ref) {
     let observation = null;
     const ready = await waitUntil(async () => {
-      if (
-        typeof options.stayAliveReadyMarker === "string" &&
-        options.stayAliveReadyMarker.length > 0 &&
-        !(await captureText(driver, ref)).includes(options.stayAliveReadyMarker)
-      ) {
-        return false;
+      if (typeof options.stayAliveReadyMarker === "string" && options.stayAliveReadyMarker.length > 0) {
+        let captured;
+        try {
+          captured = await captureText(driver, ref);
+        } catch {
+          return false;
+        }
+        if (!captured.includes(options.stayAliveReadyMarker)) {
+          return false;
+        }
       }
       observation = await driver.status(ref);
       return observation !== null;

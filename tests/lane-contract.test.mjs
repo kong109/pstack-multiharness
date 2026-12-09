@@ -998,10 +998,11 @@ test("conformance stayAliveReadyMarker waits for capture marker before sending",
           const count = (readyAfter.get(ref) ?? 0) + 1;
           readyAfter.set(ref, count);
           if (opts?.lines !== undefined) return raw;
-          return count >= 2 ? `${raw}\n__READY_MARKER__\n` : raw;
+          if (count === 1) throw new Error("transient capture failure");
+          return count >= 3 ? `${raw}\n__READY_MARKER__\n` : raw;
         },
         async send(ref, text, opts) {
-          if ((readyAfter.get(ref) ?? 0) < 2) sendBeforeReady = true;
+          if ((readyAfter.get(ref) ?? 0) < 3) sendBeforeReady = true;
           return driver.send(ref, text, opts);
         },
       };

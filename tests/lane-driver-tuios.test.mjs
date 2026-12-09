@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
@@ -418,7 +419,13 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       expect(execCall?.host).toBe(host);
       expect(execCall?.params.cwd).toBe("/work");
       expect(execCall?.params.timeout_ms).toBe(5000);
-      expect(execCall?.params.line).toBe("env A='1' 'git' 'status'");
+      if (host === null) {
+        expect(execCall?.params.line).toBe("env A='1' 'git' 'status'");
+      } else {
+        expect(execCall?.params.line).toContain("$HOME/.local/bin");
+        expect(execCall?.params.line).toContain("$HOME/.local/share/mise/shims");
+        expect(execCall?.params.line).toContain("export PATH; env A='1' 'git' 'status'");
+      }
 
       execMode = "timed_out";
       let caught = null;
@@ -441,6 +448,193 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       expect(caught).toBeInstanceOf(LaneError);
       expect(caught?.kind).toBe("error");
     });
+
+    if (host !== null) {
+      test("remote exec: fallback PATH only when env.PATH is unset; Windows long exec stages UTF-8 BOM script with scriptblock; put retries only on exact unknown-host diagnostic", async () => {
+        const execCalls = [];
+        const cliCalls = [];
+        let uploadedBytes = null;
+        let expectedStagedName = null;
+        let cpMode = "unknown-host";
+        const { transport } = createFakeTransport({
+          call(h, verb, params) {
+            if (verb === "hello") return { os: h === "remote-win" ? "windows" : "linux" };
+            if (verb === "exec") {
+              execCalls.push({ host: h, params });
+              return { exit: 0, stdout: Buffer.from("ok", "utf8").toString("base64"), stderr: "" };
+            }
+            return {};
+          },
+          cli(args, opts) {
+            cliCalls.push({ args, opts });
+            if (args[0] === "cp" && args[5] === "remote-linux:/tmp/f" && cpMode === "unknown-host" && !opts?.stripXdgConfigHome) {
+              return {
+                code: 2,
+                stdout: "",
+                stderr: 'remote-linux:/tmp/f names the host "remote-linux", and no host has that name.',
+              };
+            }
+            if (args[0] === "cp" && cpMode === "unrelated-error") {
+              return {
+                code: 1,
+                stdout: "",
+                stderr: "open report names the host.txt: permission denied",
+              };
+            }
+            if (args[0] === "cp" && args[5] === "remote-win:") {
+              uploadedBytes = readFileSync(args[4]);
+              expectedStagedName = basename(args[4]);
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  event: "done",
+                  dst: `remote-win:C:\\Users\\u\\Downloads\\tuios\\${expectedStagedName}`,
+                }),
+                stderr: "",
+              };
+            }
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        });
+
+        const driver = createDriver({
+          transport,
+          env: { XDG_CONFIG_HOME: "/tmp/isolated-xdg" },
+          hostOsByHost: { "remote-linux": "linux", "remote-win": "windows" },
+        });
+
+        // 1. Explicit PATH on remote POSIX suppresses fallback PATH prefix
+        await driver.exec("remote-linux", ["node", "-v"], { env: { PATH: "/custom/bin" } });
+        expect(execCalls[0].params.line).toBe("env PATH='/custom/bin' 'node' '-v'");
+
+        // 2. put() retries without XDG_CONFIG_HOME on exact unknown-host diagnostic
+        await driver.put("remote-linux", "/tmp/local.txt", "/tmp/f");
+        expect(cliCalls.length).toBe(2);
+        expect(cliCalls[0].opts?.stripXdgConfigHome).toBeUndefined();
+        expect(cliCalls[1].opts?.stripXdgConfigHome).toBe(true);
+
+        // 2b. Unrelated diagnostic mentioning "names the host" must NOT trigger XDG retry
+        cpMode = "unrelated-error";
+        const callsBefore = cliCalls.length;
+        let unrelatedErr = null;
+        try {
+          await driver.put("remote-linux", "/tmp/local.txt", "/tmp/report names the host.txt");
+        } catch (err) {
+          unrelatedErr = err;
+        }
+        expect(unrelatedErr).toBeInstanceOf(LaneError);
+        expect(cliCalls.length).toBe(callsBefore + 1);
+
+        // 3. Windows long exec stages UTF-8 BOM script via tuios cp and runs via scriptblock::Create
+        cpMode = "ok";
+        const bigScript = `café-${"x".repeat(4000)}`;
+        await driver.exec("remote-win", ["node", "-e", bigScript]);
+        expect(uploadedBytes).not.toBeNull();
+        expect(uploadedBytes[0]).toBe(0xef);
+        expect(uploadedBytes[1]).toBe(0xbb);
+        expect(uploadedBytes[2]).toBe(0xbf);
+        expect(uploadedBytes.toString("utf8")).toContain("café-");
+        expect(expectedStagedName).toMatch(/^lane-exec-[0-9a-f]+\.ps1$/);
+
+        const winExec = execCalls.find((c) => c.host === "remote-win");
+        expect(winExec).toBeTruthy();
+        expect(winExec.params.line.length).toBeLessThan(6000);
+        const b64 = winExec.params.line.split("-EncodedCommand ")[1];
+        const decodedWrapper = Buffer.from(b64, "base64").toString("utf16le");
+        expect(decodedWrapper).toContain(`C:\\Users\\u\\Downloads\\tuios\\${expectedStagedName}`);
+        expect(decodedWrapper).toContain("[System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)");
+        expect(decodedWrapper).toContain("& ([scriptblock]::Create($code))");
+        expect(decodedWrapper).toContain("Remove-Item -LiteralPath $p -Force");
+      });
+
+      test("remote Windows long exec cleans up staged remote script on exec throw or timeout and wraps staging failures in LaneError", async () => {
+        for (const mode of ["throw", "timed_out"]) {
+          const execCalls = [];
+          let stagedName = null;
+          let mainExecSeen = false;
+          const { transport } = createFakeTransport({
+            call(h, verb, params) {
+              if (verb === "hello") return { os: "windows" };
+              if (verb === "exec") {
+                execCalls.push({ host: h, params });
+                if (!mainExecSeen) {
+                  mainExecSeen = true;
+                  if (mode === "throw") throw new Error("socket reset");
+                  return { exit: 124, stdout: "", stderr: "", timed_out: true };
+                }
+                return { exit: 0, stdout: "", stderr: "" };
+              }
+              return {};
+            },
+            cli(args) {
+              if (args[0] === "cp" && args[5] === "remote-win:") {
+                stagedName = basename(args[4]);
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({ event: "done", dst: `remote-win:C:\\Users\\u\\Downloads\\tuios\\${stagedName}` }),
+                  stderr: "",
+                };
+              }
+              return { code: 0, stdout: "", stderr: "" };
+            },
+          });
+
+          const driver = createDriver({ transport, env: {}, hostOsByHost: { "remote-win": "windows" } });
+          let caught = null;
+          try {
+            await driver.exec("remote-win", ["node", "-e", "y".repeat(4000)], { timeoutMs: 250 });
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(LaneError);
+          expect(execCalls.length).toBe(2);
+          const cleanupB64 = execCalls[1].params.line.split("-EncodedCommand ")[1];
+          const cleanupScript = Buffer.from(cleanupB64, "base64").toString("utf16le");
+          expect(cleanupScript).toContain("Remove-Item -LiteralPath");
+          expect(cleanupScript).toContain(stagedName);
+        }
+
+        // Rejected transport.cli() during staging is wrapped in LaneError
+        const { transport: rejectCliTransport } = createFakeTransport({
+          call(_h, verb) {
+            if (verb === "hello") return { os: "windows" };
+            return {};
+          },
+          cli() {
+            return Promise.reject(new Error("cli boom"));
+          },
+        });
+        const driverRejectCli = createDriver({
+          transport: rejectCliTransport,
+          env: {},
+          hostOsByHost: { "remote-win": "windows" },
+        });
+        let cliErr = null;
+        try {
+          await driverRejectCli.exec("remote-win", ["node", "-e", "z".repeat(4000)]);
+        } catch (err) {
+          cliErr = err;
+        }
+        expect(cliErr).toBeInstanceOf(LaneError);
+        expect(cliErr?.message).toContain("cli boom");
+
+        // Local mkdtemp failure (TMPDIR=/dev/null) is wrapped in LaneError
+        const prevTmpdir = process.env.TMPDIR;
+        process.env.TMPDIR = "/dev/null";
+        try {
+          let tmpErr = null;
+          try {
+            await driverRejectCli.exec("remote-win", ["node", "-e", "w".repeat(4000)]);
+          } catch (err) {
+            tmpErr = err;
+          }
+          expect(tmpErr).toBeInstanceOf(LaneError);
+        } finally {
+          if (prevTmpdir === undefined) delete process.env.TMPDIR;
+          else process.env.TMPDIR = prevTmpdir;
+        }
+      });
+    }
 
     test(`${label}: send (paste vs non-paste submit), keys, capture, alive, focus, rename, close`, async () => {
       const winRef = encodeRef({

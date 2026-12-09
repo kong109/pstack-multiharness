@@ -1,7 +1,10 @@
 import { spawn } from "node:child_process";
+import { createCipheriv, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { resolveAgent } from "./agents.mjs";
 import { LaneError } from "./errors.mjs";
 import {
@@ -193,6 +196,86 @@ function canon(p) {
 }
 const out = process.argv.slice(1).map(canon);
 process.stdout.write(JSON.stringify(out));
+`;
+
+// Capture and recheck the same identity on either side of the trust-store update.
+const REMOTE_ROLLBACK_SCRIPT = String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const [projects, repo, target, branch, expected] = process.argv.slice(1);
+const real = fs.realpathSync.native;
+function git(cwd, args) {
+  return execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  }).trimEnd();
+}
+function same(a, b) {
+  return path.relative(a, b) === "";
+}
+function requireChild(root, child) {
+  const rel = path.relative(root, child);
+  if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+    throw new Error("path is outside the configured projects root: " + child);
+  }
+}
+function realLocation(file) {
+  let ancestor = file;
+  while (!fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+    const parent = path.dirname(ancestor);
+    if (ancestor === parent) throw new Error("cannot resolve " + file);
+    ancestor = parent;
+  }
+  return path.join(real(ancestor), path.relative(ancestor, file));
+}
+function inspect() {
+  const root = real(projects);
+  requireChild(root, realLocation(target));
+  const st = fs.lstatSync(target, { throwIfNoEntry: false, bigint: true });
+  if (!st) return { kind: "missing" };
+  if (!st.isDirectory()) throw new Error("target is not a worktree directory");
+  const tree = real(target);
+  requireChild(root, tree);
+  const clone = real(repo);
+  requireChild(root, clone);
+  const common = real(path.resolve(clone, git(clone, ["rev-parse", "--git-common-dir"])));
+  requireChild(root, common);
+  if (!same(common, clone) && !same(real(git(clone, ["rev-parse", "--show-toplevel"])), clone)) {
+    throw new Error("configured clone is not a repository root");
+  }
+  const gitfile = path.join(tree, ".git");
+  const fileStat = fs.lstatSync(gitfile);
+  if (!fileStat.isFile() || fileStat.size > 4096) throw new Error("not a linked git worktree");
+  const match = /^gitdir: (.+)$/.exec(fs.readFileSync(gitfile, "utf8").trimEnd());
+  if (!match) throw new Error("not a linked git worktree");
+  const admin = path.resolve(tree, match[1]);
+  const adminParent = path.join(common, "worktrees");
+  if (!same(realLocation(path.dirname(admin)), adminParent)) throw new Error("different git repository");
+  if (!fs.lstatSync(admin, { throwIfNoEntry: false })) return { kind: "broken" };
+  if (!same(path.dirname(real(admin)), adminParent)) throw new Error("different git repository");
+  const backlink = fs.readFileSync(path.join(admin, "gitdir"), "utf8").trimEnd();
+  if (!same(real(path.resolve(admin, backlink)), real(gitfile))) throw new Error("worktree registration changed");
+  if (!same(real(path.resolve(tree, git(tree, ["rev-parse", "--git-common-dir"]))), common)) throw new Error("different git repository");
+  const ref = git(tree, ["rev-parse", "--symbolic-full-name", "HEAD"]);
+  if (branch && ref !== "refs/heads/" + branch) throw new Error("worktree branch changed");
+  return { kind: "linked", tree, clone, common, admin: real(admin), dev: String(st.dev),
+    ino: String(st.ino), ref, head: git(tree, ["rev-parse", "--verify", "HEAD"]) };
+}
+try {
+  const identity = inspect();
+  const token = require("node:crypto").createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  if (expected === undefined) {
+    process.stdout.write(JSON.stringify({ kind: identity.kind, token }));
+  } else {
+    if (identity.kind !== "linked" || token !== expected) throw new Error("worktree identity changed");
+    git(identity.clone, ["worktree", "remove", "--force", "--force", "--", identity.tree]);
+    if (branch) git(identity.clone, ["branch", "-D", "--", branch]);
+  }
+} catch (e) {
+  process.stderr.write(e.message);
+  process.exitCode = 1;
+}
 `;
 
 const UNLOCK_ADMIN_SCRIPT = `
@@ -662,6 +745,81 @@ async function execJs(io, script, args = []) {
     }
     throw err;
   }
+}
+
+// Keep node -e programs and their arguments below cmd.exe's limit after
+// the transport encodes its PowerShell command as UTF-16LE and then base64.
+const RUN_PACKED_JS = `
+const [source, ...args] = JSON.parse(require("node:zlib").inflateRawSync(packed));
+process.argv.splice(1, process.argv.length, ...args);
+require("node:vm").compileFunction(source, ["require"])(require);
+`;
+const INLINE_JS = 'const packed = Buffer.from(process.argv[1], "base64url");' + RUN_PACKED_JS;
+const STAGE_DIR = `
+const fs = require("node:fs"), path = require("node:path");
+const scratch = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "lane-rollback-"));
+process.stdout.write(JSON.stringify(scratch));
+`;
+const STAGE_PATHS = `
+const fs = require("node:fs"), path = require("node:path");
+const dir = path.join(require("node:os").tmpdir(), process.argv[1]);
+const file = path.join(dir, "payload");
+`;
+const DISCARD_PACKED = `
+fs.rmSync(file, {force: true});
+try { fs.rmdirSync(dir); } catch (err) { if (err.code !== "ENOENT") throw err; }
+`;
+const RUN_STAGED = STAGE_PATHS + `
+const encrypted = fs.readFileSync(file);
+` + DISCARD_PACKED + `
+const [key, iv, tag] = process.argv.slice(2).map(s => Buffer.from(s, "hex"));
+const decrypt = require("node:crypto").createDecipheriv("aes-256-gcm", key, iv);
+decrypt.setAuthTag(tag);
+const packed = Buffer.concat([decrypt.update(encrypted), decrypt.final()]);
+` + RUN_PACKED_JS;
+
+/**
+ * @param {Io} io
+ * @returns {Io}
+ */
+function compactRollbackIo(io) {
+  return {
+    ...io,
+    async exec(argv, opts) {
+      if (argv[1] !== "-e") return io.exec(argv, opts);
+      const packed = deflateRawSync(JSON.stringify([argv[2], ...argv.slice(4)]));
+      const encoded = packed.toString("base64url");
+      if (encoded.length + argv[0].length < 2680) {
+        return io.exec([argv[0], "-e", INLINE_JS, "--", encoded], opts);
+      }
+      const localDir = await mkdtemp(join(tmpdir(), "lane-rollback-"));
+      const localFile = join(localDir, `lane-rollback-${randomBytes(16).toString("hex")}`);
+      try {
+        // Trust publishers carry decryption keys in argv. Keep staged bytes opaque.
+        const key = randomBytes(32), iv = randomBytes(12);
+        const cipher = createCipheriv("aes-256-gcm", key, iv);
+        await writeFile(localFile, Buffer.concat([cipher.update(packed), cipher.final()]), { mode: 0o600 });
+        const remote = await io.exec([argv[0], "-e", STAGE_DIR], opts);
+        if (remote.code !== 0) return remote;
+        const remoteDir = JSON.parse(remote.stdout);
+        const name = pathBaseName(remoteDir);
+        if (!/^lane-rollback-[A-Za-z0-9]{6}$/.test(name)) throw new LaneError("error", "Invalid temporary directory on rollback host");
+        try {
+          await io.put(localFile, `${remoteDir}/payload`);
+          const secrets = [key, iv, cipher.getAuthTag()].map(b => b.toString("hex"));
+          const result = await io.exec([argv[0], "-e", RUN_STAGED, "--", name, ...secrets], opts);
+          if (result.code !== 0) await io.exec([argv[0], "-e", STAGE_PATHS + DISCARD_PACKED, "--", name], opts);
+          return result;
+        } catch (err) {
+          await io.exec([argv[0], "-e", STAGE_PATHS + DISCARD_PACKED, "--", name], opts).catch(() => {});
+          throw err;
+        }
+      } finally {
+        await unlink(localFile).catch(() => {});
+        await rmdir(localDir);
+      }
+    },
+  };
 }
 
 /**
@@ -2215,6 +2373,25 @@ export async function removeLane(context, target, opts) {
     const hostEntry = config?.hosts?.[host];
     if (hostEntry && lane?.project) {
       repo = clonePath(hostEntry, lane.project);
+    } else if (hostEntry && !lane && opts.checked && !opts.hooks && !opts.keepBranch) {
+      io = compactRollbackIo(io);
+      repo = clonePath(hostEntry, await projectOf(context.local, context.cwd));
+      const args = [hostEntry.projects, repo, worktree, branch ?? ""];
+      const inspect = await execJs(io, REMOTE_ROLLBACK_SCRIPT, args);
+      if (inspect.code !== 0) {
+        throw new LaneError("error", `Refusing to roll back '${worktree}': ${inspect.stderr.trim()}`);
+      }
+      const identity = JSON.parse(inspect.stdout);
+      if (identity.kind !== "broken") {
+        const env = resolveTrustAgentEnv(config, config.agent, context.env);
+        await forgetTrust(io, { worktree, env });
+        if (identity.kind === "missing") return;
+        const removal = await execJs(io, REMOTE_ROLLBACK_SCRIPT, [...args, identity.token]);
+        if (removal.code !== 0) {
+          throw new LaneError("error", `Failed to roll back '${worktree}': ${removal.stderr.trim()}`);
+        }
+        return;
+      }
     }
   }
 

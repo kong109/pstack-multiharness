@@ -10,31 +10,6 @@ import { LaneError } from "./errors.mjs";
  * @typedef {"working" | "waiting" | "done" | "stalled" | null} LaneStatus
  * @typedef {{ outcome: "reached", status: TargetStatus } | { outcome: "timeout" | "gone" | "stalled" }} WaitOutcome
  * @typedef {{ pollIntervalMs: number, fenceLapses: boolean, goneBeforeSeen: boolean, stallKind: "activity" | "launch" }} ModePolicy
- * @typedef {LaneDriver & {
- *   statusMany?: (sessions: string[]) => Promise<Map<string, AgentObservation | null> | Record<string, AgentObservation | null>>
- * }} BatchCapableLaneDriver
- * @typedef {{
- *   key: string,
- *   driver: BatchCapableLaneDriver,
- *   session: string,
- *   fence: SentTurn | null,
- *   launch: Lane["launch"],
- * }} WaitManyTarget
- * @typedef {{
- *   until: TargetStatus[],
- *   mode?: "wait" | "send",
- *   any?: boolean,
- *   timeoutMs?: number,
- *   signal?: AbortSignal,
- *   now?: () => Date,
- *   pollIntervalMs?: number,
- *   onTargetOutcome?: (key: string, outcome: WaitOutcome) => void,
- * }} WaitManyOptions
- * @typedef {{
- *   outcome: "reached" | "timeout" | "gone" | "stalled",
- *   key?: string,
- *   results: Map<string, WaitOutcome>,
- * }} WaitManyOutcome
  */
 
 export const FIRST_HOOK_GRACE_MS = 30_000;
@@ -42,6 +17,7 @@ export const SEND_STALL_MS = 5_000;
 export const FENCE_LAPSE_MS = 120_000;
 
 const ROUND_READ_BUDGET_MS = 1_000;
+const WATCH_RETRY_INITIAL_MS = 10;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** @type {Readonly<{ send: 250, wait: 2000 }>} */
@@ -122,15 +98,6 @@ function parseTimestampMs(iso) {
   if (typeof iso !== "string") return null;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
-}
-
-/**
- * @param {AgentObservation | null} read
- * @param {number | null} watchTime
- */
-function readIsNewer(read, watchTime) {
-  const readTime = parseTimestampMs(read?.now);
-  return readTime !== null && watchTime !== null && readTime > watchTime;
 }
 
 /**
@@ -289,23 +256,22 @@ export function sleepToNextSecond(opts = {}) {
  *   now?: () => Date,
  *   pollIntervalMs?: number,
  * }} opts
- * @param {string} [fnName]
  */
-function parseWaitOptions(opts, fnName = "waitFor") {
+function parseWaitOptions(opts) {
   if (opts == null || typeof opts !== "object") {
-    throw new LaneError("error", `${fnName} requires an options object`);
+    throw new LaneError("error", "waitFor requires an options object");
   }
   if (opts.mode !== "send" && opts.mode !== "wait") {
-    throw new LaneError("error", `invalid ${fnName} mode: ${String(opts.mode)}`);
+    throw new LaneError("error", `invalid waitFor mode: ${String(opts.mode)}`);
   }
   if (!Array.isArray(opts.until) || opts.until.length === 0) {
-    throw new LaneError("error", `${fnName} requires a non-empty until array`);
+    throw new LaneError("error", "waitFor requires a non-empty until array");
   }
   /** @type {Set<TargetStatus>} */
   const untilSet = new Set();
   for (const status of opts.until) {
     if (!TARGET_STATUSES.has(status)) {
-      throw new LaneError("error", `invalid ${fnName} target status: ${String(status)}`);
+      throw new LaneError("error", `invalid waitFor target status: ${String(status)}`);
     }
     untilSet.add(status);
   }
@@ -313,16 +279,16 @@ function parseWaitOptions(opts, fnName = "waitFor") {
     opts.timeoutMs !== undefined &&
     (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || (opts.timeoutMs !== 0 && opts.timeoutMs < 1))
   ) {
-    throw new LaneError("error", `${fnName} timeoutMs must be zero or a finite number >= 1`);
+    throw new LaneError("error", "waitFor timeoutMs must be zero or a finite number >= 1");
   }
   if (
     opts.pollIntervalMs !== undefined &&
     (typeof opts.pollIntervalMs !== "number" || !Number.isFinite(opts.pollIntervalMs) || opts.pollIntervalMs < 1)
   ) {
-    throw new LaneError("error", `${fnName} pollIntervalMs must be a finite number >= 1`);
+    throw new LaneError("error", "waitFor pollIntervalMs must be a finite number >= 1");
   }
   if (opts.now !== undefined && typeof opts.now !== "function") {
-    throw new LaneError("error", `${fnName} now must be a function`);
+    throw new LaneError("error", "waitFor now must be a function");
   }
 
   const policy = MODE_POLICY[opts.mode];
@@ -385,6 +351,10 @@ function createWaitMachine(config) {
   }
 
   return {
+    noteSeen() {
+      seenAgent = true;
+    },
+
     /**
      * @param {AgentObservation | null} seen
      * @param {Date} nowDate
@@ -449,9 +419,9 @@ export async function waitFor(driver, session, opts) {
 
   return new Promise((resolve) => {
     let settled = false;
-    let watchSeq = 0;
-    /** @type {number | null} */
-    let watchTime = null;
+    let watchDirty = false;
+    let watchRetryMs = WATCH_RETRY_INITIAL_MS;
+    let watchStartedAt = 0;
     const watchAc = new AbortController();
     /** @type {(() => void) | null} */
     let cancelTimeout = null;
@@ -459,6 +429,8 @@ export async function waitFor(driver, session, opts) {
     let cancelSleep = null;
     /** @type {(() => void) | null} */
     let wakeSleep = null;
+    /** @type {(() => void) | null} */
+    let cancelWatchRetry = null;
 
     const clearSleep = () => {
       if (cancelSleep !== null) {
@@ -479,6 +451,10 @@ export async function waitFor(driver, session, opts) {
       if (cancelTimeout !== null) {
         cancelTimeout();
         cancelTimeout = null;
+      }
+      if (cancelWatchRetry !== null) {
+        cancelWatchRetry();
+        cancelWatchRetry = null;
       }
       watchAc.abort();
       signal?.removeEventListener("abort", onExternalAbort);
@@ -513,68 +489,88 @@ export async function waitFor(driver, session, opts) {
 
     signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-    /** @param {AgentObservation | null} seen */
-    const onWatchChange = (seen) => {
+    const onWatchChange = () => {
       if (settled || watchAc.signal.aborted) return;
-      watchSeq++;
-      watchTime = parseTimestampMs(seen?.now);
-      if (seen === null) {
-        watchAc.abort();
+      watchDirty = true;
+      clearSleep();
+    };
+
+    const scheduleWatchRestart = () => {
+      if (settled || watchAc.signal.aborted || cancelWatchRetry !== null) return;
+      if (performance.now() - watchStartedAt >= pollIntervalMs) {
+        watchRetryMs = WATCH_RETRY_INITIAL_MS;
       }
-      const evalNow = now();
-      if (performance.now() >= deadlineMs) {
-        settle({ outcome: "timeout" });
-        return;
-      }
-      const outcome = machine.onObservation(seen, evalNow);
-      if (outcome !== null) {
-        settle(outcome);
+      const delayMs = Math.min(watchRetryMs, pollIntervalMs);
+      watchRetryMs = Math.min(watchRetryMs * 2, pollIntervalMs);
+      cancelWatchRetry = armDeadlineTimer(performance.now() + delayMs, () => {
+        cancelWatchRetry = null;
+        startWatch();
+      });
+    };
+
+    const startWatch = () => {
+      if (settled || watchAc.signal.aborted || typeof driver.watch !== "function") return;
+      watchStartedAt = performance.now();
+      try {
+        const watchPromise = driver.watch(session, onWatchChange, watchAc.signal);
+        if (watchPromise && typeof watchPromise.then === "function") {
+          watchPromise.then(scheduleWatchRestart, scheduleWatchRestart);
+        } else {
+          scheduleWatchRestart();
+        }
+      } catch {
+        scheduleWatchRestart();
       }
     };
 
-    if (typeof driver.watch === "function") {
-      try {
-        const watchPromise = driver.watch(session, onWatchChange, watchAc.signal);
-        if (watchPromise && typeof watchPromise.catch === "function") {
-          watchPromise.catch(() => {});
-        }
-      } catch {}
-    }
+    startWatch();
 
     if (settled) return;
 
     const runLoop = async () => {
+      let skippedStaleRead = false;
       while (!settled) {
-        const seqBeforeRead = watchSeq;
+        watchDirty = false;
         /** @type {WaitOutcome | null} */
         let outcome = null;
 
         try {
           const seen = await driver.status(session);
           if (settled) return;
-          const evalNow = now();
           if (performance.now() >= deadlineMs) {
             settle({ outcome: "timeout" });
             return;
           }
-          if (watchSeq === seqBeforeRead || readIsNewer(seen, watchTime)) {
-            outcome = machine.onObservation(seen, evalNow);
+          if (watchDirty && !skippedStaleRead) {
+            if (seen !== null) {
+              machine.noteSeen();
+            }
+            skippedStaleRead = true;
+            continue;
           }
+          skippedStaleRead = false;
+          outcome = machine.onObservation(seen, now());
         } catch {
           if (settled) return;
-          const evalNow = now();
           if (performance.now() >= deadlineMs) {
             settle({ outcome: "timeout" });
             return;
           }
-          if (watchSeq === seqBeforeRead) {
-            outcome = machine.onUnobserved(evalNow);
+          if (watchDirty && !skippedStaleRead) {
+            skippedStaleRead = true;
+            continue;
           }
+          skippedStaleRead = false;
+          outcome = machine.onUnobserved(now());
         }
 
         if (outcome !== null || timeoutMs === 0) {
           settle(outcome ?? { outcome: "timeout" });
           return;
+        }
+
+        if (watchDirty) {
+          continue;
         }
 
         await sleepFor(pollIntervalMs);
@@ -587,436 +583,3 @@ export async function waitFor(driver, session, opts) {
   });
 }
 
-/**
- * @param {WaitManyTarget[]} targets
- * @param {WaitManyOptions} opts
- */
-function parseWaitManyInputs(targets, opts) {
-  if (!Array.isArray(targets) || targets.length === 0) {
-    throw new LaneError("error", "waitForMany requires a non-empty targets array");
-  }
-
-  /** @type {Set<string>} */
-  const seenKeys = new Set();
-  /** @type {WaitManyTarget[]} */
-  const validatedTargets = [];
-  for (const target of targets) {
-    if (target == null || typeof target !== "object") {
-      throw new LaneError("error", "waitForMany target must be an object");
-    }
-    if (typeof target.key !== "string" || target.key.length === 0) {
-      throw new LaneError("error", "waitForMany target key must be a non-empty string");
-    }
-    if (seenKeys.has(target.key)) {
-      throw new LaneError("error", `duplicate waitForMany target key: ${target.key}`);
-    }
-    seenKeys.add(target.key);
-    if (target.driver == null || typeof target.driver !== "object") {
-      throw new LaneError("error", `waitForMany target "${target.key}" requires a driver object`);
-    }
-    if (typeof target.session !== "string" || target.session.length === 0) {
-      throw new LaneError("error", `waitForMany target "${target.key}" requires a non-empty session`);
-    }
-    validatedTargets.push({
-      key: target.key,
-      driver: target.driver,
-      session: target.session,
-      fence: target.fence ?? null,
-      launch: target.launch ?? null,
-    });
-  }
-
-  if (opts == null || typeof opts !== "object") {
-    throw new LaneError("error", "waitForMany requires an options object");
-  }
-  if (opts.any !== undefined && typeof opts.any !== "boolean") {
-    throw new LaneError("error", "waitForMany any must be a boolean");
-  }
-  if (opts.onTargetOutcome !== undefined && typeof opts.onTargetOutcome !== "function") {
-    throw new LaneError("error", "waitForMany onTargetOutcome must be a function");
-  }
-
-  const parsed = parseWaitOptions(
-    {
-      until: opts.until,
-      mode: opts.mode === undefined ? "wait" : opts.mode,
-      fence: null,
-      launch: null,
-      timeoutMs: opts.timeoutMs,
-      signal: opts.signal,
-      now: opts.now,
-      pollIntervalMs: opts.pollIntervalMs,
-    },
-    "waitForMany",
-  );
-
-  return {
-    targets: validatedTargets,
-    parsed,
-    any: opts.any ?? false,
-    onTargetOutcome: opts.onTargetOutcome,
-  };
-}
-
-/**
- * @param {Map<string, AgentObservation | null> | Record<string, AgentObservation | null>} batchResult
- * @param {string} session
- * @returns {AgentObservation | null}
- */
-function readBatchObservation(batchResult, session) {
-  if (batchResult instanceof Map) {
-    return batchResult.has(session) ? (batchResult.get(session) ?? null) : null;
-  }
-  return Object.hasOwn(batchResult, session) ? (batchResult[session] ?? null) : null;
-}
-
-/**
- * Wait for one or all named sessions to reach `opts.until`, pacing poll rounds and preferring `driver.statusMany`.
- *
- * @param {WaitManyTarget[]} targets
- * @param {WaitManyOptions} opts
- * @returns {Promise<WaitManyOutcome>}
- */
-export async function waitForMany(targets, opts) {
-  const { targets: validatedTargets, parsed, any, onTargetOutcome } = parseWaitManyInputs(targets, opts);
-
-  /** @type {Map<string, WaitOutcome>} */
-  const results = new Map();
-  if (parsed.signal?.aborted) {
-    for (const target of validatedTargets) {
-      results.set(target.key, { outcome: "timeout" });
-    }
-    return { outcome: "timeout", results };
-  }
-
-  const { now, pollIntervalMs, signal, policy, untilSet, timeoutMs } = parsed;
-  const deadlineMs = waitDeadline(timeoutMs);
-
-  /**
-   * @typedef {{
-   *   key: string,
-   *   driver: BatchCapableLaneDriver,
-   *   session: string,
-   *   watchAc: AbortController,
-   *   machine: ReturnType<typeof createWaitMachine>,
-   *   pending: boolean,
-   *   watchSeq: number,
-   *   watchTime: number | null,
-   *   deferredOutcome: WaitOutcome | null,
-   * }} WaitManyEntry
-   */
-
-  /** @type {WaitManyEntry[]} */
-  const entries = validatedTargets.map((target) => ({
-    key: target.key,
-    driver: target.driver,
-    session: target.session,
-    watchAc: new AbortController(),
-    machine: createWaitMachine({
-      policy,
-      untilSet,
-      fence: target.fence,
-      launch: target.launch,
-    }),
-    pending: true,
-    watchSeq: 0,
-    watchTime: null,
-    deferredOutcome: null,
-  }));
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let polling = true;
-    /** @type {(() => void) | null} */
-    let cancelFailureGrace = null;
-    let pendingCount = entries.length;
-    /** @type {(() => void) | null} */
-    let cancelTimeout = null;
-    /** @type {(() => void) | null} */
-    let cancelSleep = null;
-    /** @type {(() => void) | null} */
-    let wakeSleep = null;
-
-    const clearSleep = () => {
-      if (cancelSleep !== null) {
-        cancelSleep();
-        cancelSleep = null;
-      }
-      if (wakeSleep !== null) {
-        const wake = wakeSleep;
-        wakeSleep = null;
-        wake();
-      }
-    };
-
-    const cleanup = () => {
-      if (settled) return;
-      settled = true;
-      if (cancelTimeout !== null) {
-        cancelTimeout();
-        cancelTimeout = null;
-      }
-      cancelFailureGrace?.();
-      for (const entry of entries) {
-        entry.watchAc.abort();
-      }
-      signal?.removeEventListener("abort", onExternalAbort);
-      clearSleep();
-    };
-
-    /** @param {WaitManyOutcome} outcome */
-    const settle = (outcome) => {
-      cleanup();
-      resolve(outcome);
-    };
-
-    const settlePendingTimeout = () => {
-      if (settled) return;
-      for (const entry of entries) {
-        if (entry.pending) {
-          entry.pending = false;
-          pendingCount--;
-          results.set(entry.key, { outcome: "timeout" });
-        }
-      }
-      settle({ outcome: "timeout", results });
-    };
-
-    const onExternalAbort = () => settlePendingTimeout();
-
-    /** @param {number} delayMs */
-    const sleepFor = (delayMs) =>
-      new Promise((wake) => {
-        if (settled) {
-          wake(undefined);
-          return;
-        }
-        wakeSleep = () => wake(undefined);
-        cancelSleep = armDeadlineTimer(performance.now() + delayMs, () => {
-          cancelSleep = null;
-          const finish = wakeSleep;
-          wakeSleep = null;
-          finish?.();
-        });
-      });
-
-    /**
-     * @param {WaitManyEntry} entry
-     * @param {WaitOutcome} outcome
-     */
-    const recordTargetOutcome = (entry, outcome) => {
-      entry.pending = false;
-      pendingCount--;
-      entry.watchAc.abort();
-      results.set(entry.key, outcome);
-      try {
-        onTargetOutcome?.(entry.key, outcome);
-      } catch (error) {
-        cleanup();
-        reject(error);
-      }
-    };
-
-    const flushFailures = () => {
-      cancelFailureGrace?.();
-      cancelFailureGrace = null;
-      for (const kind of /** @type {const} */ (["gone", "stalled"])) {
-        let firstKey;
-        for (const entry of entries) {
-          if (!entry.pending || entry.deferredOutcome?.outcome !== kind) continue;
-          firstKey ??= entry.key;
-          recordTargetOutcome(entry, entry.deferredOutcome);
-          if (settled) return;
-        }
-        if (firstKey !== undefined) {
-          settle({ outcome: kind, key: firstKey, results });
-          return;
-        }
-      }
-    };
-
-    const finishDeadline = () => {
-      flushFailures();
-      if (!settled) settlePendingTimeout();
-    };
-
-    /**
-     * @param {WaitManyEntry} entry
-     * @param {WaitOutcome | null} outcome
-     * @param {boolean} fromWatch
-     */
-    const acceptOutcome = (entry, outcome, fromWatch) => {
-      if (entry.deferredOutcome !== null && (outcome === null || outcome.outcome === "reached")) {
-        entry.deferredOutcome = null;
-        if (!entries.some((lane) => lane.pending && lane.deferredOutcome !== null)) {
-          cancelFailureGrace?.();
-          cancelFailureGrace = null;
-        }
-      }
-      if (outcome === null) return;
-      if (outcome.outcome === "reached") {
-        recordTargetOutcome(entry, outcome);
-        if (settled) return;
-        if (any) {
-          settle({ outcome: "reached", key: entry.key, results });
-        } else if (pendingCount === 0) {
-          settle({ outcome: "reached", results });
-        }
-        return;
-      }
-      entry.deferredOutcome = outcome;
-      if (!polling || (fromWatch && (!any || entries.length === 1))) {
-        flushFailures();
-      } else {
-        cancelFailureGrace ??= armDeadlineTimer(performance.now() + ROUND_READ_BUDGET_MS, flushFailures);
-      }
-    };
-
-    /** @param {WaitManyEntry[]} toPoll */
-    const pollPendingTargets = async (toPoll) => {
-      /** @type {Map<string, number>} */
-      const seqBeforeRead = new Map();
-      /** @type {Map<BatchCapableLaneDriver, WaitManyEntry[]>} */
-      const byDriver = new Map();
-      for (const entry of toPoll) {
-        seqBeforeRead.set(entry.key, entry.watchSeq);
-        let group = byDriver.get(entry.driver);
-        if (group === undefined) {
-          group = [];
-          byDriver.set(entry.driver, group);
-        }
-        group.push(entry);
-      }
-
-      /**
-       * @param {WaitManyEntry} entry
-       * @param {{ unobserved: true } | { unobserved: false, seen: AgentObservation | null }} obsResult
-       */
-      const evaluatePolledEntry = (entry, obsResult) => {
-        if (settled || !entry.pending) return;
-        if (entry.watchSeq !== seqBeforeRead.get(entry.key) &&
-            (obsResult.unobserved || !readIsNewer(obsResult.seen, entry.watchTime))) return;
-        const evalNow = now();
-        if (performance.now() >= deadlineMs) {
-          finishDeadline();
-          return;
-        }
-        const outcome = obsResult.unobserved
-          ? entry.machine.onUnobserved(evalNow)
-          : entry.machine.onObservation(obsResult.seen, evalNow);
-        acceptOutcome(entry, outcome, false);
-      };
-
-      await Promise.all(
-        Array.from(byDriver.entries(), async ([driver, group]) => {
-          if (typeof driver.statusMany === "function") {
-            try {
-              const batch = await driver.statusMany(group.map((e) => e.session));
-              if (settled) return;
-              if (batch == null || typeof batch !== "object" || Array.isArray(batch)) {
-                for (const entry of group) {
-                  evaluatePolledEntry(entry, { unobserved: true });
-                  if (settled) return;
-                }
-                return;
-              }
-              for (const entry of group) {
-                evaluatePolledEntry(entry, {
-                  unobserved: false,
-                  seen: readBatchObservation(batch, entry.session),
-                });
-                if (settled) return;
-              }
-            } catch {
-              if (settled) return;
-              for (const entry of group) {
-                evaluatePolledEntry(entry, { unobserved: true });
-                if (settled) return;
-              }
-            }
-            return;
-          }
-
-          await Promise.all(
-            group.map(async (entry) => {
-              try {
-                const seen = await driver.status(entry.session);
-                evaluatePolledEntry(entry, { unobserved: false, seen });
-              } catch {
-                evaluatePolledEntry(entry, { unobserved: true });
-              }
-            }),
-          );
-        }),
-      );
-    };
-
-    if (timeoutMs !== undefined) {
-      cancelTimeout = armDeadlineTimer(deadlineMs, () => {
-        cancelTimeout = null;
-        finishDeadline();
-      });
-    }
-
-    signal?.addEventListener("abort", onExternalAbort, { once: true });
-
-    for (const entry of entries) {
-      if (settled) break;
-      if (typeof entry.driver.watch !== "function") continue;
-
-      /** @param {AgentObservation | null} seen */
-      const onWatchChange = (seen) => {
-        if (settled || !entry.pending || entry.watchAc.signal.aborted) return;
-        entry.watchSeq++;
-        entry.watchTime = parseTimestampMs(seen?.now);
-        if (seen === null) {
-          entry.watchAc.abort();
-        }
-        const evalNow = now();
-        if (performance.now() >= deadlineMs) {
-          finishDeadline();
-          return;
-        }
-        const outcome = entry.machine.onObservation(seen, evalNow);
-        acceptOutcome(entry, outcome, true);
-      };
-
-      try {
-        const watchPromise = entry.driver.watch(entry.session, onWatchChange, entry.watchAc.signal);
-        if (watchPromise && typeof watchPromise.catch === "function") {
-          watchPromise.catch(() => {});
-        }
-      } catch {}
-    }
-
-    if (settled) return;
-
-    const runLoop = async () => {
-      while (!settled) {
-        const pending = entries.filter((e) => e.pending);
-        if (pending.length === 0) {
-          settle({ outcome: "reached", results });
-          return;
-        }
-
-        const toPoll = pending.filter((e) => e.deferredOutcome === null);
-        polling = true;
-        await pollPendingTargets(toPoll);
-        if (settled) return;
-        polling = false;
-        flushFailures();
-        if (settled) return;
-        if (timeoutMs === 0 || performance.now() >= deadlineMs) {
-          settlePendingTimeout();
-          return;
-        }
-
-        await sleepFor(pollIntervalMs);
-      }
-    };
-
-    runLoop().catch(() => {
-      settlePendingTimeout();
-    });
-  });
-}

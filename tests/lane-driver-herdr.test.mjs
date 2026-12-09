@@ -638,6 +638,63 @@ describe("Herdr driver fake-transport unit tests (all 19 methods, local & remote
       for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
     });
 
+    test(`${label}: send non-paste delivers leading-dash text without -- and splits global-flag tokens`, async () => {
+      const winRef = encodeRef({
+        v: 1,
+        kind: "window",
+        host,
+        workspaceId: "ws-1",
+        tabId: "tab-1",
+        paneId: "pane-1",
+      });
+
+      let failNext = false;
+      const { transport, calls } = createFakeTransport(() => {
+        if (failNext) {
+          failNext = false;
+          return { code: 1, stderr: JSON.stringify({ error: { code: "internal", message: "send failed" } }) };
+        }
+        return { code: 0, stdout: "" };
+      });
+
+      const driver = createDriver({ transport, env: {} });
+
+      for (const single of ["-n", "--help", "--", "---session", "--session foo"]) {
+        calls.length = 0;
+        await driver.send(winRef, single, { submit: false, paste: false });
+        expect(calls.map((c) => stripPrefix(c.args))).toEqual([["pane", "send-text", "pane-1", single]]);
+        if (single !== "--") {
+          for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+        }
+      }
+
+      for (const flag of [
+        "--session",
+        "--session=foo",
+        "--remote",
+        "--remote=box",
+        "--remote-keybindings",
+        "--remote-keybindings=local",
+      ]) {
+        calls.length = 0;
+        const submit = flag === "--remote-keybindings=local";
+        await driver.send(winRef, flag, { submit, paste: false });
+        const expected = [
+          ["pane", "send-text", "pane-1", "-"],
+          ["pane", "send-text", "pane-1", flag.slice(1)],
+        ];
+        if (submit) expected.push(["pane", "send-keys", "pane-1", "enter"]);
+        expect(calls.map((c) => stripPrefix(c.args))).toEqual(expected);
+        for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+      }
+
+      calls.length = 0;
+      failNext = true;
+      await expect(driver.send(winRef, "--session=foo", { submit: true, paste: false })).rejects.toThrow(LaneError);
+      expect(calls.map((c) => stripPrefix(c.args))).toEqual([["pane", "send-text", "pane-1", "-"]]);
+      for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+    });
+
     test(`${label}: open (window, session, multi-pane, group, focus, zoom, run, argv) and split`, async () => {
       let splitSeq = 0;
       let tabSeq = 0;
@@ -3282,5 +3339,154 @@ describe("Herdr driver real-Herdr conformance on controller", () => {
       }
     },
     120_000,
+  );
+
+  const leadingDashTitle = localHerdr.available
+    ? "delivers leading-dash text literally in non-paste send() without -- corruption"
+    : `delivers leading-dash text literally in non-paste send() [skipped: ${localHerdr.reason}]`;
+
+  test.skipIf(!localHerdr.available)(
+    leadingDashTitle,
+    async () => {
+      const runId = randomBytes(3).toString("hex");
+      const sessionName = `probe-274-${runId}`;
+      const baseTmp = process.platform === "darwin" ? "/tmp" : tmpdir();
+      const tempHomeDir = await mkdtemp(join(baseTmp, `h274-${runId}-`));
+      const tempConfigPath = join(tempHomeDir, "config.toml");
+      const outFile = join(tempHomeDir, "received.jsonl");
+      const readerScript = join(tempHomeDir, "reader.mjs");
+      await writeFile(tempConfigPath, "", "utf8");
+      await writeFile(
+        readerScript,
+        [
+          'import { appendFileSync } from "node:fs";',
+          'import { createInterface } from "node:readline";',
+          `const out = ${JSON.stringify(outFile)};`,
+          'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+          'rl.on("line", (line) => {',
+          '  appendFileSync(out, JSON.stringify(line) + "\\n", "utf8");',
+          '  if (line === "DONE_274") process.exit(0);',
+          "});",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const isolatedEnv = {
+        ...process.env,
+        HOME: tempHomeDir,
+        HERDR_CONFIG_PATH: tempConfigPath,
+      };
+      delete isolatedEnv.HERDR_ENV;
+      delete isolatedEnv.HERDR_WORKSPACE_ID;
+      delete isolatedEnv.HERDR_TAB_ID;
+      delete isolatedEnv.HERDR_PANE_ID;
+
+      const runRawHerdr = (args) =>
+        spawnSync("herdr", args, {
+          encoding: "utf8",
+          timeout: 15_000,
+          shell: false,
+          env: isolatedEnv,
+        });
+      const runSessionHerdr = (args) => runRawHerdr(["--session", sessionName, ...args]);
+
+      const serverProc = spawn("herdr", ["--session", sessionName, "server"], {
+        env: isolatedEnv,
+        shell: false,
+        stdio: "ignore",
+      });
+
+      try {
+        const startDeadline = Date.now() + 10_000;
+        let serverReady = false;
+        while (Date.now() < startDeadline) {
+          const st = runSessionHerdr(["status", "--json"]);
+          if (st.status === 0) {
+            try {
+              if (JSON.parse(st.stdout)?.server?.running === true) {
+                serverReady = true;
+                break;
+              }
+            } catch {}
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        expect(serverReady).toBe(true);
+
+        const driver = createDriver({
+          session: sessionName,
+          env: isolatedEnv,
+          execNodeBin: process.execPath,
+        });
+        const ref = await driver.open(null, {
+          name: `${sessionName}-dash`,
+          cwd: tempHomeDir,
+          mode: "session",
+          focus: false,
+          windows: [{ panes: [{ argv: [process.execPath, readerScript] }] }],
+        });
+        try {
+          const readyDeadline = Date.now() + 5_000;
+          while (Date.now() < readyDeadline) {
+            if ((await driver.status(ref)) !== null) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          const samples = [
+            "-n",
+            "--help",
+            "--",
+            "---session",
+            "--session",
+            "--session=foo",
+            "--remote",
+            "--remote=host",
+            "--remote-keybindings",
+            "--remote-keybindings=local",
+            "DONE_274",
+          ];
+          for (const sample of samples) {
+            await driver.send(ref, sample, { submit: true, paste: false });
+          }
+
+          const readDeadline = Date.now() + 10_000;
+          let received = [];
+          while (Date.now() < readDeadline) {
+            try {
+              const raw = await readFile(outFile, "utf8");
+              received = raw
+                .trim()
+                .split("\n")
+                .filter(Boolean)
+                .map((line) => JSON.parse(line));
+              if (received.includes("DONE_274")) break;
+            } catch {}
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          expect(received).toEqual(samples);
+        } finally {
+          await driver.close(ref);
+        }
+      } finally {
+        runSessionHerdr(["server", "stop"]);
+        const exitDeadline = Date.now() + 5_000;
+        while (serverProc.exitCode === null && Date.now() < exitDeadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (serverProc.exitCode === null) {
+          try {
+            serverProc.kill("SIGKILL");
+          } catch {}
+        }
+        runRawHerdr(["session", "delete", sessionName]);
+
+        const listRes = runRawHerdr(["session", "list"]);
+        expect(listRes.status).toBe(0);
+        expect(listRes.stdout).not.toContain(sessionName);
+
+        await rm(tempHomeDir, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 });

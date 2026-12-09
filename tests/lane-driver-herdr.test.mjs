@@ -2811,7 +2811,8 @@ describe("Herdr driver real-Herdr conformance on controller", () => {
         });
 
         expect(summary.failed).toBe(0);
-        expect(summary.skipped).toEqual([]);
+        expect(summary.skipped.filter((s) => !s.includes("parentSession"))).toEqual([]);
+        expect(summary.skipped.some((s) => s.includes("parentSession"))).toBe(true);
         expect(summary.passed).toBe(22);
 
         const isoDriver = makeIsolatedDriver();

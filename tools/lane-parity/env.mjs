@@ -722,7 +722,57 @@ export function buildToolConfigs({
   return { workrexConfig, laneConfig, gitConfig, agents: workrexAgents, laneAgents };
 }
 
-export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
+export const WINDOWS_REX_PIPE_URL_PREFIX = "npipe:////./pipe/";
+export const WINDOWS_REX_PIPE_NAME_PREFIX = "lane-parity-";
+const WINDOWS_REX_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export function buildWindowsRexPipeAddress(runId) {
+  if (typeof runId !== "string" || !WINDOWS_REX_RUN_ID_RE.test(runId)) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `Windows Rex run id must match ${WINDOWS_REX_RUN_ID_RE}, got "${runId ?? ""}"`,
+    );
+  }
+  return `${WINDOWS_REX_PIPE_URL_PREFIX}${WINDOWS_REX_PIPE_NAME_PREFIX}${runId}`;
+}
+
+export function assertWindowsRexPipeAddress(server, runId) {
+  const expected = buildWindowsRexPipeAddress(runId);
+  if (typeof server !== "string" || server.length === 0) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `Windows Rex server address must be a run-owned ${WINDOWS_REX_PIPE_URL_PREFIX} named pipe, got ""`,
+    );
+  }
+  if (!server.startsWith(WINDOWS_REX_PIPE_URL_PREFIX)) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `Windows Rex server address must start with ${WINDOWS_REX_PIPE_URL_PREFIX}, got "${server}"`,
+    );
+  }
+  const pipeName = server.slice(WINDOWS_REX_PIPE_URL_PREFIX.length);
+  if (pipeName.toLowerCase().startsWith("rex-")) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `Windows Rex server pipe name must not start with "rex-": "${pipeName}"`,
+    );
+  }
+  if (server !== expected) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `Windows Rex server address must be "${expected}", got "${server}"`,
+    );
+  }
+  return server;
+}
+
+export function buildRexServerEnv({
+  serverDirs,
+  rexServer,
+  sourceEnv = {},
+  platform = process.platform,
+  runId,
+}) {
   const required = ["home", "config", "state", "cache", "claude", "codex", "grok", "pi", "tmp"];
   for (const key of required) {
     if (!serverDirs || typeof serverDirs[key] !== "string" || !isAbsolute(serverDirs[key])) {
@@ -732,7 +782,9 @@ export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
       );
     }
   }
-  if (typeof rexServer !== "string" || !rexServer.startsWith("unix://")) {
+  if (platform === "win32") {
+    assertWindowsRexPipeAddress(rexServer, runId);
+  } else if (typeof rexServer !== "string" || !rexServer.startsWith("unix://")) {
     throw new ParityRefusalError(
       "invalid-rex-server",
       `Rex server address must be a unix:// socket path, got "${rexServer ?? ""}"`,
@@ -1098,27 +1150,38 @@ export function assertLaunchGuard({
 
   if (mux === "rex") {
     const rexServer = env?.REX_SERVER;
-    if (typeof rexServer !== "string" || !rexServer.startsWith("unix://")) {
-      throw new ParityRefusalError(
-        "invalid-rex-server",
-        `REX_SERVER must be a run-owned unix:// socket address, got "${rexServer ?? ""}"`,
-      );
+    const platform = runCtx.platform ?? process.platform;
+    if (platform === "win32") {
+      assertWindowsRexPipeAddress(rexServer, runCtx.rexRunId ?? runCtx.runPrefix);
+      if (runCtx.rexServer && rexServer !== runCtx.rexServer) {
+        throw new ParityRefusalError(
+          "invalid-rex-server",
+          `REX_SERVER (${rexServer}) does not match the run's isolated Rex server (${runCtx.rexServer})`,
+        );
+      }
+    } else {
+      if (typeof rexServer !== "string" || !rexServer.startsWith("unix://")) {
+        throw new ParityRefusalError(
+          "invalid-rex-server",
+          `REX_SERVER must be a run-owned unix:// socket address, got "${rexServer ?? ""}"`,
+        );
+      }
+      if (runCtx.rexServer && rexServer !== runCtx.rexServer) {
+        throw new ParityRefusalError(
+          "invalid-rex-server",
+          `REX_SERVER (${rexServer}) does not match the run's isolated Rex server (${runCtx.rexServer})`,
+        );
+      }
+      const socketPath = rexServer.slice("unix://".length);
+      if (!isAbsolute(socketPath)) {
+        throw new ParityRefusalError(
+          "invalid-rex-server",
+          `REX_SERVER socket path must be absolute: "${socketPath}"`,
+        );
+      }
+      const allowedSocketRoot = runCtx.socketDir ?? runCtx.runRoot;
+      assertSocketInsideDir(socketPath, allowedSocketRoot, "invalid-rex-server");
     }
-    if (runCtx.rexServer && rexServer !== runCtx.rexServer) {
-      throw new ParityRefusalError(
-        "invalid-rex-server",
-        `REX_SERVER (${rexServer}) does not match the run's isolated Rex server (${runCtx.rexServer})`,
-      );
-    }
-    const socketPath = rexServer.slice("unix://".length);
-    if (!isAbsolute(socketPath)) {
-      throw new ParityRefusalError(
-        "invalid-rex-server",
-        `REX_SERVER socket path must be absolute: "${socketPath}"`,
-      );
-    }
-    const allowedSocketRoot = runCtx.socketDir ?? runCtx.runRoot;
-    assertSocketInsideDir(socketPath, allowedSocketRoot, "invalid-rex-server");
 
     if (typeof runCtx.isRexServerRunning !== "function" || !runCtx.isRexServerRunning()) {
       throw new ParityRefusalError(

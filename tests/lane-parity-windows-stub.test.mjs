@@ -11,6 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { resolveAgent } from "../plugins/pstack/skills/lane/scripts/lib/agents.mjs";
+import { loadConfig } from "../plugins/pstack/skills/lane/scripts/lib/config.mjs";
+import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { parseYaml } from "../plugins/pstack/skills/lane/scripts/lib/yaml.mjs";
 import { runParity } from "../tools/lane-parity.mjs";
@@ -18,6 +21,9 @@ import { buildToolConfigs } from "../tools/lane-parity/env.mjs";
 import { ParityRefusalError, validateAgentConfigs } from "../tools/lane-parity/policy.mjs";
 
 const WIN_NODE_PATH = "C:/Program Files/nodejs/node.exe";
+const WIN_NODE_CMD = `'${WIN_NODE_PATH}'`;
+const WIN_BACKSLASH_NODE_PATH = "C:\\Program Files\\nodejs\\node.exe";
+const WIN_PLAIN_NODE_PATH = "C:/Tools/node.exe";
 const WIN_STUB_PATH = "C:/Users/dev/projects/lp-1/_stub/lane-parity/stub-agent.mjs";
 
 const tempDirs = [];
@@ -89,25 +95,25 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
           },
           codex: {
             type: "codex",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "codex", "--no-daemon", "--"],
             env: { CODEX_HOME: ".lane-parity-agent/codex" },
           },
           grok: {
             type: "grok",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "grok", "--"],
             env: { GROK_HOME: ".lane-parity-agent/grok" },
           },
           muse: {
             type: "muse",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "muse", "--"],
             env: { XDG_CONFIG_HOME: ".lane-parity-agent/muse" },
           },
@@ -115,17 +121,99 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         { stubPath: WIN_STUB_PATH, nodePath: WIN_NODE_PATH, target: "windows" },
       ),
     ).not.toThrow();
+
+    expect(() =>
+      validateAgentConfigs(
+        {
+          claude: {
+            type: "claude",
+            command: WIN_PLAIN_NODE_PATH,
+            args: [WIN_STUB_PATH, "--agent", "claude", "--"],
+            env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+          },
+        },
+        { stubPath: WIN_STUB_PATH, nodePath: WIN_PLAIN_NODE_PATH, target: "windows" },
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateAgentConfigs(
+        {
+          claude: {
+            type: "claude",
+            command: `'${WIN_BACKSLASH_NODE_PATH}'`,
+            args: [WIN_STUB_PATH, "--agent", "claude", "--"],
+            env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+          },
+        },
+        { stubPath: WIN_STUB_PATH, nodePath: WIN_BACKSLASH_NODE_PATH, target: "windows" },
+      ),
+    ).not.toThrow();
   });
 
   test("refusal table for Windows direct stub form", () => {
     const cases = [
+      {
+        label: "unquoted nodePath with spaces under target windows",
+        target: "windows",
+        agents: {
+          claude: {
+            type: "claude",
+            command: WIN_NODE_PATH,
+            args: [WIN_STUB_PATH, "--agent", "claude", "--"],
+            env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+          },
+        },
+        code: "non-stub-agent",
+      },
+      {
+        label: "unquoted nodePath with backslashes under target windows",
+        target: "windows",
+        nodePath: WIN_BACKSLASH_NODE_PATH,
+        agents: {
+          claude: {
+            type: "claude",
+            command: WIN_BACKSLASH_NODE_PATH,
+            args: [WIN_STUB_PATH, "--agent", "claude", "--"],
+            env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+          },
+        },
+        code: "non-stub-agent",
+      },
+      {
+        label: "codex missing --no-daemon under target windows",
+        target: "windows",
+        agents: {
+          codex: {
+            type: "codex",
+            command: WIN_NODE_CMD,
+            args: [WIN_STUB_PATH, "--agent", "codex", "--"],
+            env: { CODEX_HOME: ".lane-parity-agent/codex" },
+          },
+        },
+        code: "non-stub-agent",
+      },
+      {
+        label: "unexpected top-level key on Windows entry",
+        target: "windows",
+        agents: {
+          claude: {
+            type: "claude",
+            command: WIN_NODE_CMD,
+            args: [WIN_STUB_PATH, "--agent", "claude", "--"],
+            env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+            prompt: ["{prompt}"],
+          },
+        },
+        code: "invalid-agent-configs",
+      },
       {
         label: "unsupported agent kind (agy)",
         target: "windows",
         agents: {
           agy: {
             type: "agy",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "agy", "--"],
             env: { AGY_HOME: ".lane-parity-agent/agy" },
           },
@@ -185,7 +273,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
           },
@@ -198,7 +286,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
           },
@@ -211,7 +299,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: ["C:/Users/dev/other.mjs", "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
           },
@@ -224,7 +312,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
           },
@@ -237,7 +325,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--mode", "exit", "--exit", "0", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
           },
@@ -250,7 +338,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
           },
         },
@@ -262,7 +350,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: {},
           },
@@ -275,7 +363,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: {
               CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude",
@@ -291,7 +379,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: {
               CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude",
@@ -307,7 +395,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CODEX_HOME: ".lane-parity-agent/claude" },
           },
@@ -320,7 +408,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: "/home/tester/.claude" },
           },
@@ -333,7 +421,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: "C:/Users/dev/.claude" },
           },
@@ -346,7 +434,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: "C:\\Users\\dev\\.claude" },
           },
@@ -359,7 +447,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: "../escape" },
           },
@@ -372,7 +460,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/../escape" },
           },
@@ -385,7 +473,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: "other/claude" },
           },
@@ -398,7 +486,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".other/claude" },
           },
@@ -411,7 +499,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent\\claude" },
           },
@@ -424,7 +512,7 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
         agents: {
           claude: {
             type: "claude",
-            command: WIN_NODE_PATH,
+            command: WIN_NODE_CMD,
             args: [WIN_STUB_PATH, "--agent", "claude", "--"],
             env: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
           },
@@ -434,10 +522,11 @@ describe("validateAgentConfigs Windows direct stub profile form", () => {
     ];
 
     for (const tc of cases) {
+      const tcNodePath = tc.nodePath ?? WIN_NODE_PATH;
       const opts =
         tc.target === undefined
-          ? { stubPath: WIN_STUB_PATH, nodePath: WIN_NODE_PATH }
-          : { stubPath: WIN_STUB_PATH, nodePath: WIN_NODE_PATH, target: tc.target };
+          ? { stubPath: WIN_STUB_PATH, nodePath: tcNodePath }
+          : { stubPath: WIN_STUB_PATH, nodePath: tcNodePath, target: tc.target };
       expectRefusal(() => validateAgentConfigs(tc.agents, opts), tc.code);
     }
   });
@@ -467,7 +556,7 @@ describe("buildToolConfigs Windows vs POSIX stub agent profiles", () => {
 
     for (const [name, envObj] of Object.entries(expectedLaneEnv)) {
       const laneEntry = laneParsed.agents[name];
-      expect(laneEntry.command).toBe(WIN_NODE_PATH);
+      expect(laneEntry.command).toBe(WIN_NODE_CMD);
       expect(laneEntry.args[0]).toBe(WIN_STUB_PATH);
       expect(laneEntry.args[laneEntry.args.length - 1]).toBe("--");
       expect(laneEntry.args).not.toContain("exec");
@@ -486,8 +575,46 @@ describe("buildToolConfigs Windows vs POSIX stub agent profiles", () => {
       expect(workrexEntry.env).toBeUndefined();
     }
 
-    expect(built.laneAgents.claude.command).toBe(WIN_NODE_PATH);
+    expect(built.laneAgents.claude.command).toBe(WIN_NODE_CMD);
     expect(built.agents.claude.command).toBe("exec");
+  });
+
+  test("loadConfig + resolveAgent preserves nodePath and stubPath verbatim across spaced, backslash, and plain Windows paths", async () => {
+    const nodePaths = [WIN_NODE_PATH, WIN_BACKSLASH_NODE_PATH, WIN_PLAIN_NODE_PATH];
+    const expectedEnvByAgent = {
+      claude: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude" },
+      codex: { CODEX_HOME: ".lane-parity-agent/codex" },
+      grok: { GROK_HOME: ".lane-parity-agent/grok" },
+      muse: { XDG_CONFIG_HOME: ".lane-parity-agent/muse" },
+      stub: { CLAUDE_CONFIG_DIR: ".lane-parity-agent/stub" },
+    };
+
+    for (const nodePath of nodePaths) {
+      const dir = makeTempDir("lp-win-resolve-");
+      const repoDir = join(dir, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      buildToolConfigs({
+        xdgConfigHome: dir,
+        stubPath: WIN_STUB_PATH,
+        nodePath,
+        worktreeDir: join(dir, "w"),
+        laneTarget: "windows",
+      });
+
+      const ctx = defaultContext({ cwd: repoDir, env: {}, home: dir });
+      const loaded = await loadConfig(ctx.local, { configDir: join(dir, "lane"), cwd: repoDir });
+
+      for (const [name, expectedEnv] of Object.entries(expectedEnvByAgent)) {
+        const launch = resolveAgent(loaded.agents, name);
+        expect(launch.argv[0]).toBe(nodePath);
+        expect(launch.argv[1]).toBe(WIN_STUB_PATH);
+        expect(launch.argv[launch.argv.length - 1]).toBe("--");
+        expect(launch.env).toEqual(expectedEnv);
+        if (name === "codex") {
+          expect(launch.argv).toContain("--no-daemon");
+        }
+      }
+    }
   });
 
   test("laneTarget posix and default keep POSIX exec env form in both configs", () => {

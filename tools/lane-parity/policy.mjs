@@ -3595,16 +3595,33 @@ export function validateProjectConfigObject(
 
 const VALID_AGENT_CONFIG_TARGETS = new Set(["posix", "windows"]);
 const AGENT_DIR_PREFIX = ".lane-parity-agent/";
+const WINDOWS_COMMAND_QUOTE_RE = /[\s\\'"]/;
+const ALLOWED_WINDOWS_AGENT_ENTRY_KEYS = new Set(["type", "command", "args", "env"]);
+
+export function formatWindowsDirectCommand(nodePath) {
+  if (typeof nodePath !== "string" || nodePath.length === 0) return nodePath;
+  if (!WINDOWS_COMMAND_QUOTE_RE.test(nodePath)) return nodePath;
+  return `'${nodePath.replace(/'/g, "'\\''")}'`;
+}
 
 function isAbsolutePosixOrWindows(p) {
   return typeof p === "string" && (isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p));
 }
 
 function validateWindowsAgentEntry(name, entry, dirEnvKey, { stubPath, nodePath }) {
-  if (entry.command !== nodePath || !Array.isArray(entry.args) || entry.args[0] !== stubPath) {
+  for (const key of Object.keys(entry)) {
+    if (!ALLOWED_WINDOWS_AGENT_ENTRY_KEYS.has(key)) {
+      throw new ParityRefusalError(
+        "invalid-agent-configs",
+        `agent "${name}" has unexpected key "${key}"`,
+      );
+    }
+  }
+  const expectedCommand = formatWindowsDirectCommand(nodePath);
+  if (entry.command !== expectedCommand || !Array.isArray(entry.args) || entry.args[0] !== stubPath) {
     throw new ParityRefusalError(
       "non-stub-agent",
-      `agent "${name}" must invoke the parity stub directly via ${nodePath} ${stubPath} ... --`,
+      `agent "${name}" must invoke the parity stub directly via ${expectedCommand} ${stubPath} ... --`,
     );
   }
   if (entry.args.length < 2 || entry.args[entry.args.length - 1] !== "--") {
@@ -3638,6 +3655,12 @@ function validateWindowsAgentEntry(name, entry, dirEnvKey, { stubPath, nodePath 
     );
   }
   const stubArgs = entry.args.slice(1, -1);
+  if (entry.type === "codex" && !stubArgs.includes("--no-daemon")) {
+    throw new ParityRefusalError(
+      "non-stub-agent",
+      `agent "${name}" of type "codex" must include "--no-daemon" in stub args`,
+    );
+  }
   const argCheck = validateTestProgramArgs(stubArgs, {
     forShellString: true,
     agentModeOnly: true,

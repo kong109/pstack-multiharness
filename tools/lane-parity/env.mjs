@@ -26,6 +26,7 @@ import {
   assertPrintableAsciiBuffer,
   assertSafeSendContent,
   classifyInvocation,
+  formatWindowsDirectCommand,
   validateAgentConfigs,
   validatePromptFrontmatter,
 } from "./policy.mjs";
@@ -649,7 +650,7 @@ function buildStubAgents({ nodePath, stubPath, target }) {
     if (target === "windows") {
       agents[spec.name] = {
         type: spec.type,
-        command: nodePath,
+        command: formatWindowsDirectCommand(nodePath),
         args: [stubPath, "--agent", spec.name, ...spec.extraArgs, "--"],
         env: { [spec.dirEnvKey]: spec.dirVal },
       };

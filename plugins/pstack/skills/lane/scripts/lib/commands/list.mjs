@@ -8,6 +8,7 @@ import {
   isMerged,
   mainWorktreeRoot,
   normalizeGitPath,
+  probeGitDir,
 } from "../git.mjs";
 import { listPrs } from "../github.mjs";
 import { allLanes, listLanes, listPointers, projectOf } from "../lanes.mjs";
@@ -207,7 +208,7 @@ export function visibleWidth(text) {
     const cp = ch.codePointAt(0) ?? 0;
     if (cp === 0xfe0f || cp === 0xfe0e || cp === 0x200d) continue;
     if (
-      (cp >= 0x23f0 && cp <= 0x23ff) ||
+      (cp >= 0x23f0 && cp <= 0x23f3) ||
       cp === 0x26a0 ||
       cp === 0x26a1 ||
       cp === 0x2705 ||
@@ -660,12 +661,20 @@ async function populateRemoteGitStatus(context, rows, laneForRow) {
       row.has_uncommitted_changes = false;
     }
 
-    if (lane.branch && lane.base && lane.branch !== lane.base) {
+    if (lane.base) {
       try {
-        row.unmerged = !(await isMerged(hostIo, lane.worktree, {
-          branch: lane.branch,
-          into: lane.base,
-        }));
+        const headRes = await hostIo.exec(["git", "rev-parse", "--abbrev-ref", "HEAD"], {
+          cwd: lane.worktree,
+        });
+        const headRef = headRes.code === 0 ? headRes.stdout.trim() : null;
+        if (headRef === "HEAD" || headRef === lane.base) {
+          row.unmerged = false;
+        } else {
+          row.unmerged = !(await isMerged(hostIo, lane.worktree, {
+            branch: "HEAD",
+            into: lane.base,
+          }));
+        }
       } catch {
         row.unmerged = false;
       }
@@ -741,6 +750,16 @@ export const command = {
 
     /** @type {Map<string, string>} */
     const localRoots = new Map();
+    try {
+      const cwdGitDir = await probeGitDir(context.local, context.cwd);
+      if (cwdGitDir) {
+        const cwdMain = normalizeGitPath(await mainWorktreeRoot(context.local, context.cwd));
+        const cwdProjectId = await projectOf(context.local, cwdMain);
+        if (!projectIdToMainRoot.has(cwdProjectId)) {
+          projectIdToMainRoot.set(cwdProjectId, cwdMain);
+        }
+      }
+    } catch {}
     for (const lane of allRes.lanes) {
       if (lane.host !== "local") continue;
       try {
@@ -762,7 +781,8 @@ export const command = {
       let repoConfig = displayConfig;
       try {
         repoConfig = await context.config(/** @type {any} */ ({ cwd: mainRoot }));
-      } catch {
+      } catch (err) {
+        if (err instanceof LaneError) throw err;
         repoConfig = displayConfig;
       }
       const repoData = await collectRepoRows(context, repoConfig, mainRoot);

@@ -6,6 +6,7 @@ import {
   branchRename,
   defaultBranch,
   inspectPath,
+  localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
   probeGitDir,
@@ -122,15 +123,21 @@ async function refuseOfflineRemotePointer(context, name) {
     }
   } catch {}
 
-  const pool =
-    currentProject !== null
-      ? [
-          ...remotePointers.filter((p) => p.project === currentProject),
-          ...remotePointers.filter((p) => p.project !== currentProject),
-        ]
-      : remotePointers;
+  if (currentProject !== null) {
+    const currentPool = remotePointers.filter((p) => p.project === currentProject);
+    const currentMatch =
+      currentPool.find((p) => p.handle === name) ?? currentPool.find((p) => p.branch === name);
+    if (currentMatch) {
+      requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (currentMatch)), "rename");
+    }
+  }
 
-  const match = pool.find((p) => p.handle === name) ?? pool.find((p) => p.branch === name);
+  const otherPool =
+    currentProject !== null
+      ? remotePointers.filter((p) => p.project !== currentProject)
+      : remotePointers;
+  const match =
+    otherPool.find((p) => p.handle === name) ?? otherPool.find((p) => p.branch === name);
   if (match) {
     requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (match)), "rename");
   }
@@ -140,11 +147,19 @@ async function refuseOfflineRemotePointer(context, name) {
  * @param {Context} context
  * @param {string} project
  * @param {string} newName
- * @param {boolean} renameBranch
  * @returns {Promise<void>}
  */
-async function refuseRemoteNewName(context, project, newName, renameBranch) {
-  const { lanes: allKnownLanes } = await allLanes(context, { pulled: true });
+async function refuseRemoteNewName(context, project, newName) {
+  const { lanes: allKnownLanes, unreachable } = await allLanes(context, { pulled: false });
+  const unreachableHosts = new Set(unreachable);
+
+  /** @type {string | null} */
+  let derivedHandle = null;
+  try {
+    derivedHandle = deriveHandle(newName, { name: newName });
+  } catch {
+    derivedHandle = null;
+  }
 
   for (const lane of allKnownLanes) {
     if (lane.host === "local") continue;
@@ -156,17 +171,53 @@ async function refuseRemoteNewName(context, project, newName, renameBranch) {
     }
   }
 
+  const unreachablePointers =
+    unreachableHosts.size > 0
+      ? /** @type {ExtendedPointer[]} */ (
+          (await listPointers(context)).filter(
+            (p) => !p.forgotten && p.host !== "local" && unreachableHosts.has(p.host),
+          )
+        )
+      : [];
+
+  const colonIdx = newName.indexOf(":");
+  if (colonIdx > 0 && colonIdx < newName.length - 1) {
+    const qualProj = newName.slice(0, colonIdx);
+    const qualName = newName.slice(colonIdx + 1);
+    for (const lane of allKnownLanes) {
+      if (lane.host === "local") continue;
+      if (
+        pointerProjectMatches(lane.project, qualProj, null) &&
+        (lane.handle === qualName || lane.branch === qualName)
+      ) {
+        requireLocal(lane, "rename");
+      }
+    }
+    for (const pointer of unreachablePointers) {
+      if (
+        pointerProjectMatches(pointer.project, qualProj, pointer.repoDir ?? null) &&
+        (pointer.handle === qualName || pointer.branch === qualName)
+      ) {
+        requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (pointer)), "rename");
+      }
+    }
+  }
+
+  /** @param {string | undefined} value */
+  const matchesTarget = (value) =>
+    typeof value === "string" &&
+    (value === newName || (derivedHandle !== null && value === derivedHandle));
+
   for (const lane of allKnownLanes) {
     if (lane.host === "local" || lane.project !== project) continue;
-    if (lane.handle === newName || (renameBranch && lane.branch === newName)) {
+    if (matchesTarget(lane.handle) || matchesTarget(lane.branch)) {
       requireLocal(lane, "rename");
     }
   }
 
-  const pointers = /** @type {ExtendedPointer[]} */ (await listPointers(context));
-  for (const pointer of pointers) {
-    if (pointer.forgotten || pointer.host === "local" || pointer.project !== project) continue;
-    if (pointer.handle === newName || (renameBranch && pointer.branch === newName)) {
+  for (const pointer of unreachablePointers) {
+    if (pointer.project !== project) continue;
+    if (matchesTarget(pointer.handle) || matchesTarget(pointer.branch)) {
       requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (pointer)), "rename");
     }
   }
@@ -249,7 +300,7 @@ export const command = {
     }
 
     const project = target.lane?.project ?? (await projectOf(context.local, mainRoot));
-    await refuseRemoteNewName(context, project, newName, renameBranch);
+    await refuseRemoteNewName(context, project, newName);
 
     const worktrees = await worktreeList(context.local, mainRoot);
     const liveWt = worktrees.find((wt) => !wt.bare && canonPath(wt.path) === canonOld);
@@ -285,11 +336,52 @@ export const command = {
         ...(willRenameBranch ? { branch: newHandle } : {}),
       });
     } else if (willRenameBranch) {
-      await assertFree(context, {
-        project,
-        handle: "",
-        branch: newHandle,
-      });
+      if (target.lane && target.lane.branch === newHandle) {
+        const { lanes: activeLanes, unreachable } = await allLanes(context, {
+          project,
+          pulled: false,
+        });
+        for (const lane of activeLanes) {
+          if (lane.host === "local" && canonPath(lane.worktree) === canonOld) continue;
+          if (lane.branch === newHandle) {
+            throw new LaneError(
+              "error",
+              `Branch '${newHandle}' is already in use by lane '${lane.handle}' in '${project}' on '${lane.host}'`,
+            );
+          }
+        }
+        if (unreachable.length > 0) {
+          const unreachableHosts = new Set(unreachable);
+          const pointers = /** @type {ExtendedPointer[]} */ (await listPointers(context));
+          for (const pointer of pointers) {
+            if (
+              pointer.forgotten ||
+              pointer.project !== project ||
+              !unreachableHosts.has(pointer.host)
+            ) {
+              continue;
+            }
+            if (pointer.branch === newHandle) {
+              throw new LaneError(
+                "error",
+                `Branch '${newHandle}' is already claimed by lane '${pointer.handle}' in '${project}' on unreachable host '${pointer.host}'`,
+              );
+            }
+            if (typeof pointer.branch !== "string") {
+              throw new LaneError(
+                "error",
+                `Cannot verify branch '${newHandle}' is free in '${project}' while host '${pointer.host}' is unreachable`,
+              );
+            }
+          }
+        }
+      } else {
+        await assertFree(context, {
+          project,
+          handle: "",
+          branch: newHandle,
+        });
+      }
     }
 
     if (willMoveWorktree) {
@@ -317,7 +409,7 @@ export const command = {
       }
 
       const refsRes = await context.local.exec(
-        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        ["git", "for-each-ref", "--format=%(refname)", "refs/heads"],
         { cwd: mainRoot },
       );
       if (refsRes.code !== 0) {
@@ -329,7 +421,8 @@ export const command = {
       const existingBranches = refsRes.stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
-        .filter((line) => line.length > 0);
+        .filter((line) => line.startsWith("refs/heads/"))
+        .map((line) => line.slice("refs/heads/".length));
       for (const b of existingBranches) {
         if (b === liveBranch) continue;
         if (b === newHandle) {
@@ -359,17 +452,13 @@ export const command = {
       target.lane && Array.isArray(target.lane.extraWindows) ? target.lane.extraWindows : [];
     /** @type {Array<{ ref: string, destName: string }>} */
     const muxRenames = [];
-    /** @type {Set<string>} */
-    const ownRefs = new Set();
     if (willMoveWorktree && target.lane && !target.lane.headless) {
       if (target.lane.session) {
-        ownRefs.add(target.lane.session);
         muxRenames.push({ ref: target.lane.session, destName: newFull });
       }
       for (let i = 0; i < extras.length; i++) {
         const extraRef = extras[i];
         if (!extraRef) continue;
-        ownRefs.add(extraRef);
         muxRenames.push({ ref: extraRef, destName: `${newFull}-${i + 2}` });
       }
     }
@@ -381,9 +470,9 @@ export const command = {
       driver = await context.driverFor(target.lane.mux);
       driverAvailable = await driver.available(null);
       if (driverAvailable) {
-        for (const { destName } of muxRenames) {
+        for (const { ref, destName } of muxRenames) {
           const existingSession = await driver.find(null, destName);
-          if (existingSession !== null && !ownRefs.has(existingSession)) {
+          if (existingSession !== null && existingSession !== ref) {
             throw new LaneError("error", `Session '${destName}' already exists`);
           }
         }
@@ -422,6 +511,34 @@ export const command = {
       try {
         await branchRename(postMoveLocal, mainRoot, liveBranch, newHandle);
       } catch (err) {
+        try {
+          const movedRef =
+            (await localBranchExists(postMoveLocal, mainRoot, newHandle)) &&
+            !(await localBranchExists(postMoveLocal, mainRoot, liveBranch));
+          if (movedRef) {
+            try {
+              await branchRename(postMoveLocal, mainRoot, newHandle, liveBranch);
+            } catch {
+              const stillMoved =
+                (await localBranchExists(postMoveLocal, mainRoot, newHandle)) &&
+                !(await localBranchExists(postMoveLocal, mainRoot, liveBranch));
+              if (stillMoved) {
+                await postMoveLocal.exec(
+                  ["git", "update-ref", `refs/heads/${liveBranch}`, `refs/heads/${newHandle}`],
+                  { cwd: mainRoot },
+                );
+                await postMoveLocal.exec(
+                  ["git", "symbolic-ref", "HEAD", `refs/heads/${liveBranch}`],
+                  { cwd: finalPath },
+                );
+                await postMoveLocal.exec(
+                  ["git", "update-ref", "-d", `refs/heads/${newHandle}`],
+                  { cwd: mainRoot },
+                );
+              }
+            }
+          }
+        } catch {}
         if (willMoveWorktree) {
           try {
             await worktreeMove(postMoveLocal, mainRoot, newPath, oldPath);

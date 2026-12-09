@@ -1265,4 +1265,106 @@ describe("lane list command", () => {
     expect(t.stdout).toContain("#21");
     expect(t.stdout).not.toContain("#20");
   });
+
+  test("list --all --json preserves project_path on current repo's remote row when repo has no tracked local lanes", async () => {
+    const root = await makeTempDir("lane-list-all-cwd-remote-");
+    const localRepo = await createRepo(root, "cwd-app");
+    git(localRepo, ["remote", "add", "origin", "https://github.com/acme/cwd-app.git"]);
+    const remoteRepo = await createRepo(root, "remote-cwd-app");
+    const remoteWt = await addWorktree(remoteRepo, "rem-only", "feat/rem-only");
+
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const base = createTestContext({ cwd: localRepo, stateDir, configDir });
+    const remoteLane = makeLane({
+      handle: "rem-only",
+      project: "acme/cwd-app",
+      host: "box-1",
+      worktree: remoteWt,
+      branch: "feat/rem-only",
+    });
+    await writeLane(base.ctx.local, remoteLane);
+    await writePointer(base.ctx, remoteLane);
+
+    const t = createTestContext({
+      cwd: localRepo,
+      stateDir,
+      configDir,
+      remoteIos: { "box-1": base.ctx.local },
+    });
+    expect(await main(["list", "--all", "--json"], t.ctx)).toBe(0);
+    const parsed = JSON.parse(t.stdout);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].remote).toBe("box-1");
+    expect(parsed[0].project).toBe("cwd-app");
+    expect(parsed[0].project_path).toBe(localRepo);
+  });
+
+  test("reachable remote UNMERGED checks live remote HEAD after switching branches", async () => {
+    const root = await makeTempDir("lane-list-remote-head-");
+    const localRepo = await createRepo(root, "local-app");
+    git(localRepo, ["remote", "add", "origin", "https://github.com/acme/local-app.git"]);
+    const remoteRepo = await createRepo(root, "remote-app");
+    const remoteWt = await addWorktree(remoteRepo, "rem-sw", "feat/orig");
+    git(remoteWt, ["checkout", "-b", "feat/switched"]);
+    await writeFile(join(remoteWt, "ahead.txt"), "new work\n", "utf8");
+    git(remoteWt, ["add", "ahead.txt"]);
+    git(remoteWt, ["commit", "-m", "work on switched branch"]);
+
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const base = createTestContext({ cwd: localRepo, stateDir, configDir });
+    const remoteLane = makeLane({
+      handle: "rem-sw",
+      project: "acme/local-app",
+      host: "box-1",
+      worktree: remoteWt,
+      branch: "feat/orig",
+      base: "main",
+    });
+    await writeLane(base.ctx.local, remoteLane);
+    await writePointer(base.ctx, remoteLane);
+
+    const t = createTestContext({
+      cwd: localRepo,
+      stateDir,
+      configDir,
+      remoteIos: { "box-1": base.ctx.local },
+    });
+    expect(await main(["list"], t.ctx)).toBe(0);
+    const line = t.stdout.split("\n").find((l) => l.includes("remote:box-1"));
+    expect(line).toBeDefined();
+    expect(line).toContain("●");
+  });
+
+  test("list --all rethrows LaneError from malformed per-repo .lane.yaml and visibleWidth keeps width-1 media symbols", async () => {
+    expect(visibleWidth("\u23f8")).toBe(1);
+    expect(visibleWidth("\u23f9")).toBe(1);
+    expect(visibleWidth("\u23fa")).toBe(1);
+    expect(visibleWidth("\u23f0")).toBe(2);
+    expect(visibleWidth("\u23f3")).toBe(2);
+
+    const root = await makeTempDir("lane-list-all-bad-cfg-");
+    const repoA = await createRepo(root, "bad-cfg-repo");
+    const wtA = await addWorktree(repoA, "wt-bad", "feat/bad");
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const setup = createTestContext({ cwd: repoA, stateDir, configDir });
+    const laneA = makeLane({
+      handle: "wt-bad",
+      project: "bad-cfg-repo",
+      worktree: wtA,
+      branch: "feat/bad",
+    });
+    await writeLane(setup.ctx.local, laneA);
+    await writePointer(setup.ctx, laneA);
+
+    const outside = join(root, "outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(repoA, ".lane.yaml"), ":\n  - invalid: [yaml\n", "utf8");
+
+    const t = createTestContext({ cwd: outside, stateDir, configDir, realConfig: true });
+    expect(await main(["list", "--all"], t.ctx)).toBe(1);
+    expect(t.stderr).toContain("Error:");
+  });
 });

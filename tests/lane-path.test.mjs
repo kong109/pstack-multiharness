@@ -401,4 +401,42 @@ describe("lane path", () => {
       );
     }
   });
+
+  test("offline remote pointer lookup prefers current project branch match over other project handle match", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-path-")));
+    tempDirs.push(root);
+    const localRepo = await createRepo(root, "app");
+    const setup = makeContext(root, localRepo);
+
+    await writePointer(
+      setup.ctx,
+      makeLane({
+        handle: "shared-tok",
+        project: "acme/other",
+        host: "box-other",
+        worktree: "/remote/other__worktrees/shared-tok",
+        branch: "shared-tok",
+      }),
+    );
+    await writePointer(
+      setup.ctx,
+      makeLane({
+        handle: "curr-handle",
+        project: "acme/app",
+        host: "box-curr",
+        worktree: "/remote/app__worktrees/curr-handle",
+        branch: "shared-tok",
+      }),
+    );
+
+    const run = makeContext(root, localRepo, {
+      ioFor: async (host) => {
+        throw new Error(`ssh: connect to host ${host}: Connection refused`);
+      },
+    });
+    expect(await main(["path", "shared-tok"], run.ctx)).toBe(1);
+    expect(run.readStderr()).toBe(
+      "Error: 'curr-handle' is a remote workspace on 'box-curr'; `lane path` does not support remote workspaces yet\n",
+    );
+  });
 });

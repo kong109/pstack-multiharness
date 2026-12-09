@@ -919,4 +919,191 @@ describe("lane rename", () => {
     );
     expect(driver.calls.rename).toEqual([{ session: primary, name: "tgt-cross-new" }]);
   });
+
+  test("pulled remote record does not block local rename or branch rename", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const localRepo = await createRepo(root, "app");
+    const remoteRepo = await createRepo(root, "remote-app");
+    const setup = makeContext(root, localRepo);
+
+    const localLane = await addTrackedLane(setup.ctx, localRepo, "feat-x", "feat/x");
+    const remoteWt = normalizeGitPath(join(`${remoteRepo}__worktrees`, "feat-x"));
+    await worktreeAdd(setup.ctx.local, remoteRepo, {
+      path: remoteWt,
+      branch: "feat/x",
+      base: "main",
+      createBranch: true,
+    });
+    const pulledRemote = makeLane({
+      handle: "feat-x",
+      project: "acme/app",
+      host: "box-1",
+      worktree: remoteWt,
+      branch: "feat/x",
+      homecoming: {
+        stage: "pulled",
+        head: "deadbeef",
+        local: localLane.worktree,
+        createdBranch: false,
+        createdOnOrigin: false,
+      },
+    });
+    await writeLane(setup.ctx.local, pulledRemote);
+    await writePointer(setup.ctx, pulledRemote);
+
+    const run = makeContext(root, localRepo, {
+      ioFor: async () => setup.ctx.local,
+    });
+    expect(await main(["rename", "-b", "feat-x", "feat-x"], run.ctx)).toBe(0);
+    expect(run.readStdout()).toBe("✓ Renamed branch 'feat/x' -> 'feat-x'\n");
+  });
+
+  test("refuses rename <h> <h>-2 when <h>-2 collides with the lane's own extraWindow", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const driver = createTestDriver({ id: "tmux" });
+    const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+    const cfg = await setup.ctx.config();
+
+    const primary = await driver.open(null, {
+      name: `${cfg.layout.windowPrefix}alpha`,
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "session",
+      focus: false,
+    });
+    const extra = await driver.open(null, {
+      name: `${cfg.layout.windowPrefix}alpha-2`,
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "shell" }] }],
+      mode: "session",
+      focus: false,
+    });
+
+    const lane = await addTrackedLane(setup.ctx, repoDir, "alpha", "alpha", {
+      mux: "tmux",
+      headless: false,
+      session: primary,
+      extraWindows: [extra],
+    });
+
+    const run = makeContext(root, repoDir, { driverFor: async () => driver });
+    expect(await main(["rename", "alpha", "alpha-2"], run.ctx)).toBe(1);
+    expect(run.readStderr()).toBe(
+      `Error: Session '${cfg.layout.windowPrefix}alpha-2' already exists\n`,
+    );
+    expect(existsSync(lane.worktree)).toBe(true);
+    expect(driver.calls.rename).toHaveLength(0);
+  });
+
+  test("cross-project branch-only rename -b app:src src succeeds after git switch without self-colliding in assertFree", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const appRepo = await createRepo(root, "app");
+    const otherRepo = await createRepo(root, "other");
+    const setup = makeContext(root, appRepo);
+    const lane = await addTrackedLane(setup.ctx, appRepo, "src", "src");
+
+    gitSync(lane.worktree, ["switch", "-c", "temp-branch"]);
+    gitSync(appRepo, ["branch", "-D", "src"]);
+
+    const run = makeContext(root, otherRepo);
+    expect(await main(["rename", "-b", "app:src", "src"], run.ctx)).toBe(0);
+    expect(run.readStdout()).toBe("✓ Renamed branch 'temp-branch' -> 'src'\n");
+    const updated = await readLane(run.ctx.local, lane.worktree);
+    expect(updated?.branch).toBe("src");
+  });
+
+  test("refuseRemoteNewName refuses remote workspace destination by branch and project:handle", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const localRepo = await createRepo(root, "app");
+    const remoteRepo = await createRepo(root, "remote-app");
+    const setup = makeContext(root, localRepo);
+    const localLane = await addTrackedLane(setup.ctx, localRepo, "local-one", "local-one");
+
+    const remoteWt = normalizeGitPath(join(`${remoteRepo}__worktrees`, "rem-only"));
+    await worktreeAdd(setup.ctx.local, remoteRepo, {
+      path: remoteWt,
+      branch: "on-host",
+      base: "main",
+      createBranch: true,
+    });
+    const remoteLane = makeLane({
+      handle: "rem-only",
+      project: "acme/app",
+      host: "box-1",
+      worktree: remoteWt,
+      branch: "on-host",
+    });
+    await writeLane(setup.ctx.local, remoteLane);
+    await writePointer(setup.ctx, remoteLane);
+
+    for (const badNew of ["on-host", "app:rem-only", "acme/app:on-host"]) {
+      const run = makeContext(root, localRepo, { ioFor: async () => setup.ctx.local });
+      expect(await main(["rename", "local-one", badNew], run.ctx)).toBe(1);
+      expect(run.readStderr()).toBe(
+        "Error: 'rem-only' is a remote workspace on 'box-1'; `lane rename` does not support remote workspaces yet\n",
+      );
+      expect(existsSync(localLane.worktree)).toBe(true);
+    }
+  });
+
+  test("rolls back both branch ref and worktree when git branch -m fails mid-operation with config.lock", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+    const lane = await addTrackedLane(setup.ctx, repoDir, "orig-h", "orig-b");
+
+    const configLock = join(repoDir, ".git", "config.lock");
+    await writeFile(configLock, "", "utf8");
+    const run = makeContext(root, repoDir, {
+      local: {
+        ...setup.ctx.local,
+        async exec(argv, opts) {
+          if (argv[0] === "git" && argv[1] === "branch" && argv[2] === "-m" && argv[3] === "orig-b") {
+            await setup.ctx.local.exec(["git", "update-ref", "refs/heads/dest-h", "refs/heads/orig-b"], {
+              cwd: repoDir,
+            });
+            await setup.ctx.local.exec(["git", "symbolic-ref", "HEAD", "refs/heads/dest-h"], {
+              cwd: normalizeGitPath(join(`${repoDir}__worktrees`, "dest-h")),
+            });
+            await setup.ctx.local.exec(["git", "update-ref", "-d", "refs/heads/orig-b"], {
+              cwd: repoDir,
+            });
+            return { code: 128, stdout: "", stderr: "fatal: could not lock config file" };
+          }
+          return setup.ctx.local.exec(argv, opts);
+        },
+      },
+    });
+
+    expect(await main(["rename", "-b", "orig-h", "dest-h"], run.ctx)).toBe(1);
+    expect(existsSync(lane.worktree)).toBe(true);
+    expect(existsSync(join(`${repoDir}__worktrees`, "dest-h"))).toBe(false);
+    const curBranch = await setup.ctx.local.exec(["git", "rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: lane.worktree,
+    });
+    expect(curBranch.stdout.trim()).toBe("orig-b");
+  });
+
+  test("D/F preflight strips refs/heads/ prefix even when a tag shares a branch name", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    gitSync(repoDir, ["branch", "topic/child"]);
+    gitSync(repoDir, ["tag", "topic/child"]);
+    const setup = makeContext(root, repoDir);
+    const lane = await addTrackedLane(setup.ctx, repoDir, "src-df", "src-df");
+
+    const run = makeContext(root, repoDir);
+    expect(await main(["rename", "-b", "src-df", "topic"], run.ctx)).toBe(1);
+    expect(run.readStderr()).toBe(
+      "Error: Branch 'topic' conflicts with existing branch 'topic/child'\n",
+    );
+    expect(existsSync(lane.worktree)).toBe(true);
+  });
 });

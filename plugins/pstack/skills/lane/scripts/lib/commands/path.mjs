@@ -71,15 +71,21 @@ async function refuseOfflineRemotePointer(context, name) {
     }
   } catch {}
 
-  const pool =
-    currentProject !== null
-      ? [
-          ...remotePointers.filter((p) => p.project === currentProject),
-          ...remotePointers.filter((p) => p.project !== currentProject),
-        ]
-      : remotePointers;
+  if (currentProject !== null) {
+    const currentPool = remotePointers.filter((p) => p.project === currentProject);
+    const currentMatch =
+      currentPool.find((p) => p.handle === name) ?? currentPool.find((p) => p.branch === name);
+    if (currentMatch) {
+      requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (currentMatch)), "path");
+    }
+  }
 
-  const match = pool.find((p) => p.handle === name) ?? pool.find((p) => p.branch === name);
+  const otherPool =
+    currentProject !== null
+      ? remotePointers.filter((p) => p.project !== currentProject)
+      : remotePointers;
+  const match =
+    otherPool.find((p) => p.handle === name) ?? otherPool.find((p) => p.branch === name);
   if (match) {
     requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (match)), "path");
   }

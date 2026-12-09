@@ -17,6 +17,7 @@ import { defaultContext, shellArgvFor } from "../plugins/pstack/skills/lane/scri
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import {
+  classifyPaneCommand,
   deliverToAgent,
   formatAgentLaunchLine,
   placeBrief,
@@ -1810,7 +1811,7 @@ describe("startSession", () => {
     const linuxPanes = linuxDriver.calls.open[0].opts.windows[0].panes;
     expect(linuxPanes.map((p) => p.agent)).toEqual([true, true, true]);
     expect(linuxPanes[0].run).toBe(
-      'env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch claude --permission-mode plan --continue --model "$REVIEW_MODEL"',
+      'env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch "/path/to/claude" --model "$REVIEW_MODEL"',
     );
     expect(linuxPanes[1].run).toBe(
       "env SHARED_KEY=from-launch OVERRIDE_KEY=from-pane claude --permission-mode plan --continue --debug",
@@ -1852,7 +1853,7 @@ describe("startSession", () => {
     expect("run" in winPane).toBe(false);
     expect(winPane.agent).toBe(true);
     expect(winPane.env).toEqual({ CODEX_TOKEN: "secret" });
-    expect(winPane.argv).toEqual(["codex", "--no-daemon", "--model", "$M"]);
+    expect(winPane.argv).toEqual(["codex", "--no-daemon", "--profile", "fast", "--model", "$M"]);
   });
 
   test("preserves pre-resolved flags and fork/resume suffixes on <agent> <extra> when opts.agents omits launch.agent or agentOpts is empty", async () => {
@@ -2705,5 +2706,334 @@ describe("startSession", () => {
     expect(winPromptArg).toMatch(
       /^--flag=\$&-Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.-\$\$$/,
     );
+  });
+});
+
+describe("lane session parity", () => {
+  test("retains the literal executable when a known agent has a configured wrapper", () => {
+    const agents = {
+      claude: { command: "/bin/agent-wrapper", type: "claude", env: { MODE: "plan" } },
+    };
+    for (const launch of [resolveAgent(agents, "claude"), null]) {
+      const pane = classifyPaneCommand("claude --debug", launch, agents);
+      expect(pane.kind).toBe("agent");
+      expect(pane.rawCommand).toBe("env MODE=plan claude --debug");
+      expect(pane.launch.argv).toEqual(["claude", "--debug"]);
+    }
+    const bare = classifyPaneCommand("claude", null, agents);
+    expect(bare.launch.argv).toEqual(["claude"]);
+    expect(bare.launch.env).toEqual({ MODE: "plan" });
+  });
+
+  test("passes an explicit Codex daemon flag only once", () => {
+    const agents = { codex: { command: "codex", env: { MODE: "plan" } } };
+    const pane = classifyPaneCommand("codex --no-daemon --version", null, agents);
+    expect(pane.rawCommand).toBe("env MODE=plan codex --no-daemon --version");
+  });
+
+  test.skipIf(process.platform === "win32")("applies the pane override inside a clean agent environment", () => {
+    const agents = {
+      clean: { command: "env -i MODE=profile printenv", type: "claude", env: { EXTRA: "set" } },
+    };
+    const launch = resolveAgent(agents, "clean");
+    const pane = classifyPaneCommand("MODE=pane printenv MODE", launch);
+    const result = Bun.spawnSync(["sh", "-c", pane.rawCommand]);
+    expect(result.stdout.toString().trim()).toBe("pane");
+  });
+
+  test("inserts a brief after quoted hashes in a command substitution", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const command = `claude --append-system-prompt "$(printf '%s' "Review PR #67")"`;
+    await startSession(driver, io, {
+      host: null,
+      name: "nested-quotes",
+      cwd: dir,
+      worktree: dir,
+      launch: resolveAgent({}, "claude"),
+      brief: "Review",
+      layout: makeLayout({
+        windows: [{ name: null, panes: [makePane({ command: command + " # note" })] }],
+      }),
+    });
+    const run = driver.calls.open[0].opts.windows[0].panes[0].run;
+    expect(run.startsWith(command + " -- 'Read and follow")).toBe(true);
+    expect(run.endsWith("' # note")).toBe(true);
+  });
+
+  test("recognizes an agent followed immediately by a semicolon", () => {
+    const panes = [makePane({ command: "claude; printf done" }), makePane({ command: null })];
+    expect(resolvePaneConfiguration(panes, resolveAgent({}, "claude"))).toEqual(panes);
+  });
+
+  test("keeps a profile named resume and inserts pane positionals after the resume suffix", () => {
+    const agents = { worker: { command: "codex", args: ["--profile", "resume"] } };
+    const launch = resolveAgent(agents, "worker", { resume: true });
+    expect(classifyPaneCommand("<agent> --model small -- file", launch).launch.argv).toEqual([
+      "codex", "--no-daemon", "--profile", "resume", "--model", "small", "resume", "--last", "--", "file",
+    ]);
+  });
+
+  test("uses truncated remainder when either operand is a float", () => {
+    expect(renderBrief("{{ -7.5 % 2 }} {{ -7 % 2.0 }} {{ -7 % 2 }}")).toBe("-1.5 -1.0 1");
+  });
+
+  test.skipIf(process.platform === "win32")("searches the current directory for an entirely empty PATH", async () => {
+    const dir = await makeTempDir();
+    await writeEditorScript(dir, "edit-brief", `printf 'local' > "$1"`);
+    const cwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const brief = await loadBrief({ editor: true, env: { PATH: "", EDITOR: "edit-brief" } });
+      expect(brief.body).toBe("local");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("finds gvim on the Linux fallback list", async () => {
+    const dir = await makeTempDir();
+    await writeEditorScript(dir, "gvim", `printf 'gvim' > "$1"`);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    try {
+      expect((await loadBrief({ editor: true, env: { PATH: dir } })).body).toBe("gvim");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+});
+
+describe("literal pane and placeholder argument boundaries", () => {
+  test("keeps an explicit Kiro chat subcommand once on both hosts", () => {
+    const agents = { "kiro-cli": { command: "kiro-cli", args: ["--profile", "test"], env: { MODE: "x" } } };
+    const pane = classifyPaneCommand("kiro-cli chat --help", null, agents);
+    expect(pane.rawCommand).toBe("env MODE=x kiro-cli chat --profile test --help");
+    expect(pane.launch.argv).toEqual(["kiro-cli", "chat", "--profile", "test", "--help"]);
+  });
+
+  test("an escaped space before a hash leaves the outer semicolon active", () => {
+    const compound = String.raw`claude "$(printf x\ #tag)"; printf done`;
+    expect(classifyPaneCommand(compound, null)).toEqual({ kind: "command", raw: compound });
+  });
+
+  test("a quoted literal program inherits environment but excludes configured arguments", () => {
+    const agents = { claude: { command: "claude --permission-mode plan", env: { MODE: "plan" } } };
+    for (const launch of [null, resolveAgent(agents, "claude")]) {
+      const pane = classifyPaneCommand('"claude" --debug', launch, agents);
+      expect(pane.rawCommand).toBe('env MODE=plan "claude" --debug');
+      expect(pane.launch.argv).toEqual(["claude", "--debug"]);
+    }
+  });
+
+  test("uses the same clean Codex argv for matching and known Windows panes", async () => {
+    const agents = { codex: { command: "env -i MODE=profile codex", args: ["--profile", "fast"] } };
+    const cwd = await makeTempDir();
+    const { io } = createTrackedIo(cwd, { os: "windows" });
+    const command = "MODE=pane codex --version";
+    for (const launch of [resolveAgent(agents, "codex"), null]) {
+      const driver = createTestDriver();
+      await startSession(driver, io, {
+        host: null,
+        name: "clean-codex",
+        cwd,
+        worktree: cwd,
+        launch,
+        agents,
+        layout: makeLayout({ windows: [{ name: null, panes: [makePane({ command })] }] }),
+      });
+      expect(driver.calls.open[0].opts.windows[0].panes[0]).toMatchObject({
+        argv: ["env", "-i", "MODE=pane", "codex", "--no-daemon", "--profile", "fast", "--version"],
+        env: { MODE: "pane" },
+      });
+      expect(classifyPaneCommand(command, launch, agents).rawCommand).toBe(
+        "env -i MODE=pane codex --no-daemon --profile fast --version",
+      );
+    }
+  });
+
+  test("an env -i launch with no configured assignments still clears inherited variables", () => {
+    const launch = resolveAgent({ worker: { command: "env -i printenv", type: "claude" } }, "worker");
+    const pane = classifyPaneCommand("MODE=pane printenv", launch);
+    expect(pane.rawCommand).toBe("env -i MODE=pane printenv");
+    if (process.platform !== "win32") {
+      const run = Bun.spawnSync(["sh", "-c", pane.rawCommand], { env: { ...process.env, PARENT_ONLY: "1" } });
+      expect(run.exitCode).toBe(0);
+      expect(run.stdout.toString().trim()).toBe("MODE=pane");
+    }
+    expect(pane.launch.argv).toEqual(["env", "-i", "MODE=pane", "printenv"]);
+  });
+
+  test("keeps non-Codex option values named resume or fork with their option", () => {
+    for (const value of ["resume", "fork"]) {
+      const launch = resolveAgent({ worker: { command: "claude", args: ["--agent", value] } }, "worker", { resume: true });
+      expect(classifyPaneCommand("<agent> --verbose", launch).launch.argv).toEqual([
+        "claude", "--agent", value, "--verbose", "--continue",
+      ]);
+    }
+  });
+
+  test("places named pane positionals after the resolved resume suffix", () => {
+    const agents = { worker: { command: "codex", args: ["--profile", "resume"] } };
+    const pane = classifyPaneCommand("<agent:worker> --model small -- file", null, agents, { resume: true });
+    expect(pane.launch.argv).toEqual([
+      "codex", "--no-daemon", "--profile", "resume", "--model", "small", "resume", "--last", "--", "file",
+    ]);
+  });
+
+  test("honors a quoted assignment passed to env", () => {
+    const launch = resolveAgent({ worker: { command: "env -i MODE=config printenv", type: "claude" } }, "worker");
+    const pane = classifyPaneCommand("env 'MODE=pane' printenv MODE", launch);
+    expect(pane.rawCommand).toBe("env -i 'MODE=pane' printenv MODE");
+    expect(pane.launch.argv).toEqual(["env", "-i", "MODE=pane", "printenv", "MODE"]);
+  });
+
+  test("keeps a bare known executable when a wrapper has no configured environment", () => {
+    const agents = { claude: { command: "/bin/agent-wrapper", type: "claude" } };
+    const pane = classifyPaneCommand("claude", null, agents);
+    expect(pane.rawCommand).toBe("claude");
+    expect(pane.launch.argv).toEqual(["claude"]);
+
+    const exact = { claude: { command: "claude", args: ["--permission-mode", "plan"] } };
+    expect(classifyPaneCommand("claude", null, exact).launch.argv).toEqual([
+      "claude", "--permission-mode", "plan",
+    ]);
+  });
+
+  test("recognizes adjacent pipeline and background operators when choosing an empty pane", () => {
+    for (const command of ["claude|cat", "claude& wait"]) {
+      const panes = [makePane({ command }), makePane({ command: null })];
+      expect(resolvePaneConfiguration(panes, resolveAgent({}, "claude"))).toEqual(panes);
+    }
+  });
+});
+
+describe("literal session launch regressions", () => {
+  async function openPane(command, os, { launch = null, agents = {}, agentOpts = {}, brief = null } = {}) {
+    const cwd = await makeTempDir();
+    const { io } = createTrackedIo(cwd, { os });
+    const driver = createTestDriver();
+    await startSession(driver, io, {
+      host: null, name: "literal-pane", cwd, worktree: cwd, launch, agents, agentOpts, brief,
+      layout: makeLayout({ windows: [{ name: null, panes: [makePane({ command })] }] }),
+    });
+    return driver.calls.open[0].opts.windows[0].panes[0];
+  }
+
+  test("a literal env wrapper controls inherited profile variables on Windows", async () => {
+    const agents = { claude: { command: "claude", env: { MODE: "profile", OTHER: "value" } } };
+    for (const launch of [null, resolveAgent(agents, "claude")]) {
+      for (const flags of ["-u MODE", "-i", "-u MODE MODE=pane"]) {
+        const pane = await openPane(`env ${flags} claude --debug`, "windows", { launch, agents });
+        expect(pane.argv).toEqual(["env", ...flags.split(" "), "claude", "--debug"]);
+      }
+    }
+  });
+
+  test("matching and known Windows panes keep requested resume and fork suffixes once", async () => {
+    for (const [name, agentOpts, suffix] of [
+      ["claude", { resume: true }, ["--continue"]],
+      ["claude", { fork: { session: "old" } }, ["--resume", "old"]],
+      ["codex", { resume: true }, ["resume", "--last"]],
+      ["codex", { fork: { cwd: "/work", session: "old" } }, ["fork", "-C", "/work", "old"]],
+    ]) {
+      const agents = { [name]: { command: name, args: ["--model", "small"], env: { MODE: "profile" } } };
+      for (const launch of [resolveAgent(agents, name), resolveAgent(agents, name, agentOpts), null]) {
+        const pane = await openPane(name + " --debug", "windows", { launch, agents, agentOpts });
+        expect(pane.argv).toEqual([
+          name, ...(name === "codex" ? ["--no-daemon"] : []), "--model", "small", "--debug", ...suffix,
+        ]);
+      }
+    }
+  });
+
+  test("Windows chooses an exact executable key before its stem", async () => {
+    const agents = {
+      "claude.exe": { command: "claude.exe", env: { MODE: "exact" } },
+      claude: { command: "claude", env: { MODE: "stem" } },
+    };
+    for (const command of ["claude.exe", "/tools/claude.exe"]) {
+      expect(await openPane(command, "windows", { agents })).toMatchObject({
+        argv: [command], env: { MODE: "exact" },
+      });
+    }
+  });
+
+  test("a continued comment inside substitution does not expose its operators", () => {
+    for (const newline of ["\n", "\r\n"]) {
+      const command = "claude $(printf x \\" + newline + "# ); note\n)";
+      expect(classifyPaneCommand(command, null).kind).toBe("agent");
+    }
+  });
+
+  test("a brief reaches both hosts before a continued trailing comment", async () => {
+    for (const newline of ["\n", "\r\n"]) {
+      const command = "claude --debug \\" + newline + "# keep debug on";
+      const opts = { launch: resolveAgent({}, "claude"), brief: "Read me" };
+      const win = await openPane(command, "windows", opts);
+      expect(win.argv).toEqual(["claude", "--debug", "--", expect.stringContaining("Read and follow")]);
+      if (process.platform !== "win32") {
+        const posix = await openPane(command, "linux", opts);
+        const sh = Bun.spawnSync(["sh", "-c", 'claude() { printf "%s\\n" "$@"; }\n' + posix.run]);
+        expect(sh.exitCode).toBe(0);
+        expect(sh.stdout.toString().trim().split("\n")).toEqual([
+          "--debug", "--", expect.stringContaining("Read and follow"),
+        ]);
+      }
+    }
+  });
+
+  test("continuations preserve word boundaries and single-quoted newlines", () => {
+    const launch = resolveAgent({}, "claude");
+    const adjacent = classifyPaneCommand("claude left\\\n#right", launch);
+    expect(adjacent.launch.argv).toEqual(["claude", "left#right"]);
+    const quoted = classifyPaneCommand("claude 'left\\\n#right'", launch);
+    expect(quoted.launch.argv).toEqual(["claude", "left\\\n#right"]);
+  });
+
+  const kiro = { "kiro-cli": { command: "kiro-cli", args: ["--profile", "test"], env: { MODE: "x" } } };
+  test("an explicit Kiro subcommand omits chat-specific options", async () => {
+    for (const launch of [resolveAgent(kiro, "kiro-cli"), null]) {
+      const pane = await openPane("kiro-cli settings list", "windows", { agents: kiro, launch });
+      expect(pane.argv).toEqual(["kiro-cli", "settings", "list"]);
+      expect(classifyPaneCommand("kiro-cli settings list", launch, kiro).rawCommand).toBe(
+        "env MODE=x kiro-cli settings list",
+      );
+    }
+  });
+
+  test("Kiro chat following a continuation appears only once", () => {
+    for (const newline of ["\n", "\r\n"]) {
+      const command = "kiro-cli \\" + newline + "  chat --help";
+      const pane = classifyPaneCommand(command, null, kiro);
+      expect(pane.rawCommand).toBe("env MODE=x kiro-cli chat --profile test --help");
+      expect(pane.launch.argv).toEqual(["kiro-cli", "chat", "--profile", "test", "--help"]);
+    }
+  });
+
+  test("named and default pane options precede configured and pane positionals", () => {
+    const agents = { worker: { command: "codex", args: ["--profile", "work", "--", "configured"] } };
+    const launch = resolveAgent(agents, "worker");
+    for (const prefix of ["<agent:worker>", "<agent>"]) {
+      const pane = classifyPaneCommand(prefix + " --model small -- file", launch, agents, { resume: true });
+      expect(pane.launch.argv).toEqual([
+        "codex", "--no-daemon", "--profile", "work", "--model", "small", "resume", "--last", "--", "configured", "file",
+      ]);
+    }
+  });
+
+  test("a quoted executable keeps its clean environment without configured arguments", () => {
+    const agents = { worker: { command: "env -i MODE=pane printenv", type: "claude", args: ["MODE"] } };
+    const pane = classifyPaneCommand('"printenv" PARENT_ONLY', resolveAgent(agents, "worker"));
+    expect(pane.rawCommand).toBe('env -i MODE=pane "printenv" PARENT_ONLY');
+    expect(pane.launch.argv).toEqual(["env", "-i", "MODE=pane", "printenv", "PARENT_ONLY"]);
+    if (process.platform !== "win32") {
+      const sh = Bun.spawnSync(["sh", "-c", pane.rawCommand], {
+        env: { ...process.env, PARENT_ONLY: "inherited" },
+      });
+      expect(sh.exitCode).toBe(1);
+      expect(sh.stdout.toString()).toBe("");
+    }
   });
 });

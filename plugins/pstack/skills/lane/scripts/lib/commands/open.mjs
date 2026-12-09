@@ -777,6 +777,7 @@ async function openOneTarget({ context, rawName, target, request, config, briefT
     runCommands: true,
     focus: !request.background,
     project,
+    parentSession: effectiveParentSession,
     now: context.now,
   });
   if (epoch === null) {

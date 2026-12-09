@@ -59,6 +59,14 @@ export class ParityTimeoutError extends Error {
   }
 }
 
+class ParityInterruptedError extends Error {
+  constructor(signal) {
+    super(`parity run interrupted by ${signal}`);
+    this.name = "ParityInterruptedError";
+    this.signal = signal;
+  }
+}
+
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, "../..");
 const STUB_AGENT_PATH = join(MODULE_DIR, "stub-agent.mjs");
@@ -165,6 +173,7 @@ function defaultExecTool({
   env,
   timeoutMs = DEFAULT_TOOL_TIMEOUT_MS,
   onSpawn,
+  getInterruptedSignal,
 }) {
   const execCmd = tool === "lane" ? nodePath : binaryPath;
   const execArgs = tool === "lane" ? [binaryPath, ...argv] : argv;
@@ -211,6 +220,13 @@ function defaultExecTool({
     });
 
     child.once("exit", () => {
+      const sig = typeof getInterruptedSignal === "function" ? getInterruptedSignal() : null;
+      if (sig) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(new ParityInterruptedError(sig));
+        return;
+      }
       if (timedOut) {
         child.stdout?.destroy();
         child.stderr?.destroy();
@@ -219,7 +235,10 @@ function defaultExecTool({
     });
 
     child.once("close", (code) => {
-      if (timedOut) {
+      const sig = typeof getInterruptedSignal === "function" ? getInterruptedSignal() : null;
+      if (sig) {
+        finish(new ParityInterruptedError(sig));
+      } else if (timedOut) {
         finish(new ParityTimeoutError(tool, argv, timeoutMs));
       } else {
         finish(null, { code: code ?? 1, stdout, stderr });
@@ -700,6 +719,12 @@ export async function runParity(options = {}) {
     handlersAttached = true;
   }
 
+  const assertNotInterrupted = () => {
+    if (interruptedSignal) {
+      throw new ParityInterruptedError(interruptedSignal);
+    }
+  };
+
   try {
     if (needsAnyToolExecution) {
       const recordHandle = (handle) => {
@@ -773,6 +798,7 @@ export async function runParity(options = {}) {
           socketInfo: ownedSocketInfo,
           onHandle: recordHandle,
         });
+        assertNotInterrupted();
         rexSocketDir = assertRunCreatedSocketDir(rexServerHandle?.socketDir, {
           ownedSocketDir,
           runRoot,
@@ -805,6 +831,7 @@ export async function runParity(options = {}) {
           prefix: runPrefix,
         });
       }
+      assertNotInterrupted();
 
       templateRepoDir = join(runRoot, "_tpl");
       const tplTmp = join(runRoot, "_tmp");
@@ -820,6 +847,7 @@ export async function runParity(options = {}) {
     }
 
     const runSingleTool = async (tool, parityCase, caseIdx) => {
+      assertNotInterrupted();
       const binaryPath = tool === "workrex" ? workrexBinary : laneInfo.path;
       const expanded = expandCase(parityCase, {
         prefix: runPrefix,
@@ -933,10 +961,12 @@ export async function runParity(options = {}) {
                 onSpawn: (child) => {
                   activeToolChild = child;
                 },
+                getInterruptedSignal: () => interruptedSignal,
               });
             } finally {
               activeToolChild = null;
             }
+            assertNotInterrupted();
             if (tool === "lane" && res.code === 70) {
               slotResult = { missing: true, reason: "not implemented (exit 70 in setup)" };
               return slotResult;
@@ -997,10 +1027,12 @@ export async function runParity(options = {}) {
             onSpawn: (child) => {
               activeToolChild = child;
             },
+            getInterruptedSignal: () => interruptedSignal,
           });
         } finally {
           activeToolChild = null;
         }
+        assertNotInterrupted();
 
         if (tool === "lane" && mainRes.code === 70) {
           slotResult = { missing: true, reason: "not implemented (exit 70)" };
@@ -1216,7 +1248,7 @@ export async function runParity(options = {}) {
       }
     }
 
-    if (writeBaseline) {
+    if (writeBaseline && !interruptedSignal) {
       const outPath = resolve(writeBaseline);
       mkdirSync(dirname(outPath), { recursive: true });
       writeFileSync(outPath, `${JSON.stringify({ version: 1, cases: baselineCases }, null, 2)}\n`, "utf8");

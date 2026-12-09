@@ -61,7 +61,7 @@ Positional argument: optional `[BRANCH_NAME]` (required unless `--pr` or `-A/--a
 
 ## Output
 
-- **Auto-name (`-A`):** writes `  Branch: <generated>\n` to stdout. (`lane` prints no progress spinner per `plan.md`.)
+- **Auto-name (`-A`):** writes `Branch: <generated>` indented by two spaces to stdout. (`lane` prints no progress spinner per `plan.md`.)
 - **Multi-lane header** (only when creating more than one lane):
   - Normal: `Preparing to create <N> worktrees...\n`
   - Dry-run: `Dry run for <N> worktrees:\n`
@@ -71,16 +71,13 @@ Positional argument: optional `[BRANCH_NAME]` (required unless `--pr` or `-A/--a
 - **Local lane success:**
   - If `post_create` hooks ran: `✓ Setup complete\n`
   - `✓ Successfully created worktree and <mux> <window|session> for '<branch>'\n`
-  - If a base was resolved: `  Base: <base>\n`
-  - `  Worktree: <worktree>\n`
-  - `  Handle: <handle>\n` (or handle printed on success; parity output matches Workrex's `Worktree:`/`Base:` lines and prints the handle)
+  - Indented detail lines (two leading spaces): `Base: <base>` (when resolved), `Worktree: <worktree>`, and `Handle: <handle>`.
   - If `--with-changes`:
     - stderr (before setup): `Transfer backup kept in git stash: <sha>\n`
-    - stdout: `✓ Moved uncommitted changes from <source>\n` followed by `  Changes that were not moved remain in the original worktree\n` or `  Original worktree is now clean\n`
+    - stdout: `✓ Moved uncommitted changes from <source>` followed by an indented line (`Changes that were not moved remain in the original worktree` or `Original worktree is now clean`).
 - **Remote lane success:**
   - `✓ Successfully created remote workspace and <mux> <window|session> for '<branch>' on '<host>'\n`
-  - If a base was resolved: `  Base: <base>\n`
-  - `  Worktree: <host>:<worktree>\n`
+  - Indented detail lines (two leading spaces): `Base: <base>` (when resolved) and `Worktree: <host>:<worktree>`.
 - **`--headless` without `--json`:**
   ```text
   ✓ Successfully provisioned headless worktree for '<branch>'

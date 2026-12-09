@@ -615,6 +615,58 @@ exit 3`,
     );
   });
 
+  test("maps empty POSIX PATH segments to '.' in position and recognizes code as a Linux fallback editor", async () => {
+    const dir = await makeTempDir();
+    const cwdDir = join(dir, "cwd");
+    const laterDir = join(dir, "later");
+    await mkdir(cwdDir, { recursive: true });
+    await mkdir(laterDir, { recursive: true });
+
+    if (process.platform !== "win32") {
+      await writeEditorScript(cwdDir, "nano", `printf 'from cwd empty path\\n' > "$1"`);
+      await writeEditorScript(laterDir, "nano", `printf 'from later path\\n' > "$1"`);
+
+      const origCwd = process.cwd();
+      process.chdir(cwdDir);
+      try {
+        const leadingEmpty = await loadBrief({
+          editor: true,
+          env: { VISUAL: "", EDITOR: "", PATH: `:${laterDir}` },
+        });
+        expect(leadingEmpty).toEqual({
+          frontmatter: null,
+          body: "from cwd empty path",
+        });
+
+        const trailingEmpty = await loadBrief({
+          editor: true,
+          env: { VISUAL: "", EDITOR: "", PATH: `${laterDir}:` },
+        });
+        expect(trailingEmpty).toEqual({
+          frontmatter: null,
+          body: "from later path",
+        });
+      } finally {
+        process.chdir(origCwd);
+      }
+    }
+
+    if (process.platform === "linux") {
+      const codeOnlyDir = join(dir, "code-only");
+      await mkdir(codeOnlyDir, { recursive: true });
+      await writeEditorScript(codeOnlyDir, "code", `printf 'from linux code fallback\\n' > "$1"`);
+
+      const fromCode = await loadBrief({
+        editor: true,
+        env: { PATH: codeOnlyDir },
+      });
+      expect(fromCode).toEqual({
+        frontmatter: null,
+        body: "from linux code fallback",
+      });
+    }
+  });
+
   test("rejects mutually exclusive brief flags", async () => {
     const dir = await makeTempDir();
     const file = join(dir, "brief.md");
@@ -869,7 +921,7 @@ describe("renderBrief", () => {
     expect(renderBrief("A  {%+ if true %}B{%+ endif %}  C", {})).toBe("A  B  C");
   });
 
-  test("handles raw blocks with braces/quotes, comment-bounded Unicode whitespace trim, slugify transliteration, escapes, and code-point indexing", () => {
+  test("handles raw blocks with braces/quotes, comment-bounded Unicode whitespace trim, ASCII-only slugify, escapes, and code-point indexing", () => {
     expect(renderBrief("{% raw %}Literal {% marker{% endraw %}", {})).toBe("Literal {% marker");
     expect(renderBrief("{% raw %}Use {% it's %} here{% endraw %}", {})).toBe("Use {% it's %} here");
 
@@ -878,10 +930,9 @@ describe("renderBrief", () => {
     );
     expect(renderBrief("a\u00a0{{- b -}}\u00a0c", { b: "B" })).toBe("aBc");
 
-    expect(renderBrief("{{ s | slugify }}", { s: "Café über naïve ß æ" })).toBe(
-      "cafe-uber-naive-ss-ae",
-    );
-    expect(renderBrief("{{ s | slugify }}", { s: "résumé" })).toBe("resume");
+    expect(renderBrief("{{ s | slugify }}", { s: "Café über naïve ß æ" })).toBe("caf-ber-na-ve");
+    expect(renderBrief("{{ s | slugify }}", { s: "résumé" })).toBe("r-sum");
+    expect(renderBrief("{{ s | slugify }}", { s: "Café résumé" })).toBe("caf-r-sum");
 
     expect(renderBrief("{{ '\\u00e9\\x41' }}", {})).toBe("éA");
     expect(renderBrief("{{ agent[0] }}:{{ agent[-1] }}:{{ agent | length }}", { agent: "😀abc" })).toBe(
@@ -968,6 +1019,69 @@ describe("renderBrief", () => {
       "error",
       "Template uses undefined variable or property",
     );
+  });
+
+  test("shares enclosing scope for {% set %} inside {% if %} while isolating sibling branches", () => {
+    expect(
+      renderBrief('{% set x = "outer" %}{% if true %}{% set x = "inner" %}{% endif %}{{ x }}', {}),
+    ).toBe("inner");
+
+    const branchAssign =
+      '{% if flag %}{% set label = "yes" %}{% else %}{% set label = "no" %}{% endif %}{{ label }}';
+    expect(renderBrief(branchAssign, { flag: true })).toBe("yes");
+    expect(renderBrief(branchAssign, { flag: false })).toBe("no");
+
+    expectLaneErrorSync(
+      () => renderBrief("{% if false %}{% set a = 1 %}{% else %}{{ a }}{% endif %}", {}),
+      "error",
+      /^Template uses undefined variables: a\nAvailable variables: $/,
+    );
+  });
+
+  test("matches MiniJinja loop boundaries, nested default paths, else-less inline conditionals, ASCII slugify, and Euclidean/float arithmetic", () => {
+    expect(
+      renderBrief(
+        '{% for i in ["x", "y"] %}[{{ loop.previtem }}:{{ i }}:{{ loop.nextitem }}]{% endfor %}',
+        {},
+      ),
+    ).toBe("[:x:y][x:y:]");
+
+    expect(
+      renderBrief(
+        '{% for i in ["x", "y"] %}[{{ loop.previtem | default("none-prev") }}:{{ i }}:{{ loop.nextitem | default("none-next") }}]{% endfor %}',
+        {},
+      ),
+    ).toBe("[none-prev:x:y][x:y:none-next]");
+
+    expect(renderBrief('{{ row.missing.name | default("fallback") }}', { row: {} })).toBe(
+      "fallback",
+    );
+    expect(renderBrief('{{ missing.name | default("fallback") }}', {})).toBe("fallback");
+
+    expect(renderBrief("{{ ('-debug' if agent) | default('-normal') }}", { agent: null })).toBe(
+      "-normal",
+    );
+    expect(renderBrief("{{ '-debug' if agent }}", { agent: null })).toBe("");
+    expect(renderBrief("{{ '-debug' if agent }}", { agent: "claude" })).toBe("-debug");
+
+    expect(renderBrief('{{ "Café résumé" | slugify }}', {})).toBe("caf-r-sum");
+
+    expect(
+      renderBrief(
+        [
+          "{{ -7 // 3 }}",
+          "{{ -7 % 3 }}",
+          "{{ 7 // -3 }}",
+          "{{ 7 % -3 }}",
+          "{{ -7 // -3 }}",
+          "{{ -7 % -3 }}",
+          "{{ 10 / 5 }}",
+          "{{ 2.0 }}",
+          "{{ 1.5 + 0.5 }}",
+        ].join("|"),
+        {},
+      ),
+    ).toBe("-3|2|-2|1|3|2|2.0|2.0|2.0");
   });
 });
 
@@ -1465,7 +1579,9 @@ describe("startSession", () => {
       "env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch claude --model sonnet --verbose --continue",
     );
     expect(panes[3].run).toBe("codex --yolo");
-    expect(panes[4].run).toBe("OVERRIDE_KEY=from-pane claude --debug");
+    expect(panes[4].run).toBe(
+      "env SHARED_KEY=from-launch OVERRIDE_KEY=from-pane claude --model sonnet --debug",
+    );
   });
 
   test("routes <agent> <extra> through resolveAgent before fork/resume without duplicating launchFlags", async () => {
@@ -1547,7 +1663,7 @@ describe("startSession", () => {
 
     expect(panes[3].agent).toBe(true);
     expect(panes[3].run).toMatch(
-      /^env SHARED_KEY=from-launch claude --model "\$REVIEW_MODEL" -- 'Read and follow the instructions in \.lane\/brief-/,
+      /^env SHARED_KEY=from-launch claude --model sonnet --model "\$REVIEW_MODEL" -- 'Read and follow the instructions in \.lane\/brief-/,
     );
 
     await expectLaneErrorAsync(
@@ -1565,6 +1681,296 @@ describe("startSession", () => {
       "error",
       /Prompt provided, but no pane is configured to run the agent 'main'/,
     );
+  });
+
+  test("trims YAML block-scalar newlines and inserts prompts before unquoted inline # comments", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const claudeLaunch = resolveAgent({}, "claude");
+
+    await startSession(driver, io, {
+      host: null,
+      name: "block-scalar-and-comments",
+      cwd: dir,
+      worktree: dir,
+      launch: claudeLaunch,
+      brief: "Check block scalars and comments",
+      layout: makeLayout({
+        windows: [
+          {
+            name: null,
+            panes: [
+              makePane({ command: "claude --model opus\n" }),
+              makePane({ command: "<agent>\r\n", split: "horizontal" }),
+              makePane({ command: 'claude --model "$M" # start agent', split: "vertical" }),
+              makePane({ command: 'claude --tag "#1"', split: "vertical" }),
+            ],
+          },
+        ],
+      }),
+    });
+
+    const panes = driver.calls.open[0].opts.windows[0].panes;
+    expect(panes.map((p) => p.agent)).toEqual([true, true, true, true]);
+    expect(panes[0].run).toMatch(
+      /^claude --model opus -- 'Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.'$/,
+    );
+    expect(panes[1].run).toMatch(
+      /^claude -- 'Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.'$/,
+    );
+    expect(panes[2].run).toMatch(
+      /^claude --model "\$M" -- 'Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.' # start agent$/,
+    );
+    expect(panes[3].run).toMatch(
+      /^claude --tag "#1" -- 'Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.'$/,
+    );
+  });
+
+  test("recognizes compound agent commands in resolvePaneConfiguration without injecting <agent> into adjacent empty panes", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const launch = resolveAgent({}, "claude");
+
+    const inputPanes = [
+      makePane({ command: "claude --continue || claude" }),
+      makePane({ command: null, split: "horizontal" }),
+    ];
+    const configured = resolvePaneConfiguration(inputPanes, launch);
+    expect(configured[0].command).toBe("claude --continue || claude");
+    expect(configured[1].command).toBeNull();
+
+    const res = await startSession(driver, io, {
+      host: null,
+      name: "compound-no-inject",
+      cwd: dir,
+      worktree: dir,
+      launch,
+      layout: makeLayout({
+        windows: [{ name: null, panes: inputPanes }],
+      }),
+    });
+
+    expect(res.launch).toBeNull();
+    expect(driver.calls.open[0].opts.windows[0].panes).toEqual([
+      { run: "claude --continue || claude" },
+      { split: "horizontal" },
+    ]);
+  });
+
+  test("handles quoted executable paths, inline env overrides, and known-agent opts.agents env prefixes on POSIX and Windows", async () => {
+    const dir = await makeTempDir();
+    const { io: linuxIo } = createTrackedIo(dir, { os: "linux" });
+    const { io: winIo } = createTrackedIo(dir, { os: "windows" });
+
+    const configuredLaunch = resolveAgent(
+      {
+        main: {
+          command: "claude",
+          type: "claude",
+          args: ["--permission-mode", "plan"],
+          env: { SHARED_KEY: "from-launch", OVERRIDE_KEY: "from-launch" },
+        },
+      },
+      "main",
+      { resume: true },
+    );
+    const agents = {
+      codex: {
+        command: "codex",
+        type: "codex",
+        args: ["--profile", "fast"],
+        env: { CODEX_TOKEN: "secret" },
+      },
+    };
+
+    const linuxDriver = createTestDriver();
+    await startSession(linuxDriver, linuxIo, {
+      host: null,
+      name: "quoted-and-known-posix",
+      cwd: dir,
+      worktree: dir,
+      launch: configuredLaunch,
+      agents,
+      layout: makeLayout({
+        windows: [
+          {
+            name: null,
+            panes: [
+              makePane({ command: '"/path/to/claude" --model "$REVIEW_MODEL"' }),
+              makePane({ command: "OVERRIDE_KEY=from-pane claude --debug", split: "horizontal" }),
+              makePane({ command: 'codex --model "$M"', split: "vertical" }),
+            ],
+          },
+        ],
+      }),
+    });
+
+    const linuxPanes = linuxDriver.calls.open[0].opts.windows[0].panes;
+    expect(linuxPanes.map((p) => p.agent)).toEqual([true, true, true]);
+    expect(linuxPanes[0].run).toBe(
+      'env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch claude --permission-mode plan --continue --model "$REVIEW_MODEL"',
+    );
+    expect(linuxPanes[1].run).toBe(
+      "env SHARED_KEY=from-launch OVERRIDE_KEY=from-pane claude --permission-mode plan --continue --debug",
+    );
+    expect(linuxPanes[2].run).toBe(
+      'env CODEX_TOKEN=secret codex --no-daemon --profile fast --model "$M"',
+    );
+
+    const nullLaunchDriver = createTestDriver();
+    await startSession(nullLaunchDriver, linuxIo, {
+      host: null,
+      name: "known-codex-null-launch-posix",
+      cwd: dir,
+      worktree: dir,
+      launch: null,
+      agents,
+      layout: makeLayout({
+        windows: [{ name: null, panes: [makePane({ command: 'codex --model "$M"' })] }],
+      }),
+    });
+    expect(nullLaunchDriver.calls.open[0].opts.windows[0].panes[0]).toMatchObject({
+      agent: true,
+      run: 'env CODEX_TOKEN=secret codex --no-daemon --profile fast --model "$M"',
+    });
+
+    const winDriver = createTestDriver();
+    await startSession(winDriver, winIo, {
+      host: null,
+      name: "known-codex-win",
+      cwd: dir,
+      worktree: dir,
+      launch: null,
+      agents,
+      layout: makeLayout({
+        windows: [{ name: null, panes: [makePane({ command: 'codex --model "$M"' })] }],
+      }),
+    });
+    const winPane = winDriver.calls.open[0].opts.windows[0].panes[0];
+    expect("run" in winPane).toBe(false);
+    expect(winPane.agent).toBe(true);
+    expect(winPane.env).toEqual({ CODEX_TOKEN: "secret" });
+    expect(winPane.argv).toEqual(["codex", "--no-daemon", "--model", "$M"]);
+  });
+
+  test("preserves pre-resolved flags and fork/resume suffixes on <agent> <extra> when opts.agents omits launch.agent or agentOpts is empty", async () => {
+    const dir = await makeTempDir();
+    const { io: linuxIo } = createTrackedIo(dir, { os: "linux" });
+    const { io: winIo } = createTrackedIo(dir, { os: "windows" });
+
+    const preForkedCodex = resolveAgent({}, "codex", {
+      fork: { session: "s1", worktree: "/tmp/wt" },
+    });
+
+    const dForkWithOpts = createTestDriver();
+    await startSession(dForkWithOpts, linuxIo, {
+      host: null,
+      name: "prefork-with-opts",
+      cwd: dir,
+      worktree: dir,
+      launch: preForkedCodex,
+      agents: {},
+      agentOpts: { fork: { session: "s1", worktree: "/tmp/wt" } },
+      layout: makeLayout({
+        windows: [
+          {
+            name: null,
+            panes: [
+              makePane({ command: "<agent> --model o3" }),
+              makePane({ command: "<agent> --no-daemon --model o3", split: "horizontal" }),
+            ],
+          },
+        ],
+      }),
+    });
+    expect(dForkWithOpts.calls.open[0].opts.windows[0].panes[0].run).toBe(
+      "codex --no-daemon --model o3 fork -C /tmp/wt s1",
+    );
+    expect(dForkWithOpts.calls.open[0].opts.windows[0].panes[1].run).toBe(
+      "codex --no-daemon --model o3 fork -C /tmp/wt s1",
+    );
+
+    const dForkEmptyOpts = createTestDriver();
+    await startSession(dForkEmptyOpts, linuxIo, {
+      host: null,
+      name: "prefork-empty-opts",
+      cwd: dir,
+      worktree: dir,
+      launch: preForkedCodex,
+      agents: {},
+      agentOpts: {},
+      layout: makeLayout({
+        windows: [
+          {
+            name: null,
+            panes: [
+              makePane({ command: "<agent> --model o3" }),
+              makePane({ command: "<agent> --no-daemon --model o3", split: "horizontal" }),
+            ],
+          },
+        ],
+      }),
+    });
+    expect(dForkEmptyOpts.calls.open[0].opts.windows[0].panes[0].run).toBe(
+      "codex --no-daemon --model o3 fork -C /tmp/wt s1",
+    );
+    expect(dForkEmptyOpts.calls.open[0].opts.windows[0].panes[1].run).toBe(
+      "codex --no-daemon --model o3 fork -C /tmp/wt s1",
+    );
+
+    const namedProfiles = {
+      fast: {
+        command: "claude --model haiku",
+        type: "claude",
+        args: [],
+        env: {},
+      },
+    };
+    const preResumedNamed = resolveAgent(namedProfiles, "fast", { resume: true });
+
+    const dNamedOmitted = createTestDriver();
+    await startSession(dNamedOmitted, winIo, {
+      host: null,
+      name: "named-omitted-agents",
+      cwd: dir,
+      worktree: dir,
+      launch: preResumedNamed,
+      agents: {},
+      agentOpts: {},
+      layout: makeLayout({
+        windows: [{ name: null, panes: [makePane({ command: "<agent> --verbose" })] }],
+      }),
+    });
+    expect(dNamedOmitted.calls.open[0].opts.windows[0].panes[0].argv).toEqual([
+      "claude",
+      "--model",
+      "haiku",
+      "--verbose",
+      "--continue",
+    ]);
+
+    const dNamedEmptyOpts = createTestDriver();
+    await startSession(dNamedEmptyOpts, winIo, {
+      host: null,
+      name: "named-empty-agent-opts",
+      cwd: dir,
+      worktree: dir,
+      launch: preResumedNamed,
+      agents: namedProfiles,
+      agentOpts: {},
+      layout: makeLayout({
+        windows: [{ name: null, panes: [makePane({ command: "<agent> --verbose" })] }],
+      }),
+    });
+    expect(dNamedEmptyOpts.calls.open[0].opts.windows[0].panes[0].argv).toEqual([
+      "claude",
+      "--model",
+      "haiku",
+      "--verbose",
+      "--continue",
+    ]);
   });
 
   test("does not inject <agent> into an explicit whitespace pane command", async () => {

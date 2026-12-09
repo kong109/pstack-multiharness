@@ -1,0 +1,1 @@
+- Fix `drivers/rex.mjs` `put()` on Rex servers with zero sessions by creating a temporary session, retrying `rex cp` (including missing-parent-directory creation), and killing the temporary session in `finally`.

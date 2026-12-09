@@ -2035,27 +2035,50 @@ function pickDeferredSpawnCwd(context, isRemote, repo, worktree) {
   return pickSafeLocalCwd(context, repo, worktree);
 }
 
+/** @type {readonly Lane["mux"][]} */
+const REMOTE_MUX_ORDER = ["rex", "tuios", "herdr"];
+
+/** @type {ReadonlySet<string>} */
+const REMOTE_MUX_SET = new Set(REMOTE_MUX_ORDER);
+
+/**
+ * @param {Config["hosts"][string] | null | undefined} entry
+ * @returns {Lane["mux"][]}
+ */
+function configuredRemoteMuxes(entry) {
+  /** @type {Lane["mux"][]} */
+  const muxes = [];
+  if (entry) {
+    for (const id of REMOTE_MUX_ORDER) {
+      if (entry[id]) muxes.push(id);
+    }
+  }
+  return muxes.length > 0 ? muxes : ["rex"];
+}
+
 /**
  * @param {Config} config
  * @param {string} host
  * @returns {Lane["mux"]}
  */
 function inferRemoteMux(config, host) {
-  const entry = config?.hosts?.[host];
-  if (entry) {
-    if (entry.rex) return "rex";
-    if (entry.tuios) return "tuios";
-    if (entry.herdr) return "herdr";
-  }
-  return "rex";
+  return configuredRemoteMuxes(config?.hosts?.[host])[0];
+}
+
+/**
+ * @param {unknown} raw
+ * @returns {Lane["mux"] | null}
+ */
+function optionalMux(raw) {
+  return typeof raw === "string" && raw.length > 0 ? /** @type {Lane["mux"]} */ (raw) : null;
 }
 
 /**
  * Tear down a lane or worktree: session, hooks, trust, worktree, branch, and pointer.
  *
  * @param {Context} context
- * @param {Target} target
- * @param {RemoveOpts} opts
+ * @param {Target & { mux?: Lane["mux"] | null }} target
+ * @param {RemoveOpts & { mux?: Lane["mux"] | null }} opts
  * @returns {Promise<void>}
  */
 export async function removeLane(context, target, opts) {
@@ -2072,7 +2095,9 @@ export async function removeLane(context, target, opts) {
   const handle = lane?.handle || pathBaseName(worktree) || worktree;
   let branch = target.branch ?? lane?.branch ?? null;
   const config = await context.config();
-  const mux = lane?.mux ?? (isRemote ? inferRemoteMux(config, host) : null);
+  const explicitMux = optionalMux(opts?.mux) ?? optionalMux(target?.mux);
+  /** @type {Lane["mux"] | null} */
+  let mux = lane?.mux ?? null;
   const homecomingStage = lane?.homecoming?.stage ?? null;
   const isHomecomingCleanupOnly =
     isRemote && (homecomingStage === "merged" || homecomingStage === "pulled");
@@ -2083,6 +2108,19 @@ export async function removeLane(context, target, opts) {
   let io;
 
   if (isRemote) {
+    if (explicitMux !== null && !REMOTE_MUX_SET.has(explicitMux)) {
+      if (explicitMux === "tmux") {
+        throw new LaneError(
+          "error",
+          `tmux hosts local lanes only and cannot remove a worktree on "${host}"; valid remote multiplexers are ${REMOTE_MUX_ORDER.join(", ")}`,
+        );
+      }
+      throw new LaneError(
+        "error",
+        `unknown multiplexer "${explicitMux}"; valid remote multiplexers are ${REMOTE_MUX_ORDER.join(", ")}`,
+      );
+    }
+
     /**
      * @param {string} reason
      * @param {string} refusalMessage
@@ -2099,8 +2137,6 @@ export async function removeLane(context, target, opts) {
       throw new LaneError("error", refusalMessage);
     };
 
-    /** @type {string | null} */
-    let muxHost = null;
     const hostEntry =
       config?.hosts && Object.hasOwn(config.hosts, host) ? config.hosts[host] : null;
     if (!hostEntry) {
@@ -2112,28 +2148,52 @@ export async function removeLane(context, target, opts) {
       return;
     }
 
-    try {
-      muxHost = await context.hostName(host, /** @type {Lane["mux"]} */ (mux));
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      await handleRemoteUnavailable(
-        reason,
-        `Cannot remove '${handle}'; pass --force to forget it locally: ${reason}`,
-      );
-      return;
-    }
+    const fixedMux = mux ?? explicitMux;
+    const candidateMuxes = fixedMux ? [fixedMux] : configuredRemoteMuxes(hostEntry);
 
     let reachable = false;
+    let anyConfigured = false;
+    let configReason = "";
     let reachReason = "host unreachable";
-    try {
-      driver = await context.driverFor(/** @type {Lane["mux"]} */ (mux));
-      reachable = Boolean(await driver.available(muxHost));
-    } catch (err) {
-      reachable = false;
-      reachReason = err instanceof Error ? err.message : String(err);
+
+    for (const candidateMux of candidateMuxes) {
+      /** @type {string | null} */
+      let muxHost = null;
+      try {
+        muxHost = await context.hostName(host, candidateMux);
+      } catch (err) {
+        configReason = err instanceof Error ? err.message : String(err);
+        continue;
+      }
+
+      if (typeof muxHost !== "string" || muxHost.trim().length === 0) {
+        configReason = `host "${host}" has no "${candidateMux}" name configured`;
+        continue;
+      }
+
+      anyConfigured = true;
+      try {
+        const candidateDriver = await context.driverFor(candidateMux);
+        if (await candidateDriver.available(muxHost)) {
+          mux = candidateMux;
+          driver = candidateDriver;
+          reachable = true;
+          break;
+        }
+        reachReason = "host unreachable";
+      } catch (err) {
+        reachReason = err instanceof Error ? err.message : String(err);
+      }
     }
 
     if (!reachable) {
+      if (!anyConfigured) {
+        await handleRemoteUnavailable(
+          configReason,
+          `Cannot remove '${handle}'; pass --force to forget it locally: ${configReason}`,
+        );
+        return;
+      }
       await handleRemoteUnavailable(
         reachReason,
         `Cannot reach '${host}' to remove '${handle}'; nothing was removed (pass --force to forget it locally)`,

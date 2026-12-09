@@ -264,14 +264,14 @@ function isExecutableFile(filePath) {
 
 /**
  * @param {Record<string, string | undefined> | undefined} env
- * @returns {string}
+ * @returns {string | undefined}
  */
 function getLookupPath(env) {
   if (env !== undefined) {
-    if (Object.hasOwn(env, "PATH")) return env.PATH ?? "";
-    if (Object.hasOwn(env, "Path")) return env.Path ?? "";
+    if (Object.hasOwn(env, "PATH")) return env.PATH;
+    if (Object.hasOwn(env, "Path")) return env.Path;
   }
-  return process.env.PATH ?? process.env.Path ?? "";
+  return process.env.PATH ?? process.env.Path;
 }
 
 /**
@@ -308,7 +308,7 @@ function resolveExecutable(bin, envObj) {
   }
 
   const rawPath = getLookupPath(envObj);
-  if (rawPath.length === 0) return null;
+  if (rawPath === undefined) return null;
   const dirs = isWin
     ? rawPath.split(delimiter).filter((dir) => dir.length > 0)
     : rawPath.split(delimiter).map((dir) => (dir === "" ? "." : dir));
@@ -340,6 +340,7 @@ function fallbackEditorCandidates() {
     "code",
     "subl",
     "gedit",
+    "gvim",
     "kate",
   ];
 }
@@ -2021,10 +2022,9 @@ function evaluateExpr(expr, scope, lenient = false) {
             renderError("operator '%' requires numeric operands");
           }
           if (rNum === 0) renderError("modulo by zero");
-          let r = lNum % rNum;
-          if (r < 0) r += Math.abs(rNum);
-          const res = r === 0 ? 0 : r;
-          return eitherFloat ? makeFloat(res) : res;
+          const r = lNum % rNum;
+          if (eitherFloat) return makeFloat(r);
+          return r < 0 ? r + Math.abs(rNum) : Math.abs(r);
         }
         default:
           renderError(`unknown operator '${expr.op}'`);

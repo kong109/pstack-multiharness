@@ -144,6 +144,7 @@ print "published";
 `;
 
 const WINDOWS_PUBLISH = String.raw`
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 trap { [Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 1 }
 $data = $env:LANE_TRUST_PUBLISH | ConvertFrom-Json
@@ -227,9 +228,6 @@ try {
 const hostRuntimes = new WeakMap();
 
 /**
- * Run a small Node/JS helper script via `io.exec`, falling back to `process.execPath`
- * when `node` is not on the local `PATH`.
- *
  * @param {Io} io
  * @param {string} script
  * @param {string[]} [args]
@@ -238,15 +236,16 @@ const hostRuntimes = new WeakMap();
 async function execJs(io, script, args = []) {
   const tail = args.length > 0 ? ["-e", script, "--", ...args] : ["-e", script];
   const cached = hostRuntimes.get(io);
-  if (cached) return io.exec([cached, ...tail], {});
-  let binary = "node";
+  let binary = cached ?? "node";
+  if (binary !== "node" || script === PUBLISH_SCRIPT) return io.exec([binary, ...tail], {});
   let res;
   try {
     res = await io.exec([binary, ...tail], {});
   } catch (err) {
-    if (err.code !== "ENOENT" && !/ENOENT|executable not found/i.test(err.message)) throw err;
+    if (!["ENOENT", "ENOEXEC", "EACCES"].includes(err.code) &&
+        !/ENOENT|ENOEXEC|EACCES|executable not found/i.test(err.message)) throw err;
   }
-  if (!res || res.code === 127) {
+  if (!res || res.code === 127 || (!cached && res.code !== 0)) {
     binary = process.execPath;
     res = await io.exec([binary, ...tail], {});
   }

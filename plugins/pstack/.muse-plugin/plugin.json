@@ -351,6 +351,11 @@
         "enabledDefault": true
       },
       {
+        "id": "remote-lanes",
+        "path": "skills/remote-lanes/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "setup-pstack",
         "path": "skills/setup-pstack/SKILL.md",
         "enabledDefault": true

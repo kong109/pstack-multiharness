@@ -4,7 +4,7 @@ Start with the [README](../README.md) for installation and your first task.
 
 ## Slash commands
 
-The package includes 84 skill directories: 60 public skills and 24 `principle-*` references. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
+The package includes 85 skill directories: 61 public skills and 24 `principle-*` references. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
 
 Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 
@@ -70,6 +70,7 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/tackle` | resolve GitHub issues in order through pstack into one run branch, approve the landing PR, and merge approved landings to main one at a time |
 | `/lane` | manage git worktrees and multiplexer lanes across local and remote hosts through the lane CLI |
 | `/coordinator` | orchestrate multiple lanes through the `lane` CLI to spawn, monitor, steer, merge, and prune worktree agents |
+| `/remote-lanes` | run GitHub issues in parallel as unattended coordinator lanes on remote hosts with `lane` and `tackle`, then monitor, recover, and land them |
 
 ## Fork-specific workflows
 

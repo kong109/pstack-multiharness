@@ -848,6 +848,45 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
     expect(await readFile(join(to, "d2"), "utf8")).toBe("keep-existing-file");
   });
 
+  test("unlinks top-level destination symlinks when copying a directory so writes stay inside destination and copies are independent", async () => {
+    const base = await makeTempDir();
+    const from = join(base, "from");
+    const to = join(base, "to");
+    const outside = join(base, "outside");
+    await mkdir(join(from, "outside-link"), { recursive: true });
+    await mkdir(join(from, "shared-dir"), { recursive: true });
+    await mkdir(to, { recursive: true });
+    await mkdir(outside, { recursive: true });
+
+    await writeFile(join(from, "outside-link", "payload.txt"), "inside-copy");
+    await writeFile(join(outside, "existing.txt"), "outside-original");
+    await symlink(outside, join(to, "outside-link"));
+
+    await writeFile(join(from, "shared-dir", "data.txt"), "v1");
+
+    const io = makeLocalIo(base);
+    await syncFiles(io, { from, to, copy: ["outside-link"], symlink: ["shared-dir"] });
+
+    const outMeta = await lstat(join(to, "outside-link"));
+    expect(outMeta.isSymbolicLink()).toBe(false);
+    expect(outMeta.isDirectory()).toBe(true);
+    expect(await readFile(join(to, "outside-link", "payload.txt"), "utf8")).toBe("inside-copy");
+    expect(existsSync(join(outside, "payload.txt"))).toBe(false);
+    expect(await readFile(join(outside, "existing.txt"), "utf8")).toBe("outside-original");
+
+    expect((await lstat(join(to, "shared-dir"))).isSymbolicLink()).toBe(true);
+
+    await syncFiles(io, { from, to, copy: ["shared-dir"], symlink: [] });
+
+    const sharedMeta = await lstat(join(to, "shared-dir"));
+    expect(sharedMeta.isSymbolicLink()).toBe(false);
+    expect(sharedMeta.isDirectory()).toBe(true);
+    expect(await readFile(join(to, "shared-dir", "data.txt"), "utf8")).toBe("v1");
+
+    await writeFile(join(to, "shared-dir", "data.txt"), "v2-independent");
+    expect(await readFile(join(from, "shared-dir", "data.txt"), "utf8")).toBe("v1");
+  });
+
   test("copies files whose names contain a colon on POSIX in resolveFileOperations, syncFiles, and sendFiles", async () => {
     if (process.platform === "win32") return;
     const base = await makeTempDir();
@@ -877,6 +916,45 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
     });
     expect(await readFile(join(remoteTo, "a:large.cfg"), "utf8")).toBe("colon-content");
     expect(await readFile(join(remoteTo, "good.cfg"), "utf8")).toBe("good-content");
+  });
+
+  test("accepts patterns through a one-letter colon directory on POSIX in resolveFileOperations, syncFiles, and sendFiles", async () => {
+    if (process.platform === "win32") return;
+    const base = await makeTempDir();
+    const from = join(base, "from");
+    const to = join(base, "to");
+    const remoteTo = join(base, "remote-to");
+    const seedDir = join(base, "seeds");
+    await mkdir(join(from, "a:"), { recursive: true });
+    await writeFile(join(from, "a:", "notes.txt"), "colon-dir-notes");
+
+    const localIo = makeLocalIo(base);
+    const ops = await resolveFileOperations(localIo, {
+      from,
+      to,
+      copy: ["a:/notes.txt"],
+      symlink: [],
+    });
+    expect(ops).toEqual([
+      {
+        source: join(from, "a:", "notes.txt"),
+        destination: join(to, "a:", "notes.txt"),
+        kind: "copy",
+      },
+    ]);
+
+    await syncFiles(localIo, { from, to, copy: ["a:/notes.txt"], symlink: [] });
+    expect(await readFile(join(to, "a:", "notes.txt"), "utf8")).toBe("colon-dir-notes");
+
+    const { io: hostIo } = makeSpyHostIo("linux");
+    await sendFiles(localIo, hostIo, {
+      from,
+      to: remoteTo,
+      seedDir,
+      copy: ["a:/notes.txt"],
+      symlink: [],
+    });
+    expect(await readFile(join(remoteTo, "a:", "notes.txt"), "utf8")).toBe("colon-dir-notes");
   });
 
   test("follows out-of-tree symlinked directories during ** walk without aborting", async () => {
@@ -1379,5 +1457,47 @@ describe("sendFiles", () => {
     });
 
     expect(await readFile(join(sharedDir, "same.txt"), "utf8")).toBe("keep-content");
+  });
+
+  test("skips same-machine same-path entries in sendFiles so source symlinks stay symlinks", async () => {
+    const base = await makeTempDir();
+    const sharedDir = join(base, "shared");
+    const aliasDir = join(base, "alias");
+    const seedDir = join(base, "seeds");
+    await mkdir(sharedDir, { recursive: true });
+    await symlink(sharedDir, aliasDir);
+    await writeFile(join(sharedDir, "target.txt"), "real-target");
+    await symlink("target.txt", join(sharedDir, "link.txt"));
+
+    const localIo = makeLocalIo(base);
+    const { io: hostIo, putCalls } = makeSpyHostIo("linux");
+
+    await sendFiles(localIo, hostIo, {
+      from: sharedDir,
+      to: sharedDir,
+      seedDir,
+      copy: ["link.txt"],
+      symlink: ["target.txt"],
+    });
+
+    expect(putCalls).toEqual([]);
+    expect((await lstat(join(sharedDir, "link.txt"))).isSymbolicLink()).toBe(true);
+    expect(await readlink(join(sharedDir, "link.txt"))).toBe("target.txt");
+    expect((await lstat(join(sharedDir, "target.txt"))).isSymbolicLink()).toBe(false);
+    expect(await readFile(join(sharedDir, "target.txt"), "utf8")).toBe("real-target");
+
+    await sendFiles(localIo, hostIo, {
+      from: sharedDir,
+      to: aliasDir,
+      seedDir,
+      copy: ["link.txt"],
+      symlink: ["target.txt"],
+    });
+
+    expect(putCalls).toEqual([]);
+    expect((await lstat(join(sharedDir, "link.txt"))).isSymbolicLink()).toBe(true);
+    expect(await readlink(join(sharedDir, "link.txt"))).toBe("target.txt");
+    expect((await lstat(join(sharedDir, "target.txt"))).isSymbolicLink()).toBe(false);
+    expect(await readFile(join(sharedDir, "target.txt"), "utf8")).toBe("real-target");
   });
 });

@@ -981,16 +981,20 @@ test("formatNodeRun quotes PowerShell and POSIX node -e invocations", () => {
 });
 
 test("conformance stayAliveReadyMarker waits for capture marker before sending", async () => {
-  const readyAfter = new Map();
   let sendBeforeReady = false;
   const summary = await conformance(
     () => {
       const driver = createTestDriver();
+      const readyAfter = new Map();
+      const stayAliveRefs = new Set();
       return {
         ...driver,
         async open(host, opts) {
           const ref = await driver.open(host, opts);
           readyAfter.set(ref, 0);
+          if (opts.windows.some((w) => w.panes.some((p) => p.run === "stay-alive-probe"))) {
+            stayAliveRefs.add(ref);
+          }
           return ref;
         },
         async capture(ref, opts) {
@@ -998,16 +1002,16 @@ test("conformance stayAliveReadyMarker waits for capture marker before sending",
           const count = (readyAfter.get(ref) ?? 0) + 1;
           readyAfter.set(ref, count);
           if (opts?.lines !== undefined) return raw;
-          if (count === 1) throw new Error("transient capture failure");
+          if (stayAliveRefs.has(ref) && count === 1) throw new Error("transient capture failure");
           return count >= 3 ? `${raw}\n__READY_MARKER__\n` : raw;
         },
         async send(ref, text, opts) {
-          if ((readyAfter.get(ref) ?? 0) < 3) sendBeforeReady = true;
+          if (stayAliveRefs.has(ref) && (readyAfter.get(ref) ?? 0) < 3) sendBeforeReady = true;
           return driver.send(ref, text, opts);
         },
       };
     },
-    { stayAliveReadyMarker: "__READY_MARKER__" },
+    { stayAliveRun: "stay-alive-probe", stayAliveReadyMarker: "__READY_MARKER__" },
   );
   expect(summary.failed).toBe(0);
   expect(sendBeforeReady).toBe(false);

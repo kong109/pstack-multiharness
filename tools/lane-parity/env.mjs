@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants,
   existsSync,
@@ -843,6 +844,18 @@ export function buildToolEnv({
     effectiveMuxBinDir = effectiveMuxBin ? dirname(effectiveMuxBin) : null;
   }
 
+  const runBinDir =
+    mux === "rex"
+      ? (runDirs?.rexBin ?? runDirs?.muxBin ?? null)
+      : (runDirs?.muxBin ?? runDirs?.rexBin ?? null);
+
+  if (runBinDir) {
+    mkdirSync(runBinDir, { recursive: true });
+    const execShimPath = join(runBinDir, "exec");
+    writeFileSync(execShimPath, '#!/bin/sh\nexec "$@"\n', "utf8");
+    chmodSync(execShimPath, 0o755);
+  }
+
   const explicitBinOverride = Boolean(muxBin || (mux === "rex" && rexBin));
   if (effectiveMuxBinDir) {
     const canonMuxDir = canonicalPath(effectiveMuxBinDir);
@@ -851,34 +864,45 @@ export function buildToolEnv({
       const c = canonicalPath(entry);
       return r === effectiveMuxBinDir || c === canonMuxDir;
     });
+    const linkName =
+      process.platform === "win32" && effectiveMuxBin?.toLowerCase().endsWith(".exe")
+        ? `${mux}.exe`
+        : mux;
+    const linkMuxBinary = () => {
+      if (!runBinDir || !effectiveMuxBin || !existsSync(effectiveMuxBin)) return false;
+      mkdirSync(runBinDir, { recursive: true });
+      const linkPath = join(runBinDir, linkName);
+      rmSync(linkPath, { force: true });
+      symlinkSync(effectiveMuxBin, linkPath);
+      return true;
+    };
+
     if (existingIdx !== -1) {
-      if (explicitBinOverride && existingIdx > 0) {
-        const [existing] = pathEntries.splice(existingIdx, 1);
-        pathEntries.unshift(existing);
+      if (explicitBinOverride && (existingIdx > 0 || basename(effectiveMuxBin ?? "") !== linkName)) {
+        linkMuxBinary();
+      } else if (runBinDir) {
+        rmSync(join(runBinDir, linkName), { force: true });
       }
     } else {
       const forbiddenNode = isWorkrexNodePathEntry(effectiveMuxBinDir, canonMuxDir, normalizedRoots);
       const hasTools =
         dirContainsInstalledTools(effectiveMuxBinDir) || dirContainsInstalledTools(canonMuxDir);
-      const symlinkDir =
-        mux === "rex"
-          ? (runDirs?.rexBin ?? runDirs?.muxBin)
-          : (runDirs?.muxBin ?? runDirs?.rexBin);
-      const linkName =
-        process.platform === "win32" && effectiveMuxBin?.toLowerCase().endsWith(".exe")
-          ? `${mux}.exe`
-          : mux;
 
-      if (!forbiddenNode && !hasTools) {
+      if (!linkMuxBinary() && !forbiddenNode && !hasTools) {
         pathEntries.unshift(effectiveMuxBinDir);
-      } else if (symlinkDir && effectiveMuxBin && existsSync(effectiveMuxBin)) {
-        mkdirSync(symlinkDir, { recursive: true });
-        const linkPath = join(symlinkDir, linkName);
-        rmSync(linkPath, { force: true });
-        symlinkSync(effectiveMuxBin, linkPath);
-        pathEntries.unshift(symlinkDir);
       }
     }
+  }
+
+  if (runBinDir) {
+    const resolvedRunBin = resolve(runBinDir);
+    const canonRunBin = canonicalPath(runBinDir);
+    pathEntries = pathEntries.filter((entry) => {
+      const r = resolve(entry);
+      const c = canonicalPath(entry);
+      return r !== resolvedRunBin && c !== canonRunBin;
+    });
+    pathEntries.unshift(runBinDir);
   }
 
   env.PATH = pathEntries.join(PATH_DELIMITER);

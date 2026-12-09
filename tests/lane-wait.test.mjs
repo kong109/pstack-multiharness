@@ -721,6 +721,103 @@ describe("lane wait integration", () => {
     });
   });
 
+  test("partial host rebinding on ioFor failure leaves runtime intact for recovery", async () => {
+    /** @type {((n: number) => Promise<void>) | null} */
+    let onSleep = null;
+    const fake = createFakeClock(BASE_MS, async (n) => { if (onSleep) await onSleep(n); });
+    const fx = await createFixture({ clock: fake.clock });
+    const { lane, worktree } = await fx.addLane("rebind-lane", { openSession: false });
+    const newDriver = createTestDriver({ id: "tuios", now: () => new Date(fake.clock.wallNowMs()) });
+    const newSession = await openAgent(newDriver, "rebind-lane", worktree);
+    newDriver.setStatus(newSession, { state: "done" });
+    onSleep = async (n) => {
+      if (n === 1) await writeLane(fx.ctx.local, { ...lane, host: "box", mux: "tuios", session: newSession });
+    };
+
+    const origDriverFor = fx.ctx.driverFor;
+    const origIoFor = fx.ctx.ioFor;
+    let ioCalls = 0;
+    fx.ctx.driverFor = async (mux) => (mux === "tuios" ? newDriver : origDriverFor(mux));
+    fx.ctx.ioFor = async (host, mux) => {
+      if (host === "box" && mux === "tuios") {
+        ioCalls++;
+        if (ioCalls === 1) throw new Error("transient ioFor failure");
+        return fx.ctx.local;
+      }
+      return origIoFor(host, mux);
+    };
+    const res = await fx.runCli(["wait", "--timeout", "10", "rebind-lane"]);
+    expect(res).toEqual({ code: 0, stdout: "", stderr: "rebind-lane: done (4s)\n" });
+    expect(ioCalls).toBe(2);
+  });
+
+  test("failed readSent does not clear rt.launch so later stall still exits 4", async () => {
+    const fake = createFakeClock(BASE_MS + 35_000);
+    let pass = 0;
+    const fx = await createFixture({
+      clock: fake.clock,
+      driverWrap: (raw) => ({
+        ...raw,
+        async statusMany(sessions) {
+          pass++;
+          const ts = new Date(BASE_MS + 35_000).toISOString();
+          const o = pass === 1
+            ? { state: "working", changedAt: ts, activeAt: ts, now: ts }
+            : { state: "unknown", changedAt: null, activeAt: null, now: ts };
+          return new Map(sessions.map((s) => [s, o]));
+        },
+      }),
+    });
+    await fx.addLane("fence-fail-stall", {
+      launch: { at: new Date(BASE_MS).toISOString(), prompted: true },
+      observation: { state: "working" },
+    });
+    const origRead = fx.ctx.local.read;
+    let failSentOnce = true;
+    fx.ctx.local.read = async (p) => {
+      if (failSentOnce && p.endsWith("sent.json")) {
+        failSentOnce = false;
+        throw new Error("transient readSent failure");
+      }
+      return origRead(p);
+    };
+    const res = await fx.runCli(["wait", "--timeout", "10", "fence-fail-stall"]);
+    expect(res.code).toBe(4);
+    expect(res.stderr).toContain("fence-fail-stall: stalled:");
+  });
+
+  test("headless record host change from local to remote updates host and reports removed", async () => {
+    let remoteMissing = false;
+    let remoteInspectCalls = 0;
+    /** @type {((n: number) => Promise<void>) | null} */
+    let onSleep = null;
+    const fake = createFakeClock(BASE_MS, async (n) => { if (onSleep) await onSleep(n); });
+    const fx = await createFixture({
+      clock: fake.clock,
+      remoteIo: {
+        os: "linux",
+        exec: async (argv, opts) => {
+          if (argv[0] === "node") {
+            remoteInspectCalls++;
+            return { code: 0, stdout: remoteMissing ? "missing\n" : "nonempty\n", stderr: "" };
+          }
+          return fx.ctx.local.exec(argv, opts);
+        },
+        put: (a, b) => fx.ctx.local.put(a, b),
+        read: (p) => fx.ctx.local.read(p),
+        shellArgv: (t) => fx.ctx.local.shellArgv(t),
+      },
+    });
+    const { lane } = await fx.addLane("headless-moved", { openSession: false });
+    onSleep = async (n) => {
+      if (n === 1) await writeLane(fx.ctx.local, { ...lane, host: "box", session: null });
+      if (n === 2) remoteMissing = true;
+    };
+    const res = await fx.runCli(["wait", "--timeout", "10", "headless-moved"]);
+    expect(res).toEqual({ code: 0, stdout: "", stderr: "headless-moved: removed (4s)\n" });
+    expect(remoteInspectCalls).toBeGreaterThanOrEqual(2);
+  });
+
   test("tools/lane-parity/cases/wait.mjs passes loadCases policy validation", async () => {
     const casesPath = new URL("../tools/lane-parity/cases/wait.mjs", import.meta.url).pathname;
     const cases = await loadCases(casesPath);

@@ -247,21 +247,28 @@ async function performReadPass(context, runtimes, carried) {
       results.set(lane.name, { kind: "unreachable" });
       continue;
     }
-    if (fresh !== null && fresh.session !== null && fresh.session !== rt.session) {
-      if (fresh.mux !== rt.mux || fresh.host !== rt.host) {
+    if (fresh !== null) {
+      let nextDriver = rt.driver;
+      let nextIo = rt.io;
+      const endpointChanged = fresh.mux !== rt.mux || fresh.host !== rt.host;
+      if (endpointChanged) {
         try {
-          rt.driver = await context.driverFor(fresh.mux);
-          rt.io = await context.ioFor(fresh.host, fresh.mux);
-          rt.mux = fresh.mux;
-          rt.host = fresh.host;
+          nextDriver = await context.driverFor(fresh.mux);
+          nextIo = await context.ioFor(fresh.host, fresh.mux);
         } catch {
           results.set(lane.name, { kind: "unreachable" });
           continue;
         }
       }
+      const sessionChanged = fresh.session !== null && (fresh.session !== rt.session || endpointChanged);
+      rt.driver = nextDriver;
+      rt.io = nextIo;
+      rt.mux = fresh.mux;
+      rt.host = fresh.host;
+      rt.worktree = fresh.worktree;
       rt.session = fresh.session;
       rt.launch = fresh.launch;
-      newlyAttached.push(rt);
+      if (sessionChanged) newlyAttached.push(rt);
     }
   }
 
@@ -284,9 +291,9 @@ async function performReadPass(context, runtimes, carried) {
     const rt = runtimes.get(lane.name);
     const seen = observations.get(lane.name) ?? null;
     if (!rt || seen === null) continue;
-    if (seen.state !== "unknown" || seen.changedAt !== null) rt.launch = null;
     try {
       const fence = await readSent(rt.io, rt.worktree);
+      if (seen.state !== "unknown" || seen.changedAt !== null) rt.launch = null;
       results.set(lane.name, { kind: "live", seen, fence, launch: rt.launch, mux: rt.mux });
     } catch {
       results.set(lane.name, { kind: "unreachable" });

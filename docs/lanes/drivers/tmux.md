@@ -20,7 +20,7 @@ tmux does not implement a program status protocol such as OSC 7501. Under [decis
 - For any other running foreground process, including a foreground child shell (`pgid !== tpgid`), `status(session)` returns `{ state: "unknown", changedAt: null, activeAt, now, title?, app? }`.
 - Because tmux 3.4 leaves `#{pane_activity}` empty, `activeAt` comes from `#{window_activity}` (Unix seconds converted to ISO 8601). Activity granularity is per window rather than per pane.
 - Because `reportsState` is `false` and `changedAt` is `null`, a tmux lane never triggers stall detection, and `lane wait` ends only at timeout or when the foreground process exits.
-- `watch(session, onChange, signal)` polls `status(session)` on `pollIntervalMs` (default 250 ms) with ref'd timers so Node callers stay alive while watching, emits on any change in `state`, `changedAt`, `activeAt`, `title`, or `app`, emits `null` and returns once the pane exits or closes, and stops immediately when `signal` aborts.
+- `watch(session, onChange, signal)` reads status immediately, then waits at least two seconds between reads. Set `pollIntervalMs` to request a longer interval. Its timer keeps Node callers alive while watching. The watcher emits changes to `state`, `changedAt`, `activeAt`, `title`, or `app`. When the pane exits or closes, it emits `null` and returns. Aborting cancels a pending delay and suppresses further observations.
 
 ## Session reference format
 

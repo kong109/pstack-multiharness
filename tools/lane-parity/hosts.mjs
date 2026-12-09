@@ -1203,13 +1203,69 @@ export async function collectHostFacts({
   return out;
 }
 
+async function discoverExclusivePrefixedRexSessionIds(driver, muxHost, runPrefix, mux) {
+  const ids = new Set();
+  if (mux !== "rex" || !runPrefix || typeof driver?.exec !== "function") return ids;
+  try {
+    const listRes = await driver.exec(
+      muxHost,
+      ["rex", "--autostart=false", "api", "call", "session.list", "{}"],
+      {},
+    );
+    if (!listRes || listRes.code !== 0 || !String(listRes.stdout ?? "").trim()) return ids;
+    const sessions = extractRexSessions(JSON.parse(listRes.stdout));
+    for (const s of sessions) {
+      const sId = s.id ?? s.session_id ?? s.sessionId;
+      const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
+      if (!sId) continue;
+      if (sLabel.includes(runPrefix)) {
+        ids.add(sId);
+        continue;
+      }
+      let windows = Array.isArray(s.windows) ? s.windows : null;
+      if (!windows) {
+        const viewRes = await driver.exec(
+          muxHost,
+          [
+            "rex",
+            "--autostart=false",
+            "api",
+            "call",
+            "session.view",
+            JSON.stringify({ session_id: sId }),
+          ],
+          {},
+        );
+        if (viewRes && viewRes.code === 0 && String(viewRes.stdout ?? "").trim()) {
+          const detail = JSON.parse(viewRes.stdout);
+          windows = Array.isArray(detail?.windows) ? detail.windows : [];
+        }
+      }
+      if (
+        Array.isArray(windows) &&
+        windows.length > 0 &&
+        windows.every((w) => {
+          const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
+          return wLabel.includes(runPrefix);
+        })
+      ) {
+        ids.add(sId);
+      }
+    }
+  } catch {
+  }
+  return ids;
+}
+
 export async function closePrefixedHostSessions(
   driver,
   muxHost,
   runPrefix,
   mux,
   candidateNames = [],
+  { exclusiveSessionIds = null } = {},
 ) {
+  const exclusiveIds = exclusiveSessionIds instanceof Set ? exclusiveSessionIds : new Set();
   if (mux === "rex") {
     const listRexSessions = async (phase) => {
       const listRes = await driver.exec(
@@ -1266,7 +1322,7 @@ export async function closePrefixedHostSessions(
     for (const s of sessions) {
       const sId = s.id ?? s.session_id ?? s.sessionId;
       const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-      if (sId && sLabel.includes(runPrefix)) {
+      if (sId && (sLabel.includes(runPrefix) || exclusiveIds.has(sId))) {
         const destroyRes = await driver.exec(
           muxHost,
           [
@@ -1354,8 +1410,8 @@ export async function closePrefixedHostSessions(
     for (const s of verifySessions) {
       const sId = s.id ?? s.session_id ?? s.sessionId;
       const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-      if (sLabel.includes(runPrefix)) {
-        survivors.push(`session:${sLabel}`);
+      if (sLabel.includes(runPrefix) || (sId && exclusiveIds.has(sId))) {
+        survivors.push(`session:${sLabel || sId}`);
         continue;
       }
       let windows = Array.isArray(s.windows) ? s.windows : null;
@@ -1903,6 +1959,7 @@ export async function cleanupHostSlot({
   const isWorkrexSlot =
     tool === "workrex" || (tool === undefined && Boolean(hostSession?.hostWorkrexRunRoot));
 
+  let exclusiveSessionIds = new Set();
   if (isWorkrexSlot) {
     step("restore-shim");
     if (hostSession?.shimSnapshot) {
@@ -1912,6 +1969,13 @@ export async function cleanupHostSlot({
         errors.push(err instanceof Error ? err : new Error(String(err)));
       }
     }
+
+    exclusiveSessionIds = await discoverExclusivePrefixedRexSessionIds(
+      driver,
+      muxHost,
+      runPrefix,
+      mux,
+    );
 
     step("kill-background");
     try {
@@ -1932,7 +1996,9 @@ export async function cleanupHostSlot({
 
   step("close-host-sessions");
   try {
-    await closePrefixedHostSessions(driver, muxHost, runPrefix, mux, candidateNames);
+    await closePrefixedHostSessions(driver, muxHost, runPrefix, mux, candidateNames, {
+      exclusiveSessionIds,
+    });
   } catch (err) {
     errors.push(
       new Error(`close-host-sessions failed: ${err instanceof Error ? err.message : String(err)}`),
@@ -2006,6 +2072,13 @@ export async function cleanupHostRun({
     }
   }
 
+  const exclusiveSessionIds = await discoverExclusivePrefixedRexSessionIds(
+    driver,
+    muxHost,
+    runPrefix,
+    mux,
+  );
+
   step("kill-background");
   await stopHostBackgroundProcesses({
     driver,
@@ -2020,7 +2093,9 @@ export async function cleanupHostRun({
 
   step("close-host-sessions");
   try {
-    await closePrefixedHostSessions(driver, muxHost, runPrefix, mux, candidateNames);
+    await closePrefixedHostSessions(driver, muxHost, runPrefix, mux, candidateNames, {
+      exclusiveSessionIds,
+    });
   } catch (err) {
     errors.push(
       new Error(`close-host-sessions failed: ${err instanceof Error ? err.message : String(err)}`),

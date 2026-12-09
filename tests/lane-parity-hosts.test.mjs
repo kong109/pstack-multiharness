@@ -3043,4 +3043,79 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       { kind: "window", label: "lp-c4-stats", windowCount: 1, blockCount: 4 },
     ]);
   });
+
+  test("destroys hashed host Rex session even when kill-background empties its windows first", async () => {
+    const runPrefix = "probe-85-empty1";
+    let windowsEmptied = false;
+    let sessionDestroyed = false;
+    const steps = [];
+
+    const fakeDriver = {
+      async exec(_host, argv) {
+        if (argv[0] === "node" && String(argv[2] ?? "").includes("ps")) {
+          windowsEmptied = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (argv[0] === "rex") {
+          if (argv[4] === "session.list") {
+            const sessions = [{ id: "session:1111", label: "operator-work" }];
+            if (!sessionDestroyed) {
+              sessions.push({ id: "session:9999", label: "wr7ef22648.xcee02af0c5a8-0" });
+            }
+            return { code: 0, stdout: JSON.stringify({ sessions }), stderr: "" };
+          }
+          if (argv[4] === "session.view") {
+            if (argv[5].includes("9999")) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  id: "session:9999",
+                  label: "wr7ef22648.xcee02af0c5a8-0",
+                  windows: windowsEmptied
+                    ? []
+                    : [{ id: "win:1", label: `wm-${runPrefix}-remote`, blocks: [{ id: "b1" }] }],
+                }),
+                stderr: "",
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                id: "session:1111",
+                label: "operator-work",
+                windows: [{ id: "win:keep", label: "editor", blocks: [{ id: "b0" }] }],
+              }),
+              stderr: "",
+            };
+          }
+          if (argv[4] === "session.destroy" && argv[5].includes("9999")) {
+            sessionDestroyed = true;
+            return { code: 0, stdout: "{}", stderr: "" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const { cleanupHostSlot } = await import("../tools/lane-parity/hosts.mjs");
+    await cleanupHostSlot({
+      driver: fakeDriver,
+      muxHost: "linux-host",
+      hostSession: {
+        hostProjectsRunDir: `/srv/projects/${runPrefix}`,
+        hostWorkrexRunRoot: `/home/dev/.workrex-parity-${runPrefix}`,
+        shimSnapshot: null,
+      },
+      slotId: "0w",
+      runPrefix,
+      mux: "rex",
+      tool: "workrex",
+      onCleanupStep: (s) => steps.push(s),
+    });
+
+    expect(steps).toEqual(["restore-shim", "kill-background", "close-host-sessions", "remove-host-dirs"]);
+    expect(windowsEmptied).toBe(true);
+    expect(sessionDestroyed).toBe(true);
+  });
 });

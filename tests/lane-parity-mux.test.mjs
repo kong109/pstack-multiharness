@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createDriverSessionAdapter } from "../tools/lane-parity/mux.mjs";
+import { createDriverSessionAdapter, injectMuxFlag } from "../tools/lane-parity/mux.mjs";
 
 function encodeRef(prefix, payload) {
   return `${prefix}${Buffer.from(JSON.stringify(payload), "utf8").toString("base64url")}`;
@@ -631,6 +631,58 @@ describe("createDriverSessionAdapter.collectSessions deduplication", () => {
     expect(collected).toEqual([
       { kind: "session", label: prefix, windowCount: 1, blockCount: 1 },
       { kind: "session", label: `${prefix}-grouped-peer`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+});
+
+describe("injectMuxFlag", () => {
+  test("leaves remote doctor, gc, and pull unchanged without mutating input", () => {
+    const doctor = ["remote", "doctor", "host-a"];
+    const gc = ["remote", "gc", "--dry-run", "host-a"];
+    const pull = ["remote", "pull", "lp-1"];
+
+    expect(injectMuxFlag(doctor, "tmux")).toEqual(["remote", "doctor", "host-a"]);
+    expect(injectMuxFlag(gc, "herdr")).toEqual(["remote", "gc", "--dry-run", "host-a"]);
+    expect(injectMuxFlag(pull, "tuios")).toEqual(["remote", "pull", "lp-1"]);
+    expect(doctor).toEqual(["remote", "doctor", "host-a"]);
+    expect(gc).toEqual(["remote", "gc", "--dry-run", "host-a"]);
+    expect(pull).toEqual(["remote", "pull", "lp-1"]);
+  });
+
+  test("continues injecting --mux into add, open, and worktrees while respecting existing --mux and --", () => {
+    expect(injectMuxFlag(["add", "--background", "lp-1"], "tmux")).toEqual([
+      "add",
+      "--mux",
+      "tmux",
+      "--background",
+      "lp-1",
+    ]);
+    expect(injectMuxFlag(["open", "lp-1"], "tuios")).toEqual(["open", "--mux", "tuios", "lp-1"]);
+    expect(injectMuxFlag(["worktrees", "--prune"], "herdr")).toEqual([
+      "worktrees",
+      "--mux",
+      "herdr",
+      "--prune",
+    ]);
+    expect(injectMuxFlag(["add", "--mux", "rex", "lp-1"], "tmux")).toEqual([
+      "add",
+      "--mux",
+      "rex",
+      "lp-1",
+    ]);
+    expect(injectMuxFlag(["add", "--mux=rex", "lp-1"], "tmux")).toEqual([
+      "add",
+      "--mux=rex",
+      "lp-1",
+    ]);
+    expect(injectMuxFlag(["add", "lp-1", "--", "--mux", "rex"], "tmux")).toEqual([
+      "add",
+      "--mux",
+      "tmux",
+      "lp-1",
+      "--",
+      "--mux",
+      "rex",
     ]);
   });
 });

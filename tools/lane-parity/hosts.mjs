@@ -14,6 +14,7 @@ import { defaultContext, resolveDirs } from "../../plugins/pstack/skills/lane/sc
 import { parseYaml } from "../../plugins/pstack/skills/lane/scripts/lib/yaml.mjs";
 import { scrubPath } from "./env.mjs";
 import { extractPrefixedSessionCandidates } from "./mux.mjs";
+import { WORKREX_NODE_SESSION_TOKEN } from "./normalize.mjs";
 import { ParityRefusalError } from "./policy.mjs";
 
 const SYSTEM_PATH_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -955,31 +956,43 @@ async function collectHostRexSessions(driver, muxHost, runPrefix, tool = "workre
 
     if (sLabel.includes(runPrefix)) {
       const full = await ensureDetail();
+      const windows = Array.isArray(full.windows) ? full.windows : [];
+      const rawFirst =
+        windows.length > 0
+          ? typeof windows[0]?.label === "string"
+            ? windows[0].label
+            : windows[0]?.name ?? ""
+          : "";
+      const firstWindowLabel = rawFirst.length > 0 ? rawFirst : null;
       const windowCount = Array.isArray(full.windows)
         ? full.windows.length
         : (full.window_count ?? full.windowCount ?? 0);
       descriptors.push({
         kind: "session",
         label: sLabel,
+        firstWindowLabel,
         windowCount,
         blockCount: countRexSessionBlocks(full),
       });
     } else if (tool === "workrex" && isWorkrexHashedSessionLabel(sLabel)) {
       const full = await ensureDetail();
       const windows = Array.isArray(full.windows) ? full.windows : [];
-      const matchingWindow = windows.find((w) => {
+      const hasRunWindow = windows.some((w) => {
         const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
         return wLabel.includes(runPrefix);
       });
-      if (matchingWindow) {
-        const rawLabel =
-          typeof matchingWindow.label === "string"
-            ? matchingWindow.label
-            : matchingWindow.name ?? "";
-        const label = rawLabel.startsWith(runPrefix) ? `wr-${rawLabel}` : rawLabel;
+      if (hasRunWindow) {
+        const rawFirst =
+          windows.length > 0
+            ? typeof windows[0]?.label === "string"
+              ? windows[0].label
+              : windows[0]?.name ?? ""
+            : "";
+        const firstWindowLabel = rawFirst.length > 0 ? rawFirst : null;
         descriptors.push({
           kind: "session",
-          label,
+          label: WORKREX_NODE_SESSION_TOKEN,
+          firstWindowLabel,
           windowCount: windows.length,
           blockCount: countRexSessionBlocks(full),
         });
@@ -1001,7 +1014,12 @@ async function collectHostRexSessions(driver, muxHost, runPrefix, tool = "workre
     }
   }
 
-  descriptors.sort((a, b) => a.kind.localeCompare(b.kind) || a.label.localeCompare(b.label));
+  descriptors.sort(
+    (a, b) =>
+      a.kind.localeCompare(b.kind) ||
+      a.label.localeCompare(b.label) ||
+      String(a.firstWindowLabel ?? "").localeCompare(String(b.firstWindowLabel ?? "")),
+  );
   return descriptors;
 }
 

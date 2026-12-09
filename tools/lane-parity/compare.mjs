@@ -1,5 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
+import { WORKREX_NODE_SESSION_TOKEN } from "./normalize.mjs";
 
 export class ParityLeakError extends Error {
   constructor(message, output) {
@@ -273,6 +274,17 @@ export function detectLeakage(
   if (Array.isArray(rawFacts?.session)) {
     for (const entry of rawFacts.session) {
       const label = typeof entry?.label === "string" ? entry.label : "";
+      const firstWindowLabel =
+        typeof entry?.firstWindowLabel === "string" ? entry.firstWindowLabel : "";
+      if (label === WORKREX_NODE_SESSION_TOKEN) {
+        if (!firstWindowLabel.includes(prefix)) {
+          throw new ParityLeakError(
+            `parity leakage detected: foreign session "${label}" does not carry prefix "${prefix}"`,
+            rawFacts.session,
+          );
+        }
+        continue;
+      }
       if (label && !label.includes(prefix)) {
         throw new ParityLeakError(
           `parity leakage detected: foreign session "${label}" does not carry prefix "${prefix}"`,

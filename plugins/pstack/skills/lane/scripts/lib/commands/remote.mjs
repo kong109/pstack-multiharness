@@ -5,7 +5,7 @@ import { UsageError } from "../cli.mjs";
 import { hostFor, resolvePlacement } from "../config.mjs";
 import { selectDriver } from "../drivers/select.mjs";
 import { LaneError } from "../errors.mjs";
-import { mainWorktreeRoot } from "../git.mjs";
+import { mainWorktreeRoot, normalizeGitPath } from "../git.mjs";
 import { comeHome } from "../homecoming.mjs";
 import {
   allLanes,
@@ -104,8 +104,8 @@ export const LOGIN_AGENTS = Object.freeze({
     login: Object.freeze(["opencode", "auth", "login"]),
     files: Object.freeze(["auth.json"]),
     resolveLocalDir: (env, home) =>
-      join(nonEmptyEnv(env.XDG_CONFIG_HOME) ?? join(home, ".config"), "opencode"),
-    remoteRelDir: ".config/opencode",
+      join(nonEmptyEnv(env.XDG_DATA_HOME) ?? join(home, ".local", "share"), "opencode"),
+    remoteRelDir: ".local/share/opencode",
     noImportReason: null,
   }),
   pi: Object.freeze({
@@ -137,6 +137,49 @@ const HOMEDIR_SCRIPT = "process.stdout.write(require('node:os').homedir())";
 const MKDIR_700_SCRIPT =
   'require("node:fs").mkdirSync(process.argv[1],{recursive:true,mode:0o700});';
 
+const CHECK_PATH_EXISTS_SCRIPT =
+  'const fs=require("node:fs");try{fs.lstatSync(process.argv[1]);process.stdout.write("exists");}catch(e){if(e&&(e.code==="ENOENT"||e.code==="ENOTDIR")){process.stdout.write("missing");process.exit(0);}process.stderr.write(String(e&&e.message||e));process.exit(1);}';
+
+const GEMINI_AUTH_SETTINGS_SCRIPT = `
+const fs = require("node:fs");
+const path = require("node:path");
+const file = process.argv[1];
+let data = {};
+let exists = false;
+try {
+  const raw = fs.readFileSync(file, "utf8");
+  exists = true;
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    process.stdout.write(JSON.stringify({ status: "warn", note: "settings.json is not a JSON object; left untouched" }));
+    process.exit(0);
+  }
+  data = parsed;
+} catch (e) {
+  if (!e || e.code !== "ENOENT") {
+    process.stdout.write(JSON.stringify({ status: "warn", note: "settings.json could not be parsed as JSON; left untouched" }));
+    process.exit(0);
+  }
+}
+const current = data?.security?.auth?.selectedType;
+if (current === "oauth-personal") {
+  process.stdout.write(JSON.stringify({ status: "unchanged" }));
+  process.exit(0);
+}
+if (typeof current === "string" && current.length > 0) {
+  process.stdout.write(JSON.stringify({ status: "warn", note: "settings.json already sets security.auth.selectedType to '" + current + "'; left untouched" }));
+  process.exit(0);
+}
+if (!data.security || typeof data.security !== "object" || Array.isArray(data.security)) data.security = {};
+if (!data.security.auth || typeof data.security.auth !== "object" || Array.isArray(data.security.auth)) data.security.auth = {};
+data.security.auth.selectedType = "oauth-personal";
+fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+const tmp = file + ".tmp-" + process.pid;
+fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\\n", "utf8");
+fs.renameSync(tmp, file);
+process.stdout.write(JSON.stringify({ status: exists ? "updated" : "created" }));
+`;
+
 const LIST_CLONES_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
@@ -156,9 +199,11 @@ const clones = [];
 for (const ent of entries) {
   if (!ent.isDirectory()) continue;
   const full = path.join(root, ent.name);
-  if (fs.existsSync(path.join(full, ".git"))) {
-    clones.push(full);
-  }
+  try {
+    if (fs.statSync(path.join(full, ".git")).isDirectory()) {
+      clones.push(full);
+    }
+  } catch {}
 }
 clones.sort();
 process.stdout.write(JSON.stringify(clones));
@@ -196,6 +241,52 @@ async function fileExists(targetPath) {
     return info.isFile();
   } catch {
     return false;
+  }
+}
+
+/**
+ * @param {string} targetPath
+ * @returns {Promise<boolean>}
+ */
+async function dirExists(targetPath) {
+  try {
+    const info = await stat(targetPath);
+    return info.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Select a remote multiplexer driver for `<hostName>`.
+ * Tries the caller's active multiplexer first; if running outside a remote-capable
+ * multiplexer (plain shell or tmux) or the active mux is unavailable on the host,
+ * falls back to the first reachable configured multiplexer in `REMOTE_MUXES`.
+ *
+ * @param {Context} context
+ * @param {string} hostName
+ * @param {Host} host
+ * @returns {Promise<import("../types.mjs").LaneDriver>}
+ */
+async function selectRemoteHostDriver(context, hostName, host) {
+  try {
+    return await selectDriver(context, { host: hostName });
+  } catch (primaryErr) {
+    for (const mux of REMOTE_MUXES) {
+      const target = host[mux];
+      if (!target) continue;
+      try {
+        const driver = await context.driverFor(mux);
+        if (await driver.available(target)) {
+          return driver;
+        }
+      } catch {
+        continue;
+      }
+    }
+    throw primaryErr instanceof LaneError
+      ? primaryErr
+      : new LaneError("error", `No available remote multiplexer for host '${hostName}'`);
   }
 }
 
@@ -414,8 +505,8 @@ async function probeHostStatus(context, entry) {
 async function diagnoseHost(context, config, hostKey, host) {
   /** @type {DoctorRow[]} */
   const rows = [];
-  /** @type {"rex" | "tuios" | "herdr" | null} */
-  let firstAvailableMux = null;
+  /** @type {Array<"rex" | "tuios" | "herdr">} */
+  const reachableMuxes = [];
   let anyMuxFailed = false;
 
   for (const mux of REMOTE_MUXES) {
@@ -429,7 +520,7 @@ async function diagnoseHost(context, config, hostKey, host) {
       const ok = Boolean(await driver.available(target));
       if (ok) {
         rows.push({ level: "ok", label: mux, detail: `reachable (${target})` });
-        if (!firstAvailableMux) firstAvailableMux = mux;
+        reachableMuxes.push(mux);
       } else {
         anyMuxFailed = true;
         rows.push({
@@ -450,7 +541,7 @@ async function diagnoseHost(context, config, hostKey, host) {
     }
   }
 
-  if (!firstAvailableMux) {
+  if (reachableMuxes.length === 0) {
     if (!anyMuxFailed) {
       rows.push({
         level: "fail",
@@ -462,87 +553,118 @@ async function diagnoseHost(context, config, hostKey, host) {
     return rows;
   }
 
-  const io = await context.ioFor(hostKey, firstAvailableMux);
+  const labelFor = (/** @type {string} */ base, /** @type {string} */ mux) =>
+    reachableMuxes.length > 1 ? `${base} (${mux})` : base;
 
-  try {
-    const gitRes = await io.exec(["git", "--version"]);
-    if (gitRes.code === 0) {
-      rows.push({ level: "ok", label: "git", detail: gitRes.stdout.trim() || "available" });
-    } else {
+  const agentName = config.agent;
+  /** @type {string | null} */
+  let resolvedAgentCmd = null;
+  /** @type {string | null} */
+  let agentResolveErr = null;
+  if (typeof agentName === "string" && agentName.trim().length > 0) {
+    try {
+      const launch = resolveAgent(config.agents, agentName, { env: context.env });
+      resolvedAgentCmd = launch.argv[0] ?? null;
+    } catch (err) {
+      agentResolveErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  for (const mux of reachableMuxes) {
+    let io;
+    try {
+      io = await context.ioFor(hostKey, mux);
+    } catch (err) {
       rows.push({
         level: "fail",
-        label: "git",
-        detail: gitRes.stderr.trim() || `exit ${gitRes.code}`,
+        label: labelFor("io", mux),
+        detail: err instanceof Error ? err.message : String(err),
+        fix: `check ${mux} transport for '${hostKey}'`,
+      });
+      continue;
+    }
+
+    try {
+      const gitRes = await io.exec(["git", "--version"]);
+      if (gitRes.code === 0) {
+        rows.push({
+          level: "ok",
+          label: labelFor("git", mux),
+          detail: gitRes.stdout.trim() || "available",
+        });
+      } else {
+        rows.push({
+          level: "fail",
+          label: labelFor("git", mux),
+          detail: gitRes.stderr.trim() || `exit ${gitRes.code}`,
+          fix: "install git on the host",
+        });
+      }
+    } catch (err) {
+      rows.push({
+        level: "fail",
+        label: labelFor("git", mux),
+        detail: err instanceof Error ? err.message : String(err),
         fix: "install git on the host",
       });
     }
-  } catch (err) {
-    rows.push({
-      level: "fail",
-      label: "git",
-      detail: err instanceof Error ? err.message : String(err),
-      fix: "install git on the host",
-    });
-  }
 
-  try {
-    const dirRes = await io.exec(["node", "-e", CHECK_DIR_SCRIPT, "--", host.projects]);
-    if (dirRes.code === 0 && dirRes.stdout.trim() === "dir") {
-      rows.push({ level: "ok", label: "projects", detail: host.projects });
-    } else {
+    try {
+      const dirRes = await io.exec(["node", "-e", CHECK_DIR_SCRIPT, "--", host.projects]);
+      if (dirRes.code === 0 && dirRes.stdout.trim() === "dir") {
+        rows.push({ level: "ok", label: labelFor("projects", mux), detail: host.projects });
+      } else {
+        rows.push({
+          level: "fail",
+          label: labelFor("projects", mux),
+          detail: `missing or not a directory (${host.projects})`,
+          fix: `create '${host.projects}' on '${hostKey}'`,
+        });
+      }
+    } catch (err) {
       rows.push({
         level: "fail",
-        label: "projects",
-        detail: `missing or not a directory (${host.projects})`,
+        label: labelFor("projects", mux),
+        detail: err instanceof Error ? err.message : String(err),
         fix: `create '${host.projects}' on '${hostKey}'`,
       });
     }
-  } catch (err) {
-    rows.push({
-      level: "fail",
-      label: "projects",
-      detail: err instanceof Error ? err.message : String(err),
-      fix: `create '${host.projects}' on '${hostKey}'`,
-    });
-  }
 
-  const agentName = config.agent;
-  if (typeof agentName === "string" && agentName.trim().length > 0) {
-    let agentCmd = null;
-    try {
-      const launch = resolveAgent(config.agents, agentName, { env: context.env });
-      agentCmd = launch.argv[0] ?? null;
-    } catch (err) {
-      rows.push({
-        level: "warn",
-        label: `agent (${agentName})`,
-        detail: err instanceof Error ? err.message : String(err),
-      });
-    }
-
-    if (agentCmd) {
-      try {
-        const probeArgv =
-          host.os === "windows"
-            ? ["where", agentCmd]
-            : ["sh", "-c", 'command -v -- "$1"', "sh", agentCmd];
-        const agentRes = await io.exec(probeArgv);
-        if (agentRes.code === 0) {
-          const foundPath = agentRes.stdout.trim().split(/\r?\n/)[0] || agentCmd;
-          rows.push({ level: "ok", label: `agent (${agentName})`, detail: foundPath });
-        } else {
-          rows.push({
-            level: "warn",
-            label: `agent (${agentName})`,
-            detail: `'${agentCmd}' not found on PATH`,
-          });
-        }
-      } catch (err) {
+    if (typeof agentName === "string" && agentName.trim().length > 0) {
+      if (agentResolveErr) {
         rows.push({
           level: "warn",
-          label: `agent (${agentName})`,
-          detail: err instanceof Error ? err.message : String(err),
+          label: labelFor(`agent (${agentName})`, mux),
+          detail: agentResolveErr,
         });
+      } else if (resolvedAgentCmd) {
+        try {
+          const probeArgv =
+            host.os === "windows"
+              ? ["where", resolvedAgentCmd]
+              : ["sh", "-c", 'command -v -- "$1"', "sh", resolvedAgentCmd];
+          const agentRes = await io.exec(probeArgv);
+          if (agentRes.code === 0) {
+            const foundPath = agentRes.stdout.trim().split(/\r?\n/)[0] || resolvedAgentCmd;
+            rows.push({
+              level: "ok",
+              label: labelFor(`agent (${agentName})`, mux),
+              detail: foundPath,
+            });
+          } else {
+            rows.push({
+              level: "warn",
+              label: labelFor(`agent (${agentName})`, mux),
+              detail: `'${resolvedAgentCmd}' not found on PATH`,
+            });
+          }
+        } catch (err) {
+          rows.push({
+            level: "warn",
+            label: labelFor(`agent (${agentName})`, mux),
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
   }
@@ -551,12 +673,67 @@ async function diagnoseHost(context, config, hostKey, host) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} cloneDir
+ * @param {string} worktree
+ * @param {Lane} lane
+ * @param {string | null} branch
+ * @returns {Promise<boolean>}
+ */
+async function isWorktreeUnsaved(io, cloneDir, worktree, lane, branch) {
+  const statusRes = await io.exec(["git", "-C", worktree, "status", "--porcelain"]);
+  if (statusRes.code !== 0 || statusRes.stdout.trim().length > 0) {
+    return true;
+  }
+
+  const branchRef = branch || lane.branch;
+  if (!branchRef) return false;
+
+  const candidates = [];
+  if (lane.base) {
+    candidates.push(lane.base, `refs/remotes/origin/${lane.base}`);
+  }
+  candidates.push(`refs/remotes/origin/${branchRef}`, "HEAD");
+
+  let checkedAnyRef = false;
+  for (const ref of candidates) {
+    const verify = await io.exec(["git", "-C", cloneDir, "rev-parse", "--verify", "--quiet", ref]);
+    if (verify.code !== 0) continue;
+    checkedAnyRef = true;
+    const anc = await io.exec([
+      "git",
+      "-C",
+      cloneDir,
+      "merge-base",
+      "--is-ancestor",
+      branchRef,
+      ref,
+    ]);
+    if (anc.code === 0) {
+      return false;
+    }
+  }
+
+  return checkedAnyRef;
+}
+
+/**
+ * @param {Io} io
+ * @param {string} targetPath
+ * @returns {Promise<boolean>}
+ */
+async function hostPathExists(io, targetPath) {
+  const res = await io.exec(["node", "-e", CHECK_PATH_EXISTS_SCRIPT, "--", targetPath]);
+  return res.code !== 0 || res.stdout.trim() !== "missing";
+}
+
+/**
  * @param {Context} context
  * @param {string} name
  * @param {Host} host
  * @param {Io} io
  * @returns {Promise<{
- *   orphans: Array<{ lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null }>,
+ *   orphans: Array<{ lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null, unsaved: boolean }>,
  *   staleForgottenPointers: Pointer[],
  * }>}
  */
@@ -596,26 +773,34 @@ async function planGc(context, name, host, io) {
     );
   }
 
-  /** @type {Array<{ lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null }>} */
+  /** @type {Array<{ lane: Lane, worktree: string, branch: string | null, forgottenPointer: Pointer | null, unsaved: boolean }>} */
   const orphans = [];
   /** @type {Set<string>} */
   const matchedForgotten = new Set();
+  /** @type {Set<string>} */
+  const seenWorktrees = new Set();
 
   for (const cloneDir of cloneDirs) {
     const entries = await listLanes(io, cloneDir, { host: name });
     for (const entry of entries) {
       if (!entry.lane || entry.foreign) continue;
+      const normWt = normalizeGitPath(entry.worktree);
+      if (seenWorktrees.has(normWt)) continue;
+      seenWorktrees.add(normWt);
+
       const key = `${entry.lane.project}\0${entry.lane.handle}`;
       if (activeByKey.has(key)) continue;
       const forgottenPointer = forgottenByKey.get(key) ?? null;
       if (forgottenPointer) {
         matchedForgotten.add(key);
       }
+      const unsaved = await isWorktreeUnsaved(io, cloneDir, entry.worktree, entry.lane, entry.branch);
       orphans.push({
         lane: entry.lane,
         worktree: entry.worktree,
         branch: entry.branch,
         forgottenPointer,
+        unsaved,
       });
     }
   }
@@ -623,7 +808,8 @@ async function planGc(context, name, host, io) {
   /** @type {Pointer[]} */
   const staleForgottenPointers = [];
   for (const [key, ptr] of forgottenByKey.entries()) {
-    if (!matchedForgotten.has(key)) {
+    if (matchedForgotten.has(key)) continue;
+    if (!(await hostPathExists(io, ptr.worktree))) {
       staleForgottenPointers.push(ptr);
     }
   }
@@ -632,6 +818,58 @@ async function planGc(context, name, host, io) {
   );
 
   return { orphans, staleForgottenPointers };
+}
+
+/**
+ * @param {Context} context
+ * @returns {Promise<boolean>}
+ */
+async function confirmGcRemoval(context) {
+  const stdin =
+    /** @type {{ isTTY?: boolean, once?: Function, setEncoding?: Function, resume?: Function, pause?: Function } | null} */ (
+      /** @type {Record<string, unknown>} */ (context).stdin ??
+        (context.stdout === process.stdout ? process.stdin : null)
+    );
+  if (!stdin || !stdin.isTTY) {
+    throw new LaneError(
+      "error",
+      "Nothing removed: pass --force to remove without asking, or --dry-run to list",
+    );
+  }
+  context.stdout.write("Remove these? [y/N] ");
+  const line = await new Promise((resolve) => {
+    let buf = "";
+    const onData = (/** @type {string | Buffer} */ chunk) => {
+      buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl !== -1) {
+        cleanup();
+        resolve(buf.slice(0, nl));
+      }
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(buf);
+    };
+    const cleanup = () => {
+      if (typeof /** @type {any} */ (stdin).off === "function") {
+        /** @type {any} */ (stdin).off("data", onData);
+        /** @type {any} */ (stdin).off("end", onEnd);
+      } else if (typeof /** @type {any} */ (stdin).removeListener === "function") {
+        /** @type {any} */ (stdin).removeListener("data", onData);
+        /** @type {any} */ (stdin).removeListener("end", onEnd);
+      }
+      if (typeof stdin.pause === "function") stdin.pause();
+    };
+    if (typeof /** @type {any} */ (stdin).on === "function") {
+      /** @type {any} */ (stdin).on("data", onData);
+      /** @type {any} */ (stdin).on("end", onEnd);
+      if (typeof stdin.resume === "function") stdin.resume();
+    } else {
+      resolve("");
+    }
+  });
+  return /^y(es)?$/i.test(String(line).trim());
 }
 
 /** @type {Command} */
@@ -676,8 +914,12 @@ const logsSubcommand = {
     if (request !== undefined) {
       const filePath = join(logDir, `${request}.log`);
       try {
-        const content = await readFile(filePath, "utf8");
-        context.stdout.write(content);
+        const raw = await readFile(filePath);
+        if (context.stdout === process.stdout) {
+          process.stdout.write(raw);
+        } else {
+          context.stdout.write(raw.toString("utf8"));
+        }
         return 0;
       } catch {
         throw new LaneError("error", `Failed to open ${filePath}`);
@@ -794,7 +1036,7 @@ const loginSubcommand = {
     }
 
     const config = await context.config();
-    requireRemoteHost(config, name);
+    const host = requireRemoteHost(config, name);
 
     const spec = Object.hasOwn(LOGIN_AGENTS, agent) ? LOGIN_AGENTS[agent] : null;
     if (!spec) {
@@ -808,7 +1050,7 @@ const loginSubcommand = {
       throw new LaneError("error", "--setup-token is for claude");
     }
 
-    const driver = await selectDriver(context, { host: name });
+    const driver = await selectRemoteHostDriver(context, name, host);
     const io = await context.ioFor(name, driver.id);
 
     if (importFlag) {
@@ -856,6 +1098,19 @@ const loginSubcommand = {
         context.stdout.write(`✓ Wrote ${remoteFilePath} on '${name}'\n`);
       }
 
+      if (agent === "gemini" && presentFiles.includes("oauth_creds.json")) {
+        const settingsPath = joinHostPath(remoteDir, "settings.json", io.os);
+        const setRes = await io.exec(["node", "-e", GEMINI_AUTH_SETTINGS_SCRIPT, "--", settingsPath]);
+        if (setRes.code === 0 && setRes.stdout.trim()) {
+          try {
+            const parsed = JSON.parse(setRes.stdout.trim());
+            if (parsed.status === "warn" && typeof parsed.note === "string") {
+              context.stderr.write(`lane: ${parsed.note}\n`);
+            }
+          } catch {}
+        }
+      }
+
       return 0;
     }
 
@@ -869,6 +1124,18 @@ const loginSubcommand = {
   },
 };
 
+/**
+ * @param {Lane} lane
+ * @param {string} selector
+ * @param {string} currentProject
+ * @returns {boolean}
+ */
+function matchesPullSelector(lane, selector, currentProject) {
+  if (lane.host === "local" || lane.project !== currentProject) return false;
+  if (lane.handle === selector || lane.branch === selector) return true;
+  return `${lane.project}:${lane.handle}` === selector || `${lane.project}:${lane.branch}` === selector;
+}
+
 /** @type {Command} */
 const pullSubcommand = {
   name: "pull",
@@ -880,39 +1147,37 @@ const pullSubcommand = {
     const handle = /** @type {string} */ (args.handle);
     const noHooks = Boolean(args["no-hooks"]);
 
+    const mainRoot = await mainWorktreeRoot(context.local, context.cwd);
+    const currentProject = await projectOf(context.local, mainRoot);
+
     /** @type {Lane | null} */
     let remoteLane = null;
     let foundLocal = false;
 
     try {
       const candidate = await findLane(context, handle);
+      if (candidate.project !== currentProject) {
+        throw new LaneError("notFound", `No remote lane '${handle}' in this repository`);
+      }
       if (candidate.host !== "local") {
         remoteLane = candidate;
       } else {
         foundLocal = true;
       }
     } catch (err) {
-      if (!(err instanceof LaneError && err.kind === "notFound")) {
+      if (!(err instanceof LaneError && (err.kind === "notFound" || err.kind === "ambiguous"))) {
         throw err;
       }
     }
 
     if (!remoteLane) {
-      let currentProject;
-      try {
-        currentProject = await projectOf(context.local, context.cwd);
-      } catch {
-        currentProject = undefined;
-      }
       const { lanes } = await allLanes(context, { project: currentProject, pulled: true });
-      const resumed = lanes.find(
-        (l) =>
-          l.host !== "local" &&
-          l.homecoming?.stage === "pulled" &&
-          (l.handle === handle || l.branch === handle),
-      );
-      if (resumed) {
-        remoteLane = resumed;
+      const matchingRemote = lanes.filter((l) => matchesPullSelector(l, handle, currentProject));
+      if (matchingRemote.length > 1) {
+        throw new LaneError("ambiguous", `Ambiguous remote lane '${handle}' in this repository`);
+      }
+      if (matchingRemote.length === 1) {
+        remoteLane = matchingRemote[0];
       } else if (foundLocal) {
         throw new LaneError("error", `'${handle}' is already a local lane`);
       } else {
@@ -921,16 +1186,18 @@ const pullSubcommand = {
     }
 
     const config = await context.config();
-    const mainRoot = await mainWorktreeRoot(context.local, context.cwd);
 
     const { worktree } = await comeHome(context, remoteLane, {
       kind: "pull",
       hooks: !noHooks,
       async land(localWorktree) {
-        const workingDir = config.location?.relDir
+        const candidateWorkingDir = config.location?.relDir
           ? join(localWorktree, config.location.relDir)
           : localWorktree;
-        const localDriver = await selectDriver(context, { host: "local" });
+        const workingDir =
+          candidateWorkingDir !== localWorktree && (await dirExists(candidateWorkingDir))
+            ? candidateWorkingDir
+            : localWorktree;
         const agentLaunch = remoteLane.agent
           ? resolveAgent(config.agents, remoteLane.agent, { env: context.env })
           : null;
@@ -948,12 +1215,17 @@ const pullSubcommand = {
           }
         }
 
-        const epoch = await localDriver.epoch(null);
+        /** @type {import("../types.mjs").LaneDriver | null} */
+        let localDriver = null;
+        /** @type {string | null} */
+        let epoch = null;
         /** @type {string | null} */
         let session = null;
         /** @type {Lane["launch"]} */
         let launch = null;
         try {
+          localDriver = await selectDriver(context, { host: "local" });
+          epoch = await localDriver.epoch(null);
           const started = await startSession(localDriver, context.local, {
             host: null,
             name: remoteLane.target ?? remoteLane.handle,
@@ -973,6 +1245,8 @@ const pullSubcommand = {
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           context.stderr.write(`lane: could not open a window for '${remoteLane.handle}': ${detail}\n`);
+          session = null;
+          launch = null;
         }
 
         /** @type {Lane} */
@@ -980,7 +1254,7 @@ const pullSubcommand = {
           handle: remoteLane.handle,
           project: remoteLane.project,
           host: "local",
-          mux: localDriver.id,
+          mux: localDriver?.id ?? remoteLane.mux,
           worktree: localWorktree,
           branch: remoteLane.branch,
           base: remoteLane.base,
@@ -997,8 +1271,17 @@ const pullSubcommand = {
           createdAt: remoteLane.createdAt,
         };
 
-        await writeLane(context.local, localLane);
-        await writePointer(context, localLane);
+        try {
+          await writeLane(context.local, localLane);
+          await writePointer(context, localLane);
+        } catch (err) {
+          if (localDriver && session) {
+            try {
+              await localDriver.close(session);
+            } catch {}
+          }
+          throw err;
+        }
         return "landed";
       },
     });
@@ -1017,6 +1300,24 @@ const pullSubcommand = {
           local: worktree,
         },
       };
+
+    const expectedHead = updatedRemote.homecoming?.head;
+    if (expectedHead && (await hostPathExists(hostIo, remoteLane.worktree))) {
+      const [statusRes, headRes] = await Promise.all([
+        hostIo.exec(["git", "-C", remoteLane.worktree, "status", "--porcelain"]),
+        hostIo.exec(["git", "-C", remoteLane.worktree, "rev-parse", "HEAD"]),
+      ]);
+      const dirty = statusRes.code === 0 && statusRes.stdout.trim().length > 0;
+      const moved = headRes.code === 0 && headRes.stdout.trim() !== expectedHead;
+      if (dirty || moved) {
+        await writeLane(hostIo, { ...updatedRemote, homecoming: null });
+        const shortHead = expectedHead.slice(0, 7);
+        context.stderr.write(
+          `lane: remote worktree on '${remoteLane.host}' changed after export. The local worktree has the work exported at ${shortHead}; the remote lane was kept (\`lane remove ${remoteLane.handle}\` deletes it)\n`,
+        );
+        return 0;
+      }
+    }
 
     await removeLane(
       context,
@@ -1058,7 +1359,7 @@ const gcSubcommand = {
 
     const config = await context.config();
     const host = requireRemoteHost(config, name);
-    const driver = await selectDriver(context, { host: name });
+    const driver = await selectRemoteHostDriver(context, name, host);
     const io = await context.ioFor(name, driver.id);
 
     const plan = await planGc(context, name, host, io);
@@ -1069,7 +1370,8 @@ const gcSubcommand = {
 
     context.stdout.write(`Unused on '${name}':\n`);
     for (const item of plan.orphans) {
-      context.stdout.write(`  lane '${item.lane.handle}' (${item.worktree})\n`);
+      const note = item.unsaved && !force ? " (kept without --force)" : "";
+      context.stdout.write(`  lane '${item.lane.handle}' (${item.worktree})${note}\n`);
     }
     for (const ptr of plan.staleForgottenPointers) {
       context.stdout.write(`  forgotten pointer '${ptr.handle}' (${ptr.worktree})\n`);
@@ -1079,11 +1381,22 @@ const gcSubcommand = {
       return 0;
     }
 
+    if (!force) {
+      const confirmed = await confirmGcRemoval(context);
+      if (!confirmed) {
+        context.stdout.write("Nothing removed.\n");
+        return 0;
+      }
+    }
+
     let removed = 0;
     /** @type {string[]} */
     const errors = [];
 
     for (const item of plan.orphans) {
+      if (item.unsaved && !force) {
+        continue;
+      }
       try {
         await removeLane(
           context,

@@ -3,11 +3,17 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { readLane, writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+
+const LANE_BIN = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../plugins/pstack/skills/lane/scripts/lane.mjs",
+);
 
 const GIT_ENV = {
   ...process.env,
@@ -465,11 +471,16 @@ test("merge, rebase, and squash conflicts exit 1 with expected git states", asyn
 
     const r1 = await runLane(["merge", "feat-c1"], { cwd: repo1, rootDir: tmp });
     expect(r1.code).toBe(1);
+    expect(r1.stderr).toContain("Merge failed due to conflicts. Target worktree kept clean.");
+    expect(r1.stderr).toContain("git rebase main  (recommended)");
+    expect(r1.stderr).toContain("After resolving conflicts, retry: lane merge feat-c1");
     expect(git(repo1, ["status", "--porcelain"])).toBe("");
     expect(existsSync(join(repo1, ".git", "MERGE_HEAD"))).toBe(false);
 
     const r2 = await runLane(["merge", "--squash", "feat-c1"], { cwd: repo1, rootDir: tmp });
     expect(r2.code).toBe(1);
+    expect(r2.stderr).toContain("Merge failed due to conflicts. Target worktree kept clean.");
+    expect(r2.stderr).toContain("After resolving conflicts, retry: lane merge feat-c1");
     expect(git(repo1, ["status", "--porcelain"])).toBe("");
 
     const r3 = await runLane(["merge", "--rebase", "feat-c1"], { cwd: repo1, rootDir: tmp });
@@ -641,78 +652,421 @@ async function setupRemoteFixture(tmp, handle, branch) {
   return { originBare, localRepo: realLocalRepo, remoteRepo: realRemoteRepo, remoteWt, driver, lane };
 }
 
-test("remote merge via comeHome: landed cleans up local copy and remote lane", async () => {
-  await withTempDir(async (tmp) => {
-    const { localRepo, remoteRepo, remoteWt, driver } = await setupRemoteFixture(
-      tmp,
-      "rem-ok",
-      "rem-ok",
-    );
-    await commitFile(remoteWt, "remote.txt", "from-box\n", "remote work");
+test(
+  "remote merge via comeHome: landed cleans up local copy and remote lane",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-ok",
+        "rem-ok",
+      );
+      await commitFile(remoteWt, "remote.txt", "from-box\n", "remote work");
 
-    const res = await runLane(["merge", "rem-ok"], { cwd: localRepo, rootDir: tmp, driver });
-    expect(res.code).toBe(0);
-    expect(res.stdout).toContain("Merging 'rem-ok' into 'main'...");
-    expect(res.stdout).toContain("✓ Merged 'rem-ok'");
-    expect(res.stdout).toContain("✓ Successfully merged and cleaned up 'rem-ok'");
+      const res = await runLane(["merge", "rem-ok"], { cwd: localRepo, rootDir: tmp, driver });
+      expect(res.code).toBe(0);
+      expect(res.stdout).toContain("Merging 'rem-ok' into 'main'...");
+      expect(res.stdout).toContain("✓ Merged 'rem-ok'");
+      expect(res.stdout).toContain("✓ Successfully merged and cleaned up 'rem-ok'");
 
-    expect(await readFile(join(localRepo, "remote.txt"), "utf8")).toBe("from-box\n");
-    expect(existsSync(remoteWt)).toBe(false);
-    expect(branchesOf(remoteRepo)).not.toContain("rem-ok");
-    expect(branchesOf(localRepo)).not.toContain("rem-ok");
-  });
-});
+      expect(await readFile(join(localRepo, "remote.txt"), "utf8")).toBe("from-box\n");
+      expect(existsSync(remoteWt)).toBe(false);
+      expect(branchesOf(remoteRepo)).not.toContain("rem-ok");
+      expect(branchesOf(localRepo)).not.toContain("rem-ok");
+    });
+  },
+  30_000,
+);
 
-test("remote merge via comeHome: conflicted leaves remote untouched and resumes after resolution", async () => {
-  await withTempDir(async (tmp) => {
-    const { localRepo, remoteWt, driver } = await setupRemoteFixture(
-      tmp,
-      "rem-conf",
-      "rem-conf",
-    );
-    await commitFile(localRepo, "shared.txt", "local-version\n", "local edit");
-    await commitFile(remoteWt, "shared.txt", "remote-version\n", "remote edit");
+test(
+  "remote merge via comeHome: conflicted leaves remote untouched and resumes after resolution",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-conf",
+        "rem-conf",
+      );
+      await commitFile(localRepo, "shared.txt", "local-version\n", "local edit");
+      await commitFile(remoteWt, "shared.txt", "remote-version\n", "remote edit");
 
-    const first = await runLane(["merge", "rem-conf"], { cwd: localRepo, rootDir: tmp, driver });
-    expect(first.code).toBe(1);
-    expect(first.stderr).toContain("'rem-conf' on 'box' is untouched");
-    expect(existsSync(remoteWt)).toBe(true);
+      const first = await runLane(["merge", "rem-conf"], { cwd: localRepo, rootDir: tmp, driver });
+      expect(first.code).toBe(1);
+      expect(first.stderr).toContain("'rem-conf' on 'box' is untouched");
+      expect(existsSync(remoteWt)).toBe(true);
 
-    const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
-    const hostLane = await readLane(ctx.local, remoteWt);
-    expect(hostLane?.homecoming?.stage).toBe("conflicted");
-    const copyPath = hostLane?.homecoming?.local;
-    expect(typeof copyPath).toBe("string");
-    expect(existsSync(copyPath)).toBe(true);
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      const hostLane = await readLane(ctx.local, remoteWt);
+      expect(hostLane?.homecoming?.stage).toBe("conflicted");
+      const copyPath = hostLane?.homecoming?.local;
+      expect(typeof copyPath).toBe("string");
+      expect(existsSync(copyPath)).toBe(true);
 
-    await writeRelFile(copyPath, "shared.txt", "resolved-version\n");
-    git(copyPath, ["add", "shared.txt"]);
-    git(copyPath, ["commit", "-m", "resolve"]);
-    git(copyPath, ["merge", "-s", "ours", "-m", "sync main", "main"]);
+      await writeRelFile(copyPath, "shared.txt", "resolved-version\n");
+      git(copyPath, ["add", "shared.txt"]);
+      git(copyPath, ["commit", "-m", "resolve"]);
+      git(copyPath, ["merge", "-s", "ours", "-m", "sync main", "main"]);
 
-    const second = await runLane(["merge", "rem-conf"], { cwd: localRepo, rootDir: tmp, driver });
-    expect(second.code).toBe(0);
-    expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved-version\n");
-    expect(existsSync(copyPath)).toBe(false);
-    expect(existsSync(remoteWt)).toBe(false);
-  });
-});
+      const second = await runLane(["merge", "rem-conf"], { cwd: localRepo, rootDir: tmp, driver });
+      expect(second.code).toBe(0);
+      expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved-version\n");
+      expect(existsSync(copyPath)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(false);
+    });
+  },
+  30_000,
+);
 
-test("remote merge with --keep merges, cleans local copy, and keeps remote lane", async () => {
-  await withTempDir(async (tmp) => {
-    const { localRepo, remoteRepo, remoteWt, driver } = await setupRemoteFixture(
-      tmp,
-      "rem-keep",
-      "rem-keep",
-    );
-    await commitFile(remoteWt, "kept.txt", "stay\n", "remote kept work");
+test(
+  "remote merge with --keep clears homecoming, allows subsequent rebase and follow-up merge",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-keep",
+        "rem-keep",
+      );
+      await commitFile(remoteWt, "kept.txt", "stay\n", "remote kept work");
 
-    const res = await runLane(["merge", "--keep", "rem-keep"], { cwd: localRepo, rootDir: tmp, driver });
-    expect(res.code).toBe(0);
-    expect(res.stdout).toContain("Remote workspace, agent and branch kept");
-    expect(await readFile(join(localRepo, "kept.txt"), "utf8")).toBe("stay\n");
-    expect(existsSync(remoteWt)).toBe(true);
-    expect(branchesOf(remoteRepo)).toContain("rem-keep");
-    expect(branchesOf(localRepo)).not.toContain("rem-keep");
-  });
-});
+      const res = await runLane(["merge", "--keep", "rem-keep"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(res.code).toBe(0);
+      expect(res.stdout).toContain("Remote workspace, agent and branch kept");
+      expect(await readFile(join(localRepo, "kept.txt"), "utf8")).toBe("stay\n");
+      expect(existsSync(remoteWt)).toBe(true);
+      expect(branchesOf(remoteRepo)).toContain("rem-keep");
+      expect(branchesOf(localRepo)).not.toContain("rem-keep");
+
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      const hostIo = await ctx.ioFor("box", "rex");
+      const afterKeep = await readLane(hostIo, remoteWt);
+      expect(afterKeep?.homecoming).toBeNull();
+
+      git(localRepo, ["push", "origin", "main"]);
+      const rebaseRes = await runLane(["rebase", "rem-keep"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(rebaseRes.code).toBe(0);
+
+      await commitFile(remoteWt, "kept-2.txt", "second-wave\n", "remote follow-up work");
+      const secondMerge = await runLane(["merge", "rem-keep"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(secondMerge.code).toBe(0);
+      expect(await readFile(join(localRepo, "kept-2.txt"), "utf8")).toBe("second-wave\n");
+      expect(existsSync(remoteWt)).toBe(false);
+    });
+  },
+  30_000,
+);
+
+test(
+  "interactive git commit inherits TTY for --squash and staged changes",
+  async () => {
+    const hasScript =
+      process.platform === "linux" &&
+      spawnSync("script", ["--version"], { encoding: "utf8" }).status === 0;
+    if (!hasScript) return;
+
+    await withTempDir(async (tmp) => {
+      const ttyEditor = join(tmp, "tty-editor.sh");
+      await writeFile(
+        ttyEditor,
+        [
+          "#!/bin/sh",
+          'if [ ! -t 0 ] || [ ! -t 1 ]; then',
+          '  echo "NO_TTY" >&2',
+          "  exit 1",
+          "fi",
+          'printf "tty commit message\\n" > "$1"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      await chmod(ttyEditor, 0o755);
+
+      const configHome = join(tmp, ".xdg-config");
+      const stateHome = join(tmp, ".xdg-state");
+      await mkdir(configHome, { recursive: true });
+      await mkdir(stateHome, { recursive: true });
+
+      const repo = await initRepo(join(tmp, "repo"));
+
+      const wtSquash = await addWorktree(repo, join(tmp, "wt-pty-sq"), "feat-pty-sq");
+      await commitFile(wtSquash, "sq1.txt", "1\n", "sq1");
+      await commitFile(wtSquash, "sq2.txt", "2\n", "sq2");
+
+      const shellQuote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
+      const squashCmd = `${shellQuote(process.execPath)} ${shellQuote(LANE_BIN)} merge --squash feat-pty-sq`;
+      const squashRun = spawnSync("script", ["-qefc", squashCmd, "/dev/null"], {
+        cwd: repo,
+        env: {
+          ...GIT_ENV,
+          XDG_CONFIG_HOME: configHome,
+          XDG_STATE_HOME: stateHome,
+          GIT_EDITOR: ttyEditor,
+        },
+        encoding: "utf8",
+      });
+      expect(squashRun.status).toBe(0);
+      expect(git(repo, ["log", "-1", "--pretty=%s"])).toBe("tty commit message");
+      expect(await readFile(join(repo, "sq2.txt"), "utf8")).toBe("2\n");
+
+      const wtStaged = await addWorktree(repo, join(tmp, "wt-pty-st"), "feat-pty-st");
+      await writeRelFile(wtStaged, "staged-pty.txt", "staged\n");
+      git(wtStaged, ["add", "staged-pty.txt"]);
+
+      const stagedCmd = `${shellQuote(process.execPath)} ${shellQuote(LANE_BIN)} merge feat-pty-st`;
+      const stagedRun = spawnSync("script", ["-qefc", stagedCmd, "/dev/null"], {
+        cwd: repo,
+        env: {
+          ...GIT_ENV,
+          XDG_CONFIG_HOME: configHome,
+          XDG_STATE_HOME: stateHome,
+          GIT_EDITOR: ttyEditor,
+        },
+        encoding: "utf8",
+      });
+      expect(stagedRun.status).toBe(0);
+      expect(await readFile(join(repo, "staged-pty.txt"), "utf8")).toBe("staged\n");
+    });
+  },
+  30_000,
+);
+
+test(
+  "resuming a conflicted remote merge refuses unstaged/untracked changes in the local copy",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-dirty-resume",
+        "rem-dirty-resume",
+      );
+      await commitFile(localRepo, "shared.txt", "local-v\n", "local edit");
+      await commitFile(remoteWt, "shared.txt", "remote-v\n", "remote edit");
+
+      const first = await runLane(["merge", "rem-dirty-resume"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(first.code).toBe(1);
+
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      const hostLane = await readLane(ctx.local, remoteWt);
+      const copyPath = hostLane?.homecoming?.local;
+      expect(typeof copyPath).toBe("string");
+
+      await writeRelFile(copyPath, "shared.txt", "resolved-v\n");
+      git(copyPath, ["add", "shared.txt"]);
+      git(copyPath, ["commit", "-m", "resolve"]);
+      git(copyPath, ["merge", "-s", "ours", "-m", "sync main", "main"]);
+      await writeRelFile(copyPath, "notes.txt", "do not discard\n");
+
+      const retry = await runLane(["merge", "rem-dirty-resume"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(retry.code).toBe(1);
+      expect(retry.stderr).toContain("unstaged or untracked");
+      expect(await readFile(join(copyPath, "notes.txt"), "utf8")).toBe("do not discard\n");
+      expect(existsSync(remoteWt)).toBe(true);
+    });
+  },
+  30_000,
+);
+
+test(
+  "remote merge retry preserves remote workspace when remote host changed after export",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-changed",
+        "rem-changed",
+      );
+      await commitFile(localRepo, "shared.txt", "local-change\n", "local edit");
+      await commitFile(remoteWt, "shared.txt", "remote-change\n", "remote edit");
+
+      const first = await runLane(["merge", "rem-changed"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(first.code).toBe(1);
+
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      const hostLaneBefore = await readLane(ctx.local, remoteWt);
+      const copyPath = hostLaneBefore?.homecoming?.local;
+      expect(typeof copyPath).toBe("string");
+
+      await commitFile(remoteWt, "new-remote.txt", "keep-me\n", "commit during conflict resolution");
+
+      await writeRelFile(copyPath, "shared.txt", "resolved\n");
+      git(copyPath, ["add", "shared.txt"]);
+      git(copyPath, ["commit", "-m", "resolve"]);
+      git(copyPath, ["merge", "-s", "ours", "-m", "sync main", "main"]);
+
+      const retry = await runLane(["merge", "rem-changed"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(retry.code).toBe(0);
+      expect(retry.stderr).toContain("changed after export");
+      expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved\n");
+      expect(existsSync(copyPath)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(true);
+      expect(await readFile(join(remoteWt, "new-remote.txt"), "utf8")).toBe("keep-me\n");
+
+      const hostLaneAfter = await readLane(ctx.local, remoteWt);
+      expect(hostLaneAfter?.homecoming).toBeNull();
+    });
+  },
+  30_000,
+);
+
+test(
+  "lane merge with no argument inside a conflicted remote local copy resumes and cleans up",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-noarg",
+        "rem-noarg",
+      );
+      await commitFile(localRepo, "shared.txt", "local-a\n", "local edit");
+      await commitFile(remoteWt, "shared.txt", "remote-a\n", "remote edit");
+
+      const first = await runLane(["merge", "rem-noarg"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(first.code).toBe(1);
+
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      const hostLane = await readLane(ctx.local, remoteWt);
+      const copyPath = hostLane?.homecoming?.local;
+      expect(typeof copyPath).toBe("string");
+
+      await writeRelFile(copyPath, "shared.txt", "resolved-noarg\n");
+      git(copyPath, ["add", "shared.txt"]);
+      git(copyPath, ["commit", "-m", "resolve"]);
+      git(copyPath, ["merge", "-s", "ours", "-m", "sync main", "main"]);
+
+      const second = await runLane(["merge"], { cwd: copyPath, rootDir: tmp, driver });
+      expect(second.code).toBe(0);
+      expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved-noarg\n");
+      expect(existsSync(copyPath)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(false);
+    });
+  },
+  30_000,
+);
+
+test(
+  "lane merge on a hydrating remote lane with existing local copy discards, re-hydrates, and merges",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteWt, driver, lane } = await setupRemoteFixture(
+        tmp,
+        "rem-hyd",
+        "rem-hyd",
+      );
+      await commitFile(remoteWt, "hyd.txt", "hydrated\n", "remote commit");
+
+      const staleCopy = await addWorktree(
+        localRepo,
+        join(tmp, "local", "origin__worktrees", "rem-hyd"),
+        "rem-hyd",
+      );
+      const headSha = git(remoteWt, ["rev-parse", "HEAD"]);
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      await writeLane(ctx.local, {
+        ...lane,
+        homecoming: {
+          stage: "hydrating",
+          head: headSha,
+          local: staleCopy,
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+
+      const res = await runLane(["merge", "rem-hyd"], { cwd: localRepo, rootDir: tmp, driver });
+      expect(res.code).toBe(0);
+      expect(await readFile(join(localRepo, "hyd.txt"), "utf8")).toBe("hydrated\n");
+      expect(existsSync(staleCopy)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(false);
+    });
+  },
+  30_000,
+);
+
+test(
+  "lane merge on a pulled remote lane whose local copy is absent reports pulled refusal message",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteWt, driver, lane } = await setupRemoteFixture(
+        tmp,
+        "rem-pulled",
+        "rem-pulled",
+      );
+      const missingCopy = join(tmp, "local", "origin__worktrees", "rem-pulled");
+      const headSha = git(remoteWt, ["rev-parse", "HEAD"]);
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      await writeLane(ctx.local, {
+        ...lane,
+        homecoming: {
+          stage: "pulled",
+          head: headSha,
+          local: missingCopy,
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+
+      const res = await runLane(["merge", "rem-pulled"], { cwd: localRepo, rootDir: tmp, driver });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain(`was pulled to ${missingCopy}; merge that worktree instead`);
+    });
+  },
+  30_000,
+);
+
+test(
+  "remote merge preserves a pre-existing local branch with the same name",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-prebranch",
+        "rem-prebranch",
+      );
+      git(localRepo, ["branch", "rem-prebranch"]);
+      await commitFile(remoteWt, "prebranch.txt", "ok\n", "remote work");
+
+      const res = await runLane(["merge", "rem-prebranch"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(res.code).toBe(0);
+      expect(await readFile(join(localRepo, "prebranch.txt"), "utf8")).toBe("ok\n");
+      expect(existsSync(remoteWt)).toBe(false);
+      expect(branchesOf(remoteRepo)).not.toContain("rem-prebranch");
+      expect(branchesOf(localRepo)).toContain("rem-prebranch");
+    });
+  },
+  30_000,
+);

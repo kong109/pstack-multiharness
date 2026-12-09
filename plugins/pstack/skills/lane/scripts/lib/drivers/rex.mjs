@@ -2008,7 +2008,10 @@ export function createDriver(deps = {}) {
       if (opts.parentSession !== undefined && opts.parentSession !== null && typeof opts.parentSession !== "string") {
         throw new LaneError("error", "open parentSession must be a string or null");
       }
-      const trimmedParent = typeof opts.parentSession === "string" ? opts.parentSession.trim() : "";
+      const trimmedParent =
+        typeof opts.parentSession === "string"
+          ? opts.parentSession.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+          : "";
       const requestedParent = trimmedParent.length > 0 ? trimmedParent : null;
       if (opts.mode === "session" && requestedParent !== null) {
         throw new LaneError("error", "open cannot set parentSession in session mode");

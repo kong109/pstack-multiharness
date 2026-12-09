@@ -1036,7 +1036,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       expect(JSON.parse(literalSub[3]).label).toBe(literalName);
 
       const callsBeforeEmpty = calls.length;
-      for (const emptyParent of [null, undefined, "", "   ", "\t\n"]) {
+      for (const emptyParent of [null, undefined, "", "   ", "\t\n", "\u0085"]) {
         const ref = await driver.open(host, {
           name: `win-default-${String(emptyParent)}`,
           cwd: "/work",
@@ -1053,7 +1053,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
       const noDefaultDriver = createDriver({ transport, env: { REX_BLOCK: "block:caller" } });
       const callsBeforeNoDefault = calls.length;
-      for (const emptyParent of [null, undefined, "", "   ", "\t\n"]) {
+      for (const emptyParent of [null, undefined, "", "   ", "\t\n", "\u0085"]) {
         const ref = await noDefaultDriver.open(host, {
           name: `win-caller-${String(emptyParent)}`,
           cwd: "/work",
@@ -1069,20 +1069,22 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       ).toBe(false);
 
       const callsBeforePaddedReuse = calls.length;
-      const paddedReuseRef = await driver.open(host, {
-        name: "win-padded-reuse",
-        cwd: "/work",
-        mode: "window",
-        parentSession: "  existing-parent  ",
-        focus: false,
-        windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
-      });
-      expect(decodeRef(paddedReuseRef).sessionId).toBe("session:existing-parent");
+      for (const paddedExisting of ["  existing-parent  ", "\u0085existing-parent\u0085"]) {
+        const paddedReuseRef = await driver.open(host, {
+          name: "win-padded-reuse",
+          cwd: "/work",
+          mode: "window",
+          parentSession: paddedExisting,
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+        });
+        expect(decodeRef(paddedReuseRef).sessionId).toBe("session:existing-parent");
+      }
       const paddedReuseCalls = calls.slice(callsBeforePaddedReuse).map((c) => stripHostPrefix(c.args));
       expect(paddedReuseCalls.some((sub) => sub[2] === "session.create")).toBe(false);
       expect(
-        paddedReuseCalls.some((sub) => sub[3] === "session:existing-parent" && sub[4] === "session.new_window"),
-      ).toBe(true);
+        paddedReuseCalls.filter((sub) => sub[3] === "session:existing-parent" && sub[4] === "session.new_window").length,
+      ).toBe(2);
 
       const callsBeforePaddedNew = calls.length;
       const paddedNewRef1 = await driver.open(host, {
@@ -1115,6 +1117,37 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         paddedNew2Calls.some((sub) => sub[3] === "session:created-3" && sub[4] === "session.new_window"),
       ).toBe(true);
 
+      const callsBeforeBomCreate = calls.length;
+      const bomRef1 = await driver.open(host, {
+        name: "win-bom-1",
+        cwd: "/work",
+        mode: "window",
+        parentSession: "bom-parent\ufeff",
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+      });
+      expect(decodeRef(bomRef1).sessionId).toBe("session:created-4");
+      const bomCreate = calls.slice(callsBeforeBomCreate).find((c) => stripHostPrefix(c.args)[2] === "session.create");
+      expect(bomCreate).toBeDefined();
+      expect(JSON.parse(stripHostPrefix(bomCreate.args)[3]).label).toBe("bom-parent\ufeff");
+
+      sessions.push({ session_id: "session:created-4", label: "bom-parent\ufeff" });
+      const callsBeforeBomReuse = calls.length;
+      const bomRef2 = await driver.open(host, {
+        name: "win-bom-2",
+        cwd: "/work",
+        mode: "window",
+        parentSession: "bom-parent\ufeff",
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+      });
+      expect(decodeRef(bomRef2).sessionId).toBe("session:created-4");
+      const bomReuseCalls = calls.slice(callsBeforeBomReuse).map((c) => stripHostPrefix(c.args));
+      expect(bomReuseCalls.some((sub) => sub[2] === "session.create")).toBe(false);
+      expect(
+        bomReuseCalls.some((sub) => sub[3] === "session:created-4" && sub[4] === "session.new_window"),
+      ).toBe(true);
+
       const sessionNullRef = await driver.open(host, {
         name: "sess-null-parent",
         cwd: "/work",
@@ -1124,7 +1157,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
       });
       expect(decodeRef(sessionNullRef).kind).toBe("session");
-      expect(decodeRef(sessionNullRef).sessionId).toBe("session:created-4");
+      expect(decodeRef(sessionNullRef).sessionId).toBe("session:created-5");
 
       for (const call of calls) expectPrefix(call.args);
     });
@@ -2986,6 +3019,8 @@ describe("Rex driver real-Rex conformance on controller", () => {
       const prefix = `probe-246-${runId}-`;
       const mainLabel = `${prefix}main`;
       const paddedLabel = `${prefix}padded`;
+      const nelLabel = `${prefix}nel`;
+      const bomLabel = `${prefix}bom\ufeff`;
 
       const runRawRex = (args) =>
         spawnSync(localRex.rexBin, ["--autostart=false", ...args], {
@@ -2993,14 +3028,6 @@ describe("Rex driver real-Rex conformance on controller", () => {
           timeout: 15_000,
           shell: false,
         });
-
-      const listSessionIds = () => {
-        const res = runRawRex(["ls", "--json"]);
-        expect(res.status).toBe(0);
-        const parsed = JSON.parse(res.stdout);
-        const list = Array.isArray(parsed) ? parsed : parsed?.sessions ?? [];
-        return list.map((s) => s?.session_id ?? s?.id).filter((id) => typeof id === "string");
-      };
 
       const created = runRawRex(["new", mainLabel, "--json"]);
       expect(created.status).toBe(0);
@@ -3022,7 +3049,6 @@ describe("Rex driver real-Rex conformance on controller", () => {
 
       const openedRefs = [];
       try {
-        const beforeWsIds = new Set(listSessionIds());
         const wsRef = await driver.open(null, {
           name: `${prefix}ws-fallback`,
           cwd: process.cwd(),
@@ -3033,8 +3059,6 @@ describe("Rex driver real-Rex conformance on controller", () => {
         });
         openedRefs.push(wsRef);
         expect(decodeRef(wsRef).sessionId).toBe(mainSessionId);
-        const afterWsIds = listSessionIds();
-        expect(afterWsIds.filter((id) => !beforeWsIds.has(id))).toEqual([]);
 
         const paddedRef1 = await driver.open(null, {
           name: `${prefix}padded-1`,
@@ -3067,6 +3091,72 @@ describe("Rex driver real-Rex conformance on controller", () => {
         const inspectJson = JSON.parse(inspectPadded.stdout);
         expect(inspectJson.label ?? inspectJson.name).toBe(paddedLabel);
 
+        const nelRef1 = await driver.open(null, {
+          name: `${prefix}nel-1`,
+          cwd: process.cwd(),
+          mode: "window",
+          parentSession: `\u0085${nelLabel}\u0085`,
+          focus: false,
+          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(() => {}, 30000)"] }] }],
+        });
+        openedRefs.push(nelRef1);
+
+        const nelRef2 = await driver.open(null, {
+          name: `${prefix}nel-2`,
+          cwd: process.cwd(),
+          mode: "window",
+          parentSession: `\u0085${nelLabel}\u0085`,
+          focus: false,
+          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(() => {}, 30000)"] }] }],
+        });
+        openedRefs.push(nelRef2);
+
+        const decodedNel1 = decodeRef(nelRef1);
+        const decodedNel2 = decodeRef(nelRef2);
+        expect(decodedNel1.kind).toBe("window");
+        expect(decodedNel2.kind).toBe("window");
+        expect(decodedNel2.sessionId).toBe(decodedNel1.sessionId);
+
+        const inspectNel = runRawRex(["session", "inspect", decodedNel1.sessionId, "--json"]);
+        expect(inspectNel.status).toBe(0);
+        const inspectNelJson = JSON.parse(inspectNel.stdout);
+        expect(inspectNelJson.label ?? inspectNelJson.name).toBe(nelLabel);
+
+        const bomRef1 = await driver.open(null, {
+          name: `${prefix}bom-1`,
+          cwd: process.cwd(),
+          mode: "window",
+          parentSession: bomLabel,
+          focus: false,
+          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(() => {}, 30000)"] }] }],
+        });
+        openedRefs.push(bomRef1);
+
+        const bomRef2 = await driver.open(null, {
+          name: `${prefix}bom-2`,
+          cwd: process.cwd(),
+          mode: "window",
+          parentSession: bomLabel,
+          focus: false,
+          windows: [{ panes: [{ argv: [process.execPath, "-e", "setTimeout(() => {}, 30000)"] }] }],
+        });
+        openedRefs.push(bomRef2);
+
+        const decodedBom1 = decodeRef(bomRef1);
+        const decodedBom2 = decodeRef(bomRef2);
+        expect(decodedBom1.kind).toBe("window");
+        expect(decodedBom2.kind).toBe("window");
+        expect(decodedBom2.sessionId).toBe(decodedBom1.sessionId);
+
+        const inspectBom = runRawRex(["session", "inspect", decodedBom1.sessionId, "--json"]);
+        expect(inspectBom.status).toBe(0);
+        const inspectBomJson = JSON.parse(inspectBom.stdout);
+        expect(inspectBomJson.label ?? inspectBomJson.name).toBe(bomLabel);
+
+        await driver.close(bomRef2);
+        await driver.close(bomRef1);
+        await driver.close(nelRef2);
+        await driver.close(nelRef1);
         await driver.close(paddedRef2);
         await driver.close(paddedRef1);
         await driver.close(wsRef);

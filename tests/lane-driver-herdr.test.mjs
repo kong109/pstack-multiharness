@@ -1629,9 +1629,11 @@ describe("Herdr driver remote exec & remote put via disposable pane", () => {
     expect(scripts[2]).toContain("unlinkSync");
   });
 
-  test("remote exec caches workspace and shell per host, reuses wait-output read text, and retries on stale workspace or truncated output", async () => {
+  test("remote exec caches workspace per host, waits past startup children on warm calls, reuses wait-output text, and falls back on stale workspace, truncated, or corrupt payloads", async () => {
     let activeWorkspace = "ws-1";
     let waitOutputMode = "inline";
+    let processInfoPolls = 0;
+    let simulateStartupChild = false;
     let lastSentinels = { start: "", end: "" };
     const subCommands = [];
 
@@ -1671,13 +1673,45 @@ describe("Herdr driver remote exec & remote put via disposable pane", () => {
         };
       }
       if (sub[0] === "pane" && sub[1] === "process-info") {
+        processInfoPolls += 1;
+        if (simulateStartupChild && processInfoPolls === 1) {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                process_info: {
+                  pane_id: sub[3],
+                  shell_pid: 9,
+                  foreground_process_group_id: 42,
+                  foreground_processes: [{ pid: 42, name: "mise" }],
+                },
+              },
+            }),
+          };
+        }
         return {
           stdout: JSON.stringify({
-            result: { process_info: { pane_id: sub[3], foreground_processes: [{ pid: 9, name: "zsh" }] } },
+            result: {
+              process_info: {
+                pane_id: sub[3],
+                shell_pid: 9,
+                foreground_process_group_id: 9,
+                foreground_processes: [{ pid: 9, name: "zsh" }],
+              },
+            },
           }),
         };
       }
       if (sub[0] === "pane" && sub[1] === "wait-output") {
+        if (waitOutputMode === "corrupt") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "output_matched",
+                read: { text: `${lastSentinels.start}!!!not-valid-json!!!${lastSentinels.end}`, truncated: false },
+              },
+            }),
+          };
+        }
         const framed = frameExecOutput(lastSentinels.start, lastSentinels.end, {
           code: 0,
           stdout: "ok",
@@ -1714,7 +1748,7 @@ describe("Herdr driver remote exec & remote put via disposable pane", () => {
       return { code: 0, stdout: "{}" };
     });
 
-    const driver = createDriver({ transport, env: {} });
+    const driver = createDriver({ transport, env: {}, timings: { readyPollMs: 1 } });
 
     const r1 = await driver.exec("linux-box", ["echo", "1"]);
     expect(r1).toEqual({ code: 0, stdout: "ok", stderr: "" });
@@ -1728,11 +1762,21 @@ describe("Herdr driver remote exec & remote put via disposable pane", () => {
     ]);
 
     subCommands.length = 0;
+    processInfoPolls = 0;
+    simulateStartupChild = true;
     const r2 = await driver.exec("linux-box", ["echo", "2"]);
     expect(r2).toEqual({ code: 0, stdout: "ok", stderr: "" });
-    expect(subCommands).toEqual(["tab create", "pane run", "pane wait-output", "tab close"]);
+    expect(subCommands).toEqual([
+      "tab create",
+      "pane process-info",
+      "pane process-info",
+      "pane run",
+      "pane wait-output",
+      "tab close",
+    ]);
 
     subCommands.length = 0;
+    simulateStartupChild = false;
     activeWorkspace = "ws-2";
     waitOutputMode = "truncated";
     const r3 = await driver.exec("linux-box", ["echo", "3"]);
@@ -1741,6 +1785,20 @@ describe("Herdr driver remote exec & remote put via disposable pane", () => {
       "tab create",
       "api snapshot",
       "tab create",
+      "pane process-info",
+      "pane run",
+      "pane wait-output",
+      "pane read",
+      "tab close",
+    ]);
+
+    subCommands.length = 0;
+    waitOutputMode = "corrupt";
+    const r4 = await driver.exec("linux-box", ["echo", "4"]);
+    expect(r4).toEqual({ code: 0, stdout: "from-read", stderr: "" });
+    expect(subCommands).toEqual([
+      "tab create",
+      "pane process-info",
       "pane run",
       "pane wait-output",
       "pane read",

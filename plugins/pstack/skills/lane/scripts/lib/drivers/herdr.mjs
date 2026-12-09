@@ -1483,9 +1483,6 @@ export function createDriver(deps = {}) {
   /** @type {Map<string, string>} */
   const execWorkspaceCache = new Map();
 
-  /** @type {Map<string, string>} */
-  const execShellCache = new Map();
-
   /**
    * @param {string | null} host
    * @returns {string}
@@ -1915,15 +1912,7 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", "herdr exec failed to obtain disposable pane ID");
       }
 
-      const cachedShell = host !== null ? (execShellCache.get(hKey) ?? null) : null;
-      if (cachedShell !== null) {
-        shellName = cachedShell;
-      } else {
-        shellName = await waitForPaneShell(host, paneId, signal);
-        if (host !== null && typeof shellName === "string" && shellName.length > 0) {
-          execShellCache.set(hKey, shellName);
-        }
-      }
+      shellName = await waitForPaneShell(host, paneId, signal);
       const execCmd = formatRemoteExecCommand(jsBinFor(host), shellName);
       const runRes = await runHerdr(host, ["pane", "run", paneId, execCmd], { signal });
       if (runRes.code !== 0) failHerdr(runRes, "herdr pane run (exec)");
@@ -1962,31 +1951,43 @@ export function createDriver(deps = {}) {
         failHerdr(waitRes, "herdr pane wait-output (exec)");
       }
 
-      let clean = extractWaitOutputText(waitRes, startSentinel, endSentinel);
-      if (clean === null) {
+      let envelope = null;
+      const waitClean = extractWaitOutputText(waitRes, startSentinel, endSentinel);
+      if (waitClean !== null) {
+        const wStart = waitClean.indexOf(startSentinel);
+        const wEnd = wStart >= 0 ? waitClean.indexOf(endSentinel, wStart + startSentinel.length) : -1;
+        if (wStart >= 0 && wEnd >= 0) {
+          const wB64 = waitClean.slice(wStart + startSentinel.length, wEnd).replace(/\s+/g, "");
+          try {
+            const parsed = JSON.parse(Buffer.from(wB64, "base64").toString("utf8"));
+            if (isPlainObject(parsed)) {
+              envelope = parsed;
+            }
+          } catch {}
+        }
+      }
+      if (envelope === null) {
         const readRes = await runHerdr(
           host,
           ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
           { signal },
         );
         if (readRes.code !== 0) failHerdr(readRes, "herdr pane read (exec)");
-        clean = stripVTControlCharacters(readRes.stdout);
-      }
-      const startIdx = clean.indexOf(startSentinel);
-      const endIdx = startIdx >= 0 ? clean.indexOf(endSentinel, startIdx + startSentinel.length) : -1;
-      if (startIdx < 0 || endIdx < 0) {
-        throw new LaneError("error", "herdr remote exec output missing framing sentinels");
-      }
-
-      const framedB64 = clean.slice(startIdx + startSentinel.length, endIdx).replace(/\s+/g, "");
-      let envelope;
-      try {
-        envelope = JSON.parse(Buffer.from(framedB64, "base64").toString("utf8"));
-      } catch {
-        throw new LaneError("error", "herdr remote exec returned corrupt framing payload");
-      }
-      if (!isPlainObject(envelope)) {
-        throw new LaneError("error", "herdr remote exec returned non-object framing payload");
+        const clean = stripVTControlCharacters(readRes.stdout);
+        const startIdx = clean.indexOf(startSentinel);
+        const endIdx = startIdx >= 0 ? clean.indexOf(endSentinel, startIdx + startSentinel.length) : -1;
+        if (startIdx < 0 || endIdx < 0) {
+          throw new LaneError("error", "herdr remote exec output missing framing sentinels");
+        }
+        const framedB64 = clean.slice(startIdx + startSentinel.length, endIdx).replace(/\s+/g, "");
+        try {
+          envelope = JSON.parse(Buffer.from(framedB64, "base64").toString("utf8"));
+        } catch {
+          throw new LaneError("error", "herdr remote exec returned corrupt framing payload");
+        }
+        if (!isPlainObject(envelope)) {
+          throw new LaneError("error", "herdr remote exec returned non-object framing payload");
+        }
       }
 
       if (

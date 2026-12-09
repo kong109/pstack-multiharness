@@ -3035,6 +3035,55 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     await driver.exec("win-host", ["git", "--version"], {});
     expect(targetedSessions).toEqual(["session:a", "session:b"]);
   });
+
+  test("open keeps child Windows shell when a startup helper is in the foreground", async () => {
+    const runCmd = "& 'C:\\bun.exe' -e 'console.log(1)'";
+    for (const helperClears of [true, false]) {
+      let procPolls = 0;
+      const sentTexts = [];
+      const { transport } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "whoami") {
+          return { stdout: JSON.stringify({ api_revision: 31 }) };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_window") {
+          return { stdout: JSON.stringify({ window_id: "window:w1", block_ids: ["block:b1"] }) };
+        }
+        if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+          procPolls += 1;
+          const fg =
+            helperClears && procPolls >= 2
+              ? { pid: 10, name: "pwsh.exe" }
+              : { pid: 20, name: "starship.exe" };
+          return { stdout: JSON.stringify({ child: { pid: 10, name: "pwsh.exe" }, foreground: fg }) };
+        }
+        if (sub[0] === "send") {
+          sentTexts.push(sub.at(-1));
+          return { code: 0, stdout: "" };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({
+        transport,
+        env: {},
+        defaultSession: "session:s1",
+        timings: { readyTimeoutMs: 40, readyPollMs: 5 },
+      });
+      await driver.open(null, {
+        name: "win-startup-helper",
+        cwd: "C:\\work",
+        mode: "window",
+        focus: false,
+        windows: [{ panes: [{ run: runCmd, agent: true }] }],
+      });
+
+      expect(sentTexts).toEqual([runCmd]);
+      if (helperClears) {
+        expect(procPolls).toBeGreaterThanOrEqual(2);
+      }
+    }
+  });
 });
 
 function probeLocalRex() {

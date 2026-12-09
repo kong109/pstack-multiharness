@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { EXAMPLE_PROJECT_CONFIG } from "../config.mjs";
 import { LaneError } from "../errors.mjs";
@@ -51,16 +51,33 @@ export const DEFAULT_GLOBAL_CONFIG = `# lane global configuration
 `;
 
 /**
+ * @param {string} targetPath
+ * @returns {Promise<boolean>}
+ */
+async function pathExists(targetPath) {
+  try {
+    await stat(targetPath);
+    return true;
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    return true;
+  }
+}
+
+/**
  * @param {Context} context
  * @returns {Promise<string>}
  */
 async function resolveUserConfigPath(context) {
   const yamlPath = join(context.dirs.config, "config.yaml");
-  if ((await context.local.read(yamlPath)) !== null) {
+  if (await pathExists(yamlPath)) {
     return yamlPath;
   }
   const ymlPath = join(context.dirs.config, "config.yml");
-  if ((await context.local.read(ymlPath)) !== null) {
+  if (await pathExists(ymlPath)) {
     return ymlPath;
   }
   return yamlPath;
@@ -73,7 +90,7 @@ async function resolveUserConfigPath(context) {
  * @param {Context} context
  * @returns {Promise<number>}
  */
-function runInteractiveEditor(cmd, args, editorLabel, context) {
+function runInheritedEditor(cmd, args, editorLabel, context) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -132,7 +149,7 @@ const editSubcommand = {
       );
     }
 
-    if ((await context.local.read(configPath)) === null) {
+    if (!(await pathExists(configPath))) {
       try {
         await writeFile(configPath, DEFAULT_GLOBAL_CONFIG, "utf8");
       } catch (err) {
@@ -150,7 +167,7 @@ const editSubcommand = {
         ? context.env.EDITOR
         : "vi";
 
-    const parts = typeof editor === "string" ? editor.trim().split(/\s+/).filter(Boolean) : [];
+    const parts = typeof editor === "string" ? editor.split(/\p{White_Space}+/u).filter(Boolean) : [];
     if (parts.length === 0) {
       throw new LaneError("error", "Editor variable is empty");
     }
@@ -158,13 +175,11 @@ const editSubcommand = {
     const [cmd, ...editorArgs] = parts;
     const targetArgs = [...editorArgs, configPath];
 
-    const isInteractive =
-      context.stdout === process.stdout &&
-      Boolean(process.stdin.isTTY) &&
-      Boolean(process.stdout.isTTY);
+    const useInheritedStdio =
+      context.stdout === process.stdout && context.stderr === process.stderr;
 
-    if (isInteractive) {
-      return await runInteractiveEditor(cmd, targetArgs, editor, context);
+    if (useInheritedStdio) {
+      return await runInheritedEditor(cmd, targetArgs, editor, context);
     }
 
     let res;
@@ -179,6 +194,9 @@ const editSubcommand = {
         `Failed to open editor '${editor}': ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+
+    if (res.stdout) context.stdout.write(res.stdout);
+    if (res.stderr) context.stderr.write(res.stderr);
 
     if (res.code !== 0) {
       throw new LaneError("error", `Editor '${editor}' exited with non-zero status`);

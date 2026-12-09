@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { DEFAULT_GLOBAL_CONFIG } from "../plugins/pstack/skills/lane/scripts/lib/commands/config.mjs";
@@ -9,6 +11,10 @@ import { EXAMPLE_PROJECT_CONFIG, loadConfig } from "../plugins/pstack/skills/lan
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { parseYaml } from "../plugins/pstack/skills/lane/scripts/lib/yaml.mjs";
+
+const LANE_CLI = fileURLToPath(
+  new URL("../plugins/pstack/skills/lane/scripts/lane.mjs", import.meta.url),
+);
 
 /** @type {string[]} */
 const tempDirs = [];
@@ -314,6 +320,213 @@ describe("lane config edit", () => {
     const loaded = await loadConfig(ctx.local, { configDir: cfgDir, cwd: root });
     expect(loaded.agent).toBe("claude");
     expect(loaded.layout.mode).toBe("session");
+  });
+
+  test("splits editor command on Unicode White_Space (e.g. U+0085)", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const cfgDir = join(home, ".config", "lane");
+    await mkdir(cfgDir, { recursive: true });
+    const yamlPath = join(cfgDir, "config.yaml");
+    await writeFile(yamlPath, "# existing\n", "utf8");
+
+    /** @type {string[][]} */
+    const calls = [];
+    const env = { VISUAL: "vis\u0085--wait\u0085-f" };
+    const base = defaultContext({ cwd: root, home, env });
+    const { ctx, streams } = makeContext(root, home, env, {
+      local: {
+        ...base.local,
+        async exec(argv) {
+          calls.push(argv);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    expect(await main(["config", "edit"], ctx)).toBe(0);
+    expect(streams.err()).toBe("");
+    expect(calls).toEqual([["vis", "--wait", "-f", yamlPath]]);
+  });
+
+  test("forwards editor stdout and stderr on custom streams for both zero and non-zero exits", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const cfgDir = join(home, ".config", "lane");
+    await mkdir(cfgDir, { recursive: true });
+    await writeFile(join(cfgDir, "config.yaml"), "# existing\n", "utf8");
+
+    const base = defaultContext({ cwd: root, home, env: { EDITOR: "custom-ed" } });
+
+    const okRun = makeContext(root, home, { EDITOR: "custom-ed" }, {
+      local: {
+        ...base.local,
+        async exec() {
+          return { code: 0, stdout: "editor-out-ok\n", stderr: "editor-err-ok\n" };
+        },
+      },
+    });
+    expect(await main(["config", "edit"], okRun.ctx)).toBe(0);
+    expect(okRun.streams.out()).toBe("editor-out-ok\n");
+    expect(okRun.streams.err()).toBe("editor-err-ok\n");
+
+    const failRun = makeContext(root, home, { EDITOR: "custom-ed" }, {
+      local: {
+        ...base.local,
+        async exec() {
+          return { code: 2, stdout: "editor-out-fail\n", stderr: "editor-err-fail\n" };
+        },
+      },
+    });
+    expect(await main(["config", "edit"], failRun.ctx)).toBe(1);
+    expect(failRun.streams.out()).toBe("editor-out-fail\n");
+    expect(failRun.streams.err()).toContain("editor-err-fail\n");
+    expect(failRun.streams.err()).toContain("exited with non-zero status");
+  });
+
+  test("detects non-readable existing config.yaml (0o000) and config.yml (0o200) without overwriting", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const cfgDir = join(home, ".config", "lane");
+    await mkdir(cfgDir, { recursive: true });
+
+    const ymlPath = join(cfgDir, "config.yml");
+    await writeFile(ymlPath, "agent: codex\n", "utf8");
+    await chmod(ymlPath, 0o200);
+    try {
+      const pathRun = makeContext(root, home, {});
+      expect(await main(["config", "path"], pathRun.ctx)).toBe(0);
+      expect(pathRun.streams.out()).toBe(`${ymlPath}\n`);
+
+      /** @type {string[][]} */
+      const calls = [];
+      const base = defaultContext({ cwd: root, home, env: { EDITOR: "noop-ed" } });
+      const editRun = makeContext(root, home, { EDITOR: "noop-ed" }, {
+        local: {
+          ...base.local,
+          async exec(argv) {
+            calls.push(argv);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        },
+      });
+      expect(await main(["config", "edit"], editRun.ctx)).toBe(0);
+      expect(editRun.streams.out()).toBe("");
+      expect(editRun.streams.out()).not.toContain("Created");
+      expect(calls).toEqual([["noop-ed", ymlPath]]);
+    } finally {
+      await chmod(ymlPath, 0o600);
+    }
+    expect(await readFile(ymlPath, "utf8")).toBe("agent: codex\n");
+
+    const yamlPath = join(cfgDir, "config.yaml");
+    await writeFile(yamlPath, "mode: window\n", "utf8");
+    await chmod(yamlPath, 0o000);
+    try {
+      const pathRun = makeContext(root, home, {});
+      expect(await main(["config", "path"], pathRun.ctx)).toBe(0);
+      expect(pathRun.streams.out()).toBe(`${yamlPath}\n`);
+
+      /** @type {string[][]} */
+      const calls = [];
+      const base = defaultContext({ cwd: root, home, env: { EDITOR: "noop-ed" } });
+      const editRun = makeContext(root, home, { EDITOR: "noop-ed" }, {
+        local: {
+          ...base.local,
+          async exec(argv) {
+            calls.push(argv);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        },
+      });
+      expect(await main(["config", "edit"], editRun.ctx)).toBe(0);
+      expect(editRun.streams.out()).toBe("");
+      expect(editRun.streams.out()).not.toContain("Created");
+      expect(calls).toEqual([["noop-ed", yamlPath]]);
+    } finally {
+      await chmod(yamlPath, 0o600);
+    }
+    expect(await readFile(yamlPath, "utf8")).toBe("mode: window\n");
+  });
+
+  test("CLI subprocess inherits stdio so piped stdin and editor stdout/stderr propagate", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const xdgDir = join(root, "xdg");
+    const editorScript = join(root, "stdin-editor.mjs");
+    await writeFile(
+      editorScript,
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        "const target = process.argv[process.argv.length - 1];",
+        'const piped = readFileSync(0, "utf8");',
+        'writeFileSync(target, piped, "utf8");',
+        'process.stdout.write("SUBPROCESS_EDITOR_STDOUT\\n");',
+        'process.stderr.write("SUBPROCESS_EDITOR_STDERR\\n");',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = spawnSync("node", [LANE_CLI, "config", "edit"], {
+      cwd: root,
+      input: "mode: window\n",
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        XDG_CONFIG_HOME: xdgDir,
+        VISUAL: `${process.execPath} ${editorScript}`,
+      },
+    });
+
+    const expectedPath = join(xdgDir, "lane", "config.yaml");
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain(`Created ${expectedPath}\n`);
+    expect(res.stdout).toContain("SUBPROCESS_EDITOR_STDOUT\n");
+    expect(res.stderr).toContain("SUBPROCESS_EDITOR_STDERR\n");
+    expect(await readFile(expectedPath, "utf8")).toBe("mode: window\n");
+  });
+
+  test("CLI subprocess fails with exit 1 when inherited-stdio editor exits non-zero", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const xdgDir = join(root, "xdg");
+    const failScript = join(root, "fail-cli-editor.mjs");
+    await writeFile(failScript, "process.exit(4);\n", "utf8");
+
+    const res = spawnSync("node", [LANE_CLI, "config", "edit"], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        XDG_CONFIG_HOME: xdgDir,
+        EDITOR: `${process.execPath} ${failScript}`,
+      },
+    });
+
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("exited with non-zero status");
+  });
+
+  test("CLI subprocess fails with exit 1 when inherited-stdio editor binary is missing", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const xdgDir = join(root, "xdg");
+
+    const res = spawnSync("node", [LANE_CLI, "config", "edit"], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        XDG_CONFIG_HOME: xdgDir,
+        EDITOR: "nonexistent-lane-cli-editor-binary-xyz",
+      },
+    });
+
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("Failed to open editor");
   });
 });
 

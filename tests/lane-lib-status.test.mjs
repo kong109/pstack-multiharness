@@ -1661,6 +1661,58 @@ describe("waitFor", () => {
     expect(reachedCase.result).toEqual({ outcome: "timeout" });
     expect(reachedCase.statusCalls).toBe(2);
   });
+
+  test("does not starve under continuous watch notifications during every status read", async () => {
+    /** @type {((seen: AgentObservation | null) => void) | null} */
+    let emitWatch = null;
+    let statusCalls = 0;
+
+    const driver = stubDriver({
+      async status() {
+        statusCalls++;
+        emitWatch?.(obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000 + statusCalls) }));
+        return obs({ state: "done", changedAt: isoAt(1_000), now: isoAt(1_000 + statusCalls) });
+      },
+      watch(_session, onChange, signal) {
+        emitWatch = onChange;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    });
+
+    const result = await waitFor(driver, "s-continuous-watch", {
+      until: ["done"],
+      fence: null,
+      mode: "send",
+      launch: null,
+      pollIntervalMs: 500,
+      timeoutMs: 150,
+    });
+
+    expect(result).toEqual({ outcome: "reached", status: "done" });
+    expect(statusCalls).toBe(2);
+  });
+
+  test("preserves seenAgent when a stale non-null read is discarded before a subsequent null (wait mode)", async () => {
+    const driver = createTestDriver({ now: () => dateAt(0) });
+    const session = await openAgentSession(driver);
+    driver.enqueueStatus(session, [
+      { state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) },
+      null,
+    ]);
+
+    const result = await waitFor(driver, session, {
+      until: ["done"],
+      fence: null,
+      mode: "wait",
+      launch: null,
+      pollIntervalMs: 10,
+      timeoutMs: 150,
+    });
+
+    expect(result).toEqual({ outcome: "gone" });
+  });
 });
 
 describe("wait-loop edge cases", () => {

@@ -351,6 +351,10 @@ function createWaitMachine(config) {
   }
 
   return {
+    noteSeen() {
+      seenAgent = true;
+    },
+
     /**
      * @param {AgentObservation | null} seen
      * @param {Date} nowDate
@@ -524,6 +528,7 @@ export async function waitFor(driver, session, opts) {
     if (settled) return;
 
     const runLoop = async () => {
+      let skippedStaleRead = false;
       while (!settled) {
         watchDirty = false;
         /** @type {WaitOutcome | null} */
@@ -536,9 +541,14 @@ export async function waitFor(driver, session, opts) {
             settle({ outcome: "timeout" });
             return;
           }
-          if (watchDirty) {
+          if (watchDirty && !skippedStaleRead) {
+            if (seen !== null) {
+              machine.noteSeen();
+            }
+            skippedStaleRead = true;
             continue;
           }
+          skippedStaleRead = false;
           outcome = machine.onObservation(seen, now());
         } catch {
           if (settled) return;
@@ -546,9 +556,11 @@ export async function waitFor(driver, session, opts) {
             settle({ outcome: "timeout" });
             return;
           }
-          if (watchDirty) {
+          if (watchDirty && !skippedStaleRead) {
+            skippedStaleRead = true;
             continue;
           }
+          skippedStaleRead = false;
           outcome = machine.onUnobserved(now());
         }
 

@@ -42,6 +42,8 @@ const NOT_FOUND_RE =
   /can't find (?:session|window|pane)|no server running|no current (?:target|client|session|window|pane)|(?:session|window|pane) not found/i;
 const NO_CURRENT_CLIENT_RE = /no current client/i;
 const SERVER_EXIT_RACE_RE = /server exited unexpectedly|lost server|error connecting to/i;
+const DUPLICATE_SESSION_RE = /duplicate session/i;
+const SESSION_ID_RE = /^\$\d+$/;
 
 const KNOWN_SHELLS = new Set([
   "sh",
@@ -78,6 +80,7 @@ const DEFAULT_SHELL_READY_TIMEOUT_MS = 5000;
 const DEFAULT_SHELL_READY_POLL_MS = 25;
 const SERVER_EXIT_MAX_ATTEMPTS = 6;
 const SERVER_EXIT_RETRY_BASE_MS = 50;
+const NAMED_SESSION_MAX_ATTEMPTS = 4;
 
 /**
  * @returns {Record<string, string>}
@@ -164,6 +167,15 @@ function formatRef(scope, targetId, paneId, epoch) {
  */
 function sanitizeSessionName(name) {
   return name.replace(/[.:]/g, "_");
+}
+
+/**
+ * Escape `#` as `##` so tmux format expansion never evaluates `#(...)` or `#h` in literal strings.
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeTmuxFormat(value) {
+  return value.replaceAll("#", "##");
 }
 
 /**
@@ -387,7 +399,7 @@ function buildPaneCommandArgv(commandArgv, mergedEnv) {
  * @returns {string[]}
  */
 function buildNewSessionArgs({ sessionName, windowName, cwd, env, commandArgv }) {
-  const args = ["new-session", "-d", "-s", sanitizeSessionName(sessionName)];
+  const args = ["new-session", "-d", "-s", escapeTmuxFormat(sanitizeSessionName(sessionName))];
   if (windowName) {
     args.push("-n", windowName);
   }
@@ -574,6 +586,14 @@ function validatePane(pane) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function normalizeParentSession(value) {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/**
  * @param {OpenOpts} opts
  */
 function validateOpenOpts(opts) {
@@ -585,6 +605,12 @@ function validateOpenOpts(opts) {
   }
   if (typeof opts.cwd !== "string" || opts.cwd.length === 0) {
     throw new LaneError("error", "open requires a non-empty cwd");
+  }
+  if (opts.parentSession !== undefined && opts.parentSession !== null && typeof opts.parentSession !== "string") {
+    throw new LaneError("error", "open parentSession must be a string or null");
+  }
+  if (opts.mode === "session" && normalizeParentSession(opts.parentSession) !== null) {
+    throw new LaneError("error", "open cannot set parentSession in session mode");
   }
   if (!Array.isArray(opts.windows) || opts.windows.length === 0) {
     throw new LaneError("error", "open requires a non-empty windows array");
@@ -893,6 +919,25 @@ export function createDriver(options = {}) {
 
   /**
    * @param {string[]} args
+   * @returns {Promise<ExecResult>}
+   */
+  async function runNewSessionWithServerExitRetry(args) {
+    /** @type {ExecResult} */
+    let res = { code: 1, stdout: "", stderr: "tmux new-session failed after server-exit retries" };
+    for (let attempt = 0; attempt < SERVER_EXIT_MAX_ATTEMPTS; attempt++) {
+      res = await runTmux(args);
+      if (res.code === 0) return res;
+      if (attempt + 1 < SERVER_EXIT_MAX_ATTEMPTS && SERVER_EXIT_RACE_RE.test(res.stderr)) {
+        await sleep(SERVER_EXIT_RETRY_BASE_MS * (attempt + 1));
+        continue;
+      }
+      return res;
+    }
+    return res;
+  }
+
+  /**
+   * @param {string[]} args
    * @param {boolean} isNewSession
    * @returns {Promise<ExecResult>}
    */
@@ -900,16 +945,87 @@ export function createDriver(options = {}) {
     if (!isNewSession) {
       return tmuxChecked(args);
     }
-    for (let attempt = 0; attempt < SERVER_EXIT_MAX_ATTEMPTS; attempt++) {
-      const res = await runTmux(args);
-      if (res.code === 0) return res;
-      if (attempt + 1 < SERVER_EXIT_MAX_ATTEMPTS && SERVER_EXIT_RACE_RE.test(res.stderr)) {
-        await sleep(SERVER_EXIT_RETRY_BASE_MS * (attempt + 1));
-        continue;
+    const res = await runNewSessionWithServerExitRetry(args);
+    if (res.code === 0) return res;
+    throw tmuxError("tmux new-session failed", res);
+  }
+
+  /**
+   * @param {string} namedSession
+   * @returns {Promise<string | null>}
+   */
+  async function resolveExistingNamedSessionTarget(namedSession) {
+    if (SESSION_ID_RE.test(namedSession)) {
+      const res = await runTmux(["list-sessions", "-F", "#{session_id}\t#{session_name}"]);
+      if (res.code !== 0) return null;
+      for (const raw of res.stdout.replace(/\r\n/g, "\n").split("\n")) {
+        if (raw.length === 0) continue;
+        const tabIdx = raw.indexOf("\t");
+        if (tabIdx === -1) continue;
+        const sessionId = raw.slice(0, tabIdx);
+        const sessionName = raw.slice(tabIdx + 1);
+        if (sessionName === namedSession && SESSION_ID_RE.test(sessionId)) {
+          return sessionId;
+        }
       }
-      throw tmuxError("tmux new-session failed", res);
+      return null;
     }
-    throw new LaneError("error", "tmux new-session failed after server-exit retries");
+    const res = await runTmux(["has-session", "-t", `=${namedSession}`]);
+    return res.code === 0 ? `=${namedSession}` : null;
+  }
+
+  /**
+   * @param {{ namedSession: string, windowName?: string, after?: OpenOpts["after"], cwd: string, env: Record<string, string>, commandArgv: string[] }} spec
+   * @returns {Promise<{ res: ExecResult, createdNewSession: boolean }>}
+   */
+  async function openFirstNamedWindow({ namedSession, windowName, after, cwd, env: paneEnv, commandArgv }) {
+    let existingTarget = await resolveExistingNamedSessionTarget(namedSession);
+    for (let attempt = 0; attempt < NAMED_SESSION_MAX_ATTEMPTS; attempt++) {
+      if (existingTarget !== null) {
+        const { target, afterCurrent } =
+          after === "last"
+            ? await resolveRightmostWindowTarget(existingTarget)
+            : { target: `${existingTarget}:`, afterCurrent: false };
+        const res = await runTmux(
+          buildNewWindowArgs({
+            target,
+            afterCurrent,
+            windowName,
+            cwd,
+            env: paneEnv,
+            commandArgv,
+          }),
+        );
+        if (res.code === 0) {
+          return { res, createdNewSession: false };
+        }
+        if (isTmuxNotFound(res.stderr) && attempt + 1 < NAMED_SESSION_MAX_ATTEMPTS) {
+          existingTarget = null;
+          continue;
+        }
+        throw tmuxError("tmux new-window failed", res);
+      } else {
+        const args = buildNewSessionArgs({
+          sessionName: namedSession,
+          windowName,
+          cwd,
+          env: paneEnv,
+          commandArgv,
+        });
+        const res = await runNewSessionWithServerExitRetry(args);
+        if (res.code === 0) {
+          return { res, createdNewSession: true };
+        }
+        if (DUPLICATE_SESSION_RE.test(res.stderr) && attempt + 1 < NAMED_SESSION_MAX_ATTEMPTS) {
+          existingTarget =
+            (await resolveExistingNamedSessionTarget(namedSession)) ??
+            (SESSION_ID_RE.test(namedSession) ? null : `=${namedSession}`);
+          continue;
+        }
+        throw tmuxError("tmux new-session failed", res);
+      }
+    }
+    throw new LaneError("error", `tmux failed to open window in session "${namedSession}" after retries`);
   }
 
   /**
@@ -1167,19 +1283,18 @@ export function createDriver(options = {}) {
         /** @type {string | undefined} */
         let firstWindowName;
 
-        if (opts.group) {
+        const requestedParent = normalizeParentSession(opts.parentSession);
+        const namedSession =
+          requestedParent !== null
+            ? sanitizeSessionName(requestedParent)
+            : opts.group
+              ? resolveGroupSessionName(caller, opts.group.project)
+              : null;
+
+        if (namedSession !== null) {
           scope = "window";
-          const groupSession = resolveGroupSessionName(caller, opts.group.project);
-          const hasRes = await runTmux(["has-session", "-t", `=${groupSession}`]);
-          if (hasRes.code === 0) {
-            firstWinKind = "new-window";
-            firstWindowTarget = `=${groupSession}:`;
-            firstWindowName = opts.name;
-          } else {
-            firstWinKind = "new-session";
-            firstSessionName = groupSession;
-            firstWindowName = opts.name;
-          }
+          firstWinKind = "new-window";
+          firstWindowName = opts.name;
         } else if (opts.mode === "session") {
           scope = "session";
           firstWinKind = "new-session";
@@ -1211,32 +1326,49 @@ export function createDriver(options = {}) {
           const win = opts.windows[wIdx];
           const pane0 = win.panes[0];
           const pane0Env = Object.assign({}, baseEnv, pane0.env ?? {});
-          const isFirstNewSession = wIdx === 0 && firstWinKind === "new-session";
-          const followPrev =
-            wIdx > 0 && (opts.after === "last" || opts.after === "current") && createdWindowIds.length > 0;
-          const pane0Args = isFirstNewSession
-            ? buildNewSessionArgs({
-                sessionName: firstSessionName,
-                windowName: firstWindowName,
-                cwd: opts.cwd,
-                env: pane0Env,
-                commandArgv: commandForPane(pane0),
-              })
-            : buildNewWindowArgs({
-                target:
-                  wIdx === 0
-                    ? firstWindowTarget
-                    : followPrev
-                      ? createdWindowIds[createdWindowIds.length - 1]
-                      : `${targetSessionId}:`,
-                afterCurrent: wIdx === 0 ? firstAfterCurrent : followPrev,
-                windowName: wIdx === 0 ? firstWindowName : win.name,
-                cwd: opts.cwd,
-                env: pane0Env,
-                commandArgv: commandForPane(pane0),
-              });
+          /** @type {ExecResult} */
+          let createRes;
+          let createdSessionThisWindow = false;
+          if (wIdx === 0 && namedSession !== null) {
+            const firstResult = await openFirstNamedWindow({
+              namedSession,
+              windowName: firstWindowName,
+              after: opts.after,
+              cwd: opts.cwd,
+              env: pane0Env,
+              commandArgv: commandForPane(pane0),
+            });
+            createRes = firstResult.res;
+            createdSessionThisWindow = firstResult.createdNewSession;
+          } else {
+            const isFirstNewSession = wIdx === 0 && firstWinKind === "new-session";
+            const followPrev =
+              wIdx > 0 && (opts.after === "last" || opts.after === "current") && createdWindowIds.length > 0;
+            const pane0Args = isFirstNewSession
+              ? buildNewSessionArgs({
+                  sessionName: firstSessionName,
+                  windowName: firstWindowName,
+                  cwd: opts.cwd,
+                  env: pane0Env,
+                  commandArgv: commandForPane(pane0),
+                })
+              : buildNewWindowArgs({
+                  target:
+                    wIdx === 0
+                      ? firstWindowTarget
+                      : followPrev
+                        ? createdWindowIds[createdWindowIds.length - 1]
+                        : `${targetSessionId}:`,
+                  afterCurrent: wIdx === 0 ? firstAfterCurrent : followPrev,
+                  windowName: wIdx === 0 ? firstWindowName : win.name,
+                  cwd: opts.cwd,
+                  env: pane0Env,
+                  commandArgv: commandForPane(pane0),
+                });
 
-          const createRes = await createFirstPane(pane0Args, isFirstNewSession);
+            createRes = await createFirstPane(pane0Args, isFirstNewSession);
+            createdSessionThisWindow = isFirstNewSession;
+          }
           const [epochToken = "", sessionId = "", windowId = "", pane0Id = ""] = createRes.stdout.trim().split("\t");
           if (
             !EPOCH_TOKEN_RE.test(epochToken) ||
@@ -1250,7 +1382,7 @@ export function createDriver(options = {}) {
           if (wIdx === 0) {
             serverEpoch = epochToken;
             targetSessionId = sessionId;
-            createdNewSession = isFirstNewSession;
+            createdNewSession = createdSessionThisWindow;
           }
           createdWindowIds.push(windowId);
 

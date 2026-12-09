@@ -44,12 +44,19 @@ function pathVariants(rawPath) {
   return [...out].filter(Boolean);
 }
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function buildPathReplacements(ctx) {
   const specs = [
     [ctx.worktreeDir, "<WORKTREES>"],
     [ctx.repoDir, "<REPO>"],
     [ctx.slotRoot, "<SLOT>"],
     [ctx.runRoot, "<RUN_DIR>"],
+    [ctx.hostProjectsDir, "<HOST_WORKTREES>"],
+    [ctx.hostWorkrexNodeRoot, "<HOST_NODE_ROOT>"],
+    [ctx.hostHome, "<HOST_HOME>"],
     [ctx.home, "<HOME>"],
   ];
   const pairs = [];
@@ -73,12 +80,25 @@ export function normalizeString(text, ctx = {}) {
     }
   }
 
-  out = out.replace(/<(WORKTREES|REPO|SLOT|RUN_DIR|HOME)>((?:\\[^\s"'`<>|]+)+)/g, (_, root, rest) => {
-    return `<${root}>${rest.replace(/\\/g, "/")}`;
-  });
+  out = out.replace(
+    /<(WORKTREES|REPO|SLOT|RUN_DIR|HOME|HOST_WORKTREES|HOST_NODE_ROOT|HOST_HOME)>((?:\\[^\s"'`<>|]+)+)/g,
+    (_, root, rest) => {
+      return `<${root}>${rest.replace(/\\/g, "/")}`;
+    },
+  );
+  out = out.replace(/<HOST_NODE_ROOT>\/projects\/r-[0-9a-f]+\/worktrees\//g, "<HOST_WORKTREES>/");
+  out = out.replace(/<HOST_WORKTREES>\/[^/\s"'`<>|]+__worktrees\//g, "<HOST_WORKTREES>/");
 
   if (typeof ctx.prefix === "string" && ctx.prefix.length > 0) {
     out = out.split(ctx.prefix).join("<PREFIX>");
+  }
+
+  if (typeof ctx.hostName === "string" && ctx.hostName.length > 0) {
+    const hostRe = new RegExp(
+      `(?<![A-Za-z0-9._-])${escapeRegex(ctx.hostName)}(?![A-Za-z0-9._-])`,
+      "g",
+    );
+    out = out.replace(hostRe, "<HOST>");
   }
 
   out = out.replace(REX_ID_RE, (_, kind) => REX_TOKEN_MAP[kind]);

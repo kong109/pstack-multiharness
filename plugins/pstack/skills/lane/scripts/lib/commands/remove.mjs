@@ -559,7 +559,7 @@ async function executeLocalRemoval(context, targetCtx, opts) {
   const effectiveKeepBranch = opts.keepBranch || !target.branch;
   const effectiveContext = {
     ...context,
-    ...(repoRoot && existsSync(repoRoot) ? { cwd: repoRoot } : {}),
+    cwd: repoRoot && existsSync(repoRoot) ? repoRoot : await findNonRepoDir(context),
     config: async () => targetConfig,
   };
 
@@ -852,6 +852,15 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config, point
   try {
     const found = await findTarget(context, rawName);
     if (found.host !== "local") {
+      const matchingRemotePtr =
+        pointersBefore.find(
+          (p) =>
+            p.host === found.host &&
+            (normalizeGitPath(p.worktree) === normalizeGitPath(found.worktree) ||
+              (found.lane &&
+                p.project === found.lane.project &&
+                p.handle === found.lane.handle)),
+        ) ?? null;
       return {
         kind: "remote",
         handle: found.lane?.handle || pathBaseName(found.worktree) || String(rawName ?? ""),
@@ -859,7 +868,7 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config, point
         worktree: found.worktree,
         branch: found.branch ?? found.lane?.branch ?? null,
         lane: found.lane,
-        pointer: null,
+        pointer: matchingRemotePtr,
         unreachable: false,
       };
     }
@@ -1162,7 +1171,7 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
 
   const effectiveContext = {
     ...context,
-    ...(repoRoot && existsSync(repoRoot) ? { cwd: repoRoot } : {}),
+    cwd: repoRoot && existsSync(repoRoot) ? repoRoot : await findNonRepoDir(context),
     config: async () => config,
   };
 
@@ -1260,17 +1269,26 @@ async function resolveTargetMainRoot(context, target, localRepo) {
 
 /**
  * @param {Context} context
- * @returns {Promise<Config>}
+ * @returns {Promise<string>}
  */
-async function loadUserOnlyConfig(context) {
+async function findNonRepoDir(context) {
   /** @type {string[]} */
   const candidates = [context.dirs.config, tmpdir(), "/"];
   for (const dir of candidates) {
     if (dir && existsSync(dir) && (await probeGitDir(context.local, dir)) === null) {
-      return loadConfig(context.local, { configDir: context.dirs.config, cwd: dir });
+      return dir;
     }
   }
-  return loadConfig(context.local, { configDir: context.dirs.config, cwd: context.dirs.config });
+  return context.dirs.config;
+}
+
+/**
+ * @param {Context} context
+ * @returns {Promise<Config>}
+ */
+async function loadUserOnlyConfig(context) {
+  const dir = await findNonRepoDir(context);
+  return loadConfig(context.local, { configDir: context.dirs.config, cwd: dir });
 }
 
 /**
@@ -1289,13 +1307,30 @@ async function loadCallerConfig(context, force) {
 
 /**
  * @param {Context} context
- * @param {Config} callerConfig
+ * @param {boolean} force
+ * @returns {Promise<{ config: Config, error: Error | null }>}
+ */
+async function tryLoadCallerConfig(context, force) {
+  try {
+    return { config: await context.config(), error: null };
+  } catch (err) {
+    const fallback = await loadUserOnlyConfig(context);
+    if (force) {
+      return { config: fallback, error: null };
+    }
+    return { config: fallback, error: err instanceof Error ? err : new Error(String(err)) };
+  }
+}
+
+/**
+ * @param {Context} context
+ * @param {{ config: Config, error: Error | null }} callerState
  * @param {LocalRepoInfo} localRepo
  * @param {ResolvedTarget} target
  * @param {{ force: boolean, isWin: boolean }} opts
  * @returns {Promise<TargetContext>}
  */
-async function resolveTargetContext(context, callerConfig, localRepo, target, { force, isWin }) {
+async function resolveTargetContext(context, callerState, localRepo, target, { force, isWin }) {
   if (target.kind === "remote") {
     const project = target.lane?.project ?? target.pointer?.project ?? null;
     const sameRepo = Boolean(
@@ -1317,7 +1352,8 @@ async function resolveTargetContext(context, callerConfig, localRepo, target, { 
     /** @type {Config} */
     let config;
     if (sameRepo) {
-      config = callerConfig;
+      if (callerState.error) throw callerState.error;
+      config = callerState.config;
     } else {
       try {
         config = repoRoot
@@ -1359,7 +1395,8 @@ async function resolveTargetContext(context, callerConfig, localRepo, target, { 
   /** @type {Config} */
   let config;
   if (sameRepo) {
-    config = callerConfig;
+    if (callerState.error) throw callerState.error;
+    config = callerState.config;
   } else {
     try {
       if (wtExists) {
@@ -1441,7 +1478,7 @@ function assertLocalTargetRemovable(item, { keepBranch, isWin }) {
  */
 async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
   const isWin = context.local.os === "windows";
-  const callerConfig = await loadCallerConfig(context, force);
+  const callerState = await tryLoadCallerConfig(context, force);
   const localRepo = await inspectLocalRepoInfo(context);
   const batchPointersBefore = (await listPointers(context)).filter((p) => !p.forgotten);
 
@@ -1454,7 +1491,7 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
       context,
       rawName,
       localRepo,
-      callerConfig,
+      callerState.config,
       batchPointersBefore,
     );
     const key =
@@ -1473,7 +1510,7 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
   const localContexts = [];
 
   for (const target of resolved) {
-    const targetCtx = await resolveTargetContext(context, callerConfig, localRepo, target, {
+    const targetCtx = await resolveTargetContext(context, callerState, localRepo, target, {
       force,
       isWin,
     });

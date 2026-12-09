@@ -2143,12 +2143,16 @@ test("cross-repo reachable remote remove attaches pointer for target config, ign
     expect(resUnm.stdout).not.toContain("Are you sure you want to continue?");
     expect(resUnm.stdout).toContain("✓ Removed remote workspace 'rem-cross' from 'box'\n");
     expect(existsSync(remote.hostWorktree)).toBe(false);
+  });
 
+  await withTempDir(async (tmp) => {
     const remoteKeep = await setupRemoteFixtures(tmp, {
       handle: "rem-keep",
       branch: "rem-keep",
     });
     await commitFile(remoteKeep.hostWorktree, "keep.txt", "keep work\n", "keep commit");
+    const repoB = await initRepo(join(tmp, "repo-b"));
+
     const resKeep = await runLane(["remove", "--keep-branch", `${remoteKeep.project}:rem-keep`], {
       cwd: repoB,
       rootDir: tmp,

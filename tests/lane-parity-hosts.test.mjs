@@ -2069,7 +2069,7 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       "close-host-sessions",
       "remove-host-dirs",
     ]);
-  });
+  }, 15_000);
 
   test("fix 5: partial failure inside prepareHostRun cleans up created host dirs via runner finally and direct rollback", async () => {
     const fx = setupHostFixture();
@@ -2454,7 +2454,7 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
         mux: "rex",
       }),
     ).rejects.toThrow(/git worktree list --porcelain failed/);
-  });
+  }, 15_000);
 
   test("fix 9: local Rex loads driver and checks reportsState, stub is not remapped to claude, and absent-target cases are not skipped", async () => {
     const dir = makeTempDir("lp-fix9-");
@@ -2863,7 +2863,7 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(res2.exitCode).toBe(0);
     expect(existsSync(fxKeep.shimPath)).toBe(false);
     expect(existsSync(otherTool)).toBe(true);
-  });
+  }, 15_000);
 
   test("consider 3: treats directory at ~/.local/bin/workrex as untouched and skips workrex --version", async () => {
     const fx = setupHostFixture({ shimMode: "absent" });

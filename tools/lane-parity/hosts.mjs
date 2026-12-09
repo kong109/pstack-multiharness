@@ -425,12 +425,19 @@ export function assertWorkrexHostNodeRoot({
   }
 }
 
+const REMOTE_MUX_KEYS = ["rex", "tuios", "herdr"];
+const SAFE_SLOT_ID_RE = /^[A-Za-z0-9._-]+$/;
+
 export function buildHostLaneTable(
   operatorHosts,
   runPrefix,
   slotId,
-  { targetHostName = null, targetHostHome = null } = {},
+  { targetHostName = null, targetHostHome = null, mux = null } = {},
 ) {
+  const muxKeys =
+    typeof mux === "string" && mux.length > 0
+      ? REMOTE_MUX_KEYS.filter((k) => k === mux)
+      : REMOTE_MUX_KEYS;
   const out = {};
   for (const [name, entry] of Object.entries(operatorHosts ?? {})) {
     if (!entry || typeof entry !== "object") continue;
@@ -448,7 +455,7 @@ export function buildHostLaneTable(
       os: entry.os,
       projects: `${baseProjects}/${runPrefix}/${slotId}`,
     };
-    for (const muxKey of ["rex", "tuios", "herdr"]) {
+    for (const muxKey of muxKeys) {
       if (typeof entry[muxKey] === "string" && entry[muxKey].length > 0) {
         next[muxKey] = entry[muxKey];
       }
@@ -671,6 +678,77 @@ export async function prepareHostRun({
   }
 
   return session;
+}
+
+export async function prepareHostProjectsSlot({
+  driver,
+  muxHost,
+  hostSession,
+  slotId,
+  runPrefix,
+}) {
+  if (
+    typeof runPrefix !== "string" ||
+    runPrefix.trim().length === 0 ||
+    runPrefix.includes("/") ||
+    runPrefix.includes("\\") ||
+    runPrefix.includes("..")
+  ) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      `refused unsafe runPrefix "${runPrefix ?? ""}" for host projects dir`,
+    );
+  }
+  if (
+    typeof slotId !== "string" ||
+    !SAFE_SLOT_ID_RE.test(slotId) ||
+    slotId === "." ||
+    slotId === ".."
+  ) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      `refused unsafe slotId "${slotId ?? ""}" for host projects dir`,
+    );
+  }
+  const rawRunDir = hostSession?.hostProjectsRunDir;
+  if (typeof rawRunDir !== "string" || rawRunDir.trim().length === 0) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      "hostProjectsRunDir is required to prepare host projects slot",
+    );
+  }
+  const normRunDir = stripTrailingSlash(rawRunDir.trim()).replace(/\\/g, "/");
+  const normBase = hostSession?.hostProjectsBase
+    ? stripTrailingSlash(String(hostSession.hostProjectsBase).trim()).replace(/\\/g, "/")
+    : "";
+  if (
+    normRunDir.startsWith("~") ||
+    !normRunDir.endsWith(`/${runPrefix}`) ||
+    (normBase && (normRunDir === normBase || !normRunDir.startsWith(`${normBase}/`)))
+  ) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      `refused unsafe host projects run dir "${rawRunDir}" (expected suffix "/${runPrefix}")`,
+    );
+  }
+  const slotProjectsDir = `${normRunDir}/${slotId}`;
+  const res = await driver.exec(
+    muxHost,
+    [
+      "node",
+      "-e",
+      'const fs=require("node:fs");fs.mkdirSync(process.argv[1],{recursive:true});',
+      "--",
+      slotProjectsDir,
+    ],
+    {},
+  );
+  if (!res || res.code !== 0) {
+    throw new Error(
+      `failed to create host projects slot "${slotProjectsDir}" on "${muxHost}": ${(res?.stderr || res?.stdout || "").trim()}`,
+    );
+  }
+  return slotProjectsDir;
 }
 
 export async function prepareHostWorkrexSlot({ driver, muxHost, hostSession, slotId }) {

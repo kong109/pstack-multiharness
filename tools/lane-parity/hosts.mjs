@@ -964,6 +964,26 @@ async function collectHostRexSessions(driver, muxHost, runPrefix) {
         windowCount,
         blockCount: countRexSessionBlocks(full),
       });
+    } else if (isWorkrexHashedSessionLabel(sLabel)) {
+      const full = await ensureDetail();
+      const windows = Array.isArray(full.windows) ? full.windows : [];
+      const matchingWindow = windows.find((w) => {
+        const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
+        return wLabel.includes(runPrefix);
+      });
+      if (matchingWindow) {
+        const rawLabel =
+          typeof matchingWindow.label === "string"
+            ? matchingWindow.label
+            : matchingWindow.name ?? "";
+        const label = rawLabel.startsWith(runPrefix) ? `wr-${rawLabel}` : rawLabel;
+        descriptors.push({
+          kind: "session",
+          label,
+          windowCount: windows.length,
+          blockCount: countRexSessionBlocks(full),
+        });
+      }
     } else {
       const full = await ensureDetail();
       if (Array.isArray(full.windows)) {

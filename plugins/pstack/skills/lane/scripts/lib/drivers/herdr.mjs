@@ -1128,12 +1128,30 @@ async function putLocalAtomic(localPath, hostPath) {
 }
 
 /**
+ * Look up an environment variable value case-insensitively.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @param {string} targetLower
+ * @returns {string | null}
+ */
+function getEnvCaseInsensitive(env, targetLower) {
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === targetLower && typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
  * Resolve the environment for spawning `herdr`.
  * `herdr --machine <host>` loads saved SSH machines from `$XDG_STATE_HOME/herdr/client/endpoints.json`
- * (falling back to `$HOME/.local/state/herdr/client/endpoints.json` when `XDG_STATE_HOME` is unset).
- * When a caller redirects `XDG_STATE_HOME` for lane state isolation without provisioning Herdr's
- * machine registry there, omit `XDG_STATE_HOME` for `--machine` calls so Herdr can still find its
- * saved machines under `$HOME/.local/state`.
+ * (falling back to `%LOCALAPPDATA%\herdr\client\endpoints.json`,
+ * `%USERPROFILE%\AppData\Local\herdr\client\endpoints.json`, or
+ * `$HOME/.local/state/herdr/client/endpoints.json` when `XDG_STATE_HOME` is unset).
+ * When a caller sets `XDG_STATE_HOME` (including empty `""`) without provisioning Herdr's machine
+ * registry there and a default registry exists, omit all case variants of `XDG_STATE_HOME` for
+ * `--machine` calls so Herdr can resolve its saved machines.
  *
  * @param {string[]} args
  * @param {Record<string, string | undefined>} env
@@ -1142,16 +1160,47 @@ async function putLocalAtomic(localPath, hostPath) {
  */
 export function resolveHerdrSpawnEnv(args, env, pathExists = existsSync) {
   if (!Array.isArray(args) || args[0] !== "--machine") return env;
-  const xdgState = env?.XDG_STATE_HOME;
-  const home = env?.HOME;
-  if (typeof xdgState !== "string" || xdgState.length === 0) return env;
-  if (typeof home !== "string" || home.length === 0) return env;
-  const xdgEndpoints = join(xdgState, "herdr", "client", "endpoints.json");
-  if (pathExists(xdgEndpoints)) return env;
-  const defaultEndpoints = join(home, ".local", "state", "herdr", "client", "endpoints.json");
-  if (!pathExists(defaultEndpoints)) return env;
+  if (!isPlainObject(env)) return env;
+
+  /** @type {string[]} */
+  const xdgKeys = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (/^xdg_state_home$/i.test(key) && typeof value === "string") {
+      xdgKeys.push(key);
+    }
+  }
+  if (xdgKeys.length === 0) return env;
+
+  for (const key of xdgKeys) {
+    const val = /** @type {string} */ (env[key]);
+    if (pathExists(join(val, "herdr", "client", "endpoints.json"))) {
+      return env;
+    }
+  }
+
+  /** @type {string[]} */
+  const defaultCandidates = [];
+  const localAppData = getEnvCaseInsensitive(env, "localappdata");
+  if (localAppData) {
+    defaultCandidates.push(join(localAppData, "herdr", "client", "endpoints.json"));
+  }
+  const userProfile = getEnvCaseInsensitive(env, "userprofile");
+  if (userProfile) {
+    defaultCandidates.push(join(userProfile, "AppData", "Local", "herdr", "client", "endpoints.json"));
+  }
+  const home = getEnvCaseInsensitive(env, "home");
+  if (home) {
+    defaultCandidates.push(join(home, ".local", "state", "herdr", "client", "endpoints.json"));
+  }
+
+  if (!defaultCandidates.some((candidate) => pathExists(candidate))) {
+    return env;
+  }
+
   const next = { ...env };
-  delete next.XDG_STATE_HOME;
+  for (const key of xdgKeys) {
+    delete next[key];
+  }
   return next;
 }
 

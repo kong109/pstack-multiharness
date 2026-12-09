@@ -4,17 +4,18 @@ Results from proving `lane --mux tuios` across the controller, the Linux host, t
 
 ## Summary
 
-- **Baselines:** Generated fresh Rex baselines with `bun tools/lane-parity.mjs --only lane --mux rex --write-baseline <file>` on the controller (local cases), the Linux host (`{host}` cases), and the macOS host (`{host}` cases). Per the plan, the Windows host compares against the Linux host Rex baseline (for `{host}` cases) and the controller Rex baseline (for local cases).
+- **Baselines:** Initial unit 31 baselines were generated with `bun tools/lane-parity.mjs --only lane --mux rex --write-baseline <file>` on the controller (local cases), the Linux host (`{host}` cases), and the macOS host (`{host}` cases). Per the plan, the Windows host compares against the Linux host Rex baseline (for `{host}` cases) and the controller Rex baseline (for local cases). After [#294](https://github.com/kong109/pstack-multiharness/issues/294), [#295](https://github.com/kong109/pstack-multiharness/issues/295), [#298](https://github.com/kong109/pstack-multiharness/issues/298), [#299](https://github.com/kong109/pstack-multiharness/issues/299), and [#330](https://github.com/kong109/pstack-multiharness/issues/330) landed on `main`, the [#314](https://github.com/kong109/pstack-multiharness/issues/314) rerun generated fresh Rex baselines (`--prefix 314 --only lane --mux rex --write-baseline <file>`) for the affected subsets (19 local cases on the controller, 10 remote `{host}` cases against the Linux host) and re-verified only the affected cases across all four hosts. Zero `drivers/tuios.mjs` defects surfaced.
 - **Driver fixes landed in `plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs`:**
   1. Append standard user bin directories (`$HOME/.local/bin`, `$HOME/.local/share/mise/shims`, `$HOME/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) as a fallback `PATH` on remote POSIX `exec` calls when `opts.env.PATH` is not explicitly set, so non-interactive SSH daemons find `node`, `gh`, `git`, and `bun`.
   2. Retry remote `tuios cp` once without `XDG_CONFIG_HOME` when an isolated XDG config directory hides the running daemon host table (`names the host ...`).
   3. Stage Windows PowerShell `exec` scripts whose encoded command line exceeds 6000 characters via `tuios cp` and run a short self-cleaning `-EncodedCommand` wrapper, avoiding `cmd.exe` 8191-character truncation (`The command line is too long.`).
 - **Tracked defects in other units:**
-  - [#175](https://github.com/kong109/pstack-multiharness/issues/175) (`tools/lane-parity/env.mjs`): prepending `dirname(resolvedMuxBin)` reorders existing `PATH` entries and can shadow a working `node`; POSIX `exec` stub agent command fails `add --agent stub` executable preflight on local POSIX (`shell-refuses-local-lane`, `wait-timeout-local`, `wait-any-timeout-local`, `wait-status-working-timeout-local`, matching the Rex baseline).
-  - [#298](https://github.com/kong109/pstack-multiharness/issues/298) (`tools/lane-parity/env.mjs`): Windows stub agent profile uses POSIX `command: "exec"` + `args: ["env", ...]`, causing the 15 Windows local agent-start cases and 10 Windows remote `{host}` agent-start cases to fail (`executable file not found in %PATH%`). Direct verification with a real Windows `node` agent profile confirmed `lane add --mux tuios --remote` succeeds on the Windows host in 14 s (exit 0). These Windows cases will be rerun after #298 lands.
-  - [#299](https://github.com/kong109/pstack-multiharness/issues/299) (`plugins/pstack/skills/lane/scripts/lib/teardown.mjs`): when `driver.open` fails on the Windows host (48 ms), `removeLane` rollback runs 22 sequential PowerShell `exec` calls (~11 s rollback, ~21 s total, > 30 s under load), turning fast agent-start failures into 30 s parity timeouts.
+  - [#345](https://github.com/kong109/pstack-multiharness/issues/345) (`tools/lane-parity/env.mjs`, `tools/lane-parity/runner.mjs`): the Windows stub agent profile sets relative `CLAUDE_CONFIG_DIR: ".lane-parity-agent/claude"`, which writes `.lane-parity-agent/claude/.claude.json` inside the created worktree. That untracked file dirties `git status` and causes 2 Windows local diffs (`add-local-with-changes`, `remove-clean-windowed`) and 3 Windows remote `{host}` diffs (`list-remote-host`, `remove-remote-lane`, `remove-remote-keep-branch`).
+- **Documented Windows differences (no open issue):**
+  - `rename-with-live-session`: on Windows, `lane rename` refuses up front when a live session or extra window holds the worktree open and names `lane close <name>` (landed in #330).
+  - `sync-files-all-headless-worktree`: Windows symlink representation differs from the POSIX baseline.
 - **macOS host daemon Keychain note:** On the macOS host, the running `tuios` daemon was started over SSH outside the GUI session, so `gh auth status` reports `The token in default is invalid` and `git clone` over HTTPS fails for the private scratch repository. Local cases on the macOS host do not require remote HTTPS clone and pass.
-- **Cleanup verification:** Verified zero leftover `87*` sessions (`tuios ls --json` returns `[]` on all four hosts), zero temporary directories, and zero `87*` branches on the scratch repository.
+- **Cleanup verification:** Verified zero leftover `314*` or `probe-314*` sessions (`tuios ls --json` shows no run-created sessions on any of the four hosts), zero temporary directories, and zero `314*` branches on the scratch repository.
 
 ## Conformance suite
 
@@ -48,20 +49,20 @@ Run locally on each of the four machines via `bun tools/lane-parity.mjs --mux tu
 | --- | --- | --- | --- | --- |
 | `add-headless-basic` | same | same | same | same |
 | `add-headless-json` | same | same | same | same |
-| `add-local-basic` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `add-local-base-name-background-no-hooks-no-file-ops` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `add-local-prompt-inline` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `add-local-prompt-file-only` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
+| `add-local-basic` | same | same | same | same |
+| `add-local-base-name-background-no-hooks-no-file-ops` | same | same | same | same |
+| `add-local-prompt-inline` | same | same | same | same |
+| `add-local-prompt-file-only` | same | same | same | same |
 | `add-local-dry-run` | same | same | same | same |
-| `add-local-count` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `add-local-foreach` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `add-local-open-if-exists` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `add-local-with-changes` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
+| `add-local-count` | same | same | same | same |
+| `add-local-foreach` | same | same | same | same |
+| `add-local-open-if-exists` | same | same | same | same |
+| `add-local-with-changes` | same | same | same | differs (`files`: Windows stub agent writes `.lane-parity-agent/claude/.claude.json` inside worktree; tracked in #345) |
 | `add-refuse-fork-empty-store` | same | same | same | same |
 | `add-refuse-headless-disallowed-flag` | same | same | same | same |
 | `add-refuse-count-with-foreach` | same | same | same | same |
-| `add-local-one-count-with-name` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `add-local-parent-session` | differs (`session`: tuios session adapter lists both parent session and window ref) | differs (`session`: tuios session adapter lists both parent session and window ref) | differs (`session`: tuios session adapter lists both parent session and window ref) | differs (stub agent uses POSIX `exec`; tracked in #298) |
+| `add-local-one-count-with-name` | same | same | same | same |
+| `add-local-parent-session` | same | same | same | same |
 | `add-refuse-headless-with-agent` | same | same | same | same |
 | `add-refuse-count-with-multiple-agents` | same | same | same | same |
 | `add-refuse-pr-with-base` | same | same | same | same |
@@ -72,8 +73,8 @@ Run locally on each of the four machines via `bun tools/lane-parity.mjs --mux tu
 | `close-nonexistent-exit` | same | same | same | same |
 | `close-main-worktree-refused` | same | same | same | same |
 | `close-headless-refused` | same | same | same | same |
-| `close-open-window` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
-| `close-already-closed-refused` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
+| `close-open-window` | same | same | same | same |
+| `close-already-closed-refused` | same | same | same | same |
 | `completions-bash` | same | same | same | same |
 | `completions-zsh` | same | same | same | same |
 | `completions-fish` | same | same | same | same |
@@ -108,7 +109,7 @@ Run locally on each of the four machines via `bun tools/lane-parity.mjs --mux tu
 | `open-mode-session-conflict` | same | same | same | same |
 | `open-not-found-exits-1` | same | same | same | same |
 | `open-new-session-mode-refused` | same | same | same | same |
-| `open-headless-worktree` | differs (`stdout`: `Opened tuios session` vs `Opened Rex session`) | differs (`stdout`: `Opened tuios session` vs `Opened Rex session`) | differs (`stdout`: `Opened tuios session` vs `Opened Rex session`) | differs (stub agent uses POSIX `exec`; tracked in #298) |
+| `open-headless-worktree` | differs (`stdout`: `Opened tuios session` vs `Opened Rex session`) | differs (`stdout`: `Opened tuios session` vs `Opened Rex session`) | differs (`stdout`: `Opened tuios session` vs `Opened Rex session`) | differs (`stdout`: `Opened tuios session` vs `Opened Rex session`) |
 | `path-by-handle` | same | same | same | same |
 | `path-by-branch-when-handle-differs` | same | same | same | same |
 | `path-handle-before-branch` | same | same | same | same |
@@ -134,12 +135,12 @@ Run locally on each of the four machines via `bun tools/lane-parity.mjs --mux tu
 | `remove-clean-headless` | same | same | same | same |
 | `remove-keep-branch` | same | same | same | same |
 | `remove-all-force` | same | same | same | same |
-| `remove-clean-windowed` | same | same | same | differs (stub agent uses POSIX `exec`; tracked in #298) |
+| `remove-clean-windowed` | same | same | same | differs (exit 1: untracked `.lane-parity-agent/claude/.claude.json` dirties worktree; tracked in #345) |
 | `rename-worktree-keeps-branch` | same | same | same | same |
 | `rename-with-branch-flag` | same | same | same | same |
 | `rename-with-short-b-flag` | same | same | same | same |
 | `rename-same-handle-with-branch-flag` | same | same | same | same |
-| `rename-with-live-session` | differs (`stdout`: `Renamed 1 tuios target` vs `Renamed 1 Rex target`) | differs (`stdout`: `Renamed 1 tuios target` vs `Renamed 1 Rex target`) | differs (`stdout`: `Renamed 1 tuios target` vs `Renamed 1 Rex target`) | differs (stub agent uses POSIX `exec`; tracked in #298) |
+| `rename-with-live-session` | differs (`stdout`: `Renamed 1 tuios target` vs `Renamed 1 Rex target`) | differs (`stdout`: `Renamed 1 tuios target` vs `Renamed 1 Rex target`) | differs (`stdout`: `Renamed 1 tuios target` vs `Renamed 1 Rex target`) | differs (documented Windows difference: `lane rename` refuses up front when a live session or extra window holds the worktree and names `lane close <name>`) |
 | `rename-refuses-same-handle-without-branch` | same | same | same | same |
 | `rename-refuses-main-worktree` | same | same | same | same |
 | `rename-refuses-not-found` | same | same | same | same |
@@ -182,22 +183,22 @@ Run from the controller with `bun tools/lane-parity.mjs --mux tuios --host <host
 
 | Case | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
-| `add-remote-basic` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
-| `close-remote-refused` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
-| `list-remote-host` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
+| `add-remote-basic` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
+| `close-remote-refused` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
+| `list-remote-host` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (`json`: `has_uncommitted_changes: true` due to untracked `.lane-parity-agent/claude/.claude.json`; tracked in #345) |
 | `merge-remote-basic` | not possible (controller is local) | same | same | same |
-| `open-remote-new-refused` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
+| `open-remote-new-refused` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
 | `path-remote-refusal` | not possible (controller is local) | same | same | same |
 | `rebase-remote-host` | not possible (controller is local) | same | same | same |
 | `remote-doctor-host` | not possible (controller is local) | same | same | same |
 | `remote-gc-dry-run-host` | not possible (controller is local) | same | same | same |
 | `remote-gc-applied-host` | not possible (controller is local) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) |
-| `remove-remote-lane` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
-| `remove-remote-keep-branch` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
+| `remove-remote-lane` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (exit 1: untracked `.lane-parity-agent/claude/.claude.json` dirties remote workspace; tracked in #345) |
+| `remove-remote-keep-branch` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (exit 1: untracked `.lane-parity-agent/claude/.claude.json` dirties remote workspace; tracked in #345) |
 | `rename-remote-refusal` | not possible (controller is local) | same | same | same |
 | `run-refuses-remote-lane` | not possible (controller is local) | same | same | same |
 | `send-remote-headless-no-agent` | not possible (controller is local) | same | same | same |
-| `shell-remote-lane` | not possible (controller is local) | same | same (expected Workrex difference: tty check) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
-| `shell-remote-lane-host-flag` | not possible (controller is local) | same | same (expected Workrex difference: tty check) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
-| `status remote lane on host` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
-| `wait-remote-timeout` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | differs (timed out after 30 s: POSIX `exec` stub fails #298 and rollback takes ~21–30+ s #299) |
+| `shell-remote-lane` | not possible (controller is local) | same | same (expected Workrex difference: tty check) | same |
+| `shell-remote-lane-host-flag` | not possible (controller is local) | same | same (expected Workrex difference: tty check) | same |
+| `status remote lane on host` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
+| `wait-remote-timeout` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |

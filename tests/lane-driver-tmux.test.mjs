@@ -285,7 +285,7 @@ describe("tmux driver: epoch, find, and adopt", () => {
     const fake = makeFakeRunner(() => ({ code: 0, stdout: `${listing}\n` }));
     const driver = createDriver({ run: fake.run });
 
-    expect(await driver.adopt(null, "%2")).toBe(`tmux:window:@2:%2:${E}`);
+    expect(await driver.adopt(null, "%2")).toBe(`tmux:pane:%2:%2:${E}`);
     expect(fake.calls[0].argv).toEqual([
       "tmux",
       "list-panes",
@@ -299,6 +299,49 @@ describe("tmux driver: epoch, find, and adopt", () => {
     expect(await driver.adopt(null, "@99")).toBeNull();
     expect(await driver.adopt(null, "$99")).toBeNull();
     expect(await driver.adopt(null, "bad-id")).toBeNull();
+  });
+
+  test("adopt('%N') returns pane-scoped ref so isCurrent excludes sibling panes and close kills only that pane", async () => {
+    const listing = [
+      `${E}\t$1\t@2\t%2\t1\t0`,
+      `${E}\t$1\t@2\t%3\t1\t1`,
+    ].join("\n");
+    const makeEnvDriver = (callerPane) => {
+      const fake = makeFakeRunner((argv) => {
+        if (argv[1] === "list-panes") return { code: 0, stdout: `${listing}\n` };
+        if (argv[1] === "display-message" && argv.includes("#{pid}-#{start_time}")) {
+          return { code: 0, stdout: `${E}\n` };
+        }
+        if (argv[1] === "display-message") {
+          return { code: 0, stdout: `${E}\t$1\t@2\t${callerPane}\n` };
+        }
+        return { code: 0 };
+      });
+      const driver = createDriver({
+        run: fake.run,
+        env: { TMUX: "/tmp/tmux-1000/default,1,0", TMUX_PANE: callerPane },
+      });
+      return { fake, driver };
+    };
+
+    const inPane2 = makeEnvDriver("%2");
+    const inPane3 = makeEnvDriver("%3");
+
+    const adoptedPane = await inPane2.driver.adopt(null, "%2");
+    const adoptedWindow = await inPane2.driver.adopt(null, "@2");
+    expect(adoptedPane).toBe(`tmux:pane:%2:%2:${E}`);
+    expect(adoptedWindow).toBe(`tmux:window:@2:%3:${E}`);
+
+    expect(await inPane2.driver.isCurrent(adoptedPane)).toBe(true);
+    expect(await inPane3.driver.isCurrent(adoptedPane)).toBe(false);
+    expect(await inPane2.driver.isCurrent(adoptedWindow)).toBe(true);
+    expect(await inPane3.driver.isCurrent(adoptedWindow)).toBe(true);
+
+    await inPane2.driver.close(adoptedPane);
+    expect(inPane2.fake.calls.at(-1)?.argv).toEqual(["tmux", "kill-pane", "-t", "%2"]);
+
+    await inPane2.driver.close(adoptedWindow);
+    expect(inPane2.fake.calls.at(-1)?.argv).toEqual(["tmux", "kill-window", "-t", "@2"]);
   });
 });
 
@@ -2317,7 +2360,7 @@ fi
         });
         expect(await driver.find(null, "v1.2:test")).toBe(dotRef);
         const dotPaneId = dotRef.split(":")[3];
-        expect(await driver.adopt(null, dotPaneId)).toContain(`:${dotPaneId}:${seedEpoch}`);
+        expect(await driver.adopt(null, dotPaneId)).toBe(`tmux:pane:${dotPaneId}:${dotPaneId}:${seedEpoch}`);
 
         spawnSync("tmux", ["-L", socket, "kill-server"]);
         await new Promise((r) => setTimeout(r, 150));
@@ -2561,6 +2604,110 @@ fi
           .stdout.trim()
           .split("\n");
         expect(sessions).toEqual(["seed-proj"]);
+      } finally {
+        killAndVerifyProbeSocket(socket);
+      }
+    },
+    30000,
+  );
+
+  realTest(
+    HAS_TMUX
+      ? "real tmux adopt('%N') returns pane-scoped ref so isCurrent excludes sibling panes and close kills only that pane"
+      : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    async () => {
+      const socket = `probe-273-adopt-${process.pid}`;
+      const workDir = await makeTempDir("lane-tmux-273-adopt-");
+      const baseEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k, v]) => typeof v === "string" && k !== "TMUX" && k !== "TMUX_PANE"),
+      );
+      try {
+        const seed = spawnSync(
+          "tmux",
+          [
+            "-L",
+            socket,
+            "new-session",
+            "-d",
+            "-s",
+            "probe-273-sess",
+            "-n",
+            "work",
+            "-c",
+            workDir,
+            "-P",
+            "-F",
+            "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}",
+            "--",
+            "/bin/sleep",
+            "120",
+          ],
+          { encoding: "utf8" },
+        );
+        expect(seed.status).toBe(0);
+        const [epoch, sessId, winId, pane1] = seed.stdout.trim().split("\t");
+
+        const split = spawnSync(
+          "tmux",
+          [
+            "-L",
+            socket,
+            "split-window",
+            "-d",
+            "-h",
+            "-t",
+            pane1,
+            "-c",
+            workDir,
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "--",
+            "/bin/sleep",
+            "120",
+          ],
+          { encoding: "utf8" },
+        );
+        expect(split.status).toBe(0);
+        const pane2 = split.stdout.trim();
+
+        const driverPane1 = createDriver({
+          socket,
+          env: { ...baseEnv, TMUX: `/tmp/tmux-probe/${socket},1,0`, TMUX_PANE: pane1 },
+          pollIntervalMs: 50,
+        });
+        const driverPane2 = createDriver({
+          socket,
+          env: { ...baseEnv, TMUX: `/tmp/tmux-probe/${socket},1,0`, TMUX_PANE: pane2 },
+          pollIntervalMs: 50,
+        });
+
+        const adoptedPane2 = await driverPane1.adopt(null, pane2);
+        expect(adoptedPane2).toBe(`tmux:pane:${pane2}:${pane2}:${epoch}`);
+
+        const adoptedWin = await driverPane1.adopt(null, winId);
+        expect(adoptedWin).toBe(`tmux:window:${winId}:${pane1}:${epoch}`);
+
+        const adoptedSess = await driverPane1.adopt(null, sessId);
+        expect(adoptedSess).toBe(`tmux:session:${sessId}:${pane1}:${epoch}`);
+
+        expect(await driverPane1.isCurrent(adoptedPane2)).toBe(false);
+        expect(await driverPane2.isCurrent(adoptedPane2)).toBe(true);
+        expect(await driverPane1.isCurrent(adoptedWin)).toBe(true);
+        expect(await driverPane2.isCurrent(adoptedWin)).toBe(true);
+
+        await driverPane1.close(adoptedPane2);
+        expect(await driverPane1.alive(adoptedPane2)).toBe(false);
+        expect(await driverPane1.alive(adoptedWin)).toBe(true);
+
+        const remainingPanes = spawnSync(
+          "tmux",
+          ["-L", socket, "list-panes", "-t", winId, "-F", "#{pane_id}"],
+          { encoding: "utf8" },
+        )
+          .stdout.trim()
+          .split("\n");
+        expect(remainingPanes).toEqual([pane1]);
       } finally {
         killAndVerifyProbeSocket(socket);
       }

@@ -53,6 +53,17 @@ export const COMPARE_FIELDS = Object.freeze([
   "session",
 ]);
 
+export const CASE_ALLOWED_KEYS = Object.freeze([
+  "name",
+  "command",
+  "setup",
+  "argv",
+  "compare",
+  "expectedDifference",
+]);
+
+const CASE_ALLOWED_KEY_SET = new Set(CASE_ALLOWED_KEYS);
+
 export const PROJECT_CONFIG_ALLOWED_KEYS = new Set([
   "main_branch",
   "base_branch",
@@ -91,6 +102,7 @@ const COMPLETION_SHELLS = new Set(["bash", "zsh", "fish", "powershell", "elvish"
 const MUX_MODES = new Set(["window", "session"]);
 const WAIT_STATUSES = new Set(["working", "waiting", "done"]);
 const STUB_MODES = new Set(["agent", "print", "exit", "marker", "auto-name", "editor"]);
+const ENDING_STUB_MODES = new Set(["print", "exit", "marker", "auto-name", "editor"]);
 export const BRANCH_TEMPLATE_VARIABLES = Object.freeze(["base_name", "agent", "num", "index", "input"]);
 export const RULE4_ALPHABETS = Object.freeze([
   "none",
@@ -1691,6 +1703,9 @@ export function isSafeName(value) {
   if (!SAFE_NAME_RE.test(value)) return false;
   if (value.includes("..") || value.includes("@{") || value.includes("//")) return false;
   if (value.endsWith(".") || value.endsWith("/") || value.endsWith(".lock")) return false;
+  for (const segment of value.split("/")) {
+    if (segment.length === 0 || segment.startsWith(".")) return false;
+  }
   return true;
 }
 
@@ -1699,6 +1714,9 @@ export function isSafeBranchTemplate(value) {
   if (!SAFE_BRANCH_TEMPLATE_RE.test(value)) return false;
   if (value.includes("..") || value.includes("//")) return false;
   if (value.endsWith(".") || value.endsWith("/") || value.endsWith(".lock")) return false;
+  for (const segment of value.split("/")) {
+    if (segment.length === 0 || segment.startsWith(".")) return false;
+  }
   return true;
 }
 
@@ -1734,6 +1752,7 @@ export function validateTestProgramArgs(
     agentModeOnly = false,
     allowNoDaemon = false,
     requireTrailingSeparator = false,
+    requireEndingMode = false,
   } = {},
 ) {
   if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
@@ -1757,6 +1776,11 @@ export function validateTestProgramArgs(
     }
     return null;
   };
+
+  let explicitMode = null;
+  let hasMarker = false;
+  let hasPrint = false;
+  let hasExit = false;
 
   for (let i = 0; i < optionArgs.length; i += 1) {
     const tok = optionArgs[i];
@@ -1800,6 +1824,7 @@ export function validateTestProgramArgs(
         } else if (!STUB_MODES.has(val)) {
           return { ok: false, reason: `unsupported test program mode "${val}"` };
         }
+        explicitMode = val;
         break;
       case "--agent":
         if (!SAFE_AGENT_TOKEN_RE.test(val)) {
@@ -1827,6 +1852,7 @@ export function validateTestProgramArgs(
             reason: `test program flag "${flag}" value "${val}" must use Rule 4 free-text characters and must not start with "-"`,
           };
         }
+        if (flag === "--print") hasPrint = true;
         break;
       case "--exit":
         if (agentModeOnly) {
@@ -1838,6 +1864,7 @@ export function validateTestProgramArgs(
         if (!/^\d+$/.test(val)) {
           return { ok: false, reason: `invalid non-negative integer for --exit: "${val}"` };
         }
+        hasExit = true;
         break;
       case "--marker": {
         if (agentModeOnly) {
@@ -1848,6 +1875,7 @@ export function validateTestProgramArgs(
         }
         const markerErr = validateMarkerRelPath(val);
         if (markerErr) return { ok: false, reason: markerErr };
+        hasMarker = true;
         break;
       }
       case "--name":
@@ -1863,6 +1891,19 @@ export function validateTestProgramArgs(
         break;
       default:
         return { ok: false, reason: `disallowed test program flag "${flag}"` };
+    }
+  }
+
+  if (requireEndingMode) {
+    const effectiveMode =
+      explicitMode ?? (hasMarker ? "marker" : hasPrint ? "print" : hasExit ? "exit" : "agent");
+    if (!ENDING_STUB_MODES.has(effectiveMode)) {
+      return {
+        ok: false,
+        code: "disallowed-run-command",
+        reason:
+          "run test program requires an ending mode (--mode print|exit|marker|auto-name, or --print/--exit/--marker)",
+      };
     }
   }
 
@@ -2459,7 +2500,10 @@ function validateRunCommandAfterSep(afterSep, { nodePath, stubPath } = {}) {
     };
   }
 
-  const argCheck = validateTestProgramArgs(stubArgs, { forShellString: true });
+  const argCheck = validateTestProgramArgs(stubArgs, {
+    forShellString: true,
+    requireEndingMode: true,
+  });
   if (!argCheck.ok) {
     return {
       kind: "refuse",
@@ -2637,6 +2681,24 @@ export function classifyInvocation(argv, opts = {}) {
   };
 }
 
+const STATIC_PLACEHOLDER_PREFIX = "lp-00000000";
+
+function expandStaticPrefix(value, { nodePath = null, stubPath = null } = {}) {
+  if (typeof value !== "string" || (nodePath && stubPath)) return value;
+  return value.replaceAll("{prefix}", STATIC_PLACEHOLDER_PREFIX);
+}
+
+function validateWrittenProjectConfig(rawContent, filePath, opts = {}) {
+  const expanded = expandStaticPrefix(rawContent, opts);
+  const parsed = parseYamlStrict(expanded, filePath);
+  return validateProjectConfigObject(parsed, {
+    allowedAgents: opts.allowedAgents ?? ALLOWED_STUB_AGENTS,
+    nodePath: opts.nodePath ?? null,
+    stubPath: opts.stubPath ?? null,
+    filePath,
+  });
+}
+
 export function validateSetupStep(step, opts = {}) {
   if (!Array.isArray(step) || step.length === 0 || !step.every((s) => typeof s === "string")) {
     throw new ParityRefusalError(
@@ -2645,8 +2707,12 @@ export function validateSetupStep(step, opts = {}) {
     );
   }
 
+  for (let i = 0; i < step.length; i += 1) {
+    const allowNl = step[0] === "write" && i === 2;
+    assertPrintableAscii(step[i], `setup[${i}]`, { allowNewline: allowNl });
+  }
+
   const kind = step[0];
-  assertPrintableAscii(kind, "setup[0]", { allowNewline: false });
 
   if (kind === "{tool}") {
     const classification = classifyInvocation(step.slice(1), opts);
@@ -2666,14 +2732,12 @@ export function validateSetupStep(step, opts = {}) {
         `write setup step must be ["write", relPath, content], got ${step.length} items`,
       );
     }
-    assertPrintableAscii(step[1], "write path", { allowNewline: false });
-    assertPrintableAscii(step[2], `write content (${step[1]})`, { allowNewline: true });
     validateWrittenRelPath(step[1]);
+    const normPath = posix.normalize(step[1].replace(/\\/g, "/"));
+    if (PROJECT_CONFIG_NAMES.has(posix.basename(normPath))) {
+      validateWrittenProjectConfig(step[2], step[1], opts);
+    }
     return { kind: "write" };
-  }
-
-  for (let i = 1; i < step.length; i += 1) {
-    assertPrintableAscii(step[i], `setup ${kind}[${i}]`, { allowNewline: false });
   }
 
   if (kind === "commit") {
@@ -2723,21 +2787,73 @@ export function validateSetupStep(step, opts = {}) {
   );
 }
 
+function assertCaseStringsPrintableAscii(parityCase) {
+  const checkNested = (value, label) => {
+    if (typeof value === "string") {
+      assertPrintableAscii(value, label, { allowNewline: false });
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        checkNested(value[i], `${label}[${i}]`);
+      }
+      return;
+    }
+    if (isPlainObject(value)) {
+      for (const [k, v] of Object.entries(value)) {
+        assertPrintableAscii(k, `${label}.${k}`, { allowNewline: false });
+        checkNested(v, `${label}.${k}`);
+      }
+    }
+  };
+
+  for (const key of Object.keys(parityCase)) {
+    assertPrintableAscii(key, `case key "${key}"`, { allowNewline: false });
+    const val = parityCase[key];
+    if (key === "setup" && Array.isArray(val)) {
+      for (let s = 0; s < val.length; s += 1) {
+        const step = val[s];
+        if (Array.isArray(step)) {
+          for (let j = 0; j < step.length; j += 1) {
+            if (typeof step[j] === "string") {
+              const allowNl = step[0] === "write" && j === 2;
+              assertPrintableAscii(step[j], `case setup[${s}][${j}]`, { allowNewline: allowNl });
+            } else {
+              checkNested(step[j], `case setup[${s}][${j}]`);
+            }
+          }
+        } else {
+          checkNested(step, `case setup[${s}]`);
+        }
+      }
+      continue;
+    }
+    checkNested(val, `case.${key}`);
+  }
+}
+
 export function validateCase(parityCase, opts = {}) {
   if (!parityCase || typeof parityCase !== "object" || Array.isArray(parityCase)) {
     throw new ParityRefusalError("invalid-case", "parity case must be an object");
   }
+  assertCaseStringsPrintableAscii(parityCase);
+  for (const key of Object.keys(parityCase)) {
+    if (!CASE_ALLOWED_KEY_SET.has(key)) {
+      throw new ParityRefusalError(
+        "unknown-case-field",
+        `parity case contains unknown field "${key}" (allowed: ${CASE_ALLOWED_KEYS.join(", ")})`,
+      );
+    }
+  }
   if (typeof parityCase.name !== "string" || parityCase.name.length === 0 || /^ +$/.test(parityCase.name)) {
     throw new ParityRefusalError("invalid-case", "parity case must have a non-empty name");
   }
-  assertPrintableAscii(parityCase.name, "case.name", { allowNewline: false });
   if (hasEdgeSpace(parityCase.name)) {
     throw new ParityRefusalError("invalid-case", "parity case name must not have leading or trailing spaces");
   }
   if (typeof parityCase.command !== "string") {
     throw new ParityRefusalError("non-carried-command", "case command must be a string");
   }
-  assertPrintableAscii(parityCase.command, "case.command", { allowNewline: false });
   if (!CARRIED_COMMANDS.has(parityCase.command)) {
     throw new ParityRefusalError(
       "non-carried-command",
@@ -2777,18 +2893,12 @@ export function validateCase(parityCase, opts = {}) {
         `case "${parityCase.name}" expectedDifference must be a non-empty string when set`,
       );
     }
-    assertPrintableAscii(parityCase.expectedDifference, "case.expectedDifference", {
-      allowNewline: false,
-    });
   }
 
   for (let i = 0; i < parityCase.argv.length; i += 1) {
     if (typeof parityCase.argv[i] !== "string") {
       throw new ParityRefusalError("invalid-argv", "argv must be a non-empty string array");
     }
-    assertPrintableAscii(parityCase.argv[i], `case "${parityCase.name}" argv[${i}]`, {
-      allowNewline: false,
-    });
   }
 
   for (let s = 0; s < parityCase.setup.length; s += 1) {
@@ -2799,18 +2909,49 @@ export function validateCase(parityCase, opts = {}) {
         "each setup step must be a non-empty array of strings",
       );
     }
-    for (let j = 0; j < step.length; j += 1) {
-      const allowNl = step[0] === "write" && j === 2;
-      assertPrintableAscii(step[j], `case "${parityCase.name}" setup[${s}][${j}]`, {
-        allowNewline: allowNl,
-      });
-    }
   }
 
   let mode = "both";
   let laneOnlyReason = null;
   const writtenFiles = new Map();
+  const repoRootLayoutsByFile = new Map();
   const allowedAgents = opts.allowedAgents ?? ALLOWED_STUB_AGENTS;
+  const projectConfigOpts = {
+    allowedAgents,
+    nodePath: opts.nodePath ?? null,
+    stubPath: opts.stubPath ?? null,
+  };
+
+  const checkWrittenProjectConfigsAndLayouts = (configPaths, layoutNames) => {
+    const explicitLayouts = new Set();
+    for (const cfgPath of configPaths ?? []) {
+      if (typeof cfgPath !== "string" || cfgPath.length === 0) continue;
+      const normCfg = posix.normalize(cfgPath.replace(/\\/g, "/"));
+      if (writtenFiles.has(normCfg)) {
+        const res = validateWrittenProjectConfig(
+          writtenFiles.get(normCfg),
+          cfgPath,
+          projectConfigOpts,
+        );
+        for (const name of res.layouts) explicitLayouts.add(name);
+      }
+    }
+    if ((layoutNames ?? []).length > 0) {
+      const activeLayouts =
+        (configPaths ?? []).length > 0
+          ? explicitLayouts
+          : new Set([...repoRootLayoutsByFile.values()].flatMap((s) => [...s]));
+      for (const layoutName of layoutNames) {
+        const resolvedLayoutName = expandStaticPrefix(layoutName, projectConfigOpts);
+        if (!activeLayouts.has(resolvedLayoutName)) {
+          throw new ParityRefusalError(
+            "unknown-layout",
+            `requested layout "${layoutName}" is not defined in a validated project config`,
+          );
+        }
+      }
+    }
+  };
 
   const checkWrittenPromptFiles = (promptFiles) => {
     for (const pf of promptFiles ?? []) {
@@ -2857,11 +2998,17 @@ export function validateCase(parityCase, opts = {}) {
   for (const step of parityCase.setup) {
     const stepClass = validateSetupStep(step, opts);
     if (stepClass.kind === "write") {
-      writtenFiles.set(posix.normalize(step[1].replace(/\\/g, "/")), step[2]);
+      const normPath = posix.normalize(step[1].replace(/\\/g, "/"));
+      writtenFiles.set(normPath, step[2]);
+      if (posix.dirname(normPath) === "." && PROJECT_CONFIG_NAMES.has(posix.basename(normPath))) {
+        const res = validateWrittenProjectConfig(step[2], step[1], projectConfigOpts);
+        repoRootLayoutsByFile.set(normPath, res.layouts);
+      }
     } else if (step[0] === "{tool}") {
       checkStaticOptionPaths(stepClass.pathOptions);
       checkWrittenPromptFiles(stepClass.promptFiles);
       checkWrittenSendFiles(stepClass.sendFiles);
+      checkWrittenProjectConfigsAndLayouts(stepClass.configPaths, stepClass.layoutNames);
     }
     if (stepClass.kind === "lane-only") {
       mode = "lane-only";
@@ -2879,6 +3026,7 @@ export function validateCase(parityCase, opts = {}) {
   checkStaticOptionPaths(argvClass.pathOptions);
   checkWrittenPromptFiles(argvClass.promptFiles);
   checkWrittenSendFiles(argvClass.sendFiles);
+  checkWrittenProjectConfigsAndLayouts(argvClass.configPaths, argvClass.layoutNames);
   if (argvClass.kind === "lane-only") {
     mode = "lane-only";
     laneOnlyReason = laneOnlyReason ?? argvClass.reason;

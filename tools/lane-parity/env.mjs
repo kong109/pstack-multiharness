@@ -15,7 +15,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter as PATH_DELIMITER, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, delimiter as PATH_DELIMITER, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 import { assertSocketInsideDir, joinCheckedCasePath } from "./path-guard.mjs";
 import {
@@ -315,6 +315,13 @@ export function scrubPath(rawPath, opts = {}) {
   return kept.join(delimiter);
 }
 
+export function isWorkrexBinaryName(filePath) {
+  if (typeof filePath !== "string" || filePath.length === 0) return false;
+  const rawName = basename(filePath).toLowerCase();
+  const canonName = basename(canonicalPath(filePath)).toLowerCase();
+  return rawName.startsWith("workrex") && canonName.startsWith("workrex");
+}
+
 export function resolveWorkrexBinary({ explicitPath, rawPath = "", nodeRoots = [] } = {}) {
   if (explicitPath) {
     const resolved = resolve(explicitPath);
@@ -328,6 +335,12 @@ export function resolveWorkrexBinary({ explicitPath, rawPath = "", nodeRoots = [
       throw new ParityRefusalError(
         "workrex-wrapper-refused",
         `refused --workrex wrapper script; pass the real binary: ${resolved}`,
+      );
+    }
+    if (!isWorkrexBinaryName(resolved)) {
+      throw new ParityRefusalError(
+        "invalid-workrex-binary",
+        `refused --workrex binary whose filename does not start with "workrex": ${resolved}`,
       );
     }
     return resolved;
@@ -349,6 +362,12 @@ export function resolveWorkrexBinary({ explicitPath, rawPath = "", nodeRoots = [
   }
 
   if (!isWrapperScript(found)) {
+    if (!isWorkrexBinaryName(found)) {
+      throw new ParityRefusalError(
+        "invalid-workrex-binary",
+        `refused workrex binary whose target filename does not start with "workrex": ${found}`,
+      );
+    }
     return found;
   }
 
@@ -359,7 +378,14 @@ export function resolveWorkrexBinary({ explicitPath, rawPath = "", nodeRoots = [
       `workrex on PATH is a wrapper script and could not be unwrapped to a real binary: ${found}`,
     );
   }
-  return resolve(unwrapped);
+  const resolvedUnwrapped = resolve(unwrapped);
+  if (!isWorkrexBinaryName(resolvedUnwrapped)) {
+    throw new ParityRefusalError(
+      "invalid-workrex-binary",
+      `refused unwrapped workrex binary whose filename does not start with "workrex": ${resolvedUnwrapped}`,
+    );
+  }
+  return resolvedUnwrapped;
 }
 
 export function resolveLaneEntry(repoRoot) {
@@ -420,10 +446,14 @@ export function buildServerGitConfig({ destPath } = {}) {
   return RUN_GIT_IDENTITY_HEADER;
 }
 
-export function buildRunGitConfig({ sourceEnv = {}, destPath } = {}) {
+export function buildRunGitConfig({ sourceEnv = {}, destPath, cwd } = {}) {
   if (typeof destPath !== "string" || destPath.length === 0) {
     throw new ParityRefusalError("invalid-git-config", "destPath is required for buildRunGitConfig");
   }
+
+  const configDir = dirname(destPath);
+  mkdirSync(configDir, { recursive: true });
+  const gitCwd = typeof cwd === "string" && cwd.length > 0 ? cwd : configDir;
 
   let credentialBlocks = "";
   const hasGlobalSource = Boolean(
@@ -447,6 +477,7 @@ export function buildRunGitConfig({ sourceEnv = {}, destPath } = {}) {
       "git",
       ["config", "--global", "--null", "--get-regexp", "^credential(\\..+)?\\.helper$"],
       {
+        cwd: gitCwd,
         env: gitEnv,
         encoding: "utf8",
         timeout: 5_000,
@@ -542,7 +573,7 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
   const gitConfig = join(xdgConfigHome, "gitconfig");
   writeFileSync(workrexConfig, yamlText, "utf8");
   writeFileSync(laneConfig, yamlText, "utf8");
-  buildRunGitConfig({ sourceEnv, destPath: gitConfig });
+  buildRunGitConfig({ sourceEnv, destPath: gitConfig, cwd: xdgConfigHome });
 
   return { workrexConfig, laneConfig, gitConfig, agents };
 }
@@ -720,9 +751,16 @@ export function assertLaunchGuard({
         `refused to start workrex from non-binary or wrapper path: ${binaryPath}`,
       );
     }
+    if (!isWorkrexBinaryName(binaryPath)) {
+      throw new ParityRefusalError(
+        "invalid-workrex-binary",
+        `refused to start workrex from binary whose filename does not start with "workrex": ${binaryPath}`,
+      );
+    }
   }
 
-  if (!cwd || !runCtx?.repoDir || canonicalPath(cwd) !== canonicalPath(runCtx.repoDir)) {
+  const repoReal = runCtx?.repoDirReal ?? (runCtx?.repoDir ? canonicalPath(runCtx.repoDir) : null);
+  if (!cwd || !repoReal || canonicalPath(cwd) !== repoReal) {
     throw new ParityRefusalError(
       "invalid-cwd",
       `tool "${tool}" cwd must be the run's temp repository`,
@@ -919,7 +957,7 @@ export function assertLaunchGuard({
 
   for (const pathOpt of classification.pathOptions ?? []) {
     const rawVal = pathOpt.value;
-    const checkedTarget = joinCheckedCasePath(runCtx.repoDir, rawVal, {
+    const checkedTarget = joinCheckedCasePath(repoReal, rawVal, {
       errorCode: "unsafe-option-path",
       allowDotConfig: pathOpt.scope === "repo",
     });
@@ -948,6 +986,7 @@ export function assertLaunchGuard({
 
   assertProjectConfigsSafe({
     repoDir: runCtx.repoDir,
+    repoDirReal: repoReal,
     worktreeDir: runCtx.worktreeDir,
     worktreePaths: runCtx.worktreePaths ?? [],
     configPaths: classification.configPaths ?? [],

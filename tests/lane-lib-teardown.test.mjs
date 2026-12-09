@@ -248,6 +248,7 @@ function makeTestContext({
   stateDir,
   configDir,
   driver,
+  driverFor,
   config,
   self,
   env,
@@ -271,7 +272,7 @@ function makeTestContext({
     stdout: streams.stdout,
     stderr: streams.stderr,
     config: async () => config ?? makeBaseConfig(),
-    driverFor: async () => driver,
+    driverFor: driverFor ?? (async () => driver),
     ...(self ? { self } : {}),
     ...(local ? { local } : {}),
     ...(ioFor ? { ioFor } : {}),
@@ -1561,6 +1562,349 @@ describe("removeLane: remote lanes", () => {
       ),
     );
     expect(uncfgErr.message).toContain("Cannot remove 'ghost-lane'; pass --force to forget it locally");
+  });
+
+  test("untracked remote worktree honors explicit mux override and falls back across configured multiplexers", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const remoteProjects = join(base, "remote-projects");
+    await mkdir(home, { recursive: true });
+    await mkdir(remoteProjects, { recursive: true });
+
+    const remoteRepo = join(remoteProjects, "demo");
+    await mkdir(remoteRepo, { recursive: true });
+    const bootstrapIo = defaultContext({ cwd: base, home }).local;
+    await runGit(bootstrapIo, remoteRepo, ["init", "-b", "main"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.email", "test@example.com"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.name", "Test"]);
+    await writeFile(join(remoteRepo, "README.md"), "hello\n", "utf8");
+    await runGit(bootstrapIo, remoteRepo, ["add", "."]);
+    await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
+
+    const rexDriver = createTestDriver({ id: "rex", unreachableHosts: ["box-rex"] });
+    const tuiosDriver = createTestDriver({ id: "tuios" });
+    const tuiosIo = makeHostIoFromDriver(tuiosDriver, "box-tuios", "linux");
+
+    const config = makeBaseConfig({
+      hosts: {
+        box: { os: "linux", projects: remoteProjects, rex: "box-rex", tuios: "box-tuios" },
+      },
+    });
+
+    const driverCalls = [];
+    const ioCalls = [];
+    const { ctx } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async (mux) => {
+        driverCalls.push(mux);
+        if (mux === "rex") return rexDriver;
+        if (mux === "tuios") return tuiosDriver;
+        throw new LaneError("error", `unexpected mux "${mux}"`);
+      },
+      hostName: async (host, mux) => {
+        if (host !== "box") throw new LaneError("error", `unknown host "${host}"`);
+        if (mux === "rex") return "box-rex";
+        if (mux === "tuios") return "box-tuios";
+        throw new LaneError("error", `host "${host}" has no "${mux}" name configured`);
+      },
+      ioFor: async (host, mux) => {
+        ioCalls.push(`${host}:${mux}`);
+        if (host === "box" && mux === "tuios") return tuiosIo;
+        throw new LaneError("error", `unexpected ioFor ${host}:${mux}`);
+      },
+    });
+
+    const wtOpts = await createWorktreeFixture(tuiosIo, remoteRepo, "untracked-opts", "feat/untracked-opts");
+    await removeLane(
+      ctx,
+      { lane: null, worktree: wtOpts, branch: "feat/untracked-opts", host: "box" },
+      { hooks: false, keepBranch: false, checked: false, mux: "tuios" },
+    );
+    expect(existsSync(wtOpts)).toBe(false);
+    expect(driverCalls).toEqual(["tuios"]);
+    expect(ioCalls).toEqual(["box:tuios"]);
+
+    driverCalls.length = 0;
+    ioCalls.length = 0;
+    const wtTarget = await createWorktreeFixture(tuiosIo, remoteRepo, "untracked-target", "feat/untracked-target");
+    await removeLane(
+      ctx,
+      { lane: null, worktree: wtTarget, branch: "feat/untracked-target", host: "box", mux: "tuios" },
+      { hooks: false, keepBranch: false, checked: false },
+    );
+    expect(existsSync(wtTarget)).toBe(false);
+    expect(driverCalls).toEqual(["tuios"]);
+    expect(ioCalls).toEqual(["box:tuios"]);
+
+    driverCalls.length = 0;
+    ioCalls.length = 0;
+    const wtExplicitUnreachable = await createWorktreeFixture(
+      tuiosIo,
+      remoteRepo,
+      "untracked-explicit-rex",
+      "feat/untracked-explicit-rex",
+    );
+    const explicitErr = await expectLaneError(() =>
+      removeLane(
+        ctx,
+        { lane: null, worktree: wtExplicitUnreachable, branch: "feat/untracked-explicit-rex", host: "box" },
+        { hooks: false, keepBranch: false, checked: false, mux: "rex" },
+      ),
+    );
+    expect(explicitErr.message).toBe(
+      "Cannot reach 'box' to remove 'untracked-explicit-rex'; nothing was removed (pass --force to forget it locally)",
+    );
+    expect(existsSync(wtExplicitUnreachable)).toBe(true);
+    expect(driverCalls).toEqual(["rex"]);
+    expect(ioCalls).toEqual([]);
+
+    driverCalls.length = 0;
+    ioCalls.length = 0;
+    await removeLane(
+      ctx,
+      { lane: null, worktree: wtExplicitUnreachable, branch: "feat/untracked-explicit-rex", host: "box" },
+      { hooks: false, keepBranch: false, checked: false },
+    );
+    expect(existsSync(wtExplicitUnreachable)).toBe(false);
+    expect(driverCalls).toEqual(["rex", "tuios"]);
+    expect(ioCalls).toEqual(["box:tuios"]);
+  });
+
+  test("untracked remote worktree refuses when all configured multiplexers are unreachable, and tracked lane stays pinned to lane.mux", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    await mkdir(home, { recursive: true });
+
+    const rexDriver = createTestDriver({ id: "rex", unreachableHosts: ["box-rex"] });
+    const tuiosUnreachable = createTestDriver({ id: "tuios", unreachableHosts: ["box-tuios"] });
+    const tuiosReachable = createTestDriver({ id: "tuios" });
+    const config = makeBaseConfig({
+      hosts: {
+        box: { os: "linux", projects: "/remote/projects", rex: "box-rex", tuios: "box-tuios" },
+      },
+    });
+
+    let ioForCalled = false;
+    const { ctx: allDownCtx } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async (mux) => (mux === "rex" ? rexDriver : tuiosUnreachable),
+      hostName: async (host, mux) => {
+        if (mux === "rex") return "box-rex";
+        if (mux === "tuios") return "box-tuios";
+        throw new LaneError("error", `host "${host}" has no "${mux}" name configured`);
+      },
+      ioFor: async () => {
+        ioForCalled = true;
+        throw new Error("should not call ioFor when all muxes are unreachable");
+      },
+    });
+
+    const allDownErr = await expectLaneError(() =>
+      removeLane(
+        allDownCtx,
+        { lane: null, worktree: "/remote/projects/demo__worktrees/stale-wt", branch: "stale-wt", host: "box" },
+        { hooks: false, keepBranch: false, checked: false },
+      ),
+    );
+    expect(allDownErr.message).toBe(
+      "Cannot reach 'box' to remove 'stale-wt'; nothing was removed (pass --force to forget it locally)",
+    );
+    expect(ioForCalled).toBe(false);
+
+    const trackedDriverCalls = [];
+    const { ctx: trackedCtx } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async (mux) => {
+        trackedDriverCalls.push(mux);
+        return mux === "rex" ? rexDriver : tuiosReachable;
+      },
+      hostName: async (host, mux) => (mux === "rex" ? "box-rex" : "box-tuios"),
+      ioFor: async () => {
+        ioForCalled = true;
+        throw new Error("should not call ioFor when tracked lane.mux is unreachable");
+      },
+    });
+
+    const trackedLane = makeLaneRecord({
+      handle: "tracked-rex",
+      project: "owner/demo",
+      host: "box",
+      mux: "rex",
+      worktree: "/remote/projects/demo__worktrees/tracked-rex",
+      branch: "tracked-rex",
+    });
+
+    const trackedErr = await expectLaneError(() =>
+      removeLane(
+        trackedCtx,
+        { lane: trackedLane, worktree: trackedLane.worktree, branch: "tracked-rex", host: "box" },
+        { hooks: false, keepBranch: false, checked: true, mux: "tuios" },
+      ),
+    );
+    expect(trackedErr.message).toBe(
+      "Cannot reach 'box' to remove 'tracked-rex'; nothing was removed (pass --force to forget it locally)",
+    );
+    expect(trackedDriverCalls).toEqual(["rex"]);
+    expect(ioForCalled).toBe(false);
+
+    const uncfgMuxErr = await expectLaneError(() =>
+      removeLane(
+        allDownCtx,
+        { lane: null, worktree: "/remote/projects/demo__worktrees/stale-wt", branch: "stale-wt", host: "box" },
+        { hooks: false, keepBranch: false, checked: false, mux: "herdr" },
+      ),
+    );
+    expect(uncfgMuxErr.message).toContain("Cannot remove 'stale-wt'; pass --force to forget it locally");
+    expect(ioForCalled).toBe(false);
+  });
+
+  test("untracked remote worktree treats null or empty hostName as unconfigured without probing driver.available(null)", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const remoteProjects = join(base, "remote-projects");
+    await mkdir(home, { recursive: true });
+    await mkdir(remoteProjects, { recursive: true });
+
+    const remoteRepo = join(remoteProjects, "demo");
+    await mkdir(remoteRepo, { recursive: true });
+    const bootstrapIo = defaultContext({ cwd: base, home }).local;
+    await runGit(bootstrapIo, remoteRepo, ["init", "-b", "main"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.email", "test@example.com"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.name", "Test"]);
+    await writeFile(join(remoteRepo, "README.md"), "hello\n", "utf8");
+    await runGit(bootstrapIo, remoteRepo, ["add", "."]);
+    await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
+
+    const availableHosts = [];
+    const rexDriver = {
+      ...createTestDriver({ id: "rex" }),
+      async available(muxHost) {
+        availableHosts.push(["rex", muxHost]);
+        return muxHost === null;
+      },
+    };
+    const tuiosDriver = createTestDriver({ id: "tuios" });
+    const tuiosIo = makeHostIoFromDriver(tuiosDriver, "box-tuios", "linux");
+
+    const config = makeBaseConfig({
+      hosts: {
+        box: { os: "linux", projects: remoteProjects, rex: "box-rex", tuios: "box-tuios" },
+      },
+    });
+
+    const ioCalls = [];
+    const { ctx } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async (mux) => (mux === "rex" ? rexDriver : tuiosDriver),
+      hostName: async (host, mux) => (mux === "rex" ? null : "box-tuios"),
+      ioFor: async (host, mux) => {
+        ioCalls.push(`${host}:${mux}`);
+        return tuiosIo;
+      },
+    });
+
+    const wtFallback = await createWorktreeFixture(tuiosIo, remoteRepo, "null-host-fallback", "feat/null-host-fallback");
+    await removeLane(
+      ctx,
+      { lane: null, worktree: wtFallback, branch: "feat/null-host-fallback", host: "box" },
+      { hooks: false, keepBranch: false, checked: false },
+    );
+    expect(existsSync(wtFallback)).toBe(false);
+    expect(availableHosts).toEqual([]);
+    expect(ioCalls).toEqual(["box:tuios"]);
+
+    const { ctx: emptyHostCtx } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async () => rexDriver,
+      hostName: async () => "",
+      ioFor: async () => {
+        throw new Error("should not call ioFor when hostName returns empty string");
+      },
+    });
+
+    const emptyErr = await expectLaneError(() =>
+      removeLane(
+        emptyHostCtx,
+        { lane: null, worktree: "/remote/projects/demo__worktrees/empty-host", branch: "empty-host", host: "box" },
+        { hooks: false, keepBranch: false, checked: false, mux: "rex" },
+      ),
+    );
+    expect(emptyErr.message).toContain("Cannot remove 'empty-host'; pass --force to forget it locally");
+    expect(availableHosts).toEqual([]);
+  });
+
+  test("untracked remote worktree rejects invalid or local-only explicit mux even with forget: true and honors target.mux when opts.mux is empty", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const remoteProjects = join(base, "remote-projects");
+    await mkdir(home, { recursive: true });
+    await mkdir(remoteProjects, { recursive: true });
+
+    const remoteRepo = join(remoteProjects, "demo");
+    await mkdir(remoteRepo, { recursive: true });
+    const bootstrapIo = defaultContext({ cwd: base, home }).local;
+    await runGit(bootstrapIo, remoteRepo, ["init", "-b", "main"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.email", "test@example.com"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.name", "Test"]);
+    await writeFile(join(remoteRepo, "README.md"), "hello\n", "utf8");
+    await runGit(bootstrapIo, remoteRepo, ["add", "."]);
+    await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
+
+    const tuiosDriver = createTestDriver({ id: "tuios" });
+    const tuiosIo = makeHostIoFromDriver(tuiosDriver, "box-tuios", "linux");
+    const config = makeBaseConfig({
+      hosts: {
+        box: { os: "linux", projects: remoteProjects, rex: "box-rex", tuios: "box-tuios" },
+      },
+    });
+
+    let driverCalls = 0;
+    const { ctx, streams } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async (mux) => {
+        driverCalls += 1;
+        if (mux === "tuios") return tuiosDriver;
+        throw new LaneError("error", `unexpected driverFor "${mux}"`);
+      },
+      ioFor: async (host, mux) => {
+        if (host === "box" && mux === "tuios") return tuiosIo;
+        throw new LaneError("error", `unexpected ioFor ${host}:${mux}`);
+      },
+    });
+
+    for (const badMux of ["bogus", "os", "projects", "tmux"]) {
+      const err = await expectLaneError(() =>
+        removeLane(
+          ctx,
+          { lane: null, worktree: "/remote/projects/demo__worktrees/bad-mux", branch: "bad-mux", host: "box" },
+          { hooks: false, keepBranch: false, checked: false, forget: true, mux: badMux },
+        ),
+      );
+      expect(err.message).toContain(badMux);
+    }
+    expect(driverCalls).toBe(0);
+    expect(streams.err()).toBe("");
+
+    const wtEmptyOpts = await createWorktreeFixture(tuiosIo, remoteRepo, "empty-opts-mux", "feat/empty-opts-mux");
+    await removeLane(
+      ctx,
+      { lane: null, worktree: wtEmptyOpts, branch: "feat/empty-opts-mux", host: "box", mux: "tuios" },
+      { hooks: false, keepBranch: false, checked: false, mux: "" },
+    );
+    expect(existsSync(wtEmptyOpts)).toBe(false);
+    expect(driverCalls).toBe(1);
   });
 });
 

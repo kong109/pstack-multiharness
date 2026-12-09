@@ -963,6 +963,257 @@ describe("Herdr driver fake-transport unit tests (all 19 methods, local & remote
 
       for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
     });
+
+    test(`${label}: open honors parentSession (create, reuse, precedence, defaults, validation, rollback)`, async () => {
+      let wsSeq = 0;
+      let tabSeq = 0;
+      let failSplit = false;
+      /** @type {Array<{ workspace_id: string, label: string, active_tab_id: string }>} */
+      const workspaces = [
+        { workspace_id: "ws-default", label: "default-ws", active_tab_id: "tab-default" },
+        { workspace_id: "ws-caller", label: "caller-ws", active_tab_id: "tab-caller" },
+        { workspace_id: "ws-group", label: "group-ws", active_tab_id: "tab-group" },
+        { workspace_id: "ws-parent-existing", label: "existing-parent", active_tab_id: "tab-pe" },
+      ];
+
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "api" && sub[1] === "snapshot") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "session_snapshot",
+                snapshot: {
+                  focused_workspace_id: "ws-caller",
+                  focused_tab_id: "tab-caller",
+                  focused_pane_id: "pane-caller",
+                  workspaces,
+                  tabs: [
+                    { tab_id: "tab-default", workspace_id: "ws-default", label: "default-tab" },
+                    { tab_id: "tab-caller", workspace_id: "ws-caller", label: "caller-tab" },
+                    { tab_id: "tab-group", workspace_id: "ws-group", label: "group-tab" },
+                    { tab_id: "tab-pe", workspace_id: "ws-parent-existing", label: "pe-tab" },
+                  ],
+                  panes: [],
+                },
+              },
+            }),
+          };
+        }
+        if (sub[0] === "workspace" && sub[1] === "create") {
+          wsSeq += 1;
+          const wsId = `ws-ps-${wsSeq}`;
+          const tabId = `tab-ps-${wsSeq}`;
+          const paneId = `pane-ps-${wsSeq}`;
+          const labelIdx = sub.indexOf("--label");
+          const wsLabel = labelIdx >= 0 ? sub[labelIdx + 1] : `ws-${wsSeq}`;
+          workspaces.push({ workspace_id: wsId, label: wsLabel, active_tab_id: tabId });
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "workspace_created",
+                workspace: { workspace_id: wsId },
+                tab: { tab_id: tabId },
+                root_pane: { pane_id: paneId },
+              },
+            }),
+          };
+        }
+        if (sub[0] === "tab" && sub[1] === "create") {
+          tabSeq += 1;
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "tab_created",
+                tab: { tab_id: `tab-reused-${tabSeq}` },
+                root_pane: { pane_id: `pane-reused-${tabSeq}` },
+              },
+            }),
+          };
+        }
+        if (sub[0] === "pane" && sub[1] === "split") {
+          if (failSplit) {
+            return { code: 1, stderr: JSON.stringify({ error: { code: "internal", message: "split boom" } }) };
+          }
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "pane_info",
+                pane: { pane_id: "pane-split-ok" },
+              },
+            }),
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ result: { type: "ok" } }) };
+      });
+
+      const driver = createDriver({
+        transport,
+        defaultWorkspace: "ws-default",
+        env: { HERDR_WORKSPACE_ID: "ws-caller", HERDR_TAB_ID: "tab-caller" },
+      });
+
+      for (const badParent of [123, { name: "x" }, ["x"], true, "bad\0parent"]) {
+        await expect(
+          driver.open(host, {
+            name: "bad-ps",
+            cwd: "/repo",
+            mode: "window",
+            parentSession: /** @type {any} */ (badParent),
+            focus: false,
+            windows: [{ panes: [{}] }],
+          }),
+        ).rejects.toThrow(LaneError);
+      }
+      await expect(
+        driver.open(host, {
+          name: "session-with-ps",
+          cwd: "/repo",
+          mode: "session",
+          parentSession: "existing-parent",
+          focus: false,
+          windows: [{ panes: [{}] }],
+        }),
+      ).rejects.toThrow(LaneError);
+      expect(calls.length).toBe(0);
+
+      const sessNullRef = await driver.open(host, {
+        name: "sess-null-ps",
+        cwd: "/repo",
+        mode: "session",
+        parentSession: null,
+        focus: false,
+        windows: [{ panes: [{}] }],
+      });
+      expect(decodeRef(sessNullRef)).toEqual({
+        v: 1,
+        kind: "session",
+        host,
+        workspaceId: "ws-ps-1",
+        tabId: "tab-ps-1",
+        paneId: "pane-ps-1",
+      });
+
+      const sessOmittedRef = await driver.open(host, {
+        name: "sess-omitted-ps",
+        cwd: "/repo",
+        mode: "session",
+        focus: false,
+        windows: [{ panes: [{}] }],
+      });
+      expect(decodeRef(sessOmittedRef).kind).toBe("session");
+
+      const callsBeforeCreate = calls.length;
+      const literalParent = "$(echo x) ; echo 'quoted'";
+      const createdRef = await driver.open(host, {
+        name: "win-literal",
+        cwd: "/repo",
+        mode: "window",
+        parentSession: literalParent,
+        group: { project: "group-ws" },
+        focus: false,
+        windows: [{ panes: [{}] }],
+      });
+      expect(decodeRef(createdRef)).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        workspaceId: "ws-ps-3",
+        tabId: "tab-ps-3",
+        paneId: "pane-ps-3",
+      });
+      const createSlice = calls.slice(callsBeforeCreate).map((c) => stripPrefix(c.args));
+      expect(createSlice).toContainEqual([
+        "workspace",
+        "create",
+        "--label",
+        literalParent,
+        "--cwd",
+        "/repo",
+        "--no-focus",
+      ]);
+      expect(createSlice).toContainEqual(["tab", "rename", "tab-ps-3", "win-literal"]);
+
+      const callsBeforeReuse = calls.length;
+      const reusedRef = await driver.open(host, {
+        name: "win-reused",
+        cwd: "/repo",
+        mode: "window",
+        parentSession: "existing-parent",
+        group: { project: "group-ws" },
+        focus: false,
+        windows: [{ panes: [{}] }],
+      });
+      expect(decodeRef(reusedRef)).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        workspaceId: "ws-parent-existing",
+        tabId: "tab-reused-1",
+        paneId: "pane-reused-1",
+      });
+      const reuseSlice = calls.slice(callsBeforeReuse).map((c) => stripPrefix(c.args));
+      expect(reuseSlice.some((sub) => sub[0] === "workspace" && sub[1] === "create")).toBe(false);
+      expect(reuseSlice).toContainEqual([
+        "tab",
+        "create",
+        "--workspace",
+        "ws-parent-existing",
+        "--label",
+        "win-reused",
+        "--cwd",
+        "/repo",
+        "--no-focus",
+      ]);
+
+      for (const [winName, ps] of [
+        ["win-omitted", undefined],
+        ["win-null", null],
+        ["win-empty", ""],
+      ]) {
+        const ref = await driver.open(host, {
+          name: /** @type {string} */ (winName),
+          cwd: "/repo",
+          mode: "window",
+          ...(ps !== undefined ? { parentSession: /** @type {any} */ (ps) } : {}),
+          focus: false,
+          windows: [{ panes: [{}] }],
+        });
+        expect(decodeRef(ref).workspaceId).toBe("ws-default");
+      }
+
+      failSplit = true;
+      const callsBeforeRollbackCreate = calls.length;
+      await expect(
+        driver.open(host, {
+          name: "rb-create",
+          cwd: "/repo",
+          mode: "window",
+          parentSession: "brand-new-rollback-ws",
+          focus: false,
+          windows: [{ panes: [{}, { split: "horizontal" }] }],
+        }),
+      ).rejects.toThrow(LaneError);
+      const rbCreateSlice = calls.slice(callsBeforeRollbackCreate).map((c) => stripPrefix(c.args));
+      expect(rbCreateSlice).toContainEqual(["workspace", "close", "ws-ps-4"]);
+
+      const callsBeforeRollbackReuse = calls.length;
+      await expect(
+        driver.open(host, {
+          name: "rb-reuse",
+          cwd: "/repo",
+          mode: "window",
+          parentSession: "existing-parent",
+          focus: false,
+          windows: [{ panes: [{}, { split: "horizontal" }] }],
+        }),
+      ).rejects.toThrow(LaneError);
+      const rbReuseSlice = calls.slice(callsBeforeRollbackReuse).map((c) => stripPrefix(c.args));
+      expect(rbReuseSlice.some((sub) => sub[0] === "workspace" && sub[1] === "close")).toBe(false);
+      expect(rbReuseSlice).toContainEqual(["tab", "close", `tab-reused-${tabSeq}`]);
+
+      for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+    });
   }
 });
 
@@ -2792,6 +3043,23 @@ describe("Herdr driver real-Herdr conformance on controller", () => {
             if (!snap?.focused_workspace_id || !snap?.focused_tab_id) return null;
             return `${snap.focused_workspace_id}:${snap.focused_tab_id}`;
           },
+          readParentSession(_driver, _host, ref) {
+            const decoded = decodeRef(ref);
+            const res = runSessionHerdr(["api", "snapshot"]);
+            if (res.status !== 0) return null;
+            const snap = JSON.parse(res.stdout)?.result?.snapshot;
+            if (!snap) return null;
+            if (decoded.tabId) {
+              const tab = (snap.tabs ?? []).find((t) => t?.tab_id === decoded.tabId);
+              if (!tab || tab.workspace_id !== decoded.workspaceId) return null;
+            }
+            const ws = (snap.workspaces ?? []).find((w) => w?.workspace_id === decoded.workspaceId);
+            if (!ws || typeof ws.workspace_id !== "string") return null;
+            return {
+              name: typeof ws.label === "string" ? ws.label : null,
+              id: ws.workspace_id,
+            };
+          },
           async triggerState(_driver, ref, state) {
             const decoded = decodeRef(ref);
             expect(typeof decoded.paneId).toBe("string");
@@ -2811,9 +3079,11 @@ describe("Herdr driver real-Herdr conformance on controller", () => {
         });
 
         expect(summary.failed).toBe(0);
-        expect(summary.skipped.filter((s) => !s.includes("parentSession"))).toEqual([]);
-        expect(summary.skipped.some((s) => s.includes("parentSession"))).toBe(true);
-        expect(summary.passed).toBe(22);
+        expect(summary.skipped).toEqual([]);
+        expect(summary.passed).toBe(23);
+
+        const afterConformanceSnap = JSON.parse(runSessionHerdr(["api", "snapshot"]).stdout)?.result?.snapshot;
+        expect((afterConformanceSnap?.workspaces ?? []).map((w) => w.workspace_id)).toEqual([mainWorkspaceId]);
 
         const isoDriver = makeIsolatedDriver();
         const sleepRun = `'${process.execPath.replaceAll("'", "'\"'\"'")}' -e 'setTimeout(()=>{},60000)'`;

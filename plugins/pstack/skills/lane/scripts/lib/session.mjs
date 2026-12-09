@@ -1281,6 +1281,7 @@ export function validatePromptConsumption(classifiedWindows, allResolvedPanes, l
  *   env?: Record<string, string>,
  *   focus?: boolean,
  *   project?: string,
+ *   parentSession?: string | null,
  *   now?: Date | (() => Date),
  *   readyPollMs?: number,
  *   readyTimeoutMs?: number,
@@ -1304,6 +1305,7 @@ export async function startSession(driver, io, opts) {
     env,
     focus = true,
     project,
+    parentSession,
     now,
     readyPollMs = DEFAULT_READY_POLL_MS,
     readyTimeoutMs = DEFAULT_READY_TIMEOUT_MS,
@@ -1318,6 +1320,15 @@ export async function startSession(driver, io, opts) {
       "error",
       `Invalid layout mode '${String(effectiveMode)}'. Must be 'window' or 'session'.`,
     );
+  }
+
+  if (parentSession !== undefined && parentSession !== null && typeof parentSession !== "string") {
+    throw new LaneError("error", "parentSession must be a string or null");
+  }
+  const resolvedParentSession =
+    typeof parentSession === "string" && parentSession.length > 0 ? parentSession : null;
+  if (effectiveMode === "session" && resolvedParentSession !== null) {
+    throw new LaneError("error", "Cannot set parentSession in 'session' mode.");
   }
 
   const rawWindows = Array.isArray(layout.windows) ? layout.windows : [];
@@ -1465,6 +1476,9 @@ export async function startSession(driver, io, opts) {
   }
   if (effectiveMode === "window") {
     openOpts.after = layout.windowPlacement === "rightmost" ? "last" : "current";
+    if (resolvedParentSession !== null) {
+      openOpts.parentSession = resolvedParentSession;
+    }
   }
   if (hasGroup) {
     const groupProject =

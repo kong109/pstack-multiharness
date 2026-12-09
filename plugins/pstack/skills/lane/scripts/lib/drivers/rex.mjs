@@ -1303,6 +1303,16 @@ export function createDriver(deps = {}) {
     if (!list) {
       throw new LaneError("error", "rex ls returned invalid JSON");
     }
+    const key = hostKey(host);
+    const hasLocalBlock =
+      host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0;
+    if (defaultSession === null && !hasLocalBlock && !workingSessionCache.has(key)) {
+      const first = list.find((s) => typeof (s?.session_id ?? s?.id) === "string" && (s?.session_id ?? s?.id).length > 0);
+      const firstId = first ? (first.session_id ?? first.id) : null;
+      if (firstId) {
+        workingSessionCache.set(key, firstId);
+      }
+    }
     return list;
   }
 
@@ -2213,7 +2223,7 @@ export function createDriver(deps = {}) {
           callerInfo = await readWhoami(null);
         }
 
-        /** @type {{ kind: "existing", sessionId: string } | { kind: "create", label: string | null }} */
+        /** @type {{ kind: "existing", sessionId: string, fromCache?: boolean } | { kind: "create", label: string | null }} */
         let target;
 
         if (requestedParent !== null) {
@@ -2248,10 +2258,15 @@ export function createDriver(deps = {}) {
         } else if (callerInfo?.sessionId) {
           target = { kind: "existing", sessionId: callerInfo.sessionId };
         } else {
-          const sessions = await listSessions(host);
-          const first = sessions.find((s) => typeof (s?.session_id ?? s?.id) === "string");
-          const firstId = first ? (first.session_id ?? first.id) : null;
-          target = firstId ? { kind: "existing", sessionId: firstId } : { kind: "create", label: null };
+          const cached = workingSessionCache.get(hostKey(host));
+          if (cached) {
+            target = { kind: "existing", sessionId: cached, fromCache: true };
+          } else {
+            const sessions = await listSessions(host);
+            const first = sessions.find((s) => typeof (s?.session_id ?? s?.id) === "string");
+            const firstId = first ? (first.session_id ?? first.id) : null;
+            target = firstId ? { kind: "existing", sessionId: firstId } : { kind: "create", label: null };
+          }
         }
 
         if (target.kind === "create") {
@@ -2265,7 +2280,7 @@ export function createDriver(deps = {}) {
               focus: wIdx === 0 ? Boolean(opts.focus) : false,
               layout: bw.layout,
             };
-            const res = await runRex(host, [
+            let res = await runRex(host, [
               "api",
               "call",
               "-s",
@@ -2273,8 +2288,36 @@ export function createDriver(deps = {}) {
               "session.new_window",
               JSON.stringify(newWinPayload),
             ]);
-            const json = tryParseJson(res.stdout);
-            const windowId = json?.window_id ?? json?.window?.window_id ?? json?.id ?? null;
+            let json = tryParseJson(res.stdout);
+            let windowId = json?.window_id ?? json?.window?.window_id ?? json?.id ?? null;
+            if (
+              wIdx === 0 &&
+              target.fromCache &&
+              res.code !== 0 &&
+              windowId === null &&
+              isNotFoundError(res)
+            ) {
+              workingSessionCache.delete(hostKey(host));
+              const sessions = await listSessions(host);
+              const first = sessions.find((s) => typeof (s?.session_id ?? s?.id) === "string");
+              const firstId = first ? (first.session_id ?? first.id) : null;
+              if (!firstId) {
+                sessionId = await createSessionWithWindows(null, true);
+                break;
+              }
+              sessionId = firstId;
+              workingSessionCache.set(hostKey(host), firstId);
+              res = await runRex(host, [
+                "api",
+                "call",
+                "-s",
+                sessionId,
+                "session.new_window",
+                JSON.stringify(newWinPayload),
+              ]);
+              json = tryParseJson(res.stdout);
+              windowId = json?.window_id ?? json?.window?.window_id ?? json?.id ?? null;
+            }
             if (res.code !== 0 || typeof windowId !== "string" || windowId.length === 0) {
               throw new LaneError(
                 "error",
@@ -2855,6 +2898,9 @@ export function createDriver(deps = {}) {
               : ["kill", ref.sessionId];
 
       const res = await runRex(ref.host, args);
+      if (ref.kind === "session" && workingSessionCache.get(hostKey(ref.host)) === ref.sessionId) {
+        workingSessionCache.delete(hostKey(ref.host));
+      }
       if (res.code === 0 || isNotFoundError(res)) return;
       throw new LaneError("error", `rex close failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
     },
@@ -2902,9 +2948,11 @@ export function createDriver(deps = {}) {
       }
 
       const orderedSessionIds = await orderSessionIds(host, sessions);
+      const inspected = await Promise.all(orderedSessionIds.map((sid) => inspectSession(host, sid)));
 
-      for (const sid of orderedSessionIds) {
-        const insp = await inspectSession(host, sid);
+      for (let idx = 0; idx < orderedSessionIds.length; idx += 1) {
+        const sid = orderedSessionIds[idx];
+        const insp = inspected[idx];
         if (!insp) continue;
         for (const win of extractWindowsList(insp)) {
           const wLabel = win?.label ?? win?.name;

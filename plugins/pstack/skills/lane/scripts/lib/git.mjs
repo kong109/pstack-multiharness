@@ -22,8 +22,29 @@ const GIT_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: "0" });
 const PATH_INSPECT_SCRIPT =
   'const fs=require("node:fs");try{const s=fs.lstatSync(process.argv[1]);if(!s.isDirectory()){process.stdout.write("file");process.exit(0);}process.stdout.write(fs.readdirSync(process.argv[1]).length===0?"empty":"nonempty");}catch(e){if(e&&e.code==="ENOENT"){process.stdout.write("missing");process.exit(0);}process.stderr.write(String(e&&e.message||e));process.exit(1);}';
 
-const MKDIR_PARENT_SCRIPT =
-  'const fs=require("node:fs"),path=require("node:path");fs.mkdirSync(path.dirname(process.argv[1]),{recursive:true});';
+const CLONE_PROBE_SCRIPT = [
+  'const fs=require("node:fs"),path=require("node:path"),{spawnSync}=require("node:child_process");',
+  "const p=process.argv[1],cloneUrl=process.argv[2]||\"\";",
+  'let state="missing";',
+  "try{const s=fs.lstatSync(p);if(!s.isDirectory()){state=\"file\";}else{state=fs.readdirSync(p).length===0?\"empty\":\"nonempty\";}}catch(e){if(!e||e.code!==\"ENOENT\"){process.stderr.write(String(e&&e.message||e));process.exit(1);}}",
+  'if(state==="file"){process.stdout.write(JSON.stringify({state}));process.exit(0);}',
+  'const env=Object.assign({},process.env,{GIT_TERMINAL_PROMPT:"0"});',
+  'if(state==="missing"||state==="empty"){',
+  "  try{fs.mkdirSync(path.dirname(p),{recursive:true});}catch(e){process.stdout.write(JSON.stringify({state,mkdirError:String(e&&e.message||e)}));process.exit(0);}",
+  '  if(cloneUrl){const c=spawnSync("git",["clone",cloneUrl,p],{encoding:"utf8",env});process.stdout.write(JSON.stringify({state,cloned:c.status===0,cloneCode:c.status,cloneStdout:c.stdout||"",cloneStderr:c.stderr||""}));process.exit(0);}',
+  "  process.stdout.write(JSON.stringify({state}));process.exit(0);",
+  "}",
+  'const run=(a)=>spawnSync("git",["--no-optional-locks","-C",p,...a],{encoding:"utf8",env});',
+  'const gd=run(["rev-parse","--git-dir"]);',
+  'if(gd.status!==0||!String(gd.stdout||"").trim()){process.stdout.write(JSON.stringify({state,isGit:false}));process.exit(0);}',
+  'const pref=run(["rev-parse","--show-prefix"]);',
+  'const bare=run(["rev-parse","--is-bare-repository"]);',
+  'const isTopLevel=(pref.status===0&&String(pref.stdout||"").trim()==="")||(bare.status===0&&String(bare.stdout||"").trim()==="true");',
+  'if(!isTopLevel){process.stdout.write(JSON.stringify({state,isGit:true,isTopLevel:false}));process.exit(0);}',
+  'const orig=run(["config","--get","remote.origin.url"]);',
+  'const originUrl=orig.status===0?(String(orig.stdout||"").trim()||null):null;',
+  'process.stdout.write(JSON.stringify({state,isGit:true,isTopLevel:true,originUrl}));',
+].join("");
 
 const IN_PROGRESS_OP_SCRIPT =
   'const fs=require("node:fs"),path=require("node:path");const d=process.argv[1];const checks=[["MERGE_HEAD","merge"],["rebase-merge","rebase"],["rebase-apply","rebase"],["CHERRY_PICK_HEAD","cherry-pick"],["REVERT_HEAD","revert"]];for(const[f,op]of checks){if(fs.existsSync(path.join(d,f))){process.stdout.write(op);process.exit(0);}}';
@@ -471,6 +492,9 @@ export async function worktreeAdd(io, repo, opts) {
     if (!branch) {
       throw new LaneError("error", "worktreeAdd with createBranch requires a branch name");
     }
+    if (!trackUpstream) {
+      args.push("--no-track");
+    }
     args.push("-b", branch, targetPath);
     if (base) {
       args.push(base);
@@ -489,20 +513,6 @@ export async function worktreeAdd(io, repo, opts) {
   const res = await runGit(io, repo, args);
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git worktree add '${targetPath}'`, res));
-  }
-
-  if (createBranch && !trackUpstream && branch) {
-    let hasUpstream = false;
-    for (const key of [`branch.${branch}.merge`, `branch.${branch}.remote`]) {
-      const check = await runGit(io, repo, ["config", "--local", "--get", key], { readOnly: true });
-      if (check.code === 0) {
-        hasUpstream = true;
-        break;
-      }
-    }
-    if (hasUpstream) {
-      await runGit(io, repo, ["branch", "--unset-upstream", branch]);
-    }
   }
 }
 
@@ -1211,34 +1221,43 @@ function normalizeUrlKey(raw) {
  */
 export async function cloneIfMissing(io, opts) {
   const { path: targetPath, project, url } = opts;
-  const state = await inspectPath(io, targetPath);
+  const candidateCloneUrl =
+    url ||
+    (/^[^/\s]+\/[^/\s]+$/.test(project) && !project.includes("..")
+      ? `https://github.com/${project}.git`
+      : "");
+  const probeRes = await io.exec(["node", "-e", CLONE_PROBE_SCRIPT, "--", targetPath, candidateCloneUrl]);
+  if (probeRes.code !== 0) {
+    throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, probeRes));
+  }
+  /** @type {{ state: string, isGit?: boolean, isTopLevel?: boolean, originUrl?: string | null, mkdirError?: string, cloned?: boolean, cloneCode?: number, cloneStdout?: string, cloneStderr?: string }} */
+  let probe;
+  try {
+    probe = JSON.parse(probeRes.stdout);
+  } catch {
+    throw new LaneError("error", `inspect '${targetPath}' returned invalid JSON`);
+  }
 
-  if (state === "file") {
+  if (probe.state === "file") {
     throw new LaneError("error", `Clone path '${targetPath}' exists and is not a directory`);
   }
 
-  if (state === "nonempty") {
-    const dir = await probeGitDir(io, targetPath);
-    if (!dir) {
+  if (probe.state === "nonempty") {
+    if (!probe.isGit) {
       throw new LaneError(
         "error",
         `Directory '${targetPath}' already exists and is not a git repository`,
       );
     }
 
-    const prefix = await runGit(io, targetPath, ["rev-parse", "--show-prefix"], { readOnly: true });
-    const bare = await runGit(io, targetPath, ["rev-parse", "--is-bare-repository"], { readOnly: true });
-    const isTopLevel =
-      (prefix.code === 0 && prefix.stdout.trim() === "") ||
-      (bare.code === 0 && bare.stdout.trim() === "true");
-    if (!isTopLevel) {
+    if (!probe.isTopLevel) {
       throw new LaneError(
         "error",
         `Directory '${targetPath}' is inside another git repository, not a clone of '${project}'`,
       );
     }
 
-    const actualOrigin = await remoteUrl(io, targetPath, "origin");
+    const actualOrigin = probe.originUrl ?? null;
     const parsedActual = actualOrigin ? parseRemoteProject(actualOrigin) : null;
     const parsedExpectedUrl = url ? parseRemoteProject(url) : null;
 
@@ -1267,24 +1286,25 @@ export async function cloneIfMissing(io, opts) {
     return;
   }
 
-  const mkdirRes = await io.exec(["node", "-e", MKDIR_PARENT_SCRIPT, "--", targetPath]);
-  if (mkdirRes.code !== 0) {
-    throw new LaneError("error", gitDetail(`create parent directory for '${targetPath}'`, mkdirRes));
+  if (probe.mkdirError) {
+    throw new LaneError("error", `create parent directory for '${targetPath}': ${probe.mkdirError}`);
   }
 
-  let cloneUrl = url;
-  if (!cloneUrl) {
-    if (!/^[^/\s]+\/[^/\s]+$/.test(project) || project.includes("..")) {
-      throw new LaneError(
-        "error",
-        `Cannot clone '${project}' from GitHub: expected 'owner/name' format`,
-      );
-    }
-    cloneUrl = `https://github.com/${project}.git`;
+  if (!candidateCloneUrl) {
+    throw new LaneError(
+      "error",
+      `Cannot clone '${project}' from GitHub: expected 'owner/name' format`,
+    );
   }
-  const cloneRes = await runGit(io, null, ["clone", cloneUrl, targetPath]);
-  if (cloneRes.code !== 0) {
-    throw new LaneError("error", gitDetail(`git clone '${cloneUrl}' into '${targetPath}'`, cloneRes));
+  if (!probe.cloned) {
+    throw new LaneError(
+      "error",
+      gitDetail(`git clone '${candidateCloneUrl}' into '${targetPath}'`, {
+        code: probe.cloneCode ?? 1,
+        stdout: probe.cloneStdout ?? "",
+        stderr: probe.cloneStderr ?? "",
+      }),
+    );
   }
 }
 

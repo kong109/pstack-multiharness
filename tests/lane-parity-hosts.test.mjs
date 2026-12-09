@@ -3581,8 +3581,12 @@ describe("PR #217 round 2 review fixes (9 act-on + 1 consider)", () => {
       sourceEnv: { PATH: `${sysDir}:${customDir}`, HOME: root },
     });
     const explicitEntries = explicit.PATH.split(":");
-    expect(explicitEntries[0]).toBe(customDir);
+    expect(explicitEntries[0]).toBe(muxLinkDir);
     expect(explicitEntries.indexOf(sysDir)).toBeGreaterThan(0);
+    expect(explicitEntries.indexOf(customDir)).toBeGreaterThan(explicitEntries.indexOf(sysDir));
+    const firstHerdrDir = explicitEntries.find((dir) => existsSync(join(dir, "herdr")));
+    expect(firstHerdrDir).toBe(muxLinkDir);
+    expect(realpathSync(join(firstHerdrDir, "herdr"))).toBe(realpathSync(join(customDir, "herdr")));
   });
 
   test("r3-8: caseNeedsAgentState checks waited target against setup-created handles", () => {

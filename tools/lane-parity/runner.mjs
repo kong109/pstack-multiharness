@@ -354,6 +354,60 @@ function runSafeGit(execCommand, repoDir, args, helperEnv) {
   });
 }
 
+const PARITY_AGENT_DIR_NAME = ".lane-parity-agent";
+const PARITY_GIT_EXCLUDE_LINE = `${PARITY_AGENT_DIR_NAME}/`;
+const PARITY_TREE_SKIP_NAMES = Object.freeze(new Set([".git", PARITY_AGENT_DIR_NAME]));
+const ENSURE_REMOTE_GIT_EXCLUDE_SCRIPT = [
+  'const fs=require("node:fs"),path=require("node:path");',
+  "const searchRoot=process.argv[1],entry=process.argv[2];",
+  "if(!searchRoot||!fs.existsSync(searchRoot))process.exit(0);",
+  "function addExclude(gitDir){",
+  '  const excludePath=path.join(gitDir,"info","exclude");',
+  "  fs.mkdirSync(path.dirname(excludePath),{recursive:true});",
+  '  const existing=fs.existsSync(excludePath)?fs.readFileSync(excludePath,"utf8"):"";',
+  '  const lines=existing.split(/\\r?\\n/).map((l)=>l.trim());',
+  "  if(lines.includes(entry))return;",
+  '  const prefix=existing.length>0&&!existing.endsWith("\\n")?"\\n":"";',
+  '  fs.appendFileSync(excludePath,prefix+entry+"\\n","utf8");',
+  "}",
+  "const queue=[{dir:searchRoot,depth:0}];",
+  "while(queue.length>0){",
+  "  const {dir,depth}=queue.shift();",
+  '  const gitDir=path.join(dir,".git");',
+  "  try{if(fs.lstatSync(gitDir).isDirectory()){addExclude(gitDir);continue;}}catch{}",
+  "  if(depth>=4)continue;",
+  "  let entries=[];",
+  '  try{entries=fs.readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name));}catch{continue;}',
+  "  for(const ent of entries){",
+  '    if(!ent.isDirectory()||ent.name===".git"||ent.name==="bin")continue;',
+  "    queue.push({dir:path.join(dir,ent.name),depth:depth+1});",
+  "  }",
+  "}",
+].join("");
+
+function ensureParityGitExclude(repoDir) {
+  const excludePath = join(repoDir, ".git", "info", "exclude");
+  mkdirSync(dirname(excludePath), { recursive: true });
+  const existing = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+  const lines = existing.split(/\r?\n/).map((line) => line.trim());
+  if (lines.includes(PARITY_GIT_EXCLUDE_LINE)) return;
+  const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+  appendFileSync(excludePath, `${prefix}${PARITY_GIT_EXCLUDE_LINE}\n`, "utf8");
+}
+
+async function ensureRemoteParityGitExclude({ driver, muxHost, searchRoot }) {
+  const res = await driver.exec(
+    muxHost,
+    ["node", "-e", ENSURE_REMOTE_GIT_EXCLUDE_SCRIPT, "--", searchRoot, PARITY_GIT_EXCLUDE_LINE],
+    {},
+  );
+  if (!res || res.code !== 0) {
+    throw new Error(
+      `failed to update remote git exclude under "${searchRoot}" on "${muxHost}" (exit ${res?.code ?? "?"}): ${(res?.stderr || res?.stdout || "").trim()}`,
+    );
+  }
+}
+
 function initTempGitRepo(repoDir, helperEnv, execCommand) {
   runSafeGit(execCommand, repoDir, ["init", "-b", "main"], helperEnv);
   appendFileSync(
@@ -432,7 +486,7 @@ function collectFilesInTree(rootDir, labelPrefix, out) {
       a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
-      if (entry.name === ".git") continue;
+      if (PARITY_TREE_SKIP_NAMES.has(entry.name)) continue;
       const fullPath = join(dir, entry.name);
       if (entry.isSymbolicLink()) {
         const rel = relative(rootDir, fullPath).split(sep).join("/");
@@ -477,7 +531,7 @@ function collectFilesSnapshot(repoDir, worktreeDir, worktrees) {
       a.name.localeCompare(b.name),
     );
     for (const entry of topEntries) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || PARITY_TREE_SKIP_NAMES.has(entry.name)) continue;
       const candidate = join(worktreeDir, entry.name);
       const candCanon = canonDir(candidate);
       if (!seen.has(candCanon)) {
@@ -1068,6 +1122,7 @@ export async function runParity(options = {}) {
           execCommand,
         );
       }
+      ensureParityGitExclude(templateRepoDir);
     }
 
     const runSingleTool = async (tool, parityCase, caseIdx) => {
@@ -1317,6 +1372,13 @@ export async function runParity(options = {}) {
               };
               return slotResult;
             }
+            if (hostSession && hostPlan && tool === "lane") {
+              await ensureRemoteParityGitExclude({
+                driver: activeDriver,
+                muxHost: hostPlan.muxHost,
+                searchRoot: `${hostSession.hostProjectsRunDir}/${slotId}`,
+              });
+            }
           } else {
             validateSetupStep(step, { nodePath: agentNodePath, stubPath: agentStubPath });
             if (step[0] === "write") {
@@ -1371,6 +1433,13 @@ export async function runParity(options = {}) {
         if (tool === "lane" && mainRes.code === 70) {
           slotResult = { missing: true, reason: "not implemented (exit 70)" };
           return slotResult;
+        }
+        if (hostSession && hostPlan && tool === "lane" && mainRes.code === 0) {
+          await ensureRemoteParityGitExclude({
+            driver: activeDriver,
+            muxHost: hostPlan.muxHost,
+            searchRoot: `${hostSession.hostProjectsRunDir}/${slotId}`,
+          });
         }
 
         const worktreeStdout = runSafeGit(

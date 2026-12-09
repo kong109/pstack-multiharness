@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { brief, defaultEntries, judge, planSeat, resolveUserSession, sandbox, splitEntries } from "../plugins/pstack/skills/pstack-verify-agents/scripts/verify-agents.mjs";
+import { encodeRef } from "../plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs";
+import { brief, defaultEntries, judge, planSeat, readLog, resolveUserSession, sandbox, splitEntries, watch } from "../plugins/pstack/skills/pstack-verify-agents/scripts/verify-agents.mjs";
 
 const directories = [];
 afterEach(() => {
@@ -52,11 +53,14 @@ test("the brief names a task and the seats, not the skill or the scripts", () =>
   expect(text).not.toMatch(/arena skill|pane-agent|workrex|\/pstack/i);
 });
 
-const seat = (name, harness, model, extra = {}) => ({
-  kind: "seat", name, harness, model, effort: "low", access: "write",
-  worktree: { path: `/s__worktrees/pstack-${name}`, workrex: `pstack-${name}` }, ids: { window: `w-${name}`, pane: `b-${name}` }, result: true, ...extra,
+const rexRef = (name, overrides = {}) => encodeRef({
+  v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: `w-${name}`, blockId: `b-${name}`, ...overrides,
 });
-const tab = (name, label) => ({ kind: "tab", window: `w-${name}`, label });
+const seat = (name, harness, model, extra = {}) => ({
+  kind: "seat", name, mux: "rex", harness, model, effort: "low", access: "write",
+  worktree: { path: `/s__worktrees/pstack-${name}`, workrex: `pstack-${name}` }, ids: { pane: rexRef(name) }, result: true, ...extra,
+});
+const tab = (name, label, extra = {}) => ({ kind: "tab", window: `w-${name}`, panes: [`b-${name}`], label, ...extra });
 const status = (name, value) => ({ kind: "status", pane: `b-${name}`, status: value });
 const planned = [
   { entry: "codex", harness: "codex", model: "gpt-6.1-sol", effort: "low" },
@@ -141,4 +145,78 @@ test("resolveUserSession accepts a session ID, resolves a block ID, and falls ba
   expect(resolveUserSession("", { env: { REX_SESSION: "session:from-env" }, rex })).toBe("session:from-env");
   expect(resolveUserSession(undefined, { env: {}, rex })).toBe("session:from-whoami");
   expect(calls).toEqual([["block", "inspect", "-s", "block:abc", "block:abc"], ["whoami"]]);
+});
+
+test("judge decodes opaque Rex pane and window refs against native events, handles moved focus, and marks non-Rex or undecodable refs as not checked", () => {
+  const paneRef = encodeRef({ v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: null, blockId: "b-pane-1" });
+  const windowRef = encodeRef({ v: 1, kind: "window", host: null, sessionId: "s-run", windowId: "w-win-1", blockId: "b-win-1" });
+  const seats = [
+    { entry: "codex", harness: "codex", model: "gpt-6.1-sol", effort: "low" },
+    { entry: "claude", harness: "claude", model: "opus", effort: "low" },
+  ];
+  const events = [
+    { kind: "session", session: "s-user", label: "mine" },
+    seat("pane-seat", "codex", "gpt-6.1-sol", { ids: { pane: paneRef, shell: true } }),
+    seat("win-seat", "claude", "opus", { ids: { pane: windowRef } }),
+    { kind: "tab", window: "w-pane-1", panes: ["b-pane-1", "b-pane-other"], label: "🤖 pane-seat" },
+    { kind: "status", pane: "b-pane-1", status: "done" },
+    { kind: "tab", window: "w-pane-1", panes: ["b-pane-1", "b-pane-other"], label: "✅ pane-seat" },
+    { kind: "tab", window: "w-win-1", panes: ["b-win-1", "b-win-focused"], label: "🤖 win-seat" },
+    { kind: "status", pane: "b-win-1", status: "done" },
+    { kind: "tab", window: "w-win-1", panes: ["b-win-focused", "b-win-1"], label: "✅ win-seat" },
+  ];
+  const verdict = judge(events, seats, { userSession: "s-user" });
+  expect(verdict.ok).toBe(true);
+  for (const row of verdict.seats) {
+    expect(row.checks).toMatchObject({ tabShown: true, tabDone: true, tabStayedDone: true, statusDone: true });
+  }
+
+  const nonRex = judge(
+    [{ kind: "session", session: "s-user", label: "mine" }, seat("tmux-seat", "codex", "gpt-6.1-sol", { mux: "tmux", ids: { pane: "tmux:window:@1:%1:1" } })],
+    [seats[0]],
+    { userSession: "s-user" },
+  );
+  expect(nonRex.seats[0]).toMatchObject({ entry: "codex", name: "tmux-seat", status: "not checked", reason: expect.stringContaining("tmux") });
+  expect(nonRex.seats[0].ok).toBeUndefined();
+  expect(nonRex.ok).toBe(false);
+
+  const undecodable = judge(
+    [{ kind: "session", session: "s-user", label: "mine" }, seat("raw-seat", "codex", "gpt-6.1-sol", { ids: { pane: "b-raw-native" } })],
+    [seats[0]],
+    { userSession: "s-user" },
+  );
+  expect(undecodable.seats[0]).toMatchObject({ entry: "codex", name: "raw-seat", status: "not checked", reason: expect.stringMatching(/decode/i) });
+  expect(undecodable.seats[0].ok).toBeUndefined();
+  expect(undecodable.ok).toBe(false);
+});
+
+test("watch records member pane ids on tab events and mux on seat events so judge matches windowless pane refs", () => {
+  const dir = scratch();
+  const log = join(dir, "log.jsonl");
+  const stop = join(dir, "stop");
+  const panes = join(dir, "panes");
+  const seatDir = join(panes, "arena-codex");
+  mkdirSync(seatDir, { recursive: true });
+  const paneRef = encodeRef({ v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: null, blockId: "b-1" });
+  writeFileSync(join(seatDir, "state.json"), JSON.stringify({
+    name: "arena-codex", mux: "rex", harness: "codex", model: "gpt-6.1-sol", effort: "low", access: "write",
+    worktree: { path: "/s__worktrees/pstack-arena-codex", workrex: "pstack-arena-codex" }, ids: { pane: paneRef, shell: true },
+  }));
+  writeFileSync(join(seatDir, "result.md"), "done\n");
+  const rex = (args) => {
+    if (args[0] === "session" && args[1] === "list") return { sessions: [{ session_id: "s-run", label: "run" }] };
+    if (args[0] === "window" && args[1] === "ls") return { windows: [{ window_id: "w-1", label: "✅ arena-codex" }] };
+    if (args[0] === "session" && args[1] === "inspect") return { windows: [{ window_id: "w-1", layers: [{ blocks: [{ block_id: "b-1" }, { block_id: "b-2" }] }] }] };
+    return {};
+  };
+  const workrex = () => {
+    writeFileSync(stop, "");
+    return { agents: [{ pane_id: "b-1", status: "done" }] };
+  };
+  watch({ log, stop, panes, intervalMs: 1, rex, workrex });
+  const events = readLog(log);
+  expect(events.find((e) => e.kind === "tab")).toMatchObject({ window: "w-1", panes: ["b-1", "b-2"], label: "✅ arena-codex" });
+  expect(events.find((e) => e.kind === "seat")).toMatchObject({ name: "arena-codex", mux: "rex", ids: { pane: paneRef, shell: true } });
+  const verdict = judge(events, [{ entry: "codex", harness: "codex", model: "gpt-6.1-sol", effort: "low" }], { userSession: "s-user" });
+  expect(verdict.ok).toBe(true);
 });

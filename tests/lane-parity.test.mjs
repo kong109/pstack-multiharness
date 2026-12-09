@@ -1412,6 +1412,52 @@ describe("normalizer, comparer, and leak detection", () => {
     );
   });
 
+  test("normalizeValue normalizes Windows symlink target separators without altering file contents or masking copies", () => {
+    const winCtx = {
+      repoDir: "C:\\tmp\\lp-run\\0w\\r",
+      worktreeDir: "C:\\tmp\\lp-run\\0w\\w",
+      runRoot: "C:\\tmp\\lp-run",
+      home: "C:\\Users\\tester",
+      prefix: "lp-a1b2c3d4",
+      normalizeBareUuids: false,
+    };
+
+    const winFiles = {
+      "C:\\tmp\\lp-run\\0w\\w\\lp-a1b2c3d4-wt/shared.txt": { symlink: "..\\..\\r\\shared.txt" },
+      "C:\\tmp\\lp-run\\0w\\w\\lp-a1b2c3d4-wt/abs.txt": { symlink: "\\\\?\\C:\\tmp\\lp-run\\0w\\r\\shared.txt" },
+      "C:\\tmp\\lp-run\\0w\\w\\lp-a1b2c3d4-wt/raw.txt": "keep\\backslash\n",
+    };
+
+    const normalized = normalizeValue(winFiles, winCtx);
+    expect(normalized["<WORKTREES>/<PREFIX>-wt/shared.txt"]).toEqual({ symlink: "../../r/shared.txt" });
+    expect(normalized["<WORKTREES>/<PREFIX>-wt/abs.txt"]).toEqual({ symlink: "<REPO>/shared.txt" });
+    expect(normalized["<WORKTREES>/<PREFIX>-wt/raw.txt"]).toBe("keep\\backslash\n");
+
+    const syncCase = {
+      name: "sync-files-all-headless-worktree",
+      command: "sync-files",
+      setup: [],
+      argv: ["sync-files", "--all"],
+      compare: ["files"],
+    };
+    const posixBaseline = {
+      files: {
+        "<WORKTREES>/<PREFIX>-wt/shared.txt": { symlink: "../../r/shared.txt" },
+        "<WORKTREES>/<PREFIX>-wt/abs.txt": { symlink: "<REPO>/shared.txt" },
+        "<WORKTREES>/<PREFIX>-wt/raw.txt": "keep\\backslash\n",
+      },
+    };
+    expect(compareFacts(syncCase, posixBaseline, { files: normalized })).toEqual({ status: "same" });
+
+    const copiedInstead = {
+      files: {
+        ...posixBaseline.files,
+        "<WORKTREES>/<PREFIX>-wt/shared.txt": "shared-value\n",
+      },
+    };
+    expect(compareFacts(syncCase, posixBaseline, copiedInstead).status).toBe("differs");
+  });
+
   test("compareFacts reports same, first differing fact, and expectedDifference", () => {
     const baseCase = {
       name: "list-basic",

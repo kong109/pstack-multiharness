@@ -1439,6 +1439,12 @@ describe("Herdr driver remote exec & remote put via disposable pane", () => {
         const payload = JSON.parse(Buffer.from(envFlags.LANE_HERDR_P, "base64").toString("utf8"));
         lastSentinels = { start: payload.startSentinel, end: payload.endSentinel };
         if (sub[0] === "tab") {
+          if (!hasWorkspace) {
+            return {
+              code: 1,
+              stdout: JSON.stringify({ error: { code: "not_found", message: "workspace not found" } }),
+            };
+          }
           return {
             stdout: JSON.stringify({
               result: { tab: { tab_id: "tab-exec-1" }, root_pane: { pane_id: "pane-exec-1" } },
@@ -1621,6 +1627,183 @@ describe("Herdr driver remote exec & remote put via disposable pane", () => {
     await expect(driver.put("linux-box", "/local/big.bin", "/remote/big.bin")).rejects.toThrow(LaneError);
     expect(scripts.length).toBe(3);
     expect(scripts[2]).toContain("unlinkSync");
+  });
+
+  test("remote exec caches workspace per host, waits past startup children on warm calls, reuses wait-output text, and falls back on stale workspace, truncated, or corrupt payloads", async () => {
+    let activeWorkspace = "ws-1";
+    let waitOutputMode = "inline";
+    let processInfoPolls = 0;
+    let simulateStartupChild = false;
+    let lastSentinels = { start: "", end: "" };
+    const subCommands = [];
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      subCommands.push(`${sub[0]} ${sub[1]}`);
+      if (sub[0] === "api" && sub[1] === "snapshot") {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              type: "session_snapshot",
+              snapshot: {
+                workspaces: [{ workspace_id: activeWorkspace, label: "main" }],
+                tabs: [],
+                panes: [],
+              },
+            },
+          }),
+        };
+      }
+      if (sub[0] === "tab" && sub[1] === "create") {
+        const wsIdx = sub.indexOf("--workspace");
+        const wsArg = wsIdx >= 0 ? sub[wsIdx + 1] : null;
+        if (wsArg !== activeWorkspace) {
+          return {
+            code: 1,
+            stdout: JSON.stringify({ error: { code: "not_found", message: "workspace not found" } }),
+          };
+        }
+        const envFlags = extractEnvFlags(sub);
+        const payload = JSON.parse(Buffer.from(envFlags.LANE_HERDR_P, "base64").toString("utf8"));
+        lastSentinels = { start: payload.startSentinel, end: payload.endSentinel };
+        return {
+          stdout: JSON.stringify({
+            result: { tab: { tab_id: "tab-exec-1" }, root_pane: { pane_id: "pane-exec-1" } },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        processInfoPolls += 1;
+        if (simulateStartupChild && processInfoPolls === 1) {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                process_info: {
+                  pane_id: sub[3],
+                  shell_pid: 9,
+                  foreground_process_group_id: 42,
+                  foreground_processes: [{ pid: 42, name: "mise" }],
+                },
+              },
+            }),
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: {
+              process_info: {
+                pane_id: sub[3],
+                shell_pid: 9,
+                foreground_process_group_id: 9,
+                foreground_processes: [{ pid: 9, name: "zsh" }],
+              },
+            },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "wait-output") {
+        if (waitOutputMode === "corrupt") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "output_matched",
+                read: { text: `${lastSentinels.start}!!!not-valid-json!!!${lastSentinels.end}`, truncated: false },
+              },
+            }),
+          };
+        }
+        const framed = frameExecOutput(lastSentinels.start, lastSentinels.end, {
+          code: 0,
+          stdout: "ok",
+          stderr: "",
+        });
+        if (waitOutputMode === "inline") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "output_matched",
+                read: { text: framed, truncated: false },
+              },
+            }),
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: {
+              type: "output_matched",
+              read: { text: framed, truncated: true },
+            },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        return {
+          stdout: frameExecOutput(lastSentinels.start, lastSentinels.end, {
+            code: 0,
+            stdout: "from-read",
+            stderr: "",
+          }),
+        };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {}, timings: { readyPollMs: 1 } });
+
+    const r1 = await driver.exec("linux-box", ["echo", "1"]);
+    expect(r1).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(subCommands).toEqual([
+      "api snapshot",
+      "tab create",
+      "pane process-info",
+      "pane run",
+      "pane wait-output",
+      "tab close",
+    ]);
+
+    subCommands.length = 0;
+    processInfoPolls = 0;
+    simulateStartupChild = true;
+    const r2 = await driver.exec("linux-box", ["echo", "2"]);
+    expect(r2).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(subCommands).toEqual([
+      "tab create",
+      "pane process-info",
+      "pane process-info",
+      "pane run",
+      "pane wait-output",
+      "tab close",
+    ]);
+
+    subCommands.length = 0;
+    simulateStartupChild = false;
+    activeWorkspace = "ws-2";
+    waitOutputMode = "truncated";
+    const r3 = await driver.exec("linux-box", ["echo", "3"]);
+    expect(r3).toEqual({ code: 0, stdout: "from-read", stderr: "" });
+    expect(subCommands).toEqual([
+      "tab create",
+      "api snapshot",
+      "tab create",
+      "pane process-info",
+      "pane run",
+      "pane wait-output",
+      "pane read",
+      "tab close",
+    ]);
+
+    subCommands.length = 0;
+    waitOutputMode = "corrupt";
+    const r4 = await driver.exec("linux-box", ["echo", "4"]);
+    expect(r4).toEqual({ code: 0, stdout: "from-read", stderr: "" });
+    expect(subCommands).toEqual([
+      "tab create",
+      "pane process-info",
+      "pane run",
+      "pane wait-output",
+      "pane read",
+      "tab close",
+    ]);
   });
 });
 

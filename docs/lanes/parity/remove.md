@@ -41,13 +41,13 @@ Note: `findTarget` throws `LaneError("notFound")` (exit 5) or `LaneError("ambigu
   - Detached HEAD or broken metadata (no branch): `✓ Scheduled removal of worktree '<handle>'`
 - **Remote removal** (`src/remote/lifecycle.rs:763-767, 844-857, 1032`):
   - With `--keep-branch` (when branch was brought home): `✓ Kept branch '<branch>' locally`
-  - If local homecoming copy still exists with `.git`: `The local copy at <path> stays a local worktree (\`lane remove <handle>\` removes it)`
+  - If local homecoming copy still exists with `.git`: ``The local copy at <path> stays a local worktree (`lane remove <handle>` removes it)``
   - Normal completion: `✓ Removed remote workspace '<handle>' from '<host>'`
   - Unreachable/unconfigured with `--force` (stderr warning from `removeLane`, no stdout line):
-    `lane: forgot remote workspace '<handle>' without contacting '<host>' (<reason>); its worktree and agent may remain there (\`lane remote gc <host>\` removes them)`
+    ``lane: forgot remote workspace '<handle>' without contacting '<host>' (<reason>); its worktree and agent may remain there (`lane remote gc <host>` removes them)``
   - Remote failure in multi-target batch (stderr): `✗ <error>` followed at end by `Error: <N> remote workspace(s) could not be removed`.
 - **Uncommitted changes refusal** (specified local targets, `src/command/remove.rs:246-254`):
-  - Stderr lists `The following worktrees have uncommitted changes:` and `  - <handle>` per target, then `Error: Cannot remove worktrees with uncommitted changes. Use --force to override.`
+  - Stderr lists `The following worktrees have uncommitted changes:` and indented `- <handle>` lines per target, then `Error: Cannot remove worktrees with uncommitted changes. Use --force to override.`
   - Remote target: `Error: Remote workspace '<handle>' on '<host>' has uncommitted changes:\n  - <path>\nCannot remove it; use --force to override.`
 - **Unmerged commits prompt** (`src/command/remove.rs:257-274`, `src/remote/lifecycle.rs:912-921`):
   - Local stdout:
@@ -70,8 +70,8 @@ Note: `findTarget` throws `LaneError("notFound")` (exit 5) or `LaneError("ambigu
 - **Bulk removal (`--all` / `--gone`)** (`src/command/remove.rs:320-399, 434-472, 578-603`):
   - Empty scan: `No worktrees to remove.` (`--all`) or `No worktrees with gone upstreams found.` (`--gone`).
   - Only skipped worktrees: `No removable worktrees found.` (`--all`) or `No worktrees to remove.` (`--gone`), skipped sections (`Skipped <N> worktree(s) with uncommitted changes:` / `with unmerged commits:`), and `\nUse --force to remove these anyway.`.
-  - Confirmation listing: `The following worktrees will be removed:` (`--all`) or `The following worktrees have gone upstreams and will be removed:` (`--gone`), `  - <branch>` lines, any `Skipping <N> worktree(s) ...` sections, and when `!force`: `\nAre you sure you want to remove [ALL ]<N> worktree(s)? [y/N] `.
-  - Result summary: `\n✓ Successfully removed <N> worktree(s)`, `\n✓ Scheduled removal of <N> worktree(s)`, and on stderr `\nFailed to remove <N> worktree(s):` with `  - <branch>: <error>`.
+  - Confirmation listing: `The following worktrees will be removed:` (`--all`) or `The following worktrees have gone upstreams and will be removed:` (`--gone`), indented `- <branch>` lines, any `Skipping <N> worktree(s) ...` sections, and when `!force`: `\nAre you sure you want to remove [ALL ]<N> worktree(s)? [y/N]` followed by a trailing space.
+  - Result summary: `\n✓ Successfully removed <N> worktree(s)`, `\n✓ Scheduled removal of <N> worktree(s)`, and on stderr `\nFailed to remove <N> worktree(s):` with indented `- <branch>: <error>` lines.
 
 ## Effects
 

@@ -33,7 +33,7 @@ Note: `findLane` throws `LaneError("notFound")` (exit 5) or `LaneError("ambiguou
   where `<kind>` is `session` when `lane.mode === "session"` and `window` otherwise, and `<full_target_name>` is `sessionName(config.layout.windowPrefix, lane.target ?? lane.handle)`.
 - **Closing the caller's own window/session** (`src/command/close.rs:195-208`): writes nothing to standard output.
 - **Errors**: thrown as `LaneError("error", <message>)` and formatted to standard error by `cli.mjs` as `Error: <message>`:
-  - Remote lane: `Remote workspace '<handle>' runs in <mux>; select another <mux> session to leave its agent running, or run \`lane remove <handle>\` to end it` (where `<mux>` is `Rex` for `rex`, otherwise `lane.mux`).
+  - Remote lane: ``Remote workspace '<handle>' runs in <mux>; select another <mux> session to leave its agent running, or run `lane remove <handle>` to end it`` (where `<mux>` is `Rex` for `rex`, otherwise `lane.mux`).
   - Headless lane: `Worktree '<handle>' has no lane-managed multiplexer target`.
   - No active window/session: `No active <kind> found for '<full_target_name>'. The worktree exists but has no open <kind>.`
   - Not found (explicit name): `Worktree '<name>' not found. Use 'lane list' to see available worktrees.`

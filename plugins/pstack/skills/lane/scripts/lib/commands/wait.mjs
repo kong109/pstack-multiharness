@@ -43,9 +43,11 @@ import {
  *   lastNonNullSeq: number,
  *   sessionGen: number,
  *   watchGen: number,
+ *   watchStartSeq: number,
  *   watchSeenNonNull: boolean,
  *   reachedLabel: string | null,
  *   pollInFlightSeq: number | null,
+ *   confirmInFlightSeq: number | null,
  *   fenceInFlight: boolean,
  *   lookupInFlightSeq: number | null,
  *   inspectInFlightSeq: number | null,
@@ -77,6 +79,8 @@ import {
  *   | { type: "deadline", monoNowMs: number, wallNowMs: number }
  *   | { type: "status_result", laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null, wallNowMs: number }
  *   | { type: "status_batch", items: Array<{ laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null }>, wallNowMs: number }
+ *   | { type: "status_batch_fallback", items: Array<{ laneIndex: number, seq: number, sessionGen: number }>, wallNowMs: number }
+ *   | { type: "confirm_result", laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null, wallNowMs: number }
  *   | { type: "watch", laneIndex: number, watchGen?: number, seq?: number, seen: AgentObservation | null, wallNowMs: number }
  *   | { type: "watch_ended", laneIndex: number, watchGen: number }
  *   | { type: "inspect_result", laneIndex: number, seq: number, reason: "gone" | "missing_record", ok: boolean, result?: "missing" | "exists", wallNowMs: number }
@@ -86,6 +90,8 @@ import {
  *
  * @typedef {
  *   | { type: "start_poll_round", monoNowMs: number, lanes: Array<{ laneIndex: number, seq: number }> }
+ *   | { type: "poll_lanes_fallback", lanes: Array<{ laneIndex: number, seq: number }> }
+ *   | { type: "confirm_status", laneIndex: number, seq: number }
  *   | { type: "read_fence", laneIndex: number, watchGen: number }
  *   | { type: "start_watch", laneIndex: number, watchGen: number, syncSeq?: number }
  *   | { type: "stop_watch", laneIndex: number }
@@ -111,6 +117,8 @@ const VALID_STATUSES = new Set(["working", "waiting", "done"]);
 /** @type {ReadonlySet<string>} */
 const WORK_COMMAND_TYPES = new Set([
   "start_poll_round",
+  "poll_lanes_fallback",
+  "confirm_status",
   "inspect_path",
   "lookup_lane",
   "read_fence",
@@ -170,13 +178,23 @@ function isValidBatchResult(value) {
 /**
  * @param {Map<string, AgentObservation | null> | Record<string, AgentObservation | null>} batch
  * @param {string} session
+ * @returns {boolean}
+ */
+function hasBatchKey(batch, session) {
+  if (batch instanceof Map) return batch.has(session);
+  return Object.hasOwn(batch, session);
+}
+
+/**
+ * @param {Map<string, AgentObservation | null> | Record<string, AgentObservation | null>} batch
+ * @param {string} session
  * @returns {AgentObservation | null}
  */
 function readBatchObservation(batch, session) {
   if (batch instanceof Map) {
-    return batch.has(session) ? (batch.get(session) ?? null) : null;
+    return batch.get(session) ?? null;
   }
-  return Object.hasOwn(batch, session) ? (batch[session] ?? null) : null;
+  return batch[session] ?? null;
 }
 
 /**
@@ -199,8 +217,18 @@ function hasFreshInspect(lane) {
  * @param {LaneState} lane
  * @returns {boolean}
  */
-function hasPendingFenceEval(lane) {
-  return lane.fenceInFlight && lane.pendingObs.length > 0;
+function hasFreshConfirm(lane) {
+  return lane.confirmInFlightSeq !== null && lane.confirmInFlightSeq >= lane.lastNonNullSeq;
+}
+
+/**
+ * @param {LaneState} lane
+ * @param {TargetStatus} targetStatus
+ * @returns {boolean}
+ */
+function hasPendingFenceEval(lane, targetStatus) {
+  if (lane.fenceLoaded || lane.pendingObs.length === 0) return false;
+  return lane.pendingObs.some((obs) => laneStatus(obs.seen, null, new Date(obs.wallNowMs)) === targetStatus);
 }
 
 /**
@@ -210,6 +238,7 @@ function hasPendingFenceEval(lane) {
 function hasFreshInFlight(lane) {
   return (
     hasFreshInspect(lane) ||
+    hasFreshConfirm(lane) ||
     (lane.lookupInFlightSeq !== null && lane.lookupInFlightSeq >= lane.lastNonNullSeq && !lane.seenAgent) ||
     (lane.pollInFlightSeq !== null && lane.pollInFlightSeq >= lane.lastSeq) ||
     lane.fenceInFlight
@@ -266,9 +295,11 @@ export function createInitialState(config) {
         lastNonNullSeq: 0,
         sessionGen: 0,
         watchGen: 0,
+        watchStartSeq: 0,
         watchSeenNonNull: false,
         reachedLabel: null,
         pollInFlightSeq: null,
+        confirmInFlightSeq: null,
         fenceInFlight: false,
         lookupInFlightSeq: null,
         inspectInFlightSeq: null,
@@ -311,14 +342,16 @@ export function decide(state) {
         mustWait = lanes.some(
           (l) =>
             l.phase !== "reached" &&
-            (hasPendingFenceEval(l) || (l !== candidate && l.phase !== "exited" && hasFreshInFlight(l))),
+            (hasPendingFenceEval(l, state.targetStatus) ||
+              (l === candidate && l.phase === "stalled" && hasFreshConfirm(l)) ||
+              (l !== candidate && l.phase !== "exited" && hasFreshInFlight(l))),
         );
       } else if (firstExited !== null) {
-        if (hasPendingFenceEval(firstExited)) {
+        if (hasPendingFenceEval(firstExited, state.targetStatus)) {
           mustWait = true;
         } else {
           for (let i = 0; i < exitedIdx; i++) {
-            if (lanes[i].phase !== "reached" && (hasFreshInspect(lanes[i]) || hasPendingFenceEval(lanes[i]))) {
+            if (lanes[i].phase !== "reached" && (hasFreshInspect(lanes[i]) || hasFreshConfirm(lanes[i]))) {
               mustWait = true;
               break;
             }
@@ -327,9 +360,9 @@ export function decide(state) {
       } else {
         const stalledLane = /** @type {LaneState} */ (firstStalled);
         mustWait =
-          hasPendingFenceEval(stalledLane) ||
+          hasFreshConfirm(stalledLane) ||
           lanes.some(
-            (l) => l !== stalledLane && l.phase !== "reached" && (hasFreshInspect(l) || hasPendingFenceEval(l)),
+            (l) => l !== stalledLane && l.phase !== "reached" && (hasFreshInspect(l) || hasFreshConfirm(l)),
           );
       }
     }
@@ -438,7 +471,7 @@ function evaluateLoadedSeen(state, clonedIndices, laneIndex, seen, wallNowMs, co
  * @param {Set<number>} clonedIndices
  * @param {number} laneIndex
  * @param {{
- *   source: "poll" | "watch",
+ *   source: "poll" | "watch" | "confirm",
  *   seq: number,
  *   ok: boolean,
  *   seen: AgentObservation | null,
@@ -451,6 +484,9 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
 
   if (obs.source === "poll" && lane.pollInFlightSeq === obs.seq) {
     lane.pollInFlightSeq = null;
+  }
+  if (obs.source === "confirm" && lane.confirmInFlightSeq === obs.seq) {
+    lane.confirmInFlightSeq = null;
   }
 
   if (lane.phase === "reached" || lane.phase === "unattached") {
@@ -471,9 +507,11 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
   }
 
   if (obs.seen === null) {
+    const hadWatchNonNull = lane.watchSeenNonNull;
     if (obs.source === "watch" && lane.watchActive) {
       lane.watchActive = false;
       lane.watchSeenNonNull = false;
+      lane.watchGen += 1;
       commands.push({ type: "stop_watch", laneIndex });
     }
     lane.lastSeq = Math.max(lane.lastSeq, obs.seq);
@@ -483,6 +521,14 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
         return;
       }
       if (lane.phase === "inspect_gone" && lane.inspectInFlightSeq !== null) {
+        return;
+      }
+      if (obs.source === "watch" && !hadWatchNonNull && lane.lastNonNullSeq > lane.watchStartSeq) {
+        if (lane.confirmInFlightSeq === null) {
+          const confirmSeq = state.nextSeq++;
+          lane.confirmInFlightSeq = confirmSeq;
+          commands.push({ type: "confirm_status", laneIndex, seq: confirmSeq });
+        }
         return;
       }
       lane.phase = "inspect_gone";
@@ -503,7 +549,6 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
     return;
   }
 
-  const wasSeenAgent = lane.seenAgent;
   lane.lastSeq = Math.max(lane.lastSeq, obs.seq);
   lane.lastNonNullSeq = Math.max(lane.lastNonNullSeq, obs.seq);
   lane.seenAgent = true;
@@ -527,28 +572,18 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
     evaluateLoadedSeen(state, clonedIndices, laneIndex, obs.seen, obs.wallNowMs, commands);
   }
 
-  if (lane.phase !== "reached") {
-    if (recovered && lane.phase === "watching" && !lane.watchActive) {
-      lane.watchGen += 1;
-      lane.watchActive = true;
-      lane.watchSeenNonNull = false;
-      commands.push({
-        type: "start_watch",
-        laneIndex,
-        watchGen: lane.watchGen,
-        syncSeq: state.nextSeq++,
-      });
-    } else if (obs.source === "poll" && !wasSeenAgent && lane.watchActive && !lane.watchSeenNonNull) {
-      lane.watchGen += 1;
-      lane.watchSeenNonNull = false;
-      commands.push({ type: "stop_watch", laneIndex });
-      commands.push({
-        type: "start_watch",
-        laneIndex,
-        watchGen: lane.watchGen,
-        syncSeq: state.nextSeq++,
-      });
-    }
+  if (lane.phase !== "reached" && recovered && lane.phase === "watching" && !lane.watchActive) {
+    const syncSeq = state.nextSeq++;
+    lane.watchGen += 1;
+    lane.watchActive = true;
+    lane.watchSeenNonNull = false;
+    lane.watchStartSeq = syncSeq;
+    commands.push({
+      type: "start_watch",
+      laneIndex,
+      watchGen: lane.watchGen,
+      syncSeq,
+    });
   }
 }
 
@@ -636,14 +671,16 @@ export function step(state, event) {
         lane.fenceInFlight = true;
         commands.push({ type: "read_fence", laneIndex: i, watchGen: lane.sessionGen });
       }
-      if (!lane.watchActive && lane.phase !== "inspect_gone" && lane.phase !== "exited") {
+      if (!lane.watchActive && lane.phase !== "inspect_gone" && lane.phase !== "exited" && lane.confirmInFlightSeq === null) {
+        const syncSeq = nextState.nextSeq++;
         lane.watchActive = true;
         lane.watchSeenNonNull = false;
+        lane.watchStartSeq = syncSeq;
         commands.push({
           type: "start_watch",
           laneIndex: i,
           watchGen: lane.watchGen,
-          syncSeq: nextState.nextSeq++,
+          syncSeq,
         });
       }
       if (lane.phase === "inspect_gone" && lane.inspectInFlightSeq === null && lane.pollInFlightSeq !== null) {
@@ -651,7 +688,7 @@ export function step(state, event) {
         lane.inspectInFlightSeq = inspectSeq;
         commands.push({ type: "inspect_path", laneIndex: i, seq: inspectSeq, reason: "gone" });
       }
-      if (lane.phase !== "exited" && lane.pollInFlightSeq === null) {
+      if (lane.phase !== "exited" && lane.pollInFlightSeq === null && lane.confirmInFlightSeq === null) {
         const pollSeq = nextState.nextSeq++;
         lane.pollInFlightSeq = pollSeq;
         pollLanes.push({ laneIndex: i, seq: pollSeq });
@@ -717,6 +754,72 @@ export function step(state, event) {
         commands,
       );
     }
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "status_batch_fallback") {
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+    /** @type {Array<{ laneIndex: number, seq: number }>} */
+    const fallbackLanes = [];
+
+    for (const item of event.items) {
+      const existing = nextState.lanes[item.laneIndex];
+      if (!existing) continue;
+      const lane = mutableLane(nextState, cloned, item.laneIndex);
+      if (lane.pollInFlightSeq === item.seq) {
+        lane.pollInFlightSeq = null;
+      }
+      if (
+        lane.phase === "reached" ||
+        lane.phase === "exited" ||
+        lane.phase === "unattached" ||
+        lane.session === null ||
+        lane.sessionGen !== item.sessionGen
+      ) {
+        continue;
+      }
+      if (lane.pollInFlightSeq === null && lane.confirmInFlightSeq === null) {
+        const freshSeq = nextState.nextSeq++;
+        lane.pollInFlightSeq = freshSeq;
+        fallbackLanes.push({ laneIndex: item.laneIndex, seq: freshSeq });
+      }
+    }
+
+    if (fallbackLanes.length > 0) {
+      commands.push({ type: "poll_lanes_fallback", lanes: fallbackLanes });
+    }
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "confirm_result") {
+    const existing = state.lanes[event.laneIndex];
+    if (!existing) return { state, commands: [] };
+
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+
+    applyObservation(
+      nextState,
+      cloned,
+      event.laneIndex,
+      {
+        source: "confirm",
+        seq: event.seq,
+        ok: event.ok,
+        seen: event.ok ? (event.seen ?? null) : null,
+        wallNowMs: event.wallNowMs,
+      },
+      commands,
+    );
 
     return finalizeStep(nextState, commands);
   }
@@ -839,7 +942,11 @@ export function step(state, event) {
     if (lane.pendingObs.length > 0) {
       const queued = lane.pendingObs;
       lane.pendingObs = [];
+      const replayCanStall = lane.phase === "watching";
       for (const pending of queued) {
+        if (replayCanStall && lane.phase === "stalled") {
+          lane.phase = "watching";
+        }
         evaluateLoadedSeen(
           nextState,
           cloned,
@@ -919,10 +1026,13 @@ export function step(state, event) {
       lane.fence = null;
       lane.pendingObs = [];
       lane.pollInFlightSeq = null;
+      lane.confirmInFlightSeq = null;
       lane.inspectInFlightSeq = null;
       lane.phase = "watching";
       lane.fenceInFlight = true;
       lane.watchActive = true;
+      const syncSeq = nextState.nextSeq++;
+      lane.watchStartSeq = syncSeq;
 
       if (runtimeChanged) {
         commands.push({
@@ -937,7 +1047,7 @@ export function step(state, event) {
         type: "start_watch",
         laneIndex: event.laneIndex,
         watchGen: lane.watchGen,
-        syncSeq: nextState.nextSeq++,
+        syncSeq,
       });
       commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.sessionGen });
       return finalizeStep(nextState, commands);
@@ -970,6 +1080,7 @@ export function step(state, event) {
         lane.fenceInFlight = false;
         lane.pendingObs = [];
         lane.pollInFlightSeq = null;
+        lane.confirmInFlightSeq = null;
         lane.inspectInFlightSeq = null;
         lane.phase = "unattached";
         if (runtimeChanged) {
@@ -1011,10 +1122,13 @@ export function step(state, event) {
         lane.fence = null;
         lane.pendingObs = [];
         lane.pollInFlightSeq = null;
+        lane.confirmInFlightSeq = null;
         lane.inspectInFlightSeq = null;
         lane.phase = "watching";
         lane.fenceInFlight = true;
         lane.watchActive = true;
+        const syncSeq = nextState.nextSeq++;
+        lane.watchStartSeq = syncSeq;
 
         if (runtimeChanged) {
           commands.push({
@@ -1029,7 +1143,7 @@ export function step(state, event) {
           type: "start_watch",
           laneIndex: event.laneIndex,
           watchGen: lane.watchGen,
-          syncSeq: nextState.nextSeq++,
+          syncSeq,
         });
         commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.sessionGen });
       }
@@ -1487,8 +1601,163 @@ export async function runWait(context, args, opts = {}) {
       return;
     }
 
+    if (cmd.type === "confirm_status") {
+      const rt = runtimes[cmd.laneIndex];
+      const lane = state.lanes[cmd.laneIndex];
+      const { laneIndex, seq } = cmd;
+      if (lane.session === null) {
+        enqueue({
+          type: "confirm_result",
+          laneIndex,
+          seq,
+          ok: false,
+          wallNowMs: clock.wallNowMs(),
+        });
+        return;
+      }
+      if (typeof rt.driver.status === "function") {
+        /** @type {Promise<AgentObservation | null>} */
+        let statusPromise;
+        try {
+          statusPromise = Promise.resolve(rt.driver.status(lane.session));
+        } catch (err) {
+          statusPromise = Promise.reject(err);
+        }
+        statusPromise.then(
+          (seen) => {
+            enqueue({
+              type: "confirm_result",
+              laneIndex,
+              seq,
+              ok: true,
+              seen,
+              wallNowMs: clock.wallNowMs(),
+            });
+          },
+          () => {
+            enqueue({
+              type: "confirm_result",
+              laneIndex,
+              seq,
+              ok: false,
+              wallNowMs: clock.wallNowMs(),
+            });
+          },
+        );
+        return;
+      }
+      if (typeof rt.driver.statusMany === "function") {
+        const session = lane.session;
+        /** @type {Promise<Map<string, AgentObservation | null> | Record<string, AgentObservation | null>>} */
+        let batchPromise;
+        try {
+          batchPromise = Promise.resolve(rt.driver.statusMany([session]));
+        } catch (err) {
+          batchPromise = Promise.reject(err);
+        }
+        batchPromise.then(
+          (batchRes) => {
+            if (!isValidBatchResult(batchRes) || !hasBatchKey(batchRes, session)) {
+              enqueue({
+                type: "confirm_result",
+                laneIndex,
+                seq,
+                ok: false,
+                wallNowMs: clock.wallNowMs(),
+              });
+              return;
+            }
+            try {
+              const seen = readBatchObservation(batchRes, session);
+              enqueue({
+                type: "confirm_result",
+                laneIndex,
+                seq,
+                ok: true,
+                seen,
+                wallNowMs: clock.wallNowMs(),
+              });
+            } catch {
+              enqueue({
+                type: "confirm_result",
+                laneIndex,
+                seq,
+                ok: false,
+                wallNowMs: clock.wallNowMs(),
+              });
+            }
+          },
+          () => {
+            enqueue({
+              type: "confirm_result",
+              laneIndex,
+              seq,
+              ok: false,
+              wallNowMs: clock.wallNowMs(),
+            });
+          },
+        );
+        return;
+      }
+      enqueue({
+        type: "confirm_result",
+        laneIndex,
+        seq,
+        ok: false,
+        wallNowMs: clock.wallNowMs(),
+      });
+      return;
+    }
+
+    if (cmd.type === "poll_lanes_fallback") {
+      for (const item of cmd.lanes) {
+        if (done) return;
+        const lane = state.lanes[item.laneIndex];
+        const driver = runtimes[item.laneIndex].driver;
+        if (lane.session === null || typeof driver.status !== "function") {
+          enqueue({
+            type: "status_result",
+            laneIndex: item.laneIndex,
+            seq: item.seq,
+            ok: false,
+            wallNowMs: clock.wallNowMs(),
+          });
+          continue;
+        }
+        /** @type {Promise<AgentObservation | null>} */
+        let statusPromise;
+        try {
+          statusPromise = Promise.resolve(driver.status(lane.session));
+        } catch (err) {
+          statusPromise = Promise.reject(err);
+        }
+        statusPromise.then(
+          (seen) => {
+            enqueue({
+              type: "status_result",
+              laneIndex: item.laneIndex,
+              seq: item.seq,
+              ok: true,
+              seen,
+              wallNowMs: clock.wallNowMs(),
+            });
+          },
+          () => {
+            enqueue({
+              type: "status_result",
+              laneIndex: item.laneIndex,
+              seq: item.seq,
+              ok: false,
+              wallNowMs: clock.wallNowMs(),
+            });
+          },
+        );
+      }
+      return;
+    }
+
     if (cmd.type === "start_poll_round") {
-      /** @type {Map<LaneDriver, Map<string, Array<{ laneIndex: number, seq: number, session: string }>>>} */
+      /** @type {Map<LaneDriver, Map<string, Array<{ laneIndex: number, seq: number, session: string, sessionGen: number }>>>} */
       const byDriverHost = new Map();
       for (const item of cmd.lanes) {
         const lane = state.lanes[item.laneIndex];
@@ -1504,12 +1773,17 @@ export async function runWait(context, args, opts = {}) {
           group = [];
           byHost.set(lane.host, group);
         }
-        group.push({ laneIndex: item.laneIndex, seq: item.seq, session: lane.session });
+        group.push({
+          laneIndex: item.laneIndex,
+          seq: item.seq,
+          session: lane.session,
+          sessionGen: lane.sessionGen,
+        });
       }
 
       /**
        * @param {LaneDriver} driver
-       * @param {Array<{ laneIndex: number, seq: number, session: string }>} group
+       * @param {Array<{ laneIndex: number, seq: number, session: string, sessionGen: number }>} group
        */
       const pollPerLane = (driver, group) => {
         if (done) return;
@@ -1553,6 +1827,22 @@ export async function runWait(context, args, opts = {}) {
         }
       };
 
+      /**
+       * @param {Array<{ laneIndex: number, seq: number, session: string, sessionGen: number }>} items
+       */
+      const enqueueBatchFallback = (items) => {
+        if (done || items.length === 0) return;
+        enqueue({
+          type: "status_batch_fallback",
+          items: items.map((g) => ({
+            laneIndex: g.laneIndex,
+            seq: g.seq,
+            sessionGen: g.sessionGen,
+          })),
+          wallNowMs: clock.wallNowMs(),
+        });
+      };
+
       lastPollInvokeMono = clock.nowMs();
       for (const [driver, byHost] of byDriverHost.entries()) {
         for (const group of byHost.values()) {
@@ -1568,27 +1858,42 @@ export async function runWait(context, args, opts = {}) {
             batchPromise.then(
               (batchRes) => {
                 if (!isValidBatchResult(batchRes)) {
-                  pollPerLane(driver, group);
+                  enqueueBatchFallback(group);
                   return;
                 }
-                try {
-                  const items = group.map((g) => ({
-                    laneIndex: g.laneIndex,
-                    seq: g.seq,
-                    ok: true,
-                    seen: readBatchObservation(batchRes, g.session),
-                  }));
+                /** @type {Array<{ laneIndex: number, seq: number, ok: boolean, seen: AgentObservation | null }>} */
+                const presentItems = [];
+                /** @type {Array<{ laneIndex: number, seq: number, session: string, sessionGen: number }>} */
+                const missingItems = [];
+                for (const g of group) {
+                  try {
+                    if (!hasBatchKey(batchRes, g.session)) {
+                      missingItems.push(g);
+                      continue;
+                    }
+                    presentItems.push({
+                      laneIndex: g.laneIndex,
+                      seq: g.seq,
+                      ok: true,
+                      seen: readBatchObservation(batchRes, g.session),
+                    });
+                  } catch {
+                    missingItems.push(g);
+                  }
+                }
+                if (presentItems.length > 0) {
                   enqueue({
                     type: "status_batch",
-                    items,
+                    items: presentItems,
                     wallNowMs: clock.wallNowMs(),
                   });
-                } catch {
-                  pollPerLane(driver, group);
+                }
+                if (missingItems.length > 0) {
+                  enqueueBatchFallback(missingItems);
                 }
               },
               () => {
-                pollPerLane(driver, group);
+                enqueueBatchFallback(group);
               },
             );
           } else {

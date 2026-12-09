@@ -164,6 +164,9 @@ function runAllCausalOrders(scenario) {
       lastInspectCmd(laneIndex, fromNode) {
         return findCmd((c) => c.type === "inspect_path" && c.laneIndex === laneIndex, fromNode);
       },
+      lastConfirmCmd(laneIndex, fromNode) {
+        return findCmd((c) => c.type === "confirm_status" && c.laneIndex === laneIndex, fromNode);
+      },
       lastFenceCmd(laneIndex, fromNode) {
         return findCmd((c) => c.type === "read_fence" && c.laneIndex === laneIndex, fromNode);
       },
@@ -214,11 +217,12 @@ function runAllCausalOrders(scenario) {
                 l.phase !== "reached" &&
                 l.phase !== "exited" &&
                 ((l.inspectInFlightSeq !== null && l.inspectInFlightSeq >= l.lastNonNullSeq) ||
+                  (l.confirmInFlightSeq !== null && l.confirmInFlightSeq >= l.lastNonNullSeq) ||
                   (l.lookupInFlightSeq !== null && l.lookupInFlightSeq >= l.lastNonNullSeq && !l.seenAgent)),
             );
             expect(
               pendingInspectOrLookup,
-              `order ${orderIds.join(" -> ")}: exited with code 3 under --any while sibling inspect/lookup was pending`,
+              `order ${orderIds.join(" -> ")}: exited with code 3 under --any while sibling inspect/confirm/lookup was pending`,
             ).toBe(false);
           }
         }
@@ -436,10 +440,19 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
         },
         {
-          id: "inspectB",
+          id: "confirmNullB",
           after: ["watchNullB"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchNullB");
+            const cmd = ctx.lastConfirmCmd(0, "watchNullB");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 0, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 1000 };
+          },
+        },
+        {
+          id: "inspectB",
+          after: ["confirmNullB"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(0, "confirmNullB") ?? ctx.lastInspectCmd(0, "watchNullB");
             if (!cmd) return null;
             return {
               type: "inspect_result",
@@ -458,10 +471,19 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           build: (ctx) => ({ type: "watch", laneIndex: 1, watchGen: ctx.state.lanes[1].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
         },
         {
-          id: "inspectA",
+          id: "confirmNullA",
           after: ["watchNullA"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(1, "watchNullA");
+            const cmd = ctx.lastConfirmCmd(1, "watchNullA");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 1, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 1000 };
+          },
+        },
+        {
+          id: "inspectA",
+          after: ["confirmNullA"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(1, "confirmNullA") ?? ctx.lastInspectCmd(1, "watchNullA");
             if (!cmd) return null;
             return {
               type: "inspect_result",
@@ -514,10 +536,19 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 100 }),
         },
         {
-          id: "inspectFail",
+          id: "confirmNull",
           after: ["watchNull"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchNull");
+            const cmd = ctx.lastConfirmCmd(0, "watchNull");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 0, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 110 };
+          },
+        },
+        {
+          id: "inspectFail",
+          after: ["confirmNull"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(0, "confirmNull") ?? ctx.lastInspectCmd(0, "watchNull");
             return {
               type: "inspect_result",
               laneIndex: 0,
@@ -700,10 +731,28 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           build: (ctx) => ({ type: "watch", laneIndex: 1, watchGen: ctx.state.lanes[1].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
         },
         {
-          id: "inspectA",
+          id: "confirmNullA",
           after: ["watchNullA", "watchNullB"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchNullA");
+            const cmd = ctx.lastConfirmCmd(0, "watchNullA");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 0, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 1005 };
+          },
+        },
+        {
+          id: "confirmNullB",
+          after: ["watchNullA", "watchNullB"],
+          build: (ctx) => {
+            const cmd = ctx.lastConfirmCmd(1, "watchNullB");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 1, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 1005 };
+          },
+        },
+        {
+          id: "inspectA",
+          after: ["confirmNullA", "confirmNullB"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(0, "confirmNullA") ?? ctx.lastInspectCmd(0, "watchNullA");
             if (!cmd) return null;
             return {
               type: "inspect_result",
@@ -718,9 +767,9 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         },
         {
           id: "inspectB",
-          after: ["watchNullA", "watchNullB"],
+          after: ["confirmNullA", "confirmNullB"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(1, "watchNullB");
+            const cmd = ctx.lastInspectCmd(1, "confirmNullB") ?? ctx.lastInspectCmd(1, "watchNullB");
             if (!cmd) return null;
             return {
               type: "inspect_result",
@@ -1349,15 +1398,24 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 50 }),
         },
         {
-          id: "watchDoneB",
+          id: "confirmNullA",
           after: ["watchNullA"],
+          build: (ctx) => {
+            const cmd = ctx.lastConfirmCmd(0, "watchNullA");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 0, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 60 };
+          },
+        },
+        {
+          id: "watchDoneB",
+          after: ["confirmNullA"],
           build: (ctx) => ({ type: "watch", laneIndex: 1, watchGen: ctx.state.lanes[1].watchGen, seen: makeObs("done", ORDER_T0_MS + 100), wallNowMs: ORDER_T0_MS + 100 }),
         },
         {
           id: "lateInspectA",
           after: ["watchDoneB"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchNullA");
+            const cmd = ctx.lastInspectCmd(0, "confirmNullA") ?? ctx.lastInspectCmd(0, "watchNullA");
             return {
               type: "inspect_result",
               laneIndex: 0,
@@ -1476,10 +1534,19 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 20 }),
         },
         {
-          id: "inspectAExists",
+          id: "confirmANull",
           after: ["watchANull"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchANull");
+            const cmd = ctx.lastConfirmCmd(0, "watchANull");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 0, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 25 };
+          },
+        },
+        {
+          id: "inspectAExists",
+          after: ["confirmANull"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(0, "confirmANull") ?? ctx.lastInspectCmd(0, "watchANull");
             return {
               type: "inspect_result",
               laneIndex: 0,
@@ -1667,7 +1734,16 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           after: ["poll0Work"],
           build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 100 }),
         },
-        { id: "tick1", after: ["watchNull"], build: () => ({ type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 }) },
+        {
+          id: "confirmNull",
+          after: ["watchNull"],
+          build: (ctx) => {
+            const cmd = ctx.lastConfirmCmd(0, "watchNull");
+            if (!cmd) return null;
+            return { type: "confirm_result", laneIndex: 0, seq: cmd.seq, ok: true, seen: null, wallNowMs: ORDER_T0_MS + 110 };
+          },
+        },
+        { id: "tick1", after: ["confirmNull"], build: () => ({ type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 }) },
         {
           id: "poll1Null",
           after: ["tick1"],
@@ -1686,9 +1762,9 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         },
         {
           id: "inspectMissing",
-          after: ["watchNull"],
+          after: ["confirmNull"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchNull");
+            const cmd = ctx.lastInspectCmd(0, "confirmNull") ?? ctx.lastInspectCmd(0, "watchNull");
             return {
               type: "inspect_result",
               laneIndex: 0,
@@ -1997,10 +2073,26 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
           }),
         },
         {
-          id: "inspectExiterExists",
+          id: "confirmNullExiter",
           after: ["watchNullExiter"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchNullExiter");
+            const cmd = ctx.lastConfirmCmd(0, "watchNullExiter");
+            if (!cmd) return null;
+            return {
+              type: "confirm_result",
+              laneIndex: 0,
+              seq: cmd.seq,
+              ok: true,
+              seen: null,
+              wallNowMs: ORDER_T0_MS + 25,
+            };
+          },
+        },
+        {
+          id: "inspectExiterExists",
+          after: ["confirmNullExiter"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(0, "confirmNullExiter") ?? ctx.lastInspectCmd(0, "watchNullExiter");
             if (!cmd) return null;
             return {
               type: "inspect_result",
@@ -2098,7 +2190,23 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
             wallNowMs: ORDER_T0_MS + 50,
           }),
         },
-        { id: "tick1", after: ["watchNull1"], build: () => ({ type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 }) },
+        {
+          id: "confirmNull1",
+          after: ["watchNull1"],
+          build: (ctx) => {
+            const cmd = ctx.lastConfirmCmd(0, "watchNull1");
+            if (!cmd) return null;
+            return {
+              type: "confirm_result",
+              laneIndex: 0,
+              seq: cmd.seq,
+              ok: true,
+              seen: null,
+              wallNowMs: ORDER_T0_MS + 60,
+            };
+          },
+        },
+        { id: "tick1", after: ["confirmNull1"], build: () => ({ type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 }) },
         {
           id: "confirmNullAfterTick1",
           after: ["tick1"],
@@ -2124,9 +2232,9 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         },
         {
           id: "inspectMissing",
-          after: ["watchNull1"],
+          after: ["confirmNull1"],
           build: (ctx) => {
-            const cmd = ctx.lastInspectCmd(0, "watchNull1");
+            const cmd = ctx.lastInspectCmd(0, "confirmNull1") ?? ctx.lastInspectCmd(0, "watchNull1");
             return {
               type: "inspect_result",
               laneIndex: 0,
@@ -2146,7 +2254,7 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
     });
   });
 
-  test("PR227-R1#4, #5, #6: multi-observation fence buffer, watch_ended retry, and poll first-seen watch restart", () => {
+  test("PR227-R1#4, #5, #6: multi-observation fence buffer, watch_ended retry, and ambiguous watch(null) confirmation", () => {
     let s4 = createInitialState({
       targetStatus: "done",
       any: false,
@@ -2223,15 +2331,28 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
       wallNowMs: ORDER_T0_MS + 20,
     });
     s6 = r6Poll.state;
-    expect(s6.lanes[0].watchGen).toBe(1);
-    expect(r6Poll.commands.some((c) => c.type === "stop_watch" && c.laneIndex === 0)).toBe(true);
-    expect(r6Poll.commands.some((c) => c.type === "start_watch" && c.laneIndex === 0 && c.watchGen === 1)).toBe(true);
+    expect(s6.lanes[0].watchGen).toBe(0);
+    expect(r6Poll.commands.some((c) => c.type === "stop_watch")).toBe(false);
+    expect(r6Poll.commands.some((c) => c.type === "start_watch")).toBe(false);
 
     const r6StaleWatchNull = step(s6, { type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 40 });
-    expect(r6StaleWatchNull.commands).toEqual([]);
+    const confirm6 = r6StaleWatchNull.commands.find((c) => c.type === "confirm_status");
+    expect(confirm6).toBeDefined();
+    expect(r6StaleWatchNull.commands.some((c) => c.type === "inspect_path")).toBe(false);
     expect(r6StaleWatchNull.state.lanes[0].phase).toBe("watching");
 
-    const r6Fence = step(r6StaleWatchNull.state, {
+    const r6ConfirmedAlive = step(r6StaleWatchNull.state, {
+      type: "confirm_result",
+      laneIndex: 0,
+      seq: confirm6.seq,
+      ok: true,
+      seen: makeObs("working", ORDER_T0_MS + 45),
+      wallNowMs: ORDER_T0_MS + 45,
+    });
+    expect(r6ConfirmedAlive.state.lanes[0].phase).toBe("watching");
+    expect(r6ConfirmedAlive.commands).toEqual([]);
+
+    const r6Fence = step(r6ConfirmedAlive.state, {
       type: "fence_result",
       laneIndex: 0,
       watchGen: fenceCmd0.watchGen,
@@ -2267,8 +2388,18 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
       seen: null,
       wallNowMs: ORDER_T0_MS + 20,
     });
-    s7 = r7WatchNull.state;
-    const i7 = r7WatchNull.commands.find((c) => c.type === "inspect_path");
+    const c7 = r7WatchNull.commands.find((c) => c.type === "confirm_status");
+    expect(c7).toBeDefined();
+    const r7ConfirmNull = step(r7WatchNull.state, {
+      type: "confirm_result",
+      laneIndex: 0,
+      seq: c7.seq,
+      ok: true,
+      seen: null,
+      wallNowMs: ORDER_T0_MS + 25,
+    });
+    s7 = r7ConfirmNull.state;
+    const i7 = r7ConfirmNull.commands.find((c) => c.type === "inspect_path");
     const r7Inspect = step(s7, {
       type: "inspect_result",
       laneIndex: 0,
@@ -2288,6 +2419,113 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
       wallNowMs: ORDER_T0_MS + 40,
     });
     expect(r7Fence.commands.some((c) => c.type === "exit" && c.code === 0)).toBe(true);
+  });
+
+  test("PR227-R2: pendingObs retry/non-matching/stall-clear, queued batch fallback, and confirm_status for ambiguous watch(null)", () => {
+    let s1a = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 5000,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "retry-fence", session: "s1a" }],
+    });
+    const t1a0 = step(s1a, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS });
+    s1a = t1a0.state;
+    const f1a0 = t1a0.commands.find((c) => c.type === "read_fence");
+    s1a = step(s1a, { type: "watch", laneIndex: 0, watchGen: 0, seen: makeObs("done", ORDER_T0_MS + 10), wallNowMs: ORDER_T0_MS + 10 }).state;
+    const r1aNull = step(s1a, { type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 20 });
+    s1a = r1aNull.state;
+    const i1a = r1aNull.commands.find((c) => c.type === "inspect_path");
+    const r1aExists = step(s1a, { type: "inspect_result", laneIndex: 0, seq: i1a.seq, reason: i1a.reason, ok: true, result: "exists", wallNowMs: ORDER_T0_MS + 30 });
+    expect(r1aExists.commands).toEqual([]);
+    const r1aFenceFail = step(r1aExists.state, { type: "fence_result", laneIndex: 0, watchGen: f1a0.watchGen, ok: false, wallNowMs: ORDER_T0_MS + 40 });
+    expect(r1aFenceFail.commands).toEqual([]);
+    const t1a1 = step(r1aFenceFail.state, { type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 });
+    const f1a1 = t1a1.commands.find((c) => c.type === "read_fence");
+    expect(f1a1).toBeDefined();
+    const r1aFenceOk = step(t1a1.state, { type: "fence_result", laneIndex: 0, watchGen: f1a1.watchGen, ok: true, fence: null, wallNowMs: ORDER_T0_MS + 2010 });
+    expect(r1aFenceOk.commands.some((c) => c.type === "exit" && c.code === 0)).toBe(true);
+
+    let s1b = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: undefined,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "non-match-buf", session: "s1b" }],
+    });
+    s1b = step(s1b, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS }).state;
+    s1b = step(s1b, { type: "watch", laneIndex: 0, watchGen: 0, seen: makeObs("working", ORDER_T0_MS + 10), wallNowMs: ORDER_T0_MS + 10 }).state;
+    const r1bNull = step(s1b, { type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 20 });
+    const i1b = r1bNull.commands.find((c) => c.type === "inspect_path");
+    const r1bExists = step(r1bNull.state, { type: "inspect_result", laneIndex: 0, seq: i1b.seq, reason: i1b.reason, ok: true, result: "exists", wallNowMs: ORDER_T0_MS + 30 });
+    expect(r1bExists.commands.some((c) => c.type === "exit" && c.code === 3)).toBe(true);
+
+    let s1c = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 60_000,
+      startWallMs: ORDER_T0_MS + 35_000,
+      lanes: [{ name: "stall-clear", session: "s1c", launch: { at: new Date(ORDER_T0_MS).toISOString(), prompted: true } }],
+    });
+    const t1c = step(s1c, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS + 35_000 });
+    s1c = t1c.state;
+    const f1c = t1c.commands.find((c) => c.type === "read_fence");
+    s1c = step(s1c, {
+      type: "watch",
+      laneIndex: 0,
+      watchGen: 0,
+      seen: { state: "idle", changedAt: null, activeAt: null, now: new Date(ORDER_T0_MS + 35_010).toISOString() },
+      wallNowMs: ORDER_T0_MS + 35_010,
+    }).state;
+    s1c = step(s1c, {
+      type: "watch",
+      laneIndex: 0,
+      watchGen: 0,
+      seen: {
+        state: "working",
+        changedAt: new Date(ORDER_T0_MS + 35_000).toISOString(),
+        activeAt: new Date(ORDER_T0_MS + 35_020).toISOString(),
+        now: new Date(ORDER_T0_MS + 35_020).toISOString(),
+      },
+      wallNowMs: ORDER_T0_MS + 35_020,
+    }).state;
+    const r1cFence = step(s1c, {
+      type: "fence_result",
+      laneIndex: 0,
+      watchGen: f1c.watchGen,
+      ok: true,
+      fence: {
+        at: new Date(ORDER_T0_MS + 35_000).toISOString(),
+        state: "done",
+        changedAt: new Date(ORDER_T0_MS + 35_000).toISOString(),
+      },
+      wallNowMs: ORDER_T0_MS + 35_030,
+    });
+    expect(r1cFence.state.lanes[0].phase).toBe("watching");
+    expect(r1cFence.commands).toEqual([]);
+
+    let s3 = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 5000,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "confirm-null", session: "s3" }],
+    });
+    const t3 = step(s3, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS });
+    s3 = t3.state;
+    const p3 = t3.commands.find((c) => c.type === "start_poll_round").lanes[0].seq;
+    const f3 = t3.commands.find((c) => c.type === "read_fence");
+    s3 = step(s3, { type: "fence_result", laneIndex: 0, watchGen: f3.watchGen, ok: true, fence: null, wallNowMs: ORDER_T0_MS + 5 }).state;
+    const r3Poll = step(s3, { type: "status_result", laneIndex: 0, seq: p3, ok: true, seen: makeObs("working", ORDER_T0_MS + 10), wallNowMs: ORDER_T0_MS + 10 });
+    expect(r3Poll.commands.some((c) => c.type === "stop_watch")).toBe(false);
+    expect(r3Poll.state.lanes[0].watchGen).toBe(0);
+    const r3WatchNull = step(r3Poll.state, { type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 20 });
+    const confirmCmd = r3WatchNull.commands.find((c) => c.type === "confirm_status");
+    expect(confirmCmd).toBeDefined();
+    expect(r3WatchNull.commands.some((c) => c.type === "inspect_path")).toBe(false);
+    const r3StillAlive = step(r3WatchNull.state, { type: "confirm_result", laneIndex: 0, seq: confirmCmd.seq, ok: true, seen: makeObs("working", ORDER_T0_MS + 30), wallNowMs: ORDER_T0_MS + 30 });
+    expect(r3StillAlive.state.lanes[0].phase).toBe("watching");
+    expect(r3StillAlive.commands).toEqual([]);
   });
 });
 
@@ -4694,7 +4932,7 @@ describe("lane wait", () => {
     const watchInitialStarted = createDeferred();
     const releaseWatchInitial = createDeferred();
     const poll0SawAgent = createDeferred();
-    const secondWatchStarted = createDeferred();
+    const confirmDisplayDone = createDeferred();
     const tmuxDriver = createTmuxDriver({
       now: vClock6.nowDate,
       pollIntervalMs: 60_000,
@@ -4713,7 +4951,7 @@ describe("lane wait", () => {
             poll0SawAgent.resolve();
             return { code: 0, stdout: "100-200\t%1\t0\t999999\tclaude\tbash\t1700000000\tClaude\n", stderr: "" };
           }
-          secondWatchStarted.resolve();
+          confirmDisplayDone.resolve();
           return { code: 0, stdout: "100-200\t%1\t0\t999999\tclaude\tbash\t1700000000\tClaude\n", stderr: "" };
         }
         return { code: 0, stdout: "", stderr: "" };
@@ -4726,9 +4964,9 @@ describe("lane wait", () => {
     );
     const wait6 = main(["wait", "--timeout", "1", "r1-tmux-race"], run6.ctx);
     await Promise.all([watchInitialStarted.promise, poll0SawAgent.promise]);
-    await secondWatchStarted.promise;
     await flushMicrotasks();
     releaseWatchInitial.resolve();
+    await confirmDisplayDone.promise;
     await flushMicrotasks();
     await vClock6.advanceBy(1000);
     expect(await wait6).toBe(1);
@@ -4775,6 +5013,244 @@ describe("lane wait", () => {
     releaseLookup.resolve();
     expect(await waitLookup).toBe(0);
     expect(runLookup.getStderr()).toBe("r1-slow-lookup: merged (2s)\n");
+  });
+
+  test("PR #227 Round 2 regressions: fence retry on exited, non-matching buffer exit, fallback seq/reached/missing-key, live Rex watch preserved, and stale replacement tmux snapshot", async () => {
+    const root = await makeTempDir();
+    const repo = await createGitRepo(root);
+
+    const vClock1a = createVirtualClock(T0_MS);
+    const driver1a = createTestDriver({ now: vClock1a.nowDate, statusMany: false });
+    const wt1a = addGitWorktree(repo, "r2-fence-retry");
+    const s1a = await openSession(driver1a, wt1a);
+    driver1a.setStatus(s1a, { state: "done", now: vClock1a.nowDate().toISOString() });
+    const base1a = makeContext({ cwd: repo, rootDir: root, driver: driver1a, clock: vClock1a });
+    await writeLane(base1a.ctx.local, makeLane({ handle: "r2-fence-retry", worktree: wt1a, branch: "r2-fence-retry", session: s1a }));
+    let fenceReads1a = 0;
+    const firstFenceStarted1a = createDeferred();
+    const releaseFirstFenceFail1a = createDeferred();
+    const io1a = wrapIo(base1a.ctx.local, {
+      async onRead(hostPath, orig) {
+        if (hostPath.includes("r2-fence-retry") && hostPath.endsWith("/sent.json")) {
+          fenceReads1a++;
+          if (fenceReads1a === 1) {
+            firstFenceStarted1a.resolve();
+            await releaseFirstFenceFail1a.promise;
+            throw new LaneError("error", "transient readSent failure");
+          }
+        }
+        return orig();
+      },
+    });
+    const run1a = makeContext({ cwd: repo, rootDir: root, driver: driver1a, clock: vClock1a, ioFor: async () => io1a });
+    const wait1a = main(["wait", "--timeout", "5", "r2-fence-retry"], run1a.ctx);
+    await firstFenceStarted1a.promise;
+    await flushMicrotasks();
+    driver1a.exitProgram(s1a);
+    await flushMicrotasks(16);
+    releaseFirstFenceFail1a.resolve();
+    await flushMicrotasks(16);
+    await vClock1a.advanceBy(2000);
+    expect(await wait1a).toBe(0);
+    expect(fenceReads1a).toBe(2);
+    expect(run1a.getStderr()).toBe("r2-fence-retry: done (0s)\n");
+
+    const vClock1b = createVirtualClock(T0_MS);
+    const driver1b = createTestDriver({ now: vClock1b.nowDate, statusMany: false });
+    const wt1b = addGitWorktree(repo, "r2-nonmatch-exit");
+    const s1b = await openSession(driver1b, wt1b);
+    driver1b.setStatus(s1b, { state: "working", now: vClock1b.nowDate().toISOString() });
+    const base1b = makeContext({ cwd: repo, rootDir: root, driver: driver1b, clock: vClock1b });
+    await writeLane(base1b.ctx.local, makeLane({ handle: "r2-nonmatch-exit", worktree: wt1b, branch: "r2-nonmatch-exit", session: s1b }));
+    const fenceHung1b = createDeferred();
+    const fenceStarted1b = createDeferred();
+    const io1b = wrapIo(base1b.ctx.local, {
+      async onRead(hostPath, orig) {
+        if (hostPath.includes("r2-nonmatch-exit") && hostPath.endsWith("/sent.json")) {
+          fenceStarted1b.resolve();
+          await fenceHung1b.promise;
+        }
+        return orig();
+      },
+    });
+    const run1b = makeContext({ cwd: repo, rootDir: root, driver: driver1b, clock: vClock1b, ioFor: async () => io1b });
+    const wait1b = main(["wait", "r2-nonmatch-exit"], run1b.ctx);
+    await fenceStarted1b.promise;
+    await flushMicrotasks();
+    driver1b.exitProgram(s1b);
+    expect(await wait1b).toBe(3);
+    expect(run1b.getStderr()).toBe("r2-nonmatch-exit: agent exited unexpectedly\n");
+
+    const vClock2a = createVirtualClock(T0_MS);
+    const driver2a = createTestDriver({ now: vClock2a.nowDate, statusMany: true });
+    const wt2aA = addGitWorktree(repo, "r2-fb-seq-a");
+    const wt2aB = addGitWorktree(repo, "r2-fb-seq-b");
+    const s2aA = await openSession(driver2a, wt2aA);
+    const s2aB = await openSession(driver2a, wt2aB);
+    driver2a.setStatus(s2aA, { state: "working", now: vClock2a.nowDate().toISOString() });
+    driver2a.setStatus(s2aB, { state: "working", now: vClock2a.nowDate().toISOString() });
+    const batch2aStarted = createDeferred();
+    const rejectBatch2a = createDeferred();
+    driver2a.statusMany = async () => {
+      batch2aStarted.resolve();
+      await rejectBatch2a.promise;
+      throw new LaneError("error", "batch rejected");
+    };
+    /** @type {string[]} */
+    const fallbackQueriedSessions = [];
+    const origStatus2a = driver2a.status.bind(driver2a);
+    driver2a.status = async (session) => {
+      fallbackQueriedSessions.push(session);
+      return origStatus2a(session);
+    };
+    const run2a = makeContext({ cwd: repo, rootDir: root, driver: driver2a, clock: vClock2a });
+    const laneAReached = createDeferred();
+    const origWrite2a = run2a.ctx.stderr.write.bind(run2a.ctx.stderr);
+    run2a.ctx.stderr.write = (chunk) => {
+      if (String(chunk).includes("r2-fb-seq-a: done")) {
+        laneAReached.resolve();
+      }
+      return origWrite2a(chunk);
+    };
+    await writeLane(run2a.ctx.local, makeLane({ handle: "r2-fb-seq-a", worktree: wt2aA, branch: "r2-fb-seq-a", session: s2aA }));
+    await writeLane(run2a.ctx.local, makeLane({ handle: "r2-fb-seq-b", worktree: wt2aB, branch: "r2-fb-seq-b", session: s2aB }));
+    const wait2a = main(["wait", "--timeout", "1", "r2-fb-seq-a", "r2-fb-seq-b"], run2a.ctx);
+    await batch2aStarted.promise;
+    await flushMicrotasks();
+    driver2a.setStatus(s2aA, { state: "done", now: new Date(T0_MS + 10).toISOString() });
+    driver2a.setStatus(s2aB, { state: "working", now: new Date(T0_MS + 20).toISOString() });
+    await laneAReached.promise;
+    await flushMicrotasks();
+    driver2a.status = async (session) => {
+      fallbackQueriedSessions.push(session);
+      const iso = new Date(T0_MS + 30).toISOString();
+      return { state: "done", changedAt: iso, activeAt: iso, now: iso };
+    };
+    rejectBatch2a.resolve();
+    expect(await wait2a).toBe(0);
+    expect(fallbackQueriedSessions).toEqual([s2aB]);
+    expect(run2a.getStderr()).toContain("r2-fb-seq-a: done");
+    expect(run2a.getStderr()).toContain("r2-fb-seq-b: done");
+
+    const vClock2c = createVirtualClock(T0_MS);
+    const driver2c = createTestDriver({ now: vClock2c.nowDate, statusMany: true });
+    driver2c.watch = undefined;
+    const wt2c = addGitWorktree(repo, "r2-missing-key");
+    const s2c = await openSession(driver2c, wt2c);
+    driver2c.setStatus(s2c, { state: "working", now: vClock2c.nowDate().toISOString() });
+    let batch2cCount = 0;
+    const r2cRound1 = createDeferred();
+    const origBatch2c = driver2c.statusMany.bind(driver2c);
+    driver2c.statusMany = async (sessions) => {
+      batch2cCount++;
+      if (batch2cCount === 1) {
+        const res = await origBatch2c(sessions);
+        r2cRound1.resolve();
+        return res;
+      }
+      return new Map();
+    };
+    const run2c = makeContext({ cwd: repo, rootDir: root, driver: driver2c, clock: vClock2c });
+    await writeLane(run2c.ctx.local, makeLane({ handle: "r2-missing-key", worktree: wt2c, branch: "r2-missing-key", session: s2c }));
+    const wait2c = main(["wait", "--timeout", "5", "r2-missing-key"], run2c.ctx);
+    await r2cRound1.promise;
+    await flushMicrotasks();
+    driver2c.setStatus(s2c, { state: "done", now: new Date(T0_MS + 2000).toISOString() });
+    await vClock2c.advanceBy(2000);
+    expect(await wait2c).toBe(0);
+    expect(run2c.getStderr()).toBe("r2-missing-key: done (2s)\n");
+
+    const vClock3a = createVirtualClock(T0_MS);
+    const wt3a = addGitWorktree(repo, "r2-live-rex-watch");
+    let rexWatchStarts = 0;
+    const rexPollStarted = createDeferred();
+    const releaseRexPoll = createDeferred();
+    const releaseRexWatchDone = createDeferred();
+    const rexWatchDriver = {
+      id: "rex",
+      async status() {
+        rexPollStarted.resolve();
+        await releaseRexPoll.promise;
+        const iso = vClock3a.nowDate().toISOString();
+        return { state: "working", changedAt: iso, activeAt: iso, now: iso };
+      },
+      async watch(_session, onChange, signal) {
+        rexWatchStarts++;
+        await releaseRexWatchDone.promise;
+        if (signal.aborted) return;
+        const iso = new Date(T0_MS + 50).toISOString();
+        onChange({ state: "done", changedAt: iso, activeAt: iso, now: iso });
+        await new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    };
+    const run3a = makeContext({ cwd: repo, rootDir: root, driver: rexWatchDriver, clock: vClock3a });
+    await writeLane(run3a.ctx.local, makeLane({ handle: "r2-live-rex-watch", worktree: wt3a, branch: "r2-live-rex-watch", session: "s-rex" }));
+    const wait3a = main(["wait", "--timeout", "1", "r2-live-rex-watch"], run3a.ctx);
+    await rexPollStarted.promise;
+    releaseRexPoll.resolve();
+    await flushMicrotasks(16);
+    releaseRexWatchDone.resolve();
+    expect(await wait3a).toBe(0);
+    expect(rexWatchStarts).toBe(1);
+    expect(run3a.getStderr()).toBe("r2-live-rex-watch: done (0s)\n");
+
+    const vClock3b = createVirtualClock(T0_MS);
+    const wt3b = addGitWorktree(repo, "r2-tmux-stale-repl");
+    const tmuxSession3b = "tmux:pane:%2:%2:100-200";
+    let displayCalls3b = 0;
+    const watchInitStarted3b = createDeferred();
+    const releaseWatchInit3b = createDeferred();
+    const tmuxDriver3b = createTmuxDriver({
+      now: vClock3b.nowDate,
+      pollIntervalMs: 60_000,
+      async run(argv) {
+        if (argv[0] === "ps") return { code: 0, stdout: "", stderr: "" };
+        if (argv.includes("display-message")) {
+          displayCalls3b++;
+          if (displayCalls3b === 1) {
+            watchInitStarted3b.resolve();
+            await releaseWatchInit3b.promise;
+            return { code: 0, stdout: "100-200\t%2\t0\t999999\tbash\tbash\t1700000000\tshell\n", stderr: "" };
+          }
+          if (displayCalls3b === 2) {
+            return { code: 0, stdout: "100-200\t%2\t0\t999999\tbash\tbash\t1700000000\tshell\n", stderr: "" };
+          }
+          return { code: 0, stdout: "100-200\t%2\t0\t999999\tclaude\tbash\t1700000000\tClaude\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    let statusCalls3b = 0;
+    const poll0Done3b = createDeferred();
+    const poll1Done3b = createDeferred();
+    const confirmDone3b = createDeferred();
+    const origStatus3b = tmuxDriver3b.status.bind(tmuxDriver3b);
+    tmuxDriver3b.status = async (session) => {
+      const idx = ++statusCalls3b;
+      const res = await origStatus3b(session);
+      if (idx === 1) poll0Done3b.resolve();
+      if (idx === 2) poll1Done3b.resolve();
+      if (idx === 3) confirmDone3b.resolve();
+      return res;
+    };
+    const run3b = makeContext({ cwd: repo, rootDir: root, driver: tmuxDriver3b, clock: vClock3b });
+    await writeLane(
+      run3b.ctx.local,
+      { ...makeLane({ handle: "r2-tmux-stale-repl", worktree: wt3b, branch: "r2-tmux-stale-repl", session: tmuxSession3b }), mux: "tmux" },
+    );
+    const wait3b = main(["wait", "--timeout", "3", "r2-tmux-stale-repl"], run3b.ctx);
+    await Promise.all([watchInitStarted3b.promise, poll0Done3b.promise]);
+    await flushMicrotasks(16);
+    await vClock3b.advanceBy(2000);
+    await poll1Done3b.promise;
+    await flushMicrotasks(16);
+    releaseWatchInit3b.resolve();
+    await confirmDone3b.promise;
+    await flushMicrotasks(16);
+    await vClock3b.advanceBy(1000);
+    expect(await wait3b).toBe(1);
+    expect(statusCalls3b).toBe(3);
+    expect(run3b.getStderr()).toBe("Timeout waiting for: r2-tmux-stale-repl\n");
   });
 
   test("real-clock smoke check exercises production defaultClock with --timeout 0", async () => {

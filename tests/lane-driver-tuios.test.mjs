@@ -1557,11 +1557,11 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       focus: false,
       windows: [{ panes: [{ agent: true }] }],
     });
-    expect(decodeRef(fallbackRef).session).toBe("other-sess");
+    expect(decodeRef(fallbackRef).session).toBe("missing-default");
   });
 
   test("round 2 regressions: exec/remote argv with '=', empty-server window container, alias clearing, zoom+focus, isCurrent after rename, watch rename/fast-transition/non-OSC133, and tcsh quoting", async () => {
-    const expectedShExec = 'if (exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
+    const expectedShExec = 'if (PATH= exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
     const eqLine = buildExecLine("linux", ["/tmp/no-such-dir=1/tool.sh", "echo", "HIJACKED_EXEC"], { FOO: "bar" });
     expect(eqLine).toBe(`env FOO='bar' /bin/sh -c '${expectedShExec}' _ '/tmp/no-such-dir=1/tool.sh' 'echo' 'HIJACKED_EXEC'`);
     if (process.platform !== "win32") {
@@ -2292,6 +2292,8 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(staleStatusObs?.state).toBe("working");
     expect(staleStatusObs?.changedAt).toBe(T1_ISO);
     expect(staleStatusObs?.activeAt).toBe(T1_ISO);
+    expect(staleStatusObs?.title).toBeUndefined();
+    expect(staleStatusObs?.app).toBeUndefined();
 
     currentServerState = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
     raceSim.subs[0].emitEvent({
@@ -2605,7 +2607,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
 
   test("open notes & controller load rule: /bin/sh survives stripped PATH and default watch poll >= 2s", async () => {
     const T1_NS = 1_760_000_005_000_000_000;
-    const expectedShExec = 'if (exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
+    const expectedShExec = 'if (PATH= exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
     const strippedPathLine = buildExecLine("linux", ["-a=1", "echo", "HIJACKED"], { PATH: "/nonexistent" });
     expect(strippedPathLine).toBe(`env PATH='/nonexistent' /bin/sh -c '${expectedShExec}' _ '-a=1' 'echo' 'HIJACKED'`);
     if (process.platform !== "win32") {
@@ -2617,6 +2619,10 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         const dashScriptPath = join(tmpEqDir, "-a=1");
         await Bun.write(dashScriptPath, "#!/bin/sh\necho DASH_OK\n");
         await chmod(dashScriptPath, 0o755);
+        const doubleDashBin = join(tmpEqDir, "--");
+        const sentinelPath = join(tmpEqDir, "hijacked-sentinel");
+        await Bun.write(doubleDashBin, `#!/bin/sh\necho HIJACK > '${sentinelPath}'\necho DASH_DOUBLE_DASH_HIJACK\n`);
+        await chmod(doubleDashBin, 0o755);
 
         const okLine = buildExecLine("linux", [scriptPath], { PATH: "/nonexistent" });
         const dashArgvLine = buildExecLine("linux", ["-a=1"], { PATH: tmpEqDir });
@@ -2629,6 +2635,8 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
           const dashRes = spawnSync(shBin, ["-c", dashArgvLine], { encoding: "utf8" });
           expect(dashRes.status).toBe(0);
           expect(dashRes.stdout.trim()).toBe("DASH_OK");
+          expect(dashRes.stdout).not.toContain("DASH_DOUBLE_DASH_HIJACK");
+          expect(await Bun.file(sentinelPath).exists()).toBe(false);
           const missingRes = spawnSync(shBin, ["-c", strippedPathLine], { encoding: "utf8" });
           expect(missingRes.status).not.toBe(0);
           expect(missingRes.stdout).not.toContain("HIJACKED");
@@ -2674,6 +2682,397 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     for (const ms of recordedIntervals) {
       expect(ms).toBeGreaterThanOrEqual(2_000);
     }
+  });
+
+  test("round 2 finding 1: timed state:none and isAtShell with agent_state_at > 0 flow through applyStateObservation", async () => {
+    const T0_NS = 1_760_000_000_000_000_000;
+    const T1_NS = 1_760_000_005_000_000_000;
+    const T2_NS = 1_760_000_010_000_000_000;
+    const T0_ISO = new Date(1_760_000_000_000).toISOString();
+    const T2_ISO = new Date(1_760_000_010_000).toISOString();
+
+    let holdStale = false;
+    /** @type {(() => void) | null} */
+    let releaseStale = null;
+    let stateResp = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    let procComm = "claude";
+    const sim = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") return stateResp;
+        if (verb === "get-window") return { window_id: "w-f1", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdStale && !opts?.signal) {
+            holdStale = false;
+            await new Promise((resolve) => {
+              releaseStale = resolve;
+            });
+          }
+          return { process: { comm: procComm } };
+        }
+        return {};
+      },
+    });
+    const driver = createDriver({ transport: sim.transport, timings: { watchLivenessPollMs: 0 } });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-f1", workspace: 1 });
+
+    expect((await driver.status(ref))?.changedAt).toBe(T0_ISO);
+
+    holdStale = true;
+    const staleDoneP = driver.status(ref);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(releaseStale).not.toBeNull();
+
+    stateResp = { state: "none", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    const noneObs = await driver.status(ref);
+    assertObservationInvariants(noneObs);
+    expect(noneObs?.state).toBe("unknown");
+
+    releaseStale?.();
+    const staleAfterNone = await staleDoneP;
+    assertObservationInvariants(staleAfterNone);
+    expect(staleAfterNone?.state).toBe("unknown");
+    expect(staleAfterNone?.changedAt).toBeNull();
+
+    stateResp = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    const nextDone = await driver.status(ref);
+    assertObservationInvariants(nextDone);
+    expect(nextDone?.state).toBe("done");
+    expect(nextDone?.changedAt).toBe(T2_ISO);
+
+    const ref2 = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-f1b", workspace: 2 });
+    let holdNewerNone = false;
+    /** @type {(() => void) | null} */
+    let releaseNewerNone = null;
+    let stateResp2 = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    let procComm2 = "claude";
+    const sim2 = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") return stateResp2;
+        if (verb === "get-window") return { window_id: "w-f1b", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdNewerNone && !opts?.signal) {
+            holdNewerNone = false;
+            await new Promise((resolve) => {
+              releaseNewerNone = resolve;
+            });
+          }
+          return { process: { comm: procComm2 } };
+        }
+        return {};
+      },
+    });
+    const driver2 = createDriver({ transport: sim2.transport, timings: { watchLivenessPollMs: 0 } });
+    const ac2 = new AbortController();
+    const watch2P = driver2.watch(ref2, assertObservationInvariants, ac2.signal);
+    await new Promise((r) => setTimeout(r, 15));
+
+    stateResp2 = { state: "none", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    procComm2 = "zsh";
+    holdNewerNone = true;
+    const newerShellP = driver2.status(ref2);
+    await new Promise((r) => setTimeout(r, 15));
+    sim2.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-f1b",
+      state: "working",
+      time: T1_NS,
+    });
+    releaseNewerNone?.();
+    expect(await newerShellP).toBeNull();
+    ac2.abort();
+    await watch2P;
+
+    const ref3 = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-f1c", workspace: 3 });
+    let stateResp3 = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    const sim3 = createFakeTransport({
+      call(_host, verb) {
+        if (verb === "get-agent-state") return stateResp3;
+        if (verb === "get-window") return { window_id: "w-f1c", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") return { process: { comm: "claude" } };
+        return {};
+      },
+    });
+    const driver3 = createDriver({ transport: sim3.transport, timings: { watchLivenessPollMs: 0 } });
+    expect((await driver3.status(ref3))?.changedAt).toBe(T0_ISO);
+    stateResp3 = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    expect((await driver3.status(ref3))?.changedAt).toBe(T0_ISO);
+    stateResp3 = { state: "none", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    const recovered = await driver3.status(ref3);
+    assertObservationInvariants(recovered);
+    expect(recovered?.state).toBe("done");
+    expect(recovered?.changedAt).toBe(T2_ISO);
+    expect(recovered?.title).toBeUndefined();
+    expect(recovered?.app).toBeUndefined();
+  });
+
+  test("round 2 finding 2 & 3: sub-millisecond transitions preserve ordering and stale reads drop stale title/app", async () => {
+    const T0_NS = 1_760_000_000_000_000_000;
+    const T1_WORK_NS = 1_760_000_005_000_100_000;
+    const T1_DONE_NS = 1_760_000_005_000_250_000;
+    const T1_ISO = new Date(1_760_000_005_000).toISOString();
+
+    let holdDetect = false;
+    /** @type {(() => void) | null} */
+    let releaseDetect = null;
+    let stateResp = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    let winTitle = "old-title";
+    let procComm = "codex";
+    const sim = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") return stateResp;
+        if (verb === "get-window") return { window_id: "w-subms", title: winTitle, at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdDetect && !opts?.signal) {
+            holdDetect = false;
+            await new Promise((resolve) => {
+              releaseDetect = resolve;
+            });
+          }
+          return { process: { comm: procComm } };
+        }
+        return {};
+      },
+    });
+    const driver = createDriver({ transport: sim.transport, timings: { watchLivenessPollMs: 0 } });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-subms", workspace: 1 });
+    await driver.status(ref);
+    const ac = new AbortController();
+    const watchP = driver.watch(ref, assertObservationInvariants, ac.signal);
+    await new Promise((r) => setTimeout(r, 15));
+
+    stateResp = { state: "working", agent_state_at: T1_WORK_NS, evidence_age_ms: 50 };
+    winTitle = "stale-working-title";
+    procComm = "codex";
+    holdDetect = true;
+    const staleWorkingP = driver.status(ref);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(releaseDetect).not.toBeNull();
+
+    stateResp = { state: "done", agent_state_at: T1_DONE_NS, evidence_age_ms: 50 };
+    winTitle = "fresh-done-title";
+    procComm = "claude";
+    sim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-subms",
+      state: "working",
+      time: T1_WORK_NS,
+    });
+    sim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-subms",
+      state: "done",
+      time: T1_DONE_NS,
+    });
+
+    releaseDetect?.();
+    const staleObs = await staleWorkingP;
+    assertObservationInvariants(staleObs);
+    expect(staleObs?.state).toBe("done");
+    expect(staleObs?.changedAt).toBe(T1_ISO);
+    expect(staleObs?.activeAt).toBe(T1_ISO);
+    expect(staleObs?.title).toBeUndefined();
+    expect(staleObs?.app).toBeUndefined();
+    ac.abort();
+    await watchP;
+  });
+
+  test("round 2 finding 5: window-mode isolation, find container collision, alias intermediate reuse, isCurrent workspace reuse, and LaneError wrapping", async () => {
+    /** @type {Map<string, Map<string, { workspace: number, name: string }>>} */
+    const sessions = new Map();
+    /** @type {Map<string, Map<number, string>>} */
+    const wsNames = new Map();
+    const killed = [];
+    let seq = 0;
+    const sim = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "list-sessions") return { sessions: [...sessions.keys()].map((name) => ({ name })) };
+        if (verb === "new-session") {
+          sessions.set(params.name, new Map());
+          wsNames.set(params.name, new Map());
+          return { session: params.name };
+        }
+        if (verb === "rename-session") {
+          const wins = sessions.get(params.session);
+          const ws = wsNames.get(params.session);
+          sessions.delete(params.session);
+          wsNames.delete(params.session);
+          sessions.set(params.name, wins ?? new Map());
+          wsNames.set(params.name, ws ?? new Map());
+          return {};
+        }
+        if (verb === "list-workspaces") {
+          const wins = sessions.get(params.session) ?? new Map();
+          const wsMap = wsNames.get(params.session) ?? new Map();
+          return {
+            current_workspace: 1,
+            workspaces: Array.from({ length: 9 }, (_, i) => {
+              const ws = i + 1;
+              const wsWins = [...wins.entries()].filter(([, w]) => w.workspace === ws);
+              return { workspace: ws, name: wsMap.get(ws) ?? "", window_count: wsWins.length, focused_window_id: wsWins[0]?.[0] ?? "" };
+            }),
+          };
+        }
+        if (verb === "set-workspace-name") {
+          wsNames.get(params.session)?.set(params.workspace, params.name);
+          return {};
+        }
+        if (verb === "new-window") {
+          const id = `f5w-${++seq}`;
+          sessions.get(params.session)?.set(id, { workspace: params.workspace ?? 1, name: params.name ?? "" });
+          return { window_id: id, workspace: params.workspace ?? 1 };
+        }
+        if (verb === "list-windows") {
+          const wins = sessions.get(params.session);
+          if (!wins) throw rpcError("session_not_found", "gone");
+          return {
+            shell: "zsh",
+            windows: [...wins.entries()].map(([id, w]) => ({ window_id: id, workspace: w.workspace, custom_name: w.name, display_name: w.name })),
+          };
+        }
+        if (verb === "get-window") {
+          const wins = sessions.get(params.session);
+          if (!wins || !wins.has(params.window)) throw rpcError("window_not_found", "gone");
+          return { window_id: params.window };
+        }
+        if (verb === "close-window") {
+          sessions.get(params.session)?.delete(params.window);
+          return {};
+        }
+        if (verb === "kill-session") {
+          killed.push(params.session);
+          sessions.delete(params.session);
+          wsNames.delete(params.session);
+          return {};
+        }
+        return {};
+      },
+    });
+
+    const driver = createDriver({ transport: sim.transport, env: {} });
+    const unrelatedSess = await driver.open(null, {
+      name: "unrelated-sess",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const isolatedWin = await driver.open(null, {
+      name: "isolated-win",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    expect(decodeRef(isolatedWin).session).toBe("__lane_window_host__");
+    await driver.close(unrelatedSess);
+    expect(await driver.alive(isolatedWin)).toBe(true);
+
+    const grpAlpha = await driver.open(null, {
+      name: "grp-proj",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      group: { project: "grp-proj" },
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const grpBeta = await driver.open(null, {
+      name: "grp-beta",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      group: { project: "grp-proj" },
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const foundGrpAlpha = await driver.find(null, "grp-proj");
+    expect(foundGrpAlpha).not.toBeNull();
+    expect(decodeRef(foundGrpAlpha).kind).toBe("window");
+    await driver.close(foundGrpAlpha);
+    expect(await driver.alive(grpBeta)).toBe(true);
+
+    const rA = await driver.open(null, {
+      name: "chain-reuse-a",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    await driver.rename(rA, "chain-reuse-b");
+    await driver.rename(rA, "chain-reuse-c");
+    const rBNew = await driver.open(null, {
+      name: "chain-reuse-b",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    expect(await driver.alive(rA)).toBe(true);
+    await driver.close(rA);
+    expect(killed.includes("chain-reuse-c")).toBe(true);
+    expect(killed.includes("chain-reuse-b")).toBe(false);
+    expect(await driver.alive(rBNew)).toBe(true);
+
+    const oldWsLane = await driver.open(null, {
+      name: "reuse-ws-old",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const oldDecoded = decodeRef(oldWsLane);
+    await driver.close(oldWsLane);
+    const newWsLane = await driver.open(null, {
+      name: "reuse-ws-new",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const newDecoded = decodeRef(newWsLane);
+    expect(newDecoded.workspace).toBe(oldDecoded.workspace);
+    const insideNewDriver = createDriver({
+      transport: sim.transport,
+      env: { TUIOS_ENV: "1", TUIOS_SESSION: newDecoded.session, TUIOS_PANE_ID: newDecoded.windowId ?? "" },
+    });
+    expect(await insideNewDriver.isCurrent(oldWsLane)).toBe(false);
+    expect(await insideNewDriver.isCurrent(newWsLane)).toBe(true);
+
+    const errSim = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "new-session") return { session: params.name };
+        if (verb === "new-window") return { window_id: "w-err-1", workspace: 1 };
+        if (verb === "split-window") return { window_id: "w-err-2", workspace: 1 };
+        if (verb === "get-window") return { window_id: params.window, at_prompt: true };
+        if (verb === "send-text") throw new Error("raw startup boom");
+        return {};
+      },
+      cli() {
+        return { code: 1, stdout: JSON.stringify({ event: "failed", code: "no_file", message: "missing parent" }), stderr: "" };
+      },
+    });
+    const errDriver = createDriver({
+      transport: errSim.transport,
+      timings: { readyTimeoutMs: 50, shellSettleMs: 5, readyPollMs: 5 },
+      mkdirParent: async () => {
+        throw new Error("EACCES raw mkdir");
+      },
+    });
+    await expect(
+      errDriver.open(null, {
+        name: "err-open",
+        cwd: "/repo",
+        mode: "session",
+        focus: false,
+        windows: [{ panes: [{ run: "echo hi", agent: true }] }],
+      }),
+    ).rejects.toBeInstanceOf(LaneError);
+    const splitTargetRef = encodeRef({ v: 1, kind: "session", host: null, session: "err-open", windowId: "w-err-1", workspace: 1 });
+    await expect(
+      errDriver.split(splitTargetRef, { cwd: "/repo", run: "echo hi", split: "horizontal" }),
+    ).rejects.toBeInstanceOf(LaneError);
+    await expect(errDriver.put(null, "/tmp/src", "/no/perm/dst")).rejects.toBeInstanceOf(LaneError);
   });
 });
 
@@ -2864,6 +3263,12 @@ describe("applyStateObservation ordering table (Rule 3)", () => {
     const subStale = applyStateObservation(subB, { state: "done", at: T0 + 100 });
     expect(subStale).toEqual({ state: "working", at: T0 + 500, changedAt: T0 + 500 });
     expect(subStale.changedAt).toBeLessThanOrEqual(subStale.at);
+
+    const subMsWork = applyStateObservation(null, { state: "working", at: T0 * 1_000 + 100 });
+    const subMsDone = applyStateObservation(subMsWork, { state: "done", at: T0 * 1_000 + 189 });
+    const subMsStaleWork = applyStateObservation(subMsDone, { state: "working", at: T0 * 1_000 + 100 });
+    expect(subMsStaleWork).toEqual({ state: "done", at: T0 * 1_000 + 189, changedAt: T0 * 1_000 + 189 });
+    expect(subMsStaleWork.changedAt).toBeLessThanOrEqual(subMsStaleWork.at);
 
     const staleClear = applyStateObservation(subB, { state: null, at: T0 + 100 });
     expect(staleClear).toEqual(subB);

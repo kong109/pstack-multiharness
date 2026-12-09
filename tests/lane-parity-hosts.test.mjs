@@ -1557,6 +1557,88 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     expect(rexCalls.some((c) => c[4] === "session.destroy" && c[5].includes("11111111"))).toBe(false);
   });
 
+  test("collectHostFacts reports Workrex hashed remote Rex sessions as wr-prefixed sessions matching lane", async () => {
+    const runPrefix = "probe-86-rem01";
+    const sessionsState = new Map([
+      [
+        "session:11111111-1111-1111-1111-111111111111",
+        {
+          id: "session:11111111-1111-1111-1111-111111111111",
+          label: "wrdeadbeef.x1a2b-0",
+          windows: [{ id: "window:rem", label: `${runPrefix}-rem`, blocks: [{ id: "block:1" }] }],
+        },
+      ],
+      [
+        "session:22222222-2222-2222-2222-222222222222",
+        {
+          id: "session:22222222-2222-2222-2222-222222222222",
+          label: "wrcafebabe.x9f00-0",
+          windows: [{ id: "window:other", label: "other-run-rem", blocks: [{ id: "block:2" }] }],
+        },
+      ],
+      [
+        "session:33333333-3333-3333-3333-333333333333",
+        {
+          id: "session:33333333-3333-3333-3333-333333333333",
+          label: "wr01234567.xabcd-0",
+          windows: [{ id: "window:pref", label: `wr-${runPrefix}-pref`, blocks: [{ id: "block:3" }] }],
+        },
+      ],
+      [
+        "session:44444444-4444-4444-4444-444444444444",
+        {
+          id: "session:44444444-4444-4444-4444-444444444444",
+          label: "operator-shared",
+          windows: [{ id: "window:win", label: `wr-${runPrefix}-win`, blocks: [{ id: "block:4" }] }],
+        },
+      ],
+    ]);
+
+    const fakeDriver = {
+      async exec(_host, argv) {
+        if (argv[0] === "rex") {
+          if (argv[4] === "session.list") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                sessions: [...sessionsState.values()].map((s) => ({ id: s.id, label: s.label })),
+              }),
+              stderr: "",
+            };
+          }
+          if (argv[4] === "session.view") {
+            const { session_id } = JSON.parse(argv[5]);
+            return { code: 0, stdout: JSON.stringify(sessionsState.get(session_id) ?? {}), stderr: "" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+          stderr: "",
+        };
+      },
+    };
+
+    const facts = await collectHostFacts({
+      driver: fakeDriver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsRunDir: "/srv/projects/probe-86-rem01", hostWorkrexRunRoot: "/srv/wr" },
+      slotId: "0w",
+      tool: "workrex",
+      repoName: "scratch-repo",
+      runPrefix,
+      compare: ["session"],
+      mux: "rex",
+    });
+
+    expect(facts.session).toEqual([
+      { kind: "session", label: `wr-${runPrefix}-pref`, windowCount: 1, blockCount: 1 },
+      { kind: "session", label: `wr-${runPrefix}-rem`, windowCount: 1, blockCount: 1 },
+      { kind: "window", label: `wr-${runPrefix}-win`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+
   test("normalizes Workrex node-root worktrees and lane __worktrees to identical <HOST_WORKTREES> paths", () => {
     const wxNorm = normalizeValue(
       "/home/dev/.workrex-parity-probe-85-aaaa/0w/projects/r-709a894079fb/worktrees/probe-85-aaaa-remote",

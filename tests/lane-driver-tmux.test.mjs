@@ -1378,10 +1378,10 @@ describe("tmux driver: send, keys, capture, status, watch, alive, rename, focus,
     const ref = `tmux:window:@1:%2:${E}`;
 
     expect(await driver.capture(ref, {})).toBe(ansiRaw);
-    expect(fake.calls[1].argv).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", "%2", "-S", "-"]);
+    expect(fake.calls[1].argv).toEqual(["tmux", "capture-pane", "-e", "-p", "-J", "-t", "%2", "-S", "-"]);
 
     expect(await driver.capture(ref, { lines: 2 })).toBe("line2\n\x1b[32mgreen\x1b[0m");
-    expect(fake.calls[3].argv).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", "%2", "-S", "-2"]);
+    expect(fake.calls[3].argv).toEqual(["tmux", "capture-pane", "-e", "-p", "-J", "-t", "%2", "-S", "-2"]);
 
     expect(await driver.capture(ref, { lines: 0 })).toBe("");
   });
@@ -2708,6 +2708,63 @@ fi
           .stdout.trim()
           .split("\n");
         expect(remainingPanes).toEqual([pane1]);
+      } finally {
+        killAndVerifyProbeSocket(socket);
+      }
+    },
+    30000,
+  );
+
+  test(
+    "real tmux capture preserves ANSI escape sequences in both full and bounded lines modes",
+    async () => {
+      if (!HAS_TMUX) {
+        console.warn(`skip: ${REAL_TMUX_SKIP_REASON}`);
+        return;
+      }
+      const socket = `probe-89-ansi-${process.pid}-${Date.now()}`;
+      const workDir = await makeTempDir("lane-tmux-ansi-");
+      const baseEnv = { ...process.env };
+      delete baseEnv.TMUX;
+      delete baseEnv.TMUX_PANE;
+
+      try {
+        const driver = createDriver({ socket, env: baseEnv, pollIntervalMs: 50 });
+        const ref = await driver.open(null, {
+          name: "probe-89-ansi",
+          cwd: workDir,
+          mode: "session",
+          focus: false,
+          windows: [
+            {
+              panes: [
+                {
+                  argv: [
+                    "/bin/sh",
+                    "-c",
+                    "printf '\\033[31mred-marker\\033[0m\\n\\033[32mgreen-marker\\033[0m\\n'; sleep 120",
+                  ],
+                  agent: true,
+                },
+              ],
+            },
+          ],
+        });
+
+        let fullOut = "";
+        const ready = await waitUntil(async () => {
+          fullOut = await driver.capture(ref, {});
+          return fullOut.includes("green-marker");
+        }, 4000);
+        expect(ready).toBe(true);
+        expect(fullOut).toMatch(/\x1b\[31mred-marker/);
+        expect(fullOut).toMatch(/\x1b\[32mgreen-marker/);
+
+        const boundedOut = await driver.capture(ref, { lines: 2 });
+        expect(boundedOut).toMatch(/\x1b\[31mred-marker/);
+        expect(boundedOut).toMatch(/\x1b\[32mgreen-marker/);
+
+        await driver.close(ref);
       } finally {
         killAndVerifyProbeSocket(socket);
       }

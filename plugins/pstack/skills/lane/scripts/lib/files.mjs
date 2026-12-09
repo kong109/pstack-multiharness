@@ -573,14 +573,16 @@ function handle(req) {
         const sMeta = fs.statSync(srcPath);
         const dMeta = lstatOrNull(destPath);
         if (sMeta.isDirectory()) {
+          let copySrc = srcPath;
           if (dMeta && dMeta.isSymbolicLink()) {
+            copySrc = fs.realpathSync(srcPath);
             fs.unlinkSync(destPath);
           } else if (dMeta && !dMeta.isDirectory()) {
             throw new Error(
               "Failed to copy directory '" + srcPath + "' to '" + destPath + "': File exists"
             );
           }
-          copyDirRecursive(srcPath, destPath);
+          copyDirRecursive(copySrc, destPath);
           copied++;
         } else if (sMeta.isFile()) {
           if (dMeta && dMeta.isDirectory()) {
@@ -588,10 +590,12 @@ function handle(req) {
               "Failed to copy file '" + srcPath + "' to '" + destPath + "': Is a directory"
             );
           }
+          let copySrc = srcPath;
           if (dMeta && dMeta.isSymbolicLink()) {
+            copySrc = fs.realpathSync(srcPath);
             fs.unlinkSync(destPath);
           }
-          fs.copyFileSync(srcPath, destPath);
+          fs.copyFileSync(copySrc, destPath);
           try {
             fs.chmodSync(destPath, sMeta.mode & 0o777);
           } catch {}
@@ -634,7 +638,7 @@ function handle(req) {
       const { copyMatches, symlinkMatches } = resolveAllPatterns(req.from, req.copy, req.symlink);
       const items = [];
       function parentIdentity(fullPath) {
-        const dir = fs.realpathSync(path.dirname(fullPath));
+        const dir = fs.realpathSync.native(path.dirname(fullPath));
         const st = fs.statSync(dir, { bigint: true });
         return { parentReal: dir, parentDev: String(st.dev), parentIno: String(st.ino) };
       }
@@ -662,15 +666,21 @@ function handle(req) {
     case "probeHost": {
       const sameEntries = [];
       if (req.localHost && os.hostname() === req.localHost && lstatOrNull(req.to)) {
+        const normalizeReal = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
         for (const c of req.candidates || []) {
           const parts = validateRelParts(c.relPath);
           const destParent = path.dirname(path.join(req.to, ...parts));
           try {
-            const destParentReal = fs.realpathSync(destParent);
-            if (destParentReal !== c.parentReal) continue;
-            const st = fs.statSync(destParentReal, { bigint: true });
-            if (String(st.dev) === c.parentDev && String(st.ino) === c.parentIno) {
-              sameEntries.push(c.relPath);
+            const st = fs.statSync(destParent, { bigint: true });
+            if (st.ino !== 0n && c.parentIno !== "0") {
+              if (String(st.dev) === c.parentDev && String(st.ino) === c.parentIno) {
+                sameEntries.push(c.relPath);
+              }
+            } else {
+              const destParentReal = fs.realpathSync.native(destParent);
+              if (normalizeReal(destParentReal) === normalizeReal(c.parentReal)) {
+                sameEntries.push(c.relPath);
+              }
             }
           } catch {}
         }

@@ -470,6 +470,41 @@ export const command = {
       driver = await context.driverFor(target.lane.mux);
       driverAvailable = await driver.available(null);
       if (driverAvailable) {
+        if (context.local.os === "windows") {
+          const primaryAlive = Boolean(
+            target.lane.session && (await driver.alive(target.lane.session)),
+          );
+          let extraAlive = false;
+          for (const extraRef of extras) {
+            if (extraRef && (await driver.alive(extraRef))) {
+              extraAlive = true;
+              break;
+            }
+          }
+          if (primaryAlive || extraAlive) {
+            const colonIdx = oldName === null ? -1 : oldName.indexOf(":");
+            const closeTarget =
+              oldName !== null && colonIdx > 0 && colonIdx < oldName.length - 1
+                ? `${oldName.slice(0, colonIdx)}:${oldHandle}`
+                : oldHandle;
+            if (primaryAlive && extraAlive) {
+              throw new LaneError(
+                "error",
+                `Cannot move worktree '${oldHandle}' while its session and extra windows are open on Windows. Run 'lane close ${closeTarget}' and close each open extra window by running 'lane close' inside it, then rename again.`,
+              );
+            }
+            if (extraAlive) {
+              throw new LaneError(
+                "error",
+                `Cannot move worktree '${oldHandle}' while an extra window is open on Windows. Close each open extra window by running 'lane close' inside it, then rename again.`,
+              );
+            }
+            throw new LaneError(
+              "error",
+              `Cannot move worktree '${oldHandle}' while its session is open on Windows. Run 'lane close ${closeTarget}', then rename again.`,
+            );
+          }
+        }
         for (const { ref, destName } of muxRenames) {
           const existingSession = await driver.find(null, destName);
           if (existingSession !== null && existingSession !== ref) {

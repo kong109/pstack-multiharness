@@ -1,5 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 
+export const WORKREX_NODE_SESSION_TOKEN = "<WORKREX_NODE_SESSION>";
+const WORKREX_NODE_SESSION_RE = /\bwr[0-9a-f]{8}\.x[0-9a-f]+-\d+\b/gi;
 const UUID_PATTERN = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const REX_ID_RE = new RegExp(`\\b(session|window|block|layer|client):${UUID_PATTERN}\\b`, "g");
 const BARE_UUID_RE = new RegExp(`\\b${UUID_PATTERN}\\b`, "g");
@@ -102,6 +104,7 @@ export function normalizeString(text, ctx = {}) {
   }
 
   out = out.replace(REX_ID_RE, (_, kind) => REX_TOKEN_MAP[kind]);
+  out = out.replace(WORKREX_NODE_SESSION_RE, WORKREX_NODE_SESSION_TOKEN);
   if (ctx.normalizeBareUuids !== false) {
     out = out.replace(BARE_UUID_RE, "<UUID>");
   }

@@ -2482,4 +2482,68 @@ describe("lanes.mjs", () => {
     await assertFree(mixedCtx, { project: "example-org/mixed", handle: "pulled-tuios", branch: "pulled-br" });
     expect((await listPointers(mixedCtx)).some((p) => p.handle === "file-gone")).toBe(false);
   }, 15000);
+
+  test("worktreeAdd clears pre-existing stale branch upstream config, cloneIfMissing handles >100 KiB clone output and propagates missing git ENOENT", async () => {
+    const local = defaultContext().local;
+    const { bare, localRepo: repo, root: tmp } = await setupBareAndTwoClones(local);
+
+    // Finding #5: pre-existing stale branch.<name>.remote/.merge config is cleared when trackUpstream is false
+    await git(local, repo, ["config", "--local", "branch.reused-stale.remote", "origin"]);
+    await git(local, repo, ["config", "--local", "branch.reused-stale.merge", "refs/heads/main"]);
+    const wtStale = join(tmp, "wt-reused-stale");
+    await worktreeAdd(local, repo, {
+      path: wtStale,
+      branch: "reused-stale",
+      base: "main",
+      createBranch: true,
+      trackUpstream: false,
+    });
+    const staleRemote = await local.exec(["git", "-C", repo, "config", "--local", "--get", "branch.reused-stale.remote"]);
+    const staleMerge = await local.exec(["git", "-C", repo, "config", "--local", "--get", "branch.reused-stale.merge"]);
+    expect(staleRemote.code).not.toBe(0);
+    expect(staleMerge.code).not.toBe(0);
+
+    // Finding #2: cloneIfMissing handles large (>100 KiB) clone output without pipe truncation or ENOBUFS
+    const noisyBin = join(tmp, "noisy-bin");
+    await mkdir(noisyBin, { recursive: true });
+    const realGit = (await local.exec(["which", "git"])).stdout.trim();
+    const noisyGit = join(noisyBin, "git");
+    await writeFile(
+      noisyGit,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "clone" ]; then',
+        `  "${process.execPath}" -e 'process.stderr.write("x".repeat(120 * 1024) + "\\n")'`,
+        "fi",
+        `exec "${realGit}" "$@"`,
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const noisyIo = defaultContext({
+      cwd: tmp,
+      env: { ...process.env, PATH: `${noisyBin}:${process.env.PATH}` },
+    }).local;
+    const noisyTarget = join(tmp, "noisy-clone");
+    await cloneIfMissing(noisyIo, { path: noisyTarget, project: "example-org/noisy", url: bare });
+    expect(existsSync(join(noisyTarget, ".git"))).toBe(true);
+
+    // Finding #6: cloneIfMissing propagates spawnSync ENOENT as failed to run "git"
+    const emptyBin = join(tmp, "empty-bin");
+    await mkdir(emptyBin, { recursive: true });
+    const noGitIo = {
+      ...local,
+      exec(argv, opts) {
+        const resolvedBin = argv[0] === "node" ? process.execPath : argv[0];
+        return local.exec([resolvedBin, ...argv.slice(1)], {
+          ...opts,
+          env: { ...(opts?.env ?? {}), PATH: emptyBin },
+        });
+      },
+    };
+    await expectLaneError(
+      () => cloneIfMissing(noGitIo, { path: join(tmp, "no-git-clone"), project: "example-org/nogit", url: bare }),
+      "error",
+      /failed to run "git":.*(ENOENT|not found)/i,
+    );
+  });
 });

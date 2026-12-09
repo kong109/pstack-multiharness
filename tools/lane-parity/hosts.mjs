@@ -425,12 +425,25 @@ export function assertWorkrexHostNodeRoot({
   }
 }
 
+const REMOTE_MUX_KEYS = ["rex", "tuios", "herdr"];
+const SAFE_SLOT_ID_RE = /^[A-Za-z0-9._-]+$/;
+
 export function buildHostLaneTable(
   operatorHosts,
   runPrefix,
   slotId,
-  { targetHostName = null, targetHostHome = null } = {},
+  { targetHostName = null, targetHostHome = null, mux = null } = {},
 ) {
+  let muxKeys = REMOTE_MUX_KEYS;
+  if (typeof mux === "string" && mux.length > 0) {
+    if (!REMOTE_MUX_KEYS.includes(mux)) {
+      throw new ParityRefusalError(
+        "invalid-mux",
+        `unsupported host mux "${mux}" (expected one of ${REMOTE_MUX_KEYS.join(", ")})`,
+      );
+    }
+    muxKeys = [mux];
+  }
   const out = {};
   for (const [name, entry] of Object.entries(operatorHosts ?? {})) {
     if (!entry || typeof entry !== "object") continue;
@@ -448,7 +461,7 @@ export function buildHostLaneTable(
       os: entry.os,
       projects: `${baseProjects}/${runPrefix}/${slotId}`,
     };
-    for (const muxKey of ["rex", "tuios", "herdr"]) {
+    for (const muxKey of muxKeys) {
       if (typeof entry[muxKey] === "string" && entry[muxKey].length > 0) {
         next[muxKey] = entry[muxKey];
       }
@@ -671,6 +684,113 @@ export async function prepareHostRun({
   }
 
   return session;
+}
+
+export async function prepareHostProjectsSlot({
+  driver,
+  muxHost,
+  hostSession,
+  slotId,
+  runPrefix,
+}) {
+  if (
+    typeof runPrefix !== "string" ||
+    runPrefix.trim().length === 0 ||
+    runPrefix.includes("/") ||
+    runPrefix.includes("\\") ||
+    runPrefix === "." ||
+    runPrefix === ".."
+  ) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      `refused unsafe runPrefix "${runPrefix ?? ""}" for host projects dir`,
+    );
+  }
+  if (
+    typeof slotId !== "string" ||
+    !SAFE_SLOT_ID_RE.test(slotId) ||
+    slotId === "." ||
+    slotId === ".."
+  ) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      `refused unsafe slotId "${slotId ?? ""}" for host projects dir`,
+    );
+  }
+  const rawBase = hostSession?.hostProjectsBase;
+  if (typeof rawBase !== "string" || rawBase.trim().length === 0) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      "hostProjectsBase is required to prepare host projects slot",
+    );
+  }
+  const rawRunDir = hostSession?.hostProjectsRunDir;
+  if (typeof rawRunDir !== "string" || rawRunDir.trim().length === 0) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      "hostProjectsRunDir is required to prepare host projects slot",
+    );
+  }
+  const normBase = stripTrailingSlash(rawBase).replace(/\\/g, "/");
+  const normRunDir = stripTrailingSlash(rawRunDir).replace(/\\/g, "/");
+  if (
+    normBase.startsWith("~") ||
+    normRunDir.startsWith("~") ||
+    normRunDir.split("/").includes("..") ||
+    normRunDir !== `${normBase}/${runPrefix}`
+  ) {
+    throw new ParityRefusalError(
+      "invalid-host-projects-slot",
+      `refused unsafe host projects run dir "${rawRunDir}" (expected direct child "${normBase}/${runPrefix}")`,
+    );
+  }
+  const slotProjectsDir = `${normRunDir}/${slotId}`;
+  const mkdirContainmentScript = [
+    'const fs=require("node:fs"),path=require("node:path");',
+    "const [baseDir,runDir,slotDir]=process.argv.slice(1);",
+    "function isInside(parent,child){",
+    "  const rel=path.relative(parent,child);",
+    '  return rel.length>0&&rel!==".."&&!rel.startsWith(".."+path.sep)&&!rel.startsWith("../")&&!path.isAbsolute(rel);',
+    "}",
+    "let baseReal;",
+    "try{",
+    '  if(!fs.statSync(baseDir).isDirectory()){process.stderr.write("hostProjectsBase is not a directory: "+baseDir);process.exit(2);}',
+    "  baseReal=fs.realpathSync(baseDir);",
+    '}catch(e){process.stderr.write("hostProjectsBase unreadable: "+(e&&e.message||e));process.exit(2);}',
+    "let runLstat=null;",
+    'try{runLstat=fs.lstatSync(runDir);}catch(e){if(!e||e.code!=="ENOENT"){process.stderr.write(String(e&&e.message||e));process.exit(1);}}',
+    "if(runLstat){",
+    "  if(runLstat.isSymbolicLink()){",
+    "    let runReal;",
+    '    try{runReal=fs.realpathSync(runDir);}catch(e){process.stderr.write("hostProjectsRunDir dangling symlink: "+runDir);process.exit(2);}',
+    '    if(!isInside(baseReal,runReal)){process.stderr.write("hostProjectsRunDir escapes hostProjectsBase via symlink: "+runDir+" -> "+runReal);process.exit(2);}',
+    '  }else if(!runLstat.isDirectory()){process.stderr.write("hostProjectsRunDir is not a directory: "+runDir);process.exit(2);}',
+    "}",
+    "let slotLstat=null;",
+    'try{slotLstat=fs.lstatSync(slotDir);}catch(e){if(!e||e.code!=="ENOENT"){process.stderr.write(String(e&&e.message||e));process.exit(1);}}',
+    'if(slotLstat&&slotLstat.isSymbolicLink()){process.stderr.write("slotProjectsDir is a symlink: "+slotDir);process.exit(2);}',
+    "fs.mkdirSync(slotDir,{recursive:true});",
+    "const slotReal=fs.realpathSync(slotDir);",
+    'if(!isInside(baseReal,slotReal)){process.stderr.write("slotProjectsDir escapes hostProjectsBase: "+slotDir+" -> "+slotReal);process.exit(2);}',
+  ].join("");
+  const res = await driver.exec(
+    muxHost,
+    ["node", "-e", mkdirContainmentScript, "--", normBase, normRunDir, slotProjectsDir],
+    {},
+  );
+  if (!res || res.code !== 0) {
+    const detail = (res?.stderr || res?.stdout || "").trim();
+    if (res?.code === 2) {
+      throw new ParityRefusalError(
+        "invalid-host-projects-slot",
+        `refused host projects slot "${slotProjectsDir}" on "${muxHost}": ${detail}`,
+      );
+    }
+    throw new Error(
+      `failed to create host projects slot "${slotProjectsDir}" on "${muxHost}": ${detail}`,
+    );
+  }
+  return slotProjectsDir;
 }
 
 export async function prepareHostWorkrexSlot({ driver, muxHost, hostSession, slotId }) {

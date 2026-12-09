@@ -40,6 +40,7 @@ import {
   cloneScratchRepo,
   collectHostFacts,
   loadHostTarget,
+  prepareHostProjectsSlot,
   prepareHostRun,
   prepareHostWorkrexSlot,
   resolveWorkrexPinName,
@@ -1171,8 +1172,17 @@ export async function runParity(options = {}) {
         laneHosts = buildHostLaneTable(hostPlan.operatorHosts, runPrefix, slotId, {
           targetHostName: host,
           targetHostHome: hostSession.hostHome,
+          mux,
         });
-        if (tool === "workrex") {
+        if (tool === "lane") {
+          await prepareHostProjectsSlot({
+            driver: activeDriver,
+            muxHost: hostPlan.muxHost,
+            hostSession,
+            slotId,
+            runPrefix,
+          });
+        } else if (tool === "workrex") {
           slotWorkrexNodeRoot = await prepareHostWorkrexSlot({
             driver: activeDriver,
             muxHost: hostPlan.muxHost,

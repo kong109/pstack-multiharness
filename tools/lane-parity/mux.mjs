@@ -454,21 +454,32 @@ export function resolveMuxServerEnv(mux, sourceEnv = {}, execCommand = null) {
   return {};
 }
 
-export function decodeHerdrSessionRef(ref) {
-  if (typeof ref !== "string" || !ref.startsWith("herdr:1:")) return null;
-  const encoded = ref.slice("herdr:1:".length);
+const REF_SCOPE_RANK = Object.freeze({
+  session: 3,
+  window: 2,
+  pane: 1,
+});
+
+function parseEncodedJsonRef(ref, prefix) {
+  if (typeof ref !== "string" || !ref.startsWith(prefix)) return null;
+  const encoded = ref.slice(prefix.length);
   if (!/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-    if (!parsed || typeof parsed !== "object") return null;
-    return {
-      workspaceId: nonEmpty(parsed.workspaceId) ? parsed.workspaceId : null,
-      tabId: nonEmpty(parsed.tabId) ? parsed.tabId : null,
-      paneId: nonEmpty(parsed.paneId) ? parsed.paneId : null,
-    };
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
+}
+
+export function decodeHerdrSessionRef(ref) {
+  const parsed = parseEncodedJsonRef(ref, "herdr:1:");
+  if (!parsed) return null;
+  return {
+    workspaceId: nonEmpty(parsed.workspaceId) ? parsed.workspaceId : null,
+    tabId: nonEmpty(parsed.tabId) ? parsed.tabId : null,
+    paneId: nonEmpty(parsed.paneId) ? parsed.paneId : null,
+  };
 }
 
 export function parseTmuxSessionRef(ref) {
@@ -481,6 +492,52 @@ export function parseTmuxSessionRef(ref) {
     paneId: match[3],
     epoch: match[4],
   };
+}
+
+function parseDriverRefIdentity(ref) {
+  const tmux = parseTmuxSessionRef(ref);
+  if (tmux) {
+    return {
+      scope: tmux.scope,
+      sessionKey: null,
+      paneKey: `tmux:${tmux.epoch}:${tmux.paneId}`,
+    };
+  }
+
+  const herdr = parseEncodedJsonRef(ref, "herdr:1:");
+  if (herdr) {
+    const scope =
+      typeof herdr.kind === "string" && Object.hasOwn(REF_SCOPE_RANK, herdr.kind)
+        ? herdr.kind
+        : null;
+    const sessionKey = nonEmpty(herdr.workspaceId) ? `herdr:ws:${herdr.workspaceId}` : null;
+    const paneKey = nonEmpty(herdr.paneId)
+      ? `herdr:pane:${herdr.paneId}`
+      : nonEmpty(herdr.tabId)
+        ? `herdr:tab:${herdr.tabId}`
+        : null;
+    return { scope, sessionKey, paneKey };
+  }
+
+  const tuios = parseEncodedJsonRef(ref, "tuios:1:");
+  if (tuios) {
+    const scope =
+      typeof tuios.kind === "string" && Object.hasOwn(REF_SCOPE_RANK, tuios.kind)
+        ? tuios.kind
+        : null;
+    const hostPart = nonEmpty(tuios.host) ? tuios.host : "";
+    const sessionKey = nonEmpty(tuios.session) ? `tuios:sess:${hostPart}:${tuios.session}` : null;
+    const paneKey = nonEmpty(tuios.windowId)
+      ? `tuios:win:${hostPart}:${tuios.session ?? ""}:${tuios.windowId}`
+      : null;
+    return { scope, sessionKey, paneKey };
+  }
+
+  return null;
+}
+
+function refScopeRank(identity) {
+  return identity?.scope ? (REF_SCOPE_RANK[identity.scope] ?? 0) : 0;
 }
 
 export function createDriverSessionAdapter({
@@ -562,8 +619,14 @@ export function createDriverSessionAdapter({
     async collectSessions(callerSession, prefix, candidateNames = []) {
       const descriptors = [];
       const seenRefs = new Set();
-      if (callerSession?.ref) seenRefs.add(callerSession.ref);
-      if (typeof callerSession === "string") seenRefs.add(callerSession);
+      const callerRef =
+        typeof callerSession === "string"
+          ? callerSession
+          : nonEmpty(callerSession?.ref)
+            ? callerSession.ref
+            : null;
+      if (callerRef) seenRefs.add(callerRef);
+      const callerIdentity = callerRef ? parseDriverRefIdentity(callerRef) : null;
 
       if (typeof driver.find === "function") {
         const names = new Set();
@@ -572,6 +635,8 @@ export function createDriverSessionAdapter({
             names.add(name);
           }
         }
+
+        const resolved = [];
         for (const label of names) {
           let ref = null;
           try {
@@ -591,6 +656,45 @@ export function createDriverSessionAdapter({
           if (!isAlive) continue;
           seenRefs.add(ref);
           createdRefs.add(ref);
+          const identity = parseDriverRefIdentity(ref);
+          if (callerIdentity?.paneKey && identity?.paneKey === callerIdentity.paneKey) {
+            continue;
+          }
+          resolved.push({ label, ref, identity });
+        }
+
+        const ownedSessionKeys = new Set();
+        for (const entry of resolved) {
+          if (entry.identity?.scope === "session" && entry.identity.sessionKey) {
+            ownedSessionKeys.add(entry.identity.sessionKey);
+          }
+        }
+
+        const deduped = [];
+        const byPaneKey = new Map();
+        for (const entry of resolved) {
+          if (
+            entry.identity?.scope !== "session" &&
+            entry.identity?.sessionKey &&
+            ownedSessionKeys.has(entry.identity.sessionKey)
+          ) {
+            continue;
+          }
+          const paneKey = entry.identity?.paneKey ?? null;
+          if (!paneKey) {
+            deduped.push(entry);
+            continue;
+          }
+          const existingIdx = byPaneKey.get(paneKey);
+          if (existingIdx === undefined) {
+            byPaneKey.set(paneKey, deduped.length);
+            deduped.push(entry);
+          } else if (refScopeRank(entry.identity) > refScopeRank(deduped[existingIdx].identity)) {
+            deduped[existingIdx] = entry;
+          }
+        }
+
+        for (const { label, ref } of deduped) {
           let kind = "session";
           let windowCount = 1;
           let blockCount = 1;

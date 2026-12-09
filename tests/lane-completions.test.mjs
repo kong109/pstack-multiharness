@@ -139,13 +139,17 @@ function checkShellSyntax(shellBin, script) {
  * @param {string} script
  * @param {string[]} words
  * @param {number} cword
- * @param {{ handles?: string[], branches?: string[] }} [mockDynamic]
+ * @param {{ handles?: string[], branches?: string[], wordbreaks?: string }} [mockDynamic]
  * @returns {string[]}
  */
 function evalBashCompletion(script, words, cword, mockDynamic = {}) {
   const handlesBody = (mockDynamic.handles ?? []).map((h) => `printf '%s\\n' '${h.replaceAll("'", "'\\''")}'`).join("; ");
   const branchesBody = (mockDynamic.branches ?? []).map((b) => `printf '%s\\n' '${b.replaceAll("'", "'\\''")}'`).join("; ");
   const quotedWords = words.map((w) => `'${w.replaceAll("'", "'\\''")}'`).join(" ");
+  const wbLine =
+    mockDynamic.wordbreaks !== undefined
+      ? `COMP_WORDBREAKS='${mockDynamic.wordbreaks.replaceAll("'", "'\\''")}'`
+      : `COMP_WORDBREAKS=' \t\n"><=;|&(:'`;
   const harness = [
     script,
     "lane() {",
@@ -159,6 +163,7 @@ function evalBashCompletion(script, words, cword, mockDynamic = {}) {
     "  fi",
     "  return 1",
     "}",
+    wbLine,
     `COMP_WORDS=(${quotedWords})`,
     `COMP_CWORD=${cword}`,
     "COMPREPLY=()",
@@ -327,10 +332,11 @@ describe("lane completions <shell>", () => {
     expect(zshScript).toContain("_lane_branches()");
     expect(zshScript).toContain("(${handles:#})");
     expect(zshScript).toContain("(${branches:#})");
-    expect(zshScript).toContain("compadd -a handles");
-    expect(zshScript).toContain("compadd -a branches");
-    expect(zshScript).toContain("_describe");
-    expect(zshScript).toContain("_arguments -s -S");
+    expect(zshScript).toContain('compadd "$@" -a handles');
+    expect(zshScript).toContain('compadd "$@" -a branches');
+    expect(zshScript).toContain('_describe');
+    expect(zshScript).toContain('_arguments -s -S');
+    expect(zshScript).toContain('[[ "${words[2]}" == "--" && $CURRENT -gt 2 ]] && return 0');
     expect(zshScript).toContain('if [ "$funcstack[1]" = "_lane" ]; then');
     expect(zshScript).toContain("compdef _lane lane");
 
@@ -385,6 +391,26 @@ describe("lane completions <shell>", () => {
       checkShellSyntax("zsh", generateCompletions("zsh", makeSyntheticCommands()));
       checkShellSyntax("zsh", generateCompletions("zsh", dynamicFlagCmds));
       checkShellSyntax("zsh", generateCompletions("zsh", []));
+
+      const zshScript = generateCompletions("zsh", commands);
+      const harness = [
+        "compdef() { :; }",
+        zshScript,
+        "lane() {",
+        '  if [[ "$1" == "_complete" && "$2" == "handles" ]]; then print -r -- "Alpha-Lane"; fi',
+        '  if [[ "$1" == "_complete" && "$2" == "branches" ]]; then print -r -- "Release/V2"; fi',
+        "}",
+        'compadd() { print -r -- "$*"; }',
+        "_lane_handles -M 'm:{a-z}={A-Z}' -J handles",
+        "_lane_branches -M 'm:{a-z}={A-Z}' -J branches",
+      ].join("\n");
+      const res = spawnSync("zsh", ["-c", harness], { encoding: "utf8" });
+      expect(res.error).toBeUndefined();
+      expect(res.status, `zsh compadd forwarding check failed:\n${res.stderr}`).toBe(0);
+      expect(res.stdout.trim().split("\n")).toEqual([
+        "-M m:{a-z}={A-Z} -J handles -a handles",
+        "-M m:{a-z}={A-Z} -J branches -a branches",
+      ]);
     },
   );
 
@@ -419,7 +445,7 @@ describe("lane completions <shell>", () => {
     expect(emptyElvish).toContain("[&]");
   });
 
-  test("generateCompletions attaches dynamic flag value hooks for merge --into and add --base", () => {
+  test("generateCompletions attaches dynamic flag value hooks for merge --into (branches), add --base (branches), and remote pull (handles)", () => {
     const noop = async () => 0;
     const cmds = [
       {
@@ -435,10 +461,33 @@ describe("lane completions <shell>", () => {
         name: "add",
         aliases: ["a"],
         summary: "Add a lane",
-        flags: [{ long: "--base", value: "ref", summary: "Base branch" }],
+        flags: [
+          { long: "--base", value: "ref", summary: "Base branch" },
+          { long: "--remote", value: "host", optionalValue: "space", summary: "Remote host" },
+          { long: "--background", short: "b", summary: "Run in background" },
+          { long: "--agent", short: "a", value: "name", summary: "Agent profile" },
+        ],
         positionals: [],
         subcommands: [],
         run: noop,
+      },
+      {
+        name: "remote",
+        aliases: [],
+        summary: "Manage remote lanes",
+        flags: [],
+        positionals: [],
+        subcommands: [
+          {
+            name: "pull",
+            aliases: [],
+            summary: "Pull a remote lane",
+            flags: [{ long: "--no-hooks", summary: "Skip hooks" }],
+            positionals: [{ name: "handle", required: false }],
+            subcommands: [],
+            run: noop,
+          },
+        ],
       },
     ];
 
@@ -455,14 +504,38 @@ describe("lane completions <shell>", () => {
 
     expect(
       evalBashCompletion(bashScript, ["lane", "merge", "--into", ""], 3, {
-        handles: ["alpha", "beta"],
+        handles: ["alpha"],
+        branches: ["main", "release/v2"],
       }),
-    ).toEqual(["alpha", "beta"]);
+    ).toEqual(["main", "release/v2"]);
     expect(
-      evalBashCompletion(bashScript, ["lane", "merge", "--into=al"], 2, {
-        handles: ["alpha", "beta"],
+      evalBashCompletion(bashScript, ["lane", "merge", ""], 2, {
+        handles: ["alpha"],
+        branches: ["main", "release/v2"],
       }),
-    ).toEqual(["--into=alpha"]);
+    ).toEqual(["alpha"]);
+
+    expect(
+      evalBashCompletion(bashScript, ["lane", "merge", "--into=re"], 2, {
+        branches: ["main", "release/v2"],
+      }),
+    ).toEqual(["release/v2"]);
+    expect(
+      evalBashCompletion(bashScript, ["lane", "merge", "--into", "=", "re"], 4, {
+        branches: ["main", "release/v2"],
+      }),
+    ).toEqual(["release/v2"]);
+    expect(
+      evalBashCompletion(bashScript, ["lane", "merge", "--into=re"], 2, {
+        branches: ["main", "release/v2"],
+        wordbreaks: ' \t\n"><;|&(:',
+      }),
+    ).toEqual(["--into=release/v2"]);
+    expect(
+      evalBashCompletion(bashScript, ["lane", "add", "--base=m"], 2, {
+        branches: ["main", "dev"],
+      }),
+    ).toEqual(["main"]);
     expect(
       evalBashCompletion(bashScript, ["lane", "add", "--base", "m"], 3, {
         branches: ["main", "dev"],
@@ -473,6 +546,40 @@ describe("lane completions <shell>", () => {
         branches: ["main", "feat/x"],
       }),
     ).toEqual(["main", "feat/x"]);
+
+    expect(
+      evalBashCompletion(bashScript, ["lane", "add", "--remote", ""], 3, {
+        branches: ["main", "dev"],
+      }),
+    ).toEqual([]);
+    expect(
+      evalBashCompletion(bashScript, ["lane", "add", "--remote", "-"], 3, {
+        branches: ["main", "dev"],
+      }),
+    ).toContain("--base");
+
+    expect(
+      evalBashCompletion(bashScript, ["lane", "add", "-ba", ""], 3, {
+        branches: ["main", "dev"],
+      }),
+    ).toEqual([]);
+    expect(
+      evalBashCompletion(bashScript, ["lane", "add", "-ab", ""], 3, {
+        branches: ["main", "dev"],
+      }),
+    ).toEqual(["main", "dev"]);
+
+    const remoteOnly = [cmds[2]];
+    for (const shell of SUPPORTED_SHELLS) {
+      const script = generateCompletions(shell, remoteOnly);
+      expect(script, `${shell} remote pull missing handles lookup`).toContain("lane _complete handles");
+      expect(script, `${shell} remote pull leaked branches lookup`).not.toContain("lane _complete branches");
+    }
+    expect(
+      evalBashCompletion(bashScript, ["lane", "remote", "pull", ""], 3, {
+        handles: ["alpha", "beta"],
+      }),
+    ).toEqual(["alpha", "beta"]);
 
     const bareMerge = [
       {
@@ -511,7 +618,9 @@ describe("lane completions <shell>", () => {
       "zsh",
     ]);
     expect(evalBashCompletion(liveBash, ["lane", "completions", "z"], 2)).toEqual(["zsh"]);
+    expect(evalBashCompletion(liveBash, ["lane", "completions", "bash", "z"], 3)).toEqual([]);
     expect(evalBashCompletion(liveBash, ["lane", "completions", "-"], 2)).toEqual(["-h", "--help"]);
+    expect(evalBashCompletion(liveBash, ["lane", "--", ""], 2)).toEqual([]);
     expect(
       evalBashCompletion(liveBash, ["lane", "rm", ""], 2, { handles: ["lane-a", "lane-b"] }),
     ).toEqual(["lane-a", "lane-b"]);
@@ -522,6 +631,8 @@ describe("lane completions <shell>", () => {
     const synBash = generateCompletions("bash", makeSyntheticCommands());
     expect(evalBashCompletion(synBash, ["lane", "manage", ""], 2)).toEqual(["pull", "pl"]);
     expect(evalBashCompletion(synBash, ["lane", "mg", "--cfg", "file.yaml", "pull", "-"], 5)).toEqual([
+      "-c",
+      "--cfg",
       "--no-hooks",
       "-h",
       "--help",

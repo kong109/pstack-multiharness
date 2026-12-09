@@ -37,27 +37,28 @@ import { loadCommands, UsageError } from "../cli.mjs";
 
 export const SUPPORTED_SHELLS = Object.freeze(["bash", "elvish", "fish", "powershell", "zsh"]);
 
-const HANDLE_COMMANDS = new Set([
-  "open",
-  "remove",
-  "rename",
-  "path",
-  "merge",
-  "rebase",
-  "close",
-  "send",
-  "capture",
-  "status",
-  "wait",
-  "run",
-  "shell",
+/** @type {ReadonlyMap<string, DynamicKind>} */
+const DYNAMIC_POSITIONALS = new Map([
+  ["open", "handles"],
+  ["remove", "handles"],
+  ["rename", "handles"],
+  ["path", "handles"],
+  ["merge", "handles"],
+  ["rebase", "handles"],
+  ["close", "handles"],
+  ["send", "handles"],
+  ["capture", "handles"],
+  ["status", "handles"],
+  ["wait", "handles"],
+  ["run", "handles"],
+  ["shell", "handles"],
+  ["remote pull", "handles"],
+  ["add", "branches"],
 ]);
-
-const BRANCH_COMMANDS = new Set(["add"]);
 
 /** @type {Readonly<Record<string, Readonly<Record<string, DynamicKind>>>>} */
 const DYNAMIC_FLAG_VALUES = Object.freeze({
-  merge: Object.freeze({ into: "handles" }),
+  merge: Object.freeze({ into: "branches" }),
   add: Object.freeze({ base: "branches" }),
 });
 
@@ -120,28 +121,40 @@ function sanitizeSummary(text) {
 /**
  * @param {Command} cmd
  * @param {string[]} parentPath
+ * @param {Command["flags"]} [inheritedRawFlags]
  * @returns {CompletionCommand}
  */
-function normalizeCommand(cmd, parentPath) {
+function normalizeCommand(cmd, parentPath, inheritedRawFlags = []) {
   const path = [...parentPath, cmd.name];
-  const isTopLevel = path.length === 1;
-  const knownFlagDynamics =
-    isTopLevel && Object.hasOwn(DYNAMIC_FLAG_VALUES, cmd.name)
-      ? DYNAMIC_FLAG_VALUES[cmd.name]
-      : {};
+  const pathKey = path.join(" ");
+  const knownFlagDynamics = Object.hasOwn(DYNAMIC_FLAG_VALUES, pathKey)
+    ? DYNAMIC_FLAG_VALUES[pathKey]
+    : {};
 
-  /** @type {CompletionFlag[]} */
-  const flags = [];
-  /** @type {Set<string>} */
-  const seenLong = new Set();
-  /** @type {Record<string, DynamicKind>} */
-  const flagValueDynamics = {};
+  /** @type {Map<string, CompletionFlag>} */
+  const flagMap = new Map();
+  /** @type {Map<string, string>} */
+  const shortOwner = new Map();
+  const ownRawFlags = cmd.flags ?? [];
 
-  for (const rawFlag of cmd.flags ?? []) {
+  for (const rawFlag of [...inheritedRawFlags, ...ownRawFlags]) {
     const long = normalizeLong(rawFlag.long);
-    if (!long || seenLong.has(long)) continue;
-    seenLong.add(long);
+    if (!long) continue;
+    const prev = flagMap.get(long);
+    if (prev?.short && shortOwner.get(prev.short) === long) {
+      shortOwner.delete(prev.short);
+    }
     const short = normalizeShort(rawFlag.short);
+    if (short) {
+      const displacedLong = shortOwner.get(short);
+      if (displacedLong && displacedLong !== long) {
+        const displaced = flagMap.get(displacedLong);
+        if (displaced) {
+          flagMap.set(displacedLong, { ...displaced, short: null });
+        }
+      }
+      shortOwner.set(short, long);
+    }
     const hasValue = typeof rawFlag.value === "string" && rawFlag.value.length > 0;
     /** @type {FlagValueMode} */
     const valueMode = !hasValue
@@ -153,11 +166,7 @@ function normalizeCommand(cmd, parentPath) {
           : "required";
     const valueName = hasValue ? rawFlag.value : null;
     const dynamic = Object.hasOwn(knownFlagDynamics, long) ? knownFlagDynamics[long] : null;
-    if (dynamic) {
-      flagValueDynamics[`--${long}`] = dynamic;
-      if (short) flagValueDynamics[`-${short}`] = dynamic;
-    }
-    flags.push({
+    flagMap.set(long, {
       long,
       short,
       valueMode,
@@ -168,10 +177,11 @@ function normalizeCommand(cmd, parentPath) {
     });
   }
 
-  if (!seenLong.has("help")) {
-    flags.push({
+  if (!flagMap.has("help")) {
+    const helpShort = shortOwner.has("h") ? null : "h";
+    flagMap.set("help", {
       long: "help",
-      short: "h",
+      short: helpShort,
       valueMode: "none",
       repeat: false,
       valueName: null,
@@ -180,21 +190,26 @@ function normalizeCommand(cmd, parentPath) {
     });
   }
 
-  const subcommands = (cmd.subcommands ?? [])
-    .filter((sub) => sub && sub.hidden !== true)
-    .map((sub) => normalizeCommand(sub, path));
-
-  /** @type {DynamicKind | null} */
-  let dynamicPositional = null;
-  if (isTopLevel) {
-    if (HANDLE_COMMANDS.has(cmd.name)) dynamicPositional = "handles";
-    else if (BRANCH_COMMANDS.has(cmd.name)) dynamicPositional = "branches";
+  const flags = [...flagMap.values()];
+  /** @type {Record<string, DynamicKind>} */
+  const flagValueDynamics = {};
+  for (const flag of flags) {
+    if (flag.dynamic) {
+      flagValueDynamics[`--${flag.long}`] = flag.dynamic;
+      if (flag.short) flagValueDynamics[`-${flag.short}`] = flag.dynamic;
+    }
   }
 
-  const staticPositionals =
-    isTopLevel && Object.hasOwn(STATIC_POSITIONAL_VALUES, cmd.name)
-      ? [...STATIC_POSITIONAL_VALUES[cmd.name]]
-      : null;
+  const nextInherited = [...inheritedRawFlags, ...ownRawFlags];
+  const subcommands = (cmd.subcommands ?? [])
+    .filter((sub) => sub && sub.hidden !== true)
+    .map((sub) => normalizeCommand(sub, path, nextInherited));
+
+  const dynamicPositional = DYNAMIC_POSITIONALS.get(pathKey) ?? null;
+
+  const staticPositionals = Object.hasOwn(STATIC_POSITIONAL_VALUES, pathKey)
+    ? [...STATIC_POSITIONAL_VALUES[pathKey]]
+    : null;
 
   const aliases = [...(cmd.aliases ?? [])];
 
@@ -468,6 +483,40 @@ function renderBash(model) {
   lines.push("}");
   lines.push("");
 
+  const hasShortValueFlags = allCommands.some((cmd) =>
+    cmd.flags.some((f) => f.short && (f.valueMode === "required" || f.valueMode === "space-optional")),
+  );
+  if (hasShortValueFlags) {
+    lines.push("_lane_short_cluster() {");
+    lines.push('    local word="$1"');
+    lines.push('    local req="$2"');
+    lines.push('    local opt="$3"');
+    lines.push('    local len=${#word}');
+    lines.push("    local j ch");
+    lines.push("    for (( j = 1; j < len; j++ )); do");
+    lines.push('        ch="${word:j:1}"');
+    lines.push('        if [[ -n "$req" && "$req" == *"$ch"* ]]; then');
+    lines.push("            if [[ $((j + 1)) -eq $len ]]; then");
+    lines.push("                skip_next=1");
+    lines.push('                pending_flag="-${ch}"');
+    lines.push("            fi");
+    lines.push("            return 0");
+    lines.push("        fi");
+    lines.push('        if [[ -n "$opt" && "$opt" == *"$ch"* ]]; then');
+    lines.push("            if [[ $((j + 1)) -eq $len ]]; then");
+    lines.push("                skip_if_non_flag=1");
+    lines.push('                pending_flag="-${ch}"');
+    lines.push("                return 0");
+    lines.push("            fi");
+    lines.push('            if [[ "${word:j+1:1}" == "=" ]]; then');
+    lines.push("                return 0");
+    lines.push("            fi");
+    lines.push("        fi");
+    lines.push("    done");
+    lines.push("}");
+    lines.push("");
+  }
+
   lines.push("_lane() {");
   lines.push("    local cur prev words cword");
   lines.push("    COMPREPLY=()");
@@ -487,21 +536,41 @@ function renderBash(model) {
   lines.push("    local after_dd=0");
   lines.push("    local skip_next=0");
   lines.push("    local skip_if_non_flag=0");
+  lines.push('    local pending_flag=""');
+  lines.push("    local pos_count=0");
   lines.push("    local i w");
   lines.push("    for (( i = 1; i < cword; i++ )); do");
   lines.push('        w="${words[i]}"');
   lines.push("        if [[ $after_dd -eq 1 ]]; then");
+  lines.push('            if [[ -n "$cmd_path" ]]; then');
+  lines.push("                pos_count=$((pos_count + 1))");
+  lines.push("            fi");
   lines.push("            continue");
   lines.push("        fi");
   lines.push("        if [[ $skip_next -eq 1 ]]; then");
+  lines.push('            if [[ "$w" == "=" && "$pending_flag" == --* ]]; then');
+  lines.push("                continue");
+  lines.push("            fi");
   lines.push("            skip_next=0");
+  lines.push('            pending_flag=""');
   lines.push("            continue");
   lines.push("        fi");
   lines.push("        if [[ $skip_if_non_flag -eq 1 ]]; then");
+  lines.push('            if [[ "$w" == "=" && "$pending_flag" == --* ]]; then');
+  lines.push("                skip_if_non_flag=0");
+  lines.push("                skip_next=1");
+  lines.push("                continue");
+  lines.push("            fi");
   lines.push("            skip_if_non_flag=0");
+  lines.push('            pending_flag=""');
   lines.push('            if [[ "$w" != -* ]]; then');
   lines.push("                continue");
   lines.push("            fi");
+  lines.push("        fi");
+  lines.push('        if [[ "$w" == "=" && $i -gt 1 && "${words[i-1]}" == --* ]]; then');
+  lines.push("            skip_next=1");
+  lines.push('            pending_flag="${words[i-1]}"');
+  lines.push("            continue");
   lines.push("        fi");
   lines.push('        if [[ "$w" == "--" ]]; then');
   lines.push("            after_dd=1");
@@ -512,6 +581,14 @@ function renderBash(model) {
   lines.push('                case "$cmd_path" in');
   for (const cmd of allCommands) {
     const { requiredValueFlags, spaceOptionalFlags } = separateValueFlagsFor(cmd);
+    const shortReqChars = cmd.flags
+      .filter((f) => f.short && f.valueMode === "required")
+      .map((f) => f.short)
+      .join("");
+    const shortOptChars = cmd.flags
+      .filter((f) => f.short && f.valueMode === "space-optional")
+      .map((f) => f.short)
+      .join("");
     if (requiredValueFlags.length === 0 && spaceOptionalFlags.length === 0) continue;
     const key = cmd.path.join("/");
     lines.push(`                    ${quotePosixSingle(key)})`);
@@ -519,11 +596,20 @@ function renderBash(model) {
     if (requiredValueFlags.length > 0) {
       lines.push(`                            ${requiredValueFlags.map(quotePosixSingle).join("|")})`);
       lines.push("                                skip_next=1");
+      lines.push('                                pending_flag="$w"');
       lines.push("                                ;;");
     }
     if (spaceOptionalFlags.length > 0) {
       lines.push(`                            ${spaceOptionalFlags.map(quotePosixSingle).join("|")})`);
       lines.push("                                skip_if_non_flag=1");
+      lines.push('                                pending_flag="$w"');
+      lines.push("                                ;;");
+    }
+    if (shortReqChars.length > 0 || shortOptChars.length > 0) {
+      lines.push("                            -[!-]?*)");
+      lines.push(
+        `                                _lane_short_cluster "$w" ${quotePosixSingle(shortReqChars)} ${quotePosixSingle(shortOptChars)}`,
+      );
       lines.push("                                ;;");
     }
     lines.push("                        esac");
@@ -539,7 +625,7 @@ function renderBash(model) {
     lines.push('                case "$w" in');
     for (const cmd of model.commands) {
       const pats = cmd.tokens.map(quotePosixSingle).join("|");
-      lines.push(`                    ${pats}) cmd_path=${quotePosixSingle(cmd.name)} ;;`);
+      lines.push(`                    ${pats}) cmd_path=${quotePosixSingle(cmd.name)}; pos_count=0 ;;`);
     }
     lines.push("                esac");
   }
@@ -552,23 +638,27 @@ function renderBash(model) {
     for (const sub of cmd.subcommands) {
       const pats = sub.tokens.map(quotePosixSingle).join("|");
       const subKey = sub.path.join("/");
-      lines.push(`                    ${pats}) cmd_path=${quotePosixSingle(subKey)} ;;`);
+      lines.push(`                    ${pats}) cmd_path=${quotePosixSingle(subKey)}; pos_count=0 ;;`);
     }
+    lines.push("                    *) pos_count=$((pos_count + 1)) ;;");
     lines.push("                esac");
     lines.push("                ;;");
   }
+  lines.push("            *)");
+  lines.push("                pos_count=$((pos_count + 1))");
+  lines.push("                ;;");
   lines.push("        esac");
   lines.push("    done");
   lines.push("");
 
-  lines.push("    if [[ $after_dd -eq 0 && $skip_next -eq 1 ]]; then");
+  lines.push('    if [[ $after_dd -eq 0 && ( $skip_next -eq 1 || ( $skip_if_non_flag -eq 1 && "$cur" != -* ) ) ]]; then');
   lines.push('        case "$cmd_path" in');
   for (const cmd of allCommands) {
     const entries = Object.entries(cmd.flagValueDynamics);
     if (entries.length === 0) continue;
     const key = cmd.path.join("/");
     lines.push(`            ${quotePosixSingle(key)})`);
-    lines.push('                case "$prev" in');
+    lines.push('                case "$pending_flag" in');
     for (const [flagTok, kind] of entries) {
       const helper = kind === "handles" ? "_lane_handles" : "_lane_branches";
       lines.push(`                    ${quotePosixSingle(flagTok)}) ${helper} "$cur"; return 0 ;;`);
@@ -595,10 +685,12 @@ function renderBash(model) {
       const helper = kind === "handles" ? "_lane_handles" : "_lane_branches";
       lines.push(`                    ${quotePosixSingle(flagTok)})`);
       lines.push(`                        ${helper} "$val_part"`);
-      lines.push("                        local idx");
-      lines.push('                        for (( idx = 0; idx < ${#COMPREPLY[@]}; idx++ )); do');
-      lines.push('                            COMPREPLY[idx]="${flag_part}=${COMPREPLY[idx]}"');
-      lines.push("                        done");
+      lines.push('                        if [[ "${COMP_WORDBREAKS-}" != *=* ]]; then');
+      lines.push("                            local idx");
+      lines.push('                            for (( idx = 0; idx < ${#COMPREPLY[@]}; idx++ )); do');
+      lines.push('                                COMPREPLY[idx]="${flag_part}=${COMPREPLY[idx]}"');
+      lines.push("                            done");
+      lines.push("                        fi");
       lines.push("                        return 0");
       lines.push("                        ;;");
     }
@@ -611,7 +703,10 @@ function renderBash(model) {
 
   lines.push('    case "$cmd_path" in');
   lines.push("        '')");
-  lines.push('            if [[ $after_dd -eq 0 && "$cur" == -* ]]; then');
+  lines.push("            if [[ $after_dd -eq 1 ]]; then");
+  lines.push("                return 0");
+  lines.push("            fi");
+  lines.push('            if [[ "$cur" == -* ]]; then');
   if (globalFlagList.length > 0) {
     lines.push(`                _lane_reply_words "$cur" ${globalFlagList.map(quotePosixSingle).join(" ")}`);
   } else {
@@ -640,9 +735,11 @@ function renderBash(model) {
       lines.push(`            _lane_reply_words "$cur" ${subTokens.map(quotePosixSingle).join(" ")}`);
     }
     if (cmd.staticPositionals && cmd.staticPositionals.length > 0) {
+      lines.push("            if [[ $pos_count -eq 0 ]]; then");
       lines.push(
-        `            _lane_reply_words "$cur" ${cmd.staticPositionals.map(quotePosixSingle).join(" ")}`,
+        `                _lane_reply_words "$cur" ${cmd.staticPositionals.map(quotePosixSingle).join(" ")}`,
       );
+      lines.push("            fi");
     }
     if (cmd.dynamicPositional === "handles") {
       lines.push('            _lane_handles "$cur"');
@@ -726,7 +823,7 @@ function renderZsh(model) {
     lines.push("    local -a handles");
     lines.push('    handles=("${(@f)$(lane _complete handles 2>/dev/null)}")');
     lines.push("    handles=(${handles:#})");
-    lines.push("    (( ${#handles} )) && compadd -a handles");
+    lines.push('    (( ${#handles} )) && compadd "$@" -a handles');
     lines.push("}");
     lines.push("");
   }
@@ -736,7 +833,7 @@ function renderZsh(model) {
     lines.push("    local -a branches");
     lines.push('    branches=("${(@f)$(lane _complete branches 2>/dev/null)}")');
     lines.push("    branches=(${branches:#})");
-    lines.push("    (( ${#branches} )) && compadd -a branches");
+    lines.push('    (( ${#branches} )) && compadd "$@" -a branches');
     lines.push("}");
     lines.push("");
   }
@@ -835,6 +932,8 @@ function renderZsh(model) {
   lines.push("    emulate -L zsh");
   lines.push("    setopt extended_glob");
   lines.push("    setopt no_nomatch");
+  lines.push("");
+  lines.push('    [[ "${words[2]}" == "--" && $CURRENT -gt 2 ]] && return 0');
   lines.push("");
   lines.push("    local context state state_descr line");
   lines.push("    typeset -A opt_args");
@@ -1113,9 +1212,13 @@ function renderPowershell(model) {
   lines.push("    $expectValue = $false");
   lines.push("    $expectOptValue = $false");
   lines.push("    $prev = ''");
+  lines.push("    $posCount = 0");
   lines.push("    foreach ($tok in $tokens) {");
   lines.push("        $prev = $tok");
-  lines.push("        if ($afterDoubleDash) { continue }");
+  lines.push("        if ($afterDoubleDash) {");
+  lines.push("            if ($commandPath -ne '') { $posCount++ }");
+  lines.push("            continue");
+  lines.push("        }");
   lines.push("        if ($expectValue) { $expectValue = $false; continue }");
   lines.push("        if ($expectOptValue) {");
   lines.push("            $expectOptValue = $false");
@@ -1134,12 +1237,15 @@ function renderPowershell(model) {
   lines.push("        }");
   lines.push("        if ($transitions.ContainsKey($commandPath) -and $transitions[$commandPath].ContainsKey($tok)) {");
   lines.push("            $commandPath = $transitions[$commandPath][$tok]");
+  lines.push("            $posCount = 0");
+  lines.push("        } elseif ($commandPath -ne '') {");
+  lines.push("            $posCount++");
   lines.push("        }");
   lines.push("    }");
   lines.push("");
 
   lines.push("    $candidates = @()");
-  lines.push("    if (-not $afterDoubleDash -and $expectValue) {");
+  lines.push("    if (-not $afterDoubleDash -and ($expectValue -or ($expectOptValue -and -not $wordToComplete.StartsWith('-')))) {");
   lines.push("        switch ($commandPath) {");
   for (const cmd of allCommands) {
     const entries = Object.entries(cmd.flagValueDynamics);
@@ -1168,6 +1274,7 @@ function renderPowershell(model) {
   lines.push("    switch ($commandPath) {");
 
   lines.push("        '' {");
+  lines.push("            if ($afterDoubleDash) { return @() }");
   lines.push("            if ($isFlag) {");
   for (const flag of model.globalFlags) {
     if (flag.short) {
@@ -1213,11 +1320,13 @@ function renderPowershell(model) {
       }
     }
     if (cmd.staticPositionals && cmd.staticPositionals.length > 0) {
+      lines.push("                if ($posCount -eq 0) {");
       for (const val of cmd.staticPositionals) {
         lines.push(
-          `                $candidates += [CompletionResult]::new(${quotePsToken(val)}, ${quotePsToken(val)}, [CompletionResultType]::ParameterValue, ${quotePsSummary(val)})`,
+          `                    $candidates += [CompletionResult]::new(${quotePsToken(val)}, ${quotePsToken(val)}, [CompletionResultType]::ParameterValue, ${quotePsSummary(val)})`,
         );
       }
+      lines.push("                }");
     }
     if (cmd.dynamicPositional === "handles") {
       lines.push("                foreach ($item in (& $getHandles)) {");
@@ -1371,9 +1480,14 @@ function renderElvish(model) {
   lines.push("    var expect-value = $false");
   lines.push("    var expect-opt-value = $false");
   lines.push("    var prev = ''");
+  lines.push("    var pos-count = 0");
+  lines.push("    var cur = $words[-1]");
   lines.push("    for word $words[1..-1] {");
   lines.push("        set prev = $word");
-  lines.push("        if $after-dd { continue }");
+  lines.push("        if $after-dd {");
+  lines.push("            if (not-eq $command 'lane') { set pos-count = (+ $pos-count 1) }");
+  lines.push("            continue");
+  lines.push("        }");
   lines.push("        if $expect-value { set expect-value = $false; continue }");
   lines.push("        if $expect-opt-value {");
   lines.push("            set expect-opt-value = $false");
@@ -1392,10 +1506,13 @@ function renderElvish(model) {
   lines.push("        }");
   lines.push("        if (and (has-key $transitions $command) (has-key $transitions[$command] $word)) {");
   lines.push("            set command = $transitions[$command][$word]");
+  lines.push("            set pos-count = 0");
+  lines.push("        } elif (not-eq $command 'lane') {");
+  lines.push("            set pos-count = (+ $pos-count 1)");
   lines.push("        }");
   lines.push("    }");
 
-  lines.push("    if (and (not $after-dd) $expect-value) {");
+  lines.push("    if (and (not $after-dd) (or $expect-value (and $expect-opt-value (not (str:has-prefix $cur '-'))))) {");
   lines.push("        if (and (has-key $dynamic-flag-values $command) (has-key $dynamic-flag-values[$command] $prev)) {");
   lines.push("            var kind = $dynamic-flag-values[$command][$prev]");
   if (model.usesHandles) {
@@ -1410,6 +1527,7 @@ function renderElvish(model) {
 
   lines.push("    var handlers = [");
   lines.push("        &'lane'= {");
+  lines.push("            if $after-dd { return }");
   for (const flag of model.globalFlags) {
     if (flag.short) {
       lines.push(`            cand ${quoteElvishToken(`-${flag.short}`)} ${quoteElvishSummary(flag.summary)}`);
@@ -1438,9 +1556,11 @@ function renderElvish(model) {
       }
     }
     if (cmd.staticPositionals && cmd.staticPositionals.length > 0) {
+      lines.push("            if (eq $pos-count 0) {");
       for (const val of cmd.staticPositionals) {
-        lines.push(`            cand ${quoteElvishToken(val)} ''`);
+        lines.push(`                cand ${quoteElvishToken(val)} ''`);
       }
+      lines.push("            }");
     }
     if (cmd.dynamicPositional === "handles") {
       lines.push("            complete-handles");

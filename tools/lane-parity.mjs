@@ -10,10 +10,12 @@ export { ParityTimeoutError, runParity };
 export const USAGE = `Usage: tools/lane-parity.mjs [options]
 
 Options:
-  --prefix <text>           Prefix for run handles, branches, and Rex sessions
+  --prefix <text>           Prefix for run handles, branches, and sessions
+  --host <name>             Run {host} parity cases against a configured remote host
+  --mux <id>                Run lane through a chosen multiplexer driver (rex, tuios, herdr, tmux)
   --workrex <path>          Absolute path to the workrex binary (refuses wrapper scripts)
-  --only <workrex>          Run only workrex
-  --write-baseline <file>   Write normalized workrex results to JSON
+  --only <workrex|lane>     Run only workrex or only lane
+  --write-baseline <file>   Write normalized workrex (or lane with --only lane) results to JSON
   --baseline <file>         Compare lane against a saved baseline JSON
   --strict                  Exit non-zero if any case reports missing
   --cases <path>            Directory or .mjs file of parity cases
@@ -24,6 +26,8 @@ Options:
 export function parseCliArgs(argv) {
   const opts = {
     prefix: undefined,
+    host: undefined,
+    mux: undefined,
     workrexPath: undefined,
     only: undefined,
     writeBaseline: undefined,
@@ -36,6 +40,8 @@ export function parseCliArgs(argv) {
 
   const valueFlags = new Map([
     ["--prefix", "prefix"],
+    ["--host", "host"],
+    ["--mux", "mux"],
     ["--workrex", "workrexPath"],
     ["--only", "only"],
     ["--write-baseline", "writeBaseline"],

@@ -1,0 +1,1891 @@
+import { describe, expect, test } from "bun:test";
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmod, link, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
+import {
+  createDriver,
+  decodeRef,
+  encodeRef,
+  groupedSessionLabel,
+  herdrArgs,
+  ratioFromPercentage,
+  REPORTED_AGENT_KINDS,
+  translateKey,
+  wrapForNonPosixShell,
+} from "../plugins/pstack/skills/lane/scripts/lib/drivers/herdr.mjs";
+import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
+import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
+
+/**
+ * @param {string} startSentinel
+ * @param {string} endSentinel
+ * @param {{ code?: number | null, stdout?: string, stderr?: string, timedOut?: boolean, spawnError?: string | null }} payload
+ * @param {{ wrapWidth?: number, banner?: string }} [opts]
+ * @returns {string}
+ */
+function frameExecOutput(startSentinel, endSentinel, payload, opts = {}) {
+  const encoded = Buffer.from(
+    JSON.stringify({
+      code: payload.code ?? 0,
+      signal: null,
+      stdout: Buffer.from(payload.stdout ?? "", "utf8").toString("base64"),
+      stderr: Buffer.from(payload.stderr ?? "", "utf8").toString("base64"),
+      timedOut: Boolean(payload.timedOut),
+      spawnError: payload.spawnError ?? null,
+    }),
+    "utf8",
+  ).toString("base64");
+
+  let body = encoded;
+  if (opts.wrapWidth && opts.wrapWidth > 0) {
+    const chunks = [];
+    for (let i = 0; i < encoded.length; i += opts.wrapWidth) {
+      chunks.push(encoded.slice(i, i + opts.wrapWidth));
+    }
+    body = chunks.join("\n");
+  }
+  const prefix = opts.banner ? `${opts.banner}\n` : "";
+  return `${prefix}${startSentinel}${body}${endSentinel}\n`;
+}
+
+/**
+ * @param {(args: string[], opts: any) => any} runHandler
+ * @param {(socketPath: string, requestObj: any, ctrl: any) => void} [socketHandler]
+ */
+function createFakeTransport(runHandler, socketHandler) {
+  /** @type {Array<{ args: string[], opts: any }>} */
+  const calls = [];
+  /** @type {Array<{ socketPath: string, requestObj: any, closed: boolean, emitMessage: (msg: any) => void, emitError: (err: Error) => void, emitClose: () => void }>} */
+  const sockets = [];
+
+  const transport = {
+    async run(args, opts = {}) {
+      calls.push({ args: [...args], opts });
+      const res = await runHandler(args, opts);
+      return {
+        code: res?.code ?? 0,
+        stdout: res?.stdout ?? "",
+        stderr: res?.stderr ?? "",
+        timedOut: Boolean(res?.timedOut),
+        ...(res?.spawnError ? { spawnError: res.spawnError } : {}),
+      };
+    },
+    connectSocket(socketPath, requestObj, handlers = {}) {
+      const record = {
+        socketPath,
+        requestObj,
+        closed: false,
+        emitMessage(msg) {
+          if (!record.closed) handlers.onMessage?.(msg, JSON.stringify(msg));
+        },
+        emitError(err) {
+          if (!record.closed) handlers.onError?.(err);
+        },
+        emitClose() {
+          if (!record.closed) {
+            record.closed = true;
+            handlers.onClose?.();
+          }
+        },
+      };
+      sockets.push(record);
+      if (handlers.signal?.aborted) {
+        record.closed = true;
+        queueMicrotask(() => handlers.onClose?.());
+      } else {
+        handlers.signal?.addEventListener(
+          "abort",
+          () => {
+            record.closed = true;
+          },
+          { once: true },
+        );
+        if (typeof socketHandler === "function") {
+          socketHandler(socketPath, requestObj, record);
+        }
+      }
+      return {
+        close() {
+          record.closed = true;
+        },
+      };
+    },
+  };
+
+  return { transport, calls, sockets };
+}
+
+/**
+ * @param {string[]} args
+ * @returns {string[]}
+ */
+function stripPrefix(args) {
+  if ((args[0] === "--machine" || args[0] === "--session") && args.length >= 2) {
+    return args.slice(2);
+  }
+  return args;
+}
+
+/**
+ * @param {string[]} args
+ * @returns {Record<string, string>}
+ */
+function extractEnvFlags(args) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--env" && i + 1 < args.length) {
+      const pair = args[i + 1];
+      const eq = pair.indexOf("=");
+      if (eq > 0) out[pair.slice(0, eq)] = pair.slice(eq + 1);
+      i += 1;
+    }
+  }
+  return out;
+}
+
+describe("Herdr driver pure helpers & contract shape", () => {
+  test("createDriver() and loadDriver('herdr') satisfy assertDriver and omit statusMany", async () => {
+    const direct = createDriver();
+    assertDriver(direct);
+    expect(direct.id).toBe("herdr");
+    expect(direct.statusMany).toBeUndefined();
+
+    const loaded = await loadDriver("herdr");
+    assertDriver(loaded);
+    expect(loaded.id).toBe("herdr");
+    expect(loaded.statusMany).toBeUndefined();
+  });
+
+  test("encodeRef and decodeRef roundtrip and reject malformed refs", () => {
+    const ref = {
+      v: 1,
+      kind: "window",
+      host: "linux-box",
+      workspaceId: "ws-1",
+      tabId: "tab-2",
+      paneId: "pane-3",
+    };
+    const encoded = encodeRef(ref);
+    expect(encoded.startsWith("herdr:1:")).toBe(true);
+    expect(decodeRef(encoded)).toEqual(ref);
+
+    const localSessionRef = {
+      v: 1,
+      kind: "session",
+      host: null,
+      workspaceId: "ws-local",
+      tabId: null,
+      paneId: null,
+    };
+    expect(decodeRef(encodeRef(localSessionRef))).toEqual(localSessionRef);
+
+    for (const bad of [
+      "",
+      null,
+      undefined,
+      42,
+      "rex:1:abc",
+      "herdr:1:",
+      "herdr:1:!!!bad!!!",
+      `herdr:1:${Buffer.from("not-json").toString("base64url")}`,
+      `herdr:1:${Buffer.from(JSON.stringify({ v: 2, kind: "window", host: null, workspaceId: "ws", tabId: null, paneId: null })).toString("base64url")}`,
+      `herdr:1:${Buffer.from(JSON.stringify({ v: 1, kind: "other", host: null, workspaceId: "ws", tabId: null, paneId: null })).toString("base64url")}`,
+      `herdr:1:${Buffer.from(JSON.stringify({ v: 1, kind: "pane", host: null, workspaceId: "", tabId: null, paneId: "p1" })).toString("base64url")}`,
+      `herdr:1:${Buffer.from(JSON.stringify({ v: 1, kind: "pane", host: "", workspaceId: "ws", tabId: null, paneId: "p1" })).toString("base64url")}`,
+    ]) {
+      expect(() => decodeRef(bad)).toThrow(LaneError);
+    }
+
+    expect(() => encodeRef({ v: 1, kind: "bad", host: null, workspaceId: "ws", tabId: null, paneId: null })).toThrow(LaneError);
+    expect(() => encodeRef({ v: 1, kind: "pane", host: null, workspaceId: "", tabId: null, paneId: "p1" })).toThrow(LaneError);
+  });
+
+  test("every session-accepting method rejects malformed session references with LaneError", async () => {
+    const { transport } = createFakeTransport(() => ({ code: 0, stdout: "{}" }));
+    const driver = createDriver({ transport, env: {} });
+    const bad = "not-a-herdr-ref";
+
+    await expect(driver.send(bad, "hi", { submit: true, paste: false })).rejects.toThrow(LaneError);
+    await expect(driver.keys(bad, ["Enter"])).rejects.toThrow(LaneError);
+    await expect(driver.capture(bad, {})).rejects.toThrow(LaneError);
+    await expect(driver.status(bad)).rejects.toThrow(LaneError);
+    await expect(driver.watch(bad, () => {}, new AbortController().signal)).rejects.toThrow(LaneError);
+    await expect(driver.alive(bad)).rejects.toThrow(LaneError);
+    await expect(driver.rename(bad, "next")).rejects.toThrow(LaneError);
+    await expect(driver.focus(bad)).rejects.toThrow(LaneError);
+    await expect(driver.close(bad)).rejects.toThrow(LaneError);
+    await expect(driver.isCurrent(bad)).rejects.toThrow(LaneError);
+    await expect(driver.split(bad, { cwd: "/tmp", split: "horizontal" })).rejects.toThrow(LaneError);
+  });
+
+  test("herdrArgs builds local, named-session, and remote machine argument lists", () => {
+    expect(herdrArgs(null, ["status", "--json"])).toEqual(["status", "--json"]);
+    expect(herdrArgs(null, ["status", "--json"], "probe-iso")).toEqual([
+      "--session",
+      "probe-iso",
+      "status",
+      "--json",
+    ]);
+    expect(herdrArgs("linux-box", ["api", "snapshot"], "probe-iso")).toEqual([
+      "--machine",
+      "linux-box",
+      "api",
+      "snapshot",
+    ]);
+  });
+
+  test("translateKey converts tmux key names to Herdr canonical names", () => {
+    const cases = [
+      ["Enter", "enter"],
+      ["Escape", "esc"],
+      ["Tab", "tab"],
+      ["BTab", "shift+tab"],
+      ["S-Tab", "shift+tab"],
+      ["Space", "space"],
+      ["BSpace", "backspace"],
+      ["DC", "delete"],
+      ["IC", "insert"],
+      ["Up", "up"],
+      ["Down", "down"],
+      ["Left", "left"],
+      ["Right", "right"],
+      ["Home", "home"],
+      ["End", "end"],
+      ["PPage", "pageup"],
+      ["NPage", "pagedown"],
+      ["PageUp", "pageup"],
+      ["PageDown", "pagedown"],
+      ["PgUp", "pageup"],
+      ["PgDn", "pagedown"],
+      ["F1", "f1"],
+      ["F12", "f12"],
+      ["C-c", "ctrl+c"],
+      ["C-d", "ctrl+d"],
+      ["C-C", "ctrl+c"],
+      ["M-x", "alt+x"],
+      ["C-S-a", "ctrl+shift+a"],
+      ["C-S-A", "ctrl+shift+a"],
+      ["M-Left", "alt+left"],
+      ["C-M-Escape", "ctrl+alt+esc"],
+      ["q", "q"],
+    ];
+    for (const [tmuxKey, expected] of cases) {
+      expect(translateKey(tmuxKey)).toBe(expected);
+    }
+    expect(() => translateKey("")).toThrow(LaneError);
+    expect(() => translateKey(null)).toThrow(LaneError);
+  });
+
+  test("groupedSessionLabel implements source_tab naming and local collision suffix", () => {
+    expect(
+      groupedSessionLabel({ callerTabLabel: "", callerWorkspaceLabel: "main", project: "alpha", isLocal: true }),
+    ).toBe("alpha");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "Window 89abcdef",
+        callerWorkspaceLabel: "main",
+        project: "alpha",
+        isLocal: true,
+      }),
+    ).toBe("alpha");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "feature-tab",
+        callerWorkspaceLabel: "main",
+        project: "alpha",
+        isLocal: true,
+      }),
+    ).toBe("feature-tab");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "alpha",
+        callerWorkspaceLabel: "alpha",
+        project: "alpha",
+        isLocal: true,
+      }),
+    ).toBe("alpha (worktrees)");
+    expect(
+      groupedSessionLabel({
+        callerTabLabel: "alpha",
+        callerWorkspaceLabel: "alpha",
+        project: "alpha",
+        isLocal: false,
+      }),
+    ).toBe("alpha");
+    expect(
+      groupedSessionLabel({ callerTabLabel: null, callerWorkspaceLabel: null, project: "", isLocal: true }),
+    ).toBe("worktrees");
+  });
+
+  test("wrapForNonPosixShell leaves POSIX/Windows shells untouched and wraps fish/nu/csh/tcsh", () => {
+    const cmd = "FOO='bar' echo hi";
+    for (const untouched of [
+      "sh",
+      "bash",
+      "zsh",
+      "-zsh",
+      "/bin/bash",
+      "dash",
+      "ksh",
+      "mksh",
+      "ash",
+      "pdksh",
+      "pwsh",
+      "pwsh.exe",
+      "powershell",
+      "cmd",
+      "login",
+      "/usr/bin/login",
+      null,
+    ]) {
+      expect(wrapForNonPosixShell(cmd, untouched)).toBe(cmd);
+    }
+    expect(wrapForNonPosixShell(cmd, "fish")).toBe("sh -c 'FOO=\\'bar\\' echo hi'");
+    expect(wrapForNonPosixShell("echo a\\b 'c'", "fish")).toBe("sh -c 'echo a\\\\b \\'c\\''");
+    expect(wrapForNonPosixShell('echo "hi"', "nu")).toBe('sh -c "echo \\"hi\\""');
+    expect(wrapForNonPosixShell('echo "hi"', "nushell")).toBe('sh -c "echo \\"hi\\""');
+    expect(wrapForNonPosixShell(cmd, "/usr/bin/csh")).toBe("sh -c 'FOO='\\''bar'\\'' echo hi'");
+    expect(wrapForNonPosixShell(cmd, "tcsh")).toBe("sh -c 'FOO='\\''bar'\\'' echo hi'");
+  });
+
+  test("ratioFromPercentage converts percentage to clamped target-pane ratio", () => {
+    expect(ratioFromPercentage(undefined)).toBe(0.5);
+    expect(ratioFromPercentage(30)).toBe(0.7);
+    expect(ratioFromPercentage(50)).toBe(0.5);
+    expect(ratioFromPercentage(100)).toBe(0.05);
+    expect(ratioFromPercentage(1)).toBe(0.95);
+    expect(ratioFromPercentage(0)).toBe(0.5);
+  });
+
+  test("reportsState matches the 22 built-in screen-detected CLIs plus kiro-cli alias", () => {
+    const driver = createDriver();
+    const expectedReported = [
+      "pi",
+      "claude",
+      "codex",
+      "gemini",
+      "cursor",
+      "devin",
+      "agy",
+      "cline",
+      "opencode",
+      "copilot",
+      "kimi",
+      "kiro",
+      "kiro-cli",
+      "droid",
+      "amp",
+      "grok",
+      "hermes",
+      "kilo",
+      "qodercli",
+      "qwen",
+      "letta",
+      "maki",
+      "muse",
+    ];
+    for (const kind of expectedReported) {
+      expect(REPORTED_AGENT_KINDS.has(kind)).toBe(true);
+      expect(driver.reportsState(kind)).toBe(true);
+    }
+    for (const kind of ["omp", "mastracode", "vibe", "unknown-cli", ""]) {
+      expect(driver.reportsState(kind)).toBe(false);
+    }
+  });
+});
+
+describe("Herdr driver local exec & put behavior", () => {
+  test("local exec runs argv directly with cwd/env/exit code and timeout returns code 1 (not 124)", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "herdr-local-exec-"));
+    try {
+      const driver = createDriver();
+      const ok = await driver.exec(
+        null,
+        [
+          process.execPath,
+          "-e",
+          'process.stdout.write(JSON.stringify({cwd:process.cwd(),v:process.env.LANE_T}));process.stderr.write("err-msg");',
+        ],
+        { cwd: tmp, env: { LANE_T: "yes" } },
+      );
+      expect(ok.code).toBe(0);
+      expect(ok.stderr).toBe("err-msg");
+      expect(JSON.parse(ok.stdout).v).toBe("yes");
+
+      const fail = await driver.exec(null, [process.execPath, "-e", "process.exit(9)"], { cwd: tmp });
+      expect(fail.code).toBe(9);
+
+      const timed = await driver.exec(null, [process.execPath, "-e", "setTimeout(()=>{},60000)"], {
+        timeoutMs: 80,
+      });
+      expect(timed.code).toBe(1);
+      expect(timed.code).not.toBe(124);
+      expect(timed.stderr).toContain("timed out");
+
+      await expect(driver.exec(null, [], {})).rejects.toThrow(LaneError);
+      await expect(driver.exec(null, ["bad\0arg"], {})).rejects.toThrow(LaneError);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("local put creates parent dirs, preserves mode, and replaces atomically preserving hard links", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "herdr-local-put-"));
+    try {
+      const driver = createDriver();
+      const src = join(tmp, "src.sh");
+      const dst = join(tmp, "nested", "dst.sh");
+      const hardlink = join(tmp, "orig-link.sh");
+
+      await writeFile(src, "v1\n", "utf8");
+      await chmod(src, 0o755);
+      await driver.put(null, src, dst);
+      expect(await readFile(dst, "utf8")).toBe("v1\n");
+      expect((await stat(dst)).mode & 0o777).toBe(0o755);
+
+      await link(dst, hardlink);
+      await writeFile(src, "v2\n", "utf8");
+      await driver.put(null, src, dst);
+      expect(await readFile(dst, "utf8")).toBe("v2\n");
+      expect(await readFile(hardlink, "utf8")).toBe("v1\n");
+
+      await expect(driver.put(null, "", dst)).rejects.toThrow(LaneError);
+      await expect(driver.put(null, src, "")).rejects.toThrow(LaneError);
+      await expect(driver.put(null, join(tmp, "missing.txt"), dst)).rejects.toThrow(LaneError);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Herdr driver fake-transport unit tests (all 19 methods, local & remote)", () => {
+  for (const host of [null, "linux-box"]) {
+    const label = host === null ? "local (host=null)" : `remote (host=${host})`;
+    const expectPrefixAndNoDoubleDash = (args) => {
+      if (host === null) {
+        expect(args[0]).not.toBe("--machine");
+      } else {
+        expect(args.slice(0, 2)).toEqual(["--machine", host]);
+      }
+      expect(args).not.toContain("--");
+    };
+
+    test(`${label}: available and epoch`, async () => {
+      let mode = "ok";
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "status") {
+          if (mode === "ok") {
+            return { stdout: JSON.stringify({ server: { running: true, compatible: true, socket: "/tmp/h.sock" } }) };
+          }
+          if (mode === "incompatible") {
+            return { stdout: JSON.stringify({ server: { running: true, compatible: false } }) };
+          }
+          return { stdout: JSON.stringify({ server: { running: false, compatible: null } }) };
+        }
+        if (sub[0] === "api" && sub[1] === "snapshot") {
+          if (mode === "ok") {
+            return { stdout: JSON.stringify({ result: { type: "session_snapshot", snapshot: { workspaces: [], tabs: [], panes: [] } } }) };
+          }
+          return { code: 1, stderr: '{"error":{"code":"server_not_running","message":"down"}}' };
+        }
+        return { code: 1, stderr: "unexpected" };
+      });
+
+      const driver = createDriver({ transport, env: {} });
+      expect(await driver.available(host)).toBe(true);
+      expect(await driver.epoch(host)).toBeNull();
+
+      mode = host === null ? "incompatible" : "down";
+      expect(await driver.available(host)).toBe(false);
+
+      mode = "down";
+      expect(await driver.available(host)).toBe(false);
+
+      for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+    });
+
+    test(`${label}: send (type & paste & multiline), keys, capture, alive, rename, focus, close`, async () => {
+      const winRef = encodeRef({
+        v: 1,
+        kind: "window",
+        host,
+        workspaceId: "ws-1",
+        tabId: "tab-1",
+        paneId: "pane-1",
+      });
+      const sessRef = encodeRef({
+        v: 1,
+        kind: "session",
+        host,
+        workspaceId: "ws-2",
+        tabId: "tab-2",
+        paneId: "pane-2",
+      });
+      const paneRef = encodeRef({
+        v: 1,
+        kind: "pane",
+        host,
+        workspaceId: "ws-1",
+        tabId: "tab-1",
+        paneId: "pane-3",
+      });
+
+      const sleeps = [];
+      let socketFocusOk = true;
+      const { transport, calls, sockets } = createFakeTransport(
+        (args) => {
+          const sub = stripPrefix(args);
+          if (sub[0] === "status") {
+            return { stdout: JSON.stringify({ server: { running: true, socket: "/tmp/herdr-test.sock" } }) };
+          }
+          if (sub[0] === "pane" && sub[1] === "read") {
+            return { stdout: "\x1b[32mline1\x1b[0m\nline2\nline3\n" };
+          }
+          if (sub[0] === "pane" && sub[1] === "get") {
+            if (sub[2] === "pane-3") {
+              return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "pane not found" } }) };
+            }
+            return { stdout: JSON.stringify({ result: { type: "pane_info", pane: { pane_id: sub[2] } } }) };
+          }
+          if (sub[0] === "agent" && sub[1] === "focus") {
+            return { code: 1, stderr: JSON.stringify({ error: { code: "agent_not_found", message: "no agent" } }) };
+          }
+          if (sub[0] === "pane" && sub[1] === "close" && sub[2] === "pane-3") {
+            return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "already closed" } }) };
+          }
+          return { code: 0, stdout: JSON.stringify({ result: { type: "ok" } }) };
+        },
+        (_sockPath, req, ctrl) => {
+          queueMicrotask(() => {
+            if (req.method === "pane.focus") {
+              if (socketFocusOk) ctrl.emitMessage({ id: req.id, result: { type: "ok" } });
+              else ctrl.emitMessage({ id: req.id, error: { code: "internal", message: "socket failed" } });
+            }
+          });
+        },
+      );
+
+      const driver = createDriver({
+        transport,
+        env: {},
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+
+      await driver.send(winRef, "hello", { submit: true, paste: false });
+      await driver.send(winRef, "m1\nm2", { submit: true, paste: false });
+      await driver.send(winRef, "p1\np2", { submit: true, paste: true });
+      await driver.send(winRef, "no-submit", { submit: false, paste: true });
+      await driver.keys(winRef, ["C-c", "Escape", "BTab", "Enter"]);
+      await driver.keys(winRef, []);
+
+      expect(await driver.capture(winRef, {})).toBe("\x1b[32mline1\x1b[0m\nline2\nline3\n");
+      expect(await driver.capture(winRef, { lines: 2 })).toBe("line2\nline3");
+      expect(await driver.capture(winRef, { lines: 0 })).toBe("");
+
+      expect(await driver.alive(winRef)).toBe(true);
+      expect(await driver.alive(paneRef)).toBe(false);
+
+      await driver.rename(winRef, "renamed-tab");
+      await driver.rename(sessRef, "renamed-ws");
+      await driver.rename(paneRef, "renamed-pane");
+
+      await driver.focus(winRef);
+      if (host === null) {
+        expect(sockets.length).toBe(1);
+        expect(sockets[0].requestObj.method).toBe("pane.focus");
+        expect(sockets[0].requestObj.params).toEqual({ pane_id: "pane-1" });
+
+        socketFocusOk = false;
+        await driver.focus(sessRef);
+      } else {
+        await driver.focus(sessRef);
+      }
+
+      await driver.close(paneRef);
+      await driver.close(winRef);
+      await driver.close(sessRef);
+
+      const stripped = calls.map((c) => stripPrefix(c.args));
+      expect(stripped).toContainEqual(["pane", "send-text", "pane-1", "hello"]);
+      expect(stripped).toContainEqual(["pane", "send-text", "pane-1", "\x1b[200~p1\np2\x1b[201~"]);
+      expect(stripped).toContainEqual(["pane", "send-text", "pane-1", "\x1b[200~no-submit\x1b[201~"]);
+      expect(stripped).toContainEqual(["pane", "send-keys", "pane-1", "enter"]);
+      expect(stripped).toContainEqual(["pane", "send-keys", "pane-1", "ctrl+c", "esc", "shift+tab", "enter"]);
+      expect(stripped).toContainEqual(["pane", "read", "pane-1", "--source", "recent-unwrapped"]);
+      expect(stripped).toContainEqual(["pane", "read", "pane-1", "--source", "recent-unwrapped", "--lines", "2"]);
+      expect(stripped).toContainEqual(["tab", "rename", "tab-1", "renamed-tab"]);
+      expect(stripped).toContainEqual(["workspace", "rename", "ws-2", "renamed-ws"]);
+      expect(stripped).toContainEqual(["pane", "rename", "pane-3", "renamed-pane"]);
+      expect(stripped).toContainEqual(["workspace", "focus", "ws-2"]);
+      expect(stripped).toContainEqual(["tab", "focus", "tab-2"]);
+      expect(stripped).toContainEqual(["agent", "focus", "pane-2"]);
+      expect(stripped).toContainEqual(["pane", "close", "pane-3"]);
+      expect(stripped).toContainEqual(["tab", "close", "tab-1"]);
+      expect(stripped).toContainEqual(["workspace", "close", "ws-2"]);
+
+      expect(sleeps).toEqual([100, 100]);
+
+      for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+    });
+
+    test(`${label}: open (window, session, multi-pane, group, focus, zoom, run, argv) and split`, async () => {
+      let splitSeq = 0;
+      let tabSeq = 0;
+      let wsSeq = 0;
+      let shellForProcessInfo = "fish";
+
+      const { transport, calls } = createFakeTransport(
+        (args) => {
+          const sub = stripPrefix(args);
+          if (sub[0] === "status") {
+            return { stdout: JSON.stringify({ server: { running: true, socket: "/tmp/h.sock" } }) };
+          }
+          if (sub[0] === "api" && sub[1] === "snapshot") {
+            return {
+              stdout: JSON.stringify({
+                result: {
+                  type: "session_snapshot",
+                  snapshot: {
+                    focused_workspace_id: "ws-base",
+                    focused_tab_id: "tab-caller",
+                    focused_pane_id: "pane-caller",
+                    workspaces: [
+                      { workspace_id: "ws-base", label: "alpha", active_tab_id: "tab-caller" },
+                      { workspace_id: "ws-grp-existing", label: "existing-group", active_tab_id: "tab-ge" },
+                    ],
+                    tabs: [
+                      { tab_id: "tab-caller", workspace_id: "ws-base", label: "alpha" },
+                      { tab_id: "tab-ge", workspace_id: "ws-grp-existing", label: "t0" },
+                    ],
+                    panes: [
+                      { pane_id: "pane-caller", workspace_id: "ws-base", tab_id: "tab-caller", focused: true },
+                    ],
+                  },
+                },
+              }),
+            };
+          }
+          if (sub[0] === "workspace" && sub[1] === "create") {
+            wsSeq += 1;
+            return {
+              stdout: JSON.stringify({
+                result: {
+                  type: "workspace_created",
+                  workspace: { workspace_id: `ws-new-${wsSeq}` },
+                  tab: { tab_id: `tab-ws-${wsSeq}` },
+                  root_pane: { pane_id: `pane-ws-${wsSeq}` },
+                },
+              }),
+            };
+          }
+          if (sub[0] === "tab" && sub[1] === "create") {
+            tabSeq += 1;
+            return {
+              stdout: JSON.stringify({
+                result: {
+                  type: "tab_created",
+                  tab: { tab_id: `tab-new-${tabSeq}` },
+                  root_pane: { pane_id: `pane-tab-${tabSeq}` },
+                },
+              }),
+            };
+          }
+          if (sub[0] === "pane" && sub[1] === "split") {
+            splitSeq += 1;
+            return {
+              stdout: JSON.stringify({
+                result: {
+                  type: "pane_info",
+                  pane: { pane_id: `pane-sp-${splitSeq}`, workspace_id: "ws-base", tab_id: "tab-new-1" },
+                },
+              }),
+            };
+          }
+          if (sub[0] === "pane" && sub[1] === "process-info") {
+            return {
+              stdout: JSON.stringify({
+                result: {
+                  type: "pane_process_info",
+                  process_info: {
+                    pane_id: sub[3],
+                    foreground_processes: [{ pid: 100, name: shellForProcessInfo }],
+                  },
+                },
+              }),
+            };
+          }
+          return { code: 0, stdout: JSON.stringify({ result: { type: "ok" } }) };
+        },
+        (_sockPath, req, ctrl) => {
+          queueMicrotask(() => {
+            if (req.method === "pane.focus") {
+              ctrl.emitMessage({ id: req.id, result: { type: "ok" } });
+            }
+          });
+        },
+      );
+
+      const driver = createDriver({
+        transport,
+        env: { HERDR_WORKSPACE_ID: "ws-base", HERDR_TAB_ID: "tab-caller" },
+        execNodeBin: "node",
+      });
+
+      const winRef = await driver.open(host, {
+        name: "win-one",
+        cwd: "/repo",
+        env: { BASE: "1" },
+        mode: "window",
+        focus: false,
+        windows: [
+          {
+            panes: [
+              { name: "p0", run: "echo hi", env: { P0: "a" } },
+              { name: "p1", argv: ["node", "-e", "1"], agent: true, split: "horizontal", percentage: 30, zoom: true },
+              { name: "skipped", run: "echo skip" },
+              { name: "p3", run: "echo bottom", split: "vertical", target: 0 },
+            ],
+          },
+        ],
+      });
+
+      expect(decodeRef(winRef)).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        workspaceId: "ws-base",
+        tabId: "tab-new-1",
+        paneId: "pane-sp-1",
+      });
+
+      const stripped1 = calls.map((c) => stripPrefix(c.args));
+      expect(stripped1.some((a) => a[0] === "workspace" && a[1] === "focus")).toBe(false);
+      expect(stripped1.some((a) => a[0] === "tab" && a[1] === "focus")).toBe(false);
+      expect(stripped1).toContainEqual(["pane", "rename", "pane-tab-1", "p0"]);
+      expect(stripped1).toContainEqual(["pane", "rename", "pane-sp-1", "p1"]);
+      expect(stripped1).toContainEqual(["pane", "rename", "pane-sp-2", "p3"]);
+      expect(stripped1).toContainEqual(["pane", "zoom", "pane-sp-1", "--on"]);
+      expect(stripped1).toContainEqual(["pane", "run", "pane-tab-1", "sh -c 'echo hi'"]);
+      const split1Args = stripped1.find((a) => a[0] === "pane" && a[1] === "split" && a[2] === "pane-tab-1" && a[4] === "right");
+      expect(split1Args).toBeDefined();
+      expect(split1Args).toContain("--ratio");
+      expect(split1Args).toContain("0.7");
+      expect(split1Args).toContain("--no-focus");
+      const split1Env = extractEnvFlags(split1Args);
+      expect(split1Env.BASE).toBe("1");
+      expect(JSON.parse(Buffer.from(split1Env.LANE_HERDR_ARGV, "base64").toString("utf8"))).toEqual([
+        "node",
+        "-e",
+        "1",
+      ]);
+      expect(split1Env.LANE_HERDR_E).toBe("base64");
+      const run1 = stripped1.find((a) => a[0] === "pane" && a[1] === "run" && a[2] === "pane-sp-1");
+      expect(run1[3].startsWith('exec node -e "')).toBe(true);
+      const split2Args = stripped1.find((a) => a[0] === "pane" && a[1] === "split" && a[4] === "down");
+      expect(split2Args[2]).toBe("pane-tab-1");
+
+      calls.length = 0;
+      shellForProcessInfo = "pwsh.exe";
+      await driver.open(host, {
+        name: "grp-tab",
+        cwd: "/repo",
+        mode: "window",
+        group: { project: "alpha" },
+        focus: false,
+        windows: [{ panes: [{ argv: ["node", "-v"] }] }],
+      });
+      if (host === null) {
+        const grpWsCreate = calls.map((c) => stripPrefix(c.args)).find((a) => a[0] === "workspace" && a[1] === "create");
+        expect(grpWsCreate).toBeDefined();
+        const labelIdx = grpWsCreate.indexOf("--label");
+        expect(grpWsCreate[labelIdx + 1]).toBe("alpha (worktrees)");
+      } else {
+        const grpTabCreate = calls.map((c) => stripPrefix(c.args)).find((a) => a[0] === "tab" && a[1] === "create");
+        expect(grpTabCreate).toBeDefined();
+        expect(grpTabCreate[grpTabCreate.indexOf("--workspace") + 1]).toBe("ws-base");
+      }
+      const pwshRun = calls.map((c) => stripPrefix(c.args)).find((a) => a[0] === "pane" && a[1] === "run");
+      expect(pwshRun[3]).toContain("& node -e");
+      expect(pwshRun[3]).toContain("exit $LASTEXITCODE");
+
+      calls.length = 0;
+      shellForProcessInfo = "zsh";
+      const expectedWsNum = wsSeq + 1;
+      const sessRef = await driver.open(host, {
+        name: "sess-multi",
+        cwd: "/repo",
+        mode: "session",
+        focus: true,
+        windows: [
+          { name: "editor", panes: [{ run: "vim" }] },
+          { name: "logs", panes: [{ run: "tail -f log", focus: true }] },
+        ],
+      });
+      const decodedSess = decodeRef(sessRef);
+      expect(decodedSess.kind).toBe("session");
+      expect(decodedSess.tabId).toBe(`tab-ws-${expectedWsNum}`);
+      expect(decodedSess.paneId).toBe(`pane-ws-${expectedWsNum}`);
+      const sessCalls = calls.map((c) => stripPrefix(c.args));
+      expect(sessCalls).toContainEqual(["tab", "rename", `tab-ws-${expectedWsNum}`, "editor"]);
+      expect(sessCalls).toContainEqual(["pane", "run", `pane-ws-${expectedWsNum}`, "vim"]);
+
+      calls.length = 0;
+      const childRef = await driver.split(winRef, {
+        cwd: "/repo",
+        split: "vertical",
+        percentage: 25,
+        name: "helper",
+        run: "echo split",
+        focus: true,
+        zoom: true,
+      });
+      expect(decodeRef(childRef).kind).toBe("pane");
+      const spCalls = calls.map((c) => stripPrefix(c.args));
+      const spCall = spCalls.find((a) => a[0] === "pane" && a[1] === "split");
+      expect(spCall).toEqual([
+        "pane",
+        "split",
+        "pane-sp-1",
+        "--direction",
+        "down",
+        "--ratio",
+        "0.75",
+        "--cwd",
+        "/repo",
+        "--focus",
+      ]);
+      expect(spCalls).toContainEqual(["pane", "rename", "pane-sp-3", "helper"]);
+      expect(spCalls).toContainEqual(["pane", "run", "pane-sp-3", "echo split"]);
+      expect(spCalls).toContainEqual(["pane", "zoom", "pane-sp-3", "--on"]);
+
+      for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+    });
+
+    test(`${label}: find (exact, prefix non-match, workspace vs tab), adopt, isCurrent`, async () => {
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "api" && sub[1] === "snapshot") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                type: "session_snapshot",
+                snapshot: {
+                  focused_workspace_id: "ws-2",
+                  focused_tab_id: "tab-2a",
+                  focused_pane_id: "pane-2a",
+                  workspaces: [
+                    { workspace_id: "ws-1", label: "proj-alpha", active_tab_id: "tab-1a" },
+                    { workspace_id: "ws-2", label: "proj-beta", active_tab_id: "tab-2a" },
+                  ],
+                  tabs: [
+                    { tab_id: "tab-1a", workspace_id: "ws-1", label: "shared-tab" },
+                    { tab_id: "tab-2a", workspace_id: "ws-2", label: "shared-tab" },
+                    { tab_id: "tab-2b", workspace_id: "ws-2", label: "unique-tab" },
+                  ],
+                  panes: [
+                    { pane_id: "pane-1a", workspace_id: "ws-1", tab_id: "tab-1a", focused: true },
+                    { pane_id: "pane-2a", workspace_id: "ws-2", tab_id: "tab-2a", focused: true },
+                    { pane_id: "pane-2b", workspace_id: "ws-2", tab_id: "tab-2b", focused: false },
+                  ],
+                },
+              },
+            }),
+          };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({
+        transport,
+        env: { HERDR_WORKSPACE_ID: "ws-1", HERDR_TAB_ID: "tab-1a", HERDR_PANE_ID: "pane-1a" },
+      });
+
+      const foundWs = await driver.find(host, "proj-alpha");
+      expect(decodeRef(foundWs)).toEqual({
+        v: 1,
+        kind: "session",
+        host,
+        workspaceId: "ws-1",
+        tabId: "tab-1a",
+        paneId: "pane-1a",
+      });
+
+      expect(await driver.find(host, "proj-alp")).toBeNull();
+      expect(await driver.find(host, "unique-ta")).toBeNull();
+      expect(await driver.find(host, "")).toBeNull();
+
+      const foundShared = await driver.find(host, "shared-tab");
+      expect(decodeRef(foundShared).workspaceId).toBe(host === null ? "ws-1" : "ws-2");
+
+      expect(decodeRef(await driver.adopt(host, "pane-2b"))).toEqual({
+        v: 1,
+        kind: "pane",
+        host,
+        workspaceId: "ws-2",
+        tabId: "tab-2b",
+        paneId: "pane-2b",
+      });
+      expect(decodeRef(await driver.adopt(host, "tab-2b"))).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        workspaceId: "ws-2",
+        tabId: "tab-2b",
+        paneId: "pane-2b",
+      });
+      expect(decodeRef(await driver.adopt(host, "ws-2"))).toEqual({
+        v: 1,
+        kind: "session",
+        host,
+        workspaceId: "ws-2",
+        tabId: "tab-2a",
+        paneId: "pane-2a",
+      });
+      expect(await driver.adopt(host, "does-not-exist")).toBeNull();
+
+      expect(await driver.isCurrent(foundWs)).toBe(host === null);
+      const tab1Ref = encodeRef({ v: 1, kind: "window", host, workspaceId: "ws-1", tabId: "tab-1a", paneId: "pane-1a" });
+      const pane1Ref = encodeRef({ v: 1, kind: "pane", host, workspaceId: "ws-1", tabId: "tab-1a", paneId: "pane-1a" });
+      const otherRef = encodeRef({ v: 1, kind: "pane", host, workspaceId: "ws-2", tabId: "tab-2b", paneId: "pane-2b" });
+      expect(await driver.isCurrent(tab1Ref)).toBe(host === null);
+      expect(await driver.isCurrent(pane1Ref)).toBe(host === null);
+      expect(await driver.isCurrent(otherRef)).toBe(false);
+
+      for (const call of calls) expectPrefixAndNoDoubleDash(call.args);
+    });
+  }
+});
+
+describe("Herdr driver remote exec & remote put via disposable pane", () => {
+  test("remote exec captures stdout/stderr/code, handles timeout (code 1 not 124) & spawnError, and always closes tab/workspace", async () => {
+    let scenario = "ok";
+    let hasWorkspace = true;
+    const closedTargets = [];
+    let lastSentinels = { start: "", end: "" };
+
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "api" && sub[1] === "snapshot") {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              type: "session_snapshot",
+              snapshot: {
+                workspaces: hasWorkspace ? [{ workspace_id: "ws-1", label: "main" }] : [],
+                tabs: [],
+                panes: [],
+              },
+            },
+          }),
+        };
+      }
+      if ((sub[0] === "tab" || sub[0] === "workspace") && sub[1] === "create") {
+        const envFlags = extractEnvFlags(sub);
+        const payload = JSON.parse(Buffer.from(envFlags.LANE_HERDR_P, "base64").toString("utf8"));
+        lastSentinels = { start: payload.startSentinel, end: payload.endSentinel };
+        if (sub[0] === "tab") {
+          return {
+            stdout: JSON.stringify({
+              result: { tab: { tab_id: "tab-exec-1" }, root_pane: { pane_id: "pane-exec-1" } },
+            }),
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: {
+              workspace: { workspace_id: "ws-exec-1" },
+              tab: { tab_id: "tab-exec-w" },
+              root_pane: { pane_id: "pane-exec-w" },
+            },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return {
+          stdout: JSON.stringify({
+            result: { process_info: { pane_id: sub[3], foreground_processes: [{ pid: 5, name: "bash" }] } },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        if (scenario === "ok") {
+          return {
+            stdout: frameExecOutput(
+              lastSentinels.start,
+              lastSentinels.end,
+              { code: 7, stdout: "out-val", stderr: "err-val" },
+              { wrapWidth: 16, banner: "welcome" },
+            ),
+          };
+        }
+        if (scenario === "timeout") {
+          return {
+            stdout: frameExecOutput(lastSentinels.start, lastSentinels.end, {
+              code: null,
+              stdout: "partial",
+              stderr: "",
+              timedOut: true,
+            }),
+          };
+        }
+        return {
+          stdout: frameExecOutput(lastSentinels.start, lastSentinels.end, {
+            code: null,
+            spawnError: "ENOENT",
+          }),
+        };
+      }
+      if ((sub[0] === "tab" || sub[0] === "workspace") && sub[1] === "close") {
+        closedTargets.push(`${sub[0]}:${sub[2]}`);
+        return { code: 0, stdout: "{}" };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+
+    const res = await driver.exec("linux-box", ["git", "status"], { cwd: "/repo", env: { K: "V" }, timeoutMs: 5000 });
+    expect(res).toEqual({ code: 7, stdout: "out-val", stderr: "err-val" });
+    expect(closedTargets).toEqual(["tab:tab-exec-1"]);
+
+    hasWorkspace = false;
+    scenario = "timeout";
+    const timed = await driver.exec("linux-box", ["sleep", "60"], { timeoutMs: 100 });
+    expect(timed.code).toBe(1);
+    expect(timed.code).not.toBe(124);
+    expect(timed.stdout).toBe("partial");
+    expect(closedTargets).toEqual(["tab:tab-exec-1", "workspace:ws-exec-1"]);
+
+    scenario = "spawnError";
+    await expect(driver.exec("linux-box", ["missing-bin"], {})).rejects.toThrow(LaneError);
+    expect(closedTargets).toEqual(["tab:tab-exec-1", "workspace:ws-exec-1", "workspace:ws-exec-1"]);
+
+    for (const c of calls) expect(c.args).not.toContain("--");
+  });
+
+  test("remote put transfers small files in 1 exec and large files (>16 KB b64) in chunks", async () => {
+    const receivedPayloads = [];
+    let lastSentinels = { start: "", end: "" };
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "api" && sub[1] === "snapshot") {
+        return {
+          stdout: JSON.stringify({
+            result: { snapshot: { workspaces: [{ workspace_id: "ws-1" }], tabs: [], panes: [] } },
+          }),
+        };
+      }
+      if (sub[0] === "tab" && sub[1] === "create") {
+        const envFlags = extractEnvFlags(sub);
+        const payload = JSON.parse(Buffer.from(envFlags.LANE_HERDR_P, "base64").toString("utf8"));
+        lastSentinels = { start: payload.startSentinel, end: payload.endSentinel };
+        receivedPayloads.push(payload);
+        return {
+          stdout: JSON.stringify({
+            result: { tab: { tab_id: "tab-put" }, root_pane: { pane_id: "pane-put" } },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return {
+          stdout: JSON.stringify({
+            result: { process_info: { pane_id: "pane-put", foreground_processes: [{ pid: 1, name: "bash" }] } },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        return { stdout: frameExecOutput(lastSentinels.start, lastSentinels.end, { code: 0 }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const smallBytes = Buffer.from("hello-small");
+    const largeBytes = Buffer.alloc(30_000, 0x41);
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      readLocal: async (p) => (p.includes("large") ? largeBytes : smallBytes),
+      statLocal: async () => ({ mode: 0o100644 }),
+    });
+
+    await driver.put("linux-box", "/local/small.txt", "/remote/small.txt");
+    expect(receivedPayloads.length).toBe(1);
+    expect(Buffer.from(receivedPayloads[0].env.LANE_PUT_DATA, "base64").toString("utf8")).toBe("hello-small");
+
+    receivedPayloads.length = 0;
+    await driver.put("linux-box", "/local/large.bin", "/remote/large.bin");
+    expect(receivedPayloads.length).toBe(3);
+    const reassembled = Buffer.concat(
+      receivedPayloads.map((p) => Buffer.from(p.env.LANE_PUT_DATA, "base64")),
+    );
+    expect(reassembled.equals(largeBytes)).toBe(true);
+  });
+
+  test("remote chunked put cleans up temporary file when a mid-transfer chunk fails", async () => {
+    let execCount = 0;
+    const scripts = [];
+    let lastSentinels = { start: "", end: "" };
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "api" && sub[1] === "snapshot") {
+        return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: "ws-1" }], tabs: [], panes: [] } } }) };
+      }
+      if (sub[0] === "tab" && sub[1] === "create") {
+        execCount += 1;
+        const envFlags = extractEnvFlags(sub);
+        const payload = JSON.parse(Buffer.from(envFlags.LANE_HERDR_P, "base64").toString("utf8"));
+        lastSentinels = { start: payload.startSentinel, end: payload.endSentinel };
+        scripts.push(payload.argv[2]);
+        return { stdout: JSON.stringify({ result: { tab: { tab_id: "tab-p" }, root_pane: { pane_id: "pane-p" } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return { stdout: JSON.stringify({ result: { process_info: { pane_id: "pane-p", foreground_processes: [{ pid: 1, name: "bash" }] } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        const code = execCount === 2 ? 1 : 0;
+        return {
+          stdout: frameExecOutput(lastSentinels.start, lastSentinels.end, {
+            code,
+            stderr: code === 1 ? "disk full" : "",
+          }),
+        };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      readLocal: async () => Buffer.alloc(30_000, 0x42),
+      statLocal: async () => ({ mode: 0o100644 }),
+    });
+
+    await expect(driver.put("linux-box", "/local/big.bin", "/remote/big.bin")).rejects.toThrow(LaneError);
+    expect(scripts.length).toBe(3);
+    expect(scripts[2]).toContain("unlinkSync");
+  });
+});
+
+describe("Herdr driver status & watch behavior", () => {
+  test("status handles gone, shell foreground, unreported non-shell, stable changedAt, advancing activeAt, and unreachable host", async () => {
+    let clockMs = Date.parse("2026-12-09T01:00:00.500Z");
+    let paneState = "gone";
+    let agentStatus = "working";
+    let stateChangeSeq = 1;
+    let revision = 10;
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "pane" && sub[1] === "get") {
+        if (paneState === "gone") {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "gone" } }) };
+        }
+        if (paneState === "unreachable") {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "server_not_running", message: "server down" } }) };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: {
+              pane: {
+                pane_id: "pane-1",
+                terminal_title_stripped: "Working Title",
+                agent_status: paneState === "reported" ? agentStatus : "unknown",
+                revision,
+              },
+            },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        if (paneState === "shell") {
+          return {
+            stdout: JSON.stringify({
+              result: { process_info: { pane_id: "pane-1", foreground_processes: [{ pid: 10, name: "zsh" }] } },
+            }),
+          };
+        }
+        if (paneState === "empty-fg") {
+          return {
+            stdout: JSON.stringify({
+              result: { process_info: { pane_id: "pane-1", foreground_processes: [] } },
+            }),
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: {
+              process_info: {
+                pane_id: "pane-1",
+                foreground_processes: [
+                  { pid: 10, name: "zsh" },
+                  { pid: 20, name: "/usr/local/bin/claude" },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      if (sub[0] === "agent" && sub[1] === "get") {
+        if (paneState !== "reported") {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "agent_not_found", message: "no agent" } }) };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: {
+              agent: {
+                pane_id: "pane-1",
+                agent_status: agentStatus,
+                state_change_seq: stateChangeSeq,
+                revision,
+              },
+            },
+          }),
+        };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {}, now: () => new Date(clockMs) });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "ws-1", tabId: "tab-1", paneId: "pane-1" });
+
+    expect(await driver.status(ref)).toBeNull();
+
+    paneState = "shell";
+    expect(await driver.status(ref)).toBeNull();
+    paneState = "empty-fg";
+    expect(await driver.status(ref)).toBeNull();
+
+    paneState = "unreported";
+    const unrep = await driver.status(ref);
+    expect(unrep).toEqual({
+      state: "unknown",
+      changedAt: null,
+      activeAt: null,
+      now: "2026-12-09T01:00:00.000Z",
+      title: "Working Title",
+      app: "claude",
+    });
+
+    paneState = "reported";
+    const obs1 = await driver.status(ref);
+    expect(obs1).toEqual({
+      state: "working",
+      changedAt: "2026-12-09T01:00:00.000Z",
+      activeAt: "2026-12-09T01:00:00.000Z",
+      now: "2026-12-09T01:00:00.000Z",
+      title: "Working Title",
+      app: "claude",
+    });
+
+    clockMs += 5000;
+    const obs2 = await driver.status(ref);
+    expect(obs2.changedAt).toBe(obs1.changedAt);
+    expect(obs2.activeAt).toBe(obs1.activeAt);
+    expect(obs2.now).toBe("2026-12-09T01:00:05.000Z");
+
+    clockMs += 5000;
+    revision = 11;
+    await driver.send(ref, "typed", { submit: false, paste: false });
+    const obs3 = await driver.status(ref);
+    expect(obs3.changedAt).toBe(obs1.changedAt);
+    expect(obs3.activeAt).toBe("2026-12-09T01:00:10.000Z");
+
+    clockMs += 5000;
+    agentStatus = "blocked";
+    stateChangeSeq = 2;
+    const obs4 = await driver.status(ref);
+    expect(obs4.state).toBe("blocked");
+    expect(obs4.changedAt).toBe("2026-12-09T01:00:15.000Z");
+    expect(obs4.activeAt).toBe("2026-12-09T01:00:15.000Z");
+
+    paneState = "unreachable";
+    await expect(driver.status(ref)).rejects.toThrow(LaneError);
+  });
+
+  test("local watch delivers live socket events, emits single null on pane_closed, and stops cleanly on abort", async () => {
+    let agentStatus = "idle";
+    let seq = 1;
+    let paneAlive = true;
+
+    const { transport, sockets } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "status") {
+        return { stdout: JSON.stringify({ server: { running: true, socket: "/tmp/watch.sock" } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "get") {
+        if (!paneAlive) {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "closed" } }) };
+        }
+        return { stdout: JSON.stringify({ result: { pane: { pane_id: "pane-w", agent_status: agentStatus, revision: seq } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return {
+          stdout: JSON.stringify({
+            result: { process_info: { pane_id: "pane-w", foreground_processes: [{ pid: 9, name: "claude" }] } },
+          }),
+        };
+      }
+      if (sub[0] === "agent" && sub[1] === "get") {
+        return {
+          stdout: JSON.stringify({
+            result: { agent: { pane_id: "pane-w", agent_status: agentStatus, state_change_seq: seq, revision: seq } },
+          }),
+        };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      timings: { pollIntervalMs: 5000 },
+    });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "ws-1", tabId: "tab-1", paneId: "pane-w" });
+
+    const seen = [];
+    const ac = new AbortController();
+    const watchPromise = driver.watch(ref, (obs) => seen.push(obs), ac.signal);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sockets.length).toBe(1);
+    expect(sockets[0].requestObj.method).toBe("events.subscribe");
+    expect(seen.map((o) => o?.state)).toEqual(["idle"]);
+
+    agentStatus = "working";
+    seq = 2;
+    sockets[0].emitMessage({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "pane-w", workspace_id: "ws-1", agent_status: "working" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen.map((o) => o?.state)).toEqual(["idle", "working"]);
+
+    paneAlive = false;
+    sockets[0].emitMessage({
+      event: "pane.closed",
+      data: { type: "pane_closed", pane_id: "pane-w", workspace_id: "ws-1" },
+    });
+    sockets[0].emitMessage({
+      event: "pane.closed",
+      data: { type: "pane_closed", pane_id: "pane-w", workspace_id: "ws-1" },
+    });
+    await watchPromise;
+    expect(seen.at(-1)).toBeNull();
+    expect(seen.filter((o) => o === null).length).toBe(1);
+
+    paneAlive = true;
+    const seenAbort = [];
+    const ac2 = new AbortController();
+    const watch2 = driver.watch(ref, (obs) => seenAbort.push(obs), ac2.signal);
+    await new Promise((r) => setTimeout(r, 15));
+    ac2.abort();
+    await watch2;
+    expect(seenAbort.includes(null)).toBe(false);
+  });
+
+  test("remote watch uses bounded polling and rejects with LaneError on unreachable host", async () => {
+    let pollCount = 0;
+    let reachable = true;
+    let agentStatus = "working";
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (!reachable) {
+        return { code: 1, stderr: JSON.stringify({ error: { code: "ssh_error", message: "unreachable" } }) };
+      }
+      if (sub[0] === "api" && sub[1] === "snapshot") {
+        return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: "ws-r" }], tabs: [], panes: [] } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "get") {
+        pollCount += 1;
+        return { stdout: JSON.stringify({ result: { pane: { pane_id: "pane-r", agent_status: agentStatus, revision: pollCount } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return { stdout: JSON.stringify({ result: { process_info: { pane_id: "pane-r", foreground_processes: [{ pid: 1, name: "claude" }] } } }) };
+      }
+      if (sub[0] === "agent" && sub[1] === "get") {
+        return { stdout: JSON.stringify({ result: { agent: { pane_id: "pane-r", agent_status: agentStatus, state_change_seq: 1, revision: pollCount } } }) };
+      }
+      if (sub[0] === "tab" && sub[1] === "create") {
+        return { stdout: JSON.stringify({ result: { tab: { tab_id: "tab-clk" }, root_pane: { pane_id: "pane-clk" } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        return { code: 1, stderr: "clock probe skipped" };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const sleeps = [];
+    const driver = createDriver({
+      transport,
+      env: {},
+      timings: { remotePollIntervalMs: 50 },
+      sleep: async (ms, signal) => {
+        sleeps.push(ms);
+        await new Promise((r) => {
+          const t = setTimeout(r, 10);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            r();
+          }, { once: true });
+        });
+      },
+    });
+
+    const ref = encodeRef({ v: 1, kind: "window", host: "linux-box", workspaceId: "ws-r", tabId: "tab-r", paneId: "pane-r" });
+    const ac = new AbortController();
+    const seen = [];
+    const p = driver.watch(ref, (obs) => {
+      seen.push(obs);
+      if (seen.length === 1) {
+        reachable = false;
+      }
+    }, ac.signal);
+
+    await expect(p).rejects.toThrow(LaneError);
+    expect(sleeps.every((ms) => ms === 50)).toBe(true);
+  });
+
+  test("local watch falls back cleanly to bounded polling when Unix socket fails", async () => {
+    let step = 0;
+    const { transport } = createFakeTransport(
+      (args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true, socket: "/tmp/broken.sock" } }) };
+        }
+        if (sub[0] === "pane" && sub[1] === "get") {
+          step += 1;
+          if (step >= 3) {
+            return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "closed" } }) };
+          }
+          return {
+            stdout: JSON.stringify({
+              result: { pane: { pane_id: "pane-fb", agent_status: step === 1 ? "idle" : "working", revision: step } },
+            }),
+          };
+        }
+        if (sub[0] === "pane" && sub[1] === "process-info") {
+          return {
+            stdout: JSON.stringify({
+              result: { process_info: { pane_id: "pane-fb", foreground_processes: [{ pid: 7, name: "claude" }] } },
+            }),
+          };
+        }
+        if (sub[0] === "agent" && sub[1] === "get") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                agent: {
+                  pane_id: "pane-fb",
+                  agent_status: step === 1 ? "idle" : "working",
+                  state_change_seq: step,
+                  revision: step,
+                },
+              },
+            }),
+          };
+        }
+        return { code: 0, stdout: "{}" };
+      },
+      (_sock, _req, ctrl) => {
+        queueMicrotask(() => {
+          ctrl.emitError(new Error("ECONNREFUSED"));
+          ctrl.emitClose();
+        });
+      },
+    );
+
+    const sleeps = [];
+    const driver = createDriver({
+      transport,
+      env: {},
+      timings: { pollIntervalMs: 25 },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "ws-1", tabId: "tab-1", paneId: "pane-fb" });
+    const seen = [];
+    await driver.watch(ref, (obs) => seen.push(obs), new AbortController().signal);
+    expect(seen.map((o) => o?.state ?? null)).toEqual(["idle", "working", null]);
+    expect(sleeps.length).toBeGreaterThanOrEqual(2);
+    expect(sleeps.every((ms) => ms === 25)).toBe(true);
+  });
+
+  test("remote status caches remote clock offset on success and never caches probe failures", async () => {
+    let clockMs = Date.parse("2026-12-09T02:00:00.000Z");
+    const remoteOffsetMs = 120_000;
+    let clockProbeAttempts = 0;
+    let lastSentinels = { start: "", end: "" };
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "api" && sub[1] === "snapshot") {
+        return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: "ws-r" }], tabs: [], panes: [] } } }) };
+      }
+      if (sub[0] === "tab" && sub[1] === "create") {
+        clockProbeAttempts += 1;
+        const envFlags = extractEnvFlags(sub);
+        const payload = JSON.parse(Buffer.from(envFlags.LANE_HERDR_P, "base64").toString("utf8"));
+        lastSentinels = { start: payload.startSentinel, end: payload.endSentinel };
+        return { stdout: JSON.stringify({ result: { tab: { tab_id: "tab-clk" }, root_pane: { pane_id: "pane-clk" } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        if (clockProbeAttempts === 1) {
+          return { code: 1, stderr: "transient clock probe failure" };
+        }
+        return {
+          stdout: frameExecOutput(lastSentinels.start, lastSentinels.end, {
+            code: 0,
+            stdout: String(clockMs + remoteOffsetMs),
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "get") {
+        return { stdout: JSON.stringify({ result: { pane: { pane_id: "pane-r", agent_status: "working", revision: 1 } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              process_info: {
+                pane_id: sub[3],
+                foreground_processes: [{ pid: 1, name: sub[3] === "pane-clk" ? "bash" : "claude" }],
+              },
+            },
+          }),
+        };
+      }
+      if (sub[0] === "agent" && sub[1] === "get") {
+        return { stdout: JSON.stringify({ result: { agent: { pane_id: "pane-r", agent_status: "working", state_change_seq: 1, revision: 1 } } }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {}, now: () => new Date(clockMs) });
+    const ref = encodeRef({ v: 1, kind: "window", host: "linux-box", workspaceId: "ws-r", tabId: "tab-r", paneId: "pane-r" });
+
+    const obs1 = await driver.status(ref);
+    expect(clockProbeAttempts).toBe(1);
+    expect(obs1?.now).toBe("2026-12-09T02:00:00.000Z");
+
+    const obs2 = await driver.status(ref);
+    expect(clockProbeAttempts).toBe(2);
+    expect(obs2?.now).toBe("2026-12-09T02:02:00.000Z");
+
+    clockMs += 10_000;
+    const obs3 = await driver.status(ref);
+    expect(clockProbeAttempts).toBe(2);
+    expect(obs3?.now).toBe("2026-12-09T02:02:10.000Z");
+  });
+
+  test("not-found errors surface as LaneError('notFound'), capture(lines:0) still validates pane, empty-server window mode avoids workspace label collision, and focus precedes zoom", async () => {
+    const socketRequests = [];
+    const { transport, calls } = createFakeTransport(
+      (args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true, socket: "/tmp/h63-test.sock" } }) };
+        }
+        if (sub[0] === "pane" && sub[1] === "read") {
+          return {
+            code: 1,
+            stderr: JSON.stringify({ error: { code: "pane_not_found", message: "pane w1:p9 not found" } }),
+          };
+        }
+        if (sub[0] === "api" && sub[1] === "snapshot") {
+          return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [], tabs: [], panes: [] } } }) };
+        }
+        if (sub[0] === "workspace" && sub[1] === "create") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                workspace: { workspace_id: "w1", label: sub[sub.indexOf("--label") + 1] },
+                tab: { tab_id: "w1:t1" },
+                root_pane: { pane_id: "w1:p1" },
+              },
+            }),
+          };
+        }
+        if (sub[0] === "pane" && sub[1] === "split") {
+          return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p2", tab_id: "w1:t1", workspace_id: "w1" } } }) };
+        }
+        if (sub[0] === "pane" && sub[1] === "zoom") {
+          return { code: 0, stdout: "{}" };
+        }
+        return { code: 0, stdout: "{}" };
+      },
+      (socketPath, req, ctrl) => {
+        socketRequests.push({ socketPath, req });
+        if (req.method === "pane.focus" && req.params?.pane_id === "w1:p9") {
+          queueMicrotask(() => {
+            ctrl.emitMessage({ id: req.id, error: { code: "pane_not_found", message: "pane w1:p9 not found" } });
+          });
+        } else {
+          queueMicrotask(() => {
+            ctrl.emitMessage({ id: req.id, result: { type: "pane_info" } });
+          });
+        }
+      },
+    );
+
+    const driver = createDriver({ transport, env: {} });
+    const goneRef = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "w1", tabId: "w1:t9", paneId: "w1:p9" });
+
+    let capErr = null;
+    try {
+      await driver.capture(goneRef, { lines: 0 });
+    } catch (e) {
+      capErr = e;
+    }
+    expect(capErr).toBeInstanceOf(LaneError);
+    expect(capErr.kind).toBe("notFound");
+
+    let focusErr = null;
+    try {
+      await driver.focus(goneRef);
+    } catch (e) {
+      focusErr = e;
+    }
+    expect(focusErr).toBeInstanceOf(LaneError);
+    expect(focusErr.kind).toBe("notFound");
+    expect(calls.some((c) => stripPrefix(c.args)[0] === "workspace" && stripPrefix(c.args)[1] === "focus")).toBe(false);
+
+    calls.length = 0;
+    socketRequests.length = 0;
+    const order = [];
+    const orderedTransport = {
+      async run(args, opts) {
+        const sub = stripPrefix(args);
+        order.push(`cli:${sub[0]}:${sub[1]}`);
+        return transport.run(args, opts);
+      },
+      connectSocket(socketPath, req, handlers) {
+        order.push(`sock:${req.method}`);
+        return transport.connectSocket(socketPath, req, handlers);
+      },
+    };
+    const orderedDriver = createDriver({ transport: orderedTransport, env: {} });
+    await orderedDriver.open(null, {
+      name: "wr-solo",
+      cwd: "/tmp",
+      mode: "window",
+      focus: true,
+      windows: [{ panes: [{}, { split: "horizontal", zoom: true }] }],
+    });
+
+    const wsCreateCall = calls.find((c) => stripPrefix(c.args)[0] === "workspace" && stripPrefix(c.args)[1] === "create");
+    expect(wsCreateCall).toBeDefined();
+    const wsLabel = stripPrefix(wsCreateCall.args)[stripPrefix(wsCreateCall.args).indexOf("--label") + 1];
+    expect(wsLabel).not.toBe("wr-solo");
+
+    const focusIdx = order.indexOf("sock:pane.focus");
+    const zoomIdx = order.indexOf("cli:pane:zoom");
+    expect(focusIdx).toBeGreaterThan(-1);
+    expect(zoomIdx).toBeGreaterThan(focusIdx);
+  });
+});
+
+function probeLocalHerdrBinary() {
+  const res = spawnSync("herdr", ["--version"], {
+    encoding: "utf8",
+    timeout: 5000,
+    shell: false,
+  });
+  if (res.error) {
+    return { available: false, reason: `herdr binary unavailable: ${res.error.message}` };
+  }
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || "").trim() || `exit ${res.status}`;
+    return { available: false, reason: `herdr --version failed: ${detail}` };
+  }
+  return { available: true, version: res.stdout.trim(), reason: null };
+}
+
+const localHerdr = probeLocalHerdrBinary();
+
+describe("Herdr driver real-Herdr conformance on controller", () => {
+  const conformanceTitle = localHerdr.available
+    ? "passes full LaneDriver conformance() inside an isolated named session with zero leftovers"
+    : `passes full LaneDriver conformance() [skipped: ${localHerdr.reason}]`;
+
+  test.skipIf(!localHerdr.available)(
+    conformanceTitle,
+    async () => {
+      const runId = randomBytes(3).toString("hex");
+      const sessionName = `probe-63-${runId}`;
+      const prefix = `${sessionName}-`;
+      const mainLabel = `${prefix}main`;
+      // Short /tmp path on macOS keeps Unix socket sun_path well under the 104-byte limit
+      // while isolating config, plugins (no Sidebar plugin stealing focus), and shell rc files.
+      const baseTmp = process.platform === "darwin" ? "/tmp" : tmpdir();
+      const tempHomeDir = await mkdtemp(join(baseTmp, `h63-${runId}-`));
+      const tempConfigPath = join(tempHomeDir, "config.toml");
+      await writeFile(tempConfigPath, "", "utf8");
+
+      const isolatedEnv = {
+        ...process.env,
+        HOME: tempHomeDir,
+        HERDR_CONFIG_PATH: tempConfigPath,
+      };
+      delete isolatedEnv.HERDR_ENV;
+      delete isolatedEnv.HERDR_WORKSPACE_ID;
+      delete isolatedEnv.HERDR_TAB_ID;
+      delete isolatedEnv.HERDR_PANE_ID;
+
+      const runRawHerdr = (args) =>
+        spawnSync("herdr", args, {
+          encoding: "utf8",
+          timeout: 15_000,
+          shell: false,
+          env: isolatedEnv,
+        });
+
+      const runSessionHerdr = (args) => runRawHerdr(["--session", sessionName, ...args]);
+
+      const serverProc = spawn("herdr", ["--session", sessionName, "server"], {
+        env: isolatedEnv,
+        shell: false,
+        stdio: "ignore",
+      });
+
+      try {
+        const startDeadline = Date.now() + 10_000;
+        let serverReady = false;
+        while (Date.now() < startDeadline) {
+          const st = runSessionHerdr(["status", "--json"]);
+          if (st.status === 0) {
+            try {
+              const parsed = JSON.parse(st.stdout);
+              if (parsed?.server?.running === true) {
+                serverReady = true;
+                break;
+              }
+            } catch {}
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        expect(serverReady).toBe(true);
+
+        const created = runSessionHerdr(["workspace", "create", "--label", mainLabel, "--focus"]);
+        expect(created.status).toBe(0);
+        const createdJson = JSON.parse(created.stdout);
+        const mainWorkspaceId = createdJson.result?.workspace?.workspace_id;
+        const mainTabId = createdJson.result?.tab?.tab_id;
+        const mainPaneId = createdJson.result?.root_pane?.pane_id;
+        expect(typeof mainWorkspaceId).toBe("string");
+        expect(typeof mainTabId).toBe("string");
+        expect(typeof mainPaneId).toBe("string");
+
+        const scriptedAdoptRef = encodeRef({
+          v: 1,
+          kind: "pane",
+          host: null,
+          workspaceId: mainWorkspaceId,
+          tabId: mainTabId,
+          paneId: mainPaneId,
+        });
+
+        const unreachableSession = encodeRef({
+          v: 1,
+          kind: "window",
+          host: "probe-63-unreachable.invalid",
+          workspaceId: "ws-00000000",
+          tabId: "tab-00000000",
+          paneId: "pane-00000000",
+        });
+
+        const prefixName = (name) => (name.startsWith(prefix) ? name : `${prefix}${name}`);
+
+        const makeIsolatedDriver = () => {
+          const base = createDriver({
+            session: sessionName,
+            defaultWorkspace: mainWorkspaceId,
+            env: isolatedEnv,
+            execNodeBin: process.execPath,
+          });
+          return {
+            ...base,
+            open(host, opts) {
+              return base.open(host, { ...opts, name: prefixName(opts.name) });
+            },
+            find(host, name) {
+              return base.find(host, prefixName(name));
+            },
+            rename(session, name) {
+              return base.rename(session, prefixName(name));
+            },
+          };
+        };
+
+        const summary = await conformance(makeIsolatedDriver, {
+          host: null,
+          timeoutMs: 10_000,
+          nodeBin: process.execPath,
+          agentKind: "claude",
+          unreachableSession,
+          scriptedAdoptId: mainPaneId,
+          scriptedAdoptRef,
+          readFocus() {
+            const res = runSessionHerdr(["api", "snapshot"]);
+            if (res.status !== 0) return null;
+            const snap = JSON.parse(res.stdout)?.result?.snapshot;
+            if (!snap?.focused_workspace_id || !snap?.focused_tab_id) return null;
+            return `${snap.focused_workspace_id}:${snap.focused_tab_id}`;
+          },
+          async triggerState(_driver, ref, state) {
+            const decoded = decodeRef(ref);
+            expect(typeof decoded.paneId).toBe("string");
+            const res = runSessionHerdr([
+              "pane",
+              "report-agent",
+              "--source",
+              "probe-63",
+              "--agent",
+              "claude",
+              "--state",
+              state,
+              decoded.paneId,
+            ]);
+            expect(res.status).toBe(0);
+          },
+        });
+
+        expect(summary.failed).toBe(0);
+        expect(summary.skipped).toEqual([]);
+        expect(summary.passed).toBe(22);
+      } finally {
+        runSessionHerdr(["server", "stop"]);
+        const exitDeadline = Date.now() + 5000;
+        while (serverProc.exitCode === null && Date.now() < exitDeadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (serverProc.exitCode === null) {
+          try {
+            serverProc.kill("SIGKILL");
+          } catch {}
+        }
+        runRawHerdr(["session", "delete", sessionName]);
+
+        const listRes = runRawHerdr(["session", "list"]);
+        expect(listRes.status).toBe(0);
+        expect(listRes.stdout).not.toContain(sessionName);
+
+        await rm(tempHomeDir, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+});

@@ -142,6 +142,7 @@ Positional argument: optional `[BRANCH_NAME]` (required unless `--pr` or `-A/--a
 - **Brief delivery (deliberate difference from Workrex):** `lane` places the rendered brief under `.lane/` via `startSession`/`placeBrief` and passes a fixed one-sentence pointer rather than shell-substituting `.workrex/PROMPT-<branch>.md` (`plan.md`).
 - **Convergence:** creating a lane checks existing state cleanly so rerunning after a failed attempt finishes without duplicating records or pointers; `--open-if-exists` reuses an existing worktree/session.
 - **Remote code transport (deliberate difference from Workrex):** remote lanes verify the base is pushed to GitHub (`ensurePushed`) and clone at `clonePath(host, project)` (`cloneIfMissing`) rather than syncing via a Workrex node binary (decision 0002).
+- **Remote session label (deliberate difference from Workrex):** `lane` runs no node program on the host, so it names the session `wr-<name>` as it does for a local lane (plan, `sessionName`), where Workrex uses its node's execution label and puts the name on the window.
 
 ## Shared code
 

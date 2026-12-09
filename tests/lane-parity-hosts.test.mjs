@@ -21,7 +21,8 @@ import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/driv
 import { parseYaml } from "../plugins/pstack/skills/lane/scripts/lib/yaml.mjs";
 import { parseCliArgs, runParity } from "../tools/lane-parity.mjs";
 import { expandCase } from "../tools/lane-parity/cases.mjs";
-import { ParityLeakError, detectLeakage, formatCaseLine } from "../tools/lane-parity/compare.mjs";
+import { ParityLeakError, compareFacts, detectLeakage, formatCaseLine } from "../tools/lane-parity/compare.mjs";
+import { cases as addCases } from "../tools/lane-parity/cases/add.mjs";
 import {
   assertLaunchGuard,
   buildToolConfigs,
@@ -1461,7 +1462,13 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     });
 
     expect(facts.session).toEqual([
-      { kind: "session", label: `wr-${runPrefix}-feat`, windowCount: 1, blockCount: 1 },
+      {
+        kind: "session",
+        label: `wr-${runPrefix}-feat`,
+        firstWindowLabel: "main",
+        windowCount: 1,
+        blockCount: 1,
+      },
       { kind: "window", label: `wr-${runPrefix}-win`, windowCount: 1, blockCount: 1 },
     ]);
 
@@ -1555,6 +1562,224 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     );
     expect(rexCalls.some((c) => c[4] === "session.destroy" && c[5].includes("33333333"))).toBe(true);
     expect(rexCalls.some((c) => c[4] === "session.destroy" && c[5].includes("11111111"))).toBe(false);
+  });
+
+  test("collectHostFacts reports Workrex hashed remote Rex sessions truthfully as <WORKREX_NODE_SESSION> with firstWindowLabel", async () => {
+    const runPrefix = "probe-86-rem01";
+    const sessionsState = new Map([
+      [
+        "session:11111111-1111-1111-1111-111111111111",
+        {
+          id: "session:11111111-1111-1111-1111-111111111111",
+          label: "wrdeadbeef.x1a2b-0",
+          windows: [{ id: "window:rem", label: `${runPrefix}-rem`, blocks: [{ id: "block:1" }] }],
+        },
+      ],
+      [
+        "session:22222222-2222-2222-2222-222222222222",
+        {
+          id: "session:22222222-2222-2222-2222-222222222222",
+          label: "wrcafebabe.x9f00-0",
+          windows: [{ id: "window:other", label: "other-run-rem", blocks: [{ id: "block:2" }] }],
+        },
+      ],
+      [
+        "session:33333333-3333-3333-3333-333333333333",
+        {
+          id: "session:33333333-3333-3333-3333-333333333333",
+          label: "wr01234567.xabcd-0",
+          windows: [{ id: "window:pref", label: `wr-${runPrefix}-pref`, blocks: [{ id: "block:3" }] }],
+        },
+      ],
+      [
+        "session:44444444-4444-4444-4444-444444444444",
+        {
+          id: "session:44444444-4444-4444-4444-444444444444",
+          label: "operator-shared",
+          windows: [{ id: "window:win", label: `wr-${runPrefix}-win`, blocks: [{ id: "block:4" }] }],
+        },
+      ],
+    ]);
+
+    const fakeDriver = {
+      async exec(_host, argv) {
+        if (argv[0] === "rex") {
+          if (argv[4] === "session.list") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                sessions: [...sessionsState.values()].map((s) => ({ id: s.id, label: s.label })),
+              }),
+              stderr: "",
+            };
+          }
+          if (argv[4] === "session.view") {
+            const { session_id } = JSON.parse(argv[5]);
+            return { code: 0, stdout: JSON.stringify(sessionsState.get(session_id) ?? {}), stderr: "" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+          stderr: "",
+        };
+      },
+    };
+
+    const facts = await collectHostFacts({
+      driver: fakeDriver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsRunDir: "/srv/projects/probe-86-rem01", hostWorkrexRunRoot: "/srv/wr" },
+      slotId: "0w",
+      tool: "workrex",
+      repoName: "scratch-repo",
+      runPrefix,
+      compare: ["session"],
+      mux: "rex",
+    });
+
+    expect(facts.session).toEqual([
+      {
+        kind: "session",
+        label: "<WORKREX_NODE_SESSION>",
+        firstWindowLabel: `${runPrefix}-rem`,
+        windowCount: 1,
+        blockCount: 1,
+      },
+      {
+        kind: "session",
+        label: "<WORKREX_NODE_SESSION>",
+        firstWindowLabel: `wr-${runPrefix}-pref`,
+        windowCount: 1,
+        blockCount: 1,
+      },
+      { kind: "window", label: `wr-${runPrefix}-win`, windowCount: 1, blockCount: 1 },
+    ]);
+
+    expect(() =>
+      detectLeakage(
+        { session: facts.session },
+        { prefix: runPrefix, repoDir: "/tmp/repo", worktreeDir: "/tmp/wt", command: "add" },
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      detectLeakage(
+        {
+          session: [
+            {
+              kind: "session",
+              label: "<WORKREX_NODE_SESSION>",
+              firstWindowLabel: "foreign-window",
+              windowCount: 1,
+              blockCount: 1,
+            },
+          ],
+        },
+        { prefix: runPrefix, repoDir: "/tmp/repo", worktreeDir: "/tmp/wt", command: "add" },
+      ),
+    ).toThrow(ParityLeakError);
+
+    expect(normalizeString("session wrdeadbeef.x1a2b-0 ready", { prefix: runPrefix })).toBe(
+      "session <WORKREX_NODE_SESSION> ready",
+    );
+
+    const addRemoteBasic = addCases.find((c) => c.name === "add-remote-basic");
+    expect(addRemoteBasic?.expectedDifference).toBeTruthy();
+    expect(addRemoteBasic?.expectedDifference).not.toMatch(/#\d+/);
+    const compared = compareFacts(
+      addRemoteBasic,
+      {
+        exit: 0,
+        worktrees: [],
+        branches: [],
+        session: [
+          {
+            kind: "session",
+            label: "<WORKREX_NODE_SESSION>",
+            firstWindowLabel: "<PREFIX>-rem",
+            windowCount: 1,
+            blockCount: 1,
+          },
+        ],
+      },
+      {
+        exit: 0,
+        worktrees: [],
+        branches: [],
+        session: [
+          {
+            kind: "session",
+            label: "wr-<PREFIX>-rem",
+            firstWindowLabel: null,
+            windowCount: 1,
+            blockCount: 1,
+          },
+        ],
+      },
+    );
+    expect(compared.status).toBe("expected-difference");
+    expect(compared.firstDiff?.fact).toBe("session");
+  });
+
+  test("collectHostFacts keeps tool=lane window inside an existing hashed Rex session as kind window", async () => {
+    const runPrefix = "probe-336";
+    const sessionsState = new Map([
+      [
+        "session:11111111-1111-1111-1111-111111111111",
+        {
+          id: "session:11111111-1111-1111-1111-111111111111",
+          label: "wrdeadbeef.x1234-0",
+          windows: [
+            { id: "window:other", label: "unrelated", blocks: [{ id: "block:1" }] },
+            { id: "window:lane", label: `wr-${runPrefix}-rem`, blocks: [{ id: "block:2" }] },
+          ],
+        },
+      ],
+    ]);
+
+    const fakeDriver = {
+      async exec(_host, argv) {
+        if (argv[0] === "rex") {
+          if (argv[4] === "session.list") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                sessions: [...sessionsState.values()].map((s) => ({ id: s.id, label: s.label })),
+              }),
+              stderr: "",
+            };
+          }
+          if (argv[4] === "session.view") {
+            const { session_id } = JSON.parse(argv[5]);
+            return { code: 0, stdout: JSON.stringify(sessionsState.get(session_id) ?? {}), stderr: "" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+          stderr: "",
+        };
+      },
+    };
+
+    const facts = await collectHostFacts({
+      driver: fakeDriver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsRunDir: "/srv/projects/probe-336", hostWorkrexRunRoot: null },
+      slotId: "0l",
+      tool: "lane",
+      repoName: "scratch-repo",
+      runPrefix,
+      compare: ["session"],
+      mux: "rex",
+    });
+
+    expect(facts.session).toEqual([
+      { kind: "window", label: `wr-${runPrefix}-rem`, windowCount: 1, blockCount: 1 },
+    ]);
   });
 
   test("normalizes Workrex node-root worktrees and lane __worktrees to identical <HOST_WORKTREES> paths", () => {

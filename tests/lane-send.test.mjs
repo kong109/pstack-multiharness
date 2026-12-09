@@ -15,6 +15,7 @@ import {
   writeLane,
   writePointer,
 } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+import { fenceAdmits } from "../plugins/pstack/skills/lane/scripts/lib/status.mjs";
 
 const GIT_ENV = {
   ...process.env,
@@ -690,5 +691,145 @@ test("--wait exit 6 send_stalled, exit 7 agent_gone, and exit 124 timeout", asyn
     );
     expect(toCode).toBe(124);
     expect(toEnv.getStderr()).toContain("timeout");
+  });
+});
+
+test("preserves timestamped idle baseline in sent.json so older done is not admitted", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-idle-ts", handle: "id" });
+    const changedAt = new Date(env.now().getTime() - 10_000).toISOString();
+    env.driver.setStatus(env.session, {
+      state: "idle",
+      changedAt,
+      now: env.now().toISOString(),
+    });
+
+    const code = await main(["send", "id", "next turn"], env.ctx);
+    expect(code).toBe(0);
+    const sent = await readSent(env.ctx.local, env.wt);
+    expect(sent).not.toBeNull();
+    expect(sent.state).toBe("idle");
+    expect(sent.changedAt).toBe(changedAt);
+    expect(
+      fenceAdmits(sent, {
+        state: "done",
+        changedAt: new Date(env.now().getTime() - 20_000).toISOString(),
+        activeAt: env.now().toISOString(),
+        now: env.now().toISOString(),
+      }),
+    ).toBe(false);
+  });
+});
+
+test("re-checks status after placeBrief so a transition to blocked aborts delivery", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-recheck", handle: "rc" });
+    const origIoFor = env.ctx.ioFor.bind(env.ctx);
+    env.ctx.ioFor = async (host, mux) => {
+      const io = await origIoFor(host, mux);
+      const origPut = io.put.bind(io);
+      return {
+        ...io,
+        async put(localPath, hostPath) {
+          await origPut(localPath, hostPath);
+          if (hostPath.includes(".lane/brief-")) {
+            env.driver.setStatus(env.session, {
+              state: "blocked",
+              changedAt: env.now().toISOString(),
+              now: env.now().toISOString(),
+            });
+          }
+        },
+      };
+    };
+
+    const code = await main(["send", "rc", "line one\nline two"], env.ctx);
+    expect(code).toBe(3);
+    expect(env.getStderr()).toContain("agent_waiting");
+    expect(env.driver.calls.send.length).toBe(0);
+  });
+});
+
+test("places brief under project config subdirectory when cfg.location.relDir is set", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-subdir", handle: "sub" });
+    const appDir = join(env.wt, "app");
+    await mkdir(appDir, { recursive: true });
+    const origConfig = env.ctx.config.bind(env.ctx);
+    env.ctx.config = async (opts) => {
+      const cfg = await origConfig(opts);
+      return {
+        ...cfg,
+        location: { file: join(appDir, ".lane.yaml"), dir: appDir, relDir: "app" },
+      };
+    };
+    const promptPath = join(tmp, "subdir-prompt.txt");
+    await writeFile(promptPath, "subdir brief body\n", "utf8");
+
+    const code = await main(["send", "--file", promptPath, "sub"], env.ctx);
+    expect(code).toBe(0);
+    expect(env.driver.calls.send.length).toBe(1);
+    const sentText = env.driver.calls.send[0].text;
+    const match = sentText.match(/(\.lane\/brief-[^.\s]+\.md)/);
+    expect(match).not.toBeNull();
+    const placed = await readFile(join(appDir, match[1]), "utf8");
+    expect(placed).toBe("subdir brief body");
+  });
+});
+
+test("warns and still succeeds when writeSent fails after delivery", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-sent-err", handle: "se" });
+    const origIoFor = env.ctx.ioFor.bind(env.ctx);
+    env.ctx.ioFor = async (host, mux) => {
+      const io = await origIoFor(host, mux);
+      const origPut = io.put.bind(io);
+      return {
+        ...io,
+        async put(localPath, hostPath) {
+          if (hostPath.endsWith("sent.json")) {
+            throw new Error("EACCES: read-only git dir");
+          }
+          return origPut(localPath, hostPath);
+        },
+      };
+    };
+
+    const code = await main(["send", "se", "do not double send"], env.ctx);
+    expect(code).toBe(0);
+    expect(env.driver.calls.send.length).toBe(1);
+    expect(env.getStderr()).toContain("Warning: failed to record the sent turn:");
+  });
+});
+
+test("rejects invalid UTF-8 bytes from --file and stdin with exit 1", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-bad-utf8", handle: "bu" });
+    const badFile = join(tmp, "bad.bin");
+    await writeFile(badFile, Buffer.from([0x68, 0x69, 0xff, 0x0a]));
+
+    const fileCode = await main(["send", "--file", badFile, "bu"], env.ctx);
+    expect(fileCode).toBe(1);
+    expect(env.getStderr()).toContain("UTF-8");
+    expect(env.driver.calls.send.length).toBe(0);
+
+    env.resetOutput();
+    env.ctx.stdin = Readable.from([Buffer.from([0x68, 0x69, 0xff])]);
+    const stdinCode = await main(["send", "bu"], env.ctx);
+    expect(stdinCode).toBe(1);
+    expect(env.getStderr()).toContain("UTF-8");
+    expect(env.driver.calls.send.length).toBe(0);
+  });
+});
+
+test("rejects whitespace-padded --until values with exit 2 before lane lookup", async () => {
+  await withTempDir(async (tmp) => {
+    const env = await setupLane(tmp, { repoName: "repo-until-ws", handle: "uw" });
+    const code = await main(
+      ["send", "--wait", "--until", " done ", "nonexistent-lane", "hi"],
+      env.ctx,
+    );
+    expect(code).toBe(2);
+    expect(env.getStderr()).toContain("invalid --until status");
   });
 });

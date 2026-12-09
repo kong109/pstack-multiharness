@@ -24,6 +24,7 @@ import {
 
 export const AGENT_STARTUP_MS = 5_000;
 const MAX_SAME_SECOND_RETRIES = 3;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 /** @type {ReadonlySet<TargetStatus>} */
 const VALID_UNTIL = new Set(["working", "waiting", "done"]);
@@ -68,13 +69,12 @@ function parseUntil(rawValues) {
   for (const entry of rawValues) {
     const parts = entry.split(",");
     for (const part of parts) {
-      const token = part.trim();
-      if (!VALID_UNTIL.has(/** @type {TargetStatus} */ (token))) {
+      if (!VALID_UNTIL.has(/** @type {TargetStatus} */ (part))) {
         throw new UsageError(
-          `invalid --until status "${token}" (expected one of: working, waiting, done)`,
+          `invalid --until status "${part}" (expected one of: working, waiting, done)`,
         );
       }
-      const status = /** @type {TargetStatus} */ (token);
+      const status = /** @type {TargetStatus} */ (part);
       if (!seen.has(status)) {
         seen.add(status);
         result.push(status);
@@ -122,6 +122,40 @@ function assertSendable(seen, handle, wait, now) {
 }
 
 /**
+ * @param {Uint8Array} bytes
+ * @param {string} label
+ * @returns {string}
+ */
+function decodeUtf8Strict(bytes, label) {
+  try {
+    return UTF8_DECODER.decode(bytes);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new LaneError("error", `Failed to decode ${label} as UTF-8: ${detail}`);
+  }
+}
+
+/**
+ * @param {string} worktree
+ * @param {string | undefined} relDir
+ * @param {"macos" | "linux" | "windows"} os
+ * @returns {string}
+ */
+function resolveWorkingDir(worktree, relDir, os) {
+  const cleaned =
+    typeof relDir === "string"
+      ? relDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+      : "";
+  if (!cleaned || cleaned === ".") {
+    return worktree;
+  }
+  const sep = os === "windows" ? "\\" : "/";
+  const base = worktree.replace(/[\\/]+$/, "");
+  const rel = os === "windows" ? cleaned.replace(/\//g, "\\") : cleaned;
+  return `${base}${sep}${rel}`;
+}
+
+/**
  * @param {Context & { stdin?: unknown }} context
  * @param {{ text: string | undefined, file: string | undefined }} input
  * @returns {Promise<{ source: "inline" | "file" | "stdin", content: string }>}
@@ -138,12 +172,14 @@ async function readPromptInput(context, { text, file }) {
   } else if (file !== undefined) {
     source = "file";
     const filePath = resolve(context.cwd, file);
+    let bytes;
     try {
-      raw = await readFile(filePath, "utf8");
+      bytes = await readFile(filePath);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       throw new LaneError("error", `Failed to read file '${file}': ${detail}`);
     }
+    raw = decodeUtf8Strict(bytes, `file '${file}'`);
   } else {
     source = "stdin";
     const stdin = context.stdin !== undefined ? context.stdin : process.stdin;
@@ -161,7 +197,7 @@ async function readPromptInput(context, { text, file }) {
       for await (const chunk of /** @type {AsyncIterable<string | Uint8Array>} */ (stdin)) {
         chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
       }
-      raw = Buffer.concat(chunks).toString("utf8");
+      raw = decodeUtf8Strict(Buffer.concat(chunks), "stdin");
     } else {
       throw new LaneError(
         "error",
@@ -218,6 +254,29 @@ export async function sendToLane(context, opts, hooks = {}) {
   let seen = await driver.status(lane.session);
   assertSendable(seen, lane.handle, wait, context.now());
 
+  const cfg = await context.config();
+  const agentName = lane.agent || cfg.agent;
+  const agentLaunch = agentName ? resolveAgent(cfg.agents, agentName) : DEFAULT_AGENT_LAUNCH;
+
+  const isInlineSingleLine =
+    source === "inline" && !content.includes("\n") && !content.includes("\r");
+
+  /** @type {import("../types.mjs").Io | null} */
+  let io = null;
+  let deliveryText = content;
+  if (!isInlineSingleLine) {
+    io = await context.ioFor(lane.host, lane.mux);
+    const workingDir = resolveWorkingDir(lane.worktree, cfg.location?.relDir, io.os);
+    deliveryText = await placeBrief(io, {
+      workingDir,
+      text: content,
+      now: context.now(),
+    });
+  }
+
+  seen = await driver.status(lane.session);
+  assertSendable(seen, lane.handle, wait, context.now());
+
   if (
     lane.host !== "local" &&
     seen.changedAt === null &&
@@ -246,29 +305,10 @@ export async function sendToLane(context, opts, hooks = {}) {
   }
   assertSendable(seen, lane.handle, wait, context.now());
 
-  const isInlineSingleLine =
-    source === "inline" && !content.includes("\n") && !content.includes("\r");
-
-  /** @type {import("../types.mjs").Io | null} */
-  let io = null;
-  let deliveryText = content;
-  if (!isInlineSingleLine) {
-    io = await context.ioFor(lane.host, lane.mux);
-    deliveryText = await placeBrief(io, {
-      workingDir: lane.worktree,
-      text: content,
-      now: context.now(),
-    });
-  }
-
-  const cfg = await context.config();
-  const agentName = lane.agent || cfg.agent;
-  const agentLaunch = agentName ? resolveAgent(cfg.agents, agentName) : DEFAULT_AGENT_LAUNCH;
-
   await deliverToAgent(driver, lane.session, deliveryText, agentLaunch);
 
   const sentNow = context.now();
-  const hasBaseline = !sameSecond(seen) && laneStatus(seen, null, sentNow) !== null;
+  const hasBaseline = !sameSecond(seen) && seen.changedAt !== null;
   /** @type {SentTurn} */
   const fence = {
     at: sentNow.toISOString(),
@@ -279,7 +319,12 @@ export async function sendToLane(context, opts, hooks = {}) {
   if (io === null) {
     io = await context.ioFor(lane.host, lane.mux);
   }
-  await writeSent(io, lane.worktree, fence);
+  try {
+    await writeSent(io, lane.worktree, fence);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    context.stderr.write(`Warning: failed to record the sent turn: ${detail}\n`);
+  }
 
   if (!wait) {
     return 0;

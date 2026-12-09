@@ -201,12 +201,12 @@ describe("lane capture", () => {
 
     expect(await main(["capture", "-n", "3", "feat"], harnessShort.ctx)).toBe(0);
     expect(harnessShort.readStdout()).toBe("row-18\nrow-19\nrow-20\n");
-    expect(captureCalls[0]).toEqual({ session, opts: { lines: 3 } });
+    expect(captureCalls[0]).toEqual({ session, opts: {} });
 
     const harnessLong = makeHarness({ cwd: repo, stateDir: root, driver });
     expect(await main(["capture", "--lines", "2", "feat"], harnessLong.ctx)).toBe(0);
     expect(harnessLong.readStdout()).toBe("row-19\nrow-20\n");
-    expect(captureCalls[1]).toEqual({ session, opts: { lines: 2 } });
+    expect(captureCalls[1]).toEqual({ session, opts: {} });
   });
 
   test("returns exit 0 and writes nothing for --lines 0", async () => {
@@ -478,5 +478,49 @@ describe("lane capture", () => {
     expect(code).toBe(2);
     expect(harness.readStdout()).toBe("");
     expect(harness.readStderr()).toContain("missing required argument <name>");
+  });
+
+  test("trims trailing blank lines exceeding -n before slicing to -n lines", async () => {
+    const root = await makeTempDir("lane-capture-");
+    const repo = await initRepo(root);
+    const wt = join(root, "repo__worktrees", "feat");
+    addWorktree(repo, wt, "feat");
+
+    const driver = createTestDriver();
+    const session = await openAgent(driver, wt);
+    await driver.send(session, "line-1\nline-2\nline-3\n   \n\t\n\n\n\n", {
+      submit: true,
+      paste: false,
+    });
+
+    const harness = makeHarness({ cwd: repo, stateDir: root, driver });
+    await writeLane(harness.ctx.local, makeLaneRecord({ worktree: wt, session }));
+
+    const code = await main(["capture", "-n", "2", "feat"], harness.ctx);
+    expect(code).toBe(0);
+    expect(harness.readStdout()).toBe("line-2\nline-3\n");
+  });
+
+  test("strips 3-byte intermediate ESC sequences (\\x1b(B) and C1 CSI sequences (\\x9b)", async () => {
+    const root = await makeTempDir("lane-capture-");
+    const repo = await initRepo(root);
+    const wt = join(root, "repo__worktrees", "feat");
+    addWorktree(repo, wt, "feat");
+
+    const baseDriver = createTestDriver();
+    const session = await openAgent(baseDriver, wt);
+    const driver = {
+      ...baseDriver,
+      async capture() {
+        return "\x1b(Breset-charset\x1b)0\n\x9b31mc1-red\x9b0m plain\n";
+      },
+    };
+
+    const harness = makeHarness({ cwd: repo, stateDir: root, driver });
+    await writeLane(harness.ctx.local, makeLaneRecord({ worktree: wt, session }));
+
+    const code = await main(["capture", "feat"], harness.ctx);
+    expect(code).toBe(0);
+    expect(harness.readStdout()).toBe("reset-charset\nc1-red plain\n");
   });
 });

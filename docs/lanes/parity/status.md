@@ -17,7 +17,7 @@ Positionals: `[WORKTREES]...` (optional, variadic). Each argument is a lane hand
 | Code | Condition | Workrex source | `lane` behavior | Verdict |
 |---|---|---|---|---|
 | 0 | Command succeeded and every named target (if any) resolved. Includes the empty case (`No active agents`). | `src/command/status.rs:587` | Returns 0. | carry |
-| 1 | One or more named targets failed to resolve (after printing any resolved rows or JSON), or a fatal git or IO error occurred. | `src/command/status.rs:581-585` | Prints per-target errors to stderr (or in JSON `target_errors`), prints any resolved rows, and returns 1. | carry |
+| 1 | One or more named targets failed to resolve (after printing any resolved rows or JSON), or a fatal git or IO error occurred. Named targets resolve via `findLane`, so a bare git worktree with no lane record exits 1 (whereas Workrex prints `No active agents` and exits 0). | `src/command/status.rs:581-585` | Prints per-target errors to stderr (or in JSON `target_errors`), prints any resolved rows, and returns 1. | adapt |
 | 2 | CLI usage error: unknown flag, or `--all` passed together with positional `[WORKTREES]...`. | `src/cli.rs:663` | `cli.mjs` or the command throws `UsageError` (exit 2). | carry |
 
 ## Output
@@ -27,7 +27,7 @@ Positionals: `[WORKTREES]...` (optional, variadic). Each argument is a lane hand
 - If any named targets failed to resolve, prints `<target>: <message>` to standard error for each failure before the table.
 - If any host could not be reached, reports the unreachable host(s) on standard error (`Unreachable host(s): <hosts>`) and never treats those lanes as gone.
 - If no active agents match and there are no target errors, prints `No active agents\n` to standard output.
-- Otherwise prints a plain blank-style table with uppercase headers and single-space column padding (`Style::blank()`, `Padding::new(0, 1, 0, 0)` in `src/command/status.rs:559-577`):
+- Otherwise prints a plain blank-style table with uppercase headers, two spaces between columns, and a trailing single space on every line (`Style::blank()`, `Padding::new(0, 1, 0, 0)` in `src/command/status.rs:559-577`):
   - Full column order: `PROJECT`, `SESSION`, `WORKTREE`, `STATUS`, `ELAPSED`, `GIT`, `TITLE`.
   - `PROJECT` and `SESSION` are hidden when scoped to a single repository and all rows belong to the same project.
   - When `PROJECT` is shown and every row's `SESSION` equals its `PROJECT`, `SESSION` is hidden.
@@ -87,7 +87,8 @@ Pretty-printed JSON (`JSON.stringify(output, null, 2)` + trailing newline):
 }
 ```
 
-- `git` is omitted on an entry unless `--git` is passed.
+- `git` is omitted on an entry unless `--git` is passed on a local lane (remote lanes omit `git` and perform no remote git probes, matching `src/command/status.rs:220-252`; if git inspection fails on a local lane, `git` is omitted rather than failing the command).
+- `has_unstaged` checks tracked unstaged changes only (`clean.unstaged.length > 0`), matching Workrex `git diff --quiet` (`src/git/status.rs:144-146`); untracked-only worktrees report `clean`.
 - `status` is `"working"`, `"waiting"`, `"done"`, `"stalled"`, or `"-"`.
 - `elapsed_secs` is whole seconds (`number | null`).
 - `updated_ts` is whole Unix seconds from `seen.activeAt` (`number | null`).
@@ -107,10 +108,11 @@ Read-only. Writes nothing to disk and mutates no multiplexer state.
 
 ## Behavior no flag shows
 
-- With no `[WORKTREES]...` arguments and without `--all`, inside a git repository `status` narrows `allLanes` to the current project (`allLanes(context, { project })`). Outside a git repository, or with `--all`, it queries `allLanes(context, {})` across all projects (`src/command/status.rs:340-424`).
+- With no `[WORKTREES]...` arguments and without `--all`, inside a git repository `status` narrows `allLanes` to the current project (`allLanes(context, { project })`) and filters local lanes to worktrees belonging to the current clone (`worktreeList`), excluding other local clones with the same origin while keeping remote lanes for that project (`src/command/status.rs:340-424`, `docs/lanes/audit/status.md` A23). Outside a git repository, or with `--all`, it queries `allLanes(context, {})` across all projects.
+- Named targets resolve through `findLane` per `docs/lanes/plan.md`, so a bare git worktree with no `lane.json` record exits 1 (`adapt` vs Workrex's exit 0 `No active agents`).
 - A lane with `session: null` or whose `driver.status` returns `null` has no running agent and is omitted from the active agents list.
 - Elapsed time runs from `seen.changedAt` (compared against `seen.now` on the host's clock), falling back to `lane.launch.at` (compared against `context.now()` on the controller's clock), per `docs/lanes/audit/status.md` A3 and A23.
-- A host that fails to respond during `allLanes` or `driver.status` / `driver.statusMany` is reported in `unreachable` and never treated as gone.
+- A host that fails to respond during `allLanes`, named-target lookup (`findLane`), or `driver.status` / `driver.statusMany` is reported in `unreachable` (never as `target_resolution_failed` or gone).
 - A named target that fails to resolve does not abort resolution of remaining targets; all target errors are collected and reported together, and the command exits 1 after printing output (`src/command/status.rs:436-447,581-585`).
 - Workrex's `state_files_*` and `reconciled_agent_count` diagnostics belong to Workrex's hook-file store (`src/state/store.rs`), which `lane` does not use.
 

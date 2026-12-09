@@ -51,4 +51,13 @@ export const cases = [
     argv: ["status", "--all", "{prefix}a"],
     compare: ["exit"],
   },
+  {
+    name: "status remote lane on host",
+    command: "status",
+    setup: [
+      ["{tool}", "add", "--background", "--agent", "stub", "--remote", "{host}", "{prefix}-remote"],
+    ],
+    argv: ["status", "{prefix}-remote"],
+    compare: ["exit"],
+  },
 ];

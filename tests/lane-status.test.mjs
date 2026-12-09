@@ -226,7 +226,7 @@ describe("lane status", () => {
     const singleCode = await main(["status"], hAlpha.ctx);
     expect(singleCode).toBe(0);
     const singleOut = hAlpha.readStdout();
-    expect(singleOut).toMatch(/^WORKTREE\s+STATUS\s+ELAPSED\s+TITLE\n/);
+    expect(singleOut).toMatch(/^WORKTREE\s+STATUS\s+ELAPSED\s+TITLE +\n/);
     expect(singleOut).not.toContain("PROJECT");
     expect(singleOut).not.toContain("SESSION");
     expect(singleOut).toContain("feat-a");
@@ -237,7 +237,7 @@ describe("lane status", () => {
     expect(allCode).toBe(0);
     const allOut = hAlpha.readStdout();
     expect(allOut).toContain("PROJECT");
-    expect(allOut).not.toContain("SESSION");
+    expect(allOut).toContain("SESSION");
     expect(allOut).toContain("acme/alpha");
     expect(allOut).toContain("acme/beta");
     expect(allOut).toContain("feat-a");
@@ -387,7 +387,7 @@ describe("lane status", () => {
     expect(out).toMatch(/w6\s+stalled\s+2m\s+-/);
   });
 
-  test("--git reports clean, staged, unstaged, untracked, and unmerged states", async () => {
+  test("--git reports clean (including untracked-only), staged, unstaged, and unmerged states", async () => {
     const root = await makeTempDir();
     const repo = await initRepo(join(root, "alpha"), { origin: "https://github.com/acme/alpha.git" });
     const fixedNow = new Date("2026-01-01T00:10:00.000Z");
@@ -401,8 +401,11 @@ describe("lane status", () => {
     });
 
     const cleanLane = await addLocalLane({ ctx: h.ctx, repoDir: repo, handle: "clean-wt", project: "acme/alpha", driver });
+    const untrackedLane = await addLocalLane({ ctx: h.ctx, repoDir: repo, handle: "untracked-wt", project: "acme/alpha", driver });
     const stagedLane = await addLocalLane({ ctx: h.ctx, repoDir: repo, handle: "staged-wt", project: "acme/alpha", driver });
     const dirtyLane = await addLocalLane({ ctx: h.ctx, repoDir: repo, handle: "dirty-wt", project: "acme/alpha", driver });
+
+    await writeFile(join(untrackedLane.wtDir, "only-untracked.txt"), "u\n", "utf8");
 
     await writeFile(join(stagedLane.wtDir, "staged.txt"), "s\n", "utf8");
     runGitSync(stagedLane.wtDir, ["add", "staged.txt"]);
@@ -412,9 +415,9 @@ describe("lane status", () => {
     runGitSync(dirtyLane.wtDir, ["commit", "-m", "work"]);
     await writeFile(join(dirtyLane.wtDir, "staged2.txt"), "s2\n", "utf8");
     runGitSync(dirtyLane.wtDir, ["add", "staged2.txt"]);
-    await writeFile(join(dirtyLane.wtDir, "untracked.txt"), "u\n", "utf8");
+    await writeFile(join(dirtyLane.wtDir, "commit.txt"), "c-modified\n", "utf8");
 
-    for (const lane of [cleanLane, stagedLane, dirtyLane]) {
+    for (const lane of [cleanLane, untrackedLane, stagedLane, dirtyLane]) {
       driver.setStatus(lane.session, {
         state: "working",
         changedAt: "2026-01-01T00:09:30.000Z",
@@ -428,6 +431,11 @@ describe("lane status", () => {
     const byHandle = new Map(json.agents.map((a) => [a.worktree, a]));
 
     expect(byHandle.get("clean-wt").git).toEqual({
+      has_staged: false,
+      has_unstaged: false,
+      has_unmerged_commits: false,
+    });
+    expect(byHandle.get("untracked-wt").git).toEqual({
       has_staged: false,
       has_unstaged: false,
       has_unmerged_commits: false,
@@ -449,6 +457,7 @@ describe("lane status", () => {
     const out = h.readStdout();
     expect(out).toContain("GIT");
     expect(out).toMatch(/clean-wt\s+working\s+30s\s+clean\s+-/);
+    expect(out).toMatch(/untracked-wt\s+working\s+30s\s+clean\s+-/);
     expect(out).toMatch(/staged-wt\s+working\s+30s\s+staged\s+-/);
     expect(out).toMatch(/dirty-wt\s+working\s+30s\s+staged,unstaged,unmerged\s+-/);
   });
@@ -657,5 +666,224 @@ describe("lane status", () => {
     expect(byHandle.get("rep").elapsed_secs).toBe(30);
     expect(byHandle.get("launched").elapsed_secs).toBe(45);
     expect(byHandle.get("launched").status).toBe("stalled");
+  });
+
+  test("--git omits remote git probes, uses live checked-out branch, and falls back gracefully on deleted branch", async () => {
+    const root = await makeTempDir();
+    const repo = await initRepo(join(root, "alpha"), { origin: "https://github.com/acme/alpha.git" });
+    const remoteWt = await initRepo(join(root, "remote-a"), { origin: "https://github.com/acme/alpha.git" });
+    const fixedNow = new Date("2026-01-01T00:10:00.000Z");
+    const driver = createTestDriver({ now: () => fixedNow });
+    let remoteExecCount = 0;
+
+    const h = makeHarness({
+      cwd: repo,
+      stateDir: join(root, "state"),
+      configDir: join(root, "config"),
+      driver,
+      now: () => fixedNow,
+      ioFor: async (host) => {
+        if (host === "local") return h.ctx.local;
+        return {
+          ...h.ctx.local,
+          async exec(argv, opts) {
+            if (argv[0] === "git" && argv.includes("status")) remoteExecCount += 1;
+            return h.ctx.local.exec(argv, opts);
+          },
+        };
+      },
+    });
+
+    const switched = await addLocalLane({
+      ctx: h.ctx,
+      repoDir: repo,
+      handle: "sw",
+      branch: "sw-old",
+      project: "acme/alpha",
+      driver,
+    });
+    runGitSync(switched.wtDir, ["checkout", "-b", "sw-live"]);
+    await writeFile(join(switched.wtDir, "new-commit.txt"), "x\n", "utf8");
+    runGitSync(switched.wtDir, ["add", "new-commit.txt"]);
+    runGitSync(switched.wtDir, ["commit", "-m", "live branch commit"]);
+
+    const broken = await addLocalLane({
+      ctx: h.ctx,
+      repoDir: repo,
+      handle: "brk",
+      branch: "brk-gone",
+      project: "acme/alpha",
+      driver,
+    });
+    runGitSync(broken.wtDir, ["checkout", "--detach"]);
+    runGitSync(repo, ["branch", "-D", "brk-gone"]);
+
+    const remoteSess = await driver.open("node-1", {
+      name: "rem-a",
+      cwd: remoteWt,
+      windows: [{ panes: [{ run: "agent", agent: true }] }],
+      mode: "window",
+      focus: false,
+    });
+    const remoteLane = makeLaneRecord({
+      handle: "rem-a",
+      branch: "rem-a",
+      project: "acme/alpha",
+      host: "node-1",
+      worktree: remoteWt,
+      session: remoteSess,
+    });
+    await writeLane(h.ctx.local, remoteLane);
+    await writePointer(h.ctx, remoteLane);
+
+    for (const s of [switched.session, broken.session, remoteSess]) {
+      driver.setStatus(s, {
+        state: "working",
+        changedAt: "2026-01-01T00:09:30.000Z",
+        now: "2026-01-01T00:10:00.000Z",
+      });
+    }
+
+    const code = await main(["status", "--git", "--json"], h.ctx);
+    expect(code).toBe(0);
+    expect(remoteExecCount).toBe(0);
+    const json = JSON.parse(h.readStdout());
+    const byHandle = new Map(json.agents.map((a) => [a.worktree, a]));
+
+    expect(byHandle.get("sw").branch).toBe("sw-live");
+    expect(byHandle.get("sw").git).toEqual({
+      has_staged: false,
+      has_unstaged: false,
+      has_unmerged_commits: true,
+    });
+    expect("git" in byHandle.get("brk")).toBe(false);
+    expect("git" in byHandle.get("rem-a")).toBe(false);
+
+    h.resetOutput();
+    expect(await main(["status", "--git"], h.ctx)).toBe(0);
+    const out = h.readStdout();
+    expect(out).toMatch(/sw \(sw-live\)\s+working\s+30s\s+unmerged\s+-/);
+    expect(out).toMatch(/brk \(brk-gone\)\s+working\s+30s\s+-\s+-/);
+    expect(out).toMatch(/rem-a@node-1\s+working\s+30s\s+-\s+-/);
+  });
+
+  test("table spacing matches tabled blank style and shows SESSION under --all when session is null", async () => {
+    const root = await makeTempDir();
+    const repo = await initRepo(join(root, "alpha"), { origin: "https://github.com/acme/alpha.git" });
+    const fixedNow = new Date("2026-01-01T00:10:00.000Z");
+    const driver = createTestDriver({ now: () => fixedNow });
+    const h = makeHarness({
+      cwd: repo,
+      stateDir: join(root, "state"),
+      configDir: join(root, "config"),
+      driver,
+      now: () => fixedNow,
+    });
+
+    const lane = await addLocalLane({
+      ctx: h.ctx,
+      repoDir: repo,
+      handle: "b",
+      branch: "feature/b",
+      project: "acme/alpha",
+      driver,
+    });
+    driver.setStatus(lane.session, {
+      state: "done",
+      changedAt: "2026-01-01T00:09:40.000Z",
+      now: "2026-01-01T00:10:00.000Z",
+      title: "Agent title",
+    });
+
+    expect(await main(["status"], h.ctx)).toBe(0);
+    const lines = h.readStdout().split("\n");
+    expect(lines[0]).toBe("WORKTREE       STATUS  ELAPSED  TITLE       ");
+    expect(lines[1]).toBe("b (feature/b)  done    20s      Agent title ");
+
+    h.resetOutput();
+    expect(await main(["status", "--all"], h.ctx)).toBe(0);
+    const allLines = h.readStdout().split("\n");
+    expect(allLines[0]).toBe("PROJECT     SESSION  WORKTREE       STATUS  ELAPSED  TITLE       ");
+    expect(allLines[1]).toBe("acme/alpha  -        b (feature/b)  done    20s      Agent title ");
+  });
+
+  test("named remote target on unreachable host reports host in unreachable and exits 0", async () => {
+    const root = await makeTempDir();
+    const repo = await initRepo(join(root, "alpha"), { origin: "https://github.com/acme/alpha.git" });
+    const remoteWt = await initRepo(join(root, "remote-down"), { origin: "https://github.com/acme/alpha.git" });
+    const fixedNow = new Date("2026-01-01T00:10:00.000Z");
+    const driver = createTestDriver({ now: () => fixedNow });
+    let remoteDown = false;
+
+    const h = makeHarness({
+      cwd: repo,
+      stateDir: join(root, "state"),
+      configDir: join(root, "config"),
+      driver,
+      now: () => fixedNow,
+      ioFor: async (host) => {
+        if (host === "local") return h.ctx.local;
+        if (remoteDown) throw new Error("host unreachable");
+        return h.ctx.local;
+      },
+    });
+
+    const remoteSess = await driver.open("node-down", {
+      name: "rem-down",
+      cwd: remoteWt,
+      windows: [{ panes: [{ run: "agent", agent: true }] }],
+      mode: "window",
+      focus: false,
+    });
+    const remoteLane = makeLaneRecord({
+      handle: "rem-down",
+      branch: "rem-down",
+      project: "acme/alpha",
+      host: "node-down",
+      worktree: remoteWt,
+      session: remoteSess,
+    });
+    await writeLane(h.ctx.local, remoteLane);
+    await writePointer(h.ctx, remoteLane);
+    remoteDown = true;
+
+    const code = await main(["status", "--json", "rem-down"], h.ctx);
+    expect(code).toBe(0);
+    const parsed = JSON.parse(h.readStdout());
+    expect(parsed.unreachable).toEqual(["node-down"]);
+    expect(parsed.target_errors).toEqual([]);
+    expect(parsed.agents).toEqual([]);
+  });
+
+  test("unnamed repo-scoped status excludes another local clone with the same origin", async () => {
+    const root = await makeTempDir();
+    const cloneA = await initRepo(join(root, "clone-a"), { origin: "https://github.com/acme/alpha.git" });
+    const cloneB = await initRepo(join(root, "clone-b"), { origin: "https://github.com/acme/alpha.git" });
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const fixedNow = new Date("2026-01-01T00:10:00.000Z");
+    const driver = createTestDriver({ now: () => fixedNow });
+
+    const hA = makeHarness({ cwd: cloneA, stateDir, configDir, driver, now: () => fixedNow });
+    const hB = makeHarness({ cwd: cloneB, stateDir, configDir, driver, now: () => fixedNow });
+
+    const laneA = await addLocalLane({ ctx: hA.ctx, repoDir: cloneA, handle: "in-a", project: "acme/alpha", driver });
+    const laneB = await addLocalLane({ ctx: hB.ctx, repoDir: cloneB, handle: "in-b", project: "acme/alpha", driver });
+    for (const s of [laneA.session, laneB.session]) {
+      driver.setStatus(s, {
+        state: "working",
+        changedAt: "2026-01-01T00:09:45.000Z",
+        now: "2026-01-01T00:10:00.000Z",
+      });
+    }
+
+    expect(await main(["status", "--json"], hA.ctx)).toBe(0);
+    const scoped = JSON.parse(hA.readStdout());
+    expect(scoped.agents.map((a) => a.worktree)).toEqual(["in-a"]);
+
+    hA.resetOutput();
+    expect(await main(["status", "--all", "--json"], hA.ctx)).toBe(0);
+    const all = JSON.parse(hA.readStdout());
+    expect(all.agents.map((a) => a.worktree).sort()).toEqual(["in-a", "in-b"]);
   });
 });

@@ -308,6 +308,35 @@ describe("lane shell", () => {
     expect(driver.calls.open).toHaveLength(0);
   });
 
+  test("refuses when caller is inside another lane's session on the same host", async () => {
+    const { root, driver, context, runCli } = await createFixture();
+    const remoteRepo = join(root, "remote", "app");
+    const otherWorktree = join(root, "remote", "app__worktrees", "other-remote");
+    await worktreeAdd(context.local, remoteRepo, {
+      path: otherWorktree,
+      branch: "other-remote",
+      base: "main",
+    });
+    const otherLane = makeLane({
+      handle: "other-remote",
+      host: "buildbox",
+      worktree: otherWorktree,
+      branch: "other-remote",
+      session: "remote-session-other",
+      extraWindows: [],
+    });
+    await writeLane(context.local, otherLane);
+    await writePointer(context, otherLane);
+    driver.setCurrent("remote-session-other");
+
+    const res = await runCli(["shell", "feat-remote"]);
+
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("this pane is already on the server, in the workspace's worktree");
+    expect(driver.calls.open).toHaveLength(0);
+  });
+
   test("fails with exit 1 for an unknown workspace name", async () => {
     const { driver, runCli } = await createFixture();
 

@@ -1,6 +1,16 @@
+import { realpathSync } from "node:fs";
 import { UsageError } from "../cli.mjs";
 import { LaneError } from "../errors.mjs";
-import { defaultBranch, isClean, isMerged, mainWorktreeRoot, probeGitDir } from "../git.mjs";
+import {
+  currentBranch,
+  defaultBranch,
+  isClean,
+  isMerged,
+  mainWorktreeRoot,
+  normalizeGitPath,
+  probeGitDir,
+  worktreeList,
+} from "../git.mjs";
 import { allLanes, findLane, projectOf } from "../lanes.mjs";
 import { formatElapsed, laneStatus } from "../status.mjs";
 
@@ -93,6 +103,36 @@ function computeElapsedSecs(seen, launch, now) {
 }
 
 /**
+ * @param {string} p
+ * @returns {string}
+ */
+function canonLocalPath(p) {
+  try {
+    return normalizeGitPath(realpathSync(p));
+  } catch {
+    return normalizeGitPath(p);
+  }
+}
+
+/**
+ * @param {string} message
+ * @returns {string[] | null}
+ */
+function parseUnreachableHosts(message) {
+  const single = /^Cannot reach '([^']+)' for lane '/.exec(message);
+  if (single) return [single[1]];
+  const multi = /^Cannot reach host\(s\) (.+) while looking up '/.exec(message);
+  if (multi) {
+    const hosts = multi[1]
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    return hosts.length > 0 ? hosts : null;
+  }
+  return null;
+}
+
+/**
  * @param {Context} context
  * @param {{ all: boolean, worktrees: string[] }} opts
  * @returns {Promise<ResolvedScope>}
@@ -104,12 +144,21 @@ async function resolveScope(context, { all, worktrees }) {
     if (!all && inRepo) {
       const project = await projectOf(context.local, context.cwd);
       const repository = await mainWorktreeRoot(context.local, context.cwd);
-      const { lanes, unreachable } = await allLanes(context, { project });
+      const [{ lanes, unreachable }, cloneWorktrees] = await Promise.all([
+        allLanes(context, { project }),
+        worktreeList(context.local, repository),
+      ]);
+      const clonePaths = new Set(
+        cloneWorktrees.filter((wt) => !wt.bare).map((wt) => canonLocalPath(wt.path)),
+      );
+      const scopedLanes = lanes.filter(
+        (lane) => lane.host !== "local" || clonePaths.has(canonLocalPath(lane.worktree)),
+      );
       return {
         repository,
         all,
         targets: [],
-        lanes,
+        lanes: scopedLanes,
         targetErrors: [],
         unreachable: new Set(unreachable),
       };
@@ -131,12 +180,21 @@ async function resolveScope(context, { all, worktrees }) {
   const lanes = [];
   /** @type {TargetError[]} */
   const targetErrors = [];
+  /** @type {Set<string>} */
+  const unreachable = new Set();
 
   for (const name of worktrees) {
     try {
       lanes.push(await findLane(context, name));
     } catch (err) {
       if (err instanceof LaneError) {
+        if (err.kind === "error") {
+          const hosts = parseUnreachableHosts(err.message);
+          if (hosts) {
+            for (const host of hosts) unreachable.add(host);
+            continue;
+          }
+        }
         targetErrors.push({
           target: name,
           code: "target_resolution_failed",
@@ -154,7 +212,7 @@ async function resolveScope(context, { all, worktrees }) {
     targets: worktrees,
     lanes,
     targetErrors,
-    unreachable: new Set(),
+    unreachable,
   };
 }
 
@@ -213,18 +271,22 @@ async function observeLanes(context, lanes, unreachable) {
 /**
  * @param {Context} context
  * @param {Lane} lane
- * @returns {Promise<GitStatus>}
+ * @param {string} branch
+ * @returns {Promise<GitStatus | undefined>}
  */
-async function inspectGitStatus(context, lane) {
-  const io = await context.ioFor(lane.host, lane.mux);
-  const clean = await isClean(io, lane.worktree);
-  const mainBranch = await defaultBranch(io, lane.worktree);
-  const merged = await isMerged(io, lane.worktree, { branch: lane.branch, into: mainBranch });
-  return {
-    has_staged: clean.staged.length > 0,
-    has_unstaged: clean.unstaged.length > 0 || clean.untracked.length > 0,
-    has_unmerged_commits: !merged,
-  };
+async function inspectGitStatus(context, lane, branch) {
+  try {
+    const clean = await isClean(context.local, lane.worktree);
+    const mainBranch = await defaultBranch(context.local, lane.worktree);
+    const merged = await isMerged(context.local, lane.worktree, { branch, into: mainBranch });
+    return {
+      has_staged: clean.staged.length > 0,
+      has_unstaged: clean.unstaged.length > 0,
+      has_unmerged_commits: !merged,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -257,7 +319,7 @@ function formatWorktreeCell(entry) {
 function formatTable(entries, { repository, includeGit }) {
   const projects = new Set(entries.map((entry) => entry.project));
   const showProject = repository === null || projects.size > 1;
-  const showSession = showProject && entries.some((entry) => (entry.session ?? entry.project) !== entry.project);
+  const showSession = showProject && entries.some((entry) => entry.session !== entry.project);
 
   /** @type {Array<{ header: string, value: (entry: StatusEntry) => string }>} */
   const columns = [];
@@ -291,11 +353,7 @@ function formatTable(entries, { repository, includeGit }) {
 
   return (
     rows
-      .map((row) =>
-        row
-          .map((cell, colIdx) => (colIdx === row.length - 1 ? cell : cell.padEnd(widths[colIdx])))
-          .join(" "),
-      )
+      .map((row) => row.map((cell, colIdx) => cell.padEnd(widths[colIdx] + 1)).join(" "))
       .join("\n") + "\n"
   );
 }
@@ -337,10 +395,17 @@ export const command = {
       const activeMs = parseTimestampMs(seen.activeAt);
       const updatedTs = activeMs !== null ? Math.floor(activeMs / 1000) : null;
 
+      let branch = lane.branch;
+      if (lane.host === "local") {
+        try {
+          branch = (await currentBranch(context.local, lane.worktree)) ?? lane.branch;
+        } catch {}
+      }
+
       /** @type {StatusEntry} */
       const entry = {
         worktree: lane.handle,
-        branch: lane.branch,
+        branch,
         project: lane.project,
         status,
         elapsed_secs: elapsedSecs,
@@ -354,8 +419,11 @@ export const command = {
         window_name: lane.target ?? lane.handle,
         updated_ts: updatedTs,
       };
-      if (includeGit) {
-        entry.git = await inspectGitStatus(context, lane);
+      if (includeGit && lane.host === "local") {
+        const git = await inspectGitStatus(context, lane, branch);
+        if (git) {
+          entry.git = git;
+        }
       }
       entries.push(entry);
     }

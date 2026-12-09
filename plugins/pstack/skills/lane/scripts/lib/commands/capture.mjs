@@ -4,7 +4,8 @@ import { findLane } from "../lanes.mjs";
 
 const DEFAULT_LINES = 200;
 const MAX_LINES = 65535;
-const ANSI_ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+const ANSI_ESCAPE_RE =
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]/g;
 
 /**
  * @param {unknown} raw
@@ -84,7 +85,11 @@ export const command = {
       throw new LaneError("notFound", `No agent running in worktree '${lane.handle}'`);
     }
 
-    const raw = await driver.capture(lane.session, { lines });
+    if (lines === 0) {
+      return 0;
+    }
+
+    const raw = await driver.capture(lane.session, {});
     const formatted = formatCapturedOutput(raw, lines);
     if (formatted.length > 0) {
       context.stdout.write(formatted);

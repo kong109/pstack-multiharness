@@ -17,7 +17,7 @@ Positionals: `<NAME>` (required). Remote lane handle, branch, `project:handle`, 
 | 0 | Shell session opened in the remote lane's worktree and brought to the front. | `src/remote/shell.rs:82` | Returns 0. | carry |
 | 1 | Caller is already inside the lane's session on that host; `<NAME>` resolves to a local lane or local worktree; `<NAME>` does not match any remote lane; or the remote host/multiplexer cannot open the session. | `src/command/shell.rs:8-26`, `src/remote/shell.rs:23-83` | Throws `LaneError("error", ...)` (exit 1). | carry |
 | 2 | CLI usage error: missing `<NAME>` or unknown flag. | `src/cli.rs:630-638` | `cli.mjs` throws `UsageError` (exit 2). | carry |
-| 4 | Target matches more than one lane (`ambiguous_target`). | `src/workflow/agent_resolve.rs` | `findTarget` throws `LaneError("ambiguous", ...)` (exit 4). | carry |
+| 4 | Target matches more than one lane (`ambiguous_target`). Workrex `shell` does not call `src/workflow/agent_resolve.rs` and exits 1 with "no remote workspace named". | `src/command/shell.rs:16-27` | `findTarget` throws `LaneError("ambiguous", ...)` (exit 4). | adapt |
 
 ## Output
 
@@ -37,7 +37,7 @@ Positionals: `<NAME>` (required). Remote lane handle, branch, `project:handle`, 
 - `context.config()` for `layout.windowPrefix` (used with `sessionName` to name the shell session).
 - `context.driverFor(lane.mux)` and `context.hostName(lane.host, lane.mux)`.
 - `findTarget` in `lib/lanes.mjs` to distinguish remote lanes, local worktrees, and unknown names.
-- `driver.isCurrent(ref)` on `lane.session` and each entry in `lane.extraWindows` to detect when the caller is already inside the lane's session.
+- `driver.isCurrent(ref)` on `lane.session`, `lane.extraWindows`, and any other lanes on the same `lane.host` (with `lane.mux`) from `allLanes` to detect when the caller is already inside a lane's session on that host.
 
 ## Behavior no flag shows
 

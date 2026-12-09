@@ -23,7 +23,7 @@ Positionals: `<NAME>` (required). A lane handle, branch, `project:handle`, or se
 ## Output
 
 - Writes the captured lines to standard output, one per line with `\n`.
-- Strips ANSI escape sequences (CSI, OSC, and 2-byte ESC codes, matching `console::strip_ansi_codes` in `src/command/capture.rs:20`).
+- Strips ANSI escape sequences (CSI, C1 CSI `\x9b`, OSC, and intermediate-byte/2-byte ESC codes such as `\x1b(B`, matching `console::strip_ansi_codes` in `src/command/capture.rs:20`).
 - Splits on `\r\n` or `\n`, drops all trailing blank lines (lines whose trimmed content is empty), and keeps at most the last `<LINES>` lines (`src/command/capture.rs:24-37`).
 - If no non-blank lines remain (or `--lines 0`), writes nothing to standard output and exits 0.
 - No `--json` flag.
@@ -36,7 +36,7 @@ Read-only. Writes nothing to disk and mutates no multiplexer state.
 
 - `context.driverFor` to obtain the lane's `LaneDriver`.
 - `findLane` in `lib/lanes.mjs` to resolve `<NAME>`.
-- `driver.status(lane.session)` to verify an agent is running, and `driver.capture(lane.session, { lines })` to read raw pane text.
+- `driver.status(lane.session)` to verify an agent is running, and `driver.capture(lane.session, {})` (when `--lines > 0`) to read full raw pane text before trimming trailing blank lines and slicing.
 - Reads no environment variables or config keys directly.
 
 ## Behavior no flag shows

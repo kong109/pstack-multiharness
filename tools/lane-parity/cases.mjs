@@ -4,6 +4,8 @@ import { pathToFileURL } from "node:url";
 
 import { ParityRefusalError, validateCase } from "./policy.mjs";
 
+export const LOADED_CASE_META = Symbol("lane-parity.loaded-case");
+
 export function shellQuoteIfNeeded(value) {
   if (typeof value !== "string") return "";
   if (value.length === 0) return "''";
@@ -48,13 +50,18 @@ export async function loadCases(casesPath, opts = {}) {
         );
       }
       seenNames.add(item.name);
-      loaded.push({
+      const entry = {
         ...item,
         mode: meta.mode,
         hasHost: meta.hasHost,
         laneOnlyReason: meta.reason,
         source: filePath,
+      };
+      Object.defineProperty(entry, LOADED_CASE_META, {
+        value: true,
+        enumerable: false,
       });
+      loaded.push(entry);
     }
   }
 

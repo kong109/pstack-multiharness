@@ -40,8 +40,8 @@ function inspectConfigFile(filePath, opts) {
   const rawBuf = readFileSync(filePath);
   const parsed = parseYamlStrict(rawBuf, filePath);
   const res = validateProjectConfigObject(parsed, { ...opts, filePath });
-  if (typeof res.worktreeDir === "string" && res.worktreeDir.length > 0 && opts.repoDir) {
-    joinCheckedCasePath(opts.repoDir, res.worktreeDir, {
+  if (typeof res.worktreeDir === "string" && res.worktreeDir.length > 0 && opts.repoDirReal) {
+    joinCheckedCasePath(opts.repoDirReal, res.worktreeDir, {
       errorCode: "unsafe-project-path",
       allowDotConfig: false,
     });
@@ -51,6 +51,7 @@ function inspectConfigFile(filePath, opts) {
 
 export function assertProjectConfigsSafe({
   repoDir,
+  repoDirReal = null,
   worktreeDir,
   worktreePaths = [],
   configPaths = [],
@@ -59,7 +60,7 @@ export function assertProjectConfigsSafe({
   nodePath = null,
   stubPath = null,
 } = {}) {
-  const repoCanon = repoDir ? canonicalPath(repoDir) : null;
+  const repoCanon = repoDirReal ?? (repoDir ? canonicalPath(repoDir) : null);
   const visitedDirs = new Set();
   const repoRootLayouts = new Set();
   const explicitConfigLayouts = new Set();
@@ -69,6 +70,7 @@ export function assertProjectConfigsSafe({
     nodePath,
     stubPath,
     repoDir,
+    repoDirReal: repoCanon,
     worktreeDir,
   };
 
@@ -120,7 +122,7 @@ export function assertProjectConfigsSafe({
       throw new ParityRefusalError("unsafe-project-config", "--config requires a run repoDir");
     }
 
-    const checkedCfg = joinCheckedCasePath(repoDir, cfgPath, {
+    const checkedCfg = joinCheckedCasePath(repoCanon, cfgPath, {
       errorCode: "unsafe-project-config",
       allowDotConfig: true,
     });

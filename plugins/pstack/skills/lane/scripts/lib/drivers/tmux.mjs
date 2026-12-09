@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { LaneError } from "../errors.mjs";
+import { POLL_INTERVAL_MS } from "../status.mjs";
 
 /**
  * @typedef {import("../types.mjs").AgentObservation} AgentObservation
@@ -71,7 +72,7 @@ const NON_POSIX_SHELLS = new Set([
   "pwsh",
 ]);
 
-const DEFAULT_POLL_INTERVAL_MS = 250;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_PASTE_SETTLE_MS = 100;
 const DEFAULT_SHELL_READY_TIMEOUT_MS = 5000;
 const DEFAULT_SHELL_READY_POLL_MS = 25;
@@ -746,7 +747,11 @@ export function createDriver(options = {}) {
   const sleep = customSleep ?? defaultSleep;
   const tmuxBin = options.tmuxBin ?? "tmux";
   const socket = options.socket;
-  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const requestedInterval = options.pollIntervalMs ?? POLL_INTERVAL_MS.wait;
+  const pollIntervalMs =
+    Number.isFinite(requestedInterval) && requestedInterval <= MAX_TIMEOUT_MS
+      ? Math.max(requestedInterval, POLL_INTERVAL_MS.wait)
+      : POLL_INTERVAL_MS.wait;
   const pasteSettleMs = options.pasteSettleMs ?? DEFAULT_PASTE_SETTLE_MS;
   const shellReadyTimeoutMs = options.shellReadyTimeoutMs ?? DEFAULT_SHELL_READY_TIMEOUT_MS;
   const shellReadyPollMs = options.shellReadyPollMs ?? DEFAULT_SHELL_READY_POLL_MS;

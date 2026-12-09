@@ -326,6 +326,8 @@ export function formatCaseLine(result) {
         return `workrex ${result.name} (setup exit ${result.facts?.setup?.exit ?? "?"})`;
       }
       return `workrex ${result.name} (exit ${result.facts?.exit ?? "?"})`;
+    case "timeout":
+      return result.reason ? `timeout ${result.name} (${result.reason})` : `timeout ${result.name}`;
     default:
       return `${result.status} ${result.name}`;
   }

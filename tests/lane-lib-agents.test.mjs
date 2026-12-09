@@ -1650,6 +1650,67 @@ describe("preapprove and forgetTrust", () => {
     expect(await readFile(paths[0], "utf8")).toContain("\uFFFD");
   });
 
+  test.each(["broken shim", "cached node disappears"])("%s keeps trust edits staged", async (failure) => {
+    const home = await makeTempDir();
+    const tracked = createTrackedLocalIo(home);
+    let nodeAvailable = failure === "cached node disappears";
+    const io = {
+      ...tracked.io,
+      exec(argv, opts) {
+        if (argv[0] === "node") {
+          if (nodeAvailable) return tracked.io.exec([process.execPath, ...argv.slice(1)], opts);
+          return Promise.resolve({ code: failure === "broken shim" ? 1 : 127, stdout: "", stderr: failure });
+        }
+        return tracked.io.exec(argv, opts);
+      },
+    };
+    const opts = { kind: "claude", repo: "/first", env: tracked.env };
+    if (nodeAvailable) {
+      expect(await preapprove(io, opts)).toEqual([]);
+      nodeAvailable = false;
+      tracked.resetPuts();
+    }
+    const store = join(home, ".claude.json");
+    expect(await preapprove(io, { ...opts, repo: "/second" })).toEqual([]);
+    expect(tracked.getPutTargets()).not.toContain(store);
+    expect(JSON.parse(await readFile(store, "utf8")).projects["/second"].hasTrustDialogAccepted).toBe(true);
+  });
+
+  test.each([
+    ["ENOEXEC", "code"], ["EACCES", "code"],
+    ["ENOEXEC", "message"], ["EACCES", "message"],
+  ])("%s in the spawn error %s preserves invalid bytes and stages valid edits", async (code, field) => {
+    const error = field === "code"
+      ? Object.assign(new Error("failed to run node"), { code })
+      : new LaneError("error", `failed to run "node": spawn ${code}`);
+    const home = await makeTempDir();
+    const tracked = createTrackedLocalIo(home);
+    const io = {
+      ...tracked.io,
+      async exec(argv, opts) {
+        if (argv[0] === "node") throw error;
+        return tracked.io.exec(argv, opts);
+      },
+    };
+    const opts = { kind: "codex", repo: "/repo", env: tracked.env };
+    const dir = join(home, ".codex");
+    const store = join(dir, "config.toml");
+    await mkdir(dir);
+    const original = Buffer.from("# caf\xe9\n", "latin1");
+    await writeFile(store, original);
+    const warnings = await preapprove(io, opts);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("invalid UTF-8");
+    expect(await readFile(store)).toEqual(original);
+    expect(tracked.getPutCount()).toBe(0);
+
+    await writeFile(store, "# valid\n");
+    expect(await preapprove(io, opts)).toEqual([]);
+    expect(tracked.getPutCount()).toBe(1);
+    expect(tracked.getPutTargets()).not.toContain(store);
+    expect(await readFile(store, "utf8")).toContain('trust_level = "trusted"');
+  });
+
   test("Windows publisher selects typed guard enums and plain PowerShell errors", async () => {
     const home = await makeTempDir();
     const { io, env } = createTrackedLocalIo(home);
@@ -1673,6 +1734,7 @@ describe("preapprove and forgetTrust", () => {
     const args = JSON.parse(await readFile(captured, "utf8"));
     expect(args[args.indexOf("-OutputFormat") + 1]).toBe("Text");
     const script = Buffer.from(args[args.indexOf("-EncodedCommand") + 1], "base64").toString("utf16le");
+    expect(script.split("ConvertFrom-Json")[0]).toMatch(/^\s*\$ProgressPreference\s*=\s*'SilentlyContinue'\s*$/m);
     expect(script).toContain("[IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None");
   });
 
@@ -1690,11 +1752,11 @@ describe("preapprove and forgetTrust", () => {
       .toEqual({ hasTrustDialogAccepted: true });
   });
 
-  test.each(["timeout", "signal"])("publisher %s preserves the error and runs only once", async (failure) => {
+  test.each(["timeout", "signal", "exit 127"])("publisher %s preserves the error and runs only once", async (failure) => {
     const home = await makeTempDir();
     const { io, env } = createTrackedLocalIo(home);
     let attempts = 0;
-    const message = failure === "timeout" ? "publication timed out" : "publication interrupted by SIGTERM";
+    const message = "publication failed: " + failure;
     const transport = {
       ...io,
       async exec(argv, opts) {
@@ -1703,7 +1765,7 @@ describe("preapprove and forgetTrust", () => {
         const result = await io.exec(argv, opts);
         if (attempts > 1) return result;
         if (failure === "timeout") throw new LaneError("timeout", message);
-        return { code: 143, stdout: "", stderr: message };
+        return { code: failure === "exit 127" ? 127 : 143, stdout: "", stderr: message };
       },
     };
     const warnings = await preapprove(transport, { kind: "claude", repo: "/repo", env });

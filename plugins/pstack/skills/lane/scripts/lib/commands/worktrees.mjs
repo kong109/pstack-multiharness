@@ -91,7 +91,18 @@ function errMessage(err) {
  */
 function isLocalGitFailure(err) {
   if (!(err instanceof LaneError)) return false;
-  return /^(?:git |Target ref |Could not )/.test(err.message);
+  return /^(?:git |Could not )/.test(err.message);
+}
+
+/**
+ * @param {string} ref
+ * @returns {string}
+ */
+function shortBranchName(ref) {
+  if (ref.startsWith("refs/heads/")) return ref.slice("refs/heads/".length);
+  if (ref.startsWith("refs/remotes/origin/")) return ref.slice("refs/remotes/origin/".length);
+  if (ref.startsWith("origin/")) return ref.slice("origin/".length);
+  return ref;
 }
 
 /**
@@ -258,6 +269,9 @@ async function resolveKeepTarget(context, rawTarget, explicitMux) {
       .filter((host) => host !== "local")
       .sort();
 
+    /** @type {Array<{ lane: Lane | null, worktree: string, branch: string | null, host: string, io: Io }>} */
+    const remoteMatches = [];
+
     for (const host of remoteHosts) {
       try {
         const driver = await selectDriver(context, { host, mux: explicitMux });
@@ -265,7 +279,7 @@ async function resolveKeepTarget(context, rawTarget, explicitMux) {
         const repo = clonePath(config.hosts[host], project);
         const probed = await probeGitDir(io, repo);
         if (probed === null) continue;
-        if ((await projectOf(io, repo)) !== project) continue;
+        if ((await projectOf(io, repo)).toLowerCase() !== project.toLowerCase()) continue;
 
         const worktrees = await worktreeList(io, repo);
         for (const wt of worktrees) {
@@ -278,20 +292,35 @@ async function resolveKeepTarget(context, rawTarget, explicitMux) {
                 `Worktree '${wt.path}' is managed elsewhere (host '${lane.host}')`,
               );
             }
-            return {
+            remoteMatches.push({
               lane,
               worktree: wt.path,
               branch: wt.branch,
               host,
               io,
-            };
+            });
           }
         }
       } catch (err) {
-        if (err instanceof LaneError && err.message.includes("is managed elsewhere")) {
+        if (
+          err instanceof LaneError &&
+          (err.message.includes("is managed elsewhere") ||
+            err.message.includes("unknown multiplexer"))
+        ) {
           throw err;
         }
       }
+    }
+
+    if (remoteMatches.length === 1) {
+      return remoteMatches[0];
+    }
+    if (remoteMatches.length > 1) {
+      const hosts = remoteMatches.map((m) => m.host).join(", ");
+      throw new LaneError(
+        "ambiguous",
+        `Ambiguous worktree path '${rawTarget}': matches multiple remote hosts (${hosts})`,
+      );
     }
   }
 
@@ -399,7 +428,13 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
       ownership = "untracked";
     }
 
-    const isDefaultBranch = Boolean(defaultBranchName && wt.branch === defaultBranchName);
+    const defaultShortBranch =
+      defaultBranchName !== null ? shortBranchName(defaultBranchName) : null;
+    const isDefaultBranch = Boolean(
+      wt.branch &&
+        defaultBranchName !== null &&
+        (wt.branch === defaultBranchName || wt.branch === defaultShortBranch),
+    );
     let corrupt = false;
 
     /** @type {MergeState} */
@@ -480,10 +515,21 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     });
   }
 
-  if (missingPointers.length > 0) {
+  const hasOwnedLanes = entries.some(
+    (entry) => entry.lane !== null && entry.ownership !== "foreign",
+  );
+  if (hasOwnedLanes) {
     const freshPointers = await listPointers(context);
     for (const p of freshPointers) {
       pointerMap.set(pointerKey(p), p);
+    }
+    for (const entry of entries) {
+      if (entry.lane !== null && entry.ownership !== "foreign") {
+        const current = pointerMap.get(pointerKey(entry.lane));
+        if (current?.forgotten === true) {
+          entry.ownership = "forgotten";
+        }
+      }
     }
     for (const lane of missingPointers) {
       const key = pointerKey(lane);
@@ -710,7 +756,7 @@ export const command = {
         if (probed === null) {
           continue;
         }
-        if ((await projectOf(io, repo)) !== project) {
+        if ((await projectOf(io, repo)).toLowerCase() !== project.toLowerCase()) {
           continue;
         }
         const hostEntries = await inspectHost(context, {

@@ -1145,4 +1145,184 @@ describe("lane worktrees", () => {
     const ptr = pointers.find((p) => p.handle === "moved-lane" && p.host === "remote-a");
     expect(ptr?.worktree).toBe(wtMoved);
   });
+
+  test("main_branch set to origin/main or refs/heads/main still protects linked worktree on main from pruning", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+    await initRepo(repoDir);
+
+    const head = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", head]);
+    git(repoDir, ["checkout", "-q", "-b", "other-branch"]);
+    const wtMain = join(tmp, "wt-main-ref");
+    git(repoDir, ["worktree", "add", "-q", wtMain, "main"]);
+
+    await mkdir(configDir, { recursive: true });
+    for (const mainBranch of ["origin/main", "refs/heads/main"]) {
+      await writeFile(join(configDir, "config.yaml"), `main_branch: ${mainBranch}\n`, "utf8");
+      const harness = await makeHarness({ cwd: repoDir, configDir, stateDir });
+      const res = await harness.run(["worktrees", "--prune"]);
+      expect(res.code).toBe(0);
+      expect(existsSync(wtMain)).toBe(true);
+      const branches = await branchList(harness.context.local, repoDir);
+      expect(branches).toContain("main");
+    }
+  });
+
+  test("lane marked forgotten during scan is not pruned and its forgotten pointer is preserved", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+    await initRepo(repoDir);
+
+    const wtMidForgot = join(tmp, "wt-mid-forgot");
+    await addWorktreeWithCommit(repoDir, wtMidForgot, "feat/mid-forgot");
+    mergeBranchIntoMain(repoDir, "feat/mid-forgot");
+
+    const midLane = makeLane({
+      handle: "mid-forgot",
+      worktree: wtMidForgot,
+      branch: "feat/mid-forgot",
+    });
+
+    let forgotInjected = false;
+    /** @type {Awaited<ReturnType<typeof makeHarness>>} */
+    let harness;
+    harness = await makeHarness({
+      cwd: repoDir,
+      configDir,
+      stateDir,
+      async onExec(argv) {
+        if (!forgotInjected && argv[0] === "git" && argv.includes(wtMidForgot) && argv.includes("status")) {
+          forgotInjected = true;
+          await forgetPointer(harness.context, midLane);
+        }
+        return undefined;
+      },
+    });
+    await writeLane(harness.context.local, midLane);
+
+    const res = await harness.run(["worktrees", "--prune"]);
+    expect(res.code).toBe(0);
+    expect(forgotInjected).toBe(true);
+    expect(existsSync(wtMidForgot)).toBe(true);
+    const pointers = await listPointers(harness.context);
+    const ptr = pointers.find((p) => p.handle === "mid-forgot");
+    expect(ptr?.forgotten).toBe(true);
+  });
+
+  test("--keep and --no-keep throw ambiguous when two reachable remote hosts share the same worktree path", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      [
+        "hosts:",
+        "  remote-a:",
+        "    os: linux",
+        `    projects: ${remoteProjects}`,
+        "    rex: remote-a-rex",
+        "  remote-b:",
+        "    os: linux",
+        `    projects: ${remoteProjects}`,
+        "    rex: remote-b-rex",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const sharedWt = join(tmp, "wt-shared-path");
+    await addWorktreeWithCommit(remoteRepo, sharedWt, "feat/shared");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const keepRes = await harness.run(["worktrees", "--keep", sharedWt]);
+    expect(keepRes.code).toBe(4);
+    expect(keepRes.stderr).toContain("ambiguous_target");
+    expect(keepRes.stderr).toContain("remote-a");
+    expect(keepRes.stderr).toContain("remote-b");
+    const wtDir = await gitDir(harness.context.local, sharedWt);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
+
+    const unkeepRes = await harness.run(["worktrees", "--no-keep", sharedWt]);
+    expect(unkeepRes.code).toBe(4);
+    expect(unkeepRes.stderr).toContain("ambiguous_target");
+  });
+
+  test("--keep with an invalid --mux propagates unknown multiplexer error instead of agent_not_found", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const res = await harness.run(["worktrees", "--keep", "/remote/missing-wt", "--mux", "bogus"]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain('unknown multiplexer "bogus"');
+    expect(res.stderr).not.toContain("agent_not_found");
+  });
+
+  test("case-insensitive remote projectOf matching works and bad main_branch surfaces warning instead of hiding worktrees", async () => {
+    const tmp = await makeTempDir();
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir, { remoteUrl: "https://github.com/demo/app.git" });
+    await initRepo(remoteRepo, { remoteUrl: "https://github.com/Demo/app.git" });
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtRemote = join(tmp, "wt-case");
+    await addWorktreeWithCommit(remoteRepo, wtRemote, "feat/case");
+    mergeBranchIntoMain(remoteRepo, "feat/case");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const report = await harness.run(["worktrees"]);
+    expect(report.code).toBe(0);
+    expect(report.stdout).toContain("remote-a");
+    expect(report.stdout).toContain("feat/case");
+
+    await writeFile(
+      join(configDir, "config.yaml"),
+      "main_branch: nonexistent-default-branch\n",
+      "utf8",
+    );
+    const wtLocal = join(tmp, "wt-typo");
+    await addWorktreeWithCommit(repoDir, wtLocal, "feat/typo");
+    const badBaseReport = await harness.run(["worktrees"]);
+    expect(badBaseReport.code).toBe(0);
+    expect(badBaseReport.stderr).toContain("nonexistent-default-branch");
+  });
 });

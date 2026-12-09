@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { defaultContext, shellArgvFor } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
@@ -87,10 +87,17 @@ const REMOTE_READ_SCRIPT =
 /** @type {string[]} */
 const tempDirs = [];
 
-function cloneTestIo(cwd) {
+function cloneTestIo(cwd, home = cwd) {
   return defaultContext({
     cwd,
-    env: { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1" },
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
+      GIT_CONFIG_NOSYSTEM: "1",
+    },
   }).local;
 }
 
@@ -597,7 +604,8 @@ describe("git.mjs", () => {
   });
 
   test("cloneIfMissing clones missing repo, is idempotent, and refuses foreign repos or non-empty dirs", async () => {
-    const io = cloneTestIo();
+    const io = cloneTestIo(await makeTempDir());
+    await git(io, null, ["config", "--global", "init.defaultBranch", "main"]);
     const { bare, root } = await setupBareAndTwoClones(io);
 
     const target = join(root, "nested", "clones", "demo-repo");
@@ -1580,6 +1588,7 @@ describe("lanes.mjs", () => {
     await git(io, localRepo, ["push", "origin", "refs/heads/release"]);
     await commitFile(io, localRepo, "release.txt", "one\n", "first release");
     await git(io, localRepo, ["tag", "release"]);
+    await ensurePushed(io, localRepo, "release@{0}");
     await expectLaneError(() => ensurePushed(io, localRepo, "release~1"), "error", /release~1/);
 
     await commitFile(io, localRepo, "release.txt", "two\n", "second release");
@@ -1603,6 +1612,22 @@ describe("lanes.mjs", () => {
     for (const ref of ["upstream/main@{0}", "remotes/upstream/main@{0}", "upstream/main@{0}~1", "tracks-up@{u}"]) {
       await expectLaneError(() => ensurePushed(io, localRepo, ref), "error", /tracks another remote/);
     }
+    await git(io, localRepo, ["tag", "upstream/main"]);
+    await expectLaneError(() => ensurePushed(io, localRepo, "upstream/main@{0}"), "error", /tracks another remote/);
+  });
+
+  test("ensurePushed checks the previous checkout and its configured upstream", async () => {
+    const io = defaultContext().local;
+    const { localRepo, bare } = await setupBareAndTwoClones(io);
+    await git(io, localRepo, ["remote", "add", "upstream", bare]);
+    await git(io, localRepo, ["fetch", "upstream"]);
+    await git(io, localRepo, ["switch", "-c", "local-only", "--track", "upstream/main"]);
+    await git(io, localRepo, ["switch", "main"]);
+
+    for (const ref of ["@{-1}@{u}", "@{-1}@{upstream}"]) {
+      await expectLaneError(() => ensurePushed(io, localRepo, ref), "error", /tracks another remote/);
+    }
+    await expectLaneError(() => ensurePushed(io, localRepo, "@{-1}"), "error", /not pushed/);
   });
 
   test("ensurePushed rejects another remote's tracking refs at a pushed commit", async () => {
@@ -1631,9 +1656,23 @@ describe("lanes.mjs", () => {
     const io = cloneTestIo(tmp);
     const target = await initRepo(io, join(tmp, "repo"));
     await git(io, target, ["remote", "add", "origin", "gh:example-org/demo-repo.git"]);
-    await git(io, target, ["config", "url.git@github.com:.insteadOf", "gh:"]);
+    for (const shorthand of ["gh:", "corp.gh:"]) {
+      await git(io, null, ["config", "--global", "--add", "url.git@github.com:.insteadOf", shorthand]);
+      await cloneIfMissing(io, { path: target, project: "example-org/demo-repo", url: `${shorthand}example-org/demo-repo.git` });
+    }
     await cloneIfMissing(io, { path: target, project: "example-org/demo-repo" });
-    await cloneIfMissing(io, { path: target, project: "example-org/demo-repo", url: "gh:example-org/demo-repo.git" });
+  });
+
+  test("cloneIfMissing reuses the default clone through a configured mirror", async () => {
+    const tmp = await makeTempDir();
+    const io = cloneTestIo(tmp);
+    const mirror = await initRepo(io, join(tmp, "mirror"));
+    const project = "example-org/demo-repo";
+    await git(io, null, ["config", "--global", `url.${mirror}.insteadOf`, `https://github.com/${project}.git`]);
+    const path = join(tmp, "clone");
+    await cloneIfMissing(io, { path, project });
+    expect(await git(io, path, ["remote", "get-url", "origin"])).toBe(mirror);
+    await cloneIfMissing(io, { path, project });
   });
 
   test("cloneIfMissing refuses a GitHub URL that Git rewrites to another forge", async () => {
@@ -1650,6 +1689,12 @@ describe("lanes.mjs", () => {
         /different repository/,
       );
     }
+    await git(io, target, ["config", "--add", "url.https://gitlab.com/.insteadOf", "gh:"]);
+    await expectLaneError(
+      () => cloneIfMissing(cloneTestIo(target, tmp), { path: target, project: "example-org/demo-repo", url: "gh:example-org/demo-repo.git" }),
+      "error",
+      /different repository/,
+    );
   });
 
   test("cloneIfMissing matches the forge and project across HTTPS, SCP, and SSH aliases", async () => {
@@ -1747,10 +1792,14 @@ describe("lanes.mjs", () => {
 
     const intermediate = await commitFile(local, hostRepo, "topic.txt", "intermediate\n", "intermediate");
     const head = await commitFile(local, hostRepo, "topic.txt", "tip\n", "tip");
+    await git(local, hostRepo, ["config", "core.abbrev", "8"]);
     await git(local, localRepo, ["fetch", hostRepo, "topic"]);
     const racingHost = {
       ...local,
       async exec(argv, execOpts) {
+        if (argv.includes("core.abbrev=no")) {
+          return { code: 128, stdout: "", stderr: "fatal: bad numeric config value 'no' for 'core.abbrev': invalid unit" };
+        }
         if (argv.includes("push") && originTip !== "unchanged") {
           const otherTip = originTip === "intermediate" ? intermediate : head;
           await git(local, localRepo, ["push", "origin", `${otherTip}:refs/heads/topic`]);
@@ -1767,8 +1816,8 @@ describe("lanes.mjs", () => {
     const local = defaultContext().local;
     const { bare, localRepo, hostRepo } = await setupBareAndTwoClones(local);
     await git(local, hostRepo, ["switch", "-c", "topic"]);
-    await commitFile(local, hostRepo, "topic.txt", "tip\n", "tip");
-    await git(local, hostRepo, ["tag", "-am", "release", "release"]);
+    const head = await commitFile(local, hostRepo, "topic.txt", "tip\n", "tip");
+    await git(local, hostRepo, ["tag", "-am", "release", "release", "main"]);
     await git(local, hostRepo, ["config", "push.followTags", "true"]);
     const hook = join(bare, "hooks", "update");
     await writeFile(hook, '#!/bin/sh\ntest "$1" != refs/tags/release\n');
@@ -1778,6 +1827,12 @@ describe("lanes.mjs", () => {
     const failure = await expectLaneError(() => bringHome(local, local, opts), "error", /git push/);
     expect(await git(local, bare, ["branch", "--list", "topic"])).toBe("");
     expect(failure.message).toMatch(/refs\/tags\/release.*\[remote rejected\].*hook declined/);
+    expect(failure.message).not.toMatch(/rollback failed/i);
+    expect(await git(local, hostRepo, ["for-each-ref", "--format=%(refname)", "refs/worktree/lane-bring-home/"])).toBe("");
+
+    await git(local, localRepo, ["fetch", hostRepo, "topic"]);
+    await git(local, localRepo, ["push", "origin", `${head}:refs/heads/topic`]);
+    expect(await bringHome(local, local, opts)).toEqual({ created: false, head, createdLocal: true });
   });
 
   test("bringHome pushes the inspected commit when the host branch advances before push", async () => {

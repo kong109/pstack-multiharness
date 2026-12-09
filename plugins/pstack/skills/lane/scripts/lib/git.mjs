@@ -1054,15 +1054,22 @@ export async function ensurePushed(io, repo, ref) {
     );
   }
 
-  const baseName = ref.split(/[~^]|@\{(?!(?:u|upstream|push)\})/i, 1)[0];
+  const baseName = ref.split(/[~^]|@\{(?!(?:u|upstream|push|-\d+)\})/i, 1)[0];
   const symbolic = await runGit(io, repo, [
     "rev-parse", "--symbolic-full-name", "--verify", "--quiet", "--end-of-options", baseName,
   ], { readOnly: true });
   let fullName = baseName === "HEAD" || baseName === "@" ? baseName : symbolic.stdout.trim();
   if (!fullName && baseName && !baseName.startsWith("refs/")) {
-    const tagRef = `refs/tags/${baseName}`;
-    const localTag = await runGit(io, repo, ["show-ref", "--verify", "--quiet", tagRef], { readOnly: true });
-    if (localTag.code === 0) fullName = tagRef;
+    const candidates = ref.startsWith("@{", baseName.length)
+      ? [`refs/${baseName}`, `refs/heads/${baseName}`, `refs/remotes/${baseName}`, `refs/remotes/${baseName}/HEAD`]
+      : [`refs/tags/${baseName}`];
+    for (const candidate of candidates) {
+      const exists = await runGit(io, repo, ["show-ref", "--verify", "--quiet", candidate], { readOnly: true });
+      if (exists.code === 0) {
+        fullName = candidate;
+        break;
+      }
+    }
   }
   fullName ||= baseName;
   if (fullName.startsWith("refs/remotes/") && !fullName.startsWith("refs/remotes/origin/")) {
@@ -1242,6 +1249,7 @@ async function forgeHostname(io, remote) {
  */
 export async function cloneIfMissing(io, opts) {
   const { path: targetPath, project, url } = opts;
+  const cloneUrl = url || `https://github.com/${project}.git`;
   const state = await inspectPath(io, targetPath);
 
   if (state === "file") {
@@ -1274,21 +1282,18 @@ export async function cloneIfMissing(io, opts) {
       throw new LaneError("error", gitDetail("git remote get-url origin", origin));
     }
     const actualOrigin = origin.code === 0 ? origin.stdout.trim() : null;
-    let expectedUrl = url;
-    if (url && /^[\w-]+:(?![\\/])/.test(url)) {
-      const expanded = await runGit(io, targetPath, ["ls-remote", "--get-url", "--", url], { readOnly: true });
-      if (expanded.code !== 0) throw new LaneError("error", gitDetail("git ls-remote --get-url", expanded));
-      expectedUrl = expanded.stdout.trim();
-    }
-    if (expectedUrl && actualOrigin && normalizeUrlKey(actualOrigin) === normalizeUrlKey(expectedUrl)) return;
+    const expanded = await runGit(io, null, ["--git-dir=", "ls-remote", "--get-url", "--", cloneUrl], { readOnly: true });
+    if (expanded.code !== 0) throw new LaneError("error", gitDetail("git ls-remote --get-url", expanded));
+    const expectedUrl = expanded.stdout.trim();
+    if (actualOrigin && normalizeUrlKey(actualOrigin) === normalizeUrlKey(expectedUrl)) return;
     const actual = actualOrigin && parseRemoteLocation(actualOrigin);
-    const expected = expectedUrl ? parseRemoteLocation(expectedUrl) : null;
-    const expectedProject = expected ? `${expected.owner}/${expected.name}` : project;
+    const expected = parseRemoteLocation(expectedUrl);
     if (
-      actual && (!url || expected) &&
-      `${actual.owner}/${actual.name}`.toLowerCase() === expectedProject.toLowerCase()
+      actual && expected &&
+      actual.owner.toLowerCase() === expected.owner.toLowerCase() &&
+      actual.name.toLowerCase() === expected.name.toLowerCase()
     ) {
-      const expectedHost = expected ? await forgeHostname(io, expected) : "github.com";
+      const expectedHost = await forgeHostname(io, expected);
       if ((await forgeHostname(io, actual)) === expectedHost) return;
     }
     throw new LaneError(
@@ -1302,15 +1307,11 @@ export async function cloneIfMissing(io, opts) {
     throw new LaneError("error", gitDetail(`create parent directory for '${targetPath}'`, mkdirRes));
   }
 
-  let cloneUrl = url;
-  if (!cloneUrl) {
-    if (!/^[^/\s]+\/[^/\s]+$/.test(project) || project.includes("..")) {
-      throw new LaneError(
-        "error",
-        `Cannot clone '${project}' from GitHub: expected 'owner/name' format`,
-      );
-    }
-    cloneUrl = `https://github.com/${project}.git`;
+  if (!url && (!/^[^/\s]+\/[^/\s]+$/.test(project) || project.includes(".."))) {
+    throw new LaneError(
+      "error",
+      `Cannot clone '${project}' from GitHub: expected 'owner/name' format`,
+    );
   }
   const cloneRes = await runGit(io, null, ["clone", cloneUrl, targetPath]);
   if (cloneRes.code !== 0) {
@@ -1523,8 +1524,6 @@ export async function bringHome(hostIo, local, opts) {
     if (remoteBefore !== head) {
       const refspec = `${head}:refs/heads/${branch}`;
       const pushRes = await runGit(hostIo, hostWorktree, [
-        "-c",
-        "core.abbrev=no",
         "push",
         "--porcelain",
         "origin",
@@ -1534,7 +1533,8 @@ export async function bringHome(hostIo, local, opts) {
       const status = records.find(([, ref]) => ref === refspec);
       pushedNew = status?.[0] === "*";
       if (pushRes.code === 0 || (status && status[0] !== "!")) {
-        const advancedOwnedTip = status?.[0] === " " && status[2] === `${ownedHead}..${head}`;
+        const range = status?.[0] === " " && /^([0-9a-f]{4,})\.\.([0-9a-f]{4,})$/.exec(status[2]);
+        const advancedOwnedTip = range && ownedHead?.startsWith(range[1]) && head.startsWith(range[2]);
         ownedHead = pushedNew || advancedOwnedTip ? head : null;
       }
       if (pushRes.code !== 0) {
@@ -1632,6 +1632,7 @@ export async function bringHome(hostIo, local, opts) {
       try {
         const rollback = await runGit(hostIo, hostWorktree, [
           "push",
+          "--no-follow-tags",
           "origin",
           `--force-with-lease=refs/heads/${branch}:${head}`,
           `:refs/heads/${branch}`,

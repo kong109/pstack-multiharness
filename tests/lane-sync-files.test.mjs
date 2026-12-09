@@ -160,7 +160,6 @@ test("main worktree config wins over an outdated .lane.yaml in the linked worktr
     });
     const wt = await addWorktree(repo, join(tmp, "wt-outdated"), "feat-outdated");
 
-    // Update main worktree config after branch creation
     await writeRelFile(repo, ".lane.yaml", "files:\n  copy:\n    - new.txt\n");
     await writeRelFile(repo, "old.txt", "old\n");
     await writeRelFile(repo, "new.txt", "new\n");
@@ -313,7 +312,6 @@ test("falls back to main worktree root config when worktree subdir does not exis
     });
     const wt = await addWorktree(repo, join(tmp, "wt-newdir"), "feat-newdir");
 
-    // Linked worktree has a new subdirectory with its own .lane.yaml that does not exist in main
     await writeRelFile(wt, "new-pkg/.lane.yaml", "files:\n  copy:\n    - pkg.env\n");
     await writeRelFile(repo, "root.env", "ROOT=1\n");
 

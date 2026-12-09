@@ -3593,14 +3593,18 @@ export function validateProjectConfigObject(
   return { layouts, worktreeDir: parsed.worktree_dir ?? null };
 }
 
+function isAbsolutePosixOrWindows(p) {
+  return typeof p === "string" && (isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p));
+}
+
 export function validateAgentConfigs(agents, { stubPath, nodePath }) {
   if (!agents || typeof agents !== "object" || Array.isArray(agents) || Object.keys(agents).length === 0) {
     throw new ParityRefusalError("invalid-agent-configs", "agents config must be a non-empty object");
   }
-  if (typeof stubPath !== "string" || !isAbsolute(stubPath)) {
+  if (!isAbsolutePosixOrWindows(stubPath)) {
     throw new ParityRefusalError("invalid-stub-path", "stubPath must be an absolute path");
   }
-  if (typeof nodePath !== "string" || !isAbsolute(nodePath)) {
+  if (!isAbsolutePosixOrWindows(nodePath)) {
     throw new ParityRefusalError("invalid-node-path", "nodePath must be an absolute path");
   }
 

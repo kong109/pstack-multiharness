@@ -65,7 +65,7 @@ Elapsed durations use `formatElapsed(ms, "precise")` (`45s`, `5m 03s`, `2h 05m`)
   3. It routes waits through `waitForMany` (`status.mjs`), preferring one `driver.statusMany(sessions)` batch call per driver per round when the driver offers it.
   4. `tests/lane-wait.test.mjs` verifies with a counting driver that waiting over 15 lanes for 10 seconds makes at most 6 rounds (at most 90 `status` calls without `statusMany`, or at most 6 `statusMany` calls with it) and zero calls for bystander sessions.
 - **Deliberate difference from Workrex: lane records only.** Workrex's `resolve_worktree_path` accepts any local git worktree even without a lane record (`src/command/wait.rs:31-37`). `lane wait` resolves targets through `findLane` (`lanes.mjs`), which operates on lanes with a `Lane` record.
-- **Deliberate difference from Workrex: stall message.** Workrex's stall message ends with `run \`workrex setup\`` (`src/command/wait.rs:288`). `lane` has no `setup` subcommand (pstack setup covers hooks), so the stall message names `lane capture <name>` and `lane send <name>` without a `setup` hint.
+- **Deliberate difference from Workrex: stall message.** Workrex's stall message ends with `run workrex setup` (`src/command/wait.rs:288`). `lane` has no `setup` subcommand (pstack setup covers hooks), so the stall message names `lane capture <name>` and `lane send <name>` without a `setup` hint.
 
 ## Shared code
 

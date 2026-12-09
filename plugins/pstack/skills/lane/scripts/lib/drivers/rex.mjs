@@ -410,7 +410,7 @@ function parseTimestampMs(ts) {
 }
 
 /**
- * Select the highest-urgency OSC 7501 program status record owned by the foreground process.
+ * Select the foreground program's root status, falling back to its named records.
  *
  * @param {unknown} records
  * @param {Record<string, any> | null} [foreground]
@@ -434,12 +434,14 @@ export function selectProgramStatus(records, foreground = null) {
 
   if (eligible.length === 0) return null;
 
-  let best = /** @type {Record<string, any>} */ (eligible[0]);
+  const roots = eligible.filter((record) => record.id == null || record.id === "");
+  const candidates = roots.length ? roots : eligible;
+  let best = /** @type {Record<string, any>} */ (candidates[0]);
   let bestUrgency = STATUS_URGENCY[/** @type {keyof typeof STATUS_URGENCY} */ (best.state)] ?? 0;
   let bestTime = parseTimestampMs(best.updated_at);
 
-  for (let i = 1; i < eligible.length; i += 1) {
-    const candidate = /** @type {Record<string, any>} */ (eligible[i]);
+  for (let i = 1; i < candidates.length; i += 1) {
+    const candidate = /** @type {Record<string, any>} */ (candidates[i]);
     const urgency = STATUS_URGENCY[/** @type {keyof typeof STATUS_URGENCY} */ (candidate.state)] ?? 0;
     const time = parseTimestampMs(candidate.updated_at);
     if (urgency > bestUrgency || (urgency === bestUrgency && time > bestTime)) {
@@ -2798,7 +2800,10 @@ export function createDriver(deps = {}) {
         return who.sessionId === ref.sessionId;
       }
       if (ref.kind === "window") {
-        return who.sessionId === ref.sessionId && ref.windowId !== null && who.windowId === ref.windowId;
+        return (
+          who.sessionId === ref.sessionId && ref.windowId !== null &&
+          who.windowId === ref.windowId && who.blockId === ref.blockId
+        );
       }
       return who.sessionId === ref.sessionId && ref.blockId !== null && who.blockId === ref.blockId;
     },

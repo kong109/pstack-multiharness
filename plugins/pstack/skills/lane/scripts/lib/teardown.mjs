@@ -95,6 +95,10 @@ export const DEFAULT_RETRY_TIMEOUT_MS = 5000;
 
 const VALID_CLOSE_WHICH = new Set(["agent", "current", "all"]);
 const CLOSE_POLL_INTERVAL_MS = 50;
+const WINDOWS_LOCK_RETRY_DELAYS_MS = [50, 100, 150, 200, 250, 300, 400];
+const WINDOWS_LOCK_ERROR_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+const WINDOWS_LOCK_MESSAGE_RE =
+  /\b(?:EBUSY|EPERM|EACCES|ENOTEMPTY)\b|permission denied|directory not empty|used by another process|device or resource busy/i;
 const TRUST_DIR_ENV_KEYS = new Set([
   ...STORES.map((store) => store.dirEnv).filter((key) => typeof key === "string" && key.length > 0),
   "HOME",
@@ -408,6 +412,91 @@ try {
 }
 `;
 
+const STAT_DIR_IDENTITY_SCRIPT = `
+const fs = require("node:fs");
+const target = process.argv[1];
+try {
+  const st = fs.lstatSync(target, { bigint: true });
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    process.stdout.write(JSON.stringify({ exists: true, kind: "other" }));
+  } else {
+    process.stdout.write(JSON.stringify({
+      exists: true,
+      kind: "directory",
+      dev: String(st.dev),
+      ino: String(st.ino),
+    }));
+  }
+} catch (e) {
+  if (e && e.code === "ENOENT") {
+    process.stdout.write(JSON.stringify({ exists: false }));
+  } else {
+    process.stderr.write(String((e && e.message) || e));
+    process.exit(1);
+  }
+}
+`;
+
+const CLEANUP_EMPTY_PARTIAL_WORKTREE_SCRIPT = `
+const fs = require("node:fs");
+const path = require("node:path");
+const target = process.argv[1];
+const expectedDev = process.argv[2] || "";
+const expectedIno = process.argv[3] || "";
+try {
+  let st;
+  try {
+    st = fs.lstatSync(target, { bigint: true });
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      process.stdout.write(JSON.stringify({ status: "missing" }));
+      process.exit(0);
+    }
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    process.stdout.write(JSON.stringify({ status: "identity_changed" }));
+    process.exit(0);
+  }
+  if (expectedDev && expectedIno && (String(st.dev) !== expectedDev || String(st.ino) !== expectedIno)) {
+    process.stdout.write(JSON.stringify({ status: "identity_changed" }));
+    process.exit(0);
+  }
+  if (fs.lstatSync(path.join(target, ".git"), { throwIfNoEntry: false })) {
+    process.stdout.write(JSON.stringify({ status: "still_worktree" }));
+    process.exit(0);
+  }
+  if (!expectedDev || !expectedIno) {
+    process.stdout.write(JSON.stringify({ status: "identity_changed" }));
+    process.exit(0);
+  }
+  if (fs.readdirSync(target).length > 0) {
+    process.stdout.write(JSON.stringify({ status: "not_empty" }));
+    process.exit(0);
+  }
+  try {
+    fs.rmdirSync(target);
+    process.stdout.write(JSON.stringify({ status: "removed" }));
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      process.stdout.write(JSON.stringify({ status: "missing" }));
+    } else {
+      process.stdout.write(JSON.stringify({
+        status: "error",
+        code: e && e.code ? String(e.code) : "",
+        message: String((e && e.message) || e),
+      }));
+    }
+  }
+} catch (e) {
+  process.stdout.write(JSON.stringify({
+    status: "error",
+    code: e && e.code ? String(e.code) : "",
+    message: String((e && e.message) || e),
+  }));
+}
+`;
+
 const DELETE_QUARANTINED_TREE_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
@@ -419,7 +508,7 @@ const initialDelayMs = Number(process.argv[5]);
 const maxDelayMs = Number(process.argv[6]);
 const maxDepth = Number(process.argv[7]);
 const isWin = process.platform === "win32";
-const TRANSIENT_CODES = new Set(["ENOTEMPTY", "EBUSY"]);
+const TRANSIENT_CODES = new Set(isWin ? ["ENOTEMPTY", "EBUSY", "EPERM", "EACCES"] : ["ENOTEMPTY", "EBUSY"]);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -700,6 +789,18 @@ try {
  */
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * @param {string | null | undefined} code
+ * @param {string | null | undefined} message
+ * @returns {boolean}
+ */
+function isWindowsTransientLockError(code, message) {
+  if (typeof code === "string" && WINDOWS_LOCK_ERROR_CODES.has(code.toUpperCase())) {
+    return true;
+  }
+  return typeof message === "string" && WINDOWS_LOCK_MESSAGE_RE.test(message);
 }
 
 /**
@@ -1616,52 +1717,63 @@ async function quarantineWorktree(io, opts) {
     worktreeReal: identity.worktree,
   });
 
-  const renameRes = await execJs(io, QUARANTINE_RENAME_SCRIPT, [
-    worktree,
-    !isWin && identity.device !== null ? String(identity.device) : "",
-    !isWin && identity.inode !== null ? String(identity.inode) : "",
-  ]);
-  if (renameRes.code !== 0 || !renameRes.stdout.trim()) {
-    throw new LaneError(
-      "error",
-      `Failed to quarantine worktree '${worktree}': ${renameRes.stderr.trim() || `exit ${renameRes.code}`}`,
-    );
-  }
+  for (let attempt = 0; ; attempt++) {
+    const renameRes = await execJs(io, QUARANTINE_RENAME_SCRIPT, [
+      worktree,
+      !isWin && identity.device !== null ? String(identity.device) : "",
+      !isWin && identity.inode !== null ? String(identity.inode) : "",
+    ]);
+    if (renameRes.code !== 0 || !renameRes.stdout.trim()) {
+      throw new LaneError(
+        "error",
+        `Failed to quarantine worktree '${worktree}': ${renameRes.stderr.trim() || `exit ${renameRes.code}`}`,
+      );
+    }
 
-  let renameInfo;
-  try {
-    renameInfo = JSON.parse(renameRes.stdout);
-  } catch {
-    throw new LaneError("error", `Failed to parse quarantine rename output for '${worktree}'`);
-  }
+    let renameInfo;
+    try {
+      renameInfo = JSON.parse(renameRes.stdout);
+    } catch {
+      throw new LaneError("error", `Failed to parse quarantine rename output for '${worktree}'`);
+    }
 
-  if (renameInfo.status === "missing") {
-    return null;
-  }
-  if (renameInfo.status === "identity_changed") {
-    throw new LaneError(
-      "error",
-      `Worktree directory identity changed for '${worktree}' before quarantine rename`,
-    );
-  }
-  if (renameInfo.status === "invalid") {
-    throw new LaneError(
-      "error",
-      `Refusing to quarantine worktree '${worktree}': ${renameInfo.reason || "invalid target"}`,
-    );
-  }
-  if (renameInfo.status !== "renamed" || typeof renameInfo.trashPath !== "string") {
+    if (renameInfo.status === "missing") {
+      return null;
+    }
+    if (renameInfo.status === "identity_changed") {
+      throw new LaneError(
+        "error",
+        `Worktree directory identity changed for '${worktree}' before quarantine rename`,
+      );
+    }
+    if (renameInfo.status === "invalid") {
+      throw new LaneError(
+        "error",
+        `Refusing to quarantine worktree '${worktree}': ${renameInfo.reason || "invalid target"}`,
+      );
+    }
+    if (renameInfo.status === "renamed" && typeof renameInfo.trashPath === "string") {
+      return {
+        trashPath: renameInfo.trashPath,
+        device: typeof renameInfo.device === "number" ? renameInfo.device : null,
+        inode: typeof renameInfo.inode === "number" ? renameInfo.inode : null,
+      };
+    }
+
+    if (
+      isWin &&
+      attempt < WINDOWS_LOCK_RETRY_DELAYS_MS.length &&
+      isWindowsTransientLockError(renameInfo.code, renameInfo.message)
+    ) {
+      await sleep(WINDOWS_LOCK_RETRY_DELAYS_MS[attempt]);
+      continue;
+    }
+
     throw new LaneError(
       "error",
       `Failed to quarantine worktree '${worktree}': ${renameInfo.message || "unknown error"}`,
     );
   }
-
-  return {
-    trashPath: renameInfo.trashPath,
-    device: typeof renameInfo.device === "number" ? renameInfo.device : null,
-    inode: typeof renameInfo.inode === "number" ? renameInfo.inode : null,
-  };
 }
 
 /**
@@ -1901,6 +2013,91 @@ export async function closeSession(context, lane, opts) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} worktree
+ * @returns {Promise<void>}
+ */
+async function removeWorktreeUnchecked(io, repo, worktree) {
+  if (io.os !== "windows") {
+    await worktreeRemove(io, repo, { path: worktree, force: false });
+    return;
+  }
+
+  let expectedDev = "";
+  let expectedIno = "";
+  const statRes = await execJs(io, STAT_DIR_IDENTITY_SCRIPT, [worktree]);
+  if (statRes.code === 0 && statRes.stdout.trim()) {
+    try {
+      const statInfo = JSON.parse(statRes.stdout);
+      if (statInfo.exists && statInfo.kind === "directory") {
+        expectedDev = typeof statInfo.dev === "string" ? statInfo.dev : "";
+        expectedIno = typeof statInfo.ino === "string" ? statInfo.ino : "";
+      }
+    } catch {}
+  }
+
+  let partialCleanup = false;
+  let lastErr = null;
+
+  for (let attempt = 0; ; attempt++) {
+    if (!partialCleanup) {
+      try {
+        await worktreeRemove(io, repo, { path: worktree, force: false });
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!isWindowsTransientLockError("", message)) {
+          throw err;
+        }
+        lastErr = err;
+      }
+    }
+
+    const cleanupRes = await execJs(io, CLEANUP_EMPTY_PARTIAL_WORKTREE_SCRIPT, [
+      worktree,
+      expectedDev,
+      expectedIno,
+    ]);
+    if (cleanupRes.code === 0 && cleanupRes.stdout.trim()) {
+      let info = null;
+      try {
+        info = JSON.parse(cleanupRes.stdout);
+      } catch {}
+      if (info) {
+        if (info.status === "missing" || info.status === "removed") {
+          await pruneWorktrees(io, repo);
+          return;
+        }
+        if (info.status === "identity_changed") {
+          throw new LaneError(
+            "error",
+            `Worktree directory identity changed for '${worktree}' after partial removal`,
+          );
+        }
+        if (info.status === "not_empty") {
+          throw lastErr ?? new LaneError(
+            "error",
+            `Refusing to remove non-empty directory '${worktree}' after partial removal`,
+          );
+        }
+        if (info.status === "error") {
+          partialCleanup = true;
+          if (!isWindowsTransientLockError(info.code, info.message)) {
+            throw lastErr ?? new LaneError("error", `Failed to remove '${worktree}': ${info.message}`);
+          }
+        }
+      }
+    }
+
+    if (attempt >= WINDOWS_LOCK_RETRY_DELAYS_MS.length) {
+      throw lastErr;
+    }
+    await sleep(WINDOWS_LOCK_RETRY_DELAYS_MS[attempt]);
+  }
+}
+
+/**
  * Shared destructive finisher run by both `removeLane` (sync path) and `runDeferredTeardown` (`_teardown`).
  * Validates worktree and identity first, then runs in Workrex order:
  * 1. `forgetTrust`
@@ -2020,7 +2217,7 @@ export async function finishDestructiveTeardown(context, io, plan) {
       if (!effectiveRepo) {
         effectiveRepo = await mainWorktreeRoot(finalIo, worktree);
       }
-      await worktreeRemove(finalIo, effectiveRepo, { path: worktree, force: false });
+      await removeWorktreeUnchecked(finalIo, effectiveRepo, worktree);
     }
 
     if (shouldDeleteBranch && plan.branch && effectiveRepo) {

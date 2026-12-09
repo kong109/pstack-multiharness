@@ -66,7 +66,7 @@ const FALLBACK_WINDOW_SESSION_ALT = "__lane_window_host_2__";
 const FALLBACK_WINDOW_SESSIONS = new Set([FALLBACK_WINDOW_SESSION, FALLBACK_WINDOW_SESSION_ALT]);
 const VALID_REF_KINDS = new Set(["session", "window", "pane"]);
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const POSIX_EXEC_SH_SCRIPT = 'if (PATH= exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
+const POSIX_EXEC_SH_SCRIPT = 'if (PATH=/dev/null exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
 
 /**
  * AgentLaunch.kind values whose state tuios reports via hooks, program rules, or detection.
@@ -1519,7 +1519,7 @@ export function createDriver(deps = {}) {
    */
   function recordSessionAlias(host, oldName, newName) {
     const prefix = `${hostKey(host)}\0`;
-    sessionAliases.delete(`${prefix}${newName}`);
+    clearSessionAliases(host, newName);
     if (oldName === newName) return;
     sessionAliases.set(`${prefix}${oldName}`, newName);
   }
@@ -1906,10 +1906,10 @@ export function createDriver(deps = {}) {
         : null;
 
     if (isAtShell) {
-      if (stateAtUs > 0) {
-        const shellHostNowMs =
-          evidenceAgeMs !== null ? Math.floor(stateAtNs / 1e6) + evidenceAgeMs : estimateHostNowMs(ref.host);
-        if (evidenceAgeMs !== null) recordRemoteClockSample(ref.host, shellHostNowMs);
+      const shellHostNowMs =
+        stateAtNs > 0 && evidenceAgeMs !== null ? Math.floor(stateAtNs / 1e6) + evidenceAgeMs : estimateHostNowMs(ref.host);
+      if (stateAtNs > 0 && evidenceAgeMs !== null) recordRemoteClockSample(ref.host, shellHostNowMs);
+      if (rawState === "none" && stateAtUs > 0) {
         const record = writeStateRecord(tKey, { state: null, at: stateAtUs });
         if (record !== null && record.state !== null) {
           return observationFromRecord(record, shellHostNowMs);
@@ -1917,8 +1917,12 @@ export function createDriver(deps = {}) {
         return null;
       }
       const current = stateRecords.get(tKey) ?? null;
-      if (current !== recordBefore && current !== null && current.state !== null) {
-        return observationFromRecord(current, estimateHostNowMs(ref.host));
+      if (
+        current !== null &&
+        current.state !== null &&
+        (current !== recordBefore || (stateAtUs > 0 && stateAtUs < current.at))
+      ) {
+        return observationFromRecord(current, shellHostNowMs);
       }
       if (current === recordBefore && current !== null && current.state !== null) {
         writeStateRecord(tKey, { state: null, at: null });
@@ -1970,8 +1974,17 @@ export function createDriver(deps = {}) {
         };
       }
       const current = stateRecords.get(tKey) ?? null;
-      if (current !== recordBefore && current !== null && current.state !== null) {
-        return observationFromRecord(current, hostNowMs);
+      if (current !== recordBefore && current !== null) {
+        if (current.state !== null) {
+          return observationFromRecord(current, hostNowMs);
+        }
+        const flooredNowMs = Math.max(hostNowMs, Math.floor(current.at / 1e3));
+        return {
+          state: "unknown",
+          changedAt: null,
+          activeAt: null,
+          now: truncateToWholeSecond(flooredNowMs) ?? new Date(Math.floor(now().getTime() / 1000) * 1000).toISOString(),
+        };
       }
       if (current === recordBefore && current !== null && current.state !== null) {
         writeStateRecord(tKey, { state: null, at: null });
@@ -3399,7 +3412,12 @@ export function createDriver(deps = {}) {
         return true;
       }
       if (ref.workspace !== null && callerWin.workspace === ref.workspace) {
-        const windowIds = new Set(windows.map((w) => extractWindowId(w)).filter((id) => typeof id === "string"));
+        const windowIds = new Set(
+          windows
+            .filter((w) => w?.workspace === ref.workspace)
+            .map((w) => extractWindowId(w))
+            .filter((id) => typeof id === "string"),
+        );
         const refIds =
           Array.isArray(ref.paneIds) && ref.paneIds.length > 0
             ? ref.paneIds
@@ -3422,84 +3440,35 @@ export function createDriver(deps = {}) {
         }),
       );
 
-      const orderedSessions = orderSessionsForHost(host, sessions);
-
-      for (const s of orderedSessions) {
-        if (typeof s.name !== "string" || s.name.length === 0) continue;
-        let listRes;
-        let wsRes;
-        try {
-          [listRes, wsRes] = await Promise.all([
-            transport.call(host, "list-windows", { session: s.name }),
-            transport.call(host, "list-workspaces", { session: s.name }).catch(() => ({ workspaces: [] })),
-          ]);
-        } catch (err) {
-          if (isNotFoundRpcError(err)) continue;
-          throw wrapTransportError(err, "tuios find inspect session failed");
-        }
-
-        const windows = extractWindows(listRes);
-        const workspaces = extractWorkspaces(wsRes);
-
-        for (const win of windows) {
-          const matchesWindowName =
-            win?.custom_name === name || win?.display_name === name || win?.name === name;
-          if (!matchesWindowName) continue;
-          const wid = extractWindowId(win);
-          if (!wid) continue;
-          const wsNum =
-            typeof win?.workspace === "number" && win.workspace >= 1 && win.workspace <= 9 ? win.workspace : null;
-          const wsEntry = wsNum !== null ? workspaces.find((w) => w?.workspace === wsNum) : null;
-          const dedicated = Boolean(wsEntry && wsEntry.name === name);
-          const paneIds = dedicated
-            ? windows
-                .filter((w) => w?.workspace === wsNum)
-                .map((w) => extractWindowId(w))
-                .filter((id) => typeof id === "string")
-            : [wid];
-          return encodeRef({
-            v: 1,
-            kind: "window",
-            host,
-            session: s.name,
-            windowId: wid,
-            workspace: dedicated ? wsNum : null,
-            paneIds: paneIds.length > 0 ? /** @type {string[]} */ (paneIds) : [wid],
-          });
-        }
-
-        for (const ws of workspaces) {
-          if (ws?.name !== name || typeof ws?.workspace !== "number") continue;
-          const wsWindows = windows.filter((w) => w?.workspace === ws.workspace);
-          if (wsWindows.length === 0) continue;
-          const focusedId =
-            typeof ws.focused_window_id === "string" && ws.focused_window_id.length > 0
-              ? ws.focused_window_id
-              : null;
-          const primary =
-            (focusedId ? wsWindows.find((w) => extractWindowId(w) === focusedId) : null) ?? wsWindows[0];
-          const wid = extractWindowId(primary);
-          if (!wid) continue;
-          const paneIds = wsWindows.map((w) => extractWindowId(w)).filter((id) => typeof id === "string");
-          return encodeRef({
-            v: 1,
-            kind: "window",
-            host,
-            session: s.name,
-            windowId: wid,
-            workspace: ws.workspace,
-            paneIds: /** @type {string[]} */ (paneIds),
-          });
-        }
-      }
-
       for (const s of sessions) {
         if (typeof s.name === "string" && s.name === name && !FALLBACK_WINDOW_SESSIONS.has(s.name)) {
           let windowId = null;
           let workspace = null;
           try {
-            const listRes = await transport.call(host, "list-windows", { session: s.name });
+            const [listRes, wsRes] = await Promise.all([
+              transport.call(host, "list-windows", { session: s.name }),
+              transport.call(host, "list-workspaces", { session: s.name }).catch(() => ({ workspaces: [] })),
+            ]);
             const windows = extractWindows(listRes);
+            const workspaces = extractWorkspaces(wsRes);
+            for (const ws of workspaces) {
+              if (ws?.name !== name || typeof ws?.workspace !== "number") continue;
+              const wsWindows = windows.filter((w) => w?.workspace === ws.workspace);
+              const namedWin = wsWindows.find((w) => w?.custom_name === name);
+              if (!namedWin) continue;
+              const wid = extractWindowId(namedWin);
+              if (!wid) continue;
+              const paneIds = wsWindows.map((w) => extractWindowId(w)).filter((id) => typeof id === "string");
+              return encodeRef({
+                v: 1,
+                kind: "window",
+                host,
+                session: s.name,
+                windowId: wid,
+                workspace: ws.workspace,
+                paneIds: paneIds.length > 0 ? /** @type {string[]} */ (paneIds) : [wid],
+              });
+            }
             const focusedId =
               typeof listRes?.focused_window_id === "string" && listRes.focused_window_id.length > 0
                 ? listRes.focused_window_id
@@ -3520,6 +3489,81 @@ export function createDriver(deps = {}) {
             windowId,
             workspace,
           });
+        }
+      }
+
+      const orderedSessions = orderSessionsForHost(host, sessions);
+
+      for (const s of orderedSessions) {
+        if (typeof s.name !== "string" || s.name.length === 0) continue;
+        let listRes;
+        let wsRes;
+        try {
+          [listRes, wsRes] = await Promise.all([
+            transport.call(host, "list-windows", { session: s.name }),
+            transport.call(host, "list-workspaces", { session: s.name }).catch(() => ({ workspaces: [] })),
+          ]);
+        } catch (err) {
+          if (isNotFoundRpcError(err)) continue;
+          throw wrapTransportError(err, "tuios find inspect session failed");
+        }
+
+        const windows = extractWindows(listRes);
+        const workspaces = extractWorkspaces(wsRes);
+
+        for (const matchDisplay of [false, true]) {
+          for (const win of windows) {
+            const matchesWindowName = matchDisplay
+              ? win?.display_name === name
+              : win?.custom_name === name || win?.name === name;
+            if (!matchesWindowName) continue;
+            const wid = extractWindowId(win);
+            if (!wid) continue;
+            const wsNum =
+              typeof win?.workspace === "number" && win.workspace >= 1 && win.workspace <= 9 ? win.workspace : null;
+            const wsEntry = wsNum !== null ? workspaces.find((w) => w?.workspace === wsNum) : null;
+            const dedicated = Boolean(wsEntry && wsEntry.name === name);
+            const paneIds = dedicated
+              ? windows
+                  .filter((w) => w?.workspace === wsNum)
+                  .map((w) => extractWindowId(w))
+                  .filter((id) => typeof id === "string")
+              : [wid];
+            return encodeRef({
+              v: 1,
+              kind: "window",
+              host,
+              session: s.name,
+              windowId: wid,
+              workspace: dedicated ? wsNum : null,
+              paneIds: paneIds.length > 0 ? /** @type {string[]} */ (paneIds) : [wid],
+            });
+          }
+          if (!matchDisplay) {
+            for (const ws of workspaces) {
+              if (ws?.name !== name || typeof ws?.workspace !== "number") continue;
+              const wsWindows = windows.filter((w) => w?.workspace === ws.workspace);
+              if (wsWindows.length === 0) continue;
+              const focusedId =
+                typeof ws.focused_window_id === "string" && ws.focused_window_id.length > 0
+                  ? ws.focused_window_id
+                  : null;
+              const primary =
+                (focusedId ? wsWindows.find((w) => extractWindowId(w) === focusedId) : null) ?? wsWindows[0];
+              const wid = extractWindowId(primary);
+              if (!wid) continue;
+              const paneIds = wsWindows.map((w) => extractWindowId(w)).filter((id) => typeof id === "string");
+              return encodeRef({
+                v: 1,
+                kind: "window",
+                host,
+                session: s.name,
+                windowId: wid,
+                workspace: ws.workspace,
+                paneIds: /** @type {string[]} */ (paneIds),
+              });
+            }
+          }
         }
       }
 

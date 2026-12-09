@@ -1562,7 +1562,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
   });
 
   test("round 2 regressions: exec/remote argv with '=', empty-server window container, alias clearing, zoom+focus, isCurrent after rename, watch rename/fast-transition/non-OSC133, and tcsh quoting", async () => {
-    const expectedShExec = 'if (PATH= exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
+    const expectedShExec = 'if (PATH=/dev/null exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
     const eqLine = buildExecLine("linux", ["/tmp/no-such-dir=1/tool.sh", "echo", "HIJACKED_EXEC"], { FOO: "bar" });
     expect(eqLine).toBe(`env FOO='bar' /bin/sh -c '${expectedShExec}' _ '/tmp/no-such-dir=1/tool.sh' 'echo' 'HIJACKED_EXEC'`);
     if (process.platform !== "win32") {
@@ -2608,7 +2608,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
 
   test("open notes & controller load rule: /bin/sh survives stripped PATH and default watch poll >= 2s", async () => {
     const T1_NS = 1_760_000_005_000_000_000;
-    const expectedShExec = 'if (PATH= exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
+    const expectedShExec = 'if (PATH=/dev/null exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
     const strippedPathLine = buildExecLine("linux", ["-a=1", "echo", "HIJACKED"], { PATH: "/nonexistent" });
     expect(strippedPathLine).toBe(`env PATH='/nonexistent' /bin/sh -c '${expectedShExec}' _ '-a=1' 'echo' 'HIJACKED'`);
     if (process.platform !== "win32") {
@@ -2633,14 +2633,15 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
           const okRes = spawnSync(shBin, ["-c", okLine], { encoding: "utf8" });
           expect(okRes.status).toBe(0);
           expect(okRes.stdout.trim()).toBe("RAN_OK");
-          const dashRes = spawnSync(shBin, ["-c", dashArgvLine], { encoding: "utf8" });
+          const dashRes = spawnSync(shBin, ["-c", dashArgvLine], { encoding: "utf8", cwd: tmpEqDir });
           expect(dashRes.status).toBe(0);
           expect(dashRes.stdout.trim()).toBe("DASH_OK");
           expect(dashRes.stdout).not.toContain("DASH_DOUBLE_DASH_HIJACK");
           expect(await Bun.file(sentinelPath).exists()).toBe(false);
-          const missingRes = spawnSync(shBin, ["-c", strippedPathLine], { encoding: "utf8" });
+          const missingRes = spawnSync(shBin, ["-c", strippedPathLine], { encoding: "utf8", cwd: tmpEqDir });
           expect(missingRes.status).not.toBe(0);
           expect(missingRes.stdout).not.toContain("HIJACKED");
+          expect(await Bun.file(sentinelPath).exists()).toBe(false);
         }
       } finally {
         await rm(tmpEqDir, { recursive: true, force: true });
@@ -2805,6 +2806,77 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(recovered?.changedAt).toBe(T2_ISO);
     expect(recovered?.title).toBeUndefined();
     expect(recovered?.app).toBeUndefined();
+
+    const ref4 = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-f1d", workspace: 4 });
+    let stateResp4 = { state: "working", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    let procComm4 = "claude";
+    const sim4 = createFakeTransport({
+      call(_host, verb) {
+        if (verb === "get-agent-state") return stateResp4;
+        if (verb === "get-window") return { window_id: "w-f1d", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") return { process: { comm: procComm4 } };
+        return {};
+      },
+    });
+    const driver4 = createDriver({ transport: sim4.transport, timings: { watchLivenessPollMs: 0 } });
+    expect((await driver4.status(ref4))?.changedAt).toBe(T0_ISO);
+    stateResp4 = { state: "working", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    expect((await driver4.status(ref4))?.changedAt).toBe(T0_ISO);
+    stateResp4 = { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    procComm4 = "zsh";
+    const staleShellWork = await driver4.status(ref4);
+    assertObservationInvariants(staleShellWork);
+    expect(staleShellWork?.state).toBe("working");
+    expect(staleShellWork?.changedAt).toBe(T0_ISO);
+    expect(staleShellWork?.activeAt).toBe(T2_ISO);
+    expect(staleShellWork?.title).toBeUndefined();
+    expect(staleShellWork?.app).toBeUndefined();
+
+    const ref5 = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-f1e", workspace: 5 });
+    const T1_ISO = new Date(1_760_000_005_000).toISOString();
+    let holdUntimedNone = false;
+    /** @type {(() => void) | null} */
+    let releaseUntimedNone = null;
+    let stateResp5 = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    let title5 = "STALE_TITLE";
+    let comm5 = "stale-app";
+    const sim5 = createFakeTransport({
+      async call(_host, verb) {
+        if (verb === "get-agent-state") return stateResp5;
+        if (verb === "get-window") return { window_id: "w-f1e", title: title5, at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdUntimedNone) {
+            holdUntimedNone = false;
+            await new Promise((resolve) => {
+              releaseUntimedNone = resolve;
+            });
+          }
+          return { process: { comm: comm5 } };
+        }
+        return {};
+      },
+    });
+    const driver5 = createDriver({
+      transport: sim5.transport,
+      now: () => new Date(1_760_000_000_000),
+      timings: { watchLivenessPollMs: 0 },
+    });
+    await driver5.status(ref5);
+    stateResp5 = { state: "none", agent_state_at: 0, evidence_age_ms: 0 };
+    holdUntimedNone = true;
+    const untimedNoneP = driver5.status(ref5);
+    await new Promise((r) => setTimeout(r, 15));
+    stateResp5 = { state: "none", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    title5 = "fresh";
+    comm5 = "claude";
+    await driver5.status(ref5);
+    releaseUntimedNone?.();
+    const staleUntimedObs = await untimedNoneP;
+    assertObservationInvariants(staleUntimedObs);
+    expect(staleUntimedObs?.state).toBe("unknown");
+    expect(staleUntimedObs?.now).toBe(T1_ISO);
+    expect(staleUntimedObs?.title).toBeUndefined();
+    expect(staleUntimedObs?.app).toBeUndefined();
   });
 
   test("round 2 finding 2 & 3: sub-millisecond transitions preserve ordering and stale reads drop stale title/app", async () => {
@@ -2878,6 +2950,41 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(staleObs?.app).toBeUndefined();
     ac.abort();
     await watchP;
+
+    const ref2 = encodeRef({ v: 1, kind: "window", host: null, session: "main", windowId: "w-subms2", workspace: 2 });
+    let holdFirst = false;
+    /** @type {(() => void) | null} */
+    let releaseFirst = null;
+    let state2 = { state: "working", agent_state_at: T1_WORK_NS, evidence_age_ms: 50 };
+    const sim2 = createFakeTransport({
+      async call(_host, verb) {
+        if (verb === "get-agent-state") return state2;
+        if (verb === "get-window") return { window_id: "w-subms2", title: "old-t", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdFirst) {
+            holdFirst = false;
+            await new Promise((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return { process: { comm: "claude" } };
+        }
+        return {};
+      },
+    });
+    const driver2 = createDriver({ transport: sim2.transport, timings: { watchLivenessPollMs: 0 } });
+    holdFirst = true;
+    const olderStatusP = driver2.status(ref2);
+    await new Promise((r) => setTimeout(r, 15));
+    state2 = { state: "done", agent_state_at: T1_DONE_NS, evidence_age_ms: 50 };
+    const newerStatusObs = await driver2.status(ref2);
+    expect(newerStatusObs?.state).toBe("done");
+    releaseFirst?.();
+    const olderStatusObs = await olderStatusP;
+    assertObservationInvariants(olderStatusObs);
+    expect(olderStatusObs?.state).toBe("done");
+    expect(olderStatusObs?.title).toBeUndefined();
+    expect(olderStatusObs?.app).toBeUndefined();
   });
 
   test("round 2 finding 5: window-mode isolation, find container collision, alias intermediate reuse, isCurrent workspace reuse, and LaneError wrapping", async () => {
@@ -2924,6 +3031,12 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
           const id = `f5w-${++seq}`;
           sessions.get(params.session)?.set(id, { workspace: params.workspace ?? 1, name: params.name ?? "" });
           return { window_id: id, workspace: params.workspace ?? 1 };
+        }
+        if (verb === "split-window") {
+          const id = `f5w-${++seq}`;
+          const targetWs = sessions.get(params.session)?.get(params.window)?.workspace ?? 1;
+          sessions.get(params.session)?.set(id, { workspace: targetWs, name: params.name ?? "" });
+          return { window_id: id, workspace: targetWs };
         }
         if (verb === "list-windows") {
           const wins = sessions.get(params.session);
@@ -3014,6 +3127,55 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(killed.includes("chain-reuse-c")).toBe(true);
     expect(killed.includes("chain-reuse-b")).toBe(false);
     expect(await driver.alive(rBNew)).toBe(true);
+
+    const rA2 = await driver.open(null, {
+      name: "ren-a",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    await driver.rename(rA2, "ren-b");
+    const rBFound = await driver.find(null, "ren-b");
+    await driver.rename(rBFound, "ren-c");
+    const rD = await driver.open(null, {
+      name: "ren-d",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    await driver.rename(rD, "ren-b");
+    await driver.close(rA2);
+    expect(killed.includes("ren-c")).toBe(true);
+    expect(killed.includes("ren-b")).toBe(false);
+    expect(await driver.alive(rD)).toBe(true);
+
+    const sessMultiWin = await driver.open(null, {
+      name: "feat-multiwin",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ name: "feat-multiwin", panes: [{ agent: true }] }, { name: "logs", panes: [{}] }],
+    });
+    const foundMultiWin = await driver.find(null, "feat-multiwin");
+    expect(foundMultiWin).not.toBeNull();
+    expect(decodeRef(foundMultiWin).kind).toBe("session");
+    await driver.close(foundMultiWin);
+    expect(await driver.alive(sessMultiWin)).toBe(false);
+
+    const sessMultiPane = await driver.open(null, {
+      name: "feat-multipane",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ name: "feat-multipane", agent: true }, { split: "horizontal" }] }],
+    });
+    const foundMultiPane = await driver.find(null, "feat-multipane");
+    expect(foundMultiPane).not.toBeNull();
+    expect(decodeRef(foundMultiPane).kind).toBe("session");
+    await driver.close(foundMultiPane);
+    expect(await driver.alive(sessMultiPane)).toBe(false);
 
     const oldWsLane = await driver.open(null, {
       name: "reuse-ws-old",

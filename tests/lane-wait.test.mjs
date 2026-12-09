@@ -824,4 +824,383 @@ describe("lane wait", () => {
     },
     20_000,
   );
+
+  const T0_MS = Date.parse("2026-06-01T12:00:00.000Z");
+
+  async function createGitRepo(root) {
+    const repo = join(root, "repo");
+    await initGitRepo(repo);
+    return repo;
+  }
+
+  function addGitWorktree(repo, name) {
+    const wt = join(repo, "..", "wt", name);
+    gitWorktreeAdd(repo, wt, name);
+    return wt;
+  }
+
+  function openSession(driver, cwd, opts = {}) {
+    const pane = opts.atShell ? { agent: true } : { run: "stub-agent", agent: true };
+    return driver.open(null, {
+      name: "lane-test",
+      cwd,
+      windows: [{ panes: [pane] }],
+      mode: "window",
+      focus: false,
+    });
+  }
+
+  function makeLane(opts) {
+    return makeLaneRecord({ project: "repo", ...opts });
+  }
+
+  test(
+    "preserves seenAgent across sibling merges, paces rapid merges >=2s, and retries failed inspectPath",
+    async () => {
+      const root = await makeTempDir();
+      const repo = await createGitRepo(root);
+      let clockMs = T0_MS;
+      const now = () => new Date(clockMs);
+
+      const driver1 = createTestDriver({ now, statusMany: true });
+      const setup1 = makeContext({ cwd: repo, rootDir: root, driver: driver1, now });
+
+      const wtA = addGitWorktree(repo, "wt-a");
+      const wtB = addGitWorktree(repo, "wt-b");
+      const sA = await openSession(driver1, wtA);
+      const sB = await openSession(driver1, wtB);
+      driver1.setStatus(sA, { state: "working", changedAt: new Date(clockMs).toISOString() });
+      driver1.setStatus(sB, { state: "working", changedAt: new Date(clockMs).toISOString() });
+      await writeLane(setup1.ctx.local, makeLane({ handle: "wt-a", worktree: wtA, branch: "wt-a", session: sA }));
+      await writeLane(setup1.ctx.local, makeLane({ handle: "wt-b", worktree: wtB, branch: "wt-b", session: sB }));
+
+      const run1 = makeContext({ cwd: repo, rootDir: root, driver: driver1, now });
+      const tmB = setTimeout(() => {
+        clockMs += 1000;
+        gitWorktreeRemove(repo, wtB);
+        driver1.exitProgram(sB);
+      }, 100);
+      const tmA = setTimeout(() => {
+        driver1.exitProgram(sA);
+      }, 120);
+      try {
+        expect(await main(["wait", "--timeout", "5", "wt-a", "wt-b"], run1.ctx)).toBe(3);
+      } finally {
+        clearTimeout(tmB);
+        clearTimeout(tmA);
+      }
+      expect(run1.getStderr()).toContain("wt-b: merged");
+      expect(run1.getStderr()).toContain("wt-a: agent exited unexpectedly");
+
+      const root2 = await makeTempDir();
+      const repo2 = await createGitRepo(root2);
+      const driver2 = createTestDriver({ now, statusMany: true });
+      const setup2 = makeContext({ cwd: repo2, rootDir: root2, driver: driver2, now });
+      const batchTimes = [];
+      const origBatch = driver2.statusMany.bind(driver2);
+      driver2.statusMany = async (sessions) => {
+        batchTimes.push(performance.now());
+        return origBatch(sessions);
+      };
+
+      const names15 = [];
+      const mergeEntries = [];
+      for (let i = 1; i <= 15; i++) {
+        const name = `m-${String(i).padStart(2, "0")}`;
+        names15.push(name);
+        const wt = addGitWorktree(repo2, name);
+        const s = await openSession(driver2, wt);
+        driver2.setStatus(s, { state: "working", changedAt: new Date(clockMs).toISOString() });
+        await writeLane(setup2.ctx.local, makeLane({ handle: name, worktree: wt, branch: name, session: s }));
+        if (i <= 10) mergeEntries.push({ wt, s });
+      }
+
+      const mergeTimers = mergeEntries.map((m, idx) =>
+        setTimeout(() => {
+          gitWorktreeRemove(repo2, m.wt);
+          driver2.exitProgram(m.s);
+        }, 100 + idx * 100),
+      );
+      const run2 = makeContext({ cwd: repo2, rootDir: root2, driver: driver2, now });
+      try {
+        expect(await main(["wait", "--timeout", "5", ...names15], run2.ctx)).toBe(1);
+      } finally {
+        for (const t of mergeTimers) clearTimeout(t);
+      }
+      expect(run2.getStderr()).toContain("Timeout waiting for: m-11, m-12, m-13, m-14, m-15");
+      expect(batchTimes.length).toBeLessThanOrEqual(4);
+      for (let i = 1; i < batchTimes.length; i++) {
+        expect(batchTimes[i] - batchTimes[i - 1]).toBeGreaterThanOrEqual(1900);
+      }
+
+      const root3 = await makeTempDir();
+      const repo3 = await createGitRepo(root3);
+      const driver3 = createTestDriver({ now });
+      const setup3 = makeContext({ cwd: repo3, rootDir: root3, driver: driver3, now });
+      const wtFlaky = addGitWorktree(repo3, "wt-retry-inspect");
+      const sFlaky = await openSession(driver3, wtFlaky);
+      driver3.setStatus(sFlaky, { state: "working", changedAt: new Date(clockMs).toISOString() });
+      await writeLane(
+        setup3.ctx.local,
+        makeLane({ handle: "wt-retry-inspect", worktree: wtFlaky, branch: "wt-retry-inspect", session: sFlaky }),
+      );
+
+      let inspectCalls = 0;
+      /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io} */
+      const retryIo = {
+        os: setup3.ctx.local.os,
+        put: (l, h) => setup3.ctx.local.put(l, h),
+        read: (p) => setup3.ctx.local.read(p),
+        shellArgv: (t) => setup3.ctx.local.shellArgv(t),
+        async exec(argv, execOpts) {
+          if (argv[0] === "node" && argv[1] === "-e" && argv[4] === wtFlaky) {
+            inspectCalls++;
+            if (inspectCalls === 1) {
+              throw new LaneError("error", "transient unreachable");
+            }
+          }
+          return setup3.ctx.local.exec(argv, execOpts);
+        },
+      };
+      const run3 = makeContext({
+        cwd: repo3,
+        rootDir: root3,
+        driver: driver3,
+        now,
+        ioFor: async () => retryIo,
+      });
+      const tmExit = setTimeout(() => {
+        driver3.exitProgram(sFlaky);
+      }, 100);
+      try {
+        expect(await main(["wait", "--timeout", "5", "wt-retry-inspect"], run3.ctx)).toBe(3);
+      } finally {
+        clearTimeout(tmExit);
+      }
+      expect(inspectCalls).toBeGreaterThanOrEqual(2);
+      expect(run3.getStderr()).toBe("wt-retry-inspect: agent exited unexpectedly\n");
+    },
+    20_000,
+  );
+
+  test("--any prefers merged/removed lane over exited lane in the same gone pass regardless of CLI order", async () => {
+    const root = await makeTempDir();
+    const repo = await createGitRepo(root);
+    let clockMs = T0_MS;
+    const now = () => new Date(clockMs);
+    const driver = createTestDriver({ now, statusMany: true });
+    driver.watch = undefined;
+    const setup = makeContext({ cwd: repo, rootDir: root, driver, now });
+
+    const wtAlpha = addGitWorktree(repo, "alpha");
+    const wtBeta = addGitWorktree(repo, "beta");
+    const sAlpha = await openSession(driver, wtAlpha);
+    const sBeta = await openSession(driver, wtBeta);
+    driver.setStatus(sAlpha, { state: "working", changedAt: new Date(clockMs).toISOString() });
+    driver.setStatus(sBeta, { state: "working", changedAt: new Date(clockMs).toISOString() });
+    await writeLane(setup.ctx.local, makeLane({ handle: "alpha", worktree: wtAlpha, branch: "alpha", session: sAlpha }));
+    await writeLane(setup.ctx.local, makeLane({ handle: "beta", worktree: wtBeta, branch: "beta", session: sBeta }));
+
+    const run = makeContext({ cwd: repo, rootDir: root, driver, now });
+    const timer = setTimeout(() => {
+      clockMs += 2000;
+      driver.exitProgram(sAlpha);
+      gitWorktreeRemove(repo, wtBeta);
+      driver.exitProgram(sBeta);
+    }, 100);
+    try {
+      expect(await main(["wait", "--any", "--timeout", "5", "alpha", "beta"], run.ctx)).toBe(0);
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(run.getStderr()).toContain("beta: merged (2s)");
+    expect(run.getStderr()).not.toContain("exited unexpectedly");
+  });
+
+  test("attached lane with initial status:null detects worktree removal and session replacement", async () => {
+    const root = await makeTempDir();
+    const repo = await createGitRepo(root);
+    let clockMs = T0_MS;
+    const now = () => new Date(clockMs);
+    const driver = createTestDriver({ now, statusMany: true });
+    driver.watch = undefined;
+    const setup = makeContext({ cwd: repo, rootDir: root, driver, now });
+
+    const wtRm = addGitWorktree(repo, "wt-null-rm");
+    const sRm = await openSession(driver, wtRm, { atShell: true });
+    await writeLane(setup.ctx.local, makeLane({ handle: "wt-null-rm", worktree: wtRm, branch: "wt-null-rm", session: sRm }));
+
+    const runRm = makeContext({ cwd: repo, rootDir: root, driver, now });
+    const tmRm = setTimeout(() => {
+      clockMs += 1000;
+      gitWorktreeRemove(repo, wtRm);
+    }, 100);
+    try {
+      expect(await main(["wait", "--timeout", "5", "wt-null-rm"], runRm.ctx)).toBe(0);
+    } finally {
+      clearTimeout(tmRm);
+    }
+    expect(runRm.getStderr()).toBe("wt-null-rm: merged (1s)\n");
+
+    const wtRep = addGitWorktree(repo, "wt-null-rep");
+    const sOld = await openSession(driver, wtRep, { atShell: true });
+    const sNew = await openSession(driver, wtRep);
+    driver.setStatus(sNew, { state: "done", changedAt: new Date(clockMs).toISOString() });
+    await writeLane(setup.ctx.local, makeLane({ handle: "wt-null-rep", worktree: wtRep, branch: "wt-null-rep", session: sOld }));
+
+    const runRep = makeContext({ cwd: repo, rootDir: root, driver, now });
+    const tmRep = setTimeout(async () => {
+      clockMs += 2000;
+      await writeLane(setup.ctx.local, makeLane({ handle: "wt-null-rep", worktree: wtRep, branch: "wt-null-rep", session: sNew }));
+    }, 100);
+    try {
+      expect(await main(["wait", "--timeout", "6", "wt-null-rep"], runRep.ctx)).toBe(0);
+    } finally {
+      clearTimeout(tmRep);
+    }
+    expect(runRep.getStderr()).toContain("wt-null-rep: done");
+  }, 15_000);
+
+  test("unattached lane attaching mid-wait honors sent.json fence, launch stall, and statusMany batching", async () => {
+    const root = await makeTempDir();
+    const repo = await createGitRepo(root);
+    let clockMs = T0_MS;
+    const now = () => new Date(clockMs);
+    const driver = createTestDriver({ now, statusMany: true });
+    driver.watch = undefined;
+    const setup = makeContext({ cwd: repo, rootDir: root, driver, now });
+
+    const wtFence = addGitWorktree(repo, "wt-att-fence");
+    const sFence = await openSession(driver, wtFence);
+    driver.setStatus(sFence, { state: "done", changedAt: new Date(T0_MS).toISOString(), now: new Date(T0_MS).toISOString() });
+    await writeLane(setup.ctx.local, makeLane({ handle: "wt-att-fence", worktree: wtFence, branch: "wt-att-fence", session: null }));
+    await writeSent(setup.ctx.local, wtFence, {
+      at: new Date(T0_MS).toISOString(),
+      state: "done",
+      changedAt: new Date(T0_MS).toISOString(),
+    });
+
+    const tmAttachFence = setTimeout(async () => {
+      await writeLane(setup.ctx.local, makeLane({ handle: "wt-att-fence", worktree: wtFence, branch: "wt-att-fence", session: sFence }));
+    }, 100);
+    const runFence = makeContext({ cwd: repo, rootDir: root, driver, now });
+    try {
+      expect(await main(["wait", "--timeout", "3", "wt-att-fence"], runFence.ctx)).toBe(1);
+    } finally {
+      clearTimeout(tmAttachFence);
+    }
+    expect(runFence.getStderr()).toBe("Timeout waiting for: wt-att-fence\n");
+
+    const wtStall = addGitWorktree(repo, "wt-att-stall");
+    const sStall = await openSession(driver, wtStall);
+    await writeLane(setup.ctx.local, makeLane({ handle: "wt-att-stall", worktree: wtStall, branch: "wt-att-stall", session: null }));
+    const tmAttachStall = setTimeout(async () => {
+      await writeLane(
+        setup.ctx.local,
+        makeLane({
+          handle: "wt-att-stall",
+          worktree: wtStall,
+          branch: "wt-att-stall",
+          session: sStall,
+          launch: { at: new Date(clockMs - 35_000).toISOString(), prompted: true },
+        }),
+      );
+    }, 100);
+    const runStall = makeContext({ cwd: repo, rootDir: root, driver, now });
+    try {
+      expect(await main(["wait", "--timeout", "5", "wt-att-stall"], runStall.ctx)).toBe(4);
+    } finally {
+      clearTimeout(tmAttachStall);
+    }
+    expect(runStall.getStderr()).toContain("wt-att-stall: stalled:");
+
+    const driverBatch = createTestDriver({ now, statusMany: true });
+    const setupBatch = makeContext({ cwd: repo, rootDir: root, driver: driverBatch, now });
+    const wtB1 = addGitWorktree(repo, "wt-att-b1");
+    const wtB2 = addGitWorktree(repo, "wt-att-b2");
+    const sB1 = await openSession(driverBatch, wtB1);
+    const sB2 = await openSession(driverBatch, wtB2);
+    driverBatch.setStatus(sB1, { state: "done", changedAt: new Date(clockMs).toISOString() });
+    driverBatch.setStatus(sB2, { state: "done", changedAt: new Date(clockMs).toISOString() });
+    await writeLane(setupBatch.ctx.local, makeLane({ handle: "wt-att-b1", worktree: wtB1, branch: "wt-att-b1", session: null }));
+    await writeLane(setupBatch.ctx.local, makeLane({ handle: "wt-att-b2", worktree: wtB2, branch: "wt-att-b2", session: null }));
+
+    const tmAttachBatch = setTimeout(async () => {
+      await writeLane(setupBatch.ctx.local, makeLane({ handle: "wt-att-b1", worktree: wtB1, branch: "wt-att-b1", session: sB1 }));
+      await writeLane(setupBatch.ctx.local, makeLane({ handle: "wt-att-b2", worktree: wtB2, branch: "wt-att-b2", session: sB2 }));
+    }, 100);
+    const runBatch = makeContext({ cwd: repo, rootDir: root, driver: driverBatch, now });
+    try {
+      expect(await main(["wait", "--timeout", "5", "wt-att-b1", "wt-att-b2"], runBatch.ctx)).toBe(0);
+    } finally {
+      clearTimeout(tmAttachBatch);
+    }
+    expect(driverBatch.calls.statusMany.length).toBeGreaterThanOrEqual(1);
+    expect(driverBatch.calls.status.length).toBe(0);
+  }, 20_000);
+
+  test("failed readSent keeps lane unobserved instead of dropping fence, and slow readSent does not extend timeout", async () => {
+    const root = await makeTempDir();
+    const repo = await createGitRepo(root);
+    const clockMs = T0_MS;
+    const now = () => new Date(clockMs);
+    const driver = createTestDriver({ now });
+    const setup = makeContext({ cwd: repo, rootDir: root, driver, now });
+
+    const wtErr = addGitWorktree(repo, "wt-sent-err");
+    const sErr = await openSession(driver, wtErr);
+    driver.setStatus(sErr, { state: "done", changedAt: new Date(T0_MS).toISOString(), now: new Date(T0_MS).toISOString() });
+    await writeLane(setup.ctx.local, makeLane({ handle: "wt-sent-err", worktree: wtErr, branch: "wt-sent-err", session: sErr }));
+    await writeSent(setup.ctx.local, wtErr, {
+      at: new Date(T0_MS).toISOString(),
+      state: "done",
+      changedAt: new Date(T0_MS).toISOString(),
+    });
+
+    let sentReadAttempts = 0;
+    /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io} */
+    const flakySentIo = {
+      os: setup.ctx.local.os,
+      put: (l, h) => setup.ctx.local.put(l, h),
+      exec: (argv, opts) => setup.ctx.local.exec(argv, opts),
+      shellArgv: (t) => setup.ctx.local.shellArgv(t),
+      async read(hostPath) {
+        if (hostPath.endsWith("/sent.json")) {
+          sentReadAttempts++;
+          if (sentReadAttempts === 1) {
+            throw new LaneError("error", "temporary transport error reading sent.json");
+          }
+        }
+        return setup.ctx.local.read(hostPath);
+      },
+    };
+    const runErr = makeContext({ cwd: repo, rootDir: root, driver, now, ioFor: async () => flakySentIo });
+    expect(await main(["wait", "--timeout", "3", "wt-sent-err"], runErr.ctx)).toBe(1);
+    expect(sentReadAttempts).toBeGreaterThanOrEqual(2);
+    expect(runErr.getStderr()).toBe("Timeout waiting for: wt-sent-err\n");
+
+    const wtSlow = addGitWorktree(repo, "wt-sent-slow");
+    const sSlow = await openSession(driver, wtSlow);
+    driver.setStatus(sSlow, { state: "done", changedAt: new Date(T0_MS).toISOString() });
+    await writeLane(setup.ctx.local, makeLane({ handle: "wt-sent-slow", worktree: wtSlow, branch: "wt-sent-slow", session: sSlow }));
+
+    /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io} */
+    const slowSentIo = {
+      os: setup.ctx.local.os,
+      put: (l, h) => setup.ctx.local.put(l, h),
+      exec: (argv, opts) => setup.ctx.local.exec(argv, opts),
+      shellArgv: (t) => setup.ctx.local.shellArgv(t),
+      async read(hostPath) {
+        if (hostPath.endsWith("/sent.json")) {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        return setup.ctx.local.read(hostPath);
+      },
+    };
+    const runSlow = makeContext({ cwd: repo, rootDir: root, driver, now, ioFor: async () => slowSentIo });
+    const tStart = performance.now();
+    expect(await main(["wait", "--timeout", "1", "wt-sent-slow"], runSlow.ctx)).toBe(1);
+    expect(performance.now() - tStart).toBeLessThan(1450);
+    expect(runSlow.getStderr()).toBe("Timeout waiting for: wt-sent-slow\n");
+  }, 15_000);
 });

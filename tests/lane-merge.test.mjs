@@ -9,6 +9,7 @@ import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import {
+  projectOf,
   readLane,
   worktreePath,
   writeLane,
@@ -1287,8 +1288,20 @@ test(
       await writeLane(ctx.local, otherLane);
       await writePointer(ctx, otherLane);
 
-      const ambiguous = await runLane(["merge", "feat-pulled"], {
+      const scoped = await runLane(["merge", "feat-pulled"], {
         cwd: localRepo,
+        rootDir: tmp,
+        driver,
+      });
+      expect(scoped.code).toBe(1);
+      expect(scoped.stderr).toContain(
+        `was pulled to ${missingCopy1}; merge that worktree instead`,
+      );
+
+      const plainDir = join(tmp, "outside-repo");
+      await mkdir(plainDir, { recursive: true });
+      const ambiguous = await runLane(["merge", "feat-pulled"], {
+        cwd: plainDir,
         rootDir: tmp,
         driver,
       });
@@ -1302,19 +1315,134 @@ test(
 test("non-conflict git merge failure preserves git error and target untracked file", async () => {
   await withTempDir(async (tmp) => {
     const repo = await initRepo(join(tmp, "repo"));
-    const wt = await addWorktree(repo, join(tmp, "wt-collide"), "feat-collide");
-    await commitFile(wt, "collide.txt", "branch-content\n", "add collide file");
+    const wt = await addWorktree(repo, join(tmp, "wt-conflict-name"), "feat-conflict-name");
+    await commitFile(wt, "conflict-file.txt", "branch-content\n", "add conflict-named file");
 
-    await writeRelFile(repo, "collide.txt", "local-untracked-content\n");
+    await writeRelFile(repo, "conflict-file.txt", "local-untracked-content\n");
 
-    const res = await runLane(["merge", "feat-collide"], { cwd: repo, rootDir: tmp });
+    const res = await runLane(["merge", "feat-conflict-name"], { cwd: repo, rootDir: tmp });
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("untracked working tree files would be overwritten");
     expect(res.stderr).not.toContain("Merge failed due to conflicts");
-    expect(await readFile(join(repo, "collide.txt"), "utf8")).toBe("local-untracked-content\n");
+    expect(await readFile(join(repo, "conflict-file.txt"), "utf8")).toBe(
+      "local-untracked-content\n",
+    );
     expect(existsSync(wt)).toBe(true);
   });
 });
+
+test("rerere.enabled=true and non-English locale classify merge and squash conflicts from git state", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    git(repo, ["config", "rerere.enabled", "true"]);
+    const wt = await addWorktree(repo, join(tmp, "wt-rerere"), "feat-rerere");
+    await commitFile(wt, "shared.txt", "branch-line\n", "branch edit");
+    await commitFile(repo, "shared.txt", "main-line\n", "main edit");
+
+    const sqRes = await runLane(["merge", "--squash", "feat-rerere"], {
+      cwd: repo,
+      rootDir: tmp,
+      env: { LC_ALL: "fr_FR.UTF-8", LANG: "fr_FR.UTF-8", LANGUAGE: "fr" },
+    });
+    expect(sqRes.code).toBe(1);
+    expect(sqRes.stderr).toContain("Merge failed due to conflicts. Target worktree kept clean.");
+    expect(git(repo, ["ls-files", "-u"])).toBe("");
+    expect(git(repo, ["status", "--porcelain"])).toBe("");
+    expect(existsSync(wt)).toBe(true);
+
+    const mergeRes = await runLane(["merge", "feat-rerere"], {
+      cwd: repo,
+      rootDir: tmp,
+      env: { LC_ALL: "es_ES.UTF-8", LANG: "es_ES.UTF-8", LANGUAGE: "es" },
+    });
+    expect(mergeRes.code).toBe(1);
+    expect(mergeRes.stderr).toContain("Merge failed due to conflicts. Target worktree kept clean.");
+    expect(git(repo, ["ls-files", "-u"])).toBe("");
+    expect(git(repo, ["status", "--porcelain"])).toBe("");
+    expect(existsSync(wt)).toBe(true);
+  });
+});
+
+test(
+  "remote merge conflict with rerere.enabled=true enters conflicted stage and keeps local copy",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, remoteWt, driver } = await setupRemoteFixture(
+        tmp,
+        "rem-rerere",
+        "rem-rerere",
+      );
+      git(localRepo, ["config", "rerere.enabled", "true"]);
+      await commitFile(remoteWt, "shared.txt", "remote-line\n", "remote edit");
+      await commitFile(localRepo, "shared.txt", "local-line\n", "local edit");
+
+      const first = await runLane(["merge", "rem-rerere"], {
+        cwd: localRepo,
+        rootDir: tmp,
+        driver,
+        env: { LC_ALL: "de_DE.UTF-8", LANG: "de_DE.UTF-8", LANGUAGE: "de" },
+      });
+      expect(first.code).toBe(1);
+      expect(first.stderr).toContain("is untouched; after resolving the conflict");
+      expect(first.stderr).toContain("Merge failed due to conflicts");
+
+      const { ctx } = await createCtx({ cwd: localRepo, rootDir: tmp, driver });
+      const afterConflict = await readLane(ctx.local, remoteWt);
+      expect(afterConflict?.homecoming?.stage).toBe("conflicted");
+      expect(afterConflict?.homecoming?.local).toBeTruthy();
+      expect(existsSync(/** @type {string} */ (afterConflict?.homecoming?.local))).toBe(true);
+      expect(git(localRepo, ["ls-files", "-u"])).toBe("");
+    });
+  },
+  30_000,
+);
+
+test(
+  "unreachable remote pointer in another project does not block local merge with same handle",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const repoA = await initRepo(join(tmp, "project-a"));
+      const wtA = await addWorktree(repoA, worktreePath(repoA, "fix-tests"), "fix-tests");
+      await commitFile(wtA, "a.txt", "from project a\n", "work in project a");
+
+      const { ctx } = await createCtx({ cwd: repoA, rootDir: tmp });
+      await writePointer(
+        ctx,
+        makeLane({
+          handle: "other-lane-in-a",
+          project: await projectOf(ctx.local, repoA),
+          host: "offline-box",
+          mux: "rex",
+          worktree: "/remote/projects/project-a__worktrees/other-lane-in-a",
+          branch: "other-lane-in-a",
+        }),
+      );
+      await writePointer(
+        ctx,
+        makeLane({
+          handle: "fix-tests",
+          project: "project-b",
+          host: "offline-box",
+          mux: "rex",
+          worktree: "/remote/projects/project-b__worktrees/fix-tests",
+          branch: "fix-tests",
+        }),
+      );
+
+      const res = await runLane(["merge"], {
+        cwd: wtA,
+        rootDir: tmp,
+        ioFor: async (host) => {
+          throw new Error(`host '${host}' is unreachable`);
+        },
+      });
+      expect(res.code).toBe(0);
+      expect(await readFile(join(repoA, "a.txt"), "utf8")).toBe("from project a\n");
+      expect(existsSync(wtA)).toBe(false);
+    });
+  },
+  30_000,
+);
 
 test(
   "untracked local copy owned by remote lane on unreachable host refuses local merge",

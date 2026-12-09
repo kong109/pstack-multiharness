@@ -6,6 +6,7 @@ import {
   defaultBranch,
   ensurePushed,
   fetchRemote,
+  inspectPath,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -48,6 +49,34 @@ async function canonicalPath(targetPath) {
 async function samePath(a, b) {
   if (normalizeGitPath(resolve(a)) === normalizeGitPath(resolve(b))) return true;
   return (await canonicalPath(a)) === (await canonicalPath(b));
+}
+
+/**
+ * Check whether `worktree` has unmerged index entries (`git ls-files -u`).
+ *
+ * @param {import("../types.mjs").Io} io
+ * @param {string} worktree
+ * @returns {Promise<boolean>}
+ */
+export async function hasUnmergedEntries(io, worktree) {
+  const res = await io.exec(["git", "--no-optional-locks", "-C", worktree, "ls-files", "-u"]);
+  return res.code === 0 && res.stdout.trim().length > 0;
+}
+
+/**
+ * Determine from repository state whether a rebase stopped on a conflict
+ * (unmerged index entries or active `rebase-merge` / `rebase-apply` state).
+ *
+ * @param {import("../types.mjs").Io} io
+ * @param {string} worktree
+ * @returns {Promise<boolean>}
+ */
+export async function hasRebaseConflict(io, worktree) {
+  if (await hasUnmergedEntries(io, worktree)) return true;
+  const dir = await probeGitDir(io, worktree);
+  if (!dir) return false;
+  if ((await inspectPath(io, `${dir}/rebase-merge`)) !== "missing") return true;
+  return (await inspectPath(io, `${dir}/rebase-apply`)) !== "missing";
 }
 
 /**
@@ -107,12 +136,191 @@ function matchPulledLane(lanes, name, currentProject, mainRootBase) {
         (l.handle === rest || l.branch === rest),
     );
   } else {
-    matches = pulled.filter((l) => l.handle === name || l.branch === name);
+    matches = pulled.filter(
+      (l) =>
+        (currentProject === null || l.project === currentProject) &&
+        (l.handle === name || l.branch === name),
+    );
   }
   if (matches.length > 1) {
     throw new LaneError("ambiguous", `Ambiguous target '${name}'`);
   }
   return matches[0] ?? null;
+}
+
+/**
+ * Resolve a `merge` or `rebase` target selector against local worktrees, remote lanes,
+ * pulled homecoming records, and unreachable-host pointers.
+ * Every lookup stays within the current project unless the selector explicitly names another.
+ *
+ * @param {Context} context
+ * @param {string | null} name
+ * @param {{ action: "merge" | "rebase", config?: Config }} opts
+ * @returns {Promise<Target>}
+ */
+export async function resolveCommandTarget(context, name, opts) {
+  const { action } = opts;
+  const isQualified = name !== null && name.includes(":");
+
+  let cwdMainRoot = null;
+  let currentProject = null;
+  let mainRootBase = null;
+  if (await probeGitDir(context.local, context.cwd)) {
+    try {
+      cwdMainRoot = await mainWorktreeRoot(context.local, context.cwd);
+      currentProject = await projectOf(context.local, cwdMainRoot);
+      mainRootBase = basename(normalizeGitPath(cwdMainRoot));
+    } catch {}
+  }
+
+  /** @type {Target | null} */
+  let target = null;
+  let notFound = false;
+
+  try {
+    const found = await findTarget(context, name);
+    let inCurrentProject = true;
+    if (
+      currentProject !== null &&
+      name !== null &&
+      !isQualified &&
+      found.lane &&
+      found.lane.project !== currentProject
+    ) {
+      if (found.host === "local" && cwdMainRoot !== null) {
+        try {
+          const foundMainRoot = await mainWorktreeRoot(context.local, found.worktree);
+          inCurrentProject = await samePath(foundMainRoot, cwdMainRoot);
+        } catch {
+          inCurrentProject = false;
+        }
+      } else {
+        inCurrentProject = false;
+      }
+    }
+    if (!inCurrentProject) {
+      notFound = true;
+    } else {
+      target = found;
+    }
+  } catch (err) {
+    if (err instanceof LaneError && err.kind === "ambiguous" && name !== null) {
+      let candidate = null;
+      try {
+        const found = await findLane(context, name);
+        const projectAllowed =
+          currentProject === null || isQualified || found.project === currentProject;
+        if (found.host !== "local" && found.homecoming !== null && projectAllowed) {
+          candidate = found;
+        }
+      } catch {}
+      if (!candidate) {
+        throw err;
+      }
+      target = {
+        lane: candidate,
+        worktree: candidate.worktree,
+        branch: candidate.branch,
+        host: candidate.host,
+      };
+    } else if (err instanceof LaneError && err.kind === "notFound") {
+      notFound = true;
+    } else {
+      throw err;
+    }
+  }
+
+  if (notFound) {
+    let pulled = null;
+    if (name !== null) {
+      const laneQuery =
+        !isQualified && currentProject !== null
+          ? { project: currentProject, pulled: true }
+          : { pulled: true };
+      const { lanes } = await allLanes(context, laneQuery);
+      pulled = matchPulledLane(lanes, name, currentProject, mainRootBase);
+    }
+    if (pulled) {
+      target = {
+        lane: pulled,
+        worktree: pulled.worktree,
+        branch: pulled.branch,
+        host: pulled.host,
+      };
+    } else {
+      const label = name ?? context.cwd;
+      throw new LaneError(
+        "error",
+        `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
+      );
+    }
+  }
+
+  if (!target) {
+    const label = name ?? context.cwd;
+    throw new LaneError(
+      "error",
+      `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
+    );
+  }
+
+  if (target.host === "local" && !target.lane) {
+    const mainRoot = await mainWorktreeRoot(context.local, target.worktree);
+    const targetProject = await projectOf(context.local, mainRoot);
+    const { lanes, unreachable } = await allLanes(context, {
+      project: targetProject,
+      pulled: true,
+    });
+    let matchedRemote = false;
+    for (const l of lanes) {
+      if (
+        l.host !== "local" &&
+        l.homecoming?.local &&
+        (await samePath(l.homecoming.local, target.worktree))
+      ) {
+        target = {
+          lane: l,
+          worktree: l.worktree,
+          branch: l.branch,
+          host: l.host,
+        };
+        matchedRemote = true;
+        break;
+      }
+    }
+    if (!matchedRemote && unreachable.length > 0) {
+      const unreachableSet = new Set(unreachable);
+      const resolvedConfig = opts.config ?? (await context.config());
+      const pointers = await listPointers(context);
+      for (const ptr of pointers) {
+        if (
+          ptr.host === "local" ||
+          ptr.forgotten ||
+          ptr.project !== targetProject ||
+          !unreachableSet.has(ptr.host)
+        ) {
+          continue;
+        }
+        let expectedLocal;
+        try {
+          expectedLocal = worktreePath(mainRoot, ptr.handle, {
+            worktreeDir: resolvedConfig.worktree_dir,
+            home: context.home,
+          });
+        } catch {
+          continue;
+        }
+        if (await samePath(expectedLocal, target.worktree)) {
+          throw new LaneError(
+            "error",
+            `Cannot ${action} '${target.worktree}' locally: remote lane '${ptr.handle}' on unreachable host '${ptr.host}' owns this local copy.`,
+          );
+        }
+      }
+    }
+  }
+
+  return target;
 }
 
 /**
@@ -158,99 +366,7 @@ export const command = {
           ? args.name
           : null;
 
-    /** @type {Target} */
-    let target;
-    try {
-      target = await findTarget(context, rawName);
-    } catch (err) {
-      if (err instanceof LaneError && err.kind === "ambiguous" && rawName !== null) {
-        let candidate = null;
-        try {
-          const found = await findLane(context, rawName);
-          if (found.host !== "local" && found.homecoming !== null) {
-            candidate = found;
-          }
-        } catch {}
-        if (candidate) {
-          target = {
-            lane: candidate,
-            worktree: candidate.worktree,
-            branch: candidate.branch,
-            host: candidate.host,
-          };
-        } else {
-          throw err;
-        }
-      } else if (err instanceof LaneError && err.kind === "notFound") {
-        let pulled = null;
-        if (rawName !== null) {
-          const { lanes } = await allLanes(context, { pulled: true });
-          let currentProject = null;
-          let mainRootBase = null;
-          if (await probeGitDir(context.local, context.cwd)) {
-            currentProject = await projectOf(context.local, context.cwd);
-            mainRootBase = basename(normalizeGitPath(await mainWorktreeRoot(context.local, context.cwd)));
-          }
-          pulled = matchPulledLane(lanes, rawName, currentProject, mainRootBase);
-        }
-        if (pulled) {
-          target = {
-            lane: pulled,
-            worktree: pulled.worktree,
-            branch: pulled.branch,
-            host: pulled.host,
-          };
-        } else {
-          const label = rawName ?? context.cwd;
-          throw new LaneError(
-            "error",
-            `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
-          );
-        }
-      } else {
-        throw err;
-      }
-    }
-
-    if (target.host === "local" && !target.lane) {
-      const { lanes, unreachable } = await allLanes(context, { pulled: true });
-      let matchedRemote = false;
-      for (const l of lanes) {
-        if (
-          l.host !== "local" &&
-          l.homecoming?.local &&
-          (await samePath(l.homecoming.local, target.worktree))
-        ) {
-          target = {
-            lane: l,
-            worktree: l.worktree,
-            branch: l.branch,
-            host: l.host,
-          };
-          matchedRemote = true;
-          break;
-        }
-      }
-      if (!matchedRemote && unreachable.length > 0) {
-        const unreachableSet = new Set(unreachable);
-        const config = await context.config();
-        const mainRoot = await mainWorktreeRoot(context.local, target.worktree);
-        const pointers = await listPointers(context);
-        for (const ptr of pointers) {
-          if (ptr.host === "local" || ptr.forgotten || !unreachableSet.has(ptr.host)) continue;
-          const expectedLocal = worktreePath(mainRoot, ptr.handle, {
-            worktreeDir: config.worktree_dir,
-            home: context.home,
-          });
-          if (await samePath(expectedLocal, target.worktree)) {
-            throw new LaneError(
-              "error",
-              `Cannot rebase '${target.worktree}' locally: remote lane '${ptr.handle}' on unreachable host '${ptr.host}' owns this local copy.`,
-            );
-          }
-        }
-      }
-    }
+    const target = await resolveCommandTarget(context, rawName, { action: "rebase" });
 
     if (!target.branch) {
       throw new LaneError(
@@ -304,8 +420,11 @@ export const command = {
       });
       try {
         await rebaseOnto(hostIo, lane.worktree, `origin/${baseBranch}`);
-      } catch {
-        throw rebaseConflictError(lane.worktree);
+      } catch (err) {
+        if (await hasRebaseConflict(hostIo, lane.worktree)) {
+          throw rebaseConflictError(lane.worktree);
+        }
+        throw err;
       }
 
       context.stdout.write(`✓ Rebased '${branch}' onto '${baseBranch}'\n`);
@@ -319,8 +438,11 @@ export const command = {
     context.stdout.write(`Rebasing '${branch}' onto '${baseBranch}'...\n`);
     try {
       await rebaseOnto(context.local, target.worktree, baseBranch);
-    } catch {
-      throw rebaseConflictError(target.worktree);
+    } catch (err) {
+      if (await hasRebaseConflict(context.local, target.worktree)) {
+        throw rebaseConflictError(target.worktree);
+      }
+      throw err;
     }
 
     context.stdout.write(`✓ Rebased '${branch}' onto '${baseBranch}'\n`);

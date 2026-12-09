@@ -5,10 +5,16 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
+import { resolveCommandTarget } from "../plugins/pstack/skills/lane/scripts/lib/commands/rebase.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { gitDir } from "../plugins/pstack/skills/lane/scripts/lib/git.mjs";
-import { projectOf, writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+import {
+  projectOf,
+  worktreePath,
+  writeLane,
+  writePointer,
+} from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 
 const GIT_ENV = {
   ...process.env,
@@ -980,3 +986,382 @@ test("unqualified selector matching two pulled remote lanes in different project
     expect(res.stderr).toContain("ambiguous_target");
   });
 });
+
+test("local rebase conflict with rerere.enabled=true and non-English locale is detected from git state", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "wt-rerere-rebase"), "feat-rerere-rebase");
+    git(wt, ["config", "rerere.enabled", "true"]);
+    await commitFile(wt, "shared.txt", "branch-side\n", "branch edit");
+    await commitFile(repo, "shared.txt", "main-side\n", "main edit");
+
+    const res = await runLane(["rebase", "feat-rerere-rebase"], {
+      cwd: repo,
+      rootDir: tmp,
+      env: { LC_ALL: "fr_FR.UTF-8", LANG: "fr_FR.UTF-8", LANGUAGE: "fr" },
+    });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("Rebase failed, likely due to conflicts.");
+    expect(git(wt, ["ls-files", "-u"])).not.toBe("");
+    const wtGitDir = await gitDir((await createContext(wt, tmp)).ctx.local, wt);
+    expect(
+      existsSync(join(wtGitDir, "rebase-merge")) || existsSync(join(wtGitDir, "rebase-apply")),
+    ).toBe(true);
+  });
+});
+
+test(
+  "unreachable remote pointer in another project does not block local rebase with same handle",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const repoA = await initRepo(join(tmp, "project-a"));
+      const wtA = await addWorktree(repoA, worktreePath(repoA, "fix-tests"), "fix-tests");
+      await commitFile(wtA, "a.txt", "from project a\n", "work in project a");
+      await commitFile(repoA, "base.txt", "main advanced\n", "advance main");
+
+      const { ctx } = await createContext(repoA, tmp);
+      await writePointer(
+        ctx,
+        makeLaneRecord({
+          handle: "other-lane-in-a",
+          project: await projectOf(ctx.local, repoA),
+          host: "offline-box",
+          mux: "rex",
+          worktree: "/remote/projects/project-a__worktrees/other-lane-in-a",
+          branch: "other-lane-in-a",
+        }),
+      );
+      await writePointer(
+        ctx,
+        makeLaneRecord({
+          handle: "fix-tests",
+          project: "project-b",
+          host: "offline-box",
+          mux: "rex",
+          worktree: "/remote/projects/project-b__worktrees/fix-tests",
+          branch: "fix-tests",
+        }),
+      );
+
+      const res = await runLane(["rebase"], {
+        cwd: wtA,
+        rootDir: tmp,
+        ioFor: async (host) => {
+          throw new Error(`host '${host}' is unreachable`);
+        },
+      });
+      expect(res.code).toBe(0);
+      expect(res.stdout).toContain("Rebased 'fix-tests' onto 'main'");
+      expect(await readFile(join(wtA, "base.txt"), "utf8")).toBe("main advanced\n");
+    });
+  },
+  30_000,
+);
+
+test(
+  "resolveCommandTarget table: selector forms against lane states for merge and rebase",
+  async () => {
+    await withTempDir(async (tmp) => {
+      const bareA = join(tmp, "bare-a.git");
+      const bareB = join(tmp, "bare-b.git");
+      await mkdir(bareA, { recursive: true });
+      await mkdir(bareB, { recursive: true });
+      git(bareA, ["init", "--bare", "-b", "main"]);
+      git(bareB, ["init", "--bare", "-b", "main"]);
+
+      const repoA = await initRepo(join(tmp, "proj-a"));
+      git(repoA, ["remote", "add", "origin", bareA]);
+      git(repoA, ["push", "-u", "origin", "main"]);
+
+      const repoB = await initRepo(join(tmp, "proj-b"));
+      git(repoB, ["remote", "add", "origin", bareB]);
+      git(repoB, ["push", "-u", "origin", "main"]);
+
+      const hostProjects = join(tmp, "host-projects");
+      await mkdir(hostProjects, { recursive: true });
+      const cloneA = join(hostProjects, "proj-a");
+      const cloneB = join(hostProjects, "proj-b");
+      git(hostProjects, ["clone", bareA, cloneA]);
+      git(hostProjects, ["clone", bareB, cloneB]);
+
+      const hostConfigDir = join(tmp, ".xdg-config", "lane");
+      await mkdir(hostConfigDir, { recursive: true });
+      await writeRelFile(
+        hostConfigDir,
+        "config.yaml",
+        `hosts:\n  buildbox:\n    os: linux\n    projects: ${hostProjects}\n    rex: buildbox\n`,
+      );
+
+      const plainDir = join(tmp, "outside");
+      await mkdir(plainDir, { recursive: true });
+      const { ctx: seedCtx } = await createContext(repoA, tmp);
+      const projA = await projectOf(seedCtx.local, repoA);
+      const projB = await projectOf(seedCtx.local, repoB);
+
+      const localTrackedWt = await addWorktree(repoA, worktreePath(repoA, "local-tracked"), "feat/local-tracked");
+      const localTrackedLane = makeLaneRecord({
+        handle: "local-tracked",
+        project: projA,
+        host: "local",
+        worktree: localTrackedWt,
+        branch: "feat/local-tracked",
+      });
+      await writeLane(seedCtx.local, localTrackedLane);
+      await writePointer(seedCtx, localTrackedLane);
+
+      const untrackedWt = await addWorktree(repoA, worktreePath(repoA, "same-offline"), "same-offline");
+
+      const conflictedCopyWt = await addWorktree(repoA, worktreePath(repoA, "rem-conf"), "feat/rem-conf");
+      const conflictedRemoteWt = await addWorktree(cloneA, join(tmp, "host-wt", "rem-conf"), "feat/rem-conf");
+      const conflictedRemoteLane = makeLaneRecord({
+        handle: "rem-conf",
+        project: projA,
+        host: "buildbox",
+        mux: "rex",
+        worktree: conflictedRemoteWt,
+        branch: "feat/rem-conf",
+        homecoming: {
+          stage: "conflicted",
+          head: git(conflictedRemoteWt, ["rev-parse", "HEAD"]),
+          local: conflictedCopyWt,
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+      await writeLane(seedCtx.local, conflictedRemoteLane);
+      await writePointer(seedCtx, conflictedRemoteLane);
+
+      const hydratingCopyWt = await addWorktree(repoA, worktreePath(repoA, "rem-hyd"), "feat/rem-hyd");
+      const hydratingRemoteWt = await addWorktree(cloneA, join(tmp, "host-wt", "rem-hyd"), "feat/rem-hyd");
+      const hydratingRemoteLane = makeLaneRecord({
+        handle: "rem-hyd",
+        project: projA,
+        host: "buildbox",
+        mux: "rex",
+        worktree: hydratingRemoteWt,
+        branch: "feat/rem-hyd",
+        homecoming: {
+          stage: "hydrating",
+          head: git(hydratingRemoteWt, ["rev-parse", "HEAD"]),
+          local: hydratingCopyWt,
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+      await writeLane(seedCtx.local, hydratingRemoteLane);
+      await writePointer(seedCtx, hydratingRemoteLane);
+
+      const pulledAWt = await addWorktree(cloneA, join(tmp, "host-wt", "pulled-both-a"), "feat/pulled-a");
+      const pulledALane = makeLaneRecord({
+        handle: "pulled-both",
+        project: projA,
+        host: "buildbox",
+        mux: "rex",
+        worktree: pulledAWt,
+        branch: "feat/pulled-a",
+        homecoming: {
+          stage: "pulled",
+          head: git(pulledAWt, ["rev-parse", "HEAD"]),
+          local: join(tmp, "absent-copy-a"),
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+      await writeLane(seedCtx.local, pulledALane);
+      await writePointer(seedCtx, pulledALane);
+
+      const pulledBWt = await addWorktree(cloneB, join(tmp, "host-wt", "pulled-both-b"), "feat/pulled-b");
+      const pulledBLane = makeLaneRecord({
+        handle: "pulled-both",
+        project: projB,
+        host: "buildbox",
+        mux: "rex",
+        worktree: pulledBWt,
+        branch: "feat/pulled-b",
+        homecoming: {
+          stage: "pulled",
+          head: git(pulledBWt, ["rev-parse", "HEAD"]),
+          local: join(tmp, "absent-copy-b"),
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+      await writeLane(seedCtx.local, pulledBLane);
+      await writePointer(seedCtx, pulledBLane);
+
+      const pulledOnlyBWt = await addWorktree(cloneB, join(tmp, "host-wt", "pulled-only-b"), "feat/pulled-only-b");
+      const pulledOnlyBLane = makeLaneRecord({
+        handle: "pulled-only-b",
+        project: projB,
+        host: "buildbox",
+        mux: "rex",
+        worktree: pulledOnlyBWt,
+        branch: "feat/pulled-only-b",
+        homecoming: {
+          stage: "pulled",
+          head: git(pulledOnlyBWt, ["rev-parse", "HEAD"]),
+          local: join(tmp, "absent-only-b"),
+          createdBranch: true,
+          createdOnOrigin: false,
+        },
+      });
+      await writeLane(seedCtx.local, pulledOnlyBLane);
+      await writePointer(seedCtx, pulledOnlyBLane);
+
+      const offlineSameProjCopyWt = await addWorktree(repoA, worktreePath(repoA, "offline-a"), "offline-a");
+      await writePointer(
+        seedCtx,
+        makeLaneRecord({
+          handle: "offline-a",
+          project: projA,
+          host: "downbox",
+          mux: "rex",
+          worktree: "/remote/projects/proj-a__worktrees/offline-a",
+          branch: "offline-a",
+        }),
+      );
+      await writePointer(
+        seedCtx,
+        makeLaneRecord({
+          handle: "same-offline",
+          project: projB,
+          host: "downbox",
+          mux: "rex",
+          worktree: "/remote/projects/proj-b__worktrees/same-offline",
+          branch: "same-offline",
+        }),
+      );
+
+      const rows = [
+        {
+          caseName: "cwd inside tracked local lane",
+          cwd: localTrackedWt,
+          selector: null,
+          expectHost: "local",
+          expectHandle: "local-tracked",
+        },
+        {
+          caseName: "cwd inside record-less local worktree with offline same-handle pointer in Project B",
+          cwd: untrackedWt,
+          selector: null,
+          expectHost: "local",
+          expectHandle: null,
+          expectBranch: "same-offline",
+        },
+        {
+          caseName: "cwd inside conflicted remote lane local copy promotes to remote lane",
+          cwd: conflictedCopyWt,
+          selector: null,
+          expectHost: "buildbox",
+          expectHandle: "rem-conf",
+        },
+        {
+          caseName: "cwd inside local copy owned by unreachable host in same project refuses",
+          cwd: offlineSameProjCopyWt,
+          selector: null,
+          expectErrorKind: "error",
+          expectErrorContains: "unreachable host 'downbox'",
+        },
+        {
+          caseName: "unqualified handle resolves tracked local lane",
+          cwd: repoA,
+          selector: "local-tracked",
+          expectHost: "local",
+          expectHandle: "local-tracked",
+        },
+        {
+          caseName: "unqualified branch name resolves conflicted remote lane with local copy",
+          cwd: repoA,
+          selector: "feat/rem-conf",
+          expectHost: "buildbox",
+          expectHandle: "rem-conf",
+        },
+        {
+          caseName: "unqualified handle resolves hydrating remote lane with local copy",
+          cwd: repoA,
+          selector: "rem-hyd",
+          expectHost: "buildbox",
+          expectHandle: "rem-hyd",
+        },
+        {
+          caseName: "unqualified handle inside Project A scopes pulled lane to Project A",
+          cwd: repoA,
+          selector: "pulled-both",
+          expectHost: "buildbox",
+          expectHandle: "pulled-both",
+          expectProject: projA,
+        },
+        {
+          caseName: "unqualified handle inside Project A ignores pulled lane only in Project B",
+          cwd: repoA,
+          selector: "pulled-only-b",
+          expectErrorKind: "error",
+          expectErrorContains: "Worktree 'pulled-only-b' not found",
+        },
+        {
+          caseName: "qualified project:handle inside Project A resolves Project B pulled lane",
+          cwd: repoA,
+          selector: `${projB}:pulled-only-b`,
+          expectHost: "buildbox",
+          expectHandle: "pulled-only-b",
+          expectProject: projB,
+        },
+        {
+          caseName: "unqualified handle outside repo with pulled lanes in two projects is ambiguous",
+          cwd: plainDir,
+          selector: "pulled-both",
+          expectErrorKind: "ambiguous",
+          expectErrorContains: "Ambiguous target 'pulled-both'",
+        },
+        {
+          caseName: "qualified project:handle outside repo resolves Project B pulled lane",
+          cwd: plainDir,
+          selector: `${projB}:pulled-both`,
+          expectHost: "buildbox",
+          expectHandle: "pulled-both",
+          expectProject: projB,
+        },
+      ];
+
+      for (const action of /** @type {const} */ (["merge", "rebase"])) {
+        for (const row of rows) {
+          const { ctx } = await createContext(row.cwd, tmp, {
+            ioFor: async (host) => {
+              if (host === "downbox") {
+                throw new Error("host 'downbox' is unreachable");
+              }
+              return seedCtx.local;
+            },
+          });
+
+          if (row.expectErrorKind) {
+            let caught = null;
+            try {
+              await resolveCommandTarget(ctx, row.selector, { action });
+            } catch (err) {
+              caught = err;
+            }
+            expect(caught, `${action} / ${row.caseName}`).toBeTruthy();
+            expect(caught.kind, `${action} / ${row.caseName}`).toBe(row.expectErrorKind);
+            expect(caught.message, `${action} / ${row.caseName}`).toContain(row.expectErrorContains);
+          } else {
+            const target = await resolveCommandTarget(ctx, row.selector, { action });
+            expect(target.host, `${action} / ${row.caseName}`).toBe(row.expectHost);
+            if (row.expectHandle !== undefined) {
+              expect(target.lane?.handle ?? null, `${action} / ${row.caseName}`).toBe(
+                row.expectHandle,
+              );
+            }
+            if (row.expectBranch !== undefined) {
+              expect(target.branch, `${action} / ${row.caseName}`).toBe(row.expectBranch);
+            }
+            if (row.expectProject !== undefined) {
+              expect(target.lane?.project, `${action} / ${row.caseName}`).toBe(row.expectProject);
+            }
+          }
+        }
+      }
+    });
+  },
+  60_000,
+);

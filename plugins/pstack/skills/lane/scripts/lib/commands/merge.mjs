@@ -20,18 +20,9 @@ import {
 } from "../git.mjs";
 import { comeHome } from "../homecoming.mjs";
 import { runHooks } from "../hooks.mjs";
-import {
-  allLanes,
-  findLane,
-  findTarget,
-  listPointers,
-  projectOf,
-  readLane,
-  sessionName,
-  worktreePath,
-  writeLane,
-} from "../lanes.mjs";
+import { readLane, sessionName, writeLane } from "../lanes.mjs";
 import { removeLane } from "../teardown.mjs";
+import { hasRebaseConflict, hasUnmergedEntries, resolveCommandTarget } from "./rebase.mjs";
 
 /**
  * @typedef {import("../types.mjs").Config} Config
@@ -85,11 +76,18 @@ function errorDetail(err) {
 }
 
 /**
- * @param {string} detail
- * @returns {boolean}
+ * Determine from repository state whether a merge stopped on a conflict
+ * (unmerged index entries or `MERGE_HEAD` present).
+ *
+ * @param {import("../types.mjs").Io} io
+ * @param {string} worktree
+ * @returns {Promise<boolean>}
  */
-function isMergeConflictDetail(detail) {
-  return /CONFLICT|Automatic merge failed|fix conflicts/i.test(detail);
+async function hasMergeConflict(io, worktree) {
+  if (await hasUnmergedEntries(io, worktree)) return true;
+  const dir = await probeGitDir(io, worktree);
+  if (!dir) return false;
+  return (await io.read(resolve(dir, "MERGE_HEAD"))) !== null;
 }
 
 /**
@@ -107,60 +105,6 @@ async function abortIfMergeInProgress(context, targetWorktree) {
       await abortMerge(context.local, targetWorktree);
     }
   } catch {}
-}
-
-/**
- * @param {string} laneProject
- * @param {string} projectPart
- * @param {string | null} currentProject
- * @param {string | null} mainRootBase
- * @returns {boolean}
- */
-function projectMatches(laneProject, projectPart, currentProject, mainRootBase) {
-  if (laneProject === projectPart) return true;
-  if (
-    laneProject.includes("/") &&
-    laneProject.slice(laneProject.lastIndexOf("/") + 1) === projectPart
-  ) {
-    return true;
-  }
-  if (
-    currentProject &&
-    laneProject === currentProject &&
-    mainRootBase &&
-    mainRootBase === projectPart
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * @param {import("../types.mjs").Lane[]} lanes
- * @param {string} name
- * @param {string | null} currentProject
- * @param {string | null} mainRootBase
- * @returns {import("../types.mjs").Lane | null}
- */
-function matchPulledLane(lanes, name, currentProject, mainRootBase) {
-  const pulled = lanes.filter((l) => l.host !== "local" && l.homecoming?.stage === "pulled");
-  let matches;
-  if (name.includes(":")) {
-    const colonIdx = name.indexOf(":");
-    const proj = name.slice(0, colonIdx);
-    const rest = name.slice(colonIdx + 1);
-    matches = pulled.filter(
-      (l) =>
-        projectMatches(l.project, proj, currentProject, mainRootBase) &&
-        (l.handle === rest || l.branch === rest),
-    );
-  } else {
-    matches = pulled.filter((l) => l.handle === name || l.branch === name);
-  }
-  if (matches.length > 1) {
-    throw new LaneError("ambiguous", `Ambiguous target '${name}'`);
-  }
-  return matches[0] ?? null;
 }
 
 /**
@@ -445,37 +389,38 @@ export async function executeLocalMerge(context, opts) {
     context.stdout.write(`Rebasing '${branch}' onto '${targetBranch}'...\n`);
     try {
       await rebaseOnto(context.local, sourceWorktree, targetBranch);
-    } catch {
-      throw new MergeConflictError(
-        `Rebase of '${branch}' onto '${targetBranch}' failed due to conflicts. Resolve them in '${sourceWorktree}', run 'git rebase --continue', and try merging again.`,
-      );
+    } catch (err) {
+      if (await hasRebaseConflict(context.local, sourceWorktree)) {
+        throw new MergeConflictError(
+          `Rebase of '${branch}' onto '${targetBranch}' failed due to conflicts. Resolve them in '${sourceWorktree}', run 'git rebase --continue', and try merging again.`,
+        );
+      }
+      throw new LaneError("error", errorDetail(err));
     }
     try {
       await mergeInWorktree(context.local, targetWorktree, branch, { noEdit: true });
     } catch (err) {
-      const detail = errorDetail(err);
-      if (isMergeConflictDetail(detail)) {
+      if (await hasMergeConflict(context.local, targetWorktree)) {
         try {
           await abortMerge(context.local, targetWorktree);
         } catch {}
         throw new MergeConflictError(conflictGuidance);
       }
       await abortIfMergeInProgress(context, targetWorktree);
-      throw new LaneError("error", detail);
+      throw new LaneError("error", errorDetail(err));
     }
   } else if (strategy === "squash") {
     try {
       await mergeInWorktree(context.local, targetWorktree, branch, { squash: true });
     } catch (err) {
-      const detail = errorDetail(err);
-      if (isMergeConflictDetail(detail)) {
+      if (await hasMergeConflict(context.local, targetWorktree)) {
         try {
           await resetHard(context.local, targetWorktree, "HEAD");
         } catch {}
         throw new MergeConflictError(conflictGuidance);
       }
       await abortIfMergeInProgress(context, targetWorktree);
-      throw new LaneError("error", detail);
+      throw new LaneError("error", errorDetail(err));
     }
     context.stdout.write("Staged squashed changes. Please provide a commit message in your editor.\n");
     await runGitCommit(context, targetWorktree, "Failed to commit squashed changes");
@@ -483,15 +428,14 @@ export async function executeLocalMerge(context, opts) {
     try {
       await mergeInWorktree(context.local, targetWorktree, branch, { noEdit: true });
     } catch (err) {
-      const detail = errorDetail(err);
-      if (isMergeConflictDetail(detail)) {
+      if (await hasMergeConflict(context.local, targetWorktree)) {
         try {
           await abortMerge(context.local, targetWorktree);
         } catch {}
         throw new MergeConflictError(conflictGuidance);
       }
       await abortIfMergeInProgress(context, targetWorktree);
-      throw new LaneError("error", detail);
+      throw new LaneError("error", errorDetail(err));
     }
   }
 
@@ -573,110 +517,10 @@ export const command = {
     const config = await context.config();
     const options = resolveMergeOptions(args, config);
 
-    /** @type {Target} */
-    let target;
-    try {
-      target = await findTarget(context, options.name);
-    } catch (err) {
-      if (err instanceof LaneError && err.kind === "notFound") {
-        let pulledLane = null;
-        if (options.name) {
-          const { lanes } = await allLanes(context, { pulled: true });
-          let currentProject = null;
-          let mainRootBase = null;
-          if (await probeGitDir(context.local, context.cwd)) {
-            try {
-              currentProject = await projectOf(context.local, context.cwd);
-              mainRootBase = basename(
-                normalizeGitPath(await mainWorktreeRoot(context.local, context.cwd)),
-              );
-            } catch {}
-          }
-          pulledLane = matchPulledLane(lanes, options.name, currentProject, mainRootBase);
-        }
-        if (pulledLane) {
-          target = {
-            lane: pulledLane,
-            worktree: pulledLane.worktree,
-            branch: pulledLane.branch,
-            host: pulledLane.host,
-          };
-        } else {
-          const label = options.name ?? context.cwd;
-          throw new LaneError(
-            "error",
-            `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
-          );
-        }
-      } else if (err instanceof LaneError && err.kind === "ambiguous" && options.name) {
-        let homecomingLane = null;
-        try {
-          const candidate = await findLane(context, options.name);
-          if (
-            candidate.host !== "local" &&
-            (candidate.homecoming?.stage === "hydrating" ||
-              candidate.homecoming?.stage === "conflicted" ||
-              candidate.homecoming?.stage === "merged")
-          ) {
-            homecomingLane = candidate;
-          }
-        } catch {}
-        if (!homecomingLane) {
-          throw err;
-        }
-        target = {
-          lane: homecomingLane,
-          worktree: homecomingLane.worktree,
-          branch: homecomingLane.branch,
-          host: homecomingLane.host,
-        };
-      } else {
-        throw err;
-      }
-    }
-
-    if (target.host === "local" && !target.lane) {
-      const { lanes, unreachable } = await allLanes(context, { pulled: true });
-      let matchedRemote = false;
-      for (const candidate of lanes) {
-        if (
-          candidate.host !== "local" &&
-          candidate.homecoming?.local &&
-          (await samePath(candidate.homecoming.local, target.worktree))
-        ) {
-          target = {
-            lane: candidate,
-            worktree: candidate.worktree,
-            branch: candidate.branch,
-            host: candidate.host,
-          };
-          matchedRemote = true;
-          break;
-        }
-      }
-      if (!matchedRemote && unreachable.length > 0) {
-        const mainRoot = await mainWorktreeRoot(context.local, target.worktree);
-        const unreachableSet = new Set(unreachable);
-        for (const ptr of await listPointers(context)) {
-          if (ptr.host === "local" || ptr.forgotten || !unreachableSet.has(ptr.host)) continue;
-          let expectedCopy;
-          try {
-            expectedCopy = worktreePath(mainRoot, ptr.handle, {
-              worktreeDir: config.worktree_dir,
-              home: context.home,
-            });
-          } catch {
-            continue;
-          }
-          if (await samePath(expectedCopy, target.worktree)) {
-            throw new LaneError(
-              "error",
-              `Cannot merge '${target.worktree}' locally: remote lane '${ptr.handle}' on unreachable host '${ptr.host}' owns this local copy.`,
-            );
-          }
-        }
-      }
-    }
+    const target = await resolveCommandTarget(context, options.name, {
+      action: "merge",
+      config,
+    });
 
     if (target.host !== "local" && target.lane) {
       const lane = target.lane;
@@ -685,7 +529,6 @@ export const command = {
         throw new LaneError("error", "Cannot merge a worktree in detached HEAD state.");
       }
 
-      const mainRoot = await mainWorktreeRoot(context.local, context.cwd);
       const resumingConflicted =
         lane.homecoming?.stage === "conflicted" &&
         Boolean(lane.homecoming.local) &&
@@ -699,6 +542,7 @@ export const command = {
         hooks: !options.noHooks,
         async land(copyPath) {
           try {
+            const mainRoot = await mainWorktreeRoot(context.local, context.cwd);
             mergeResult = await executeLocalMerge(context, {
               config,
               mainRoot,

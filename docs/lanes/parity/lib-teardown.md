@@ -21,7 +21,7 @@ This reference documents the Workrex behaviors at tag `v0.1.284-rex.2` that `plu
 | `--keep-branch` | - | - | `false` | Keep the git branch after removing the worktree. Replaces `_deferred-cleanup --keep-branch`. | carry |
 | `--checked` | - | - | `false` | Remove the tree by unlock, rename aside, prune, and recursive delete, and delete the branch with `-D`. Without it, use `worktreeRemove` without `--force` and `branchDelete` with `-d` (or `-D` with `--squash-merged`). Replaces `_deferred-cleanup --force`. | carry |
 | `--squash-merged` | - | - | `false` | With unchecked removal, delete the branch with `-D` because its pull request was confirmed squash-merged. | carry |
-| `--agent-env` | - | `<json>` | `{}` | JSON map of environment variables from the lane agent's `AgentLaunch.env` for `forgetTrust`. | carry |
+| `--agent-env` | - | `<json>` | `{}` | JSON map of trust-store directory variables (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `XDG_CONFIG_HOME`, and home variables) filtered from `AgentLaunch.env` for `forgetTrust`. Non-trust variables such as API keys are omitted so secrets never appear on process argv. | carry |
 | `--device` | - | `<number>` | none | Expected POSIX device number captured before spawning `_teardown`. Replaces `_deferred-cleanup --device`. | carry |
 | `--inode` | - | `<number>` | none | Expected POSIX inode number captured before spawning `_teardown`. Replaces `_deferred-cleanup --inode`. | carry |
 | `--admin-dir` | - | `<path>` | none | Expected linked-worktree git admin directory for removing `locked` and verifying identity. Replaces `_deferred-cleanup --admin-dir`. | carry |
@@ -80,16 +80,20 @@ Workrex runs `cleanup::cleanup` (for `remove` and `merge`) and `cleanup::cleanup
    - Run through `runHooks` only when `opts.hooks` is true, the worktree directory still exists on disk, and `config.hooks.pre_remove` is non-empty (`src/workflow/cleanup.rs:103-111`).
    - Working directory is the worktree root. `HookVars` has `kind: "pre_remove"`, `handle`, `worktreePath`, and `projectRoot` (`audit/config.md` S12). `shell` is `config.hooks.shell`. `remote` is `true` for a lane on another host and `false` for `local`.
    - Note on prompt files: Workrex deletes legacy temp-dir `workrex-prompt-<branch>*.md` files right after hooks (`src/workflow/cleanup.rs:74-92, 112`). In `lane`, briefs live under `.lane/` inside the worktree and are deleted with the tree (`plan.md`). Verdict: `drop` (temp-dir prompt cleanup is obsolete).
-5. **Forget folder trust.**
-   - Call `forgetTrust(io, { worktree, env })`, where `env` carries the `AgentLaunch.env` resolved for the lane's agent (merged over local `context.env` for local lanes, or alone for remote lanes so `trust.mjs` resolves the host's own home directory). Clears every worktree-keyed store regardless of agent (`audit/config.md` W10).
-6. **Remove the worktree.**
-   - With `checked: true` (`remove`, `merge`, `remote pull`, failed `add`, `remote gc --force`): never call `git worktree remove`. Remove `<admin_dir>/locked` if present, verify linked-worktree and POSIX directory identity (`dev`, `ino`), rename the worktree aside in its parent directory to `.lane_trash_<basename>_<pid>_<nonce>`, run `pruneWorktrees(io, repo)`, and recursively delete the renamed tree without following symlinks, retrying `ENOTEMPTY`/`EBUSY` up to 5 s (`src/workflow/cleanup.rs:380-437`, `audit/lifecycle.md` S8, W3).
+5. **Validate worktree and identity, then forget folder trust.**
+   - Before touching trust stores, verify the target is a valid linked worktree (not the main worktree, a symlink, a file, or an unrelated directory) and matches any captured `expectedIdentity` (`device`, `inode`, `adminDir`, `commonDir`) for both `checked: true` and `checked: false`. Refusals leave trust stores untouched.
+   - Call `forgetTrust(io, { worktree, env })`, where `env` carries the trust-store directory variables filtered from `AgentLaunch.env` (merged over local `context.env` for local lanes, or alone for remote lanes so `trust.mjs` resolves the host's own home directory). Clears every worktree-keyed store regardless of agent (`audit/config.md` W10).
+6. **Quarantine or remove the worktree.**
+   - Before mutating a local worktree, bind local `io` execution to a safe working directory outside the worktree (the repository root or the worktree's parent, matching `chdir_to_main_worktree` in `src/workflow/cleanup.rs:570`), so running from inside the worktree never fails with `ENOENT`.
+   - With `checked: true` (`remove`, `merge`, `remote pull`, failed `add`, `remote gc --force`): never call `git worktree remove`. Remove `<admin_dir>/locked` if present, verify linked-worktree and POSIX directory identity (`dev`, `ino`), rename the worktree aside in its parent directory to `.lane_trash_<basename>_<pid>_<nonce>`, and run `pruneWorktrees(io, repo)`. Recursive deletion of the renamed trash directory runs after branch deletion and pointer removal, matching `src/workflow/cleanup.rs:380-437` and `audit/lifecycle.md` `S8` and `W3`.
    - With `checked: false` (`worktrees --prune`, `remote gc` without `--force`): call `worktreeRemove(io, repo, { path: worktree, force: false })` so git refuses modified files, untracked files, or locked trees that the clean-up pass missed. If the tree is already absent on disk, run `pruneWorktrees(io, repo)` to converge.
 7. **Delete the branch.**
    - Local lanes: skip when `opts.keepBranch` is true, when `branch` is null, or when `localBranchExists(io, repo, branch)` is false. Otherwise call `branchDelete(io, repo, { branch, force: opts.checked || opts.squashMerged === true })`.
    - Remote lanes: delete the branch on the host clone with `branchDelete(hostIo, repo, { branch, force: opts.checked || opts.squashMerged === true })` when `localBranchExists(hostIo, repo, branch)` is true, including after `keepBranch` succeeded in bringing the branch home (matching `keep_on_node = false` in `src/remote/lifecycle.rs:820-822`) and for `homecoming.stage` `merged` or `pulled`. When `keepBranch` is true and the host worktree was already gone before `bringHome` could run, leave the host branch alone so nothing unbrought is lost.
 8. **Remove the pointer.**
    - If `target.lane` is present, call `removePointer(context, lane)` on the controller.
+9. **Delete the quarantined trash directory (`checked: true` only).**
+   - Recursively delete `.lane_trash_*` without following symlinks, retrying `ENOTEMPTY`/`EBUSY` up to 5 s (`src/workflow/cleanup.rs:433-435`). Because branch deletion and pointer removal already completed in steps 7 and 8, a failure here leaves only the quarantined trash directory behind.
 
 ### Deferred path when running inside the lane's own window
 
@@ -158,7 +162,7 @@ Every Workrex item listed for unit 43 maps to an export in `teardown.mjs` or `co
 
 | Workrex source | Item | `lane` home | Verdict | Notes |
 |---|---|---|---|---|
-| `src/logger.rs` | `record_deferred_cleanup_failure` | - | drop | Writes to `<state_dir>/workrex.log`. `plan.md` restricts `context.dirs.state` to `pointers/` and `runs/`; `_teardown` reports errors via `LaneError` to `context.stderr` (exit 1). |
+| `src/logger.rs` | `record_deferred_cleanup_failure` | - | drop | Writes to `<state_dir>/workrex.log`. `plan.md` restricts `context.dirs.state` to `pointers/` and `runs/` (dropping `workrex.log`). Direct `lane _teardown` invocations emit `LaneError` to `context.stderr` (exit 1); detached children spawned by `removeLane` run with `stdio: "ignore"`. |
 | `src/remote/lifecycle.rs` | `RemovalBatch` | `removeLane` (`teardown.mjs`) | carry | `lane` has no persistent SSH batch object; `removeLane` handles per-target remote reachability, unreachable refusal, `forget` tombstones (`forgetPointer`), and `homecoming.stage` (`merged`, `pulled`) cleanup through `context.ioFor` and `context.driverFor`. |
 | `src/remote/lifecycle.rs` | `RemoveOptions` | `RemoveOpts` (`types.mjs`, `teardown.mjs`) | carry | Mapped to `{ hooks, keepBranch, checked, squashMerged?, forget? }`; interactive unmerged/dirty prompts belong to `commands/remove.mjs`. |
 | `src/remote/lifecycle.rs` | `close` | `closeSession` (`teardown.mjs`), `commands/close.mjs` | carry | `commands/close.mjs` enforces the remote-lane refusal before calling `closeSession`; `removeLane` closes remote sessions through `closeSession`. |

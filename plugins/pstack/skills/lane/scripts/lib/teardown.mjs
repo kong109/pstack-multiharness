@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { resolveAgent } from "./agents.mjs";
 import { LaneError } from "./errors.mjs";
 import {
@@ -19,8 +20,15 @@ import {
   worktreeRemove,
 } from "./git.mjs";
 import { runHooks } from "./hooks.mjs";
-import { clonePath, forgetPointer, projectOf, removePointer, writeLane } from "./lanes.mjs";
-import { forgetTrust } from "./trust.mjs";
+import {
+  clonePath,
+  forgetPointer,
+  listPointers,
+  projectOf,
+  removePointer,
+  writeLane,
+} from "./lanes.mjs";
+import { forgetTrust, STORES } from "./trust.mjs";
 
 /**
  * @typedef {import("./types.mjs").Config} Config
@@ -84,6 +92,13 @@ export const DEFAULT_RETRY_TIMEOUT_MS = 5000;
 
 const VALID_CLOSE_WHICH = new Set(["agent", "current", "all"]);
 const CLOSE_POLL_INTERVAL_MS = 50;
+const TRUST_DIR_ENV_KEYS = new Set([
+  ...STORES.map((store) => store.dirEnv).filter((key) => typeof key === "string" && key.length > 0),
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+]);
 
 const INSPECT_WORKTREE_SCRIPT = `
 const fs = require("node:fs");
@@ -706,6 +721,78 @@ function sameNormalizedPath(a, b, isWin) {
 }
 
 /**
+ * @param {string | null | undefined} candidate
+ * @param {string | null | undefined} ancestor
+ * @param {boolean} isWin
+ * @returns {boolean}
+ */
+function isPathSameOrInside(candidate, ancestor, isWin) {
+  if (!candidate || !ancestor) return false;
+  const c = normalizeGitPath(candidate);
+  const a = normalizeGitPath(ancestor);
+  if (!c || !a) return false;
+  const lc = isWin ? c.toLowerCase() : c;
+  const la = isWin ? a.toLowerCase() : a;
+  if (lc === la) return true;
+  const prefix = la.endsWith("/") ? la : `${la}/`;
+  return lc.startsWith(prefix);
+}
+
+/**
+ * @param {Record<string, string> | null | undefined} env
+ * @returns {Record<string, string>}
+ */
+export function filterTrustAgentEnv(env) {
+  if (!env || typeof env !== "object") return {};
+  /** @type {Record<string, string>} */
+  const filtered = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (TRUST_DIR_ENV_KEYS.has(key) && typeof value === "string" && value.length > 0) {
+      filtered[key] = value;
+    }
+  }
+  return filtered;
+}
+
+/**
+ * @param {Context} context
+ * @param {string | null} repo
+ * @param {string} worktree
+ * @returns {string}
+ */
+function pickSafeLocalCwd(context, repo, worktree) {
+  const isWin = context.local.os === "windows";
+  for (const candidate of [repo, dirname(worktree), context.cwd, tmpdir()]) {
+    if (
+      typeof candidate === "string" &&
+      candidate.length > 0 &&
+      !isPathSameOrInside(candidate, worktree, isWin) &&
+      existsSync(candidate)
+    ) {
+      return candidate;
+    }
+  }
+  return tmpdir();
+}
+
+/**
+ * @param {Io} io
+ * @param {string} safeCwd
+ * @returns {Io}
+ */
+function withSafeExecCwd(io, safeCwd) {
+  return {
+    ...io,
+    exec(argv, opts = {}) {
+      if (opts && typeof opts.cwd === "string" && opts.cwd.length > 0) {
+        return io.exec(argv, opts);
+      }
+      return io.exec(argv, { ...opts, cwd: safeCwd });
+    },
+  };
+}
+
+/**
  * Compare two POSIX `{ device, inode }` directory identities.
  *
  * @param {DirectoryIdentity | null | undefined} expected
@@ -892,8 +979,9 @@ export function buildDeferredTeardownArgv(self, spec) {
   if (spec.checked === true) argv.push("--checked");
   if (spec.squashMerged === true) argv.push("--squash-merged");
 
-  if (spec.agentEnv && typeof spec.agentEnv === "object" && Object.keys(spec.agentEnv).length > 0) {
-    argv.push(`--agent-env=${JSON.stringify(spec.agentEnv)}`);
+  const safeAgentEnv = filterTrustAgentEnv(spec.agentEnv);
+  if (Object.keys(safeAgentEnv).length > 0) {
+    argv.push(`--agent-env=${JSON.stringify(safeAgentEnv)}`);
   }
   if (typeof spec.device === "number" && Number.isFinite(spec.device)) {
     argv.push(`--device=${spec.device}`);
@@ -1171,6 +1259,205 @@ async function unlockAdminEntry(io, opts) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {WorktreeIdentity} identity
+ * @param {{
+ *   device?: number | null,
+ *   inode?: number | null,
+ *   adminDir?: string | null,
+ *   commonDir?: string | null,
+ * } | null | undefined} expected
+ * @returns {Promise<void>}
+ */
+async function verifyExpectedIdentity(io, worktree, identity, expected) {
+  if (!expected || !identity.exists) return;
+  const isWin = io.os === "windows";
+  if (expected.commonDir || expected.adminDir) {
+    const [expCommon, curCommon, expAdmin, curAdmin] = await resolveRealPaths(io, [
+      expected.commonDir,
+      identity.commonDir,
+      expected.adminDir,
+      identity.adminDir,
+    ]);
+    if (expected.commonDir && identity.commonDir && !sameNormalizedPath(expCommon, curCommon, isWin)) {
+      throw new LaneError(
+        "error",
+        `Worktree repository identity changed for '${worktree}' before removal`,
+      );
+    }
+    if (expected.adminDir && identity.adminDir && !sameNormalizedPath(expAdmin, curAdmin, isWin)) {
+      throw new LaneError(
+        "error",
+        `Worktree admin directory identity changed for '${worktree}' before removal`,
+      );
+    }
+  }
+
+  if (!isWin && expected.device != null && expected.inode != null) {
+    const actual =
+      identity.device !== null && identity.inode !== null
+        ? { device: identity.device, inode: identity.inode }
+        : null;
+    if (!metadataMatches({ device: expected.device, inode: expected.inode }, actual)) {
+      throw new LaneError(
+        "error",
+        `Worktree directory identity changed for '${worktree}' before removal`,
+      );
+    }
+  }
+}
+
+/**
+ * @param {Io} io
+ * @param {{
+ *   worktree: string,
+ *   identity: WorktreeIdentity,
+ *   effectiveRepo: string | null,
+ *   effectiveCommonDir: string | null,
+ *   expectedAdminDir?: string | null,
+ * }} opts
+ * @returns {Promise<{ trashPath: string, device: number | null, inode: number | null } | null>}
+ */
+async function quarantineWorktree(io, opts) {
+  const { worktree, identity, effectiveRepo, effectiveCommonDir, expectedAdminDir = null } = opts;
+  const isWin = io.os === "windows";
+
+  if (!identity.exists) {
+    await unlockAdminEntry(io, {
+      adminDir: expectedAdminDir,
+      commonDir: effectiveCommonDir,
+      worktree,
+      worktreeReal: identity.worktree,
+    });
+    if (effectiveRepo) {
+      await pruneWorktrees(io, effectiveRepo);
+    }
+    return null;
+  }
+
+  await unlockAdminEntry(io, {
+    adminDir: identity.adminDir,
+    commonDir: effectiveCommonDir,
+    worktree,
+    worktreeReal: identity.worktree,
+  });
+
+  const renameRes = await execJs(io, QUARANTINE_RENAME_SCRIPT, [
+    worktree,
+    !isWin && identity.device !== null ? String(identity.device) : "",
+    !isWin && identity.inode !== null ? String(identity.inode) : "",
+  ]);
+  if (renameRes.code !== 0 || !renameRes.stdout.trim()) {
+    throw new LaneError(
+      "error",
+      `Failed to quarantine worktree '${worktree}': ${renameRes.stderr.trim() || `exit ${renameRes.code}`}`,
+    );
+  }
+
+  let renameInfo;
+  try {
+    renameInfo = JSON.parse(renameRes.stdout);
+  } catch {
+    throw new LaneError("error", `Failed to parse quarantine rename output for '${worktree}'`);
+  }
+
+  if (renameInfo.status === "missing") {
+    if (effectiveRepo) {
+      await pruneWorktrees(io, effectiveRepo);
+    }
+    return null;
+  }
+  if (renameInfo.status === "identity_changed") {
+    throw new LaneError(
+      "error",
+      `Worktree directory identity changed for '${worktree}' before quarantine rename`,
+    );
+  }
+  if (renameInfo.status === "invalid") {
+    throw new LaneError(
+      "error",
+      `Refusing to quarantine worktree '${worktree}': ${renameInfo.reason || "invalid target"}`,
+    );
+  }
+  if (renameInfo.status !== "renamed" || typeof renameInfo.trashPath !== "string") {
+    throw new LaneError(
+      "error",
+      `Failed to quarantine worktree '${worktree}': ${renameInfo.message || "unknown error"}`,
+    );
+  }
+
+  if (effectiveRepo) {
+    await pruneWorktrees(io, effectiveRepo);
+  }
+
+  return {
+    trashPath: renameInfo.trashPath,
+    device: typeof renameInfo.device === "number" ? renameInfo.device : null,
+    inode: typeof renameInfo.inode === "number" ? renameInfo.inode : null,
+  };
+}
+
+/**
+ * @param {Io} io
+ * @param {{ trashPath: string, device: number | null, inode: number | null }} trash
+ * @param {{ retryTimeoutMs?: number, initialDelayMs?: number, maxDelayMs?: number, maxDepth?: number }} [opts]
+ * @returns {Promise<void>}
+ */
+async function deleteQuarantinedTrash(io, trash, opts = {}) {
+  const isWin = io.os === "windows";
+  const retryTimeoutMs = opts.retryTimeoutMs ?? DEFAULT_RETRY_TIMEOUT_MS;
+  const initialDelayMs = opts.initialDelayMs ?? 50;
+  const maxDelayMs = opts.maxDelayMs ?? 500;
+  const maxDepth = opts.maxDepth ?? MAX_DELETE_DEPTH;
+
+  const delRes = await execJs(io, DELETE_QUARANTINED_TREE_SCRIPT, [
+    trash.trashPath,
+    !isWin && trash.device !== null ? String(trash.device) : "",
+    !isWin && trash.inode !== null ? String(trash.inode) : "",
+    String(retryTimeoutMs),
+    String(initialDelayMs),
+    String(maxDelayMs),
+    String(maxDepth),
+  ]);
+
+  if (delRes.code !== 0 || !delRes.stdout.trim()) {
+    const snapshot = await remainingEntries(io, trash.trashPath);
+    const detail = delRes.stderr.trim() || `exit ${delRes.code}`;
+    throw new LaneError(
+      "error",
+      `Failed to delete quarantined worktree '${trash.trashPath}': ${detail}${snapshot ? `\nRemaining entries:\n${snapshot}` : ""}`,
+    );
+  }
+
+  let delInfo;
+  try {
+    delInfo = JSON.parse(delRes.stdout);
+  } catch {
+    throw new LaneError("error", `Failed to parse quarantined deletion output for '${trash.trashPath}'`);
+  }
+
+  if (delInfo.status === "ok") {
+    return;
+  }
+  if (delInfo.status === "identity_changed") {
+    throw new LaneError(
+      "error",
+      `Worktree directory identity changed for '${trash.trashPath}' before quarantined tree deletion`,
+    );
+  }
+
+  const snapshot = await remainingEntries(io, trash.trashPath);
+  const reason = typeof delInfo.message === "string" && delInfo.message.length > 0
+    ? delInfo.message
+    : "unknown deletion error";
+  throw new LaneError(
+    "error",
+    `Failed to delete quarantined worktree '${trash.trashPath}': ${reason}${snapshot ? `\nRemaining entries:\n${snapshot}` : ""}`,
+  );
+}
+
+/**
  * Remove a linked worktree without calling `git worktree remove`:
  * verify identity, unlock, rename aside to `.lane_trash_*`, run `git worktree prune`,
  * and recursively delete the quarantined tree with retry and bounded diagnostics.
@@ -1194,7 +1481,6 @@ async function unlockAdminEntry(io, opts) {
  */
 export async function removeTreeQuarantined(io, opts) {
   const worktree = normalizeGitPath(opts.worktree);
-  const isWin = io.os === "windows";
   const expected = opts.expected ?? null;
 
   const identity = await captureWorktreeIdentity(io, worktree, {
@@ -1206,161 +1492,21 @@ export async function removeTreeQuarantined(io, opts) {
   const effectiveRepo = identity.repo ?? opts.repo ?? null;
   const effectiveCommonDir = identity.commonDir ?? expected?.commonDir ?? null;
 
-  if (!identity.exists) {
-    await unlockAdminEntry(io, {
-      adminDir: expected?.adminDir ?? null,
-      commonDir: effectiveCommonDir,
-      worktree,
-      worktreeReal: identity.worktree,
-    });
-    if (effectiveRepo) {
-      await pruneWorktrees(io, effectiveRepo);
-    }
-    return { repo: effectiveRepo };
-  }
+  await verifyExpectedIdentity(io, worktree, identity, expected);
 
-  if (expected?.commonDir || expected?.adminDir) {
-    const [expCommon, curCommon, expAdmin, curAdmin] = await resolveRealPaths(io, [
-      expected?.commonDir,
-      identity.commonDir,
-      expected?.adminDir,
-      identity.adminDir,
-    ]);
-    if (expected?.commonDir && identity.commonDir && !sameNormalizedPath(expCommon, curCommon, isWin)) {
-      throw new LaneError(
-        "error",
-        `Worktree repository identity changed for '${worktree}' before quarantine rename`,
-      );
-    }
-    if (expected?.adminDir && identity.adminDir && !sameNormalizedPath(expAdmin, curAdmin, isWin)) {
-      throw new LaneError(
-        "error",
-        `Worktree admin directory identity changed for '${worktree}' before quarantine rename`,
-      );
-    }
-  }
-
-  if (!isWin && expected?.device != null && expected?.inode != null) {
-    const actual =
-      identity.device !== null && identity.inode !== null
-        ? { device: identity.device, inode: identity.inode }
-        : null;
-    if (!metadataMatches({ device: expected.device, inode: expected.inode }, actual)) {
-      throw new LaneError(
-        "error",
-        `Worktree directory identity changed for '${worktree}' before quarantine rename`,
-      );
-    }
-  }
-
-  await unlockAdminEntry(io, {
-    adminDir: identity.adminDir,
-    commonDir: effectiveCommonDir,
+  const trash = await quarantineWorktree(io, {
     worktree,
-    worktreeReal: identity.worktree,
+    identity,
+    effectiveRepo,
+    effectiveCommonDir,
+    expectedAdminDir: expected?.adminDir ?? null,
   });
 
-  const renameRes = await execJs(io, QUARANTINE_RENAME_SCRIPT, [
-    worktree,
-    !isWin && identity.device !== null ? String(identity.device) : "",
-    !isWin && identity.inode !== null ? String(identity.inode) : "",
-  ]);
-  if (renameRes.code !== 0 || !renameRes.stdout.trim()) {
-    throw new LaneError(
-      "error",
-      `Failed to quarantine worktree '${opts.worktree}': ${renameRes.stderr.trim() || `exit ${renameRes.code}`}`,
-    );
+  if (trash) {
+    await deleteQuarantinedTrash(io, trash, opts);
   }
 
-  let renameInfo;
-  try {
-    renameInfo = JSON.parse(renameRes.stdout);
-  } catch {
-    throw new LaneError("error", `Failed to parse quarantine rename output for '${opts.worktree}'`);
-  }
-
-  if (renameInfo.status === "missing") {
-    if (effectiveRepo) {
-      await pruneWorktrees(io, effectiveRepo);
-    }
-    return { repo: effectiveRepo };
-  }
-  if (renameInfo.status === "identity_changed") {
-    throw new LaneError(
-      "error",
-      `Worktree directory identity changed for '${opts.worktree}' before quarantine rename`,
-    );
-  }
-  if (renameInfo.status === "invalid") {
-    throw new LaneError(
-      "error",
-      `Refusing to quarantine worktree '${opts.worktree}': ${renameInfo.reason || "invalid target"}`,
-    );
-  }
-  if (renameInfo.status !== "renamed" || typeof renameInfo.trashPath !== "string") {
-    throw new LaneError(
-      "error",
-      `Failed to quarantine worktree '${opts.worktree}': ${renameInfo.message || "unknown error"}`,
-    );
-  }
-
-  const trashPath = renameInfo.trashPath;
-  const trashDev = typeof renameInfo.device === "number" ? renameInfo.device : null;
-  const trashIno = typeof renameInfo.inode === "number" ? renameInfo.inode : null;
-
-  if (effectiveRepo) {
-    await pruneWorktrees(io, effectiveRepo);
-  }
-
-  const retryTimeoutMs = opts.retryTimeoutMs ?? DEFAULT_RETRY_TIMEOUT_MS;
-  const initialDelayMs = opts.initialDelayMs ?? 50;
-  const maxDelayMs = opts.maxDelayMs ?? 500;
-  const maxDepth = opts.maxDepth ?? MAX_DELETE_DEPTH;
-
-  const delRes = await execJs(io, DELETE_QUARANTINED_TREE_SCRIPT, [
-    trashPath,
-    !isWin && trashDev !== null ? String(trashDev) : "",
-    !isWin && trashIno !== null ? String(trashIno) : "",
-    String(retryTimeoutMs),
-    String(initialDelayMs),
-    String(maxDelayMs),
-    String(maxDepth),
-  ]);
-
-  if (delRes.code !== 0 || !delRes.stdout.trim()) {
-    const snapshot = await remainingEntries(io, trashPath);
-    const detail = delRes.stderr.trim() || `exit ${delRes.code}`;
-    throw new LaneError(
-      "error",
-      `Failed to delete quarantined worktree '${trashPath}': ${detail}${snapshot ? `\nRemaining entries:\n${snapshot}` : ""}`,
-    );
-  }
-
-  let delInfo;
-  try {
-    delInfo = JSON.parse(delRes.stdout);
-  } catch {
-    throw new LaneError("error", `Failed to parse quarantined deletion output for '${trashPath}'`);
-  }
-
-  if (delInfo.status === "ok") {
-    return { repo: effectiveRepo };
-  }
-  if (delInfo.status === "identity_changed") {
-    throw new LaneError(
-      "error",
-      `Worktree directory identity changed for '${trashPath}' before quarantined tree deletion`,
-    );
-  }
-
-  const snapshot = await remainingEntries(io, trashPath);
-  const reason = typeof delInfo.message === "string" && delInfo.message.length > 0
-    ? delInfo.message
-    : "unknown deletion error";
-  throw new LaneError(
-    "error",
-    `Failed to delete quarantined worktree '${trashPath}': ${reason}${snapshot ? `\nRemaining entries:\n${snapshot}` : ""}`,
-  );
+  return { repo: effectiveRepo };
 }
 
 /**
@@ -1375,7 +1521,7 @@ function resolveTrustAgentEnv(config, agentName, callerEnv) {
   }
   try {
     const launch = resolveAgent(config?.agents, agentName, { env: callerEnv });
-    return launch.env ? { ...launch.env } : {};
+    return filterTrustAgentEnv(launch.env);
   } catch {
     return {};
   }
@@ -1444,10 +1590,18 @@ export async function closeSession(context, lane, opts) {
   }
 
   if (plan.changed) {
-    const io = await context.ioFor(lane.host, lane.mux);
-    const dir = await probeGitDir(io, lane.worktree);
+    const laneWorktree =
+      lane.host === "local" && !isAbsolute(lane.worktree)
+        ? resolve(context.cwd, lane.worktree)
+        : lane.worktree;
+    const rawIo = await context.ioFor(lane.host, lane.mux);
+    const io =
+      lane.host === "local"
+        ? withSafeExecCwd(rawIo, pickSafeLocalCwd(context, null, laneWorktree))
+        : rawIo;
+    const dir = await probeGitDir(io, laneWorktree);
     if (dir !== null) {
-      await writeLane(io, plan.nextLane);
+      await writeLane(io, laneWorktree === lane.worktree ? plan.nextLane : { ...plan.nextLane, worktree: laneWorktree });
     }
   }
 
@@ -1469,11 +1623,12 @@ export async function closeSession(context, lane, opts) {
 
 /**
  * Shared destructive finisher run by both `removeLane` (sync path) and `runDeferredTeardown` (`_teardown`).
- * Runs in exact order:
+ * Validates worktree and identity first, then runs in Workrex order:
  * 1. `forgetTrust`
- * 2. Worktree removal (`checked` quarantined path or `unchecked` `worktreeRemove` / `pruneWorktrees`)
+ * 2. Worktree removal (`checked` unlock + rename aside + `pruneWorktrees`, or `unchecked` `worktreeRemove` / `pruneWorktrees`)
  * 3. Branch deletion (`branchDelete`)
  * 4. Pointer removal (`removePointer`)
+ * 5. Quarantined trash deletion (`checked` only)
  *
  * @param {Context} context
  * @param {Io} io
@@ -1495,54 +1650,91 @@ export async function closeSession(context, lane, opts) {
  *     adminDir?: string | null,
  *     commonDir?: string | null,
  *   } | null,
+ *   trashDeleteOpts?: {
+ *     retryTimeoutMs?: number,
+ *     initialDelayMs?: number,
+ *     maxDelayMs?: number,
+ *     maxDepth?: number,
+ *   },
  * }} plan
  * @returns {Promise<void>}
  */
 export async function finishDestructiveTeardown(context, io, plan) {
-  const agentEnv = plan.agentEnv ?? {};
-  const trustEnv = plan.host === "local" ? localTrustEnv(context, io, agentEnv) : { ...agentEnv };
-  await forgetTrust(io, { worktree: plan.worktree, env: trustEnv });
-
-  let effectiveRepo = plan.repo ?? null;
-
-  if (plan.checked) {
-    const res = await removeTreeQuarantined(io, {
-      worktree: plan.worktree,
-      repo: effectiveRepo,
-      expected: plan.expectedIdentity ?? null,
-    });
-    if (!effectiveRepo && res.repo) {
-      effectiveRepo = res.repo;
-    }
-  } else {
-    const identity = await captureWorktreeIdentity(io, plan.worktree, {
-      repo: effectiveRepo,
-      expectedCommonDir: plan.expectedIdentity?.commonDir ?? null,
-      allowBrokenAdmin: true,
-    });
-    if (!effectiveRepo && identity.repo) {
-      effectiveRepo = identity.repo;
-    }
-    if (!identity.exists) {
-      if (effectiveRepo) {
-        await pruneWorktrees(io, effectiveRepo);
-      }
-    } else {
-      if (!effectiveRepo) {
-        effectiveRepo = await mainWorktreeRoot(io, plan.worktree);
-      }
-      await worktreeRemove(io, effectiveRepo, { path: plan.worktree, force: false });
-    }
-  }
-
   const isRemote = plan.host !== "local";
+  const worktree = normalizeGitPath(
+    !isRemote && !isAbsolute(plan.worktree) ? resolve(context.cwd, plan.worktree) : plan.worktree,
+  );
+  const expected = plan.expectedIdentity ?? null;
+
+  const execIo = isRemote
+    ? io
+    : withSafeExecCwd(io, pickSafeLocalCwd(context, plan.repo ?? null, worktree));
+
+  const identity = await captureWorktreeIdentity(execIo, worktree, {
+    repo: plan.repo ?? null,
+    expectedCommonDir: expected?.commonDir ?? null,
+    allowBrokenAdmin: Boolean(plan.checked),
+  });
+
+  await verifyExpectedIdentity(execIo, worktree, identity, expected);
+
+  let effectiveRepo = identity.repo ?? plan.repo ?? null;
+  const effectiveCommonDir = identity.commonDir ?? expected?.commonDir ?? null;
+
   const shouldDeleteBranch = isRemote
     ? !plan.keepBranch || plan.broughtHome || plan.isHomecomingCleanupOnly
     : !plan.keepBranch;
 
+  if (!isRemote && !identity.exists && shouldDeleteBranch && plan.branch && !effectiveRepo && plan.pointerKey) {
+    const pointers = await listPointers(context);
+    const hasPointer = pointers.some(
+      (p) =>
+        p.project === plan.pointerKey.project &&
+        p.handle === plan.pointerKey.handle &&
+        p.host === plan.pointerKey.host,
+    );
+    if (hasPointer) {
+      throw new LaneError(
+        "error",
+        `Cannot determine the repository for missing worktree '${worktree}' to prune or delete branch '${plan.branch}'; run from inside its repository or pass --keep-branch`,
+      );
+    }
+  }
+
+  const finalIo =
+    !isRemote && effectiveRepo
+      ? withSafeExecCwd(io, pickSafeLocalCwd(context, effectiveRepo, worktree))
+      : execIo;
+
+  const agentEnv = filterTrustAgentEnv(plan.agentEnv);
+  const trustEnv = isRemote ? { ...agentEnv } : localTrustEnv(context, finalIo, agentEnv);
+  await forgetTrust(finalIo, { worktree, env: trustEnv });
+
+  /** @type {{ trashPath: string, device: number | null, inode: number | null } | null} */
+  let quarantinedTrash = null;
+
+  if (plan.checked) {
+    quarantinedTrash = await quarantineWorktree(finalIo, {
+      worktree,
+      identity,
+      effectiveRepo,
+      effectiveCommonDir,
+      expectedAdminDir: expected?.adminDir ?? null,
+    });
+  } else if (!identity.exists) {
+    if (effectiveRepo) {
+      await pruneWorktrees(finalIo, effectiveRepo);
+    }
+  } else {
+    if (!effectiveRepo) {
+      effectiveRepo = await mainWorktreeRoot(finalIo, worktree);
+    }
+    await worktreeRemove(finalIo, effectiveRepo, { path: worktree, force: false });
+  }
+
   if (shouldDeleteBranch && plan.branch && effectiveRepo) {
-    if (await localBranchExists(io, effectiveRepo, plan.branch)) {
-      await branchDelete(io, effectiveRepo, {
+    if (await localBranchExists(finalIo, effectiveRepo, plan.branch)) {
+      await branchDelete(finalIo, effectiveRepo, {
         branch: plan.branch,
         force: plan.checked || plan.squashMerged === true,
       });
@@ -1552,30 +1744,26 @@ export async function finishDestructiveTeardown(context, io, plan) {
   if (plan.pointerKey) {
     await removePointer(context, plan.pointerKey);
   }
+
+  if (quarantinedTrash) {
+    await deleteQuarantinedTrash(finalIo, quarantinedTrash, plan.trashDeleteOpts);
+  }
 }
 
 /**
- * @param {Context} context
+ * @param {Io} io
+ * @param {string} candidateRepo
  * @param {string} worktree
- * @param {Lane | null} lane
+ * @param {string | null} wtReal
  * @returns {Promise<string | null>}
  */
-async function inferLocalRepo(context, worktree, lane) {
-  const wtDir = await probeGitDir(context.local, worktree);
-  if (wtDir !== null) {
-    try {
-      return await mainWorktreeRoot(context.local, worktree);
-    } catch {}
-  }
-
-  const cwdDir = await probeGitDir(context.local, context.cwd);
-  if (cwdDir === null) return null;
-
+async function matchRepoOwningWorktree(io, candidateRepo, worktree, wtReal) {
+  const dir = await probeGitDir(io, candidateRepo);
+  if (dir === null) return null;
   try {
-    const cwdRepo = await mainWorktreeRoot(context.local, context.cwd);
-    const isWin = context.local.os === "windows";
-    const list = await worktreeList(context.local, cwdRepo);
-    const [wtReal] = await resolveRealPaths(context.local, [worktree]);
+    const repoRoot = await mainWorktreeRoot(io, candidateRepo);
+    const isWin = io.os === "windows";
+    const list = await worktreeList(io, repoRoot);
     if (
       list.some(
         (entry) =>
@@ -1583,17 +1771,54 @@ async function inferLocalRepo(context, worktree, lane) {
           (wtReal && sameNormalizedPath(entry.path, wtReal, isWin)),
       )
     ) {
-      return cwdRepo;
-    }
-    if (lane?.project) {
-      const cwdProject = await projectOf(context.local, cwdRepo);
-      if (cwdProject === lane.project) {
-        return cwdRepo;
-      }
-    } else {
-      return cwdRepo;
+      return repoRoot;
     }
   } catch {}
+  return null;
+}
+
+/**
+ * @param {Context} context
+ * @param {Io} io
+ * @param {string} worktree
+ * @param {Lane | null} lane
+ * @returns {Promise<string | null>}
+ */
+async function inferMissingLocalRepo(context, io, worktree, lane) {
+  const [wtReal] = await resolveRealPaths(io, [worktree]);
+
+  if (existsSync(context.cwd)) {
+    const matchedCwd = await matchRepoOwningWorktree(io, context.cwd, worktree, wtReal);
+    if (matchedCwd) return matchedCwd;
+  }
+
+  const parentDir = pathDirName(worktree);
+  const parentName = pathBaseName(parentDir);
+  if (parentName.endsWith("__worktrees") && parentName.length > "__worktrees".length) {
+    const repoName = parentName.slice(0, -"__worktrees".length);
+    const grandParent = pathDirName(parentDir);
+    const siblingRepo =
+      grandParent === "/" || /^[A-Za-z]:\/$/.test(grandParent)
+        ? `${grandParent}${repoName}`
+        : `${grandParent}/${repoName}`;
+    const matchedSibling = await matchRepoOwningWorktree(io, siblingRepo, worktree, wtReal);
+    if (matchedSibling) return matchedSibling;
+
+    const sibDir = await probeGitDir(io, siblingRepo);
+    if (sibDir !== null) {
+      try {
+        const siblingRoot = await mainWorktreeRoot(io, siblingRepo);
+        if (!lane?.project) {
+          return siblingRoot;
+        }
+        const siblingProject = await projectOf(io, siblingRoot);
+        if (siblingProject === lane.project) {
+          return siblingRoot;
+        }
+      } catch {}
+    }
+  }
+
   return null;
 }
 
@@ -1651,17 +1876,9 @@ function spawnDetached(argv, opts) {
  */
 function pickDeferredSpawnCwd(context, isRemote, repo, worktree) {
   if (isRemote) {
-    return existsSync(context.cwd) ? context.cwd : dirname(context.cwd);
+    return existsSync(context.cwd) ? context.cwd : tmpdir();
   }
-  const isWin = context.local.os === "windows";
-  if (repo && !sameNormalizedPath(repo, worktree, isWin) && existsSync(repo)) {
-    return repo;
-  }
-  const parent = dirname(worktree);
-  if (parent && !sameNormalizedPath(parent, worktree, isWin) && existsSync(parent)) {
-    return parent;
-  }
-  return context.cwd;
+  return pickSafeLocalCwd(context, repo, worktree);
 }
 
 /**
@@ -1695,7 +1912,11 @@ export async function removeLane(context, target, opts) {
   const lane = target.lane ?? null;
   const host = target.host ?? lane?.host ?? "local";
   const isRemote = host !== "local";
-  const worktree = normalizeGitPath(target.worktree);
+  const resolvedWorktree =
+    !isRemote && !isAbsolute(target.worktree)
+      ? resolve(context.cwd, target.worktree)
+      : target.worktree;
+  const worktree = normalizeGitPath(resolvedWorktree);
   const handle = lane?.handle || pathBaseName(worktree) || worktree;
   let branch = target.branch ?? lane?.branch ?? null;
   const config = await context.config();
@@ -1770,7 +1991,7 @@ export async function removeLane(context, target, opts) {
 
     io = await context.ioFor(host, /** @type {Lane["mux"]} */ (mux));
   } else {
-    io = context.local;
+    io = withSafeExecCwd(context.local, pickSafeLocalCwd(context, null, worktree));
     if (mux) {
       driver = await context.driverFor(mux);
     }
@@ -1783,8 +2004,6 @@ export async function removeLane(context, target, opts) {
     if (hostEntry && lane?.project) {
       repo = clonePath(hostEntry, lane.project);
     }
-  } else {
-    repo = await inferLocalRepo(context, worktree, lane);
   }
 
   const identity = await captureWorktreeIdentity(io, worktree, {
@@ -1793,6 +2012,12 @@ export async function removeLane(context, target, opts) {
   });
   if (!repo && identity.repo) {
     repo = identity.repo;
+  }
+  if (!repo && !isRemote && !identity.exists) {
+    repo = await inferMissingLocalRepo(context, io, worktree, lane);
+  }
+  if (!isRemote && repo) {
+    io = withSafeExecCwd(context.local, pickSafeLocalCwd(context, repo, worktree));
   }
 
   let broughtHome = false;
@@ -1805,6 +2030,13 @@ export async function removeLane(context, target, opts) {
       );
     }
     branch = effectiveBranch;
+    const localGitDir = await probeGitDir(context.local, context.cwd);
+    if (localGitDir === null) {
+      throw new LaneError(
+        "error",
+        `Cannot keep branch for remote workspace '${handle}': run from inside the project's local repository`,
+      );
+    }
     const localRepo = await mainWorktreeRoot(context.local, context.cwd);
     const brought = await bringHome(io, context.local, {
       hostWorktree: worktree,
@@ -1874,9 +2106,14 @@ export async function removeLane(context, target, opts) {
       remainingLane.extraWindows.some((ref, idx) => ref !== origExtras[idx]);
 
     if (laneChanged) {
-      const dir = await probeGitDir(io, lane.worktree);
+      const laneWorktree =
+        !isRemote && !isAbsolute(lane.worktree) ? worktree : lane.worktree;
+      const dir = await probeGitDir(io, laneWorktree);
       if (dir !== null) {
-        await writeLane(io, remainingLane);
+        await writeLane(
+          io,
+          laneWorktree === lane.worktree ? remainingLane : { ...remainingLane, worktree: laneWorktree },
+        );
       }
     }
 
@@ -1904,8 +2141,9 @@ export async function removeLane(context, target, opts) {
       ? Boolean(opts.keepBranch) && !broughtHome && !isHomecomingCleanupOnly
       : Boolean(opts.keepBranch);
 
+    const deferredWorktree = freshIdentity.worktree || worktree;
     const deferredArgv = buildDeferredTeardownArgv(context.self, {
-      worktree,
+      worktree: deferredWorktree,
       repo: freshIdentity.repo ?? repo,
       handle,
       project: lane.project,
@@ -1928,7 +2166,7 @@ export async function removeLane(context, target, opts) {
     });
 
     await spawnDetached(deferredArgv, {
-      cwd: pickDeferredSpawnCwd(context, isRemote, freshIdentity.repo ?? repo, worktree),
+      cwd: pickDeferredSpawnCwd(context, isRemote, freshIdentity.repo ?? repo, deferredWorktree),
       env: context.env,
     });
     return;
@@ -2038,9 +2276,12 @@ export async function runDeferredTeardown(context, spec) {
     }
   }
 
+  const deferredWorktree = normalizeGitPath(
+    !isRemote && !isAbsolute(spec.worktree) ? resolve(context.cwd, spec.worktree) : spec.worktree,
+  );
   const io = isRemote
     ? await context.ioFor(host, /** @type {Lane["mux"]} */ (mux))
-    : context.local;
+    : withSafeExecCwd(context.local, pickSafeLocalCwd(context, spec.repo ?? null, deferredWorktree));
 
   let repo = spec.repo ?? null;
   if (!repo && spec.commonDir) {
@@ -2049,15 +2290,22 @@ export async function runDeferredTeardown(context, spec) {
     } catch {}
   }
   if (!repo && !isRemote) {
-    repo = await inferLocalRepo(context, spec.worktree, null);
+    const wtDir = await probeGitDir(io, deferredWorktree);
+    if (wtDir !== null) {
+      try {
+        repo = await mainWorktreeRoot(io, deferredWorktree);
+      } catch {}
+    } else {
+      repo = await inferMissingLocalRepo(context, io, deferredWorktree, null);
+    }
   }
 
-  const handle = spec.handle || pathBaseName(spec.worktree) || spec.worktree;
+  const handle = spec.handle || pathBaseName(deferredWorktree) || deferredWorktree;
   const pointerKey =
     spec.project && handle ? { project: spec.project, handle, host } : null;
 
   await finishDestructiveTeardown(context, io, {
-    worktree: spec.worktree,
+    worktree: deferredWorktree,
     repo,
     host,
     branch: spec.branch ?? null,
@@ -2067,7 +2315,7 @@ export async function runDeferredTeardown(context, spec) {
     broughtHome: false,
     isHomecomingCleanupOnly: false,
     pointerKey,
-    agentEnv: spec.agentEnv ?? {},
+    agentEnv: filterTrustAgentEnv(spec.agentEnv),
     expectedIdentity: {
       device: spec.device ?? null,
       inode: spec.inode ?? null,

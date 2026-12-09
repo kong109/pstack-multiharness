@@ -35,6 +35,8 @@ import {
   buildDeferredTeardownArgv,
   captureWorktreeIdentity,
   closeSession,
+  filterTrustAgentEnv,
+  finishDestructiveTeardown,
   metadataMatches,
   planSessionClose,
   remainingEntries,
@@ -728,7 +730,7 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
     expect(await listPointers(ctx)).toEqual([]);
   });
 
-  test("executes teardown in exact order: close -> hook -> forgetTrust -> rename aside -> prune -> delete trash -> branch -D -> removePointer", async () => {
+  test("executes teardown in exact order: close -> hook -> forgetTrust -> rename aside -> prune -> branch -D -> removePointer -> delete trash", async () => {
     const base = await makeTempDir();
     const home = join(base, "home");
     await mkdir(home, { recursive: true });
@@ -771,6 +773,9 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
     });
 
     const baseCtx = makeTestContext({ cwd: repoDir, home, driver, config });
+    let pointerCountAtTrashDelete = -1;
+    /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Context} */
+    let ctx;
     const spyLocal = {
       ...baseCtx.ctx.local,
       async exec(argv, opts) {
@@ -779,6 +784,7 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
         } else if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes(".lane_trash_")) {
           steps.push("quarantine.rename");
         } else if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("TRANSIENT_CODES")) {
+          pointerCountAtTrashDelete = (await listPointers(ctx)).length;
           steps.push("quarantine.delete");
         } else if (argv[0] === "git" && argv.includes("worktree") && argv.includes("prune")) {
           steps.push("git.worktree.prune");
@@ -794,7 +800,7 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
         return baseCtx.ctx.local.put(localPath, hostPath);
       },
     };
-    const { ctx } = makeTestContext({ cwd: repoDir, home, driver, config, local: spyLocal });
+    ({ ctx } = makeTestContext({ cwd: repoDir, home, driver, config, local: spyLocal }));
     await writePointer(ctx, lane);
 
     await removeLane(
@@ -804,14 +810,15 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
     );
 
     expect(await listPointers(ctx)).toEqual([]);
+    expect(pointerCountAtTrashDelete).toBe(0);
     expect(steps).toEqual([
       "driver.close",
       "pre_remove.hook",
       "forgetTrust",
       "quarantine.rename",
       "git.worktree.prune",
-      "quarantine.delete",
       "git.branch.-D",
+      "quarantine.delete",
     ]);
   });
 
@@ -1957,5 +1964,538 @@ describe("removeTreeQuarantined permanent failure diagnostics", () => {
     expect(await readFile(join(outside, "sentinel.txt"), "utf8")).toBe("keep-me");
     expect(await localBranchExists(io, repoDir, "feat-symlink-safe")).toBe(false);
     expect(await listPointers(ctx)).toEqual([]);
+  });
+
+  test("removes branch and pointer before quarantined trash deletion fails", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    await mkdir(home, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const wt = await createWorktreeFixture(io, repoDir, "feat-trash-order");
+    await mkdir(join(wt, "d1", "d2", "d3"), { recursive: true });
+    await writeFile(join(wt, "d1", "d2", "d3", "x.txt"), "data", "utf8");
+
+    const driver = createTestDriver();
+    const lane = makeLaneRecord({
+      handle: "feat-trash-order",
+      worktree: wt,
+      branch: "feat-trash-order",
+      session: null,
+      headless: true,
+    });
+    const { ctx } = makeTestContext({ cwd: repoDir, home, driver });
+    await writePointer(ctx, lane);
+
+    const err = await expectLaneError(() =>
+      finishDestructiveTeardown(ctx, ctx.local, {
+        worktree: wt,
+        repo: repoDir,
+        host: "local",
+        branch: "feat-trash-order",
+        keepBranch: false,
+        checked: true,
+        squashMerged: false,
+        broughtHome: false,
+        isHomecomingCleanupOnly: false,
+        pointerKey: { project: lane.project, handle: lane.handle, host: lane.host },
+        agentEnv: {},
+        trashDeleteOpts: { maxDepth: 1, retryTimeoutMs: 500 },
+      }),
+    );
+
+    expect(err.message).toContain("Remaining entries:");
+    expect(existsSync(wt)).toBe(false);
+    expect(await localBranchExists(io, repoDir, "feat-trash-order")).toBe(false);
+    expect(await listPointers(ctx)).toEqual([]);
+  });
+});
+
+describe("round 2 regression coverage", () => {
+  test("sync removeLane from inside the worktree (root and nested subdir) succeeds under checked: true and checked: false without orphaning trash", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    await mkdir(home, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const driver = createTestDriver();
+
+    const wtChecked = await createWorktreeFixture(io, repoDir, "feat-inside-checked");
+    const nestedDir = join(wtChecked, "nested", "dir");
+    await mkdir(nestedDir, { recursive: true });
+    const laneChecked = makeLaneRecord({
+      handle: "feat-inside-checked",
+      worktree: wtChecked,
+      branch: "feat-inside-checked",
+      session: null,
+      headless: true,
+    });
+    const { ctx: ctxChecked } = makeTestContext({ cwd: nestedDir, home, driver });
+    await writePointer(ctxChecked, laneChecked);
+
+    await removeLane(
+      ctxChecked,
+      { lane: laneChecked, worktree: wtChecked, branch: "feat-inside-checked", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    expect(existsSync(wtChecked)).toBe(false);
+    expect(await localBranchExists(io, repoDir, "feat-inside-checked")).toBe(false);
+    expect(await listPointers(ctxChecked)).toEqual([]);
+    const trashEntries = (await readdir(dirname(wtChecked))).filter((n) => n.startsWith(".lane_trash_"));
+    expect(trashEntries).toEqual([]);
+
+    const wtUnchecked = await createWorktreeFixture(io, repoDir, "feat-inside-unchecked");
+    const laneUnchecked = makeLaneRecord({
+      handle: "feat-inside-unchecked",
+      worktree: wtUnchecked,
+      branch: "feat-inside-unchecked",
+      session: null,
+      headless: true,
+    });
+    const { ctx: ctxUnchecked } = makeTestContext({ cwd: wtUnchecked, home, driver });
+    await writePointer(ctxUnchecked, laneUnchecked);
+
+    await removeLane(
+      ctxUnchecked,
+      { lane: laneUnchecked, worktree: wtUnchecked, branch: "feat-inside-unchecked", host: "local" },
+      { hooks: false, keepBranch: false, checked: false },
+    );
+
+    expect(existsSync(wtUnchecked)).toBe(false);
+    expect(await localBranchExists(io, repoDir, "feat-inside-unchecked")).toBe(false);
+    expect(await listPointers(ctxUnchecked)).toEqual([]);
+  });
+
+  test("inferMissingLocalRepo never deletes branches in unrelated repos or sibling clones and handles broken-admin worktrees cross-repo", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const outsideDir = join(base, "outside-no-git");
+    await mkdir(home, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    const driver = createTestDriver();
+
+    const { repoDir: repoA, io } = await createRepoWithCommit(base, "repo-a");
+    const { repoDir: repoB } = await createRepoWithCommit(base, "repo-b");
+    await runGit(io, repoA, ["branch", "shared-branch"]);
+
+    const customMissingB = join(base, "custom-wts", "shared-branch");
+    await mkdir(dirname(customMissingB), { recursive: true });
+    await worktreeAdd(io, repoB, { path: customMissingB, branch: "shared-branch", base: "main", createBranch: true });
+    await rm(customMissingB, { recursive: true, force: true });
+
+    const { ctx: ctxFromA } = makeTestContext({ cwd: repoA, home, driver });
+    await removeLane(
+      ctxFromA,
+      { lane: null, worktree: customMissingB, branch: "shared-branch", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    expect(await localBranchExists(io, repoA, "shared-branch")).toBe(true);
+
+    const brokenWtB = await createWorktreeFixture(io, repoB, "broken-b", "broken-b");
+    await runGit(io, repoA, ["branch", "broken-b"]);
+    const brokenAdminB = await gitDir(io, brokenWtB);
+    await rm(brokenAdminB, { recursive: true, force: true });
+
+    await removeLane(
+      ctxFromA,
+      { lane: null, worktree: brokenWtB, branch: "broken-b", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    expect(existsSync(brokenWtB)).toBe(false);
+    expect(await localBranchExists(io, repoB, "broken-b")).toBe(false);
+    expect(await localBranchExists(io, repoA, "broken-b")).toBe(true);
+
+    const originDir = join(base, "shared-origin.git");
+    await mkdir(originDir, { recursive: true });
+    await runGit(io, originDir, ["init", "--bare", "-b", "main"]);
+    const cloneX = join(base, "x", "proj");
+    const cloneY = join(base, "y", "proj");
+    await mkdir(join(base, "x"), { recursive: true });
+    await mkdir(join(base, "y"), { recursive: true });
+    await runGit(io, base, ["clone", originDir, cloneX]);
+    await writeFile(join(cloneX, "README.md"), "shared\n", "utf8");
+    await runGit(io, cloneX, ["add", "README.md"]);
+    await runGit(io, cloneX, ["commit", "-m", "init"]);
+    await runGit(io, cloneX, ["push", "-u", "origin", "main"]);
+    await runGit(io, base, ["clone", originDir, cloneY]);
+    await runGit(io, cloneY, ["branch", "clone-feat"]);
+
+    const customWtX = join(base, "custom-x", "clone-feat");
+    await mkdir(dirname(customWtX), { recursive: true });
+    await worktreeAdd(io, cloneX, { path: customWtX, branch: "clone-feat", base: "main", createBranch: true });
+    const laneX = makeLaneRecord({
+      handle: "clone-feat",
+      project: "proj",
+      worktree: customWtX,
+      branch: "clone-feat",
+      session: null,
+      headless: true,
+    });
+    await rm(customWtX, { recursive: true, force: true });
+
+    const { ctx: ctxFromY } = makeTestContext({ cwd: cloneY, home, driver });
+    await writePointer(ctxFromY, laneX);
+
+    await expectLaneError(() =>
+      removeLane(
+        ctxFromY,
+        { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+        { hooks: false, keepBranch: false, checked: true },
+      ),
+    );
+    expect(await localBranchExists(io, cloneY, "clone-feat")).toBe(true);
+    expect(await localBranchExists(io, cloneX, "clone-feat")).toBe(true);
+    expect((await listPointers(ctxFromY)).length).toBe(1);
+
+    const { ctx: ctxOutside } = makeTestContext({ cwd: outsideDir, home, driver });
+    await writePointer(ctxOutside, laneX);
+    await expectLaneError(() =>
+      removeLane(
+        ctxOutside,
+        { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+        { hooks: false, keepBranch: false, checked: true },
+      ),
+    );
+    expect(await localBranchExists(io, cloneX, "clone-feat")).toBe(true);
+    expect((await listPointers(ctxOutside)).length).toBe(1);
+
+    const { ctx: ctxFromX } = makeTestContext({ cwd: cloneX, home, driver });
+    await removeLane(
+      ctxFromX,
+      { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    expect(await localBranchExists(io, cloneX, "clone-feat")).toBe(false);
+    expect(await localBranchExists(io, cloneY, "clone-feat")).toBe(true);
+    expect(await listPointers(ctxFromX)).toEqual([]);
+
+    await removeLane(
+      ctxOutside,
+      { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+  });
+
+  test("deferred teardown filters agent secrets out of --agent-env argv while preserving trust-store directory variables", async () => {
+    const filtered = filterTrustAgentEnv({
+      ANTHROPIC_API_KEY: "dummy-aaaa",
+      OPENAI_API_KEY: "dummy-bbbb",
+      GH_TOKEN: "dummy-cccc",
+      CLAUDE_CONFIG_DIR: "/tmp/claude-cfg",
+      CODEX_HOME: "/tmp/codex-home",
+      GROK_HOME: "/tmp/grok-home",
+      XDG_CONFIG_HOME: "/tmp/xdg-cfg",
+    });
+    expect(filtered).toEqual({
+      CLAUDE_CONFIG_DIR: "/tmp/claude-cfg",
+      CODEX_HOME: "/tmp/codex-home",
+      GROK_HOME: "/tmp/grok-home",
+      XDG_CONFIG_HOME: "/tmp/xdg-cfg",
+    });
+
+    const argv = buildDeferredTeardownArgv(["node", "/path/to/lane.mjs"], {
+      worktree: "/tmp/wt",
+      agentEnv: {
+        ANTHROPIC_API_KEY: "dummy-aaaa",
+        XDG_CONFIG_HOME: "/tmp/xdg-only",
+      },
+    });
+    const joined = argv.join(" ");
+    expect(joined).not.toContain("ANTHROPIC_API_KEY");
+    expect(joined).not.toContain("dummy-aaaa");
+    expect(joined).toContain("XDG_CONFIG_HOME");
+
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const customXdg = join(base, "custom-xdg");
+    await mkdir(home, { recursive: true });
+    await mkdir(customXdg, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const wt = await createWorktreeFixture(io, repoDir, "feat-secret-env");
+    await preapprove(io, {
+      kind: "muse",
+      repo: repoDir,
+      worktree: wt,
+      env: cleanEnv({ HOME: home, XDG_CONFIG_HOME: customXdg }),
+    });
+    const museTrustPath = join(customXdg, "muse", "trust.json");
+    expect(await readFile(museTrustPath, "utf8")).toContain(wt);
+
+    const recorderScript = join(base, "record-secret-check.mjs");
+    const recordFile = join(base, "secret-argv.json");
+    await writeFile(
+      recorderScript,
+      'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.RECORD_OUT, JSON.stringify(process.argv.slice(2)), "utf8");\n',
+      "utf8",
+    );
+
+    const driver = createTestDriver();
+    const sessRef = await driver.open(null, {
+      name: "wx-secret",
+      cwd: wt,
+      windows: [{ panes: [{ name: "agent", agent: true }] }],
+      mode: "window",
+      focus: true,
+    });
+    driver.setCurrent(sessRef);
+    const lane = makeLaneRecord({
+      handle: "feat-secret-env",
+      worktree: wt,
+      branch: "feat-secret-env",
+      agent: "secret-muse",
+      session: sessRef,
+    });
+    await writeLane(io, lane);
+
+    const cfg = makeBaseConfig({
+      agents: {
+        "secret-muse": {
+          command: "muse",
+          type: "muse",
+          args: [],
+          env: {
+            XDG_CONFIG_HOME: customXdg,
+            ANTHROPIC_API_KEY: "dummy-aaaa",
+          },
+        },
+      },
+    });
+    const { ctx } = makeTestContext({
+      cwd: repoDir,
+      home,
+      driver,
+      config: cfg,
+      self: [process.execPath, recorderScript],
+      env: { RECORD_OUT: recordFile },
+    });
+
+    await removeLane(
+      ctx,
+      { lane, worktree: wt, branch: "feat-secret-env", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    const capturedArgv = JSON.parse(await waitForFile(recordFile));
+    expect(capturedArgv.join(" ")).not.toContain("ANTHROPIC_API_KEY");
+    expect(capturedArgv.join(" ")).not.toContain("dummy-aaaa");
+    expect(capturedArgv.join(" ")).toContain(customXdg);
+
+    const fastArgv = capturedArgv.map((a) => (a.startsWith("--delay-ms=") ? "--delay-ms=0" : a));
+    expect(await main(fastArgv, ctx)).toBe(0);
+    expect(await readFile(museTrustPath, "utf8")).not.toContain(wt);
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  test("deferred teardown resolves relative target.worktree paths cleanly", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    await mkdir(home, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const wt = await createWorktreeFixture(io, repoDir, "feat-rel-path");
+    const subDir = join(repoDir, "sub");
+    await mkdir(subDir, { recursive: true });
+
+    const recorderScript = join(base, "record-rel.mjs");
+    const recordFile = join(base, "rel-argv.json");
+    await writeFile(
+      recorderScript,
+      'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.RECORD_OUT, JSON.stringify(process.argv.slice(2)), "utf8");\n',
+      "utf8",
+    );
+
+    const driver = createTestDriver();
+    const sessRef = await driver.open(null, {
+      name: "wx-rel",
+      cwd: wt,
+      windows: [{ panes: [{ name: "agent", agent: true }] }],
+      mode: "window",
+      focus: true,
+    });
+    driver.setCurrent(sessRef);
+    const lane = makeLaneRecord({
+      handle: "feat-rel-path",
+      worktree: wt,
+      branch: "feat-rel-path",
+      session: sessRef,
+    });
+    await writeLane(io, lane);
+
+    const { ctx } = makeTestContext({
+      cwd: subDir,
+      home,
+      driver,
+      self: [process.execPath, recorderScript],
+      env: { RECORD_OUT: recordFile },
+    });
+    await writePointer(ctx, lane);
+
+    const relWorktree = "../../repo__worktrees/feat-rel-path";
+    await removeLane(
+      ctx,
+      { lane, worktree: relWorktree, branch: "feat-rel-path", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    const capturedArgv = JSON.parse(await waitForFile(recordFile));
+    const wtFlag = capturedArgv.find((a) => a.startsWith("--worktree="));
+    expect(wtFlag).toBe(`--worktree=${wt}`);
+
+    const fastArgv = capturedArgv.map((a) => (a.startsWith("--delay-ms=") ? "--delay-ms=0" : a));
+    expect(await main(fastArgv, ctx)).toBe(0);
+    expect(existsSync(wt)).toBe(false);
+    expect(await localBranchExists(io, repoDir, "feat-rel-path")).toBe(false);
+    expect(await listPointers(ctx)).toEqual([]);
+  });
+
+  test("unchecked teardown verifies expectedIdentity and leaves replacement worktree and trust stores intact on mismatch", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    await mkdir(home, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const wt = await createWorktreeFixture(io, repoDir, "feat-swap");
+    const originalIdentity = await captureWorktreeIdentity(io, wt, { repo: repoDir });
+
+    await runGit(io, repoDir, ["worktree", "remove", "--force", wt]);
+    await worktreeAdd(io, repoDir, { path: wt, branch: "feat-swap-new", base: "main", createBranch: true });
+
+    await preapprove(io, { kind: "agy", repo: repoDir, worktree: wt, env: cleanEnv({ HOME: home }) });
+    const agyTrustPath = join(home, ".gemini", "antigravity-cli", "settings.json");
+    expect(await readFile(agyTrustPath, "utf8")).toContain(wt);
+
+    const driver = createTestDriver();
+    const { ctx, streams } = makeTestContext({ cwd: repoDir, home, driver });
+
+    const code = await main(
+      [
+        "_teardown",
+        `--worktree=${wt}`,
+        `--repo=${repoDir}`,
+        `--branch=feat-swap`,
+        `--device=${originalIdentity.device}`,
+        `--inode=${originalIdentity.inode}`,
+        `--admin-dir=${originalIdentity.adminDir}`,
+        `--common-dir=${originalIdentity.commonDir}`,
+      ],
+      ctx,
+    );
+    expect(code).toBe(1);
+    expect(streams.err()).toContain("identity changed");
+    expect(existsSync(wt)).toBe(true);
+    expect(await readFile(agyTrustPath, "utf8")).toContain(wt);
+  });
+
+  test("refused teardown (main worktree or identity mismatch) leaves trust stores untouched", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    await mkdir(home, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const wt = await createWorktreeFixture(io, repoDir, "feat-trust-keep");
+
+    await preapprove(io, { kind: "agy", repo: repoDir, worktree: wt, env: cleanEnv({ HOME: home }) });
+    await preapprove(io, { kind: "agy", repo: repoDir, worktree: repoDir, env: cleanEnv({ HOME: home }) });
+    const agyTrustPath = join(home, ".gemini", "antigravity-cli", "settings.json");
+
+    const driver = createTestDriver();
+    const { ctx } = makeTestContext({ cwd: repoDir, home, driver });
+
+    await expectLaneError(() =>
+      finishDestructiveTeardown(ctx, ctx.local, {
+        worktree: repoDir,
+        repo: repoDir,
+        host: "local",
+        branch: "main",
+        keepBranch: true,
+        checked: true,
+        squashMerged: false,
+        broughtHome: false,
+        isHomecomingCleanupOnly: false,
+        pointerKey: null,
+        agentEnv: {},
+      }),
+    );
+    expect(await readFile(agyTrustPath, "utf8")).toContain(repoDir);
+
+    const id = await captureWorktreeIdentity(io, wt, { repo: repoDir });
+    await expectLaneError(() =>
+      finishDestructiveTeardown(ctx, ctx.local, {
+        worktree: wt,
+        repo: repoDir,
+        host: "local",
+        branch: "feat-trust-keep",
+        keepBranch: false,
+        checked: true,
+        squashMerged: false,
+        broughtHome: false,
+        isHomecomingCleanupOnly: false,
+        pointerKey: null,
+        agentEnv: {},
+        expectedIdentity: {
+          device: (id.device ?? 0) + 1,
+          inode: (id.inode ?? 0) + 1,
+          adminDir: id.adminDir,
+          commonDir: id.commonDir,
+        },
+      }),
+    );
+    expect(await readFile(agyTrustPath, "utf8")).toContain(wt);
+    expect(existsSync(wt)).toBe(true);
+  });
+
+  test("remote keepBranch outside any local git repository throws a clear LaneError", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const outsideDir = join(base, "not-a-repo");
+    const remoteProjects = join(base, "remote-projects");
+    const originDir = join(base, "origin.git");
+    const seedRepo = join(base, "seed-repo");
+    await mkdir(home, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await mkdir(remoteProjects, { recursive: true });
+    await mkdir(originDir, { recursive: true });
+    await mkdir(seedRepo, { recursive: true });
+
+    const bootstrapIo = defaultContext({ cwd: base, env: cleanEnv() }).local;
+    await runGit(bootstrapIo, originDir, ["init", "--bare", "-b", "main"]);
+    await runGit(bootstrapIo, seedRepo, ["init", "-b", "main"]);
+    await runGit(bootstrapIo, seedRepo, ["remote", "add", "origin", originDir]);
+    await writeFile(join(seedRepo, "README.md"), "root\n", "utf8");
+    await runGit(bootstrapIo, seedRepo, ["add", "README.md"]);
+    await runGit(bootstrapIo, seedRepo, ["commit", "-m", "init"]);
+    await runGit(bootstrapIo, seedRepo, ["push", "-u", "origin", "main"]);
+
+    const hostConfig = { os: "linux", projects: remoteProjects, rex: "remote-box" };
+    const hostRepo = clonePath(hostConfig, "owner/demo");
+    await runGit(bootstrapIo, base, ["clone", originDir, hostRepo]);
+
+    const driver = createTestDriver();
+    const hostIo = makeHostIoFromDriver(driver, "remote-box", "linux");
+    const wt = await createWorktreeFixture(hostIo, hostRepo, "rem-no-local", "rem-no-local");
+    const lane = makeLaneRecord({
+      handle: "rem-no-local",
+      project: "owner/demo",
+      host: "box",
+      worktree: wt,
+      branch: "rem-no-local",
+      session: null,
+      headless: true,
+    });
+    const config = makeBaseConfig({ hosts: { box: hostConfig } });
+    const { ctx } = makeTestContext({
+      cwd: outsideDir,
+      home,
+      driver,
+      config,
+      hostName: async (h) => (h === "local" ? null : "remote-box"),
+      ioFor: async (h) => (h === "local" ? ctx.local : hostIo),
+    });
+
+    const err = await expectLaneError(() =>
+      removeLane(
+        ctx,
+        { lane, worktree: wt, branch: "rem-no-local", host: "box" },
+        { hooks: false, keepBranch: true, checked: true },
+      ),
+    );
+    expect(err.message).toContain("run from inside the project's local repository");
+    expect(existsSync(wt)).toBe(true);
   });
 });

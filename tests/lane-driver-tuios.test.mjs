@@ -237,7 +237,7 @@ describe("tuios driver pure helpers & contract shape", () => {
 
   test("buildExecLine builds POSIX and Windows commands and rejects invalid inputs", () => {
     const posix = buildExecLine("linux", ["echo", "hello world", "it's"], { FOO: "bar baz" });
-    expect(posix).toBe("env FOO='bar baz' 'echo' 'hello world' 'it'\\''s'");
+    expect(posix).toBe("FOO='bar baz' 'echo' 'hello world' 'it'\\''s'");
 
     const posixNoEnv = buildExecLine("macos", ["git", "status"]);
     expect(posixNoEnv).toBe("'git' 'status'");
@@ -398,7 +398,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       expect(execCall?.host).toBe(host);
       expect(execCall?.params.cwd).toBe("/work");
       expect(execCall?.params.timeout_ms).toBe(5000);
-      expect(execCall?.params.line).toBe("env A='1' 'git' 'status'");
+      expect(execCall?.params.line).toBe("A='1' 'git' 'status'");
 
       execMode = "timed_out";
       let caught = null;
@@ -502,35 +502,35 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         expect.objectContaining({
           host,
           verb: "send-text",
-          params: { session: "main", window: "win-1", text: "hello", paste: false, submit: false },
+          params: { session: "main", window: "win-1", text: "hello", paste: false, submit: false, allow_blocked: true },
         }),
       );
       expect(calls).toContainEqual(
         expect.objectContaining({
           host,
           verb: "send-keys",
-          params: { session: "main", window: "win-1", keys: "Enter" },
+          params: { session: "main", window: "win-1", keys: "Enter", allow_blocked: true },
         }),
       );
       expect(calls).toContainEqual(
         expect.objectContaining({
           host,
           verb: "send-text",
-          params: { session: "main", window: "win-1", text: "multi\nline", paste: true, submit: true },
+          params: { session: "main", window: "win-1", text: "multi\nline", paste: true, submit: true, allow_blocked: true },
         }),
       );
       expect(calls).toContainEqual(
         expect.objectContaining({
           host,
           verb: "send-text",
-          params: { session: "main", window: "win-1", text: "raw-paste", paste: true, submit: false },
+          params: { session: "main", window: "win-1", text: "raw-paste", paste: true, submit: false, allow_blocked: true },
         }),
       );
       expect(calls).toContainEqual(
         expect.objectContaining({
           host,
           verb: "send-keys",
-          params: { session: "main", window: "win-1", keys: "ctrl+c Backspace BTab Space Comma" },
+          params: { session: "main", window: "win-1", keys: "ctrl+c Backspace BTab Space Comma", allow_blocked: true },
         }),
       );
       expect(calls).toContainEqual(
@@ -1540,6 +1540,404 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       windows: [{ panes: [{ agent: true }] }],
     });
     expect(decodeRef(fallbackRef).session).toBe("other-sess");
+  });
+
+  test("round 2 regressions: exec/remote argv with '=', empty-server window container, alias clearing, zoom+focus, isCurrent after rename, watch rename/fast-transition/non-OSC133, and tcsh quoting", async () => {
+    const eqLine = buildExecLine("linux", ["/tmp/no-such-dir=1/tool.sh", "echo", "HIJACKED_EXEC"], { FOO: "bar" });
+    expect(eqLine).toBe("FOO='bar' '/tmp/no-such-dir=1/tool.sh' 'echo' 'HIJACKED_EXEC'");
+    if (process.platform !== "win32") {
+      const shRes = spawnSync("/bin/sh", ["-c", eqLine], { encoding: "utf8" });
+      expect(shRes.status).not.toBe(0);
+      expect(shRes.stdout).not.toContain("HIJACKED_EXEC");
+    }
+
+    const remoteEq = createFakeTransport({
+      call(host, verb, params) {
+        if (verb === "new-session") return { session: params.name };
+        if (verb === "new-window") return { window_id: "w-eq-1", workspace: 1 };
+        if (verb === "split-window") return { window_id: "w-eq-2", workspace: 1 };
+        return {};
+      },
+    });
+    const remoteDriver = createDriver({
+      transport: remoteEq.transport,
+      hostOsByHost: { "remote-linux": "linux" },
+    });
+    const eqRef = await remoteDriver.open("remote-linux", {
+      name: "eq-sess",
+      cwd: "/work",
+      mode: "session",
+      focus: false,
+      env: { FOO: "bar" },
+      windows: [{ panes: [{ argv: ["/tmp/dir=1/tool.sh", "echo", "HIJACKED"], agent: true }] }],
+    });
+    const eqNewWin = remoteEq.calls.find((c) => c.verb === "new-window");
+    expect(eqNewWin?.params.command).toEqual([
+      "env",
+      "FOO=bar",
+      "sh",
+      "-c",
+      'exec "$@"',
+      "_",
+      "/tmp/dir=1/tool.sh",
+      "echo",
+      "HIJACKED",
+    ]);
+    await remoteDriver.split(eqRef, {
+      cwd: "/work",
+      argv: ["/tmp/dir=2/tool.sh", "echo", "HIJACKED"],
+      env: { FOO: "baz" },
+      split: "horizontal",
+    });
+    const eqSplit = remoteEq.calls.find((c) => c.verb === "split-window");
+    expect(eqSplit?.params.command).toEqual([
+      "env",
+      "FOO=baz",
+      "sh",
+      "-c",
+      'exec "$@"',
+      "_",
+      "/tmp/dir=2/tool.sh",
+      "echo",
+      "HIJACKED",
+    ]);
+
+    /** @type {Map<string, Map<string, { workspace: number, name: string }>>} */
+    const liveSessions = new Map();
+    /** @type {Map<string, Map<number, string>>} */
+    const liveWsNames = new Map();
+    let nextWinSeq = 0;
+    const emptyServer = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "list-sessions") {
+          return { sessions: [...liveSessions.keys()].map((name) => ({ name })) };
+        }
+        if (verb === "new-session") {
+          liveSessions.set(params.name, new Map());
+          liveWsNames.set(params.name, new Map());
+          return { session: params.name };
+        }
+        if (verb === "list-workspaces") {
+          const wins = liveSessions.get(params.session) ?? new Map();
+          const wsMap = liveWsNames.get(params.session) ?? new Map();
+          return {
+            current_workspace: 1,
+            workspaces: Array.from({ length: 9 }, (_, i) => {
+              const ws = i + 1;
+              const wsWins = [...wins.entries()].filter(([, w]) => w.workspace === ws);
+              return {
+                workspace: ws,
+                name: wsMap.get(ws) ?? "",
+                window_count: wsWins.length,
+                focused_window_id: wsWins[0]?.[0] ?? "",
+              };
+            }),
+          };
+        }
+        if (verb === "set-workspace-name") {
+          liveWsNames.get(params.session)?.set(params.workspace, params.name);
+          return {};
+        }
+        if (verb === "new-window") {
+          const id = `w-${++nextWinSeq}`;
+          liveSessions.get(params.session)?.set(id, { workspace: params.workspace ?? 1, name: params.name ?? "" });
+          return { window_id: id, workspace: params.workspace ?? 1 };
+        }
+        if (verb === "list-windows") {
+          const wins = liveSessions.get(params.session);
+          if (!wins) throw rpcError("session_not_found", "no such session");
+          return {
+            shell: "zsh",
+            windows: [...wins.entries()].map(([id, w]) => ({
+              window_id: id,
+              workspace: w.workspace,
+              custom_name: w.name,
+              display_name: w.name,
+            })),
+          };
+        }
+        if (verb === "get-window") {
+          const wins = liveSessions.get(params.session);
+          if (!wins || !wins.has(params.window)) throw rpcError("window_not_found", "gone");
+          const w = wins.get(params.window);
+          return { window_id: params.window, workspace: w.workspace, custom_name: w.name };
+        }
+        if (verb === "close-window") {
+          liveSessions.get(params.session)?.delete(params.window);
+          return {};
+        }
+        if (verb === "kill-session") {
+          liveSessions.delete(params.session);
+          liveWsNames.delete(params.session);
+          return {};
+        }
+        return {};
+      },
+    });
+    const emptyDriver = createDriver({ transport: emptyServer.transport, env: {} });
+    const laneA = await emptyDriver.open(null, {
+      name: "lane-a",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    const laneB = await emptyDriver.open(null, {
+      name: "lane-b",
+      cwd: "/repo",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    expect(decodeRef(laneA).session).not.toBe("lane-a");
+    expect(decodeRef(laneA).session).toBe("lane");
+    await emptyDriver.close(laneA);
+    expect(await emptyDriver.find(null, "lane-a")).toBeNull();
+    expect(await emptyDriver.alive(laneB)).toBe(true);
+
+    /** @type {Set<string>} */
+    const activeSess = new Set();
+    const killedSess = [];
+    const aliasSim = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "new-session") {
+          activeSess.add(params.name);
+          return { session: params.name };
+        }
+        if (verb === "new-window") return { window_id: `win-${params.session}`, workspace: 1 };
+        if (verb === "rename-session") {
+          activeSess.delete(params.session);
+          activeSess.add(params.name);
+          return {};
+        }
+        if (verb === "get-window") {
+          if (!activeSess.has(params.session)) throw rpcError("session_not_found", "gone");
+          return { window_id: params.window };
+        }
+        if (verb === "kill-session") {
+          killedSess.push(params.session);
+          activeSess.delete(params.session);
+          return {};
+        }
+        return {};
+      },
+    });
+    const aliasDriver = createDriver({ transport: aliasSim.transport, env: {} });
+    const r1 = await aliasDriver.open(null, {
+      name: "s1",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    await aliasDriver.rename(r1, "s2");
+    const r2 = await aliasDriver.open(null, {
+      name: "s1",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }] }],
+    });
+    expect(await aliasDriver.alive(r2)).toBe(true);
+    await aliasDriver.close(r2);
+    expect(killedSess).toEqual(["s1"]);
+    expect(activeSess.has("s2")).toBe(true);
+    expect(activeSess.has("s1")).toBe(false);
+
+    const zoomSim = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "new-session") return { session: params.name };
+        if (verb === "new-window") return { window_id: "w-zoom-0", workspace: 1 };
+        if (verb === "split-window") return { window_id: "w-focus-1", workspace: 1 };
+        return {};
+      },
+    });
+    const zoomDriver = createDriver({ transport: zoomSim.transport, env: {} });
+    await zoomDriver.open(null, {
+      name: "zoom-test",
+      cwd: "/repo",
+      mode: "session",
+      focus: true,
+      windows: [
+        {
+          panes: [
+            { zoom: true, agent: true },
+            { split: "horizontal", focus: true },
+          ],
+        },
+      ],
+    });
+    const zoomCalls = zoomSim.calls.filter((c) => c.verb === "zoom-window");
+    expect(zoomCalls).toHaveLength(1);
+    expect(zoomCalls[0].params).toEqual({ session: "zoom-test", window: "w-zoom-0", zoom: true });
+
+    const currentSim = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "list-sessions") return { sessions: [{ name: "renamed-sess" }] };
+        if (verb === "list-windows" && params.session === "renamed-sess") {
+          return { focused_window_id: "w-1", windows: [{ window_id: "w-1", workspace: 1 }] };
+        }
+        return {};
+      },
+    });
+    const currentDriver = createDriver({
+      transport: currentSim.transport,
+      env: { TUIOS_ENV: "1", TUIOS_SESSION: "orig-sess", TUIOS_PANE_ID: "w-1" },
+    });
+    const foundRenamed = await currentDriver.find(null, "renamed-sess");
+    expect(foundRenamed).not.toBeNull();
+    expect(await currentDriver.isCurrent(foundRenamed)).toBe(true);
+
+    let renamedState = { state: "idle", agent_state_at: 1_760_000_000_000_000_000, evidence_age_ms: 100 };
+    const watchRenameSim = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "rename-session") return {};
+        if (verb === "get-agent-state") return renamedState;
+        if (verb === "get-window") return { window_id: "w-r", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") return { process: { comm: "claude" } };
+        return {};
+      },
+    });
+    const watchRenameDriver = createDriver({
+      transport: watchRenameSim.transport,
+      timings: { watchLivenessPollMs: 0 },
+    });
+    const watchRenameRef = encodeRef({
+      v: 1,
+      kind: "session",
+      host: null,
+      session: "sess-a",
+      windowId: "w-r",
+      workspace: 1,
+    });
+    const renameSeen = [];
+    const renameAc = new AbortController();
+    const watchRenameP = watchRenameDriver.watch(
+      watchRenameRef,
+      (obs) => {
+        renameSeen.push(obs);
+        if (obs === null) renameAc.abort();
+      },
+      renameAc.signal,
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    await watchRenameDriver.rename(watchRenameRef, "sess-b");
+    renamedState = { state: "working", agent_state_at: 1_760_000_010_000_000_000, evidence_age_ms: 50 };
+    watchRenameSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "sess-b",
+      window: "w-r",
+      state: "working",
+      time: 1_760_000_010_000_000_000,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    watchRenameSim.subs[0].emitEvent({ type: "session-closed", session: "sess-b" });
+    await watchRenameP;
+    expect(renameSeen.some((o) => o?.state === "working")).toBe(true);
+    expect(renameSeen.at(-1)).toBeNull();
+
+    let fastReadCount = 0;
+    /** @type {(() => void) | null} */
+    let releaseFirstRead = null;
+    let fastServerState = { state: "done", agent_state_at: 1_760_000_000_000_000_000, evidence_age_ms: 50 };
+    const fastSim = createFakeTransport({
+      async call(_host, verb) {
+        if (verb === "get-agent-state") {
+          fastReadCount += 1;
+          if (fastReadCount === 2) {
+            await new Promise((resolve) => {
+              releaseFirstRead = resolve;
+            });
+          }
+          return fastServerState;
+        }
+        if (verb === "get-window") return { window_id: "w-fast", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") return { process: { comm: "claude" } };
+        return {};
+      },
+    });
+    const fastDriver = createDriver({
+      transport: fastSim.transport,
+      timings: { watchLivenessPollMs: 0 },
+    });
+    const fastRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "main",
+      windowId: "w-fast",
+      workspace: 1,
+    });
+    const initialDone = await fastDriver.status(fastRef);
+    expect(initialDone?.state).toBe("done");
+    const t0 = initialDone?.changedAt;
+    const fastSeen = [];
+    const fastAc = new AbortController();
+    const fastWatchP = fastDriver.watch(fastRef, (obs) => fastSeen.push(obs), fastAc.signal);
+    await new Promise((r) => setTimeout(r, 15));
+    fastSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-fast",
+      state: "working",
+      time: 1_760_000_005_000_000_000,
+    });
+    fastServerState = { state: "done", agent_state_at: 1_760_000_010_000_000_000, evidence_age_ms: 50 };
+    fastSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-fast",
+      state: "done",
+      time: 1_760_000_010_000_000_000,
+    });
+    releaseFirstRead?.();
+    await new Promise((r) => setTimeout(r, 30));
+    fastAc.abort();
+    await fastWatchP;
+    const finalDone = fastSeen.find((o) => o?.state === "done" && o.changedAt !== t0);
+    expect(finalDone).toBeDefined();
+    expect(finalDone?.changedAt).toBe(new Date(1_760_000_010_000).toISOString());
+
+    let shExited = false;
+    const shSim = createFakeTransport({
+      call(_host, verb) {
+        if (verb === "get-agent-state") return { state: "none", agent_state_at: 0, evidence_age_ms: null };
+        if (verb === "get-window") return { window_id: "w-sh", title: "sh" };
+        if (verb === "explain-agent-detect") return { process: { comm: shExited ? "sh" : "node" } };
+        return {};
+      },
+    });
+    const shDriver = createDriver({
+      transport: shSim.transport,
+      timings: { watchLivenessPollMs: 25 },
+    });
+    const shRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "main",
+      windowId: "w-sh",
+      workspace: 1,
+    });
+    const shSeen = [];
+    const shWatchP = shDriver.watch(shRef, (obs) => shSeen.push(obs), new AbortController().signal);
+    await new Promise((r) => setTimeout(r, 20));
+    shExited = true;
+    await shWatchP;
+    expect(shSeen).toEqual([null]);
+
+    expect(wrapForNonPosixShell("echo 'hello!world'", "/bin/tcsh")).toBe("sh -c 'echo '\\''hello'\\!'world'\\'''");
+    expect(wrapForNonPosixShell("echo line1\necho line2", "csh")).toBe("sh -c 'echo line1\\\necho line2'");
+    const tcshCheck = spawnSync("/bin/tcsh", ["-c", "echo ok"], { encoding: "utf8" });
+    if (tcshCheck.status === 0) {
+      for (const sample of ["echo 'hello!world'", "echo line1\necho line2", "printf '%s\\n' 'a!b' 'c!d'"]) {
+        const expected = spawnSync("/bin/sh", ["-c", sample], { encoding: "utf8" });
+        const actual = spawnSync("/bin/tcsh", ["-c", wrapForNonPosixShell(sample, "/bin/tcsh")], { encoding: "utf8" });
+        expect(actual.status).toBe(expected.status);
+        expect(actual.stdout).toBe(expected.stdout);
+        expect(actual.stderr).toBe("");
+      }
+    }
   });
 });
 

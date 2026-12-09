@@ -1230,7 +1230,7 @@ export function createDriver(options = {}) {
 
       if (nativeId.startsWith("%")) {
         const hit = rows.find((r) => r.paneId === nativeId);
-        return hit ? formatRef("window", hit.windowId, hit.paneId, hit.epoch) : null;
+        return hit ? formatRef("pane", hit.paneId, hit.paneId, hit.epoch) : null;
       }
       if (nativeId.startsWith("@")) {
         const winRows = rows.filter((r) => r.windowId === nativeId);

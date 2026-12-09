@@ -70,6 +70,28 @@ import {
 } from "./rex.mjs";
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
+export const DEFAULT_HOST_TOOL_TIMEOUT_MS = 90_000;
+export const DEFAULT_HOST_HERDR_TOOL_TIMEOUT_MS = 120_000;
+export const MAX_TOOL_TIMEOUT_MS = 600_000;
+
+export function resolveToolTimeoutMs({ host = null, mux = "rex", toolTimeoutMs } = {}) {
+  if (toolTimeoutMs === undefined || toolTimeoutMs === null) {
+    if (!host) return DEFAULT_TOOL_TIMEOUT_MS;
+    return mux === "herdr" ? DEFAULT_HOST_HERDR_TOOL_TIMEOUT_MS : DEFAULT_HOST_TOOL_TIMEOUT_MS;
+  }
+  if (
+    typeof toolTimeoutMs !== "number" ||
+    !Number.isSafeInteger(toolTimeoutMs) ||
+    toolTimeoutMs <= 0 ||
+    toolTimeoutMs > MAX_TOOL_TIMEOUT_MS
+  ) {
+    throw new ParityRefusalError(
+      "invalid-timeout",
+      `toolTimeoutMs must be a positive integer between 1 and ${MAX_TOOL_TIMEOUT_MS}, got "${toolTimeoutMs}"`,
+    );
+  }
+  return toolTimeoutMs;
+}
 
 export class ParityTimeoutError extends Error {
   constructor(tool, argv, timeoutMs) {
@@ -559,13 +581,7 @@ export async function runParity(options = {}) {
   const execCommand = options.execCommand ?? defaultExecCommand;
   const execTool = options.execTool ?? defaultExecTool;
   const skipBinaryCheck = Boolean(options.skipBinaryCheck);
-  const toolTimeoutMs = options.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
-  if (!Number.isFinite(toolTimeoutMs) || toolTimeoutMs <= 0) {
-    throw new ParityRefusalError(
-      "invalid-timeout",
-      `toolTimeoutMs must be a positive number, got "${toolTimeoutMs}"`,
-    );
-  }
+  const toolTimeoutMs = resolveToolTimeoutMs({ host, mux, toolTimeoutMs: options.toolTimeoutMs });
 
   if (only && only !== "workrex" && only !== "lane") {
     throw new ParityRefusalError(

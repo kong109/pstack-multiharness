@@ -30,6 +30,7 @@ const MKTEMP_SCRIPT =
 const WORKER_SCRIPT = `"use strict";
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 function cmpStr(a, b) {
@@ -76,11 +77,34 @@ function removeEntry(p) {
   }
 }
 
+function normalizeRealPath(p) {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function parentDirIdentity(entryPath) {
+  const dir = fs.realpathSync.native(path.dirname(entryPath));
+  const st = fs.statSync(dir, { bigint: true });
+  return { parentReal: dir, parentDev: String(st.dev), parentIno: String(st.ino) };
+}
+
+function isSameParentDir(dirPath, targetIdentity) {
+  try {
+    const st = fs.statSync(dirPath, { bigint: true });
+    if (st.ino !== 0n && targetIdentity.parentIno !== "0") {
+      return String(st.dev) === targetIdentity.parentDev && String(st.ino) === targetIdentity.parentIno;
+    }
+    const dirReal = fs.realpathSync.native(dirPath);
+    return normalizeRealPath(dirReal) === normalizeRealPath(targetIdentity.parentReal);
+  } catch {
+    return false;
+  }
+}
+
 function isSameEntry(a, b) {
   if (path.resolve(a) === path.resolve(b)) return true;
   if (path.basename(a) !== path.basename(b)) return false;
   try {
-    return fs.realpathSync(path.dirname(a)) === fs.realpathSync(path.dirname(b));
+    return isSameParentDir(path.dirname(b), parentDirIdentity(a));
   } catch {
     return false;
   }
@@ -170,7 +194,7 @@ function parsePattern(pattern, op) {
   const isAbsolutePattern =
     process.platform === "win32"
       ? /^(?:[\\\\/]|[A-Za-z]:)/.test(pattern)
-      : /^(?:[\\\\/]|[A-Za-z]:[\\\\/])/.test(pattern);
+      : /^(?:[\\\\/]|[A-Za-z]:\\\\)/.test(pattern);
   if (isAbsolutePattern) {
     throw new Error(
       "Path traversal detected for " + op + " pattern '" + pattern + "': pattern must be relative"
@@ -572,22 +596,16 @@ function handle(req) {
         const sMeta = fs.statSync(srcPath);
         const dMeta = lstatOrNull(destPath);
         if (sMeta.isDirectory()) {
-          if (dMeta && !dMeta.isDirectory()) {
-            let destIsDirThroughLink = false;
-            if (dMeta.isSymbolicLink()) {
-              try {
-                destIsDirThroughLink = fs.statSync(destPath).isDirectory();
-              } catch {
-                destIsDirThroughLink = false;
-              }
-            }
-            if (!destIsDirThroughLink) {
-              throw new Error(
-                "Failed to copy directory '" + srcPath + "' to '" + destPath + "': File exists"
-              );
-            }
+          let copySrc = srcPath;
+          if (dMeta && dMeta.isSymbolicLink()) {
+            copySrc = fs.realpathSync(srcPath);
+            fs.unlinkSync(destPath);
+          } else if (dMeta && !dMeta.isDirectory()) {
+            throw new Error(
+              "Failed to copy directory '" + srcPath + "' to '" + destPath + "': File exists"
+            );
           }
-          copyDirRecursive(srcPath, destPath);
+          copyDirRecursive(copySrc, destPath);
           copied++;
         } else if (sMeta.isFile()) {
           if (dMeta && dMeta.isDirectory()) {
@@ -595,10 +613,12 @@ function handle(req) {
               "Failed to copy file '" + srcPath + "' to '" + destPath + "': Is a directory"
             );
           }
+          let copySrc = srcPath;
           if (dMeta && dMeta.isSymbolicLink()) {
+            copySrc = fs.realpathSync(srcPath);
             fs.unlinkSync(destPath);
           }
-          fs.copyFileSync(srcPath, destPath);
+          fs.copyFileSync(copySrc, destPath);
           try {
             fs.chmodSync(destPath, sMeta.mode & 0o777);
           } catch {}
@@ -641,12 +661,12 @@ function handle(req) {
       const { copyMatches, symlinkMatches } = resolveAllPatterns(req.from, req.copy, req.symlink);
       const items = [];
       for (const m of copyMatches) {
-        items.push({ kind: "copy", relPath: m.relPath, localPath: m.fullPath });
+        items.push({ kind: "copy", relPath: m.relPath, localPath: m.fullPath, ...parentDirIdentity(m.fullPath) });
       }
       for (const m of symlinkMatches) {
-        items.push({ kind: "symlink", relPath: m.relPath, localPath: m.fullPath });
+        items.push({ kind: "symlink", relPath: m.relPath, localPath: m.fullPath, ...parentDirIdentity(m.fullPath) });
       }
-      return { items };
+      return { host: os.hostname(), items };
     }
 
     case "collectTrees": {
@@ -661,16 +681,29 @@ function handle(req) {
       });
     }
 
-    case "probeSeeds": {
-      if (!lstatOrNull(req.seedDir)) return { existing: [] };
-      const canonicalSeedDir = fs.realpathSync(req.seedDir);
-      const existing = [];
-      for (const relPath of req.paths) {
-        if (seedExists(req.seedDir, canonicalSeedDir, relPath)) {
-          existing.push(relPath);
+    case "probeHost": {
+      const sameEntries = [];
+      if (req.localHost && os.hostname() === req.localHost && lstatOrNull(req.to)) {
+        for (const c of req.candidates || []) {
+          const parts = validateRelParts(c.relPath);
+          const destParent = path.dirname(path.join(req.to, ...parts));
+          if (isSameParentDir(destParent, c)) {
+            sameEntries.push(c.relPath);
+          }
         }
       }
-      return { existing };
+      const sameSet = new Set(sameEntries);
+      const existingSeeds = [];
+      if (req.symlinkPaths && req.symlinkPaths.length > 0 && lstatOrNull(req.seedDir)) {
+        const canonicalSeedDir = fs.realpathSync(req.seedDir);
+        for (const relPath of req.symlinkPaths) {
+          if (sameSet.has(relPath)) continue;
+          if (seedExists(req.seedDir, canonicalSeedDir, relPath)) {
+            existingSeeds.push(relPath);
+          }
+        }
+      }
+      return { existingSeeds, sameEntries };
     }
 
     case "prepareCopies": {
@@ -1089,22 +1122,43 @@ export async function sendFiles(local, hostIo, opts) {
   }
 
   const plan = await runWorker(local, { action: "planLocal", from, copy, symlink });
-  /** @type {Array<{ kind: "copy" | "symlink", relPath: string, localPath: string }>} */
-  const items = plan?.items ?? [];
-  if (items.length === 0) {
+  /** @type {Array<{ kind: "copy" | "symlink", relPath: string, localPath: string, parentReal: string, parentDev: string, parentIno: string }>} */
+  const rawItems = plan?.items ?? [];
+  if (rawItems.length === 0) {
     return;
   }
 
-  const symlinkRelPaths = [...new Set(items.filter((i) => i.kind === "symlink").map((i) => i.relPath))];
+  const symlinkRelPaths = [...new Set(rawItems.filter((i) => i.kind === "symlink").map((i) => i.relPath))];
+  const uniqueCandidates = [];
   /** @type {Set<string>} */
-  let cachedSeeds = new Set();
-  if (symlinkRelPaths.length > 0) {
-    const probe = await runWorker(hostIo, {
-      action: "probeSeeds",
-      seedDir,
-      paths: symlinkRelPaths,
+  const seenCandidates = new Set();
+  for (const item of rawItems) {
+    if (seenCandidates.has(item.relPath)) continue;
+    seenCandidates.add(item.relPath);
+    uniqueCandidates.push({
+      relPath: item.relPath,
+      parentReal: item.parentReal,
+      parentDev: item.parentDev,
+      parentIno: item.parentIno,
     });
-    cachedSeeds = new Set(probe?.existing ?? []);
+  }
+
+  const probe = await runWorker(hostIo, {
+    action: "probeHost",
+    to,
+    seedDir,
+    symlinkPaths: symlinkRelPaths,
+    localHost: plan?.host ?? "",
+    candidates: uniqueCandidates,
+  });
+  /** @type {Set<string>} */
+  const sameEntries = new Set(probe?.sameEntries ?? []);
+  /** @type {Set<string>} */
+  const cachedSeeds = new Set(probe?.existingSeeds ?? []);
+
+  const items = rawItems.filter((item) => !sameEntries.has(item.relPath));
+  if (items.length === 0) {
+    return;
   }
 
   /** @type {Array<{ kind: "copy" | "symlink", relPath: string, localPath: string }>} */

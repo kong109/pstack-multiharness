@@ -1763,6 +1763,149 @@ describe("removeLane: remote lanes", () => {
     expect(uncfgMuxErr.message).toContain("Cannot remove 'stale-wt'; pass --force to forget it locally");
     expect(ioForCalled).toBe(false);
   });
+
+  test("untracked remote worktree treats null or empty hostName as unconfigured without probing driver.available(null)", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const remoteProjects = join(base, "remote-projects");
+    await mkdir(home, { recursive: true });
+    await mkdir(remoteProjects, { recursive: true });
+
+    const remoteRepo = join(remoteProjects, "demo");
+    await mkdir(remoteRepo, { recursive: true });
+    const bootstrapIo = defaultContext({ cwd: base, home }).local;
+    await runGit(bootstrapIo, remoteRepo, ["init", "-b", "main"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.email", "test@example.com"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.name", "Test"]);
+    await writeFile(join(remoteRepo, "README.md"), "hello\n", "utf8");
+    await runGit(bootstrapIo, remoteRepo, ["add", "."]);
+    await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
+
+    const availableHosts = [];
+    const rexDriver = {
+      ...createTestDriver({ id: "rex" }),
+      async available(muxHost) {
+        availableHosts.push(["rex", muxHost]);
+        return muxHost === null;
+      },
+    };
+    const tuiosDriver = createTestDriver({ id: "tuios" });
+    const tuiosIo = makeHostIoFromDriver(tuiosDriver, "box-tuios", "linux");
+
+    const config = makeBaseConfig({
+      hosts: {
+        box: { os: "linux", projects: remoteProjects, rex: "box-rex", tuios: "box-tuios" },
+      },
+    });
+
+    const ioCalls = [];
+    const { ctx } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async (mux) => (mux === "rex" ? rexDriver : tuiosDriver),
+      hostName: async (host, mux) => (mux === "rex" ? null : "box-tuios"),
+      ioFor: async (host, mux) => {
+        ioCalls.push(`${host}:${mux}`);
+        return tuiosIo;
+      },
+    });
+
+    const wtFallback = await createWorktreeFixture(tuiosIo, remoteRepo, "null-host-fallback", "feat/null-host-fallback");
+    await removeLane(
+      ctx,
+      { lane: null, worktree: wtFallback, branch: "feat/null-host-fallback", host: "box" },
+      { hooks: false, keepBranch: false, checked: false },
+    );
+    expect(existsSync(wtFallback)).toBe(false);
+    expect(availableHosts).toEqual([]);
+    expect(ioCalls).toEqual(["box:tuios"]);
+
+    const { ctx: emptyHostCtx } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async () => rexDriver,
+      hostName: async () => "",
+      ioFor: async () => {
+        throw new Error("should not call ioFor when hostName returns empty string");
+      },
+    });
+
+    const emptyErr = await expectLaneError(() =>
+      removeLane(
+        emptyHostCtx,
+        { lane: null, worktree: "/remote/projects/demo__worktrees/empty-host", branch: "empty-host", host: "box" },
+        { hooks: false, keepBranch: false, checked: false, mux: "rex" },
+      ),
+    );
+    expect(emptyErr.message).toContain("Cannot remove 'empty-host'; pass --force to forget it locally");
+    expect(availableHosts).toEqual([]);
+  });
+
+  test("untracked remote worktree rejects invalid or local-only explicit mux even with forget: true and honors target.mux when opts.mux is empty", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const remoteProjects = join(base, "remote-projects");
+    await mkdir(home, { recursive: true });
+    await mkdir(remoteProjects, { recursive: true });
+
+    const remoteRepo = join(remoteProjects, "demo");
+    await mkdir(remoteRepo, { recursive: true });
+    const bootstrapIo = defaultContext({ cwd: base, home }).local;
+    await runGit(bootstrapIo, remoteRepo, ["init", "-b", "main"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.email", "test@example.com"]);
+    await runGit(bootstrapIo, remoteRepo, ["config", "user.name", "Test"]);
+    await writeFile(join(remoteRepo, "README.md"), "hello\n", "utf8");
+    await runGit(bootstrapIo, remoteRepo, ["add", "."]);
+    await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
+
+    const tuiosDriver = createTestDriver({ id: "tuios" });
+    const tuiosIo = makeHostIoFromDriver(tuiosDriver, "box-tuios", "linux");
+    const config = makeBaseConfig({
+      hosts: {
+        box: { os: "linux", projects: remoteProjects, rex: "box-rex", tuios: "box-tuios" },
+      },
+    });
+
+    let driverCalls = 0;
+    const { ctx, streams } = makeTestContext({
+      cwd: base,
+      home,
+      config,
+      driverFor: async (mux) => {
+        driverCalls += 1;
+        if (mux === "tuios") return tuiosDriver;
+        throw new LaneError("error", `unexpected driverFor "${mux}"`);
+      },
+      ioFor: async (host, mux) => {
+        if (host === "box" && mux === "tuios") return tuiosIo;
+        throw new LaneError("error", `unexpected ioFor ${host}:${mux}`);
+      },
+    });
+
+    for (const badMux of ["bogus", "os", "projects", "tmux"]) {
+      const err = await expectLaneError(() =>
+        removeLane(
+          ctx,
+          { lane: null, worktree: "/remote/projects/demo__worktrees/bad-mux", branch: "bad-mux", host: "box" },
+          { hooks: false, keepBranch: false, checked: false, forget: true, mux: badMux },
+        ),
+      );
+      expect(err.message).toContain(badMux);
+    }
+    expect(driverCalls).toBe(0);
+    expect(streams.err()).toBe("");
+
+    const wtEmptyOpts = await createWorktreeFixture(tuiosIo, remoteRepo, "empty-opts-mux", "feat/empty-opts-mux");
+    await removeLane(
+      ctx,
+      { lane: null, worktree: wtEmptyOpts, branch: "feat/empty-opts-mux", host: "box", mux: "tuios" },
+      { hooks: false, keepBranch: false, checked: false, mux: "" },
+    );
+    expect(existsSync(wtEmptyOpts)).toBe(false);
+    expect(driverCalls).toBe(1);
+  });
 });
 
 describe("deferred teardown (caller inside lane window and _teardown command)", () => {

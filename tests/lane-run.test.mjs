@@ -442,3 +442,53 @@ test("_exec is hidden from top-level --help, writes failure result on bad spec, 
     expect(existsSync(createdDir)).toBe(false);
   });
 });
+
+test("_exec handles unwritable output stream cleanly and writes failure result", async () => {
+  await withTempDir(async (tmp) => {
+    const { stateDir, runCli } = await setupHarness(tmp);
+    const brokenDir = await createRun(stateDir, "unwritable-stdout", {
+      command: "echo should-not-hang",
+      argv: ["echo", "should-not-hang"],
+      worktreePath: tmp,
+    });
+    await rm(join(brokenDir, "stdout"));
+    await mkdir(join(brokenDir, "stdout"));
+
+    const res = await runCli(["_exec", "--run-dir", brokenDir]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("Execution failed:");
+    expect(await readResult(brokenDir)).toEqual({ exitCode: 1, signal: null });
+  });
+});
+
+test("_exec preserves multibyte UTF-8 split across pipe chunk boundaries", async () => {
+  await withTempDir(async (tmp) => {
+    const { stateDir, runCli } = await setupHarness(tmp);
+    const script = [
+      "process.stdout.write(Buffer.from([0xe2, 0x82]));",
+      "setTimeout(() => { process.stdout.write(Buffer.from([0xac, 0x0a])); }, 25);",
+    ].join(" ");
+    const cmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
+    const runDir = await createRun(stateDir, "utf8-split", {
+      command: cmd,
+      argv: [process.execPath, "-e", script],
+      worktreePath: tmp,
+    });
+
+    const res = await runCli(["_exec", "--run-dir", runDir]);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe("€\n");
+    expect(res.stdout).not.toContain("\uFFFD");
+    expect(await readFile(join(runDir, "stdout"), "utf8")).toBe("€\n");
+  });
+});
+
+test("run executes Unix commands through bash -c", async () => {
+  if (process.platform === "win32") return;
+  await withTempDir(async (tmp) => {
+    const { runCli } = await setupHarness(tmp);
+    const res = await runCli(["run", "alpha", "--", "echo", "-e", "one\\ntwo"]);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe("one\ntwo\n");
+  });
+});

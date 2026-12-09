@@ -77,7 +77,7 @@ function parseTimeout(raw) {
 export const command = {
   name: "run",
   aliases: [],
-  summary: "Run a command in a worktree's window.",
+  summary: "Run a command in a worktree's window (pass command after --).",
   flags: [
     {
       long: "background",

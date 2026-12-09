@@ -4,6 +4,7 @@ import { createWriteStream } from "node:fs";
 import { mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { UsageError } from "../cli.mjs";
 import { LaneError } from "../errors.mjs";
 
@@ -179,6 +180,25 @@ export async function cleanupRun(runDir) {
 }
 
 /**
+ * @param {string} filePath
+ * @returns {Promise<import("node:fs").WriteStream>}
+ */
+function openAppendStream(filePath) {
+  return new Promise((resolveStream, rejectStream) => {
+    const stream = createWriteStream(filePath, { flags: "a" });
+    const onError = (err) => {
+      stream.destroy();
+      rejectStream(err);
+    };
+    stream.once("error", onError);
+    stream.once("open", () => {
+      stream.off("error", onError);
+      resolveStream(stream);
+    });
+  });
+}
+
+/**
  * @param {import("node:fs").WriteStream} stream
  * @returns {Promise<void>}
  */
@@ -228,8 +248,8 @@ export const command = {
 
     try {
       const spec = await readSpec(runDir);
-      stdoutStream = createWriteStream(join(runDir, "stdout"), { flags: "a" });
-      stderrStream = createWriteStream(join(runDir, "stderr"), { flags: "a" });
+      stdoutStream = await openAppendStream(join(runDir, "stdout"));
+      stderrStream = await openAppendStream(join(runDir, "stderr"));
 
       let spawnCmd;
       let spawnArgs;
@@ -243,7 +263,7 @@ export const command = {
           spawnArgs = fallback.slice(1);
         }
       } else {
-        spawnCmd = "sh";
+        spawnCmd = "bash";
         spawnArgs = ["-c", spec.command];
       }
 
@@ -263,18 +283,37 @@ export const command = {
 
       const outStream = stdoutStream;
       const errStream = stderrStream;
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
 
       const { code, signal } = await new Promise((resolveChild, rejectChild) => {
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          try {
+            child.kill("SIGTERM");
+          } catch {}
+          rejectChild(err);
+        };
+        outStream.on("error", fail);
+        errStream.on("error", fail);
         child.stdout.on("data", (chunk) => {
           outStream.write(chunk);
-          context.stdout.write(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+          const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+          if (text.length > 0) context.stdout.write(text);
         });
         child.stderr.on("data", (chunk) => {
           errStream.write(chunk);
-          context.stderr.write(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+          const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+          if (text.length > 0) context.stderr.write(text);
         });
-        child.on("error", rejectChild);
+        child.on("error", fail);
         child.on("close", (exitCode, exitSignal) => {
+          if (settled) return;
+          settled = true;
+          outStream.off("error", fail);
+          errStream.off("error", fail);
           resolveChild({ code: exitCode, signal: exitSignal });
         });
       });
@@ -283,6 +322,11 @@ export const command = {
         process.off("SIGINT", onSigint);
         onSigint = null;
       }
+
+      const tailOut = stdoutDecoder.end();
+      if (tailOut.length > 0) context.stdout.write(tailOut);
+      const tailErr = stderrDecoder.end();
+      if (tailErr.length > 0) context.stderr.write(tailErr);
 
       await Promise.all([closeStream(stdoutStream), closeStream(stderrStream)]);
       stdoutStream = null;

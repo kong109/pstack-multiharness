@@ -3974,7 +3974,6 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
 
     const rexTable = buildHostLaneTable(operatorHosts, "lp-361", "0l", {
       targetHostName: "linux-host",
-      targetHostHome: "/home/dev",
       mux: "rex",
     });
     expect(rexTable["linux-host"]).toEqual({
@@ -3990,7 +3989,6 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
 
     const herdrTable = buildHostLaneTable(operatorHosts, "lp-361", "0l", {
       targetHostName: "linux-host",
-      targetHostHome: "/home/dev",
       mux: "herdr",
     });
     expect(herdrTable["linux-host"]).toEqual({
@@ -4003,7 +4001,6 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
 
     const tuiosTable = buildHostLaneTable(operatorHosts, "lp-361", "0l", {
       targetHostName: "linux-host",
-      targetHostHome: "/home/dev",
       mux: "tuios",
     });
     expect(tuiosTable["linux-host"]).toEqual({
@@ -4013,6 +4010,13 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
     });
     expect(tuiosTable["linux-host"].rex).toBeUndefined();
     expect(tuiosTable["linux-host"].herdr).toBeUndefined();
+
+    expect(() =>
+      buildHostLaneTable(operatorHosts, "lp-361", "0l", {
+        targetHostName: "linux-host",
+        mux: "unknown-mux",
+      }),
+    ).toThrow(ParityRefusalError);
   });
 
   test("remote-doctor-host creates run-scoped projects dir before lane runs, scopes mux keys to active mux, and cleans up with zero leftovers", async () => {
@@ -4144,5 +4148,106 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
     expect(created).toBe(`${runDir}/0l`);
     expect(existsSync(created)).toBe(true);
     expect(lstatSync(created).isDirectory()).toBe(true);
+  });
+
+  test("prepareHostProjectsSlot accepts dotted runPrefix and trailing-space base, and blocks missing base, .. segments, and symlink escapes", async () => {
+    const hostsMod = await import("../tools/lane-parity/hosts.mjs");
+    const root = makeTempDir("lp-361-r2-");
+    const driver = createTestDriver({ id: "rex" });
+
+    const base = join(root, "projects").replace(/\\/g, "/");
+    const dottedPrefix = "release..next-12345678";
+    const dottedRunDir = `${base}/${dottedPrefix}`;
+    mkdirSync(dottedRunDir, { recursive: true });
+    const dottedCreated = await hostsMod.prepareHostProjectsSlot({
+      driver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsBase: base, hostProjectsRunDir: dottedRunDir },
+      slotId: "0l",
+      runPrefix: dottedPrefix,
+    });
+    expect(dottedCreated).toBe(`${dottedRunDir}/0l`);
+    expect(existsSync(dottedCreated)).toBe(true);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: `${base}/..` },
+        slotId: "0l",
+        runPrefix: "..",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    const spacedBase = join(root, "projects ").replace(/\\/g, "/");
+    const spacedRunDir = `${spacedBase}/lp-361`;
+    mkdirSync(spacedRunDir, { recursive: true });
+    const spacedCreated = await hostsMod.prepareHostProjectsSlot({
+      driver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsBase: spacedBase, hostProjectsRunDir: spacedRunDir },
+      slotId: "0l",
+      runPrefix: "lp-361",
+    });
+    expect(spacedCreated).toBe(`${spacedRunDir}/0l`);
+    expect(existsSync(spacedCreated)).toBe(true);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsRunDir: `${base}/lp-361` },
+        slotId: "0l",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: "   ", hostProjectsRunDir: `${base}/lp-361` },
+        slotId: "0l",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    const escapeDir = join(root, "escape").replace(/\\/g, "/");
+    mkdirSync(escapeDir, { recursive: true });
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: `${base}/../escape/lp-361` },
+        slotId: "0l",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+    expect(existsSync(join(escapeDir, "lp-361", "0l"))).toBe(false);
+
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: `${base}/nested/lp-361` },
+        slotId: "0l",
+        runPrefix: "lp-361",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+
+    const symlinkTarget = join(root, "outside-target");
+    mkdirSync(symlinkTarget, { recursive: true });
+    const symlinkRunDir = `${base}/lp-symlink`;
+    symlinkSync(symlinkTarget, symlinkRunDir);
+    await expect(
+      hostsMod.prepareHostProjectsSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: { hostProjectsBase: base, hostProjectsRunDir: symlinkRunDir },
+        slotId: "0l",
+        runPrefix: "lp-symlink",
+      }),
+    ).rejects.toThrow(ParityRefusalError);
+    expect(existsSync(join(symlinkTarget, "0l"))).toBe(false);
   });
 });

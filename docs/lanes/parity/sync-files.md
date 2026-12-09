@@ -35,9 +35,9 @@ This reference documents the Workrex `sync-files` command at tag `v0.1.284-rex.2
 
 - Modifies disk only; makes no multiplexer calls.
 - For each target worktree directory (or its matching monorepo subdirectory when the project config lives in a subdirectory):
-  - Runs `syncFiles` from `files.mjs` with `from` set to the main worktree's equivalent config directory and `to` set to the target directory, applying `config.files.copy` and `config.files.symlink`.
-  - Runs `symlinkClaudeLocalMd` from `files.mjs` from the main worktree root to the target directory when the main worktree root differs from `from` (in addition to `syncFiles`'s own `CLAUDE.local.md` link check), matching Workrex's `symlink_claude_local_md(&repo_root, target)`.
-- Stops on the first target that fails and throws `LaneError`.
+  - When `from` is a monorepo subdirectory (`from !== mainRoot`), runs `symlinkClaudeLocalMd` from `mainRoot` to `target` before `syncFiles`, so root `CLAUDE.local.md` always wins when both `<main>/CLAUDE.local.md` and `<main>/<relDir>/CLAUDE.local.md` exist.
+  - Runs `syncFiles` from `files.mjs` with `from` set to the main worktree's equivalent config directory and `to` set to the target directory, applying `config.files.copy` and `config.files.symlink`. If no root `CLAUDE.local.md` existed, `syncFiles` still links `<main>/<relDir>/CLAUDE.local.md` when present and git-ignored.
+- Stops on the first target that fails and throws `LaneError` naming the failing target path (`Failed to sync files to <target>: ...` or `Failed to sync CLAUDE.local.md to <target>: ...`).
 
 ## Inputs
 
@@ -47,7 +47,7 @@ This reference documents the Workrex `sync-files` command at tag `v0.1.284-rex.2
 
 ## Behavior no flag shows
 
-- **Main worktree is always the config and file source.** Even when invoked from a linked worktree whose checked-out branch has an older `.lane.yaml`, `sync-files` discovers only the config nesting (`relDir`) from `context.cwd`, then loads the effective config from the main worktree at `join(mainRoot, relDir)` (falling back to `mainRoot` if that subdirectory does not exist in the main worktree). Source files always come from the main worktree (`src/command/sync_files.rs:10-37`).
+- **Main worktree is always the config and file source.** Even when invoked from a linked worktree whose checked-out branch has an older `.lane.yaml`, `sync-files` discovers only the config nesting (`relDir`) from `context.cwd`, then loads the effective config from the main worktree at `join(mainRoot, relDir)` with no fallback to `mainRoot` (`src/command/sync_files.rs:10-25`, `src/git/repo.rs:99-107`, `src/config.rs:2572-2579`). When `join(mainRoot, relDir)` does not exist in the main worktree, no project config is loaded and only global config rules apply. Source files always come from the main worktree (`src/command/sync_files.rs:27-37`).
 - **Monorepo subdirectory targeting.** When the project config lives in a subdirectory `relDir` (such as `backend`), both single-worktree mode and `--all` target `<worktree>/<relDir>` rather than the worktree root (`src/command/sync_files.rs:47-51, 70-74`).
 - **Bare worktree entries skipped in `--all`.** `--all` excludes the main worktree (and any bare repository entry) from `worktreeList` (`src/command/sync_files.rs:43-45`).
 - **Empty `files` config still succeeds.** When `files.copy` and `files.symlink` are both empty, `sync-files` still checks `CLAUDE.local.md` and prints `✓ Synced files to '<name>'` for each target.
@@ -60,7 +60,7 @@ Confirmed against `src/command/sync_files.rs` and `src/cli.rs:727-732, 1343`:
 | Workrex source | Items called | `lane` file | Unit |
 |---|---|---|---|
 | `src/config.rs` | `find_project_config`, `Config::load_with_location_from` | `config.mjs` (`findProjectConfig`, `loadConfig`) | 7 |
-| `src/git/mod.rs` | `get_main_worktree_root`, `get_repo_root`, `list_worktrees` | `git.mjs` (`mainWorktreeRoot`, `repoRoot`, `worktreeList`, `inspectPath`) | 8 |
+| `src/git/mod.rs` | `get_main_worktree_root`, `get_repo_root`, `list_worktrees` | `git.mjs` (`mainWorktreeRoot`, `repoRoot`, `worktreeList`) | 8 |
 | `src/workflow/file_ops.rs` | `handle_file_operations`, `symlink_claude_local_md` | `files.mjs` (`syncFiles`, `symlinkClaudeLocalMd`) | 41 |
 
 `src/cli.rs:1343` dispatches `Commands::SyncFiles { all }` directly to `command::sync_files::run(all)` with no extra dispatch-time checks. No shared-code gaps exist in the plan.

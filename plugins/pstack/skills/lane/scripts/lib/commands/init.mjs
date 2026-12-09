@@ -11,8 +11,11 @@ import { repoRoot } from "../git.mjs";
 async function resolveInitDir(context) {
   try {
     return await repoRoot(context.local, context.cwd);
-  } catch {
-    return context.cwd;
+  } catch (err) {
+    if (err instanceof LaneError && /not a git repository/i.test(err.message)) {
+      return context.cwd;
+    }
+    throw err;
   }
 }
 

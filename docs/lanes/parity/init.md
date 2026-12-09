@@ -44,7 +44,7 @@ This reference documents the Workrex `init` command at tag `v0.1.284-rex.2` (`sr
 
 ## Behavior no flag shows
 
-- **Writes at repository root.** Per `plan.md` and `audit/config.md` (`W3`), when run inside a git repository (including from a subdirectory), `lane init` writes `.lane.yaml` at the repository root returned by `repoRoot(context.local, context.cwd)`. When run outside any git repository, it falls back to `context.cwd` (matching Workrex's `PathBuf::from(".workrex.yaml")`).
+- **Writes at repository root (deliberate difference from Workrex).** Workrex `Config::init` (`src/config.rs:3650`) writes `.workrex.yaml` directly in the current working directory and does not call `get_repo_root`. Per `plan.md` and `audit/config.md` (`W3`), when run inside a git repository (including from a subdirectory), `lane init` writes `.lane.yaml` at the repository root returned by `repoRoot(context.local, context.cwd)`. When `repoRoot` fails because `context.cwd` is outside any git repository, it falls back to `context.cwd`; other git errors (such as a corrupt `.git/config`) are rethrown without writing a file.
 - **Config filename and template.** Deliberate difference from Workrex: Workrex writes `.workrex.yaml` with Workrex's `EXAMPLE_PROJECT_CONFIG`; `lane init` writes `.lane.yaml` with `EXAMPLE_PROJECT_CONFIG` from `config.mjs` (documenting carried `lane` keys only, without dropped dashboard/sidebar/sandbox keys).
 - **No interactive setup wizards.** In `src/cli.rs:978, 991, 1078-1093`, Workrex's `Init` arm can prompt interactively for nerdfont and agent status-tracking setup before dispatch. Verdict: `drop` (covered by pstack setup; `lane` does not install Workrex agent status hooks or run interactive wizards on `init`).
 
@@ -55,6 +55,7 @@ Confirmed against `src/config.rs:3648-3672` and `src/cli.rs:735, 1344`:
 | Workrex source | Items called | `lane` file | Unit |
 |---|---|---|---|
 | `src/config.rs` | `Config::init`, `EXAMPLE_PROJECT_CONFIG`, `global_config_path` | `config.mjs` (`EXAMPLE_PROJECT_CONFIG`), `context.mjs` (`context.dirs.config`) | 7, 1 |
-| `src/git/mod.rs` | `get_repo_root` (plan rule `W3`: write at repo root) | `git.mjs` (`repoRoot`) | 8 |
+
+`lane init` also calls `repoRoot` from `git.mjs` (unit 8) to implement the `plan.md` / `W3` rule of writing `.lane.yaml` at the repository root; Workrex `Config::init` does not call `get_repo_root`.
 
 `src/cli.rs:1344` dispatches `Commands::Init` directly to `config::Config::init()` (interactive nerdfont and status-tracking wizards at `src/cli.rs:978, 991` are dropped). No shared-code gaps exist in the plan.

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -14,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
+import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 
 const GIT_ENV = {
   ...process.env,
@@ -77,9 +79,11 @@ async function runLane(argv, { cwd, rootDir }) {
 
   let stdout = "";
   let stderr = "";
+  const driver = createTestDriver();
   const ctx = defaultContext({
     cwd,
     dirs: { config: configDir, state: stateDir },
+    driverFor: async () => driver,
     stdout: {
       write(chunk) {
         stdout += String(chunk);
@@ -95,7 +99,7 @@ async function runLane(argv, { cwd, rootDir }) {
   });
 
   const code = await main(argv, ctx);
-  return { code, stdout, stderr };
+  return { code, stdout, stderr, driver };
 }
 
 test("sync-files in a linked worktree copies files, creates relative symlinks, and links CLAUDE.local.md", async () => {
@@ -304,20 +308,69 @@ test("empty files config still succeeds and prints synced line", async () => {
   });
 });
 
-test("falls back to main worktree root config when worktree subdir does not exist in main", async () => {
+test("monorepo root CLAUDE.local.md wins when both root and subdir CLAUDE.local.md exist", async () => {
   await withTempDir(async (tmp) => {
     const repo = await initRepo(join(tmp, "main-repo"), {
-      ".gitignore": "root.env\n",
+      ".gitignore": "CLAUDE.local.md\nbackend/CLAUDE.local.md\nbackend/.env\n",
+      "backend/.lane.yaml": "files:\n  copy:\n    - .env\n",
+      "backend/index.txt": "ok\n",
+    });
+    const wt = await addWorktree(repo, join(tmp, "wt-both-claude"), "feat-both-claude");
+
+    await writeRelFile(repo, "backend/.env", "PORT=4000\n");
+    await writeRelFile(repo, "CLAUDE.local.md", "ROOT\n");
+    await writeRelFile(repo, "backend/CLAUDE.local.md", "BACKEND\n");
+
+    const res = await runLane(["sync-files"], { cwd: join(wt, "backend"), rootDir: tmp });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe("✓ Synced files to 'backend'\n");
+    expect(res.driver.calls.open).toHaveLength(0);
+
+    const claudeLink = join(wt, "backend", "CLAUDE.local.md");
+    expect((await lstat(claudeLink)).isSymbolicLink()).toBe(true);
+    expect(await realpath(claudeLink)).toBe(await realpath(join(repo, "CLAUDE.local.md")));
+    expect(await readFile(claudeLink, "utf8")).toBe("ROOT\n");
+  });
+});
+
+test("uses only global config when worktree subdir does not exist in main", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"), {
+      ".gitignore": "root.env\nglobal.env\n",
       ".lane.yaml": "files:\n  copy:\n    - root.env\n",
     });
     const wt = await addWorktree(repo, join(tmp, "wt-newdir"), "feat-newdir");
 
+    await writeRelFile(
+      tmp,
+      ".xdg-config/lane/config.yaml",
+      "files:\n  copy:\n    - global.env\n",
+    );
     await writeRelFile(wt, "new-pkg/.lane.yaml", "files:\n  copy:\n    - pkg.env\n");
     await writeRelFile(repo, "root.env", "ROOT=1\n");
+    await writeRelFile(repo, "global.env", "GLOBAL=1\n");
 
     const res = await runLane(["sync-files"], { cwd: join(wt, "new-pkg"), rootDir: tmp });
     expect(res.code).toBe(0);
     expect(res.stdout).toBe("✓ Synced files to 'wt-newdir'\n");
-    expect(await readFile(join(wt, "root.env"), "utf8")).toBe("ROOT=1\n");
+    expect(await readFile(join(wt, "global.env"), "utf8")).toBe("GLOBAL=1\n");
+    expect(existsSync(join(wt, "root.env"))).toBe(false);
+  });
+});
+
+test("per-target sync error includes the failing target path", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "main-repo"), {
+      ".gitignore": "conflict.txt\n",
+      ".lane.yaml": "files:\n  copy:\n    - conflict.txt\n",
+    });
+    const wt = await addWorktree(repo, join(tmp, "wt-fail"), "feat-fail");
+
+    await writeRelFile(repo, "conflict.txt", "file-bytes\n");
+    await mkdir(join(wt, "conflict.txt"), { recursive: true });
+
+    const res = await runLane(["sync-files", "--all"], { cwd: repo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(`Failed to sync files to ${wt}`);
   });
 });

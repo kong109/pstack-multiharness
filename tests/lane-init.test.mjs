@@ -176,6 +176,25 @@ describe("lane init", () => {
     });
   });
 
+  test("fails without writing .lane.yaml when .git/config is corrupt", async () => {
+    await withTempDir(async (tmp) => {
+      const repoDir = join(tmp, "repo");
+      const subDir = join(repoDir, "pkg");
+      const configDir = join(tmp, "xdg-config", "lane");
+      await mkdir(subDir, { recursive: true });
+      initGitRepo(repoDir);
+      await writeFile(join(repoDir, ".git", "config"), "[broken\n", "utf8");
+
+      const { code, stdout, stderr } = await runCli(["init"], { cwd: subDir, configDir });
+
+      expect(code).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr.length).toBeGreaterThan(0);
+      expect(existsSync(join(subDir, ".lane.yaml"))).toBe(false);
+      expect(existsSync(join(repoDir, ".lane.yaml"))).toBe(false);
+    });
+  });
+
   test("returns exit 2 for unknown flag or unexpected positional argument", async () => {
     await withTempDir(async (tmp) => {
       const repoDir = join(tmp, "repo");

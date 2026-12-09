@@ -4,7 +4,6 @@ import { findProjectConfig, loadConfig } from "../config.mjs";
 import { LaneError } from "../errors.mjs";
 import { syncFiles, symlinkClaudeLocalMd } from "../files.mjs";
 import {
-  inspectPath,
   mainWorktreeRoot,
   normalizeGitPath,
   repoRoot,
@@ -51,14 +50,7 @@ export async function resolveSyncPlan(context, { all }) {
   const cwdLoc = await findProjectConfig(context.local, context.cwd);
   const cwdRelDir = cwdLoc?.relDir ?? "";
 
-  let mainConfigStart = mainRoot;
-  if (cwdRelDir) {
-    const candidateConfigStart = join(mainRoot, cwdRelDir);
-    const kind = await inspectPath(context.local, candidateConfigStart);
-    if (kind === "empty" || kind === "nonempty") {
-      mainConfigStart = candidateConfigStart;
-    }
-  }
+  const mainConfigStart = cwdRelDir ? join(mainRoot, cwdRelDir) : mainRoot;
 
   const config = await loadConfig(context.local, {
     configDir: context.dirs.config,
@@ -113,14 +105,24 @@ export const command = {
     const linkRootClaude = !(await samePath(fileOpsSource, mainRoot));
 
     for (const target of targets) {
-      await syncFiles(context.local, {
-        from: fileOpsSource,
-        to: target,
-        copy: config.files.copy,
-        symlink: config.files.symlink,
-      });
       if (linkRootClaude) {
-        await symlinkClaudeLocalMd(context.local, { from: mainRoot, to: target });
+        try {
+          await symlinkClaudeLocalMd(context.local, { from: mainRoot, to: target });
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new LaneError("error", `Failed to sync CLAUDE.local.md to ${target}: ${detail}`);
+        }
+      }
+      try {
+        await syncFiles(context.local, {
+          from: fileOpsSource,
+          to: target,
+          copy: config.files.copy,
+          symlink: config.files.symlink,
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new LaneError("error", `Failed to sync files to ${target}: ${detail}`);
       }
       const name = basename(target) || target;
       context.stdout.write(`✓ Synced files to '${name}'\n`);

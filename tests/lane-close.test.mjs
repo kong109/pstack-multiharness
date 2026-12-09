@@ -665,3 +665,27 @@ test("close --help exits 0 and unknown flag or extra positional exits 2", async 
     expect(extraPos.stderr).toContain("unexpected argument");
   });
 });
+
+test("close with explicit empty string fails not-found and keeps current session alive", async () => {
+  await withTempDir(async (tmp) => {
+    const repo = await initRepo(join(tmp, "repo"));
+    const wt = await addWorktree(repo, join(tmp, "repo__worktrees", "active-wt"), "active-wt");
+    const driver = createTestDriver();
+    const sessionRef = await openTestWindow(driver, { name: "wr-active-wt", cwd: wt });
+    driver.setCurrent(sessionRef);
+
+    const { ctx } = await makeContext({ cwd: repo, rootDir: tmp, driver });
+    await seedLane(ctx, repo, wt, {
+      handle: "active-wt",
+      branch: "active-wt",
+      session: sessionRef,
+    });
+
+    const res = await runLane(["close", ""], { cwd: wt, rootDir: tmp, driver });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("Worktree '' not found. Use 'lane list' to see available worktrees.");
+    expect(await driver.alive(sessionRef)).toBe(true);
+    expect(driver.calls.close).toHaveLength(0);
+  });
+});

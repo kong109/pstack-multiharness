@@ -1,16 +1,15 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { UsageError } from "../cli.mjs";
+import { loadConfig } from "../config.mjs";
 import { LaneError } from "../errors.mjs";
 import {
   branchExists,
   defaultBranch,
-  fetchRemote,
   goneBranches,
   isClean,
   isMerged,
   isPathIgnored,
-  listRemotes,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -63,6 +62,7 @@ import { captureWorktreeIdentity, removeLane } from "../teardown.mjs";
  *   brokenAdmin: boolean,
  *   isMain: boolean,
  *   stalePointer: Pointer | null,
+ *   pointer: Pointer | null,
  * } | {
  *   kind: "remote",
  *   handle: string,
@@ -527,6 +527,7 @@ async function inspectLocalSessionState(context, lane) {
 /**
  * @param {Context} context
  * @param {Config} config
+ * @param {Config} targetConfig
  * @param {string} mainBranch
  * @param {{
  *   handle: string,
@@ -538,20 +539,23 @@ async function inspectLocalSessionState(context, lane) {
  * @param {{ keepBranch: boolean }} opts
  * @returns {Promise<{ scheduled: boolean }>}
  */
-async function executeLocalRemoval(context, config, mainBranch, target, opts) {
+async function executeLocalRemoval(context, config, targetConfig, mainBranch, target, opts) {
   const { driver, willSchedule, closingRefs } = await inspectLocalSessionState(
     context,
     target.lane,
   );
 
-  if ((config.hooks.pre_remove?.length ?? 0) > 0 && existsSync(target.worktree)) {
+  if ((targetConfig.hooks.pre_remove?.length ?? 0) > 0 && existsSync(target.worktree)) {
     context.stdout.write("Running pre-remove commands...\n");
   }
 
   const effectiveKeepBranch = opts.keepBranch || !target.branch;
 
+  const effectiveContext =
+    targetConfig === config ? context : { ...context, config: async () => targetConfig };
+
   await removeLane(
-    context,
+    effectiveContext,
     {
       lane: target.lane,
       worktree: target.worktree,
@@ -572,7 +576,7 @@ async function executeLocalRemoval(context, config, mainBranch, target, opts) {
   if (target.lane && !target.lane.headless && driver) {
     const mainWin = await driver.find(
       null,
-      sessionName(config.layout.windowPrefix, mainBranch),
+      sessionName(targetConfig.layout.windowPrefix, mainBranch),
     );
     if (mainWin && !closingRefs.has(mainWin)) {
       await driver.focus(mainWin);
@@ -622,13 +626,14 @@ async function runBulkRemoval(context, mode, { force, keepBranch }) {
   /** @type {Set<string> | null} */
   let goneSet = null;
   if (mode === "gone") {
-    const remotes = await listRemotes(context.local, mainRoot);
-    if (remotes.length === 0) {
-      context.stdout.write(spec.emptyScanMessage);
-      return 0;
+    const fetchRes = await context.local.exec(["git", "fetch", "--prune"], {
+      cwd: context.cwd,
+      env: { GIT_TERMINAL_PROMPT: "0" },
+    });
+    if (fetchRes.code !== 0) {
+      const detail = fetchRes.stderr.trim() || fetchRes.stdout.trim() || `exit ${fetchRes.code}`;
+      throw new LaneError("error", `Failed to fetch with prune: ${detail}`);
     }
-    const remoteName = remotes.includes("origin") ? "origin" : remotes[0];
-    await fetchRemote(context.local, mainRoot, remoteName, { prune: true });
     goneSet = new Set(await goneBranches(context.local, mainRoot));
     if (goneSet.size === 0) {
       context.stdout.write(spec.emptyScanMessage);
@@ -772,6 +777,7 @@ async function runBulkRemoval(context, mode, { force, keepBranch }) {
       const { scheduled } = await executeLocalRemoval(
         context,
         config,
+        config,
         mainBranch,
         {
           handle,
@@ -801,7 +807,6 @@ async function runBulkRemoval(context, mode, { force, keepBranch }) {
     for (const f of failures) {
       context.stderr.write(`  - ${f.label}: ${f.error}\n`);
     }
-    return 1;
   }
 
   return 0;
@@ -812,11 +817,17 @@ async function runBulkRemoval(context, mode, { force, keepBranch }) {
  * @param {string | null} rawName
  * @param {LocalRepoInfo} localRepo
  * @param {Config} config
+ * @param {Pointer[]} pointersBefore
  * @returns {Promise<ResolvedTarget>}
  */
-async function resolveSpecifiedTarget(context, rawName, localRepo, config) {
+async function resolveSpecifiedTarget(context, rawName, localRepo, config, pointersBefore) {
+  if (rawName === "") {
+    throw new LaneError(
+      "error",
+      "Worktree '' not found. Use 'lane list' to see available worktrees.",
+    );
+  }
   const isWin = context.local.os === "windows";
-  const pointersBefore = (await listPointers(context)).filter((p) => !p.forgotten);
 
   try {
     const found = await findTarget(context, rawName);
@@ -833,6 +844,7 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config) {
       };
     }
 
+    const existsWithGitDir = (await probeGitDir(context.local, found.worktree)) !== null;
     const isMain = Boolean(
       localRepo.mainRoot && sameLocalPath(found.worktree, localRepo.mainRoot, isWin),
     );
@@ -847,16 +859,20 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config) {
       matchingLocalPtr?.handle ||
       pathBaseName(found.worktree) ||
       String(rawName ?? "");
+    const branch = existsWithGitDir
+      ? (found.branch ?? null)
+      : (found.branch ?? found.lane?.branch ?? null);
 
     return {
       kind: "local",
       handle,
       worktree: found.worktree,
-      branch: found.branch ?? found.lane?.branch ?? null,
+      branch,
       lane: found.lane,
       brokenAdmin: false,
       isMain,
       stalePointer: matchingLocalPtr,
+      pointer: matchingLocalPtr,
     };
   } catch (err) {
     if (!(err instanceof LaneError)) {
@@ -898,6 +914,7 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config) {
             brokenAdmin: false,
             isMain: false,
             stalePointer: null,
+            pointer: ptr,
           };
         }
       }
@@ -942,6 +959,7 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config) {
             brokenAdmin: true,
             isMain: false,
             stalePointer: stalePtr,
+            pointer: stalePtr,
           };
         }
       } else if (rawName === null && !localRepo.inRepo) {
@@ -964,6 +982,7 @@ async function resolveSpecifiedTarget(context, rawName, localRepo, config) {
               brokenAdmin: true,
               isMain: false,
               stalePointer: stalePtr,
+              pointer: stalePtr,
             };
           }
         } catch {}
@@ -1068,10 +1087,18 @@ async function executeRemoteRemoval(context, config, localRepo, target, { force,
             }
           };
 
+          const targetProject = lane?.project ?? target.pointer?.project ?? null;
+          const sameProjectLocalRepo = Boolean(
+            localRepo.inRepo &&
+              localRepo.mainRoot &&
+              localRepo.project &&
+              targetProject &&
+              localRepo.project === targetProject,
+          );
           for (const p of status.staged) addDirty(p);
           for (const p of status.unstaged) addDirty(p);
           for (const p of status.untracked) {
-            if (localRepo.inRepo && localRepo.mainRoot) {
+            if (sameProjectLocalRepo && localRepo.mainRoot) {
               if (await isPathIgnored(context.local, localRepo.mainRoot, p)) {
                 continue;
               }
@@ -1165,6 +1192,85 @@ async function executeRemoteRemoval(context, config, localRepo, target, { force,
 
 /**
  * @param {Context} context
+ * @param {Extract<ResolvedTarget, { kind: "local" }>} target
+ * @param {LocalRepoInfo} localRepo
+ * @returns {Promise<string | null>}
+ */
+async function resolveTargetMainRoot(context, target, localRepo) {
+  if (!target.brokenAdmin && (await probeGitDir(context.local, target.worktree)) !== null) {
+    try {
+      return await mainWorktreeRoot(context.local, target.worktree);
+    } catch {}
+  }
+
+  if (target.brokenAdmin) {
+    try {
+      const identity = await captureWorktreeIdentity(context.local, target.worktree, {
+        allowBrokenAdmin: true,
+      });
+      if (identity.repo) return identity.repo;
+    } catch {}
+  }
+
+  const controllerRoot =
+    target.pointer?.controllerRoot ?? target.stalePointer?.controllerRoot ?? null;
+  if (controllerRoot && (await probeGitDir(context.local, controllerRoot)) !== null) {
+    try {
+      return await mainWorktreeRoot(context.local, controllerRoot);
+    } catch {}
+  }
+
+  const containerRepo = containerRepoNameFromPath(target.worktree);
+  if (containerRepo) {
+    const siblingRepo = join(pathDirName(pathDirName(target.worktree)), containerRepo);
+    if ((await probeGitDir(context.local, siblingRepo)) !== null) {
+      try {
+        return await mainWorktreeRoot(context.local, siblingRepo);
+      } catch {}
+    }
+  }
+
+  if (
+    localRepo.inRepo &&
+    localRepo.mainRoot &&
+    (!target.lane?.project || !localRepo.project || target.lane.project === localRepo.project)
+  ) {
+    return localRepo.mainRoot;
+  }
+
+  return null;
+}
+
+/**
+ * @param {{
+ *   target: Extract<ResolvedTarget, { kind: "local" }>,
+ *   mainRoot: string | null,
+ *   mainBranch: string,
+ * }} item
+ * @param {{ keepBranch: boolean, isWin: boolean }} opts
+ */
+function assertLocalTargetRemovable(item, { keepBranch, isWin }) {
+  const { target, mainRoot, mainBranch } = item;
+  if (target.isMain || (mainRoot && sameLocalPath(target.worktree, mainRoot, isWin))) {
+    const msg =
+      target.branch && mainRoot
+        ? `Cannot remove branch '${target.branch}' because it is checked out in the main worktree at '${mainRoot}'. Switch the main worktree to a different branch first, or create a linked worktree for '${target.branch}'.`
+        : "Cannot remove the main worktree";
+    throw new LaneError("error", msg);
+  }
+  if (target.brokenAdmin && !keepBranch) {
+    throw new LaneError(
+      "error",
+      `Worktree '${target.handle}' has broken Git metadata, so its branch cannot be determined. Use --keep-branch to remove only the worktree directory.`,
+    );
+  }
+  if (target.branch && target.branch === mainBranch) {
+    throw new LaneError("error", `Cannot delete the main branch ('${mainBranch}')`);
+  }
+}
+
+/**
+ * @param {Context} context
  * @param {Array<string | null>} names
  * @param {{ force: boolean, keepBranch: boolean }} opts
  * @returns {Promise<number>}
@@ -1173,13 +1279,20 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
   const isWin = context.local.os === "windows";
   const config = await context.config();
   const localRepo = await inspectLocalRepoInfo(context);
+  const batchPointersBefore = (await listPointers(context)).filter((p) => !p.forgotten);
 
   /** @type {ResolvedTarget[]} */
   const resolved = [];
   const seenKeys = new Set();
 
   for (const rawName of names) {
-    const target = await resolveSpecifiedTarget(context, rawName, localRepo, config);
+    const target = await resolveSpecifiedTarget(
+      context,
+      rawName,
+      localRepo,
+      config,
+      batchPointersBefore,
+    );
     const key =
       target.kind === "local"
         ? `local\0${canonLocal(target.worktree)}`
@@ -1215,41 +1328,24 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
   }
 
   if (localTargets.length > 0) {
-    /** @type {Array<{ target: Extract<ResolvedTarget, { kind: "local" }>, mainRoot: string | null, mainBranch: string }>} */
+    /** @type {Array<{ target: Extract<ResolvedTarget, { kind: "local" }>, mainRoot: string | null, mainBranch: string, targetConfig: Config }>} */
     const preparedLocals = [];
 
     for (const t of localTargets) {
-      let targetMainRoot = localRepo.mainRoot;
-      if (!targetMainRoot && !t.brokenAdmin && (await probeGitDir(context.local, t.worktree)) !== null) {
-        try {
-          targetMainRoot = await mainWorktreeRoot(context.local, t.worktree);
-        } catch {}
-      }
+      const targetMainRoot = await resolveTargetMainRoot(context, t, localRepo);
+      const targetConfig =
+        targetMainRoot && (!localRepo.mainRoot || !sameLocalPath(targetMainRoot, localRepo.mainRoot, isWin))
+          ? await loadConfig(context.local, { configDir: context.dirs.config, cwd: targetMainRoot })
+          : config;
       const targetMainBranch = targetMainRoot
-        ? await resolveMainBranch(context.local, targetMainRoot, config)
-        : config.main_branch || "main";
-
-      if (t.isMain || (targetMainRoot && sameLocalPath(t.worktree, targetMainRoot, isWin))) {
-        const msg =
-          t.branch && targetMainRoot
-            ? `Cannot remove branch '${t.branch}' because it is checked out in the main worktree at '${targetMainRoot}'. Switch the main worktree to a different branch first, or create a linked worktree for '${t.branch}'.`
-            : "Cannot remove the main worktree";
-        throw new LaneError("error", msg);
-      }
-      if (t.branch && t.branch === targetMainBranch) {
-        throw new LaneError("error", `Cannot delete the main branch ('${targetMainBranch}')`);
-      }
-      if (t.brokenAdmin && !keepBranch) {
-        throw new LaneError(
-          "error",
-          `Worktree '${t.handle}' has broken Git metadata, so its branch cannot be determined. Use --keep-branch to remove only the worktree directory.`,
-        );
-      }
+        ? await resolveMainBranch(context.local, targetMainRoot, targetConfig)
+        : targetConfig.main_branch || "main";
 
       preparedLocals.push({
         target: t,
         mainRoot: targetMainRoot,
         mainBranch: targetMainBranch,
+        targetConfig,
       });
     }
 
@@ -1260,7 +1356,7 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
       const unmerged = [];
 
       for (const item of preparedLocals) {
-        const { target, mainRoot, mainBranch } = item;
+        const { target, mainRoot, mainBranch, targetConfig } = item;
         if (!target.brokenAdmin && (await probeGitDir(context.local, target.worktree)) !== null) {
           const status = await isClean(context.local, target.worktree);
           if (hasDirtyEntries(status)) {
@@ -1268,9 +1364,15 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
             continue;
           }
         }
+        if (target.brokenAdmin && !keepBranch) {
+          throw new LaneError(
+            "error",
+            `Worktree '${target.handle}' has broken Git metadata, so its branch cannot be determined. Use --keep-branch to remove only the worktree directory.`,
+          );
+        }
         if (
           !keepBranch &&
-          config.confirm_unmerged_removal &&
+          targetConfig.confirm_unmerged_removal &&
           target.branch &&
           mainRoot &&
           (await localBranchExists(context.local, mainRoot, target.branch))
@@ -1340,7 +1442,8 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
       const failed = [];
       for (const item of orderedLocals) {
         try {
-          await executeLocalRemoval(context, config, item.mainBranch, item.target, {
+          assertLocalTargetRemovable(item, { keepBranch, isWin });
+          await executeLocalRemoval(context, config, item.targetConfig, item.mainBranch, item.target, {
             keepBranch,
           });
         } catch (err) {
@@ -1357,7 +1460,8 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
       }
     } else {
       for (const item of orderedLocals) {
-        await executeLocalRemoval(context, config, item.mainBranch, item.target, {
+        assertLocalTargetRemovable(item, { keepBranch, isWin });
+        await executeLocalRemoval(context, config, item.targetConfig, item.mainBranch, item.target, {
           keepBranch,
         });
       }

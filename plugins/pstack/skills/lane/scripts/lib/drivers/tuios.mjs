@@ -2480,7 +2480,7 @@ export function createDriver(deps = {}) {
       if (typeof opts.parentSession === "string" && opts.parentSession.includes("\0")) {
         throw new LaneError("error", "open parentSession must not contain NUL bytes");
       }
-      if (typeof opts.parentSession === "string" && opts.parentSession !== opts.parentSession.trim()) {
+      if (typeof opts.parentSession === "string" && /^[\s\u0085]|[\s\u0085]$/.test(opts.parentSession)) {
         throw new LaneError("error", "open parentSession must not have leading or trailing whitespace");
       }
       const requestedParent =
@@ -2576,7 +2576,7 @@ export function createDriver(deps = {}) {
 
       const rollbackOpen = async () => {
         if (!sessionName) return;
-        if (createdNewSession) {
+        if (opts.mode === "session" && createdNewSession) {
           await transport.call(host, "kill-session", { session: sessionName }).catch(() => {});
           return;
         }

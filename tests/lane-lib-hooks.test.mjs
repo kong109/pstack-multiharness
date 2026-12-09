@@ -887,6 +887,27 @@ describe("syncFiles, resolveFileOperations, and symlinkClaudeLocalMd", () => {
     expect(await readFile(join(from, "shared-dir", "data.txt"), "utf8")).toBe("v1");
   });
 
+  test("preserves contents when copying a top-level source symlink that resolves through a destination symlink", async () => {
+    const base = await makeTempDir();
+    const from = join(base, "from");
+    const to = join(base, "to");
+    const original = join(to, "original");
+    await mkdir(from, { recursive: true });
+    await mkdir(original, { recursive: true });
+    await writeFile(join(original, "notes.txt"), "chained-notes");
+
+    await symlink(original, join(to, "D"));
+    await symlink(join(to, "D"), join(from, "D"));
+
+    const io = makeLocalIo(base);
+    await syncFiles(io, { from, to, copy: ["D"], symlink: [] });
+
+    const destMeta = await lstat(join(to, "D"));
+    expect(destMeta.isSymbolicLink()).toBe(false);
+    expect(destMeta.isDirectory()).toBe(true);
+    expect(await readFile(join(to, "D", "notes.txt"), "utf8")).toBe("chained-notes");
+  });
+
   test("copies files whose names contain a colon on POSIX in resolveFileOperations, syncFiles, and sendFiles", async () => {
     if (process.platform === "win32") return;
     const base = await makeTempDir();
@@ -1489,6 +1510,45 @@ describe("sendFiles", () => {
     await sendFiles(localIo, hostIo, {
       from: sharedDir,
       to: aliasDir,
+      seedDir,
+      copy: ["link.txt"],
+      symlink: ["target.txt"],
+    });
+
+    expect(putCalls).toEqual([]);
+    expect((await lstat(join(sharedDir, "link.txt"))).isSymbolicLink()).toBe(true);
+    expect(await readlink(join(sharedDir, "link.txt"))).toBe("target.txt");
+    expect((await lstat(join(sharedDir, "target.txt"))).isSymbolicLink()).toBe(false);
+    expect(await readFile(join(sharedDir, "target.txt"), "utf8")).toBe("real-target");
+  });
+
+  test("skips same-machine entries in sendFiles when destination uses a case-variant alias on case-insensitive filesystems", async () => {
+    const base = await makeTempDir();
+    const sharedDir = join(base, "shared");
+    const caseAlias = join(base, "Shared");
+    const seedDir = join(base, "seeds");
+    await mkdir(sharedDir, { recursive: true });
+    await writeFile(join(sharedDir, "target.txt"), "real-target");
+    await symlink("target.txt", join(sharedDir, "link.txt"));
+
+    let isCaseInsensitive = false;
+    try {
+      const [s1, s2] = await Promise.all([
+        stat(sharedDir, { bigint: true }),
+        stat(caseAlias, { bigint: true }),
+      ]);
+      isCaseInsensitive = s1.dev === s2.dev && s1.ino === s2.ino;
+    } catch {
+      isCaseInsensitive = false;
+    }
+    if (!isCaseInsensitive) return;
+
+    const localIo = makeLocalIo(base);
+    const { io: hostIo, putCalls } = makeSpyHostIo("linux");
+
+    await sendFiles(localIo, hostIo, {
+      from: sharedDir,
+      to: caseAlias,
       seedDir,
       copy: ["link.txt"],
       symlink: ["target.txt"],

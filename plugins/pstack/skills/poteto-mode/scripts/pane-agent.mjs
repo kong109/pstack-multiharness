@@ -404,12 +404,13 @@ async function settle(state, driver, ref, { fresh, timeoutMs, turnAt = state.tur
   }
 }
 
-async function submitText(state, driver, ref, text, timeoutMs, deps) {
+async function submitText(state, driver, ref, text, timeoutMs, deps, { beforeSend, onDelivered } = {}) {
   let before = null;
   try {
     before = await driver.status(ref);
   } catch {}
-  if (before?.state === "blocked") return { kind: "blocked" };
+  if (before?.state === "blocked") return { kind: "blocked", preSendBlocked: true };
+  beforeSend?.();
   try {
     await driver.send(ref, text, { submit: true, paste: true });
   } catch (error) {
@@ -417,6 +418,7 @@ async function submitText(state, driver, ref, text, timeoutMs, deps) {
     if (!stillAlive) return { kind: "gone" };
     return { kind: "error", detail: error?.message ?? String(error) };
   }
+  onDelivered?.();
   state.awaitTurn = true;
   state.turnAt = deps.clock.now();
   state.turnBaseline = before ? { state: before.state, changedAt: before.changedAt } : null;
@@ -573,34 +575,33 @@ async function closePane(state, driver, deps) {
   return closed;
 }
 
-function matchesLegacyTmuxServer(server, env) {
-  if (!server) return true;
-  if (typeof env.TMUX !== "string" || !env.TMUX) return false;
-  const a = String(server).split(",");
-  const b = env.TMUX.split(",");
-  if (a[0] !== b[0]) return false;
-  return a.length < 2 || b.length < 2 || a[1] === b[1];
+function parseTmuxServer(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  const last = raw.lastIndexOf(",");
+  const prev = last > 0 ? raw.lastIndexOf(",", last - 1) : -1;
+  if (prev > 0) return { socket: raw.slice(0, prev), pid: raw.slice(prev + 1, last) };
+  return { socket: raw, pid: null };
 }
 
-function isAncestorAgent(ancestor, descendant, byName) {
-  if (!descendant.name.startsWith(`${ancestor.name}-`)) return false;
-  let cur = descendant;
-  while (cur) {
-    if (cur.parent?.pane && cur.parent.pane === ancestor.ids?.pane) return true;
-    const parentName = [...byName.keys()]
-      .filter((n) => cur.name.startsWith(`${n}-`))
-      .sort((a, b) => b.length - a.length)[0];
-    if (!parentName) return false;
-    if (parentName === ancestor.name && cur.ids?.split) return true;
-    cur = byName.get(parentName);
-  }
-  return false;
+function matchesLegacyTmuxServer(server, env) {
+  if (!server) return true;
+  const a = parseTmuxServer(String(server));
+  const b = parseTmuxServer(env.TMUX);
+  if (!a || !b || a.socket !== b.socket) return false;
+  return a.pid === null || b.pid === null || a.pid === b.pid;
+}
+
+function isRexTabAncestor(ancestor, descendant) {
+  return ancestor.mux === "rex"
+    && descendant.mux === "rex"
+    && !ancestor.ids?.split
+    && Boolean(descendant.ids?.split)
+    && descendant.name.startsWith(`${ancestor.name}-`);
 }
 
 function disambiguateNestedMatches(matches) {
-  const byName = new Map(matches.map((m) => [m.name, m]));
   const innermost = matches.filter((candidate) =>
-    matches.every((other) => other === candidate || isAncestorAgent(other, candidate, byName)),
+    matches.every((other) => other === candidate || isRexTabAncestor(other, candidate)),
   );
   return innermost.length === 1 ? innermost[0] : null;
 }
@@ -765,6 +766,21 @@ export async function waitFor(name, options = {}, deps) {
   return conclude(state, driver, ref, await withBrief(state, driver, ref, settled, timeoutMs, deps), { timeoutMs }, deps);
 }
 
+async function blockedVerdict(state, driver, ref) {
+  const base = {
+    name: state.name, mux: driver.id, harness: state.harness, model: state.model,
+    ...(state.worktree && { worktree: state.worktree.path, route: state.worktree.workrex ? "workrex" : "git" }),
+  };
+  const questionFile = join(state.run, "question.md");
+  const questionId = pendingQuestion(state.run);
+  if (questionId !== null) {
+    state.questionSeen = Number(questionId);
+    saveState(state);
+    return { ...base, verdict: "blocked", screen: await peekScreen(driver, ref), question: readFileSync(questionFile, "utf8"), questionFile, questionId };
+  }
+  return { ...base, verdict: "blocked", screen: await peekScreen(driver, ref) };
+}
+
 export async function send(name, { text, keys, answer, timeoutMs = DEFAULT_WAIT_MS }, deps) {
   deps = resolveDeps(deps);
   if (Boolean(text) === Boolean(keys)) throw new Error("send takes exactly one of --text or --keys");
@@ -782,27 +798,39 @@ export async function send(name, { text, keys, answer, timeoutMs = DEFAULT_WAIT_
   }
   const driver = await getDriver(state.mux, deps);
   const ref = await resolveStateRef(driver, state);
-  if (text) {
-    const current = await driver.status(ref).catch(() => null);
-    if (current?.state === "blocked") {
-      return conclude(state, driver, ref, { kind: "blocked" }, { timeoutMs }, deps);
+  const archiveReports = () => {
+    for (const file of ["question.md", "result.md"]) {
+      if (existsSync(join(state.run, file))) renameSync(join(state.run, file), join(state.run, `${file}.prev`));
     }
+  };
+  if (keys) {
+    archiveReports();
+    const settled = await withBrief(state, driver, ref, await sendKeys(state, driver, ref, keys.split(/\s+/).filter(Boolean), timeoutMs, deps), timeoutMs, deps);
+    return conclude(state, driver, ref, settled, { timeoutMs }, deps);
   }
-  for (const file of ["question.md", "result.md"]) {
-    if (existsSync(join(state.run, file))) renameSync(join(state.run, file), join(state.run, `${file}.prev`));
-  }
-  if (text) {
-    state.nudged = false;
-    saveState(state);
-  }
-  const settled = keys
-    ? await withBrief(state, driver, ref, await sendKeys(state, driver, ref, keys.split(/\s+/).filter(Boolean), timeoutMs, deps), timeoutMs, deps)
-    : await submitText(state, driver, ref, /^\s*-/.test(text) ? ` ${text}` : text, timeoutMs, deps);
   const answering = answer ?? pending;
-  if (text && answering !== null && settled.kind !== "error" && settled.kind !== "blocked") {
-    state.answered = answering;
-    saveState(state);
-  }
+  const settled = await submitText(
+    state,
+    driver,
+    ref,
+    /^\s*-/.test(text) ? ` ${text}` : text,
+    timeoutMs,
+    deps,
+    {
+      beforeSend() {
+        archiveReports();
+        state.nudged = false;
+        saveState(state);
+      },
+      onDelivered() {
+        if (answering !== null) {
+          state.answered = answering;
+          saveState(state);
+        }
+      },
+    },
+  );
+  if (settled.preSendBlocked) return blockedVerdict(state, driver, ref);
   return conclude(state, driver, ref, settled, { timeoutMs }, deps);
 }
 
@@ -874,7 +902,8 @@ async function finishedOpen(deps) {
   const mine = [];
   for (const s of candidates) {
     const parentMux = s.parent.mux ?? s.mux;
-    if (parentMux === "tmux" && s.parent.server && !matchesLegacyTmuxServer(s.parent.server, deps.env)) continue;
+    const legacyServer = s.parent.server ?? s.ids?.server;
+    if (parentMux === "tmux" && legacyServer && !matchesLegacyTmuxServer(legacyServer, deps.env)) continue;
     try {
       const driver = await getDriver(parentMux, deps);
       const parentRef = await resolveId(driver, s.parent.pane);

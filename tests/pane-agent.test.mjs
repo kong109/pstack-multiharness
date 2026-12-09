@@ -1626,15 +1626,20 @@ test("close retains the run directory when driver.close/alive or legacy adopt fa
 
 test("send --text refuses to type into a blocked pane, preserves question.md, and does not mark answered", async () => {
   let isBlocked = false;
+  let sentCount = 0;
   const { driver, calls } = makeDriver("herdr", {
+    send: () => { sentCount += 1; },
     status: () => {
-      if (!existsSync(join(runDir(), "question.md")) && !existsSync(join(runDir(), "result.md"))) {
+      if (sentCount > 0) {
+        write("result.md", "answered\n");
+        return obs("done", { at: 5000 });
+      }
+      if (!existsSync(join(runDir(), "question.md"))) {
         write("question.md", "Which branch?\n");
         return obs("done", { at: 1000 });
       }
       if (isBlocked) return obs("blocked", { at: 2000 });
-      write("result.md", "answered\n");
-      return obs("done", { at: 5000 });
+      return obs("done", { at: 1000 });
     },
     capture: "Allow Bash? [y/n]\n",
   });
@@ -1737,4 +1742,112 @@ test("send --keys normalizes lowercase c-c and c-d to C-c and C-d", async () => 
   await launch(options({ wait: false }), deps);
   await send("arena-a", { keys: "c-c c-d esc" }, deps);
   expect(calls.keys[0].keys).toEqual(["C-c", "C-d", "Escape"]);
+});
+
+test("finishedOpen and closeFinished ignore legacy tmux workers from another server via ids.server", async () => {
+  mkdirSync(runDir("foreign-fin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("foreign-fin"), "state.json"), JSON.stringify({
+    name: "foreign-fin", mux: "tmux", run: runDir("foreign-fin"),
+    delivered: new Date().toISOString(),
+    parent: { mux: "tmux", pane: "%0" },
+    ids: { pane: "%5", window: "@5", server: "/tmp/tmux-501/sockA,1,0" },
+  }));
+  const { driver, calls } = makeDriver("tmux", {
+    adopt: { "%0": "tmux:window:@0:%0:2", "@5": "tmux:window:@5:%5:2" },
+    isCurrent: (ref) => ref === "tmux:window:@0:%0:2",
+  });
+  const foreignDeps = { driverFor: driverMap({ tmux: driver }), env: tmuxEnv({ TMUX: "/tmp/tmux-501/sockB,2,0" }), clock: fakeClock() };
+  expect((await list(foreignDeps)).some((a) => a.finished)).toBe(false);
+  expect((await closeFinished(foreignDeps)).closed).toEqual([]);
+  expect(calls.close).toEqual([]);
+
+  const sameDeps = { driverFor: driverMap({ tmux: driver }), env: tmuxEnv({ TMUX: "/tmp/tmux-501/sockA,1,0" }), clock: fakeClock() };
+  expect((await list(sameDeps)).find((a) => a.name === "foreign-fin")?.finished).toBe(true);
+});
+
+test("send --text on a blocked pane with a prior result.md returns blocked (not stale done) and uses one pre-send status read", async () => {
+  let blocked = false;
+  let statusCallsDuringSend = 0;
+  let tracking = false;
+  const { driver, calls } = makeDriver("herdr", {
+    status: () => {
+      if (tracking) statusCallsDuringSend += 1;
+      if (blocked) return obs("blocked", { at: 2000 });
+      write("result.md", "old turn output\n");
+      return obs("done", { at: 1000 });
+    },
+    capture: "Confirm dialog? [y/n]\n",
+  });
+  const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
+  expect(await launch(options(), deps)).toMatchObject({ verdict: "done", result: "old turn output\n" });
+
+  blocked = true;
+  tracking = true;
+  const out = await send("arena-a", { text: "follow up" }, deps);
+  expect(out).toMatchObject({ verdict: "blocked", screen: "Confirm dialog? [y/n]" });
+  expect(out.result).toBeUndefined();
+  expect(statusCallsDuringSend).toBe(1);
+  expect(calls.send).toHaveLength(0);
+  expect(readFileSync(join(runDir(), "result.md"), "utf8")).toBe("old turn output\n");
+  expect(existsSync(join(runDir(), "result.md.prev"))).toBe(false);
+});
+
+test("an answer delivered before the pane blocks during settle is marked answered so retry returns stale", async () => {
+  const { driver, calls } = makeDriver("herdr", {
+    status: [
+      () => { write("question.md", "Which branch?\n"); return obs("done", { at: 1000 }); },
+      obs("done", { at: 1000 }),
+      obs("blocked", { at: 2000 }),
+    ],
+    capture: "Allow Bash after answer? [y/n]\n",
+  });
+  const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
+  const asked = await launch(options(), deps);
+  expect(asked.verdict).toBe("question");
+
+  const first = await send("arena-a", { text: "main", answer: asked.questionId }, deps);
+  expect(first).toMatchObject({ verdict: "blocked", screen: "Allow Bash after answer? [y/n]" });
+  expect(calls.send).toHaveLength(1);
+  expect(savedState().answered).toBe(asked.questionId);
+
+  const retry = await send("arena-a", { text: "main", answer: asked.questionId }, deps);
+  expect(retry).toEqual({ name: "arena-a", verdict: "stale", detail: `question ${asked.questionId} was already answered` });
+  expect(calls.send).toHaveLength(1);
+});
+
+test("legacy tmux server matching handles comma-containing socket paths", async () => {
+  mkdirSync(runDir("comma-srv"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("comma-srv"), "state.json"), JSON.stringify({
+    name: "comma-srv", mux: "tmux", run: runDir("comma-srv"),
+    ids: { pane: "%2", window: "@2", server: "/tmp/dev,sockets,A,11,0" },
+  }));
+  const { driver } = makeDriver("tmux", {
+    adopt: { "%2": "tmux:window:@2:%2:11" },
+    isCurrent: (ref) => ref === "tmux:window:@2:%2:11",
+  });
+  const depsFor = (TMUX) => ({ driverFor: driverMap({ tmux: driver }), env: tmuxEnv({ TMUX, TMUX_PANE: "%2" }), clock: fakeClock() });
+  expect(await selfState(depsFor("/tmp/dev,sockets,B,10,0"))).toBeNull();
+  expect(await selfState(depsFor("/tmp/dev,sockets,A,99,0"))).toBeNull();
+  expect((await selfState(depsFor("/tmp/dev,sockets,A,11,2")))?.name).toBe("comma-srv");
+});
+
+test("selfState rejects duplicate split siblings and cross-mux prefix collisions", async () => {
+  mkdirSync(runDir("seat"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("seat"), "state.json"), JSON.stringify({
+    name: "seat", mux: "rex", run: runDir("seat"), ids: { pane: "rex:1:same", split: true },
+  }));
+  mkdirSync(runDir("seat-fix"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("seat-fix"), "state.json"), JSON.stringify({
+    name: "seat-fix", mux: "rex", run: runDir("seat-fix"), ids: { pane: "rex:1:same", split: true },
+  }));
+  const { driver: rex } = makeDriver("rex", { alive: () => true, isCurrent: () => true });
+  await expect(selfState({ driverFor: driverMap({ rex }), env: rexEnv(), clock: fakeClock() }))
+    .rejects.toThrow("More than one live pane agent claims this pane (seat, seat-fix)");
+
+  writeFileSync(join(runDir("seat"), "state.json"), JSON.stringify({
+    name: "seat", mux: "tmux", run: runDir("seat"), ids: { pane: "tmux:pane:%1:%1:1" },
+  }));
+  const { driver: tmux } = makeDriver("tmux", { alive: () => true, isCurrent: () => true });
+  await expect(selfState({ driverFor: driverMap({ rex, tmux }), env: { ...rexEnv(), ...tmuxEnv() }, clock: fakeClock() }))
+    .rejects.toThrow("More than one live pane agent claims this pane (seat, seat-fix)");
 });

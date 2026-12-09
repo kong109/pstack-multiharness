@@ -21,7 +21,8 @@ import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/driv
 import { parseYaml } from "../plugins/pstack/skills/lane/scripts/lib/yaml.mjs";
 import { parseCliArgs, runParity } from "../tools/lane-parity.mjs";
 import { expandCase } from "../tools/lane-parity/cases.mjs";
-import { ParityLeakError, detectLeakage, formatCaseLine } from "../tools/lane-parity/compare.mjs";
+import { ParityLeakError, compareFacts, detectLeakage, formatCaseLine } from "../tools/lane-parity/compare.mjs";
+import { cases as addCases } from "../tools/lane-parity/cases/add.mjs";
 import {
   assertLaunchGuard,
   buildToolConfigs,
@@ -1461,7 +1462,13 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     });
 
     expect(facts.session).toEqual([
-      { kind: "session", label: `wr-${runPrefix}-feat`, windowCount: 1, blockCount: 1 },
+      {
+        kind: "session",
+        label: `wr-${runPrefix}-feat`,
+        firstWindowLabel: "main",
+        windowCount: 1,
+        blockCount: 1,
+      },
       { kind: "window", label: `wr-${runPrefix}-win`, windowCount: 1, blockCount: 1 },
     ]);
 
@@ -1557,7 +1564,7 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     expect(rexCalls.some((c) => c[4] === "session.destroy" && c[5].includes("11111111"))).toBe(false);
   });
 
-  test("collectHostFacts reports Workrex hashed remote Rex sessions as wr-prefixed sessions matching lane", async () => {
+  test("collectHostFacts reports Workrex hashed remote Rex sessions truthfully as <WORKREX_NODE_SESSION> with firstWindowLabel", async () => {
     const runPrefix = "probe-86-rem01";
     const sessionsState = new Map([
       [
@@ -1633,10 +1640,87 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     });
 
     expect(facts.session).toEqual([
-      { kind: "session", label: `wr-${runPrefix}-pref`, windowCount: 1, blockCount: 1 },
-      { kind: "session", label: `wr-${runPrefix}-rem`, windowCount: 1, blockCount: 1 },
+      {
+        kind: "session",
+        label: "<WORKREX_NODE_SESSION>",
+        firstWindowLabel: `${runPrefix}-rem`,
+        windowCount: 1,
+        blockCount: 1,
+      },
+      {
+        kind: "session",
+        label: "<WORKREX_NODE_SESSION>",
+        firstWindowLabel: `wr-${runPrefix}-pref`,
+        windowCount: 1,
+        blockCount: 1,
+      },
       { kind: "window", label: `wr-${runPrefix}-win`, windowCount: 1, blockCount: 1 },
     ]);
+
+    expect(() =>
+      detectLeakage(
+        { session: facts.session },
+        { prefix: runPrefix, repoDir: "/tmp/repo", worktreeDir: "/tmp/wt", command: "add" },
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      detectLeakage(
+        {
+          session: [
+            {
+              kind: "session",
+              label: "<WORKREX_NODE_SESSION>",
+              firstWindowLabel: "foreign-window",
+              windowCount: 1,
+              blockCount: 1,
+            },
+          ],
+        },
+        { prefix: runPrefix, repoDir: "/tmp/repo", worktreeDir: "/tmp/wt", command: "add" },
+      ),
+    ).toThrow(ParityLeakError);
+
+    expect(normalizeString("session wrdeadbeef.x1a2b-0 ready", { prefix: runPrefix })).toBe(
+      "session <WORKREX_NODE_SESSION> ready",
+    );
+
+    const addRemoteBasic = addCases.find((c) => c.name === "add-remote-basic");
+    expect(addRemoteBasic?.expectedDifference).toBeTruthy();
+    expect(addRemoteBasic?.expectedDifference).not.toMatch(/#\d+/);
+    const compared = compareFacts(
+      addRemoteBasic,
+      {
+        exit: 0,
+        worktrees: [],
+        branches: [],
+        session: [
+          {
+            kind: "session",
+            label: "<WORKREX_NODE_SESSION>",
+            firstWindowLabel: "<PREFIX>-rem",
+            windowCount: 1,
+            blockCount: 1,
+          },
+        ],
+      },
+      {
+        exit: 0,
+        worktrees: [],
+        branches: [],
+        session: [
+          {
+            kind: "session",
+            label: "wr-<PREFIX>-rem",
+            firstWindowLabel: null,
+            windowCount: 1,
+            blockCount: 1,
+          },
+        ],
+      },
+    );
+    expect(compared.status).toBe("expected-difference");
+    expect(compared.firstDiff?.fact).toBe("session");
   });
 
   test("collectHostFacts keeps tool=lane window inside an existing hashed Rex session as kind window", async () => {

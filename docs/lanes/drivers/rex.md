@@ -193,7 +193,9 @@ Unit 12 implements all 19 methods of `LaneDriver` in `plugins/pstack/skills/lane
 
 Each session reference is an opaque, self-contained `rex:1:<base64url>` string that encodes `{ v: 1, kind, host, sessionId, windowId, blockId }`. `kind` is `"session"` for session-mode `open`, `"window"` for window-mode `open`, and `"pane"` for `split` or adopted block IDs. `close`, `rename`, `focus`, and `isCurrent` branch on `kind` so closing a split closes only that block, closing a window-mode lane closes only that window, and closing a session-mode lane kills the whole session.
 
-For a window reference, `isCurrent` matches the session, window, and block encoded in the reference. A split child in the same window matches its own pane reference. A session reference still matches any block in that session.
+For a window reference, `isCurrent` first matches the caller's session and window. Window-mode `open` records the selected window's initial blocks in the optional v1 field `blockIds`. Any member of that list counts as current, so a command in a sibling pane can defer closing its own window. When the list is absent or empty, the driver matches `blockId`. If the reference also lacks a block ID (`blockId: null`), the session and window match is sufficient. Session references still match any block in the session.
+
+A split created after `open` has its own pane reference. The window's saved list excludes later splits, including manual splits and those created by `lane run`. A command in one of these panes can therefore close its containing window without deferring teardown. A window reference with no block information matches every split in that window.
 
 ### `exec` and `put`
 
@@ -225,7 +227,7 @@ In `mode: "window"`, a non-empty `OpenOpts.parentSession` string (after trimming
 ### `status`, `watch`, and time resolution
 
 - **Block method names across API revisions**: Rex API revision 37 exposes short block method names (`program_status`, `process`, `title`) on `rex block call` instead of `com.superlogical.terminal.<method>`. The driver tries the qualified name first, falls back to the short name on `has no method`, and caches short-name mode per host.
-- After filtering by foreground ownership, `selectProgramStatus` prefers root records, which omit `id`. If only named records remain, it ranks those. Within either group, it selects `blocked > working > error > done > idle` and breaks ties by the latest `updated_at`.
+- After filtering by foreground ownership, `selectProgramStatus` prefers root records, whose `id` is absent, null, or an empty string. A root reporting `idle` or `done` still supplies the lane state when a named child reports `blocked`. If only named records remain, it ranks those. Within either group, it selects `blocked > working > error > done > idle` and breaks ties by the latest `updated_at`.
 - **Whole-second time resolution and stateless reads**:
 	- `activeAt`: Taken directly from Rex's OSC 7501 `record.updated_at` on the Rex server's clock and truncated to whole seconds.
 	- `changedAt`: Equal to `activeAt` from the same `program_status` read reply (`changedAt <= activeAt <= now`). `drivers/rex.mjs` holds no per-block status map across calls, so overlapping reads cannot overwrite a newer turn's `changedAt` with a stale read's timestamp, and every CLI process observes the same values as a long-running watcher. On Rex, `changedAt` stays stable across repeat reads and typed input, and moves when Rex receives another OSC 7501 report (even with the same state).
@@ -248,5 +250,5 @@ All other agent kinds (`gemini`, `grok`, `muse`, `opencode`, `copilot`, `omp`, a
 
 Verified via `bun test tests/lane-driver-rex.test.mjs`:
 
-- Pure-helper and fake-transport unit tests: 51 passed, 0 failed.
-- Real-Rex `conformance()` suite (with `readFocus`, `readParentSession`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-61-*` session): 23 passed, 0 failed, 0 skipped, with 0 leftover `probe-61-*` sessions verified afterward.
+- Pure-helper and fake-transport unit tests: 52 passed, 0 failed.
+- Real-Rex `conformance()` suite (with `readFocus`, `readParentSession`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-279-*` session): 23 passed, 0 failed, 0 skipped, with 0 leftover `probe-279-*` sessions verified afterward.

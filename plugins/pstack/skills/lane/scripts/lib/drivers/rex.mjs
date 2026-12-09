@@ -20,6 +20,7 @@ import { LaneError } from "../errors.mjs";
  *   sessionId: string,
  *   windowId: string | null,
  *   blockId: string | null,
+ *   blockIds?: string[],
  * }} RexRef
  */
 
@@ -165,6 +166,14 @@ function isPlainObject(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {value is string[]}
+ */
+function validBlockIds(value) {
+  return Array.isArray(value) && value.every((id) => typeof id === "string" && id.length > 0);
+}
+
+/**
  * @param {string} text
  * @returns {any}
  */
@@ -212,6 +221,9 @@ export function encodeRef(ref) {
   if (ref.blockId !== null && (typeof ref.blockId !== "string" || ref.blockId.length === 0)) {
     throw new LaneError("error", "invalid Rex reference blockId");
   }
+  if (ref.blockIds !== undefined && !validBlockIds(ref.blockIds)) {
+    throw new LaneError("error", "invalid Rex reference blockIds");
+  }
   const payload = {
     v: 1,
     kind: ref.kind,
@@ -219,6 +231,7 @@ export function encodeRef(ref) {
     sessionId: ref.sessionId,
     windowId: ref.windowId,
     blockId: ref.blockId,
+    blockIds: ref.blockIds,
   };
   return `${REF_PREFIX}${Buffer.from(JSON.stringify(payload), "utf8").toString("base64url")}`;
 }
@@ -252,7 +265,8 @@ export function decodeRef(raw) {
     typeof parsed.sessionId !== "string" ||
     parsed.sessionId.length === 0 ||
     (parsed.windowId !== null && (typeof parsed.windowId !== "string" || parsed.windowId.length === 0)) ||
-    (parsed.blockId !== null && (typeof parsed.blockId !== "string" || parsed.blockId.length === 0))
+    (parsed.blockId !== null && (typeof parsed.blockId !== "string" || parsed.blockId.length === 0)) ||
+    (parsed.blockIds !== undefined && !validBlockIds(parsed.blockIds))
   ) {
     throw new LaneError("error", `malformed Rex session reference: ${raw}`);
   }
@@ -263,6 +277,7 @@ export function decodeRef(raw) {
     sessionId: /** @type {string} */ (parsed.sessionId),
     windowId: /** @type {string | null} */ (parsed.windowId),
     blockId: /** @type {string | null} */ (parsed.blockId),
+    ...(parsed.blockIds !== undefined ? { blockIds: parsed.blockIds } : {}),
   };
 }
 
@@ -2295,34 +2310,33 @@ export function createDriver(deps = {}) {
         } catch {}
       }
 
-      /** @type {{ windowId: string | null, blockId: string | null } | null} */
-      let chosen = null;
+      let chosenWindow = createdWindows[0];
+      /** @type {string | null} */
+      let chosenBlock = null;
       for (const cw of createdWindows) {
         for (let pIdx = 0; pIdx < cw.win.panes.length; pIdx += 1) {
           if (cw.win.panes[pIdx].agent === true) {
             const bid = cw.paneToBlock.get(pIdx) ?? null;
             if (bid) {
-              chosen = { windowId: cw.windowId, blockId: bid };
+              chosenWindow = cw;
+              chosenBlock = bid;
               break;
             }
           }
         }
-        if (chosen) break;
+        if (chosenBlock) break;
       }
 
-      if (!chosen) {
-        const firstWin = createdWindows[0];
-        const firstBlock = firstWin?.paneToBlock.get(0) ?? [...(firstWin?.paneToBlock.values() ?? [])][0] ?? null;
-        chosen = { windowId: firstWin?.windowId ?? null, blockId: firstBlock };
-      }
+      chosenBlock ??= chosenWindow.paneToBlock.get(0) ?? chosenWindow.paneToBlock.values().next().value ?? null;
 
       return encodeRef({
         v: 1,
         kind: opts.mode === "session" ? "session" : "window",
         host,
         sessionId,
-        windowId: chosen.windowId,
-        blockId: chosen.blockId,
+        windowId: chosenWindow.windowId,
+        blockId: chosenBlock,
+        ...(opts.mode === "window" ? { blockIds: [...chosenWindow.paneToBlock.values()] } : {}),
       });
     },
 
@@ -2800,10 +2814,9 @@ export function createDriver(deps = {}) {
         return who.sessionId === ref.sessionId;
       }
       if (ref.kind === "window") {
-        return (
-          who.sessionId === ref.sessionId && ref.windowId !== null &&
-          who.windowId === ref.windowId && who.blockId === ref.blockId
-        );
+        if (who.sessionId !== ref.sessionId || ref.windowId === null || who.windowId !== ref.windowId) return false;
+        if (ref.blockIds?.length) return ref.blockIds.includes(who.blockId);
+        return ref.blockId === null || who.blockId === ref.blockId;
       }
       return who.sessionId === ref.sessionId && ref.blockId !== null && who.blockId === ref.blockId;
     },

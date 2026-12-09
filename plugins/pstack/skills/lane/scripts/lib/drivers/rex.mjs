@@ -1227,6 +1227,8 @@ export function createDriver(deps = {}) {
   const shortBlockMethodHosts = new Set();
   /** @type {Map<string, number>} */
   const remoteClockOffsetCache = new Map();
+  /** @type {Map<string, string>} */
+  const workingSessionCache = new Map();
 
   /**
    * @param {string | null} host
@@ -1345,14 +1347,26 @@ export function createDriver(deps = {}) {
     if (opts.signal?.aborted) {
       throw new LaneError("error", "exec aborted");
     }
+    const key = hostKey(host);
+    const isLabelDefaultSession = defaultSession !== null && !defaultSession.startsWith("session:");
+    if (!isLabelDefaultSession && !opts.bypassCache) {
+      const cached = workingSessionCache.get(key);
+      if (cached) {
+        return { sessionId: cached, temporary: false, fromCache: true };
+      }
+    }
     const resolvedDefault = await resolveDefaultSessionId(host, opts);
     if (resolvedDefault) {
-      return { sessionId: resolvedDefault, temporary: false };
+      if (!isLabelDefaultSession) {
+        workingSessionCache.set(key, resolvedDefault);
+      }
+      return { sessionId: resolvedDefault, temporary: false, fromCache: false };
     }
     if (host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0) {
       const who = await readWhoami(null, opts);
       if (who?.sessionId) {
-        return { sessionId: who.sessionId, temporary: false };
+        workingSessionCache.set(key, who.sessionId);
+        return { sessionId: who.sessionId, temporary: false, fromCache: false };
       }
     }
     const sessions = await listSessions(host, opts);
@@ -1362,7 +1376,8 @@ export function createDriver(deps = {}) {
     for (const s of sessions) {
       const id = s?.session_id ?? s?.id;
       if (typeof id === "string" && id.length > 0) {
-        return { sessionId: id, temporary: false };
+        workingSessionCache.set(key, id);
+        return { sessionId: id, temporary: false, fromCache: false };
       }
     }
     const created = await runRex(host, ["api", "call", "session.create", "{}"], opts);
@@ -1374,7 +1389,7 @@ export function createDriver(deps = {}) {
         `failed to create temporary Rex session (${created.code}): ${created.stderr.trim() || created.stdout.trim()}`,
       );
     }
-    return { sessionId: createdId, temporary: true };
+    return { sessionId: createdId, temporary: true, fromCache: false };
   }
 
   /**
@@ -1730,7 +1745,7 @@ export function createDriver(deps = {}) {
       throw new LaneError("error", "exec aborted");
     }
 
-    const working = await ensureWorkingSession(host, { signal });
+    let working = await ensureWorkingSession(host, { signal });
     if (signal?.aborted) {
       if (working.temporary) {
         try {
@@ -1765,7 +1780,7 @@ export function createDriver(deps = {}) {
 
     let blockId = null;
     try {
-      const created = await runRex(
+      let created = await runRex(
         host,
         [
           "api",
@@ -1777,8 +1792,29 @@ export function createDriver(deps = {}) {
         ],
         { signal },
       );
-      const createdJson = tryParseJson(created.stdout);
+      let createdJson = tryParseJson(created.stdout);
       blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
+      if (created.code !== 0 && blockId === null && working.fromCache && isNotFoundError(created)) {
+        workingSessionCache.delete(hostKey(host));
+        working = await ensureWorkingSession(host, { signal, bypassCache: true });
+        if (signal?.aborted) {
+          throw new LaneError("error", "exec aborted");
+        }
+        created = await runRex(
+          host,
+          [
+            "api",
+            "call",
+            "-s",
+            working.sessionId,
+            "session.new_block",
+            JSON.stringify(createPayload),
+          ],
+          { signal },
+        );
+        createdJson = tryParseJson(created.stdout);
+        blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
+      }
       if (signal?.aborted) {
         throw new LaneError("error", "exec aborted");
       }

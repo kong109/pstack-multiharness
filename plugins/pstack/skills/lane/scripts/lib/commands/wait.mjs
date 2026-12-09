@@ -199,6 +199,14 @@ function hasFreshInspect(lane) {
  * @param {LaneState} lane
  * @returns {boolean}
  */
+function hasPendingFenceEval(lane) {
+  return lane.fenceInFlight && lane.pendingObs.length > 0;
+}
+
+/**
+ * @param {LaneState} lane
+ * @returns {boolean}
+ */
 function hasFreshInFlight(lane) {
   return (
     hasFreshInspect(lane) ||
@@ -301,19 +309,28 @@ export function decide(state) {
       if (state.any) {
         const candidate = firstExited ?? firstStalled;
         mustWait = lanes.some(
-          (l) => l !== candidate && l.phase !== "reached" && l.phase !== "exited" && hasFreshInFlight(l),
+          (l) =>
+            l.phase !== "reached" &&
+            (hasPendingFenceEval(l) || (l !== candidate && l.phase !== "exited" && hasFreshInFlight(l))),
         );
       } else if (firstExited !== null) {
-        for (let i = 0; i < exitedIdx; i++) {
-          if (lanes[i].phase !== "reached" && hasFreshInspect(lanes[i])) {
-            mustWait = true;
-            break;
+        if (hasPendingFenceEval(firstExited)) {
+          mustWait = true;
+        } else {
+          for (let i = 0; i < exitedIdx; i++) {
+            if (lanes[i].phase !== "reached" && (hasFreshInspect(lanes[i]) || hasPendingFenceEval(lanes[i]))) {
+              mustWait = true;
+              break;
+            }
           }
         }
       } else {
-        mustWait = lanes.some(
-          (l) => l !== firstStalled && l.phase !== "reached" && hasFreshInspect(l),
-        );
+        const stalledLane = /** @type {LaneState} */ (firstStalled);
+        mustWait =
+          hasPendingFenceEval(stalledLane) ||
+          lanes.some(
+            (l) => l !== stalledLane && l.phase !== "reached" && (hasFreshInspect(l) || hasPendingFenceEval(l)),
+          );
       }
     }
 

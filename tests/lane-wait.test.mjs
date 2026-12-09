@@ -2240,6 +2240,54 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
       wallNowMs: ORDER_T0_MS + 50,
     });
     expect(r6Fence.state.lanes[0].fenceLoaded).toBe(true);
+
+    let s7 = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 5000,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "done-then-exit", session: "sd" }],
+    });
+    const t7 = step(s7, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS });
+    s7 = t7.state;
+    const p7 = t7.commands.find((c) => c.type === "start_poll_round").lanes[0].seq;
+    const f7 = t7.commands.find((c) => c.type === "read_fence");
+    s7 = step(s7, {
+      type: "status_result",
+      laneIndex: 0,
+      seq: p7,
+      ok: true,
+      seen: makeObs("done", ORDER_T0_MS + 10),
+      wallNowMs: ORDER_T0_MS + 10,
+    }).state;
+    const r7WatchNull = step(s7, {
+      type: "watch",
+      laneIndex: 0,
+      watchGen: s7.lanes[0].watchGen,
+      seen: null,
+      wallNowMs: ORDER_T0_MS + 20,
+    });
+    s7 = r7WatchNull.state;
+    const i7 = r7WatchNull.commands.find((c) => c.type === "inspect_path");
+    const r7Inspect = step(s7, {
+      type: "inspect_result",
+      laneIndex: 0,
+      seq: i7.seq,
+      reason: i7.reason,
+      ok: true,
+      result: "exists",
+      wallNowMs: ORDER_T0_MS + 30,
+    });
+    expect(r7Inspect.commands).toEqual([]);
+    const r7Fence = step(r7Inspect.state, {
+      type: "fence_result",
+      laneIndex: 0,
+      watchGen: f7.watchGen,
+      ok: true,
+      fence: null,
+      wallNowMs: ORDER_T0_MS + 40,
+    });
+    expect(r7Fence.commands.some((c) => c.type === "exit" && c.code === 0)).toBe(true);
   });
 });
 

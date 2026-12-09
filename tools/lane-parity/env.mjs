@@ -65,9 +65,33 @@ export const TOOL_ENV_ALLOWLIST = new Set([
   "REX_BLOCK",
 ]);
 
-export function allowedEnvKeysForMux(mux = "rex") {
-  if (mux === "rex") return TOOL_ENV_ALLOWLIST;
-  return new Set([...BASE_TOOL_ENV_ALLOWLIST, ...(MUX_ENV_ALLOWLIST[mux] ?? [])]);
+export const WINDOWS_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+
+const WINDOWS_ONLY_ENV_KEYS = Object.freeze([
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+]);
+
+export const WINDOWS_BASE_TOOL_ENV_ALLOWLIST = new Set([
+  ...BASE_TOOL_ENV_ALLOWLIST,
+  ...WINDOWS_ONLY_ENV_KEYS,
+]);
+
+export const WINDOWS_TOOL_ENV_ALLOWLIST = new Set([
+  ...TOOL_ENV_ALLOWLIST,
+  ...WINDOWS_ONLY_ENV_KEYS,
+]);
+
+export function allowedEnvKeysForMux(mux = "rex", { platform = process.platform } = {}) {
+  if (mux === "rex") {
+    return platform === "win32" ? WINDOWS_TOOL_ENV_ALLOWLIST : TOOL_ENV_ALLOWLIST;
+  }
+  const base = platform === "win32" ? WINDOWS_BASE_TOOL_ENV_ALLOWLIST : BASE_TOOL_ENV_ALLOWLIST;
+  return new Set([...base, ...(MUX_ENV_ALLOWLIST[mux] ?? [])]);
 }
 
 export const REX_SERVER_ENV_ALLOWLIST = new Set([
@@ -88,6 +112,11 @@ export const REX_SERVER_ENV_ALLOWLIST = new Set([
   "LC_ALL",
   "GIT_CONFIG_NOSYSTEM",
   "GIT_CONFIG_GLOBAL",
+]);
+
+export const WINDOWS_REX_SERVER_ENV_ALLOWLIST = new Set([
+  ...REX_SERVER_ENV_ALLOWLIST,
+  ...WINDOWS_ONLY_ENV_KEYS,
 ]);
 
 const OWNED_ENV_DIRS = [
@@ -116,6 +145,135 @@ const INSTALLED_TOOL_BIN_NAMES = [
 
 export const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
 const SYSTEM_PATH_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const WINDOWS_ABS_DRIVE_RE = /^[A-Za-z]:\\/;
+
+function defaultDirExists(dirPath) {
+  try {
+    return statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function normalizeWindowsDriveRoot(rawValue) {
+  if (typeof rawValue !== "string" || rawValue.length === 0) return null;
+  if (!WINDOWS_ABS_DRIVE_RE.test(rawValue)) return null;
+  if (rawValue.includes("/") || rawValue.includes(";")) return null;
+  const rest = rawValue.slice(3).replace(/\\+$/, "");
+  if (rest.length === 0) return rawValue.slice(0, 3);
+  const segments = rest.split("\\");
+  if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) return null;
+  return `${rawValue.slice(0, 3)}${rest}`;
+}
+
+function getCaseInsensitiveKey(obj, targetKey) {
+  if (!obj || typeof obj !== "object") return undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, targetKey)) return obj[targetKey];
+  const lower = targetKey.toLowerCase();
+  for (const [key, val] of Object.entries(obj)) {
+    if (key.toLowerCase() === lower) return val;
+  }
+  return undefined;
+}
+
+export function resolveWindowsSystemRoot(sourceEnv = {}, { dirExists = defaultDirExists } = {}) {
+  const raw = getCaseInsensitiveKey(sourceEnv, "SYSTEMROOT");
+  const normalized = normalizeWindowsDriveRoot(raw);
+  if (!normalized) {
+    throw new ParityRefusalError(
+      "invalid-system-root",
+      `Windows SYSTEMROOT must be an absolute drive path, got "${raw ?? ""}"`,
+    );
+  }
+  if (!dirExists(normalized)) {
+    throw new ParityRefusalError(
+      "invalid-system-root",
+      `Windows SYSTEMROOT directory does not exist: "${normalized}"`,
+    );
+  }
+  return normalized;
+}
+
+export function getWindowsSystemShells(systemRoot) {
+  const root = normalizeWindowsDriveRoot(systemRoot);
+  if (!root) {
+    throw new ParityRefusalError(
+      "invalid-system-root",
+      `Windows SYSTEMROOT must be an absolute drive path, got "${systemRoot ?? ""}"`,
+    );
+  }
+  const base = root.endsWith("\\") ? root.slice(0, -1) : root;
+  return [
+    `${base}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+    `${base}\\System32\\cmd.exe`,
+  ];
+}
+
+export function getWindowsComspec(systemRoot) {
+  return getWindowsSystemShells(systemRoot)[1];
+}
+
+export function getWindowsSystemPathDirs(systemRoot) {
+  const root = normalizeWindowsDriveRoot(systemRoot);
+  if (!root) {
+    throw new ParityRefusalError(
+      "invalid-system-root",
+      `Windows SYSTEMROOT must be an absolute drive path, got "${systemRoot ?? ""}"`,
+    );
+  }
+  const base = root.endsWith("\\") ? root.slice(0, -1) : root;
+  return [
+    `${base}\\System32`,
+    root,
+    `${base}\\System32\\Wbem`,
+    `${base}\\System32\\WindowsPowerShell\\v1.0`,
+  ];
+}
+
+function matchWindowsSystemShell(shell, systemRoot) {
+  if (typeof shell !== "string" || shell.length === 0) return null;
+  const allowed = getWindowsSystemShells(systemRoot);
+  const lower = shell.toLowerCase();
+  for (const candidate of allowed) {
+    if (lower === candidate.toLowerCase()) return candidate;
+  }
+  return null;
+}
+
+export function resolveAllowedShell({ shell, platform = process.platform, systemRoot } = {}) {
+  if (platform === "win32") {
+    return matchWindowsSystemShell(shell, systemRoot) ?? getWindowsSystemShells(systemRoot)[0];
+  }
+  return typeof shell === "string" && ALLOWED_SYSTEM_SHELLS.has(shell) ? shell : "/bin/sh";
+}
+
+export function assertAllowedShell(shell, { platform = process.platform, systemRoot } = {}) {
+  if (platform === "win32") {
+    const matched = matchWindowsSystemShell(shell, systemRoot);
+    if (!matched) {
+      throw new ParityRefusalError(
+        "unsafe-shell",
+        `SHELL (${shell ?? ""}) must be an allowed Windows system shell (${getWindowsSystemShells(systemRoot).join(", ")})`,
+      );
+    }
+    return matched;
+  }
+  if (typeof shell !== "string" || !ALLOWED_SYSTEM_SHELLS.has(shell)) {
+    throw new ParityRefusalError(
+      "unsafe-shell",
+      `SHELL (${shell ?? ""}) must be a POSIX system shell (${[...ALLOWED_SYSTEM_SHELLS].join(", ")})`,
+    );
+  }
+  return shell;
+}
+
+function isAbsoluteForPlatform(entry, platform = process.platform) {
+  if (typeof entry !== "string" || entry.length === 0) return false;
+  if (platform === "win32") {
+    return WINDOWS_ABS_DRIVE_RE.test(entry) && !entry.includes("/");
+  }
+  return entry.startsWith("/");
+}
 
 const ELF_MAGIC = [0x7f, 0x45, 0x4c, 0x46];
 const MACHO_32_BE = [0xfe, 0xed, 0xfa, 0xce];
@@ -141,8 +299,9 @@ const NATIVE_MAGICS = [
   PE_MZ_MAGIC,
 ];
 
-export function readSourceEnv(rawEnv = process.env) {
-  return {
+export function readSourceEnv(rawEnv = process.env, { platform = process.platform } = {}) {
+  const isWin = platform === "win32";
+  const env = {
     HOME: rawEnv.HOME,
     USER: rawEnv.USER,
     LOGNAME: rawEnv.LOGNAME,
@@ -150,7 +309,7 @@ export function readSourceEnv(rawEnv = process.env) {
     TERM: rawEnv.TERM,
     LANG: rawEnv.LANG,
     LC_ALL: rawEnv.LC_ALL,
-    PATH: rawEnv.PATH,
+    PATH: isWin ? (rawEnv.PATH ?? rawEnv.Path) : rawEnv.PATH,
     SSH_AUTH_SOCK: rawEnv.SSH_AUTH_SOCK,
     GH_CONFIG_DIR: rawEnv.GH_CONFIG_DIR,
     GH_TOKEN: rawEnv.GH_TOKEN,
@@ -178,6 +337,10 @@ export function readSourceEnv(rawEnv = process.env) {
     TMUX: rawEnv.TMUX,
     TMUX_PANE: rawEnv.TMUX_PANE,
   };
+  if (isWin) {
+    env.SYSTEMROOT = getCaseInsensitiveKey(rawEnv, "SYSTEMROOT");
+  }
+  return env;
 }
 
 function canonicalPath(filePath) {
@@ -316,7 +479,8 @@ export function scrubPath(rawPath, opts = {}) {
   const {
     nodeRoots = [],
     excludeInstalledTools = true,
-    delimiter = PATH_DELIMITER,
+    platform = process.platform,
+    delimiter = platform === "win32" ? ";" : ":",
   } = opts;
 
   if (!rawPath) return "";
@@ -325,7 +489,7 @@ export function scrubPath(rawPath, opts = {}) {
 
   const kept = [];
   for (const entry of rawPath.split(delimiter)) {
-    if (!entry || !isAbsolute(entry)) continue;
+    if (!entry || !isAbsoluteForPlatform(entry, platform)) continue;
     const resolvedEntry = resolve(entry);
     const canonEntry = canonicalPath(entry);
 
@@ -772,6 +936,7 @@ export function buildRexServerEnv({
   sourceEnv = {},
   platform = process.platform,
   runId,
+  dirExists = defaultDirExists,
 }) {
   const required = ["home", "config", "state", "cache", "claude", "codex", "grok", "pi", "tmp"];
   for (const key of required) {
@@ -782,8 +947,11 @@ export function buildRexServerEnv({
       );
     }
   }
-  if (platform === "win32") {
+  const isWin = platform === "win32";
+  let systemRoot = null;
+  if (isWin) {
     assertWindowsRexPipeAddress(rexServer, runId);
+    systemRoot = resolveWindowsSystemRoot(sourceEnv, { dirExists });
   } else if (typeof rexServer !== "string" || !rexServer.startsWith("unix://")) {
     throw new ParityRefusalError(
       "invalid-rex-server",
@@ -791,13 +959,15 @@ export function buildRexServerEnv({
     );
   }
 
-  const systemPathDirs = SYSTEM_PATH_DIRS.filter(
-    (dir) => existsSync(dir) && !dirContainsInstalledTools(dir),
+  const pathDelimiter = isWin ? ";" : ":";
+  const systemPathDirs = (isWin ? getWindowsSystemPathDirs(systemRoot) : SYSTEM_PATH_DIRS).filter(
+    (dir) => (isWin ? dirExists(dir) : existsSync(dir)) && !dirContainsInstalledTools(dir),
   );
-  const shell =
-    typeof sourceEnv.SHELL === "string" && ALLOWED_SYSTEM_SHELLS.has(sourceEnv.SHELL)
-      ? sourceEnv.SHELL
-      : "/bin/sh";
+  const shell = resolveAllowedShell({
+    shell: sourceEnv.SHELL,
+    platform,
+    systemRoot,
+  });
 
   const env = {
     HOME: serverDirs.home,
@@ -810,11 +980,20 @@ export function buildRexServerEnv({
     PI_CODING_AGENT_DIR: serverDirs.pi,
     TMPDIR: serverDirs.tmp,
     REX_SERVER: rexServer,
-    PATH: systemPathDirs.join(PATH_DELIMITER),
+    PATH: systemPathDirs.join(pathDelimiter),
     SHELL: shell,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: join(serverDirs.config, "gitconfig"),
   };
+
+  if (isWin) {
+    env.SYSTEMROOT = systemRoot;
+    env.WINDIR = systemRoot;
+    env.COMSPEC = getWindowsComspec(systemRoot);
+    env.PATHEXT = WINDOWS_PATHEXT;
+    env.TEMP = serverDirs.tmp;
+    env.TMP = serverDirs.tmp;
+  }
 
   for (const key of ["TERM", "LANG", "LC_ALL"]) {
     if (typeof sourceEnv[key] === "string" && sourceEnv[key].length > 0) {
@@ -837,7 +1016,13 @@ export function buildToolEnv({
   rexBinDir = null,
   rexBin = null,
   muxBin = null,
+  platform = process.platform,
+  dirExists = defaultDirExists,
 }) {
+  const isWin = platform === "win32";
+  const systemRoot = isWin ? resolveWindowsSystemRoot(sourceEnv, { dirExists }) : null;
+  const pathDelimiter = isWin ? ";" : ":";
+
   const allRoots = [
     ...nodeRoots,
     ...(sourceEnv.WORKREX_NODE_ROOT ? [sourceEnv.WORKREX_NODE_ROOT] : []),
@@ -870,16 +1055,19 @@ export function buildToolEnv({
       env[key] = sourceEnv[key];
     }
   }
-  env.SHELL =
-    typeof sourceEnv.SHELL === "string" && ALLOWED_SYSTEM_SHELLS.has(sourceEnv.SHELL)
-      ? sourceEnv.SHELL
-      : "/bin/sh";
+  env.SHELL = resolveAllowedShell({
+    shell: sourceEnv.SHELL,
+    platform,
+    systemRoot,
+  });
 
   let pathEntries = scrubPath(sourceEnv.PATH ?? "", {
     nodeRoots: allRoots,
     excludeInstalledTools: true,
+    platform,
+    delimiter: pathDelimiter,
   })
-    .split(PATH_DELIMITER)
+    .split(pathDelimiter)
     .filter(Boolean);
 
   let effectiveMuxBin = null;
@@ -982,7 +1170,7 @@ export function buildToolEnv({
     pathEntries.unshift(runBinDir);
   }
 
-  env.PATH = pathEntries.join(PATH_DELIMITER);
+  env.PATH = pathEntries.join(pathDelimiter);
   if (ghConfigDir) env.GH_CONFIG_DIR = ghConfigDir;
 
   if (mux === "rex") {
@@ -1008,6 +1196,15 @@ export function buildToolEnv({
   env.TMPDIR = runDirs.tmp;
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = join(runDirs.config, "gitconfig");
+
+  if (isWin) {
+    env.SYSTEMROOT = systemRoot;
+    env.WINDIR = systemRoot;
+    env.COMSPEC = getWindowsComspec(systemRoot);
+    env.PATHEXT = WINDOWS_PATHEXT;
+    env.TEMP = runDirs.tmp;
+    env.TMP = runDirs.tmp;
+  }
 
   return env;
 }
@@ -1119,7 +1316,9 @@ export function assertLaunchGuard({
     );
   }
 
-  const allowedEnvKeys = allowedEnvKeysForMux(mux);
+  const platform = runCtx?.platform ?? process.platform;
+  const isWin = platform === "win32";
+  const allowedEnvKeys = allowedEnvKeysForMux(mux, { platform });
   for (const key of Object.keys(env ?? {})) {
     if (key.startsWith("WORKREX_")) {
       throw new ParityRefusalError(
@@ -1141,17 +1340,56 @@ export function assertLaunchGuard({
     }
   }
 
-  if (typeof env?.SHELL !== "string" || !ALLOWED_SYSTEM_SHELLS.has(env.SHELL)) {
-    throw new ParityRefusalError(
-      "unsafe-shell",
-      `SHELL (${env?.SHELL ?? ""}) must be a POSIX system shell (${[...ALLOWED_SYSTEM_SHELLS].join(", ")})`,
-    );
+  if (isWin) {
+    const systemRoot = resolveWindowsSystemRoot(env, {
+      dirExists: runCtx?.dirExists ?? defaultDirExists,
+    });
+    assertAllowedShell(env?.SHELL, { platform: "win32", systemRoot });
+    if (typeof env?.WINDIR !== "string" || env.WINDIR.toLowerCase() !== systemRoot.toLowerCase()) {
+      throw new ParityRefusalError(
+        "invalid-win-env",
+        `WINDIR (${env?.WINDIR ?? ""}) must match SYSTEMROOT (${systemRoot})`,
+      );
+    }
+    const expectedComspec = getWindowsComspec(systemRoot);
+    if (
+      typeof env?.COMSPEC !== "string" ||
+      env.COMSPEC.toLowerCase() !== expectedComspec.toLowerCase()
+    ) {
+      throw new ParityRefusalError(
+        "invalid-win-env",
+        `COMSPEC (${env?.COMSPEC ?? ""}) must be ${expectedComspec}`,
+      );
+    }
+    if (env?.PATHEXT !== WINDOWS_PATHEXT) {
+      throw new ParityRefusalError(
+        "invalid-win-env",
+        `PATHEXT (${env?.PATHEXT ?? ""}) must be ${WINDOWS_PATHEXT}`,
+      );
+    }
+    for (const dirKey of ["TEMP", "TMP"]) {
+      const val = env?.[dirKey];
+      if (typeof val !== "string" || !isAbsolute(val)) {
+        throw new ParityRefusalError(
+          "unowned-dir",
+          `${dirKey} must be an absolute directory created by this run`,
+        );
+      }
+      const canonVal = canonicalPath(val);
+      if (!ownedCanon.has(canonVal) || !isInsideOrEqual(canonVal, rootCanon)) {
+        throw new ParityRefusalError(
+          "unowned-dir",
+          `${dirKey} (${val}) is not a directory owned by this parity run`,
+        );
+      }
+    }
+  } else {
+    assertAllowedShell(env?.SHELL, { platform });
   }
 
   if (mux === "rex") {
     const rexServer = env?.REX_SERVER;
-    const platform = runCtx.platform ?? process.platform;
-    if (platform === "win32") {
+    if (isWin) {
       assertWindowsRexPipeAddress(rexServer, runCtx.rexRunId ?? runCtx.runPrefix);
       if (runCtx.rexServer && rexServer !== runCtx.rexServer) {
         throw new ParityRefusalError(
@@ -1206,8 +1444,9 @@ export function assertLaunchGuard({
       "PATH must be a non-empty list of absolute directories",
     );
   }
-  for (const entry of rawEnvPath.split(PATH_DELIMITER)) {
-    if (entry.length === 0 || !isAbsolute(entry)) {
+  const pathDelimiter = isWin ? ";" : ":";
+  for (const entry of rawEnvPath.split(pathDelimiter)) {
+    if (entry.length === 0 || !isAbsoluteForPlatform(entry, platform)) {
       throw new ParityRefusalError(
         "forbidden-path-entry",
         `PATH entry "${entry}" must be a non-empty absolute directory`,

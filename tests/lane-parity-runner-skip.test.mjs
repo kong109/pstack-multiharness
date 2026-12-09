@@ -279,4 +279,239 @@ describe("lane-parity runner .lane-parity-agent isolation (#345)", () => {
     expect(res.exitCode).toBe(0);
     expect(remoteStatusAfterSetup).toBe("");
   });
+
+  test("remote parity repository under fallback clone dir r excludes .lane-parity-agent/ after setup", async () => {
+    const root = makeTempDir("lp-remote-fallback-r-");
+    const bareRepo = createBareScratchRepo(root);
+    const fakeHostHome = join(root, "host-home");
+    const fakeHostProjects = join(root, "host-projects");
+    const opConfigDir = join(root, "op-config", "lane");
+    const opWxConfigDir = join(root, "op-config", "workrex");
+    const binDir = join(root, "local-bins");
+
+    mkdirSync(fakeHostHome, { recursive: true });
+    mkdirSync(fakeHostProjects, { recursive: true });
+    mkdirSync(opConfigDir, { recursive: true });
+    mkdirSync(opWxConfigDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    const laneEntryPath = join(binDir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n", "utf8");
+
+    const laneCfgYaml = [
+      "parity:",
+      `  repo: ${JSON.stringify(bareRepo)}`,
+      "hosts:",
+      "  win-host:",
+      '    os: "windows"',
+      `    projects: ${JSON.stringify(fakeHostProjects)}`,
+      '    herdr: "win-host"',
+    ].join("\n");
+    writeFileSync(join(opConfigDir, "config.yaml"), `${laneCfgYaml}\n`, "utf8");
+    writeFileSync(join(opWxConfigDir, "config.yaml"), "remotes: {}\n", "utf8");
+
+    const driver = createTestDriver({
+      id: "herdr",
+      env: { ...process.env, HOME: fakeHostHome },
+    });
+
+    const baseExecCommand = (cmd, args, opts = {}) => {
+      const res = spawnSync(cmd, args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        encoding: "utf8",
+        timeout: opts.timeoutMs ?? 30_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (res.error) throw res.error;
+      return { code: res.status ?? 1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+    };
+
+    let remoteWtDir = null;
+    let remoteStatusAfterSetup = null;
+
+    const res = await runParity({
+      host: "win-host",
+      mux: "herdr",
+      only: "lane",
+      cases: [
+        {
+          name: "remote-fallback-r-clean-status",
+          command: "remove",
+          setup: [["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-rem"]],
+          argv: ["remove", "{prefix}-rem"],
+          compare: ["exit"],
+        },
+      ],
+      laneEntry: { path: laneEntryPath, exists: true },
+      driver,
+      operatorConfigDir: opConfigDir,
+      operatorWorkrexConfigPath: join(opWxConfigDir, "config.yaml"),
+      execCommand: baseExecCommand,
+      execTool: async ({ argv, env }) => {
+        const laneCfg = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"));
+        const hostProjectsSlot = laneCfg.hosts["win-host"].projects;
+        const remoteRepoDir = join(hostProjectsSlot, "r");
+        if (argv[0] === "add") {
+          mkdirSync(dirname(remoteRepoDir), { recursive: true });
+          runGit(["clone", bareRepo, remoteRepoDir], dirname(remoteRepoDir));
+          remoteWtDir = join(hostProjectsSlot, "r__worktrees", "remote-wt");
+          mkdirSync(dirname(remoteWtDir), { recursive: true });
+          runGit(["worktree", "add", "-b", "remote-branch", remoteWtDir], remoteRepoDir);
+          const agentDir = join(remoteWtDir, ".lane-parity-agent", "claude");
+          mkdirSync(agentDir, { recursive: true });
+          writeFileSync(join(agentDir, ".claude.json"), '{"projects":{}}\n', "utf8");
+        } else if (argv[0] === "remove") {
+          remoteStatusAfterSetup = runGit(["status", "--porcelain"], remoteWtDir);
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(remoteStatusAfterSetup).toBe("");
+  });
+
+  test("main-argv remote add with empty setup excludes .lane-parity-agent/ before host facts collection", async () => {
+    const root = makeTempDir("lp-remote-main-argv-");
+    const bareRepo = createBareScratchRepo(root);
+    const fakeHostHome = join(root, "host-home");
+    const fakeHostProjects = join(root, "host-projects");
+    const opConfigDir = join(root, "op-config", "lane");
+    const opWxConfigDir = join(root, "op-config", "workrex");
+    const binDir = join(root, "local-bins");
+
+    mkdirSync(fakeHostHome, { recursive: true });
+    mkdirSync(fakeHostProjects, { recursive: true });
+    mkdirSync(opConfigDir, { recursive: true });
+    mkdirSync(opWxConfigDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    const laneEntryPath = join(binDir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n", "utf8");
+
+    const laneCfgYaml = [
+      "parity:",
+      `  repo: ${JSON.stringify(bareRepo)}`,
+      "hosts:",
+      "  win-host:",
+      '    os: "windows"',
+      `    projects: ${JSON.stringify(fakeHostProjects)}`,
+      '    herdr: "win-host"',
+    ].join("\n");
+    writeFileSync(join(opConfigDir, "config.yaml"), `${laneCfgYaml}\n`, "utf8");
+    writeFileSync(join(opWxConfigDir, "config.yaml"), "remotes: {}\n", "utf8");
+
+    const baseDriver = createTestDriver({
+      id: "herdr",
+      env: { ...process.env, HOME: fakeHostHome },
+    });
+
+    let remoteWtDir = null;
+    let remoteStatusAtHostFacts = null;
+    const driver = {
+      ...baseDriver,
+      async exec(host, argv, opts) {
+        if (
+          remoteWtDir &&
+          remoteStatusAtHostFacts === null &&
+          argv[0] === "node" &&
+          argv[1] === "-e" &&
+          typeof argv[2] === "string" &&
+          argv[2].includes("wantsFiles")
+        ) {
+          remoteStatusAtHostFacts = runGit(["status", "--porcelain"], remoteWtDir);
+        }
+        return baseDriver.exec(host, argv, opts);
+      },
+    };
+
+    const baseExecCommand = (cmd, args, opts = {}) => {
+      const res = spawnSync(cmd, args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        encoding: "utf8",
+        timeout: opts.timeoutMs ?? 30_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (res.error) throw res.error;
+      return { code: res.status ?? 1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+    };
+
+    const res = await runParity({
+      host: "win-host",
+      mux: "herdr",
+      only: "lane",
+      cases: [
+        {
+          name: "add-remote-main-argv",
+          command: "add",
+          setup: [],
+          argv: ["add", "--remote", "{host}", "{prefix}-rem"],
+          compare: ["exit", "worktrees", "branches"],
+        },
+      ],
+      laneEntry: { path: laneEntryPath, exists: true },
+      driver,
+      operatorConfigDir: opConfigDir,
+      operatorWorkrexConfigPath: join(opWxConfigDir, "config.yaml"),
+      execCommand: baseExecCommand,
+      execTool: async ({ argv, env }) => {
+        const laneCfg = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"));
+        const hostProjectsSlot = laneCfg.hosts["win-host"].projects;
+        const remoteRepoDir = join(hostProjectsSlot, "r");
+        const wtName = argv[argv.length - 1];
+        mkdirSync(dirname(remoteRepoDir), { recursive: true });
+        runGit(["clone", bareRepo, remoteRepoDir], dirname(remoteRepoDir));
+        remoteWtDir = join(hostProjectsSlot, "r__worktrees", wtName);
+        mkdirSync(dirname(remoteWtDir), { recursive: true });
+        runGit(["worktree", "add", "-b", wtName, remoteWtDir], remoteRepoDir);
+        const agentDir = join(remoteWtDir, ".lane-parity-agent", "claude");
+        mkdirSync(agentDir, { recursive: true });
+        writeFileSync(join(agentDir, ".claude.json"), '{"projects":{}}\n', "utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(remoteStatusAtHostFacts).toBe("");
+  });
+
+  test("collectFilesSnapshot skips .lane-parity-agent directly under worktree_dir root", async () => {
+    const dir = makeTempDir("lp-skip-wtroot-");
+    const workrexBin = writeFakeNativeBinary(join(dir, "workrex"));
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n", "utf8");
+
+    const res = await runParity({
+      cases: [
+        {
+          name: "skip-worktree-root-agent-dir",
+          command: "add",
+          setup: [],
+          argv: ["add", "--with-changes", "{prefix}-wtr"],
+          compare: ["exit", "files"],
+        },
+      ],
+      workrexPath: workrexBin,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: createFakeRex().adapter,
+      sourceEnv: { HOME: dir, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      execTool: ({ tool, argv, cwd, env }) => {
+        const laneCfg = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"));
+        const wtName = argv[argv.length - 1];
+        const wtDir = join(laneCfg.worktree_dir, wtName);
+        runGit(["worktree", "add", "-b", wtName, wtDir], cwd);
+        if (tool === "lane") {
+          const rootAgentDir = join(laneCfg.worktree_dir, ".lane-parity-agent", "claude");
+          mkdirSync(rootAgentDir, { recursive: true });
+          writeFileSync(join(rootAgentDir, ".claude.json"), '{"projects":{}}\n', "utf8");
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.results[0].status).toBe("same");
+  });
 });

@@ -417,6 +417,7 @@ export async function waitFor(driver, session, opts) {
     let settled = false;
     let watchDirty = false;
     let watchRetryMs = WATCH_RETRY_INITIAL_MS;
+    let watchStartedAt = 0;
     const watchAc = new AbortController();
     /** @type {(() => void) | null} */
     let cancelTimeout = null;
@@ -487,12 +488,14 @@ export async function waitFor(driver, session, opts) {
     const onWatchChange = () => {
       if (settled || watchAc.signal.aborted) return;
       watchDirty = true;
-      watchRetryMs = WATCH_RETRY_INITIAL_MS;
       clearSleep();
     };
 
     const scheduleWatchRestart = () => {
       if (settled || watchAc.signal.aborted || cancelWatchRetry !== null) return;
+      if (performance.now() - watchStartedAt >= pollIntervalMs) {
+        watchRetryMs = WATCH_RETRY_INITIAL_MS;
+      }
       const delayMs = Math.min(watchRetryMs, pollIntervalMs);
       watchRetryMs = Math.min(watchRetryMs * 2, pollIntervalMs);
       cancelWatchRetry = armDeadlineTimer(performance.now() + delayMs, () => {
@@ -503,6 +506,7 @@ export async function waitFor(driver, session, opts) {
 
     const startWatch = () => {
       if (settled || watchAc.signal.aborted || typeof driver.watch !== "function") return;
+      watchStartedAt = performance.now();
       try {
         const watchPromise = driver.watch(session, onWatchChange, watchAc.signal);
         if (watchPromise && typeof watchPromise.then === "function") {
@@ -528,20 +532,24 @@ export async function waitFor(driver, session, opts) {
         try {
           const seen = await driver.status(session);
           if (settled) return;
-          const evalNow = now();
           if (performance.now() >= deadlineMs) {
             settle({ outcome: "timeout" });
             return;
           }
-          outcome = machine.onObservation(seen, evalNow);
+          if (watchDirty) {
+            continue;
+          }
+          outcome = machine.onObservation(seen, now());
         } catch {
           if (settled) return;
-          const evalNow = now();
           if (performance.now() >= deadlineMs) {
             settle({ outcome: "timeout" });
             return;
           }
-          outcome = machine.onUnobserved(evalNow);
+          if (watchDirty) {
+            continue;
+          }
+          outcome = machine.onUnobserved(now());
         }
 
         if (outcome !== null || timeoutMs === 0) {

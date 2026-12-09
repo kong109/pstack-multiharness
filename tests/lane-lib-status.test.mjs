@@ -1517,8 +1517,8 @@ describe("waitFor", () => {
       mode: "wait",
       launch: null,
       now,
-      pollIntervalMs: 5_000,
-      timeoutMs: 400,
+      pollIntervalMs: 10_000,
+      timeoutMs: 2_000,
     });
 
     await read1Done;
@@ -1532,6 +1532,134 @@ describe("waitFor", () => {
     expect(result).toEqual({ outcome: "reached", status: "done" });
     expect(watchCalls).toBeGreaterThanOrEqual(2);
     expect(statusCalls).toBe(2);
+  });
+
+  test("backs off watch restarts when a watch emits an event and stops repeatedly without spinning status", async () => {
+    /** @type {number[]} */
+    const watchStartTimes = [];
+    let statusCalls = 0;
+
+    const driver = stubDriver({
+      async status() {
+        statusCalls++;
+        return null;
+      },
+      watch(_session, onChange) {
+        watchStartTimes.push(performance.now());
+        onChange(null);
+        return Promise.resolve();
+      },
+    });
+
+    const result = await waitFor(driver, "s-watch-backoff", {
+      until: ["done"],
+      fence: null,
+      mode: "wait",
+      launch: null,
+      pollIntervalMs: 160,
+      timeoutMs: 320,
+    });
+
+    expect(result).toEqual({ outcome: "timeout" });
+    expect(watchStartTimes.length).toBeGreaterThanOrEqual(4);
+    expect(watchStartTimes.length).toBeLessThanOrEqual(8);
+    expect(statusCalls).toBeLessThanOrEqual(10);
+    const gaps = watchStartTimes.slice(1).map((ts, idx) => ts - watchStartTimes[idx]);
+    expect(Math.max(...gaps)).toBeGreaterThanOrEqual(50);
+  });
+
+  test("discards stale in-flight status (gone, stalled, or reached) when watch fires during the read", async () => {
+    /**
+     * @param {{
+     *   mode: "send" | "wait",
+     *   launch: { at: string, prompted: boolean } | null,
+     *   now: () => Date,
+     *   staleRead: AgentObservation | null,
+     *   freshRead: AgentObservation,
+     *   timeoutMs?: number,
+     * }} cfg
+     */
+    const runCase = async (cfg) => {
+      /** @type {((seen: AgentObservation | null) => void) | null} */
+      let emitWatch = null;
+      let statusCalls = 0;
+      /** @type {() => void} */
+      let onRead1Started = () => {};
+      const read1Started = new Promise((resolve) => {
+        onRead1Started = () => resolve(undefined);
+      });
+      /** @type {() => void} */
+      let releaseRead1 = () => {};
+      const read1Gate = new Promise((resolve) => {
+        releaseRead1 = () => resolve(undefined);
+      });
+
+      const driver = stubDriver({
+        async status() {
+          statusCalls++;
+          if (statusCalls === 1) {
+            onRead1Started();
+            await read1Gate;
+            return cfg.staleRead;
+          }
+          return cfg.freshRead;
+        },
+        watch(_session, onChange, signal) {
+          emitWatch = onChange;
+          return new Promise((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      });
+
+      const waitPromise = waitFor(driver, "s-stale-inflight", {
+        until: ["done"],
+        fence: null,
+        mode: cfg.mode,
+        launch: cfg.launch,
+        now: cfg.now,
+        pollIntervalMs: 500,
+        timeoutMs: cfg.timeoutMs ?? 1_000,
+      });
+
+      await read1Started;
+      emitWatch?.(obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }));
+      releaseRead1();
+
+      const result = await waitPromise;
+      return { result, statusCalls };
+    };
+
+    const goneCase = await runCase({
+      mode: "send",
+      launch: null,
+      now: () => dateAt(1_000),
+      staleRead: null,
+      freshRead: obs({ state: "done", changedAt: isoAt(2_000), now: isoAt(2_000) }),
+    });
+    expect(goneCase.result).toEqual({ outcome: "reached", status: "done" });
+    expect(goneCase.statusCalls).toBe(2);
+
+    const stalledCase = await runCase({
+      mode: "wait",
+      launch: { at: isoAt(0), prompted: true },
+      now: () => dateAt(30_000),
+      staleRead: obs({ state: "unknown", changedAt: null, now: isoAt(0) }),
+      freshRead: obs({ state: "done", changedAt: isoAt(30_000), now: isoAt(30_000) }),
+    });
+    expect(stalledCase.result).toEqual({ outcome: "reached", status: "done" });
+    expect(stalledCase.statusCalls).toBe(2);
+
+    const reachedCase = await runCase({
+      mode: "wait",
+      launch: null,
+      now: () => dateAt(1_000),
+      staleRead: obs({ state: "done", changedAt: isoAt(0), now: isoAt(0) }),
+      freshRead: obs({ state: "working", changedAt: isoAt(1_000), now: isoAt(1_000) }),
+      timeoutMs: 80,
+    });
+    expect(reachedCase.result).toEqual({ outcome: "timeout" });
+    expect(reachedCase.statusCalls).toBe(2);
   });
 });
 
@@ -1594,7 +1722,9 @@ describe("wait-loop edge cases", () => {
     const driver = stubDriver({
       async watch(_session, onChange) { emit = onChange; },
       async status() {
-        emit?.(obs({ state: "working", now: isoAt(0) }));
+        const notify = emit;
+        emit = undefined;
+        notify?.(obs({ state: "working", now: isoAt(0) }));
         return obs({ state: "done", now: isoAt(1) });
       },
     });

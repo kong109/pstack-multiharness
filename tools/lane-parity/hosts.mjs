@@ -1557,13 +1557,8 @@ export async function closePrefixedHostSessions(
       }
     };
 
-    const failures = [];
-    const sessions = await listRexSessions("cleanup");
-
-    for (const s of sessions) {
-      const sId = s.id ?? s.session_id ?? s.sessionId;
-      const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-      if (sId && isPrefixedRexSessionLabel(sLabel, runPrefix)) {
+    const destroyRexSession = async (sId, sLabel) => {
+      try {
         const destroyRes = await driver.exec(
           muxHost,
           [
@@ -1581,6 +1576,22 @@ export async function closePrefixedHostSessions(
             `session.destroy(${sLabel || sId}) failed (exit ${destroyRes?.code ?? "?"}): ${(destroyRes?.stderr || destroyRes?.stdout || "").trim()}`,
           );
         }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!isRexSessionGone({ code: 1, stderr: msg, stdout: "" })) {
+          failures.push(`session.destroy(${sLabel || sId}) failed: ${msg}`);
+        }
+      }
+    };
+
+    const failures = [];
+    const sessions = await listRexSessions("cleanup");
+
+    for (const s of sessions) {
+      const sId = s.id ?? s.session_id ?? s.sessionId;
+      const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
+      if (sId && isPrefixedRexSessionLabel(sLabel, runPrefix)) {
+        await destroyRexSession(sId, sLabel);
         continue;
       }
 
@@ -1641,23 +1652,7 @@ export async function closePrefixedHostSessions(
           }
         }
         if (shouldDestroyEmpty) {
-          const destroyRes = await driver.exec(
-            muxHost,
-            [
-              "rex",
-              "--autostart=false",
-              "api",
-              "call",
-              "session.destroy",
-              JSON.stringify({ session_id: sId }),
-            ],
-            {},
-          );
-          if ((!destroyRes || destroyRes.code !== 0) && !isRexSessionGone(destroyRes)) {
-            failures.push(
-              `session.destroy(${sLabel || sId}) failed (exit ${destroyRes?.code ?? "?"}): ${(destroyRes?.stderr || destroyRes?.stdout || "").trim()}`,
-            );
-          }
+          await destroyRexSession(sId, sLabel);
         }
       }
     }

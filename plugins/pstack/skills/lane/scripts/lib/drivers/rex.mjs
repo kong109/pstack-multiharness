@@ -1990,6 +1990,9 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", "exec aborted");
       }
       if (capRes.code !== 0) {
+        if (isNotFoundError(capRes) && workingSessionCache.get(hostKey(host)) === working.sessionId) {
+          workingSessionCache.delete(hostKey(host));
+        }
         throw new LaneError(
           "error",
           `rex capture failed (${capRes.code}): ${capRes.stderr.trim() || capRes.stdout.trim()}`,

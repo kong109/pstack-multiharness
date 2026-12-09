@@ -4297,6 +4297,40 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
       ),
     ).resolves.toBeUndefined();
 
+    // Destroying the only session on a zero-session server can tear down the session
+    // carrying driver.exec itself before capture; cleanup must tolerate that when verification confirms it is gone.
+    let selfDestroyPhase = 0;
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              selfDestroyPhase += 1;
+              if (selfDestroyPhase === 1) {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    sessions: [{ id: "session:only-1", label: `wr-${runPrefix}-only` }],
+                  }),
+                  stderr: "",
+                };
+              }
+              return { code: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+            }
+            if (argv[4] === "session.destroy") {
+              throw new Error(
+                'rex capture failed (3): Error: block target "block:b1" not found: session scope: session "session:only-1" not found',
+              );
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).resolves.toBeUndefined();
+
     // A run-created session that actually survives verification must still fail.
     await expect(
       closePrefixedHostSessions(

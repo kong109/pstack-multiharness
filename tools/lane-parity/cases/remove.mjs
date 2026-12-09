@@ -1,0 +1,83 @@
+/** @type {import("../../../plugins/pstack/skills/lane/scripts/lib/types.mjs").ParityCase[]} */
+export const cases = [
+  {
+    name: "remove-nonexistent-exit",
+    command: "remove",
+    setup: [],
+    argv: ["remove", "{prefix}-missing"],
+    compare: ["exit"],
+  },
+  {
+    name: "remove-all-empty",
+    command: "remove",
+    setup: [],
+    argv: ["remove", "--all"],
+    compare: ["exit", "stdout"],
+  },
+  {
+    name: "remove-gone-empty",
+    command: "remove",
+    setup: [],
+    argv: ["remove", "--gone"],
+    compare: ["exit", "stdout"],
+  },
+  {
+    name: "remove-conflict-all-gone",
+    command: "remove",
+    setup: [],
+    argv: ["remove", "--all", "--gone"],
+    compare: ["exit"],
+  },
+  {
+    name: "remove-alias-rm-nonexistent",
+    command: "remove",
+    setup: [],
+    argv: ["rm", "{prefix}-missing"],
+    compare: ["exit"],
+  },
+  {
+    name: "remove-clean-headless",
+    command: "remove",
+    setup: [["{tool}", "add", "--headless", "{prefix}-clean"]],
+    argv: ["remove", "{prefix}-clean"],
+    compare: ["exit", "worktrees", "branches"],
+  },
+  {
+    name: "remove-keep-branch",
+    command: "remove",
+    setup: [["{tool}", "add", "--headless", "{prefix}-keep"]],
+    argv: ["remove", "-k", "{prefix}-keep"],
+    compare: ["exit", "worktrees", "branches"],
+  },
+  {
+    name: "remove-all-force",
+    command: "remove",
+    setup: [
+      ["{tool}", "add", "--headless", "{prefix}-a1"],
+      ["{tool}", "add", "--headless", "{prefix}-a2"],
+    ],
+    argv: ["remove", "--all", "--force"],
+    compare: ["exit", "worktrees", "branches"],
+  },
+  {
+    name: "remove-clean-windowed",
+    command: "remove",
+    setup: [["{tool}", "add", "--background", "{prefix}-win"]],
+    argv: ["remove", "{prefix}-win"],
+    compare: ["exit", "worktrees", "branches", "session"],
+  },
+  {
+    name: "remove-remote-lane",
+    command: "remove",
+    setup: [["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-rem"]],
+    argv: ["remove", "{prefix}-rem"],
+    compare: ["exit", "worktrees", "branches", "session"],
+  },
+  {
+    name: "remove-remote-keep-branch",
+    command: "remove",
+    setup: [["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-remk"]],
+    argv: ["remove", "-k", "{prefix}-remk"],
+    compare: ["exit", "worktrees", "branches", "session"],
+  },
+];

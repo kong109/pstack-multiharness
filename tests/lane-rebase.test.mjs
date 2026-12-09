@@ -732,3 +732,251 @@ test("remote rebase refuses when remote worktree is in detached HEAD state", asy
     expect(git(hostWorktree, ["rev-parse", "topic"])).toBe(topicSha);
   });
 });
+
+test("remote rebase by branch name (branch !== handle) on conflicted lane with local copy refuses with homecoming message", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, lane } = await setupRemoteFixture(tmp, {
+      handle: "feat-slash",
+      branch: "feat/slash",
+    });
+
+    const localCopy = await addWorktree(
+      localRepo,
+      join(tmp, "local-repo__worktrees", "feat-slash"),
+      "feat/slash",
+    );
+    const localHead = await commitFile(localCopy, "local.txt", "local\n", "local commit");
+    await commitFile(localRepo, "main-adv.txt", "main\n", "advance main");
+
+    const { ctx } = await createContext(localRepo, tmp);
+    await writeLane(ctx.local, {
+      ...lane,
+      homecoming: {
+        stage: "conflicted",
+        head: "deadbeef",
+        local: localCopy,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+
+    const res = await runLane(["rebase", "feat/slash"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      "Error: 'feat-slash' is being merged or pulled; `lane merge feat-slash` or `lane remote pull feat-slash` finishes that first\n",
+    );
+    expect(git(localCopy, ["rev-parse", "HEAD"])).toBe(localHead);
+  });
+});
+
+test("rebase refuses local copy owned by remote lane on unreachable host", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, lane } = await setupRemoteFixture(tmp, {
+      handle: "offline-copy",
+      branch: "feat/offline-copy",
+    });
+
+    const localCopy = await addWorktree(
+      localRepo,
+      join(tmp, "local-repo__worktrees", "offline-copy"),
+      "feat/offline-copy",
+    );
+    const localHead = await commitFile(localCopy, "local.txt", "local\n", "local commit");
+    await commitFile(localRepo, "main-adv.txt", "main\n", "advance main");
+
+    const { ctx } = await createContext(localRepo, tmp);
+    await writeLane(ctx.local, {
+      ...lane,
+      homecoming: {
+        stage: "conflicted",
+        head: "deadbeef",
+        local: localCopy,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+
+    const res = await runLane(["rebase"], {
+      cwd: localCopy,
+      rootDir: tmp,
+      overrides: {
+        ioFor: async (host) => {
+          if (host === "buildbox") throw new Error("host unreachable");
+          return ctx.local;
+        },
+      },
+    });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      `Error: Cannot rebase '${localCopy}' locally: remote lane 'offline-copy' on unreachable host 'buildbox' owns this local copy.\n`,
+    );
+    expect(git(localCopy, ["rev-parse", "HEAD"])).toBe(localHead);
+  });
+});
+
+test("cross-project ambiguity between tracked local lane and remote homecoming lane exits 4", async () => {
+  await withTempDir(async (tmp) => {
+    const repoA = await initRepo(join(tmp, "proj-a"));
+    const wtA = await addWorktree(repoA, join(tmp, "proj-a__worktrees", "shared-handle"), "feat-a");
+
+    const { localRepo: repoB, lane: remoteLane } = await setupRemoteFixture(tmp, {
+      handle: "shared-handle",
+      branch: "feat/shared",
+      homecoming: {
+        stage: "conflicted",
+        head: "deadbeef",
+        local: join(tmp, "nonexistent-local-copy"),
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+
+    const plainDir = join(tmp, "outside");
+    await mkdir(plainDir, { recursive: true });
+    const { ctx } = await createContext(plainDir, tmp);
+
+    const laneA = makeLaneRecord({
+      handle: "shared-handle",
+      project: await projectOf(ctx.local, repoA),
+      worktree: wtA,
+      branch: "feat-a",
+    });
+    await writeLane(ctx.local, laneA);
+    await writePointer(ctx, laneA);
+
+    expect(remoteLane.project).not.toBe(laneA.project);
+    expect(repoB).not.toBe(repoA);
+
+    const res = await runLane(["rebase", "shared-handle"], { cwd: plainDir, rootDir: tmp });
+    expect(res.code).toBe(4);
+    expect(res.stderr).toContain("ambiguous_target");
+  });
+});
+
+test("qualified selector on pulled remote lane with absent local copy refuses with homecoming message", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, lane, project } = await setupRemoteFixture(tmp, {
+      handle: "feat-pulled",
+      branch: "feat/pulled",
+      homecoming: {
+        stage: "pulled",
+        head: "deadbeef",
+        local: join(tmp, "nonexistent-local-copy"),
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+
+    const resExact = await runLane(["rebase", `${project}:feat-pulled`], {
+      cwd: localRepo,
+      rootDir: tmp,
+    });
+    expect(resExact.code).toBe(1);
+    expect(resExact.stdout).toBe("");
+    expect(resExact.stderr).toBe(
+      "Error: 'feat-pulled' is being merged or pulled; `lane merge feat-pulled` or `lane remote pull feat-pulled` finishes that first\n",
+    );
+
+    const { ctx } = await createContext(localRepo, tmp);
+    const qualifiedLane = { ...lane, project: "acme/origin" };
+    await writeLane(ctx.local, qualifiedLane);
+    await writePointer(ctx, qualifiedLane);
+
+    const resShort = await runLane(["rebase", "origin:feat-pulled"], {
+      cwd: localRepo,
+      rootDir: tmp,
+    });
+    expect(resShort.code).toBe(1);
+    expect(resShort.stdout).toBe("");
+    expect(resShort.stderr).toBe(
+      "Error: 'feat-pulled' is being merged or pulled; `lane merge feat-pulled` or `lane remote pull feat-pulled` finishes that first\n",
+    );
+  });
+});
+
+test("unqualified selector matching two pulled remote lanes in different projects exits 4", async () => {
+  await withTempDir(async (tmp) => {
+    const bareOriginA = join(tmp, "origin-a.git");
+    const bareOriginB = join(tmp, "origin-b.git");
+    await mkdir(bareOriginA, { recursive: true });
+    await mkdir(bareOriginB, { recursive: true });
+    git(bareOriginA, ["init", "--bare", "-b", "main"]);
+    git(bareOriginB, ["init", "--bare", "-b", "main"]);
+
+    const repoA = await initRepo(join(tmp, "repo-a"));
+    git(repoA, ["remote", "add", "origin", bareOriginA]);
+    git(repoA, ["push", "-u", "origin", "main"]);
+
+    const repoB = await initRepo(join(tmp, "repo-b"));
+    git(repoB, ["remote", "add", "origin", bareOriginB]);
+    git(repoB, ["push", "-u", "origin", "main"]);
+
+    const hostProjects = join(tmp, "host-projects");
+    await mkdir(hostProjects, { recursive: true });
+    const cloneA = join(hostProjects, "repo-a");
+    const cloneB = join(hostProjects, "repo-b");
+    git(hostProjects, ["clone", bareOriginA, cloneA]);
+    git(hostProjects, ["clone", bareOriginB, cloneB]);
+
+    const wtA = join(tmp, "host-worktrees", "a-pulled");
+    const wtB = join(tmp, "host-worktrees", "b-pulled");
+    await mkdir(dirname(wtA), { recursive: true });
+    git(cloneA, ["worktree", "add", "-b", "feat/pulled", wtA, "origin/main"]);
+    git(cloneB, ["worktree", "add", "-b", "feat/pulled", wtB, "origin/main"]);
+    const realWtA = await realpath(wtA);
+    const realWtB = await realpath(wtB);
+
+    const hostConfigDir = join(tmp, ".xdg-config", "lane");
+    await mkdir(hostConfigDir, { recursive: true });
+    await writeRelFile(
+      hostConfigDir,
+      "config.yaml",
+      `hosts:\n  buildbox:\n    os: linux\n    projects: ${hostProjects}\n    rex: buildbox\n`,
+    );
+
+    const plainDir = join(tmp, "outside");
+    await mkdir(plainDir, { recursive: true });
+    const { ctx } = await createContext(plainDir, tmp);
+
+    const laneA = makeLaneRecord({
+      handle: "feat-pulled",
+      project: await projectOf(ctx.local, repoA),
+      host: "buildbox",
+      mux: "rex",
+      worktree: realWtA,
+      branch: "feat/pulled",
+      homecoming: {
+        stage: "pulled",
+        head: "deadbeef",
+        local: join(tmp, "absent-a"),
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+    const laneB = makeLaneRecord({
+      handle: "feat-pulled",
+      project: await projectOf(ctx.local, repoB),
+      host: "buildbox",
+      mux: "rex",
+      worktree: realWtB,
+      branch: "feat/pulled",
+      homecoming: {
+        stage: "pulled",
+        head: "deadbeef",
+        local: join(tmp, "absent-b"),
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+    await writeLane(ctx.local, laneA);
+    await writeLane(ctx.local, laneB);
+    await writePointer(ctx, laneA);
+    await writePointer(ctx, laneB);
+
+    const res = await runLane(["rebase", "feat-pulled"], { cwd: plainDir, rootDir: tmp });
+    expect(res.code).toBe(4);
+    expect(res.stderr).toContain("ambiguous_target");
+  });
+});

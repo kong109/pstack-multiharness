@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { LaneError } from "../errors.mjs";
 import {
   currentBranch,
@@ -9,13 +9,22 @@ import {
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
+  probeGitDir,
   rebaseOnto,
 } from "../git.mjs";
-import { allLanes, findLane, findTarget } from "../lanes.mjs";
+import {
+  allLanes,
+  findLane,
+  findTarget,
+  listPointers,
+  projectOf,
+  worktreePath,
+} from "../lanes.mjs";
 
 /**
  * @typedef {import("../types.mjs").Config} Config
  * @typedef {import("../types.mjs").Context} Context
+ * @typedef {import("../types.mjs").Lane} Lane
  * @typedef {import("../types.mjs").Target} Target
  */
 
@@ -50,6 +59,60 @@ function rebaseConflictError(worktree) {
     "error",
     `Rebase failed, likely due to conflicts.\n\nPlease resolve them manually inside the worktree at '${worktree}'.\nThen, run 'git rebase --continue' to proceed or 'git rebase --abort' to cancel.`,
   );
+}
+
+/**
+ * @param {string} laneProject
+ * @param {string} projectPart
+ * @param {string | null} currentProject
+ * @param {string | null} mainRootBase
+ * @returns {boolean}
+ */
+function projectMatches(laneProject, projectPart, currentProject, mainRootBase) {
+  if (laneProject === projectPart) return true;
+  if (
+    laneProject.includes("/") &&
+    laneProject.slice(laneProject.lastIndexOf("/") + 1) === projectPart
+  ) {
+    return true;
+  }
+  if (
+    currentProject &&
+    laneProject === currentProject &&
+    mainRootBase &&
+    mainRootBase === projectPart
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * @param {Lane[]} lanes
+ * @param {string} name
+ * @param {string | null} currentProject
+ * @param {string | null} mainRootBase
+ * @returns {Lane | null}
+ */
+function matchPulledLane(lanes, name, currentProject, mainRootBase) {
+  const pulled = lanes.filter((l) => l.host !== "local" && l.homecoming?.stage === "pulled");
+  let matches;
+  if (name.includes(":")) {
+    const colonIdx = name.indexOf(":");
+    const proj = name.slice(0, colonIdx);
+    const rest = name.slice(colonIdx + 1);
+    matches = pulled.filter(
+      (l) =>
+        projectMatches(l.project, proj, currentProject, mainRootBase) &&
+        (l.handle === rest || l.branch === rest),
+    );
+  } else {
+    matches = pulled.filter((l) => l.handle === name || l.branch === name);
+  }
+  if (matches.length > 1) {
+    throw new LaneError("ambiguous", `Ambiguous target '${name}'`);
+  }
+  return matches[0] ?? null;
 }
 
 /**
@@ -107,20 +170,7 @@ export const command = {
           if (found.host !== "local" && found.homecoming !== null) {
             candidate = found;
           }
-        } catch {
-        }
-        if (!candidate) {
-          const { lanes } = await allLanes(context, { pulled: true });
-          const matches = lanes.filter(
-            (l) =>
-              l.host !== "local" &&
-              l.homecoming !== null &&
-              (l.handle === rawName || l.branch === rawName),
-          );
-          if (matches.length === 1) {
-            candidate = matches[0];
-          }
-        }
+        } catch {}
         if (candidate) {
           target = {
             lane: candidate,
@@ -135,13 +185,13 @@ export const command = {
         let pulled = null;
         if (rawName !== null) {
           const { lanes } = await allLanes(context, { pulled: true });
-          pulled =
-            lanes.find(
-              (l) =>
-                l.host !== "local" &&
-                l.homecoming?.stage === "pulled" &&
-                (l.handle === rawName || l.branch === rawName),
-            ) ?? null;
+          let currentProject = null;
+          let mainRootBase = null;
+          if (await probeGitDir(context.local, context.cwd)) {
+            currentProject = await projectOf(context.local, context.cwd);
+            mainRootBase = basename(normalizeGitPath(await mainWorktreeRoot(context.local, context.cwd)));
+          }
+          pulled = matchPulledLane(lanes, rawName, currentProject, mainRootBase);
         }
         if (pulled) {
           target = {
@@ -162,8 +212,9 @@ export const command = {
       }
     }
 
-    if (rawName === null && target.host === "local" && !target.lane) {
-      const { lanes } = await allLanes(context, { pulled: true });
+    if (target.host === "local" && !target.lane) {
+      const { lanes, unreachable } = await allLanes(context, { pulled: true });
+      let matchedRemote = false;
       for (const l of lanes) {
         if (
           l.host !== "local" &&
@@ -176,7 +227,27 @@ export const command = {
             branch: l.branch,
             host: l.host,
           };
+          matchedRemote = true;
           break;
+        }
+      }
+      if (!matchedRemote && unreachable.length > 0) {
+        const unreachableSet = new Set(unreachable);
+        const config = await context.config();
+        const mainRoot = await mainWorktreeRoot(context.local, target.worktree);
+        const pointers = await listPointers(context);
+        for (const ptr of pointers) {
+          if (ptr.host === "local" || ptr.forgotten || !unreachableSet.has(ptr.host)) continue;
+          const expectedLocal = worktreePath(mainRoot, ptr.handle, {
+            worktreeDir: config.worktree_dir,
+            home: context.home,
+          });
+          if (await samePath(expectedLocal, target.worktree)) {
+            throw new LaneError(
+              "error",
+              `Cannot rebase '${target.worktree}' locally: remote lane '${ptr.handle}' on unreachable host '${ptr.host}' owns this local copy.`,
+            );
+          }
         }
       }
     }

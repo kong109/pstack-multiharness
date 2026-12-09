@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants,
   existsSync,
@@ -26,6 +27,7 @@ import {
   assertPrintableAsciiBuffer,
   assertSafeSendContent,
   classifyInvocation,
+  formatWindowsDirectCommand,
   validateAgentConfigs,
   validatePromptFrontmatter,
 } from "./policy.mjs";
@@ -635,6 +637,45 @@ export function buildRunGitConfig({ sourceEnv = {}, destPath, cwd } = {}) {
   return output;
 }
 
+const STUB_AGENT_SPECS = Object.freeze([
+  { name: "claude", type: "claude", dirEnvKey: "CLAUDE_CONFIG_DIR", dirVal: ".lane-parity-agent/claude", extraArgs: [] },
+  { name: "codex", type: "codex", dirEnvKey: "CODEX_HOME", dirVal: ".lane-parity-agent/codex", extraArgs: ["--no-daemon"] },
+  { name: "grok", type: "grok", dirEnvKey: "GROK_HOME", dirVal: ".lane-parity-agent/grok", extraArgs: [] },
+  { name: "muse", type: "muse", dirEnvKey: "XDG_CONFIG_HOME", dirVal: ".lane-parity-agent/muse", extraArgs: [] },
+  { name: "stub", type: "claude", dirEnvKey: "CLAUDE_CONFIG_DIR", dirVal: ".lane-parity-agent/stub", extraArgs: [] },
+]);
+
+function buildStubAgents({ nodePath, stubPath, target }) {
+  const agents = {};
+  for (const spec of STUB_AGENT_SPECS) {
+    if (target === "windows") {
+      agents[spec.name] = {
+        type: spec.type,
+        command: formatWindowsDirectCommand(nodePath),
+        args: [stubPath, "--agent", spec.name, ...spec.extraArgs, "--"],
+        env: { [spec.dirEnvKey]: spec.dirVal },
+      };
+    } else {
+      agents[spec.name] = {
+        type: spec.type,
+        command: "exec",
+        args: [
+          "env",
+          `${spec.dirEnvKey}=${spec.dirVal}`,
+          nodePath,
+          stubPath,
+          "--agent",
+          spec.name,
+          ...spec.extraArgs,
+          "--",
+        ],
+        env: {},
+      };
+    }
+  }
+  return agents;
+}
+
 export function buildToolConfigs({
   xdgConfigHome,
   stubPath,
@@ -643,59 +684,27 @@ export function buildToolConfigs({
   sourceEnv = {},
   laneHosts = null,
   workrexRemotes = null,
+  laneTarget = "posix",
 }) {
-  const agents = {
-    claude: {
-      type: "claude",
-      command: "exec",
-      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", nodePath, stubPath, "--agent", "claude", "--"],
-      env: {},
-    },
-    codex: {
-      type: "codex",
-      command: "exec",
-      args: [
-        "env",
-        "CODEX_HOME=.lane-parity-agent/codex",
-        nodePath,
-        stubPath,
-        "--agent",
-        "codex",
-        "--no-daemon",
-        "--",
-      ],
-      env: {},
-    },
-    grok: {
-      type: "grok",
-      command: "exec",
-      args: ["env", "GROK_HOME=.lane-parity-agent/grok", nodePath, stubPath, "--agent", "grok", "--"],
-      env: {},
-    },
-    muse: {
-      type: "muse",
-      command: "exec",
-      args: ["env", "XDG_CONFIG_HOME=.lane-parity-agent/muse", nodePath, stubPath, "--agent", "muse", "--"],
-      env: {},
-    },
-    stub: {
-      type: "claude",
-      command: "exec",
-      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/stub", nodePath, stubPath, "--agent", "stub", "--"],
-      env: {},
-    },
-  };
+  const workrexAgents = buildStubAgents({ nodePath, stubPath, target: "posix" });
+  validateAgentConfigs(workrexAgents, { stubPath, nodePath, target: "posix" });
 
-  validateAgentConfigs(agents, { stubPath, nodePath });
+  const laneAgents =
+    laneTarget === "windows"
+      ? buildStubAgents({ nodePath, stubPath, target: "windows" })
+      : workrexAgents;
+  if (laneTarget !== "posix") {
+    validateAgentConfigs(laneAgents, { stubPath, nodePath, target: laneTarget });
+  }
 
   const workrexYamlText = serializeYamlConfig({
     worktreeDir,
-    agents,
+    agents: workrexAgents,
     remotes: workrexRemotes,
   });
   const laneYamlText = serializeYamlConfig({
     worktreeDir,
-    agents,
+    agents: laneAgents,
     hosts: laneHosts,
   });
   const workrexDir = join(xdgConfigHome, "workrex");
@@ -710,7 +719,7 @@ export function buildToolConfigs({
   writeFileSync(laneConfig, laneYamlText, "utf8");
   buildRunGitConfig({ sourceEnv, destPath: gitConfig, cwd: xdgConfigHome });
 
-  return { workrexConfig, laneConfig, gitConfig, agents };
+  return { workrexConfig, laneConfig, gitConfig, agents: workrexAgents, laneAgents };
 }
 
 export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
@@ -843,6 +852,18 @@ export function buildToolEnv({
     effectiveMuxBinDir = effectiveMuxBin ? dirname(effectiveMuxBin) : null;
   }
 
+  const runBinDir =
+    mux === "rex"
+      ? (runDirs?.rexBin ?? runDirs?.muxBin ?? null)
+      : (runDirs?.muxBin ?? runDirs?.rexBin ?? null);
+
+  if (runBinDir) {
+    mkdirSync(runBinDir, { recursive: true });
+    const execShimPath = join(runBinDir, "exec");
+    writeFileSync(execShimPath, '#!/bin/sh\nexec "$@"\n', "utf8");
+    chmodSync(execShimPath, 0o755);
+  }
+
   const explicitBinOverride = Boolean(muxBin || (mux === "rex" && rexBin));
   if (effectiveMuxBinDir) {
     const canonMuxDir = canonicalPath(effectiveMuxBinDir);
@@ -851,34 +872,62 @@ export function buildToolEnv({
       const c = canonicalPath(entry);
       return r === effectiveMuxBinDir || c === canonMuxDir;
     });
+    const linkName =
+      process.platform === "win32" && effectiveMuxBin?.toLowerCase().endsWith(".exe")
+        ? `${mux}.exe`
+        : mux;
+    const isSameBinSlot = (linkPath, targetPath) =>
+      resolve(linkPath) === resolve(targetPath) ||
+      (canonicalPath(dirname(linkPath)) === canonicalPath(dirname(targetPath)) &&
+        basename(linkPath) === basename(targetPath));
+    const linkMuxBinary = () => {
+      if (!runBinDir || !effectiveMuxBin || !existsSync(effectiveMuxBin)) return false;
+      mkdirSync(runBinDir, { recursive: true });
+      const linkPath = join(runBinDir, linkName);
+      if (isSameBinSlot(linkPath, effectiveMuxBin)) return true;
+      rmSync(linkPath, { force: true });
+      symlinkSync(effectiveMuxBin, linkPath);
+      return true;
+    };
+
     if (existingIdx !== -1) {
-      if (explicitBinOverride && existingIdx > 0) {
-        const [existing] = pathEntries.splice(existingIdx, 1);
-        pathEntries.unshift(existing);
+      const shadowNames =
+        process.platform === "win32"
+          ? [...new Set([`${mux}.exe`, mux, linkName])]
+          : [linkName];
+      const shadowedEarlier =
+        existingIdx > 0 &&
+        pathEntries
+          .slice(0, existingIdx)
+          .some((entry) => shadowNames.some((name) => isExecutableFile(join(entry, name))));
+      if (explicitBinOverride && (shadowedEarlier || basename(effectiveMuxBin ?? "") !== linkName)) {
+        linkMuxBinary();
+      } else if (runBinDir) {
+        const linkPath = join(runBinDir, linkName);
+        if (!effectiveMuxBin || !isSameBinSlot(linkPath, effectiveMuxBin)) {
+          rmSync(linkPath, { force: true });
+        }
       }
     } else {
       const forbiddenNode = isWorkrexNodePathEntry(effectiveMuxBinDir, canonMuxDir, normalizedRoots);
       const hasTools =
         dirContainsInstalledTools(effectiveMuxBinDir) || dirContainsInstalledTools(canonMuxDir);
-      const symlinkDir =
-        mux === "rex"
-          ? (runDirs?.rexBin ?? runDirs?.muxBin)
-          : (runDirs?.muxBin ?? runDirs?.rexBin);
-      const linkName =
-        process.platform === "win32" && effectiveMuxBin?.toLowerCase().endsWith(".exe")
-          ? `${mux}.exe`
-          : mux;
 
-      if (!forbiddenNode && !hasTools) {
-        pathEntries.unshift(effectiveMuxBinDir);
-      } else if (symlinkDir && effectiveMuxBin && existsSync(effectiveMuxBin)) {
-        mkdirSync(symlinkDir, { recursive: true });
-        const linkPath = join(symlinkDir, linkName);
-        rmSync(linkPath, { force: true });
-        symlinkSync(effectiveMuxBin, linkPath);
-        pathEntries.unshift(symlinkDir);
+      if (!linkMuxBinary() && !runBinDir && !forbiddenNode && !hasTools) {
+        pathEntries.push(effectiveMuxBinDir);
       }
     }
+  }
+
+  if (runBinDir) {
+    const resolvedRunBin = resolve(runBinDir);
+    const canonRunBin = canonicalPath(runBinDir);
+    pathEntries = pathEntries.filter((entry) => {
+      const r = resolve(entry);
+      const c = canonicalPath(entry);
+      return r !== resolvedRunBin && c !== canonRunBin;
+    });
+    pathEntries.unshift(runBinDir);
   }
 
   env.PATH = pathEntries.join(PATH_DELIMITER);

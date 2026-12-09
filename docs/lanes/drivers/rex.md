@@ -139,7 +139,7 @@ Rex implements the Program Status Protocol (OSC 7501) and stores records per blo
 
 How `drivers/rex.mjs` maps Rex records to `AgentObservation` (matching `docs/lanes/audit/status.md` A3, A6, and A19):
 
-- **Urgency and ownership**: When a block holds multiple OSC 7501 records (for example Claude Code subagents), filter to records owned by the foreground process (`owner.pid === foreground.pid` and `owner.name === foreground.name` when `owner` is set), then pick the highest urgency in order `blocked > working > error > done > idle`, breaking ties by latest `updated_at`.
+- The root harness and its subagents can report different states under the same foreground process. See [status selection](#status-watch-and-time-resolution) for the selection order.
 - **Lane status mapping**: `working` maps to `working`; `blocked` maps to `waiting`; `done` and `error` map to `done`; `idle` and absent records map to no status (`null`).
 - **`changedAt` vs `activeAt` (measured on all four hosts)**: Repeating an identical OSC 7501 state advances `record.updated_at` on every host (`repeatMovesUpdatedAt = true`), while typing into the pane does not move `record.updated_at` (`typingMovesUpdatedAt = false`). Because Rex does not return a separate transition timestamp and `lane` runs most driver calls in short-lived processes, `drivers/rex.mjs` holds no per-block state across calls and sets both `changedAt` and `activeAt` from the single read reply's `record.updated_at`. On Rex, `changedAt` stays stable across repeat reads and typed input, and moves whenever Rex receives a new OSC 7501 report (including a repeat report of the same state).
 - **Host clock (`now`)**: Neither `program_status` nor `server.status` includes a `now` field (`serverNow = absent` on all four hosts). `record.updated_at` and event `connected_at` timestamps use the Rex server's clock. When `status` needs `now` on the server's clock, read it from a lightweight timestamped server event or `exec`.
@@ -193,6 +193,10 @@ Unit 12 implements all 19 methods of `LaneDriver` in `plugins/pstack/skills/lane
 
 Each session reference is an opaque, self-contained `rex:1:<base64url>` string that encodes `{ v: 1, kind, host, sessionId, windowId, blockId }`. `kind` is `"session"` for session-mode `open`, `"window"` for window-mode `open`, and `"pane"` for `split` or adopted block IDs. `close`, `rename`, `focus`, and `isCurrent` branch on `kind` so closing a split closes only that block, closing a window-mode lane closes only that window, and closing a session-mode lane kills the whole session.
 
+For a window reference, `isCurrent` first matches the caller's session and window. Window-mode `open` records the selected window's initial blocks in the optional v1 field `blockIds`. Window references from `find` and `adopt` record the blocks visible at lookup. With the same block list and the same primary block, all three methods return the same reference string. A change in layout or focused block can produce a different reference on a later lookup. Older v1 references without `blockIds` still decode, but their strings differ from newer references that include the list. Any member of that list counts as current, so a command in a sibling pane can defer closing its own window. When the list is absent or empty, the driver matches `blockId`. If the reference also lacks a block ID (`blockId: null`), the session and window match is sufficient. Session references still match any block in the session.
+
+A split created after `open` has its own pane reference. The reference returned by `open` excludes later splits, including manual splits and those created by `lane run`. A command in one of these panes can therefore close its containing window without deferring teardown. A window reference with no block information matches every split in that window.
+
 ### `exec` and `put`
 
 - **`exec`**: Rex detached terminal blocks merge `stdout` and `stderr` in a PTY and can prepend login banners or wrap long lines. `drivers/rex.mjs` runs a detached `com.superlogical.terminal.shell` block executing `[jsBin, "-e", helper, "--", payloadJson]`. The helper spawns `argv` with `shell: false`, separates `stdout` and `stderr`, enforces `timeoutMs`, and writes a base64-framed JSON envelope between `__LANE_EXEC_START__` and `__LANE_EXEC_END__`. This preserves exact streams, exit codes, and `env` across API revisions 24, 31, and 37 on macOS, Linux, and Windows. Timeouts return `{ code: 1, ... }` (never exit `124`), and spawn errors throw `LaneError("error", ...)`. The detached block always closes in `finally`, and any temporary session created on an empty host is killed in `finally`.
@@ -223,7 +227,7 @@ In `mode: "window"`, a non-empty `OpenOpts.parentSession` string (after trimming
 ### `status`, `watch`, and time resolution
 
 - **Block method names across API revisions**: Rex API revision 37 exposes short block method names (`program_status`, `process`, `title`) on `rex block call` instead of `com.superlogical.terminal.<method>`. The driver tries the qualified name first, falls back to the short name on `has no method`, and caches short-name mode per host.
-- **Urgency and foreground ownership**: `selectProgramStatus` filters OSC 7501 records to those owned by the foreground process (`owner.pid` and `owner.name` matching `foreground`) and ranks `blocked > working > error > done > idle`, breaking ties by latest `updated_at`.
+- After filtering by foreground ownership, `selectProgramStatus` prefers root records, whose `id` is absent, null, or an empty string. A root reporting `idle` or `done` still supplies the lane state when a named child reports `blocked`. If only named records remain, it ranks those. Within either group, it selects `blocked > working > error > done > idle` and breaks ties by the latest `updated_at`.
 - **Whole-second time resolution and stateless reads**:
 	- `activeAt`: Taken directly from Rex's OSC 7501 `record.updated_at` on the Rex server's clock and truncated to whole seconds.
 	- `changedAt`: Equal to `activeAt` from the same `program_status` read reply (`changedAt <= activeAt <= now`). `drivers/rex.mjs` holds no per-block status map across calls, so overlapping reads cannot overwrite a newer turn's `changedAt` with a stale read's timestamp, and every CLI process observes the same values as a long-running watcher. On Rex, `changedAt` stays stable across repeat reads and typed input, and moves when Rex receives another OSC 7501 report (even with the same state).
@@ -246,5 +250,5 @@ All other agent kinds (`gemini`, `grok`, `muse`, `opencode`, `copilot`, `omp`, a
 
 Verified via `bun test tests/lane-driver-rex.test.mjs`:
 
-- Pure-helper and fake-transport unit tests: 51 passed, 0 failed.
-- Real-Rex `conformance()` suite (with `readFocus`, `readParentSession`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-61-*` session): 23 passed, 0 failed, 0 skipped, with 0 leftover `probe-61-*` sessions verified afterward.
+- Pure-helper and fake-transport unit tests: 53 passed, 0 failed.
+- Real-Rex `conformance()` suite (with `readFocus`, `readParentSession`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-279-*` session): 23 passed, 0 failed, 0 skipped, with 0 leftover `probe-279-*` sessions verified afterward.

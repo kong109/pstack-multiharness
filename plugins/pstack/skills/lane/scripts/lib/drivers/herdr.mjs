@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
@@ -1127,6 +1128,83 @@ async function putLocalAtomic(localPath, hostPath) {
 }
 
 /**
+ * Look up an environment variable value case-insensitively.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @param {string} targetLower
+ * @returns {string | null}
+ */
+function getEnvCaseInsensitive(env, targetLower) {
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === targetLower && typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the environment for spawning `herdr`.
+ * `herdr --machine <host>` loads saved SSH machines from `$XDG_STATE_HOME/herdr/client/endpoints.json`
+ * (falling back to `%LOCALAPPDATA%\herdr\client\endpoints.json`,
+ * `%USERPROFILE%\AppData\Local\herdr\client\endpoints.json`, or
+ * `$HOME/.local/state/herdr/client/endpoints.json` when `XDG_STATE_HOME` is unset).
+ * When a caller sets `XDG_STATE_HOME` (including empty `""`) without provisioning Herdr's machine
+ * registry there and a default registry exists, omit all case variants of `XDG_STATE_HOME` for
+ * `--machine` calls so Herdr can resolve its saved machines.
+ *
+ * @param {string[]} args
+ * @param {Record<string, string | undefined>} env
+ * @param {(path: string) => boolean} [pathExists]
+ * @returns {Record<string, string | undefined>}
+ */
+export function resolveHerdrSpawnEnv(args, env, pathExists = existsSync) {
+  if (!Array.isArray(args) || args[0] !== "--machine") return env;
+  if (!isPlainObject(env)) return env;
+
+  /** @type {string[]} */
+  const xdgKeys = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (/^xdg_state_home$/i.test(key) && typeof value === "string") {
+      xdgKeys.push(key);
+    }
+  }
+  if (xdgKeys.length === 0) return env;
+
+  for (const key of xdgKeys) {
+    const val = /** @type {string} */ (env[key]);
+    if (pathExists(join(val, "herdr", "client", "endpoints.json"))) {
+      return env;
+    }
+  }
+
+  /** @type {string[]} */
+  const defaultCandidates = [];
+  const localAppData = getEnvCaseInsensitive(env, "localappdata");
+  if (localAppData) {
+    defaultCandidates.push(join(localAppData, "herdr", "client", "endpoints.json"));
+  }
+  const userProfile = getEnvCaseInsensitive(env, "userprofile");
+  if (userProfile) {
+    defaultCandidates.push(join(userProfile, "AppData", "Local", "herdr", "client", "endpoints.json"));
+  }
+  const home = getEnvCaseInsensitive(env, "home");
+  if (home) {
+    defaultCandidates.push(join(home, ".local", "state", "herdr", "client", "endpoints.json"));
+  }
+
+  if (!defaultCandidates.some((candidate) => pathExists(candidate))) {
+    return env;
+  }
+
+  const next = { ...env };
+  for (const key of xdgKeys) {
+    delete next[key];
+  }
+  return next;
+}
+
+/**
  * @param {{ herdrBin: string, env: Record<string, string | undefined>, commandTimeoutMs: number }} opts
  * @returns {HerdrTransport}
  */
@@ -1144,10 +1222,11 @@ function createDefaultTransport({ herdrBin, env, commandTimeoutMs }) {
         resolveRun({ code: 143, stdout: "", stderr: "aborted", timedOut: false });
         return;
       }
+      const spawnEnv = resolveHerdrSpawnEnv(args, env);
       let child;
       try {
         child = spawn(herdrBin, args, {
-          env,
+          env: spawnEnv,
           shell: false,
           stdio: ["ignore", "pipe", "pipe"],
         });

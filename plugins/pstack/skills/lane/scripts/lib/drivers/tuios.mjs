@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
-import { basename, dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { LaneError } from "../errors.mjs";
 
 /**
@@ -48,7 +49,7 @@ import { LaneError } from "../errors.mjs";
  * @typedef {{
  *   call: (host: string | null, verb: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number, signal?: AbortSignal }) => Promise<Record<string, any>>,
  *   subscribe: (host: string | null, params?: Record<string, unknown>, opts?: { signal?: AbortSignal }) => Promise<SubscribeHandle>,
- *   cli: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal }) => Promise<CliResult>,
+ *   cli: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal, stripXdgConfigHome?: boolean }) => Promise<CliResult>,
  * }} TuiosTransport
  */
 
@@ -59,6 +60,9 @@ const MAX_WINDOW_SESSION_ATTEMPTS = 3;
 const VALID_REF_KINDS = new Set(["session", "window", "pane"]);
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const POSIX_EXEC_SH_SCRIPT = 'if (PATH=/dev/null exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
+const POSIX_REMOTE_FALLBACK_PATH =
+  'PATH="${PATH:+$PATH:}${HOME:+$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.bun/bin:}/opt/homebrew/bin:/usr/local/bin"; export PATH; ';
+const WINDOWS_EXEC_MAX_INLINE_LEN = 6000;
 
 /**
  * AgentLaunch.kind values whose state tuios reports via hooks, program rules, or detection.
@@ -718,7 +722,7 @@ function validateArgvAndEnv(argv, env) {
  * @param {Array<[string, string]>} envEntries
  * @returns {string}
  */
-function encodePowerShellExec(argv, envEntries) {
+function buildPowerShellExecScript(argv, envEntries) {
   const lines = [];
   for (const [k, v] of envEntries) {
     lines.push(`$env:${k} = ${quotePowerShellSingle(v)}`);
@@ -727,7 +731,16 @@ function encodePowerShellExec(argv, envEntries) {
   const callParts = [`& ${quotePowerShellSingle(cmd)}`, ...args.map(quotePowerShellNativeArg)];
   lines.push(callParts.join(" "));
   lines.push("exit $LASTEXITCODE");
-  return Buffer.from(lines.join("\n"), "utf16le").toString("base64");
+  return lines.join("\n");
+}
+
+/**
+ * @param {string[]} argv
+ * @param {Array<[string, string]>} envEntries
+ * @returns {string}
+ */
+function encodePowerShellExec(argv, envEntries) {
+  return Buffer.from(buildPowerShellExecScript(argv, envEntries), "utf16le").toString("base64");
 }
 
 /**
@@ -1159,7 +1172,7 @@ function createDefaultTransport({ tuiosBin = "tuios", env = process.env, command
 
   /**
    * @param {string[]} args
-   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal, stripXdgConfigHome?: boolean }} [opts]
    * @returns {Promise<CliResult>}
    */
   async function cli(args, opts = {}) {
@@ -1169,10 +1182,16 @@ function createDefaultTransport({ tuiosBin = "tuios", env = process.env, command
       return { code: 1, stdout: "", stderr: "aborted", timedOut: false, spawnError: "aborted" };
     }
 
+    let childEnv = env;
+    if (opts.stripXdgConfigHome && env && Object.hasOwn(env, "XDG_CONFIG_HOME")) {
+      childEnv = { ...env };
+      delete childEnv.XDG_CONFIG_HOME;
+    }
+
     return new Promise((resolve) => {
       const child = spawn(tuiosBin, args, {
         stdio: ["ignore", "pipe", "pipe"],
-        env,
+        env: childEnv,
         shell: false,
       });
       let stdout = "";
@@ -1750,58 +1769,173 @@ export function createDriver(deps = {}) {
   }
 
   /**
+   * Run `tuios cp --json --conflict replace`, retrying once without `XDG_CONFIG_HOME`
+   * when an isolated XDG config directory hides the running daemon's host table.
+   *
+   * @param {string | null} host
+   * @param {string} localPath
+   * @param {string} dst
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
+   * @returns {Promise<CliResult>}
+   */
+  async function runTuiosCp(host, localPath, dst, opts = {}) {
+    const args = ["cp", "--json", "--conflict", "replace", localPath, dst];
+    let first;
+    try {
+      first = await transport.cli(args, opts);
+    } catch (err) {
+      throw wrapTransportError(err, "tuios cp failed");
+    }
+    if (
+      host !== null &&
+      first.code !== 0 &&
+      !first.spawnError &&
+      !first.timedOut &&
+      typeof env?.XDG_CONFIG_HOME === "string" &&
+      env.XDG_CONFIG_HOME.length > 0 &&
+      /names the host "[^"]+", and no host has that name/i.test(`${first.stderr ?? ""}\n${first.stdout ?? ""}`)
+    ) {
+      try {
+        return await transport.cli(args, { ...opts, stripXdgConfigHome: true });
+      } catch (err) {
+        throw wrapTransportError(err, "tuios cp failed");
+      }
+    }
+    return first;
+  }
+
+  /**
+   * Best-effort removal of a staged remote Windows exec script when the main exec
+   * call threw or timed out before PowerShell could delete it.
+   *
+   * @param {string} host
+   * @param {string} targetScriptExpr
+   * @returns {Promise<void>}
+   */
+  async function cleanupRemoteStagedWindowsScript(host, targetScriptExpr) {
+    const rmScript = `Remove-Item -LiteralPath ${targetScriptExpr} -Force -ErrorAction SilentlyContinue`;
+    const rmEncoded = Buffer.from(rmScript, "utf16le").toString("base64");
+    const rmLine = `powershell -NoProfile -NonInteractive -EncodedCommand ${rmEncoded}`;
+    await transport
+      .call(host, "exec", { line: rmLine, timeout_ms: 5_000 }, { timeoutMs: 5_000 })
+      .catch(() => {});
+  }
+
+  /**
    * @param {string | null} host
    * @param {string[]} argv
    * @param {{ cwd?: string, env?: Record<string, string>, timeoutMs?: number, signal?: AbortSignal }} [opts]
    * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
    */
   async function execInternal(host, argv, opts = {}) {
-    validateArgvAndEnv(argv, opts?.env);
+    const envEntries = validateArgvAndEnv(argv, opts?.env);
     const hostOs = await resolveHostOs(host, { signal: opts?.signal });
-    const line = buildExecLine(hostOs, argv, opts?.env);
-
-    /** @type {Record<string, unknown>} */
-    const params = { line };
-    if (typeof opts?.cwd === "string" && opts.cwd.length > 0) {
-      params.cwd = opts.cwd;
-    }
-    const reqTimeoutMs =
-      typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-        ? Math.ceil(opts.timeoutMs)
-        : undefined;
-    if (reqTimeoutMs !== undefined) {
-      params.timeout_ms = reqTimeoutMs;
+    const hasExplicitPath =
+      opts?.env !== undefined &&
+      opts?.env !== null &&
+      Object.hasOwn(opts.env, "PATH") &&
+      opts.env.PATH !== undefined &&
+      opts.env.PATH !== null;
+    let line = buildExecLine(hostOs, argv, opts?.env);
+    if (host !== null && hostOs !== "windows" && !hasExplicitPath) {
+      line = `${POSIX_REMOTE_FALLBACK_PATH}${line}`;
     }
 
-    const callTimeoutMs = reqTimeoutMs !== undefined ? reqTimeoutMs + 5_000 : timings.commandTimeoutMs;
-    let res;
+    /** @type {string | null} */
+    let localScriptDir = null;
+    /** @type {string | null} */
+    let stagedRemoteExpr = null;
     try {
-      res = await transport.call(host, "exec", params, {
-        timeoutMs: callTimeoutMs,
-        signal: opts?.signal,
-      });
-    } catch (err) {
-      throw wrapTransportError(err, "tuios exec failed");
+      if (hostOs === "windows" && line.length > WINDOWS_EXEC_MAX_INLINE_LEN) {
+        const scriptContent = buildPowerShellExecScript(argv, envEntries);
+        /** @type {string} */
+        let targetScriptExpr;
+        try {
+          localScriptDir = await mkdtemp(join(tmpdir(), "lane-tuios-exec-"));
+          const scriptName = `lane-exec-${randomBytes(8).toString("hex")}.ps1`;
+          const localScriptPath = join(localScriptDir, scriptName);
+          await writeFile(localScriptPath, `\uFEFF${scriptContent}`, "utf8");
+
+          if (host === null) {
+            targetScriptExpr = toPowerShellPathExpr(localScriptPath);
+          } else {
+            const stageRes = await runTuiosCp(host, localScriptPath, `${host}:`, { signal: opts?.signal });
+            if (stageRes.code !== 0 || stageRes.spawnError || stageRes.timedOut) {
+              const detail = stageRes.stderr.trim() || stageRes.stdout.trim() || stageRes.spawnError || "unknown error";
+              throw new LaneError("error", `tuios exec staging failed (${stageRes.code}): ${detail}`);
+            }
+            const stageEvents = parseJsonLines(stageRes.stdout);
+            const doneEv = stageEvents.find((e) => e.event === "done");
+            const stagedPath = normalizeStagedDst(doneEv?.dst, scriptName, host);
+            targetScriptExpr = toPowerShellPathExpr(stagedPath);
+            stagedRemoteExpr = targetScriptExpr;
+          }
+        } catch (err) {
+          throw wrapTransportError(err, "tuios exec staging failed");
+        }
+
+        const wrapperLines = [
+          `$p = ${targetScriptExpr}`,
+          "try { $code = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }",
+          "& ([scriptblock]::Create($code))",
+        ];
+        const wrapperEncoded = Buffer.from(wrapperLines.join("\n"), "utf16le").toString("base64");
+        line = `powershell -NoProfile -NonInteractive -EncodedCommand ${wrapperEncoded}`;
+      }
+
+      /** @type {Record<string, unknown>} */
+      const params = { line };
+      if (typeof opts?.cwd === "string" && opts.cwd.length > 0) {
+        params.cwd = opts.cwd;
+      }
+      const reqTimeoutMs =
+        typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+          ? Math.ceil(opts.timeoutMs)
+          : undefined;
+      if (reqTimeoutMs !== undefined) {
+        params.timeout_ms = reqTimeoutMs;
+      }
+
+      const callTimeoutMs = reqTimeoutMs !== undefined ? reqTimeoutMs + 5_000 : timings.commandTimeoutMs;
+      let res;
+      try {
+        res = await transport.call(host, "exec", params, {
+          timeoutMs: callTimeoutMs,
+          signal: opts?.signal,
+        });
+      } catch (err) {
+        if (host !== null && stagedRemoteExpr !== null) {
+          await cleanupRemoteStagedWindowsScript(host, stagedRemoteExpr);
+        }
+        throw wrapTransportError(err, "tuios exec failed");
+      }
+
+      if (res?.timed_out === true) {
+        if (host !== null && stagedRemoteExpr !== null) {
+          await cleanupRemoteStagedWindowsScript(host, stagedRemoteExpr);
+        }
+        throw new LaneError("error", `tuios exec timed out${reqTimeoutMs ? ` after ${reqTimeoutMs}ms` : ""}`);
+      }
+
+      const code =
+        typeof res?.exit === "number"
+          ? res.exit
+          : typeof res?.exit_code === "number"
+            ? res.exit_code
+            : typeof res?.signal_number === "number"
+              ? 128 + res.signal_number
+              : 0;
+
+      return {
+        code,
+        stdout: decodeBase64Utf8(res?.stdout),
+        stderr: decodeBase64Utf8(res?.stderr),
+      };
+    } finally {
+      if (localScriptDir !== null) {
+        await rm(localScriptDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
-
-    if (res?.timed_out === true) {
-      throw new LaneError("error", `tuios exec timed out${reqTimeoutMs ? ` after ${reqTimeoutMs}ms` : ""}`);
-    }
-
-    const code =
-      typeof res?.exit === "number"
-        ? res.exit
-        : typeof res?.exit_code === "number"
-          ? res.exit_code
-          : typeof res?.signal_number === "number"
-            ? 128 + res.signal_number
-            : 0;
-
-    return {
-      code,
-      stdout: decodeBase64Utf8(res?.stdout),
-      stderr: decodeBase64Utf8(res?.stderr),
-    };
   }
 
   /**
@@ -2313,8 +2447,7 @@ export function createDriver(deps = {}) {
       }
 
       const targetSpec = host !== null ? `${host}:${hostPath}` : hostPath;
-      const runCp = (/** @type {string} */ dst) =>
-        transport.cli(["cp", "--json", "--conflict", "replace", localPath, dst]);
+      const runCp = (/** @type {string} */ dst) => runTuiosCp(host, localPath, dst);
 
       /**
        * @param {CliResult} res

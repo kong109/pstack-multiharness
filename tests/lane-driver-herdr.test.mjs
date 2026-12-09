@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, link, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +16,7 @@ import {
   observationFromRecord,
   ratioFromPercentage,
   REPORTED_AGENT_KINDS,
+  resolveHerdrSpawnEnv,
   translateKey,
   wrapForNonPosixShell,
 } from "../plugins/pstack/skills/lane/scripts/lib/drivers/herdr.mjs";
@@ -205,6 +206,142 @@ describe("Herdr driver pure helpers & contract shape", () => {
 
     expect(() => encodeRef({ v: 1, kind: "bad", host: null, workspaceId: "ws", tabId: null, paneId: null })).toThrow(LaneError);
     expect(() => encodeRef({ v: 1, kind: "pane", host: null, workspaceId: "", tabId: null, paneId: "p1" })).toThrow(LaneError);
+  });
+
+  test("resolveHerdrSpawnEnv omits redirected or empty XDG_STATE_HOME on --machine calls across POSIX and Windows defaults", () => {
+    const baseEnv = {
+      HOME: "/fake/home",
+      XDG_STATE_HOME: "/tmp/isolated-state",
+      PATH: "/usr/bin",
+    };
+    const defaultEndpoints = join("/fake/home", ".local", "state", "herdr", "client", "endpoints.json");
+    const xdgEndpoints = join("/tmp/isolated-state", "herdr", "client", "endpoints.json");
+
+    const remoteFallback = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      baseEnv,
+      (p) => p === defaultEndpoints,
+    );
+    expect(remoteFallback.XDG_STATE_HOME).toBeUndefined();
+    expect(remoteFallback.HOME).toBe("/fake/home");
+    expect(baseEnv.XDG_STATE_HOME).toBe("/tmp/isolated-state");
+
+    const emptyXdgEnv = {
+      HOME: "/fake/home",
+      XDG_STATE_HOME: "",
+    };
+    const emptyXdgFallback = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      emptyXdgEnv,
+      (p) => p === defaultEndpoints,
+    );
+    expect(emptyXdgFallback.XDG_STATE_HOME).toBeUndefined();
+
+    const winLocalAppDataEnv = {
+      LocalAppData: "C:/Users/tester/AppData/Local",
+      Xdg_State_Home: "C:/Temp/isolated-state",
+    };
+    const winLocalAppDataEndpoints = join("C:/Users/tester/AppData/Local", "herdr", "client", "endpoints.json");
+    const winLocalAppDataFallback = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      winLocalAppDataEnv,
+      (p) => p === winLocalAppDataEndpoints,
+    );
+    expect(winLocalAppDataFallback.Xdg_State_Home).toBeUndefined();
+    expect(winLocalAppDataFallback.LocalAppData).toBe("C:/Users/tester/AppData/Local");
+
+    const winUserProfileEnv = {
+      USERPROFILE: "C:/Users/tester",
+      XDG_STATE_HOME: "C:/Temp/isolated-state",
+      xdg_state_home: "C:/Temp/other-state",
+    };
+    const winUserProfileEndpoints = join("C:/Users/tester", "AppData", "Local", "herdr", "client", "endpoints.json");
+    const winUserProfileFallback = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      winUserProfileEnv,
+      (p) => p === winUserProfileEndpoints,
+    );
+    expect(winUserProfileFallback.XDG_STATE_HOME).toBeUndefined();
+    expect(winUserProfileFallback.xdg_state_home).toBeUndefined();
+
+    const remoteWithXdgRegistry = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      baseEnv,
+      (p) => p === xdgEndpoints || p === defaultEndpoints,
+    );
+    expect(remoteWithXdgRegistry).toBe(baseEnv);
+
+    const localCall = resolveHerdrSpawnEnv(
+      ["status", "--json"],
+      baseEnv,
+      (p) => p === defaultEndpoints,
+    );
+    expect(localCall).toBe(baseEnv);
+
+    const neitherExists = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      baseEnv,
+      () => false,
+    );
+    expect(neitherExists).toBe(baseEnv);
+  });
+
+  test("createDefaultTransport passes resolveHerdrSpawnEnv result to spawned herdr child process", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "herdr-spawn-env-"));
+    try {
+      const fakeHome = join(tmpRoot, "home");
+      const isolatedState = join(tmpRoot, "isolated-state");
+      const provisionedState = join(tmpRoot, "provisioned-state");
+      const logFile = join(tmpRoot, "seen-env.jsonl");
+      await mkdir(join(fakeHome, ".local", "state", "herdr", "client"), { recursive: true });
+      await writeFile(join(fakeHome, ".local", "state", "herdr", "client", "endpoints.json"), "[]", "utf8");
+      await mkdir(join(provisionedState, "herdr", "client"), { recursive: true });
+      await writeFile(join(provisionedState, "herdr", "client", "endpoints.json"), "[]", "utf8");
+      await mkdir(isolatedState, { recursive: true });
+
+      const fakeHerdrPath = join(tmpRoot, "fake-herdr.mjs");
+      await writeFile(
+        fakeHerdrPath,
+        [
+          `#!${process.execPath}`,
+          'import { appendFileSync } from "node:fs";',
+          `const logPath = ${JSON.stringify(logFile)};`,
+          'appendFileSync(logPath, JSON.stringify({ args: process.argv.slice(2), xdg: process.env.XDG_STATE_HOME ?? null }) + "\\n");',
+          'if (process.argv.includes("--machine")) {',
+          '  process.stdout.write(JSON.stringify({ result: { snapshot: { workspaces: [] } } }));',
+          '} else {',
+          '  process.stdout.write(JSON.stringify({ server: { running: true, compatible: true } }));',
+          '}',
+        ].join("\n"),
+        "utf8",
+      );
+      await chmod(fakeHerdrPath, 0o755);
+
+      const isolatedDriver = createDriver({
+        herdrBin: fakeHerdrPath,
+        env: { ...process.env, HOME: fakeHome, XDG_STATE_HOME: isolatedState },
+      });
+      expect(await isolatedDriver.available("remote-box")).toBe(true);
+      expect(await isolatedDriver.available(null)).toBe(true);
+
+      const provisionedDriver = createDriver({
+        herdrBin: fakeHerdrPath,
+        env: { ...process.env, HOME: fakeHome, XDG_STATE_HOME: provisionedState },
+      });
+      expect(await provisionedDriver.available("remote-box")).toBe(true);
+
+      const records = (await readFile(logFile, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(records).toEqual([
+        { args: ["--machine", "remote-box", "api", "snapshot"], xdg: null },
+        { args: ["status", "--json"], xdg: isolatedState },
+        { args: ["--machine", "remote-box", "api", "snapshot"], xdg: provisionedState },
+      ]);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   test("every session-accepting method rejects malformed session references with LaneError", async () => {

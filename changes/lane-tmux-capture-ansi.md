@@ -1,0 +1,1 @@
+`drivers/tmux.mjs` now passes `-e` to `tmux capture-pane` in both full and bounded `capture()` calls so ANSI escape sequences are preserved as documented in `docs/lanes/drivers/tmux.md` and audit A24.

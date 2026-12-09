@@ -3593,11 +3593,94 @@ export function validateProjectConfigObject(
   return { layouts, worktreeDir: parsed.worktree_dir ?? null };
 }
 
+const VALID_AGENT_CONFIG_TARGETS = new Set(["posix", "windows"]);
+const AGENT_DIR_PREFIX = ".lane-parity-agent/";
+const WINDOWS_COMMAND_QUOTE_RE = /[\s\\'"]/;
+const ALLOWED_WINDOWS_AGENT_ENTRY_KEYS = new Set(["type", "command", "args", "env"]);
+
+export function formatWindowsDirectCommand(nodePath) {
+  if (typeof nodePath !== "string" || nodePath.length === 0) return nodePath;
+  if (!WINDOWS_COMMAND_QUOTE_RE.test(nodePath)) return nodePath;
+  return `'${nodePath.replace(/'/g, "'\\''")}'`;
+}
+
 function isAbsolutePosixOrWindows(p) {
   return typeof p === "string" && (isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p));
 }
 
-export function validateAgentConfigs(agents, { stubPath, nodePath }) {
+function validateWindowsAgentEntry(name, entry, dirEnvKey, { stubPath, nodePath }) {
+  for (const key of Object.keys(entry)) {
+    if (!ALLOWED_WINDOWS_AGENT_ENTRY_KEYS.has(key)) {
+      throw new ParityRefusalError(
+        "invalid-agent-configs",
+        `agent "${name}" has unexpected key "${key}"`,
+      );
+    }
+  }
+  const expectedCommand = formatWindowsDirectCommand(nodePath);
+  if (entry.command !== expectedCommand || !Array.isArray(entry.args) || entry.args[0] !== stubPath) {
+    throw new ParityRefusalError(
+      "non-stub-agent",
+      `agent "${name}" must invoke the parity stub directly via ${expectedCommand} ${stubPath} ... --`,
+    );
+  }
+  if (entry.args.length < 2 || entry.args[entry.args.length - 1] !== "--") {
+    throw new ParityRefusalError(
+      "non-stub-agent",
+      `agent "${name}" args must end with "--" end-of-options barrier`,
+    );
+  }
+  if (!isPlainObject(entry.env)) {
+    throw new ParityRefusalError(
+      "unsafe-agent-dir",
+      `agent "${name}" must set ${dirEnvKey} in entry.env`,
+    );
+  }
+  const envKeys = Object.keys(entry.env);
+  if (envKeys.length !== 1 || envKeys[0] !== dirEnvKey) {
+    throw new ParityRefusalError(
+      "unsafe-agent-dir",
+      `agent "${name}" entry.env must contain only ${dirEnvKey}`,
+    );
+  }
+  const dirVal = entry.env[dirEnvKey];
+  if (
+    typeof dirVal !== "string" ||
+    !isRelativeSafePath(dirVal, { allowDotPrefix: true }) ||
+    !dirVal.startsWith(AGENT_DIR_PREFIX)
+  ) {
+    throw new ParityRefusalError(
+      "unsafe-agent-dir",
+      `agent "${name}" must set ${dirEnvKey} to a relative path under ${AGENT_DIR_PREFIX}`,
+    );
+  }
+  const stubArgs = entry.args.slice(1, -1);
+  if (entry.type === "codex" && !stubArgs.includes("--no-daemon")) {
+    throw new ParityRefusalError(
+      "non-stub-agent",
+      `agent "${name}" of type "codex" must include "--no-daemon" in stub args`,
+    );
+  }
+  const argCheck = validateTestProgramArgs(stubArgs, {
+    forShellString: true,
+    agentModeOnly: true,
+    allowNoDaemon: true,
+  });
+  if (!argCheck.ok) {
+    throw new ParityRefusalError(
+      "non-stub-agent",
+      `agent "${name}" has disallowed stub args: ${argCheck.reason}`,
+    );
+  }
+}
+
+export function validateAgentConfigs(agents, { stubPath, nodePath, target = "posix" } = {}) {
+  if (!VALID_AGENT_CONFIG_TARGETS.has(target)) {
+    throw new ParityRefusalError(
+      "invalid-agent-configs",
+      `unsupported agent config target "${target ?? ""}"`,
+    );
+  }
   if (!agents || typeof agents !== "object" || Array.isArray(agents) || Object.keys(agents).length === 0) {
     throw new ParityRefusalError("invalid-agent-configs", "agents config must be a non-empty object");
   }
@@ -3619,6 +3702,10 @@ export function validateAgentConfigs(agents, { stubPath, nodePath }) {
       );
     }
     const dirEnvKey = AGENT_DIR_ENV[entry.type];
+    if (target === "windows") {
+      validateWindowsAgentEntry(name, entry, dirEnvKey, { stubPath, nodePath });
+      continue;
+    }
     const hasEntryEnv = entry.env && Object.keys(entry.env).length > 0;
     if (hasEntryEnv) {
       throw new ParityRefusalError(

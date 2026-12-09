@@ -18,6 +18,7 @@ import { main, parseArgs } from "../plugins/pstack/skills/lane/scripts/lib/cli.m
 import { command as teardownCommand } from "../plugins/pstack/skills/lane/scripts/lib/commands/_teardown.mjs";
 import { defaultContext, shellArgvFor } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import { buildExecLine } from "../plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs";
 import { EXIT, LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import {
   gitDir,
@@ -1190,6 +1191,86 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
 });
 
 describe("removeLane: remote lanes", () => {
+  test.each([false, true])("failed remote add rolls back in bounded exec calls (trusted worktree: %s)", async (trusted) => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const projects = join(base, "projects & check's");
+    const { repoDir, io } = await createRepoWithCommit(projects);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const driver = createTestDriver({ env: cleanEnv({ HOME: home, USERPROFILE: home }) });
+    const config = makeBaseConfig({
+      hosts: { remote: { os: io.os, projects, tuios: "remote" } },
+    });
+    const { ctx } = makeTestContext({ cwd: repoDir, home, config, driver });
+    const trustPath = join(home, ".config", "muse", "trust.json");
+    if (trusted) {
+      await mkdir(dirname(trustPath), { recursive: true });
+      await writeFile(trustPath, JSON.stringify({ projects: { [worktree]: {}, [repoDir]: {} } }));
+    }
+
+    const exec = driver.exec.bind(driver);
+    let trips = 0;
+    const commandLengths = [];
+    driver.exec = (host, argv, opts) => {
+      expect(host).toBe("remote");
+      trips++;
+      commandLengths.push(buildExecLine("windows", argv, opts?.env).length);
+      return exec(host, argv, opts);
+    };
+    await removeLane(
+      ctx,
+      { lane: null, host: "remote", worktree, branch },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    expect(existsSync(worktree)).toBe(false);
+    expect(await localBranchExists(io, repoDir, branch)).toBe(false);
+    expect(await worktreeList(io, repoDir)).toHaveLength(1);
+    if (trusted) {
+      expect(JSON.parse(await readFile(trustPath, "utf8")).projects).toEqual({ [repoDir]: {} });
+    } else {
+      expect(existsSync(trustPath)).toBe(false);
+    }
+    expect(trips).toBeLessThanOrEqual(trusted ? 10 : 6);
+    expect(Math.max(...commandLengths)).toBeLessThan(8191);
+  });
+
+  test("failed remote add preserves a linked worktree outside the Windows host's projects directory", async () => {
+    const base = await makeTempDir();
+    const projects = join(base, "projects");
+    const home = join(base, "home");
+    const { repoDir, io } = await createRepoWithCommit(projects);
+    const branch = "topic";
+    const outside = join(base, "projects-other");
+    const worktree = join(outside, branch);
+    await worktreeAdd(io, repoDir, { path: worktree, branch, base: "main", createBranch: true });
+    const linked = join(projects, "linked");
+    await symlink(outside, linked, "junction");
+    const logical = join(linked, branch);
+    const trustPath = join(home, ".config", "muse", "trust.json");
+    await mkdir(dirname(trustPath), { recursive: true });
+    const trust = JSON.stringify({ projects: { [logical]: {}, [worktree]: {} } });
+    await writeFile(trustPath, trust);
+    const config = makeBaseConfig({
+      hosts: { remote: { os: "windows", projects, tuios: "remote" } },
+    });
+    const driver = createTestDriver({ env: cleanEnv({ HOME: home, USERPROFILE: home }) });
+    const { ctx } = makeTestContext({ cwd: repoDir, home, config, driver });
+
+    for (const target of [logical, worktree]) {
+      await expectLaneError(() => removeLane(
+        ctx,
+        { lane: null, host: "remote", worktree: target, branch },
+        { hooks: false, keepBranch: false, checked: true },
+      ));
+    }
+    expect(existsSync(worktree)).toBe(true);
+    expect(await localBranchExists(io, repoDir, branch)).toBe(true);
+    expect(await worktreeList(io, repoDir)).toHaveLength(2);
+    expect(await readFile(trustPath, "utf8")).toBe(trust);
+  });
+
   async function setupRemoteFixture(base) {
     const home = join(base, "home");
     const remoteProjects = join(base, "remote-projects");

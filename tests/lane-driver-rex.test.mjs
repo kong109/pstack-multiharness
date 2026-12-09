@@ -2923,6 +2923,41 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     await burstWatch;
     expect(statusReads).toBe(2);
   });
+
+  test("exec caches the working session ID per host and revalidates once when stale", async () => {
+    let lsCalls = 0;
+    let activeSession = "session:s1";
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        lsCalls += 1;
+        return { stdout: JSON.stringify([{ session_id: activeSession, label: "main" }]) };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        const sid = sub[3];
+        if (sid !== activeSession) {
+          return { code: 3, stderr: "session not found" };
+        }
+        return { stdout: JSON.stringify({ block_id: "block:exec-cached" }) };
+      }
+      if (sub[0] === "wait") return { stdout: JSON.stringify({ exit_code: 0 }) };
+      if (sub[0] === "capture") return { stdout: frameExecOutput({ code: 0, stdout: "ok" }) };
+      if (sub[0] === "block" && sub[1] === "close") return { code: 0 };
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const r1 = await driver.exec("win-host", ["git", "--version"], {});
+    const r2 = await driver.exec("win-host", ["git", "--version"], {});
+    expect(r1).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(r2).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(lsCalls).toBe(1);
+
+    activeSession = "session:s2";
+    const r3 = await driver.exec("win-host", ["git", "--version"], {});
+    expect(r3).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(lsCalls).toBe(2);
+  });
 });
 
 function probeLocalRex() {

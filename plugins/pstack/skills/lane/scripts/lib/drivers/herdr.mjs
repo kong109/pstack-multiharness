@@ -165,20 +165,26 @@ const DEFAULT_TIMINGS = Object.freeze({
 });
 
 const REMOTE_PUT_CHUNK_B64_LEN = 16_384;
+const REMOTE_EXEC_CHUNK_B64_LEN = 32_768;
 
 // Constant shell-agnostic expressions that work identically in node -e, bun -e,
 // POSIX sh/bash/zsh, fish, nu, csh/tcsh, PowerShell, and cmd.exe.
 // String.fromCharCode(114,101,113,117,105,114,101) === "require" avoids inner quotes.
 const EXEC_BOOTSTRAP_EXPR =
   "Function(String.fromCharCode(114,101,113,117,105,114,101),Buffer.from(process.env.LANE_HERDR_S,process.env.LANE_HERDR_E).toString())(require)";
+const EXEC_CHUNK_BOOTSTRAP_EXPR =
+  "Function(String.fromCharCode(114,101,113,117,105,114,101),Buffer.from(process.env.LANE_HERDR_R,process.env.LANE_HERDR_E).toString())(require)";
 const ARGV_BOOTSTRAP_EXPR =
   "Function(String.fromCharCode(114,101,113,117,105,114,101),Buffer.from(process.env.LANE_HERDR_ARGV_S,process.env.LANE_HERDR_E).toString())(require)";
 
 const REMOTE_EXEC_SCRIPT = [
   'const { spawnSync } = require("node:child_process");',
+  'const fs = require("node:fs");',
+  'const os = require("node:os");',
+  'const path = require("node:path");',
   'const p = JSON.parse(Buffer.from(process.env.LANE_HERDR_P, "base64").toString("utf8"));',
   "const baseEnv = Object.assign({}, process.env);",
-  "delete baseEnv.LANE_HERDR_S; delete baseEnv.LANE_HERDR_P; delete baseEnv.LANE_HERDR_E;",
+  "delete baseEnv.LANE_HERDR_S; delete baseEnv.LANE_HERDR_R; delete baseEnv.LANE_HERDR_P; delete baseEnv.LANE_HERDR_E;",
   "const env = p.env ? Object.assign(baseEnv, p.env) : baseEnv;",
   "const opts = { cwd: p.cwd, env, shell: false, maxBuffer: 64 * 1024 * 1024 };",
   'if (typeof p.timeoutMs === "number" && p.timeoutMs > 0) opts.timeout = p.timeoutMs;',
@@ -193,7 +199,33 @@ const REMOTE_EXEC_SCRIPT = [
   "  timedOut,",
   "  spawnError,",
   "};",
-  'process.stdout.write(p.startSentinel + Buffer.from(JSON.stringify(out), "utf8").toString("base64") + p.endSentinel + "\\n");',
+  'const b64 = Buffer.from(JSON.stringify(out), "utf8").toString("base64");',
+  'const maxInline = typeof p.maxInlineB64 === "number" && p.maxInlineB64 > 0 ? p.maxInlineB64 : 32768;',
+  "if (b64.length <= maxInline) {",
+  '  process.stdout.write(p.startSentinel + b64 + p.endSentinel + "\\n");',
+  "} else {",
+  '  const file = path.join(os.tmpdir(), "lane-herdr-exec-" + p.token + ".b64");',
+  '  fs.writeFileSync(file, b64, { encoding: "utf8", mode: 0o600 });',
+  '  const ptr = Buffer.from(JSON.stringify({ __laneHerdrFile: file, len: b64.length }), "utf8").toString("base64");',
+  '  process.stdout.write(p.startSentinel + ptr + p.endSentinel + "\\n");',
+  "}",
+].join("\n");
+
+const REMOTE_EXEC_READ_CHUNK_SCRIPT = [
+  'const fs = require("node:fs");',
+  "const raw = process.argv[process.argv.length - 1];",
+  'const req = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));',
+  "if (req.unlinkOnly) {",
+  "  try { fs.unlinkSync(req.file); } catch {}",
+  '  process.stdout.write(req.start + req.end + "\\n");',
+  "} else {",
+  '  const fd = fs.openSync(req.file, "r");',
+  "  const buf = Buffer.alloc(req.len);",
+  "  let n = 0;",
+  "  try { n = fs.readSync(fd, buf, 0, req.len, req.offset); } finally { fs.closeSync(fd); }",
+  "  if (req.unlink) { try { fs.unlinkSync(req.file); } catch {} }",
+  '  process.stdout.write(req.start + buf.subarray(0, n).toString("utf8") + req.end + "\\n");',
+  "}",
 ].join("\n");
 
 const ARGV_LAUNCHER_SCRIPT = [
@@ -207,6 +239,7 @@ const ARGV_LAUNCHER_SCRIPT = [
 ].join("\n");
 
 const REMOTE_EXEC_SCRIPT_B64 = Buffer.from(REMOTE_EXEC_SCRIPT, "utf8").toString("base64");
+const REMOTE_EXEC_READ_CHUNK_SCRIPT_B64 = Buffer.from(REMOTE_EXEC_READ_CHUNK_SCRIPT, "utf8").toString("base64");
 const ARGV_LAUNCHER_SCRIPT_B64 = Buffer.from(ARGV_LAUNCHER_SCRIPT, "utf8").toString("base64");
 
 /**
@@ -440,7 +473,7 @@ export function wrapForNonPosixShell(command, shellName) {
     return `sh -c '${escaped}'`;
   }
   if (normalized === "csh" || normalized === "tcsh") {
-    const escaped = command.replace(/'/g, "'\\''").replace(/\r?\n/g, "\\\n");
+    const escaped = command.replace(/'/g, "'\\''").replace(/!/g, "\\!").replace(/\r?\n/g, "\\\n");
     return `sh -c '${escaped}'`;
   }
   const escaped = command.replace(/'/g, "'\\''");
@@ -448,18 +481,25 @@ export function wrapForNonPosixShell(command, shellName) {
 }
 
 /**
- * @typedef {{
- *   readonly state: DriverState,
- *   readonly stateChangeSeq: number,
- *   readonly revision: number,
- *   readonly changedAtMs: number,
- *   readonly changedAt: string,
- *   readonly activeAtMs: number,
- *   readonly activeAt: string,
- *   readonly version: number,
- *   readonly title?: string,
- *   readonly app?: string,
- * }} StatusRecord
+ * @typedef {
+ *   | {
+ *       readonly kind: "reported",
+ *       readonly state: DriverState,
+ *       readonly stateChangeSeq: number,
+ *       readonly revision: number,
+ *       readonly changedAtMs: number,
+ *       readonly changedAt: string,
+ *       readonly activeAtMs: number,
+ *       readonly activeAt: string,
+ *       readonly version: number,
+ *       readonly title?: string,
+ *       readonly app?: string,
+ *     }
+ *   | {
+ *       readonly kind: "gone" | "unreported",
+ *       readonly version: number,
+ *     }
+ * } StatusRecord
  */
 
 /**
@@ -481,11 +521,12 @@ export function wrapForNonPosixShell(command, shellName) {
 
 /**
  * Pure single-writer reducer for a pane's `changedAt` and `activeAt` status record.
- * Rejects stale or out-of-order samples and guarantees `changedAtMs <= activeAtMs`.
+ * Stores versioned tombstones on `gone`/`unreported`, rejects stale or out-of-order samples,
+ * and guarantees `changedAtMs <= activeAtMs`.
  *
  * @param {StatusRecord | null} prev
  * @param {StatusSample} sample
- * @returns {StatusRecord | null}
+ * @returns {StatusRecord}
  */
 export function advanceStatusRecord(prev, sample) {
   if (sample.kind === "gone" || sample.kind === "unreported") {
@@ -496,48 +537,76 @@ export function advanceStatusRecord(prev, sample) {
     ) {
       return prev;
     }
-    return null;
-  }
-
-  const atMs = Math.floor(sample.atMs / 1000) * 1000;
-  if (prev !== null) {
-    if (sample.stateChangeSeq < prev.stateChangeSeq) {
-      return prev;
-    }
-    if (sample.stateChangeSeq === prev.stateChangeSeq && sample.revision < prev.revision) {
-      return prev;
-    }
     if (
-      sample.stateChangeSeq === prev.stateChangeSeq &&
-      sample.revision === prev.revision &&
-      atMs < prev.activeAtMs
+      prev !== null &&
+      prev.kind === sample.kind &&
+      typeof sample.startedAtVersion === "number"
     ) {
       return prev;
+    }
+    return Object.freeze({
+      kind: sample.kind,
+      version: (prev?.version ?? 0) + 1,
+    });
+  }
+
+  if (prev !== null && prev.kind !== "reported") {
+    if (typeof sample.startedAtVersion === "number" && sample.startedAtVersion < prev.version) {
+      return prev;
+    }
+  }
+
+  const prevReported = prev !== null && prev.kind === "reported" ? prev : null;
+  const atMs = Math.floor(sample.atMs / 1000) * 1000;
+  if (prevReported !== null) {
+    if (sample.stateChangeSeq < prevReported.stateChangeSeq) {
+      return prevReported;
+    }
+    if (sample.stateChangeSeq === prevReported.stateChangeSeq && sample.revision < prevReported.revision) {
+      return prevReported;
+    }
+    if (
+      sample.stateChangeSeq === prevReported.stateChangeSeq &&
+      sample.revision === prevReported.revision &&
+      typeof sample.startedAtVersion === "number" &&
+      sample.startedAtVersion < prevReported.version
+    ) {
+      return prevReported;
+    }
+    if (
+      sample.stateChangeSeq === prevReported.stateChangeSeq &&
+      sample.revision === prevReported.revision &&
+      atMs < prevReported.activeAtMs
+    ) {
+      return prevReported;
     }
   }
 
   const stateChanged =
-    prev === null || prev.state !== sample.state || prev.stateChangeSeq !== sample.stateChangeSeq;
-  const changedAtMs = stateChanged ? Math.max(atMs, prev?.changedAtMs ?? 0) : prev.changedAtMs;
-  const activityChanged = stateChanged || sample.revision !== prev.revision;
+    prevReported === null ||
+    prevReported.state !== sample.state ||
+    prevReported.stateChangeSeq !== sample.stateChangeSeq;
+  const changedAtMs = stateChanged ? Math.max(atMs, prevReported?.changedAtMs ?? 0) : prevReported.changedAtMs;
+  const activityChanged = stateChanged || sample.revision !== prevReported.revision;
   const activeAtMs = activityChanged
-    ? Math.max(atMs, prev?.activeAtMs ?? 0, changedAtMs)
-    : Math.max(prev.activeAtMs, changedAtMs);
+    ? Math.max(atMs, prevReported?.activeAtMs ?? 0, changedAtMs)
+    : Math.max(prevReported.activeAtMs, changedAtMs);
   const title = typeof sample.title === "string" && sample.title.length > 0 ? sample.title : undefined;
   const app = typeof sample.app === "string" && sample.app.length > 0 ? sample.app : undefined;
 
   if (
-    prev !== null &&
+    prevReported !== null &&
     !stateChanged &&
     !activityChanged &&
-    prev.title === title &&
-    prev.app === app
+    prevReported.title === title &&
+    prevReported.app === app
   ) {
-    return prev;
+    return prevReported;
   }
 
   /** @type {StatusRecord} */
   const next = {
+    kind: "reported",
     state: sample.state,
     stateChangeSeq: sample.stateChangeSeq,
     revision: sample.revision,
@@ -560,7 +629,7 @@ export function advanceStatusRecord(prev, sample) {
  * @returns {AgentObservation | null}
  */
 export function observationFromRecord(record, hostNowMs) {
-  if (record === null) return null;
+  if (record === null || record.kind !== "reported") return null;
   const flooredNowMs = Math.floor(hostNowMs / 1000) * 1000;
   const nowMs = Math.max(flooredNowMs, record.activeAtMs, record.changedAtMs);
   /** @type {AgentObservation} */
@@ -737,6 +806,23 @@ function formatRemoteExecCommand(nodeBin, shellName) {
     return `${quoteCmdBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
   }
   return `${quotePosixBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
+}
+
+/**
+ * @param {string} nodeBin
+ * @param {string | null} shellName
+ * @param {string} reqB64Url
+ * @returns {string}
+ */
+function formatRemoteExecChunkCommand(nodeBin, shellName, reqB64Url) {
+  const normalized = normalizeExeName(shellName);
+  if (normalized === "pwsh" || normalized === "powershell") {
+    return `& ${quotePwshBin(nodeBin)} -e "${EXEC_CHUNK_BOOTSTRAP_EXPR}" ${reqB64Url}`;
+  }
+  if (normalized === "cmd") {
+    return `${quoteCmdBin(nodeBin)} -e "${EXEC_CHUNK_BOOTSTRAP_EXPR}" ${reqB64Url}`;
+  }
+  return `${quotePosixBin(nodeBin)} -e "${EXEC_CHUNK_BOOTSTRAP_EXPR}" ${reqB64Url}`;
 }
 
 /**
@@ -1287,14 +1373,12 @@ export function createDriver(deps = {}) {
   /**
    * @param {string} key
    * @param {StatusSample} sample
-   * @returns {StatusRecord | null}
+   * @returns {StatusRecord}
    */
   function applyStatusSample(key, sample) {
     const prev = statusTracker.get(key) ?? null;
     const next = advanceStatusRecord(prev, sample);
-    if (next === null) {
-      statusTracker.delete(key);
-    } else if (next !== prev) {
+    if (next !== prev) {
       statusTracker.set(key, next);
     }
     return next;
@@ -1575,12 +1659,15 @@ export function createDriver(deps = {}) {
       cwd: opts.cwd,
       env: opts.env,
       timeoutMs: opts.timeoutMs,
+      token,
+      maxInlineB64: REMOTE_EXEC_CHUNK_B64_LEN,
       startSentinel,
       endSentinel,
     };
     const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
     const helperEnv = {
       LANE_HERDR_S: REMOTE_EXEC_SCRIPT_B64,
+      LANE_HERDR_R: REMOTE_EXEC_READ_CHUNK_SCRIPT_B64,
       LANE_HERDR_P: payloadB64,
       LANE_HERDR_E: "base64",
     };
@@ -1594,6 +1681,11 @@ export function createDriver(deps = {}) {
     let disposableTabId = null;
     /** @type {string | null} */
     let paneId = null;
+    /** @type {string | null} */
+    let shellName = null;
+    /** @type {string | null} */
+    let remoteSpillFile = null;
+    let remoteSpillUnlinked = false;
 
     try {
       if (existingWsId) {
@@ -1620,7 +1712,7 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", "herdr exec failed to obtain disposable pane ID");
       }
 
-      const shellName = await waitForPaneShell(host, paneId, signal);
+      shellName = await waitForPaneShell(host, paneId, signal);
       const execCmd = formatRemoteExecCommand(jsBinFor(host), shellName);
       const runRes = await runHerdr(host, ["pane", "run", paneId, execCmd], { signal });
       if (runRes.code !== 0) failHerdr(runRes, "herdr pane run (exec)");
@@ -1656,17 +1748,6 @@ export function createDriver(deps = {}) {
             stderr: `remote exec timed out waiting for output after ${waitTimeoutMs}ms`,
           };
         }
-        const transportWaitRes = { ...waitRes, timedOut: false };
-        if (isConnectionError(transportWaitRes)) {
-          failHerdr(waitRes, "herdr pane wait-output (exec)");
-        }
-        if (waitRes.timedOut && hasCallerTimeout) {
-          return {
-            code: 1,
-            stdout: "",
-            stderr: `remote exec timed out waiting for output after ${waitTimeoutMs}ms`,
-          };
-        }
         failHerdr(waitRes, "herdr pane wait-output (exec)");
       }
 
@@ -1695,6 +1776,83 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", "herdr remote exec returned non-object framing payload");
       }
 
+      if (
+        typeof envelope.__laneHerdrFile === "string" &&
+        envelope.__laneHerdrFile.length > 0 &&
+        typeof envelope.len === "number" &&
+        Number.isFinite(envelope.len) &&
+        envelope.len > 0
+      ) {
+        remoteSpillFile = envelope.__laneHerdrFile;
+        const totalLen = Math.floor(envelope.len);
+        const chunks = [];
+        const chunkTimeoutMs = Math.max(timings.execWaitGraceMs, 15_000);
+        for (let offset = 0; offset < totalLen; offset += REMOTE_EXEC_CHUNK_B64_LEN) {
+          const len = Math.min(REMOTE_EXEC_CHUNK_B64_LEN, totalLen - offset);
+          const isLast = offset + len >= totalLen;
+          const chunkToken = randomBytes(6).toString("hex");
+          const chunkStart = `__LHRC_S_${chunkToken}__`;
+          const chunkEnd = `__LHRC_E_${chunkToken}__`;
+          const reqB64Url = Buffer.from(
+            JSON.stringify({
+              file: remoteSpillFile,
+              offset,
+              len,
+              start: chunkStart,
+              end: chunkEnd,
+              unlink: isLast,
+            }),
+            "utf8",
+          ).toString("base64url");
+          const chunkCmd = formatRemoteExecChunkCommand(jsBinFor(host), shellName, reqB64Url);
+          const chunkRunRes = await runHerdr(host, ["pane", "run", paneId, chunkCmd], { signal });
+          if (chunkRunRes.code !== 0) failHerdr(chunkRunRes, "herdr pane run (exec chunk)");
+
+          const chunkWaitRes = await runHerdr(
+            host,
+            [
+              "pane",
+              "wait-output",
+              paneId,
+              "--match",
+              chunkEnd,
+              "--source",
+              "recent-unwrapped",
+              "--timeout",
+              String(chunkTimeoutMs),
+            ],
+            { timeoutMs: chunkTimeoutMs + 5_000, signal },
+          );
+          if (chunkWaitRes.code !== 0) failHerdr(chunkWaitRes, "herdr pane wait-output (exec chunk)");
+
+          const chunkReadRes = await runHerdr(
+            host,
+            ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
+            { signal },
+          );
+          if (chunkReadRes.code !== 0) failHerdr(chunkReadRes, "herdr pane read (exec chunk)");
+
+          const chunkClean = stripVTControlCharacters(chunkReadRes.stdout);
+          const cStart = chunkClean.indexOf(chunkStart);
+          const cEnd = cStart >= 0 ? chunkClean.indexOf(chunkEnd, cStart + chunkStart.length) : -1;
+          if (cStart < 0 || cEnd < 0) {
+            throw new LaneError("error", "herdr remote exec chunk output missing framing sentinels");
+          }
+          chunks.push(chunkClean.slice(cStart + chunkStart.length, cEnd).replace(/\s+/g, ""));
+          if (isLast) {
+            remoteSpillUnlinked = true;
+          }
+        }
+        try {
+          envelope = JSON.parse(Buffer.from(chunks.join(""), "base64").toString("utf8"));
+        } catch {
+          throw new LaneError("error", "herdr remote exec returned corrupt chunked framing payload");
+        }
+        if (!isPlainObject(envelope)) {
+          throw new LaneError("error", "herdr remote exec returned non-object chunked framing payload");
+        }
+      }
+
       const stdout = typeof envelope.stdout === "string" ? envelope.stdout : "";
       const stderr = typeof envelope.stderr === "string" ? envelope.stderr : "";
 
@@ -1715,6 +1873,34 @@ export function createDriver(deps = {}) {
         stderr,
       };
     } finally {
+      if (remoteSpillFile && !remoteSpillUnlinked && paneId) {
+        try {
+          const cleanToken = randomBytes(6).toString("hex");
+          const cleanStart = `__LHRC_S_${cleanToken}__`;
+          const cleanEnd = `__LHRC_E_${cleanToken}__`;
+          const cleanReq = Buffer.from(
+            JSON.stringify({ file: remoteSpillFile, unlinkOnly: true, start: cleanStart, end: cleanEnd }),
+            "utf8",
+          ).toString("base64url");
+          const cleanCmd = formatRemoteExecChunkCommand(jsBinFor(host), shellName, cleanReq);
+          await runHerdr(host, ["pane", "run", paneId, cleanCmd]);
+          await runHerdr(
+            host,
+            [
+              "pane",
+              "wait-output",
+              paneId,
+              "--match",
+              cleanEnd,
+              "--source",
+              "recent-unwrapped",
+              "--timeout",
+              "5000",
+            ],
+            { timeoutMs: 8_000 },
+          );
+        } catch {}
+      }
       if (disposableTabId) {
         try {
           await runHerdr(host, ["tab", "close", disposableTabId]);
@@ -1785,6 +1971,9 @@ export function createDriver(deps = {}) {
     if (kind === "pane" && paneId) {
       const paneCheck = await runHerdr(host, ["pane", "get", paneId]);
       if (paneCheck.code !== 0) failHerdr(paneCheck, "herdr pane get");
+    } else if (kind === "window" && tabId) {
+      const tabCheck = await runHerdr(host, ["tab", "get", tabId]);
+      if (tabCheck.code !== 0) failHerdr(tabCheck, "herdr tab get");
     }
 
     const wsRes = await runHerdr(host, ["workspace", "focus", workspaceId]);
@@ -1872,7 +2061,7 @@ export function createDriver(deps = {}) {
       (procRes.code !== 0 && isObjectNotFoundError(procRes))
     ) {
       const next = applyStatusSample(tKey, { kind: "gone", startedAtVersion });
-      if (next === null) return null;
+      if (next.kind !== "reported") return null;
       const hostNowMs =
         ref.host === null
           ? now().getTime()
@@ -1905,7 +2094,7 @@ export function createDriver(deps = {}) {
     const nonShellProcs = fgList.filter((p) => !isShellProcess(p));
     if (fgList.length === 0 || nonShellProcs.length === 0) {
       const next = applyStatusSample(tKey, { kind: "gone", startedAtVersion });
-      if (next === null) return null;
+      if (next.kind !== "reported") return null;
       const hostNowMs =
         ref.host === null
           ? now().getTime()
@@ -1943,8 +2132,11 @@ export function createDriver(deps = {}) {
 
     if (agentInfo === null || (state === "unknown" && stateChangeSeq === 0)) {
       const next = applyStatusSample(tKey, { kind: "unreported", startedAtVersion });
-      if (next !== null) {
+      if (next.kind === "reported") {
         return observationFromRecord(next, hostNowMs);
+      }
+      if (next.kind === "gone") {
+        return null;
       }
       /** @type {AgentObservation} */
       const obs = {

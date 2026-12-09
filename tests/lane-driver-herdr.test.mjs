@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, link, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -2051,7 +2051,7 @@ describe("Herdr driver status & watch behavior", () => {
   });
 
   test("remote exec throws LaneError on SSH wait-output timeouts, cleans up chunk 1 remote put failures, escapes tcsh newlines, and reads --lines 4000", async () => {
-    expect(wrapForNonPosixShell("echo line1\necho line2", "tcsh")).toBe("sh -c 'echo line1\\\necho line2'");
+    expect(wrapForNonPosixShell("echo hi!\necho line2", "tcsh")).toBe("sh -c 'echo hi\\!\\\necho line2'");
 
     let waitMode = "ssh-timeout";
     let readArgs = null;
@@ -2076,6 +2076,9 @@ describe("Herdr driver status & watch behavior", () => {
         if (waitMode === "ssh-timeout") {
           return { code: 1, stderr: "ssh: connect to host remote-box port 22: Operation timed out" };
         }
+        if (waitMode === "ssh-silent-hang") {
+          return { code: 124, timedOut: true, stderr: "" };
+        }
         if (waitMode === "herdr-timeout") {
           return { code: 1, stderr: JSON.stringify({ error: { code: "timeout", message: "timed out waiting for output" } }) };
         }
@@ -2090,6 +2093,9 @@ describe("Herdr driver status & watch behavior", () => {
 
     const driver = createDriver({ transport, env: {} });
     await expect(driver.exec("linux-box", ["echo", "hi"], {})).rejects.toThrow(LaneError);
+
+    waitMode = "ssh-silent-hang";
+    await expect(driver.exec("linux-box", ["echo", "hi"], { timeoutMs: 100 })).rejects.toThrow(LaneError);
 
     waitMode = "herdr-timeout";
     const timedRes = await driver.exec("linux-box", ["sleep", "60"], { timeoutMs: 100 });
@@ -2235,14 +2241,51 @@ describe("Herdr driver status & watch behavior", () => {
         expected: { state: "working", changedAt: iso(20), activeAt: iso(20), title: "t1" },
       },
       {
-        name: "fresh gone after evDone clears record to null",
+        name: "fresh gone after evDone writes versioned gone tombstone (observation is null)",
         steps: [baseline, evWorking, evDone, { kind: "gone", startedAtVersion: 3 }],
         expected: null,
       },
       {
-        name: "authoritative gone (no startedAtVersion, e.g. close or pane_closed event) always clears record to null",
+        name: "authoritative gone (no startedAtVersion, e.g. close or pane_closed event) writes versioned gone tombstone",
         steps: [baseline, evWorking, { kind: "gone" }],
         expected: null,
+      },
+      {
+        name: "R0 -> R1(start@v1) -> R2(gone@v1 -> v2) -> R3(start@v2, gone) -> R1(finish@v1) -> R3(finish@v2) cannot resurrect zombie record",
+        steps: [
+          baseline,
+          { kind: "gone", startedAtVersion: 1 },
+          rep("done", 1, 1, 12, { startedAtVersion: 1, title: "zombie" }),
+          { kind: "gone", startedAtVersion: 2 },
+        ],
+        expected: null,
+      },
+      {
+        name: "watch pane.closed tombstone fences out in-flight reported read started before close, while fresh read after tombstone succeeds",
+        steps: [
+          baseline,
+          { kind: "gone" },
+          rep("working", 2, 2, 20, { startedAtVersion: 1, title: "stale-after-close" }),
+        ],
+        expected: null,
+      },
+      {
+        name: "fresh reported read started after gone/unreported tombstone advances cleanly with higher version",
+        steps: [
+          baseline,
+          { kind: "unreported", startedAtVersion: 1 },
+          rep("working", 2, 2, 25, { startedAtVersion: 2, title: "relaunched" }),
+        ],
+        expected: { state: "working", changedAt: iso(25), activeAt: iso(25), title: "relaunched" },
+      },
+      {
+        name: "equal (stateChangeSeq, revision) stale slow read with lower startedAtVersion cannot clobber newer metadata",
+        steps: [
+          baseline,
+          rep("done", 1, 1, 15, { startedAtVersion: 1, app: "claude", title: "newer-title" }),
+          rep("done", 1, 1, 15, { startedAtVersion: 1, app: "claude", title: "stale-title" }),
+        ],
+        expected: { state: "done", changedAt: iso(10), activeAt: iso(10), title: "newer-title" },
       },
     ];
 
@@ -2250,18 +2293,19 @@ describe("Herdr driver status & watch behavior", () => {
       let record = null;
       for (const sample of row.steps) {
         record = advanceStatusRecord(record, sample);
-        if (record !== null) {
-          const obs = observationFromRecord(record, T0 + 40_000);
-          expect(obs).not.toBeNull();
+        const obs = observationFromRecord(record, T0 + 40_000);
+        if (obs !== null) {
           expect(Date.parse(obs.changedAt)).toBeLessThanOrEqual(Date.parse(obs.activeAt));
           expect(Date.parse(obs.activeAt)).toBeLessThanOrEqual(Date.parse(obs.now));
         }
       }
+      const finalObs = observationFromRecord(record, T0 + 40_000);
       if (row.expected === null) {
-        expect(record).toBeNull();
-      } else {
         expect(record).not.toBeNull();
-        const finalObs = observationFromRecord(record, T0 + 40_000);
+        expect(record.kind).not.toBe("reported");
+        expect(finalObs).toBeNull();
+      } else {
+        expect(finalObs).not.toBeNull();
         expect(finalObs.state).toBe(row.expected.state);
         expect(finalObs.changedAt).toBe(row.expected.changedAt);
         expect(finalObs.activeAt).toBe(row.expected.activeAt);
@@ -2337,6 +2381,267 @@ describe("Herdr driver status & watch behavior", () => {
     expect(slowObs?.changedAt).toBe("2026-12-09T04:10:05.000Z");
     expect(slowObs?.title).toBe("new-title");
     expect(Date.parse(slowObs.changedAt)).toBeLessThanOrEqual(Date.parse(slowObs.activeAt));
+  });
+
+  test("in-flight status read started before close/pane.closed cannot resurrect closed pane or poison later gone reads", async () => {
+    let clockMs = Date.parse("2026-12-09T04:20:00.000Z");
+    let releaseSlowRead;
+    let agentGetCalls = 0;
+    let isClosed = false;
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "pane" && sub[1] === "get") {
+        if (isClosed) {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "pane gone" } }) };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: { pane: { pane_id: "w1:p1", agent_status: "done", revision: 1, title: "live" } },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        if (isClosed) {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "pane gone" } }) };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: { process_info: { pane_id: "w1:p1", foreground_processes: [{ pid: 9, name: "claude" }] } },
+          }),
+        };
+      }
+      if (sub[0] === "agent" && sub[1] === "get") {
+        agentGetCalls += 1;
+        if (agentGetCalls === 2) {
+          return new Promise((resolve) => {
+            releaseSlowRead = () =>
+              resolve({
+                code: 0,
+                stdout: JSON.stringify({
+                  result: { agent: { pane_id: "w1:p1", agent_status: "done", state_change_seq: 1, revision: 1 } },
+                }),
+              });
+          });
+        }
+        if (isClosed) {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found", message: "pane gone" } }) };
+        }
+        return {
+          stdout: JSON.stringify({
+            result: { agent: { pane_id: "w1:p1", agent_status: "done", state_change_seq: 1, revision: 1 } },
+          }),
+        };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {}, now: () => new Date(clockMs) });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1" });
+
+    const r0 = await driver.status(ref);
+    expect(r0?.state).toBe("done");
+
+    const r1Promise = driver.status(ref);
+    await new Promise((r) => setTimeout(r, 10));
+
+    isClosed = true;
+    const r2 = await driver.status(ref);
+    expect(r2).toBeNull();
+
+    const r3Promise = driver.status(ref);
+    releaseSlowRead();
+    expect(await r1Promise).toBeNull();
+    expect(await r3Promise).toBeNull();
+  });
+
+  test("watch pane.closed event fences out an overlapping in-flight status read without resurrecting the pane", async () => {
+    let clockMs = Date.parse("2026-12-09T04:25:00.000Z");
+    let releaseSlowRead;
+    let agentGetCalls = 0;
+    let emitEvent;
+
+    const { transport } = createFakeTransport(
+      (args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true, socket: "/tmp/h63-wclose.sock" } }) };
+        }
+        if (sub[0] === "pane" && sub[1] === "get") {
+          return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p1", agent_status: "working", revision: 1 } } }) };
+        }
+        if (sub[0] === "pane" && sub[1] === "process-info") {
+          return { stdout: JSON.stringify({ result: { process_info: { pane_id: "w1:p1", foreground_processes: [{ pid: 9, name: "claude" }] } } }) };
+        }
+        if (sub[0] === "agent" && sub[1] === "get") {
+          agentGetCalls += 1;
+          if (agentGetCalls === 2) {
+            return new Promise((resolve) => {
+              releaseSlowRead = () =>
+                resolve({
+                  code: 0,
+                  stdout: JSON.stringify({
+                    result: { agent: { pane_id: "w1:p1", agent_status: "working", state_change_seq: 1, revision: 1 } },
+                  }),
+                });
+            });
+          }
+          return { stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1", agent_status: "working", state_change_seq: 1, revision: 1 } } }) };
+        }
+        return { code: 0, stdout: "{}" };
+      },
+      (_socketPath, req, ctrl) => {
+        if (req.method === "events.subscribe") {
+          queueMicrotask(() => ctrl.emitMessage({ id: req.id, result: { subscription_id: "sub-1" } }));
+          emitEvent = (ev) => ctrl.emitMessage(ev);
+        }
+      },
+    );
+
+    const driver = createDriver({ transport, env: {}, now: () => new Date(clockMs), timings: { pollIntervalMs: 5000 } });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1" });
+
+    const seen = [];
+    const ac = new AbortController();
+    const watchDone = driver.watch(
+      ref,
+      (obs) => {
+        seen.push(obs);
+      },
+      ac.signal,
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seen.length).toBe(1);
+    expect(seen[0]?.state).toBe("working");
+
+    const inflightStatus = driver.status(ref);
+    await new Promise((r) => setTimeout(r, 10));
+
+    emitEvent({ event: "pane.closed", data: { type: "pane_closed", pane_id: "w1:p1", workspace_id: "w1" } });
+    await watchDone;
+
+    releaseSlowRead();
+    expect(await inflightStatus).toBeNull();
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toBeNull();
+  });
+
+  test("focus(closedWindowRef) checks tab get before workspace focus and never steals focus on notFound", async () => {
+    const { transport, calls } = createFakeTransport(
+      (args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true, socket: "/tmp/h63-f.sock" } }) };
+        }
+        if (sub[0] === "tab" && sub[1] === "get" && sub[2] === "w2:t-closed") {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "tab_not_found", message: "tab closed" } }) };
+        }
+        return { code: 0, stdout: "{}" };
+      },
+      (_socketPath, req, ctrl) => {
+        if (req.method === "pane.focus") {
+          queueMicrotask(() => ctrl.emitMessage({ id: req.id, error: { code: "pane_not_found", message: "pane closed" } }));
+        }
+      },
+    );
+
+    const driver = createDriver({ transport, env: {} });
+    const closedLocalWin = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "w2", tabId: "w2:t-closed", paneId: "w2:p-closed" });
+    const closedRemoteWin = encodeRef({ v: 1, kind: "window", host: "linux-box", workspaceId: "w2", tabId: "w2:t-closed", paneId: "w2:p-closed" });
+
+    for (const ref of [closedLocalWin, closedRemoteWin]) {
+      calls.length = 0;
+      let err = null;
+      try {
+        await driver.focus(ref);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(LaneError);
+      expect(err.kind).toBe("notFound");
+      const cmds = calls.map((c) => stripPrefix(c.args));
+      expect(cmds).toContainEqual(["tab", "get", "w2:t-closed"]);
+      expect(cmds.some((c) => c[0] === "workspace" && c[1] === "focus")).toBe(false);
+    }
+  });
+
+  test("remote exec reads chunked spill files in the same disposable pane and cleans up on mid-read failure", async () => {
+    const bigStdout = "Z".repeat(160_000) + "\nTAIL_160K";
+    const fullB64 = Buffer.from(JSON.stringify({ code: 0, stdout: bigStdout, stderr: "", timedOut: false, spawnError: null }), "utf8").toString("base64");
+    const spillPath = "/tmp/lane-herdr-exec-fake.b64";
+
+    const runCase = async (failChunk2) => {
+      let lastSentinels = { start: "", end: "" };
+      let lastChunkReq = null;
+      const chunkReqs = [];
+      const tabCreates = [];
+
+      const { transport } = createFakeTransport((args) => {
+        const sub = stripPrefix(args);
+        if (sub[0] === "api" && sub[1] === "snapshot") {
+          return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: "ws-r" }], tabs: [], panes: [] } } }) };
+        }
+        if (sub[0] === "tab" && sub[1] === "create") {
+          tabCreates.push(sub);
+          const envFlags = extractEnvFlags(sub);
+          const payload = JSON.parse(Buffer.from(envFlags.LANE_HERDR_P, "base64").toString("utf8"));
+          lastSentinels = { start: payload.startSentinel, end: payload.endSentinel };
+          return { stdout: JSON.stringify({ result: { tab: { tab_id: "tab-chunk" }, root_pane: { pane_id: "pane-chunk" } } }) };
+        }
+        if (sub[0] === "pane" && sub[1] === "process-info") {
+          return { stdout: JSON.stringify({ result: { process_info: { pane_id: "pane-chunk", foreground_processes: [{ pid: 1, name: "bash" }] } } }) };
+        }
+        if (sub[0] === "pane" && sub[1] === "run") {
+          const cmd = sub[3] ?? "";
+          if (cmd.includes("LANE_HERDR_R")) {
+            const reqB64Url = cmd.trim().split(/\s+/).pop();
+            lastChunkReq = JSON.parse(Buffer.from(reqB64Url, "base64url").toString("utf8"));
+            chunkReqs.push(lastChunkReq);
+          } else {
+            lastChunkReq = null;
+          }
+          return { code: 0, stdout: "{}" };
+        }
+        if (sub[0] === "pane" && sub[1] === "wait-output") {
+          if (failChunk2 && chunkReqs.length === 2 && !lastChunkReq?.unlinkOnly) {
+            return { code: 1, stderr: "ssh: connection reset by peer" };
+          }
+          return { code: 0, stdout: "{}" };
+        }
+        if (sub[0] === "pane" && sub[1] === "read") {
+          if (!lastChunkReq) {
+            const ptrB64 = Buffer.from(
+              JSON.stringify({ __laneHerdrFile: spillPath, len: fullB64.length }),
+              "utf8",
+            ).toString("base64");
+            return { stdout: `${lastSentinels.start}${ptrB64}${lastSentinels.end}\n` };
+          }
+          if (lastChunkReq.unlinkOnly) {
+            return { stdout: `${lastChunkReq.start}${lastChunkReq.end}\n` };
+          }
+          const slice = fullB64.slice(lastChunkReq.offset, lastChunkReq.offset + lastChunkReq.len);
+          return { stdout: `${lastChunkReq.start}${slice}${lastChunkReq.end}\n` };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({ transport, env: {} });
+      return { driver, chunkReqs, tabCreates };
+    };
+
+    const ok = await runCase(false);
+    const res = await ok.driver.exec("linux-box", ["cat", "huge"], {});
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe(bigStdout);
+    expect(ok.tabCreates.length).toBe(1);
+    expect(ok.chunkReqs.length).toBeGreaterThanOrEqual(5);
+    expect(ok.chunkReqs.at(-1).unlink).toBe(true);
+    expect(ok.chunkReqs.slice(0, -1).every((r) => r.unlink === false)).toBe(true);
+
+    const fail = await runCase(true);
+    await expect(fail.driver.exec("linux-box", ["cat", "huge"], {})).rejects.toThrow(LaneError);
+    expect(fail.chunkReqs.some((r) => r.unlinkOnly === true && r.file === spillPath)).toBe(true);
   });
 });
 
@@ -2612,6 +2917,79 @@ describe("Herdr driver real-Herdr conformance on controller", () => {
         } finally {
           await isoDriver.close(multiRef);
         }
+
+        const otherWs = runSessionHerdr(["workspace", "create", "--label", `${prefix}other-ws`, "--no-focus"]);
+        expect(otherWs.status).toBe(0);
+        const otherWsId = JSON.parse(otherWs.stdout).result.workspace.workspace_id;
+        const otherTab = runSessionHerdr(["tab", "create", "--workspace", otherWsId, "--label", `${prefix}other-tab`, "--no-focus"]);
+        expect(otherTab.status).toBe(0);
+        const otherTabJson = JSON.parse(otherTab.stdout).result;
+        const closedWinRef = encodeRef({
+          v: 1,
+          kind: "window",
+          host: null,
+          workspaceId: otherWsId,
+          tabId: otherTabJson.tab.tab_id,
+          paneId: otherTabJson.root_pane.pane_id,
+        });
+        expect(runSessionHerdr(["tab", "close", otherTabJson.tab.tab_id]).status).toBe(0);
+        try {
+          const beforeClosedFocus = JSON.parse(runSessionHerdr(["api", "snapshot"]).stdout).result.snapshot;
+          let focusErr = null;
+          try {
+            await isoDriver.focus(closedWinRef);
+          } catch (e) {
+            focusErr = e;
+          }
+          expect(focusErr).toBeInstanceOf(LaneError);
+          expect(focusErr.kind).toBe("notFound");
+          const afterClosedFocus = JSON.parse(runSessionHerdr(["api", "snapshot"]).stdout).result.snapshot;
+          expect(afterClosedFocus.focused_workspace_id).toBe(beforeClosedFocus.focused_workspace_id);
+          expect(afterClosedFocus.focused_tab_id).toBe(beforeClosedFocus.focused_tab_id);
+        } finally {
+          runSessionHerdr(["workspace", "close", otherWsId]);
+        }
+
+        const loopbackDriver = createDriver({
+          defaultWorkspace: mainWorkspaceId,
+          env: isolatedEnv,
+          execNodeBin: process.execPath,
+          transport: {
+            async run(args, opts = {}) {
+              const mapped =
+                args[0] === "--machine" && args[1] === "loopback-63"
+                  ? ["--session", sessionName, ...args.slice(2)]
+                  : args;
+              const r = spawnSync("herdr", mapped, {
+                encoding: "utf8",
+                env: isolatedEnv,
+                timeout: opts.timeoutMs ?? 30_000,
+                shell: false,
+                maxBuffer: 16 * 1024 * 1024,
+              });
+              return {
+                code: r.status ?? (r.error?.code === "ETIMEDOUT" ? 124 : 1),
+                stdout: r.stdout ?? "",
+                stderr: r.stderr ?? (r.error ? r.error.message : ""),
+                timedOut: r.error?.code === "ETIMEDOUT",
+                spawnError: r.error && r.error.code !== "ETIMEDOUT" ? r.error.message : undefined,
+              };
+            },
+            connectSocket() {
+              throw new Error("unused in loopback exec");
+            },
+          },
+        });
+        const expectedLarge = "A".repeat(160_000) + "\nEND_160K";
+        const largeExecRes = await loopbackDriver.exec(
+          "loopback-63",
+          [process.execPath, "-e", "process.stdout.write('A'.repeat(160000) + '\\nEND_160K')"],
+          {},
+        );
+        expect(largeExecRes.code).toBe(0);
+        expect(largeExecRes.stdout).toBe(expectedLarge);
+        const tmpEntries = await readdir(tmpdir());
+        expect(tmpEntries.filter((f) => f.startsWith("lane-herdr-exec-"))).toEqual([]);
       } finally {
         runSessionHerdr(["server", "stop"]);
         const exitDeadline = Date.now() + 5000;

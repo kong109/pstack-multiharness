@@ -153,6 +153,13 @@ describe("Rex driver pure helpers & contract shape", () => {
     };
     expect(decodeRef(encodeRef(localRef))).toEqual(localRef);
 
+    for (const blockIds of [null, "block:ccc", [""], ["block:ccc", 7]]) {
+      const malformed = { ...ref, blockIds };
+      expect(() => encodeRef(malformed)).toThrow(LaneError);
+      const wire = `rex:1:${Buffer.from(JSON.stringify(malformed)).toString("base64url")}`;
+      expect(() => decodeRef(wire)).toThrow(LaneError);
+    }
+
     for (const bad of [
       "",
       null,
@@ -314,6 +321,11 @@ describe("Rex driver pure helpers & contract shape", () => {
       { state: "blocked", updated_at: "2026-01-01T00:00:01Z", owner: { pid: 42, name: "claude" } },
     ];
     expect(selectProgramStatus(blockedAndWorking, fg)?.state).toBe("blocked");
+
+    const namedOnly = blockedAndWorking.map((record) => ({ ...record, id: record.state }));
+    expect(selectProgramStatus(namedOnly, fg)?.state).toBe("blocked");
+    const foreignRoot = { state: "working", owner: { pid: 99, name: "claude" } };
+    expect(selectProgramStatus([foreignRoot, ...namedOnly], fg)?.state).toBe("blocked");
 
     const tied = [
       { state: "working", updated_at: "2026-01-01T00:00:01Z", owner: { pid: 42, name: "claude" } },
@@ -685,9 +697,14 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     });
 
     test(`${label}: open (window + session + focus:false vs true + zoom + split + find + adopt)`, async () => {
+      let currentBlock = null;
+      let inspectedFocus = "block:p1";
       const { transport, calls } = createFakeTransport((args) => {
         const sub = stripHostPrefix(args);
         if (sub[0] === "whoami") {
+          if (currentBlock !== null) {
+            return { stdout: JSON.stringify({ session_id: "session:s1", window_id: "window:wnew", block_id: currentBlock }) };
+          }
           return { stdout: JSON.stringify({ api_revision: 31, session_id: "session:caller", window_id: "window:caller" }) };
         }
         if (sub[0] === "ls") {
@@ -729,7 +746,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
                   {
                     window_id: "window:wnew",
                     label: "exact-win",
-                    focused_block_id: "block:p1",
+                    focused_block_id: inspectedFocus,
                     layers: [{ blocks: [{ block_id: "block:p0" }, { block_id: "block:p1" }] }],
                   },
                 ],
@@ -751,7 +768,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
           if (req.scope.session === "session:s1" && q === "window:wnew") {
             return {
               stdout: JSON.stringify({
-                results: [{ status: "resolved", target: { kind: "window", window_id: "window:wnew" } }],
+                results: [{ status: "resolved", target: { kind: "window", window_id: "window:wnew", focused_block_id: "block:p1" } }],
               }),
             };
           }
@@ -783,7 +800,21 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         sessionId: "session:s1",
         windowId: "window:wnew",
         blockId: "block:p1",
+        blockIds: ["block:p0", "block:p1"],
       });
+      expect(await driver.find(host, "exact-win")).toBe(winRef);
+      inspectedFocus = undefined;
+      const adoptedWindow = await driver.adopt(host, "window:wnew");
+      inspectedFocus = "block:p1";
+      expect(adoptedWindow).toBe(winRef);
+      if (host === null) {
+        for (const block of ["block:p0", "block:p1"]) {
+          currentBlock = block;
+          const reader = createDriver({ transport, env: { REX_BLOCK: block } });
+          expect(await reader.isCurrent(adoptedWindow)).toBe(true);
+        }
+        currentBlock = null;
+      }
       const focusCallsAfterBgOpen = calls.filter((c) => {
         const sub = stripHostPrefix(c.args);
         return (sub[0] === "block" || sub[0] === "window") && sub[1] === "focus";
@@ -855,16 +886,16 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         blockId: "block:psplit",
       });
 
+      if (host === null) {
+        for (const block of ["block:p1", "block:p0", "block:psplit"]) {
+          currentBlock = block;
+          const reader = createDriver({ transport, env: { REX_BLOCK: block } });
+          expect(await reader.isCurrent(winRef)).toBe(block !== "block:psplit");
+        }
+        currentBlock = null;
+      }
       expect(await driver.find(host, "exact")).toBeNull();
       expect(await driver.find(host, "EXACT-WIN")).toBeNull();
-      expect(decodeRef(await driver.find(host, "exact-win"))).toEqual({
-        v: 1,
-        kind: "window",
-        host,
-        sessionId: "session:s1",
-        windowId: "window:wnew",
-        blockId: "block:p1",
-      });
       expect(decodeRef(await driver.find(host, "main-sess"))).toEqual({
         v: 1,
         kind: "session",
@@ -885,14 +916,6 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       expect(decodeRef(await driver.adopt(host, "block:p1"))).toEqual({
         v: 1,
         kind: "pane",
-        host,
-        sessionId: "session:s1",
-        windowId: "window:wnew",
-        blockId: "block:p1",
-      });
-      expect(decodeRef(await driver.adopt(host, "window:wnew"))).toEqual({
-        v: 1,
-        kind: "window",
         host,
         sessionId: "session:s1",
         windowId: "window:wnew",
@@ -988,6 +1011,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         sessionId: "session:created-1",
         windowId: "window:cw-1",
         blockId: "block:cb-1",
+        blockIds: ["block:cb-1"],
       });
       const createCall1 = calls.find((c) => stripHostPrefix(c.args)[2] === "session.create");
       expect(createCall1).toBeDefined();
@@ -1012,6 +1036,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         sessionId: "session:existing-parent",
         windowId: "window:nw",
         blockId: "block:nb",
+        blockIds: ["block:nb"],
       });
       const reuseCalls = calls.slice(callsBeforeReuse).map((c) => stripHostPrefix(c.args));
       expect(reuseCalls.some((sub) => sub[2] === "session.create")).toBe(false);
@@ -1485,6 +1510,31 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(seen2).toEqual([]);
   });
 
+  test("status reports the root harness while its subagent is blocked", async () => {
+    const owner = { pid: 42, name: "codex" };
+    const rootTime = "2026-06-01T12:00:05.000Z";
+    const records = [
+      { id: "subagent-1", state: "blocked", owner, updated_at: "2026-06-01T12:00:10.000Z" },
+      { state: "working", owner, updated_at: rootTime },
+    ];
+    const { transport } = createFakeTransport((args) => {
+      const method = stripHostPrefix(args)[6];
+      if (method?.endsWith("program_status")) return { stdout: JSON.stringify({ records }) };
+      if (method?.endsWith("process")) return { stdout: JSON.stringify({ foreground: owner }) };
+      return { stdout: JSON.stringify({ title: "Codex" }) };
+    });
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "pane",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+    expect(await driver.status(ref)).toMatchObject({ state: "working", changedAt: rootTime, activeAt: rootTime });
+  });
+
   test("isCurrent checks remote host, REX_BLOCK presence, and session/window/pane scope", async () => {
     const { transport, calls } = createFakeTransport(() => ({
       stdout: JSON.stringify({
@@ -1518,13 +1568,14 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       windowId: "window:me",
       blockId: "block:other",
     });
+    const localPrimaryWinRef = encodeRef({ ...decodeRef(localWinRef), blockId: "block:me" });
     const localOtherWinRef = encodeRef({
       v: 1,
       kind: "window",
       host: null,
       sessionId: "session:me",
       windowId: "window:other",
-      blockId: "block:other",
+      blockId: "block:me",
     });
     const localPaneRef = encodeRef({
       v: 1,
@@ -1551,8 +1602,16 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     const insideDriver = createDriver({ transport, env: { REX_BLOCK: "block:me" } });
     expect(await insideDriver.isCurrent(remoteRef)).toBe(false);
     expect(await insideDriver.isCurrent(localSessRef)).toBe(true);
-    expect(await insideDriver.isCurrent(localWinRef)).toBe(true);
+    expect(await insideDriver.isCurrent(localWinRef)).toBe(false);
+    expect(await insideDriver.isCurrent(localPrimaryWinRef)).toBe(true);
     expect(await insideDriver.isCurrent(localOtherWinRef)).toBe(false);
+    const degraded = { ...decodeRef(localWinRef), blockId: null };
+    expect(await insideDriver.isCurrent(encodeRef(degraded))).toBe(true);
+    for (const [blockId, expected] of [["block:me", true], ["block:other", false], [null, true]]) {
+      expect(await insideDriver.isCurrent(encodeRef({ ...degraded, blockIds: [], blockId }))).toBe(expected);
+    }
+    expect(await insideDriver.isCurrent(encodeRef({ ...degraded, windowId: "window:other" }))).toBe(false);
+    expect(await insideDriver.isCurrent(encodeRef({ ...degraded, sessionId: "session:other" }))).toBe(false);
     expect(await insideDriver.isCurrent(localPaneRef)).toBe(true);
     expect(await insideDriver.isCurrent(localOtherPaneRef)).toBe(false);
   });
@@ -1610,6 +1669,46 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
   test("available returns false cleanly when REX_BIN_DIR points to a missing binary", async () => {
     const driver = createDriver({ env: { REX_BIN_DIR: "/nonexistent-rex-bin-dir-61" } });
     expect(await driver.available(null)).toBe(false);
+  });
+
+  test("find and adopt reproduce a single-pane open ref and preserve a degraded window ref", async () => {
+    const sessionId = "session:main";
+    const windowId = "window:lane";
+    const blockId = "block:agent";
+    const window = { window_id: windowId, label: "lane", block_ids: [blockId] };
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") return { stdout: JSON.stringify([{ session_id: sessionId }]) };
+      if (sub[0] === "whoami") {
+        return { stdout: JSON.stringify({ api_revision: 31, session_id: sessionId, window_id: windowId, block_id: blockId }) };
+      }
+      if (sub[4] === "session.new_window") return { stdout: JSON.stringify(window) };
+      if (sub[0] === "session" && sub[1] === "inspect") {
+        return { stdout: JSON.stringify({ windows: [window] }) };
+      }
+      if (sub[2] === "target.resolve") {
+        return { stdout: JSON.stringify({ results: [{ status: "resolved", target: { kind: "window", window_id: windowId } }] }) };
+      }
+      return { code: 3, stderr: "not found" };
+    });
+    const driver = createDriver({ transport, env: { REX_BLOCK: blockId }, defaultSession: sessionId });
+    const openWindow = () => driver.open(null, {
+      name: "lane",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+    });
+    const opened = await openWindow();
+    expect(await driver.find(null, "lane")).toBe(opened);
+    expect(await driver.adopt(null, windowId)).toBe(opened);
+
+    window.block_ids = [];
+    const degraded = await openWindow();
+    expect(decodeRef(degraded)).toEqual({ v: 1, kind: "window", host: null, sessionId, windowId, blockId: null });
+    expect(await driver.find(null, "lane")).toBe(degraded);
+    expect(await driver.adopt(null, windowId)).toBe(degraded);
+    expect(await driver.isCurrent(degraded)).toBe(true);
   });
 
   test("find and adopt resolve label-form defaultSession to canonical session IDs", async () => {
@@ -2862,7 +2961,7 @@ describe("Rex driver real-Rex conformance on controller", () => {
     conformanceTitle,
     async () => {
       const runId = randomBytes(3).toString("hex");
-      const prefix = `probe-61-${runId}-`;
+      const prefix = `probe-279-conformance-${runId}-`;
       const mainLabel = `${prefix}main`;
 
       const runRawRex = (args) =>
@@ -3016,7 +3115,7 @@ describe("Rex driver real-Rex conformance on controller", () => {
     parentWhitespaceTitle,
     async () => {
       const runId = randomBytes(3).toString("hex");
-      const prefix = `probe-246-${runId}-`;
+      const prefix = `probe-279-parent-${runId}-`;
       const mainLabel = `${prefix}main`;
       const paddedLabel = `${prefix}padded`;
       const nelLabel = `${prefix}nel`;

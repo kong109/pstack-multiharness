@@ -94,6 +94,29 @@ async function hasMergeConflict(io, worktree, opts = {}) {
 }
 
 /**
+ * Return `refs/heads/<branch>` only when a tag with the same name exists,
+ * so normal non-fast-forward merges keep `Merge branch '<branch>'` commit subjects.
+ *
+ * @param {import("../types.mjs").Io} io
+ * @param {string} worktree
+ * @param {string} branch
+ * @returns {Promise<string>}
+ */
+async function mergeBranchRef(io, worktree, branch) {
+  const res = await io.exec([
+    "git",
+    "--no-optional-locks",
+    "-C",
+    worktree,
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/tags/${branch}`,
+  ]);
+  return res.code === 0 ? `refs/heads/${branch}` : branch;
+}
+
+/**
  * @param {Context} context
  * @param {string} targetWorktree
  * @returns {Promise<void>}
@@ -388,6 +411,8 @@ export async function executeLocalMerge(context, opts) {
   const retryCmd = retryParts.join(" ");
   const conflictGuidance = `Merge failed due to conflicts. Target worktree kept clean.\n\nTo resolve, update your branch in worktree at ${sourceWorktree}:\n  git rebase ${targetBranch}  (recommended)\nOr:\n  git merge ${targetBranch}\n\nAfter resolving conflicts, retry: ${retryCmd}`;
 
+  const mergeRef = await mergeBranchRef(context.local, targetWorktree, branch);
+
   if (strategy === "rebase") {
     context.stdout.write(`Rebasing '${branch}' onto '${targetBranch}'...\n`);
     try {
@@ -401,7 +426,7 @@ export async function executeLocalMerge(context, opts) {
       throw new LaneError("error", errorDetail(err));
     }
     try {
-      await mergeInWorktree(context.local, targetWorktree, `refs/heads/${branch}`, {
+      await mergeInWorktree(context.local, targetWorktree, mergeRef, {
         noEdit: true,
       });
     } catch (err) {
@@ -416,7 +441,7 @@ export async function executeLocalMerge(context, opts) {
     }
   } else if (strategy === "squash") {
     try {
-      await mergeInWorktree(context.local, targetWorktree, `refs/heads/${branch}`, {
+      await mergeInWorktree(context.local, targetWorktree, mergeRef, {
         squash: true,
       });
     } catch (err) {
@@ -433,7 +458,7 @@ export async function executeLocalMerge(context, opts) {
     await runGitCommit(context, targetWorktree, "Failed to commit squashed changes");
   } else {
     try {
-      await mergeInWorktree(context.local, targetWorktree, `refs/heads/${branch}`, {
+      await mergeInWorktree(context.local, targetWorktree, mergeRef, {
         noEdit: true,
       });
     } catch (err) {

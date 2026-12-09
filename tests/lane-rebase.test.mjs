@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
@@ -1512,5 +1512,107 @@ test("cross-project qualified remote rebase from another repo refuses clearly", 
     expect(res.stderr).toContain(`for project '${project}'`);
     expect(res.stderr).toContain(`run from a checkout of '${project}'`);
     expect(git(hostWorktree, ["rev-parse", "HEAD"])).toBe(beforeSha);
+  });
+});
+
+test("resolveCommandTarget preserves findTarget semantics for symlinks, session refs, pulled+local records, and switched branches", async () => {
+  await withTempDir(async (tmp) => {
+    const bareOrigin = join(tmp, "origin.git");
+    await mkdir(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+
+    const repo = await initRepo(join(tmp, "repo"));
+    git(repo, ["remote", "add", "origin", bareOrigin]);
+    git(repo, ["push", "-u", "origin", "main"]);
+
+    const hostProjects = join(tmp, "host-projects");
+    await mkdir(hostProjects, { recursive: true });
+    const hostClone = join(hostProjects, "repo");
+    git(hostProjects, ["clone", bareOrigin, hostClone]);
+
+    const { ctx } = await createContext(repo, tmp);
+    const project = await projectOf(ctx.local, repo);
+
+    // (a) Symlinked local worktree: pointer stores symlink path while git reports realpath
+    const realWt = await addWorktree(repo, join(tmp, "wt-sym-real"), "feat-sym");
+    const symWt = join(tmp, "wt-sym-link");
+    await symlink(realWt, symWt);
+    const symLane = makeLaneRecord({
+      handle: "feat-sym",
+      project,
+      worktree: symWt,
+      branch: "feat-sym",
+    });
+    await writeLane(ctx.local, { ...symLane, worktree: realWt });
+    await writePointer(ctx, symLane);
+    const symResolved = await resolveCommandTarget(ctx, "feat-sym", { action: "rebase" });
+    expect(symResolved.host).toBe("local");
+    expect(symResolved.lane?.handle).toBe("feat-sym");
+
+    // (b) Session reference selector resolves inside the repo
+    const sessWt = await addWorktree(repo, join(tmp, "wt-sess"), "feat-sess");
+    const sessLane = makeLaneRecord({
+      handle: "feat-sess",
+      project,
+      worktree: sessWt,
+      branch: "feat-sess",
+      session: "wm-feat-sess",
+    });
+    await writeLane(ctx.local, sessLane);
+    await writePointer(ctx, sessLane);
+    const sessResolved = await resolveCommandTarget(ctx, "wm-feat-sess", { action: "merge" });
+    expect(sessResolved.lane?.handle).toBe("feat-sess");
+
+    // (c) Pulled remote lane + local copy with its own lane.json resolves to local lane (not ambiguous)
+    const pulledRemoteWt = await addWorktree(hostClone, join(tmp, "host-wt-pulled"), "feat-pulled-local");
+    const localCopyWt = await addWorktree(repo, join(tmp, "wt-pulled-local"), "feat-pulled-local");
+    const pulledRemoteLane = makeLaneRecord({
+      handle: "feat-pulled-local",
+      project,
+      host: "buildbox",
+      mux: "rex",
+      worktree: pulledRemoteWt,
+      branch: "feat-pulled-local",
+      homecoming: {
+        stage: "pulled",
+        head: git(pulledRemoteWt, ["rev-parse", "HEAD"]),
+        local: localCopyWt,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+    const localTrackedCopy = makeLaneRecord({
+      handle: "feat-pulled-local",
+      project,
+      host: "local",
+      worktree: localCopyWt,
+      branch: "feat-pulled-local",
+    });
+    await writeLane(ctx.local, pulledRemoteLane);
+    await writePointer(ctx, pulledRemoteLane);
+    await writeLane(ctx.local, localTrackedCopy);
+    await writePointer(ctx, localTrackedCopy);
+    const { ctx: pulledCtx } = await createContext(repo, tmp, {
+      ioFor: async () => ctx.local,
+    });
+    const pulledLocalResolved = await resolveCommandTarget(pulledCtx, "feat-pulled-local", {
+      action: "merge",
+    });
+    expect(pulledLocalResolved.host).toBe("local");
+    expect(pulledLocalResolved.lane?.handle).toBe("feat-pulled-local");
+
+    // (d) Worktree switched to a new branch returns live checked-out branch, not stale lane.branch
+    const switchedWt = await addWorktree(repo, join(tmp, "wt-switched"), "orig-branch");
+    const switchedLane = makeLaneRecord({
+      handle: "feat-switched",
+      project,
+      worktree: switchedWt,
+      branch: "orig-branch",
+    });
+    await writeLane(ctx.local, switchedLane);
+    await writePointer(ctx, switchedLane);
+    git(switchedWt, ["switch", "-c", "revised"]);
+    const switchedResolved = await resolveCommandTarget(ctx, "feat-switched", { action: "merge" });
+    expect(switchedResolved.branch).toBe("revised");
   });
 });

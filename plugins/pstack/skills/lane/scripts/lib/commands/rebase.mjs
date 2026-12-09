@@ -17,7 +17,6 @@ import {
   allLanes,
   findLane,
   findTarget,
-  listLanes,
   listPointers,
   projectOf,
   worktreePath,
@@ -150,6 +149,37 @@ function matchPulledLane(lanes, name, currentProject, mainRootBase) {
 }
 
 /**
+ * Wrap `context` so `listPointers` only sees pointers belonging to `currentProject`,
+ * preventing `findTarget` and `findLane` from probing foreign hosts on unqualified selectors.
+ *
+ * @param {Context} context
+ * @param {string} currentProject
+ * @returns {Context}
+ */
+function projectScopedContext(context, currentProject) {
+  const pointersPrefix = `${normalizeGitPath(resolve(context.dirs.state, "pointers"))}/`;
+  return {
+    ...context,
+    local: {
+      ...context.local,
+      async read(filePath) {
+        const raw = await context.local.read(filePath);
+        if (raw === null) return null;
+        if (normalizeGitPath(resolve(filePath)).startsWith(pointersPrefix)) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed.project === "string" && parsed.project !== currentProject) {
+              return null;
+            }
+          } catch {}
+        }
+        return raw;
+      },
+    },
+  };
+}
+
+/**
  * Resolve a `merge` or `rebase` target selector against local worktrees, remote lanes,
  * pulled homecoming records, and unreachable-host pointers.
  * Every lookup stays within the current project unless the selector explicitly names another.
@@ -174,142 +204,61 @@ export async function resolveCommandTarget(context, name, opts) {
     } catch {}
   }
 
+  const lookupCtx =
+    currentProject !== null && name !== null && !isQualified
+      ? projectScopedContext(context, currentProject)
+      : context;
+
   /** @type {Target | null} */
   let target = null;
+  let notFound = false;
 
-  if (currentProject !== null && cwdMainRoot !== null && name !== null && !isQualified) {
-    const localItems = await listLanes(context.local, cwdMainRoot, { host: "local" });
-    const { lanes: projLanes, unreachable } = await allLanes(context, {
-      project: currentProject,
-      pulled: true,
-    });
-
-    /** @type {Map<string, Lane>} */
-    const trackedByKey = new Map();
-    for (const l of projLanes) {
-      const key = `${l.host}\0${normalizeGitPath(l.worktree)}`;
-      trackedByKey.set(key, l);
-    }
-    for (const item of localItems) {
-      if (item.foreign || !item.lane) continue;
-      const key = `local\0${normalizeGitPath(item.worktree)}`;
-      if (!trackedByKey.has(key)) {
-        trackedByKey.set(key, item.lane);
-      }
-    }
-
-    const tracked = [...trackedByKey.values()];
-    const trackedByHandle = tracked.filter((l) => l.handle === name);
-    const trackedMatches =
-      trackedByHandle.length > 0 ? trackedByHandle : tracked.filter((l) => l.branch === name);
-
-    if (trackedMatches.length > 1) {
-      throw new LaneError("ambiguous", `Ambiguous target '${name}'`);
-    }
-    if (trackedMatches.length === 1) {
-      const matched = trackedMatches[0];
-      target = {
-        lane: matched,
-        worktree: matched.worktree,
-        branch: matched.branch,
-        host: matched.host,
-      };
-    } else {
-      const untracked = localItems.filter((item) => !item.foreign && !item.lane);
-      const untrackedByDir = untracked.filter(
-        (item) => basename(normalizeGitPath(item.worktree)) === name,
-      );
-      const untrackedMatches =
-        untrackedByDir.length > 0
-          ? untrackedByDir
-          : untracked.filter((item) => item.branch === name);
-
-      if (untrackedMatches.length > 1) {
-        throw new LaneError("ambiguous", `Ambiguous target '${name}'`);
-      }
-      if (untrackedMatches.length === 1) {
-        const matched = untrackedMatches[0];
-        target = {
-          lane: null,
-          worktree: matched.worktree,
-          branch: matched.branch,
-          host: "local",
-        };
-      } else {
-        if (unreachable.length > 0) {
-          const unreachableSet = new Set(unreachable);
-          for (const ptr of await listPointers(context)) {
-            if (
-              ptr.host === "local" ||
-              ptr.forgotten ||
-              ptr.project !== currentProject ||
-              !unreachableSet.has(ptr.host)
-            ) {
-              continue;
-            }
-            if (ptr.handle === name || ptr.branch === name) {
-              throw new LaneError(
-                "error",
-                `Cannot reach '${ptr.host}' for lane '${ptr.handle}'`,
-              );
-            }
-          }
+  try {
+    target = await findTarget(lookupCtx, name);
+  } catch (err) {
+    if (err instanceof LaneError && err.kind === "ambiguous" && name !== null) {
+      let candidate = null;
+      try {
+        const found = await findLane(lookupCtx, name);
+        if (found.host !== "local" && found.homecoming !== null) {
+          candidate = found;
         }
-        throw new LaneError(
-          "error",
-          `Worktree '${name}' not found. Use 'lane list' to see available worktrees.`,
-        );
-      }
-    }
-  } else {
-    let notFound = false;
-    try {
-      target = await findTarget(context, name);
-    } catch (err) {
-      if (err instanceof LaneError && err.kind === "ambiguous" && name !== null) {
-        let candidate = null;
-        try {
-          const found = await findLane(context, name);
-          if (found.host !== "local" && found.homecoming !== null) {
-            candidate = found;
-          }
-        } catch {}
-        if (!candidate) {
-          throw err;
-        }
-        target = {
-          lane: candidate,
-          worktree: candidate.worktree,
-          branch: candidate.branch,
-          host: candidate.host,
-        };
-      } else if (err instanceof LaneError && err.kind === "notFound") {
-        notFound = true;
-      } else {
+      } catch {}
+      if (!candidate) {
         throw err;
       }
+      target = {
+        lane: candidate,
+        worktree: candidate.worktree,
+        branch: candidate.branch,
+        host: candidate.host,
+      };
+    } else if (err instanceof LaneError && err.kind === "notFound") {
+      notFound = true;
+    } else {
+      throw err;
     }
+  }
 
-    if (notFound) {
-      let pulled = null;
-      if (name !== null) {
-        const { lanes } = await allLanes(context, { pulled: true });
-        pulled = matchPulledLane(lanes, name, currentProject, mainRootBase);
-      }
-      if (pulled) {
-        target = {
-          lane: pulled,
-          worktree: pulled.worktree,
-          branch: pulled.branch,
-          host: pulled.host,
-        };
-      } else {
-        const label = name ?? context.cwd;
-        throw new LaneError(
-          "error",
-          `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
-        );
-      }
+  if (notFound) {
+    let pulled = null;
+    if (name !== null) {
+      const { lanes } = await allLanes(lookupCtx, { pulled: true });
+      pulled = matchPulledLane(lanes, name, currentProject, mainRootBase);
+    }
+    if (pulled) {
+      target = {
+        lane: pulled,
+        worktree: pulled.worktree,
+        branch: pulled.branch,
+        host: pulled.host,
+      };
+    } else {
+      const label = name ?? context.cwd;
+      throw new LaneError(
+        "error",
+        `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
+      );
     }
   }
 

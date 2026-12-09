@@ -1515,7 +1515,7 @@ test(
   30_000,
 );
 
-test("tag sharing a branch name does not shadow the branch during merge", async () => {
+test("tag sharing a branch name does not shadow the branch during merge, and normal non-ff merge preserves subject", async () => {
   await withTempDir(async (tmp) => {
     const repo = await initRepo(join(tmp, "repo"));
     const wt = await addWorktree(repo, join(tmp, "wt-topic"), "topic");
@@ -1526,6 +1526,14 @@ test("tag sharing a branch name does not shadow the branch during merge", async 
     expect(res.code).toBe(0);
     expect(await readFile(join(repo, "topic.txt"), "utf8")).toBe("real-topic-work\n");
     expect(existsSync(wt)).toBe(false);
+
+    const wtNormal = await addWorktree(repo, join(tmp, "wt-normal"), "normal-topic");
+    await commitFile(wtNormal, "normal.txt", "normal work\n", "normal commit");
+    await commitFile(repo, "main-only.txt", "main work\n", "main commit");
+
+    const normalRes = await runLane(["merge", "normal-topic"], { cwd: repo, rootDir: tmp });
+    expect(normalRes.code).toBe(0);
+    expect(git(repo, ["log", "-1", "--format=%s"])).toBe("Merge branch 'normal-topic'");
   });
 });
 

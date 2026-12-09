@@ -708,3 +708,142 @@ test("createTestDriver.statusMany handles empty, batched, duplicate, and unreach
   expect(nextAfterFailure.get(a)?.state).toBe("error");
   expect(driver.calls.status).toEqual([]);
 });
+
+test("conformance skips parentSession by default and runs 23 cases when readParentSession is passed", async () => {
+  const skippedSummary = await conformance(() => createTestDriver());
+  expect(skippedSummary.failed).toBe(0);
+  expect(skippedSummary.passed).toBe(22);
+  expect(skippedSummary.skipped.some((s) => s.includes("parentSession"))).toBe(true);
+
+  const verifiedSummary = await conformance(() => createTestDriver(), {
+    readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
+  });
+  expect(verifiedSummary.failed).toBe(0);
+  expect(verifiedSummary.passed).toBe(23);
+  expect(verifiedSummary.skipped.some((s) => s.includes("parentSession"))).toBe(false);
+});
+
+test("conformance rejects a driver that ignores parentSession in window mode", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      open(host, opts) {
+        if (opts.mode === "window") {
+          const { parentSession: _ignored, ...rest } = opts;
+          return driver.open(host, rest);
+        }
+        return driver.open(host, opts);
+      },
+    };
+  }, {
+    readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
+  })).rejects.toThrow(/open honors parentSession/);
+});
+
+test("conformance rejects a driver that allows non-empty parentSession in session mode", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      open(host, opts) {
+        if (opts.mode === "session" && opts.parentSession) {
+          const { parentSession: _ignored, ...rest } = opts;
+          return driver.open(host, rest);
+        }
+        return driver.open(host, opts);
+      },
+    };
+  }, {
+    readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
+  })).rejects.toThrow(/open honors parentSession/);
+});
+
+test("conformance rejects a driver that interpolates shell metacharacters in parentSession", async () => {
+  await expect(conformance(() => {
+    const driver = createTestDriver();
+    return {
+      ...driver,
+      open(host, opts) {
+        if (opts.mode === "window" && typeof opts.parentSession === "string") {
+          const mangled = opts.parentSession.replaceAll("$HOME", "/expanded");
+          return driver.open(host, { ...opts, parentSession: mangled });
+        }
+        return driver.open(host, opts);
+      },
+    };
+  }, {
+    readParentSession: (driver, _host, ref) => driver.readParentSession(ref),
+  })).rejects.toThrow(/without shell interpolation/);
+});
+
+test("createTestDriver resolves parentSession defaults, reuse, lifecycle, and validation", async () => {
+  const driver = createTestDriver({
+    defaultSession: "configured-default",
+    callerSession: "caller-session",
+  });
+  const baseWin = {
+    cwd: process.cwd(),
+    mode: "window",
+    focus: false,
+    windows: [{ panes: [{ run: "agent", agent: true }] }],
+  };
+
+  const fromDefaultOmitted = await driver.open(null, { ...baseWin, name: "win-default-omitted" });
+  const fromDefaultNull = await driver.open(null, { ...baseWin, name: "win-default-null", parentSession: null });
+  expect(driver.readParentSession(fromDefaultOmitted)).toBe("configured-default");
+  expect(driver.readParentSession(fromDefaultNull)).toBe("configured-default");
+  expect(driver.hasParentSession(null, "configured-default")).toBe(true);
+
+  const overrideRef = await driver.open(null, { ...baseWin, name: "win-override", parentSession: "custom-parent" });
+  expect(driver.readParentSession(overrideRef)).toBe("custom-parent");
+  expect(driver.hasParentSession(null, "custom-parent")).toBe(true);
+
+  driver.setDefaultSession(null);
+  const fromCaller = await driver.open(null, { ...baseWin, name: "win-caller" });
+  expect(driver.readParentSession(fromCaller)).toBe("caller-session");
+  expect(driver.hasParentSession(null, "caller-session")).toBe(true);
+
+  const sharedName = "shared-parent";
+  expect(driver.hasParentSession(null, sharedName)).toBe(false);
+  const firstRef = await driver.open(null, { ...baseWin, name: "shared-1", parentSession: sharedName });
+  const secondRef = await driver.open(null, { ...baseWin, name: "shared-2", parentSession: sharedName });
+  expect(driver.hasParentSession(null, sharedName)).toBe(true);
+  expect(driver.readParentSession(firstRef)).toBe(sharedName);
+  expect(driver.readParentSession(secondRef)).toBe(sharedName);
+
+  await driver.close(firstRef);
+  expect(await driver.alive(firstRef)).toBe(false);
+  expect(driver.readParentSession(firstRef)).toBeNull();
+  expect(await driver.alive(secondRef)).toBe(true);
+  expect(driver.readParentSession(secondRef)).toBe(sharedName);
+
+  let sessionErr;
+  try {
+    await driver.open(null, {
+      ...baseWin,
+      name: "bad-session-mode",
+      mode: "session",
+      parentSession: sharedName,
+    });
+  } catch (err) {
+    sessionErr = err;
+  }
+  expect(sessionErr).toBeInstanceOf(LaneError);
+  expect(sessionErr.kind).toBe("error");
+
+  for (const invalid of [42, {}, true]) {
+    let typeErr;
+    try {
+      await driver.open(null, {
+        ...baseWin,
+        name: "bad-parent-type",
+        parentSession: invalid,
+      });
+    } catch (err) {
+      typeErr = err;
+    }
+    expect(typeErr).toBeInstanceOf(LaneError);
+    expect(typeErr.kind).toBe("error");
+  }
+});

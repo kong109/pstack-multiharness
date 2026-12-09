@@ -172,6 +172,8 @@ async function runLocalPut(localPath, hostPath) {
  *   onKeys?: (session: string, keys: string[]) => void,
  *   ignoreSigint?: boolean,
  *   statusMany?: boolean,
+ *   defaultSession?: string | null,
+ *   callerSession?: string | null,
  * }} [options]
  * @returns {LaneDriver & {
  *   calls: {
@@ -196,6 +198,9 @@ async function runLocalPut(localPath, hostPath) {
  *   setReportsState: (rule: boolean | Set<string> | ((kind: string) => boolean)) => void,
  *   readFocus: (host: string | null) => string | null,
  *   readPaneMarker: (path: string) => string | null,
+ *   readParentSession: (session: string) => string | null,
+ *   hasParentSession: (host: string | null, name: string) => boolean,
+ *   setDefaultSession: (name: string | null) => void,
  *   paneInfo: (session: string) => { windowIndex: number, paneIndex: number, isSplit: boolean, spec: Pane, host: string | null } | null,
  * }}
  */
@@ -212,6 +217,8 @@ export function createTestDriver(options = {}) {
   let currentRule = options.isCurrent ?? false;
   let adoptRule = options.adopt ?? null;
   let findRule = options.find ?? null;
+  let defaultSession = options.defaultSession ?? null;
+  const callerSession = options.callerSession ?? null;
 
   let sessionSeq = 0;
   let paneSeq = 0;
@@ -222,6 +229,7 @@ export function createTestDriver(options = {}) {
    *   host: string | null,
    *   name: string,
    *   opts: OpenOpts,
+   *   parentSession: string | null,
    *   primaryRef: string,
    *   paneRefs: Set<string>,
    *   closed: boolean,
@@ -245,6 +253,8 @@ export function createTestDriver(options = {}) {
 
   /** @type {Map<string, SessionRecord>} */
   const sessions = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const parentSessions = new Map();
   /** @type {Map<string | null, string>} */
   const focusedSessions = new Map();
   /** @type {Map<string, string>} */
@@ -274,6 +284,15 @@ export function createTestDriver(options = {}) {
     /** @type {Array<{ session: string, pane: Pane & { cwd: string }, ref: string }>} */
     split: [],
   };
+
+  /**
+   * @param {string | null} host
+   * @param {string} name
+   * @returns {string}
+   */
+  function parentSessionKey(host, name) {
+    return `${host ?? "local"}\0${name}`;
+  }
 
   /**
    * @param {string | null} host
@@ -376,7 +395,12 @@ export function createTestDriver(options = {}) {
           const p = panes.get(pRef);
           return p && !p.closed;
         });
-        if (!anyAlive) sess.closed = true;
+        if (!anyAlive) {
+          sess.closed = true;
+          if (sess.parentSession !== null) {
+            parentSessions.get(parentSessionKey(sess.host, sess.parentSession))?.delete(sess.id);
+          }
+        }
       }
     } else {
       pane.atShell = true;
@@ -473,6 +497,18 @@ export function createTestDriver(options = {}) {
     readPaneMarker(path) {
       return paneMarkers.get(path) ?? null;
     },
+    readParentSession(sessionRef) {
+      const pane = panes.get(sessionRef);
+      if (!pane) return null;
+      const sess = sessions.get(pane.sessionId);
+      return sess && !sess.closed ? sess.parentSession : null;
+    },
+    hasParentSession(host, name) {
+      return parentSessions.has(parentSessionKey(host, name));
+    },
+    setDefaultSession(name) {
+      defaultSession = name ?? null;
+    },
     paneInfo(sessionRef) {
       const pane = panes.get(sessionRef);
       if (!pane) return null;
@@ -536,6 +572,16 @@ export function createTestDriver(options = {}) {
       if (!Array.isArray(opts.windows) || opts.windows.length === 0) {
         throw new LaneError("error", "open requires at least one window");
       }
+      if (opts.parentSession !== undefined && opts.parentSession !== null && typeof opts.parentSession !== "string") {
+        throw new LaneError("error", "open parentSession must be a string or null");
+      }
+      const requestedParent =
+        typeof opts.parentSession === "string" && opts.parentSession.length > 0 ? opts.parentSession : null;
+      if (opts.mode === "session" && requestedParent !== null) {
+        throw new LaneError("error", "open cannot set parentSession in session mode");
+      }
+      const resolvedParent =
+        opts.mode === "window" ? (requestedParent ?? defaultSession ?? callerSession ?? null) : null;
 
       const sessionId = `test-session-${++sessionSeq}`;
       /** @type {Set<string>} */
@@ -586,10 +632,21 @@ export function createTestDriver(options = {}) {
         host,
         name: opts.name,
         opts,
+        parentSession: resolvedParent,
         primaryRef: chosen.ref,
         paneRefs,
         closed: false,
       });
+
+      if (resolvedParent !== null) {
+        const key = parentSessionKey(host, resolvedParent);
+        let members = parentSessions.get(key);
+        if (!members) {
+          members = new Set();
+          parentSessions.set(key, members);
+        }
+        members.add(sessionId);
+      }
 
       if (opts.focus) focusedSessions.set(host, sessionId);
       calls.open.push({ host, opts, session: chosen.ref });
@@ -730,6 +787,9 @@ export function createTestDriver(options = {}) {
 
       if (sess) {
         sess.closed = true;
+        if (sess.parentSession !== null) {
+          parentSessions.get(parentSessionKey(sess.host, sess.parentSession))?.delete(sess.id);
+        }
         for (const pRef of sess.paneRefs) {
           const p = panes.get(pRef);
           if (p && !p.closed) {

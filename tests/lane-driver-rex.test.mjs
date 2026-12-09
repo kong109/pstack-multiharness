@@ -902,6 +902,175 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
       for (const call of calls) expectPrefix(call.args);
     });
+
+    test(`${label}: open honors parentSession (create, reuse, precedence, literal chars, null/empty, validation)`, async () => {
+      const sessions = [
+        { session_id: "session:default", label: "default-sess" },
+        { session_id: "session:existing-parent", label: "existing-parent" },
+        { session_id: "session:grp", label: "demo" },
+      ];
+      let createdCounter = 0;
+
+      const { transport, calls } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "whoami") {
+          return {
+            stdout: JSON.stringify({
+              api_revision: 31,
+              session_id: "session:caller",
+              window_id: "window:caller",
+              block_id: "block:caller",
+            }),
+          };
+        }
+        if (sub[0] === "ls") {
+          return { stdout: JSON.stringify(sessions) };
+        }
+        if (sub[0] === "api" && sub[2] === "session.create") {
+          createdCounter += 1;
+          const sid = `session:created-${createdCounter}`;
+          return {
+            stdout: JSON.stringify({
+              session_id: sid,
+              initial_windows: [{ window_id: `window:cw-${createdCounter}`, block_ids: [`block:cb-${createdCounter}`] }],
+            }),
+          };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_window") {
+          return { stdout: JSON.stringify({ window_id: "window:nw", block_ids: ["block:nb"] }) };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({ transport, env: { REX_BLOCK: "block:caller" }, defaultSession: "session:default" });
+
+      await expect(
+        driver.open(host, {
+          name: "bad-session-mode",
+          cwd: "/work",
+          mode: "session",
+          parentSession: "some-parent",
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+        }),
+      ).rejects.toThrow(LaneError);
+      expect(calls.length).toBe(0);
+
+      for (const badParent of [123, true, {}]) {
+        await expect(
+          driver.open(host, {
+            name: "bad-type",
+            cwd: "/work",
+            mode: "window",
+            parentSession: /** @type {any} */ (badParent),
+            focus: false,
+            windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+          }),
+        ).rejects.toThrow(LaneError);
+        expect(calls.length).toBe(0);
+      }
+
+      const createdRef = await driver.open(host, {
+        name: "win-create",
+        cwd: "/work",
+        mode: "window",
+        parentSession: "fresh-parent",
+        group: { project: "demo" },
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+      });
+      expect(decodeRef(createdRef)).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        sessionId: "session:created-1",
+        windowId: "window:cw-1",
+        blockId: "block:cb-1",
+      });
+      const createCall1 = calls.find((c) => stripHostPrefix(c.args)[2] === "session.create");
+      expect(createCall1).toBeDefined();
+      const createPayload1 = JSON.parse(stripHostPrefix(createCall1.args)[3]);
+      expect(createPayload1.label).toBe("fresh-parent");
+      expect(createPayload1.initial_windows[0].window_label).toBe("win-create");
+
+      const callsBeforeReuse = calls.length;
+      const reusedRef = await driver.open(host, {
+        name: "win-reuse",
+        cwd: "/work",
+        mode: "window",
+        parentSession: "existing-parent",
+        group: { project: "demo" },
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+      });
+      expect(decodeRef(reusedRef)).toEqual({
+        v: 1,
+        kind: "window",
+        host,
+        sessionId: "session:existing-parent",
+        windowId: "window:nw",
+        blockId: "block:nb",
+      });
+      const reuseCalls = calls.slice(callsBeforeReuse).map((c) => stripHostPrefix(c.args));
+      expect(reuseCalls.some((sub) => sub[2] === "session.create")).toBe(false);
+      expect(reuseCalls.some((sub) => sub[3] === "session:existing-parent" && sub[4] === "session.new_window")).toBe(true);
+
+      const literalName = "parent $(echo x) ; echo";
+      const callsBeforeLiteral = calls.length;
+      const literalRef = await driver.open(host, {
+        name: "win-literal",
+        cwd: "/work",
+        mode: "window",
+        parentSession: literalName,
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+      });
+      expect(decodeRef(literalRef).sessionId).toBe("session:created-2");
+      const literalCreate = calls.slice(callsBeforeLiteral).find((c) => stripHostPrefix(c.args)[2] === "session.create");
+      expect(literalCreate).toBeDefined();
+      const literalSub = stripHostPrefix(literalCreate.args);
+      expect(literalSub.slice(0, 3)).toEqual(["api", "call", "session.create"]);
+      expect(literalSub.length).toBe(4);
+      expect(JSON.parse(literalSub[3]).label).toBe(literalName);
+
+      for (const emptyParent of [null, undefined, ""]) {
+        const ref = await driver.open(host, {
+          name: `win-default-${String(emptyParent)}`,
+          cwd: "/work",
+          mode: "window",
+          ...(emptyParent !== undefined ? { parentSession: emptyParent } : {}),
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+        });
+        expect(decodeRef(ref).sessionId).toBe("session:default");
+      }
+
+      const noDefaultDriver = createDriver({ transport, env: { REX_BLOCK: "block:caller" } });
+      for (const emptyParent of [null, undefined, ""]) {
+        const ref = await noDefaultDriver.open(host, {
+          name: `win-caller-${String(emptyParent)}`,
+          cwd: "/work",
+          mode: "window",
+          ...(emptyParent !== undefined ? { parentSession: emptyParent } : {}),
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+        });
+        expect(decodeRef(ref).sessionId).toBe(host === null ? "session:caller" : "session:default");
+      }
+
+      const sessionNullRef = await driver.open(host, {
+        name: "sess-null-parent",
+        cwd: "/work",
+        mode: "session",
+        parentSession: null,
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sh"] }] }],
+      });
+      expect(decodeRef(sessionNullRef).kind).toBe("session");
+      expect(decodeRef(sessionNullRef).sessionId).toBe("session:created-3");
+
+      for (const call of calls) expectPrefix(call.args);
+    });
   }
 
   test("open supports after:'current' and group:{project} (reuse and create)", async () => {
@@ -2664,7 +2833,11 @@ describe("Rex driver real-Rex conformance on controller", () => {
           return {
             ...base,
             open(host, opts) {
-              return base.open(host, { ...opts, name: prefixName(opts.name) });
+              const nextOpts = { ...opts, name: prefixName(opts.name) };
+              if (typeof opts.parentSession === "string" && opts.parentSession.length > 0) {
+                nextOpts.parentSession = prefixName(opts.parentSession);
+              }
+              return base.open(host, nextOpts);
             },
             find(host, name) {
               return base.find(host, prefixName(name));
@@ -2699,15 +2872,26 @@ describe("Rex driver real-Rex conformance on controller", () => {
             const parsed = JSON.parse(res.stdout);
             return parsed.active_window_id ?? null;
           },
+          readParentSession(_driver, _host, ref) {
+            const decoded = decodeRef(ref);
+            const res = runRawRex(["session", "inspect", decoded.sessionId, "--json"]);
+            if (res.status !== 0) {
+              throw new Error(`session inspect failed (${res.status}): ${res.stderr || res.stdout}`);
+            }
+            const parsed = JSON.parse(res.stdout);
+            const rawName = parsed.label ?? parsed.name ?? null;
+            const name =
+              typeof rawName === "string" && rawName.startsWith(prefix) ? rawName.slice(prefix.length) : rawName;
+            return { name, id: decoded.sessionId };
+          },
           async triggerState(driver, ref, state) {
             await driver.send(ref, `__LANE_TRIGGER__:${state}`, { submit: true, paste: false });
           },
         });
 
         expect(summary.failed).toBe(0);
-        expect(summary.passed).toBe(22);
-        expect(summary.skipped.filter((s) => !s.includes("parentSession"))).toEqual([]);
-        expect(summary.skipped.some((s) => s.includes("parentSession"))).toBe(true);
+        expect(summary.passed).toBe(23);
+        expect(summary.skipped).toEqual([]);
       } finally {
         runRawRex(["kill", mainSessionId]);
         const lsRes = runRawRex(["ls", "--json"]);

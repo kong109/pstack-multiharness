@@ -188,12 +188,12 @@ const REMOTE_EXEC_SCRIPT = [
   "const out = {",
   '  code: typeof r.status === "number" ? r.status : null,',
   "  signal: r.signal || null,",
-  '  stdout: r.stdout ? Buffer.from(r.stdout).toString("base64") : "",',
-  '  stderr: r.stderr ? Buffer.from(r.stderr).toString("base64") : "",',
+  '  stdout: r.stdout ? Buffer.from(r.stdout).toString("utf8") : "",',
+  '  stderr: r.stderr ? Buffer.from(r.stderr).toString("utf8") : "",',
   "  timedOut,",
   "  spawnError,",
   "};",
-  'process.stdout.write(p.startSentinel + Buffer.from(JSON.stringify(out)).toString("base64") + p.endSentinel + "\\n");',
+  'process.stdout.write(p.startSentinel + Buffer.from(JSON.stringify(out), "utf8").toString("base64") + p.endSentinel + "\\n");',
 ].join("\n");
 
 const ARGV_LAUNCHER_SCRIPT = [
@@ -437,6 +437,10 @@ export function wrapForNonPosixShell(command, shellName) {
   }
   if (normalized === "fish") {
     const escaped = command.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    return `sh -c '${escaped}'`;
+  }
+  if (normalized === "csh" || normalized === "tcsh") {
+    const escaped = command.replace(/'/g, "'\\''").replace(/\r?\n/g, "\\\n");
     return `sh -c '${escaped}'`;
   }
   const escaped = command.replace(/'/g, "'\\''");
@@ -721,6 +725,16 @@ function isShellProcess(proc) {
   const normalized = normalizeExeName(extractProcessName(proc));
   if (!normalized) return false;
   return SHELL_NAMES.has(normalized) || LOGIN_WRAPPERS.has(normalized);
+}
+
+/**
+ * @param {Record<string, any>} proc
+ * @returns {boolean}
+ */
+function isInteractiveShellProcess(proc) {
+  const normalized = normalizeExeName(extractProcessName(proc));
+  if (!normalized || LOGIN_WRAPPERS.has(normalized)) return false;
+  return SHELL_NAMES.has(normalized);
 }
 
 /**
@@ -1314,11 +1328,14 @@ export function createDriver(deps = {}) {
         const procInfo = parsed?.result?.process_info;
         if (isPlainObject(procInfo)) {
           const fgList = Array.isArray(procInfo.foreground_processes) ? procInfo.foreground_processes : [];
-          for (const proc of fgList) {
-            const name = extractProcessName(proc);
-            if (name && !LOGIN_WRAPPERS.has(normalizeExeName(name))) {
-              return name;
-            }
+          const hasMatchingPgid =
+            typeof procInfo.shell_pid !== "number" ||
+            procInfo.shell_pid <= 0 ||
+            typeof procInfo.foreground_process_group_id !== "number" ||
+            procInfo.foreground_process_group_id <= 0 ||
+            procInfo.foreground_process_group_id === procInfo.shell_pid;
+          if (fgList.length > 0 && hasMatchingPgid && fgList.every((proc) => isInteractiveShellProcess(proc))) {
+            return extractProcessName(fgList[0]);
           }
         }
       }
@@ -1449,10 +1466,11 @@ export function createDriver(deps = {}) {
       const runRes = await runHerdr(host, ["pane", "run", paneId, execCmd], { signal });
       if (runRes.code !== 0) failHerdr(runRes, "herdr pane run (exec)");
 
-      const waitTimeoutMs =
-        typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-          ? Math.max(Math.ceil(opts.timeoutMs) + timings.execWaitGraceMs, timings.execWaitGraceMs)
-          : timings.execWaitMs;
+      const hasCallerTimeout =
+        typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
+      const waitTimeoutMs = hasCallerTimeout
+        ? Math.max(Math.ceil(opts.timeoutMs) + timings.execWaitGraceMs, timings.execWaitGraceMs)
+        : timings.execWaitMs;
 
       const waitRes = await runHerdr(
         host,
@@ -1470,7 +1488,20 @@ export function createDriver(deps = {}) {
         { timeoutMs: waitTimeoutMs + 5_000, signal },
       );
       if (waitRes.code !== 0) {
-        if (waitRes.timedOut || /timed? ?out/i.test(`${waitRes.stderr}\n${waitRes.stdout}`)) {
+        const parsedWaitErr = parseHerdrError(waitRes);
+        const waitErrCode = (parsedWaitErr.code ?? "").toLowerCase();
+        if (waitErrCode === "timeout") {
+          return {
+            code: 1,
+            stdout: "",
+            stderr: `remote exec timed out waiting for output after ${waitTimeoutMs}ms`,
+          };
+        }
+        const transportWaitRes = { ...waitRes, timedOut: false };
+        if (isConnectionError(transportWaitRes)) {
+          failHerdr(waitRes, "herdr pane wait-output (exec)");
+        }
+        if (waitRes.timedOut && hasCallerTimeout) {
           return {
             code: 1,
             stdout: "",
@@ -1482,7 +1513,7 @@ export function createDriver(deps = {}) {
 
       const readRes = await runHerdr(
         host,
-        ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "500"],
+        ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
         { signal },
       );
       if (readRes.code !== 0) failHerdr(readRes, "herdr pane read (exec)");
@@ -1505,14 +1536,8 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", "herdr remote exec returned non-object framing payload");
       }
 
-      const stdout =
-        typeof envelope.stdout === "string" && envelope.stdout.length > 0
-          ? Buffer.from(envelope.stdout, "base64").toString("utf8")
-          : "";
-      const stderr =
-        typeof envelope.stderr === "string" && envelope.stderr.length > 0
-          ? Buffer.from(envelope.stderr, "base64").toString("utf8")
-          : "";
+      const stdout = typeof envelope.stdout === "string" ? envelope.stdout : "";
+      const stderr = typeof envelope.stderr === "string" ? envelope.stderr : "";
 
       if (typeof envelope.spawnError === "string" && envelope.spawnError.length > 0) {
         throw new LaneError("error", `failed to run "${argv[0]}": ${envelope.spawnError}`);
@@ -1579,18 +1604,28 @@ export function createDriver(deps = {}) {
    * @param {string} workspaceId
    * @param {string | null} tabId
    * @param {string | null} paneId
+   * @param {HerdrRef["kind"]} [kind]
    */
-  async function focusTarget(host, workspaceId, tabId, paneId) {
+  async function focusTarget(host, workspaceId, tabId, paneId, kind = "window") {
     if (host === null && paneId) {
       const socketPath = await resolveSocketPath();
       if (socketPath) {
         const rpc = await callLocalSocketRpc(socketPath, "pane.focus", { pane_id: paneId });
         if (rpc.ok) return;
         const rpcCode = typeof rpc.error?.code === "string" ? rpc.error.code.toLowerCase() : "";
-        if (rpcCode === "pane_not_found" || rpcCode === "tab_not_found" || rpcCode === "workspace_not_found") {
+        if (
+          rpcCode === "workspace_not_found" ||
+          (rpcCode === "tab_not_found" && kind !== "session") ||
+          (rpcCode === "pane_not_found" && kind === "pane")
+        ) {
           throw new LaneError("notFound", `herdr pane.focus target not found: ${rpc.error?.message ?? paneId}`);
         }
       }
+    }
+
+    if (kind === "pane" && paneId) {
+      const paneCheck = await runHerdr(host, ["pane", "get", paneId]);
+      if (paneCheck.code !== 0) failHerdr(paneCheck, "herdr pane get");
     }
 
     const wsRes = await runHerdr(host, ["workspace", "focus", workspaceId]);
@@ -1598,7 +1633,11 @@ export function createDriver(deps = {}) {
 
     if (tabId) {
       const tabRes = await runHerdr(host, ["tab", "focus", tabId]);
-      if (tabRes.code !== 0) failHerdr(tabRes, "herdr tab focus");
+      if (tabRes.code !== 0) {
+        if (!(kind === "session" && isObjectNotFoundError(tabRes))) {
+          failHerdr(tabRes, "herdr tab focus");
+        }
+      }
     }
 
     if (paneId) {
@@ -1746,7 +1785,8 @@ export function createDriver(deps = {}) {
     }
 
     const prev = statusTracker.get(tKey);
-    const changedAtMs = prev && prev.state === state ? prev.changedAtMs : flooredHostMs;
+    const stateChanged = !prev || prev.state !== state || prev.stateChangeSeq !== stateChangeSeq;
+    const changedAtMs = stateChanged ? flooredHostMs : prev.changedAtMs;
     const changedAt = new Date(changedAtMs).toISOString();
 
     const activityChanged =
@@ -1881,12 +1921,13 @@ export function createDriver(deps = {}) {
         return;
       }
 
-      let createdTmp = false;
+      let attemptedTmp = false;
       try {
         for (let offset = 0; offset < b64.length; offset += REMOTE_PUT_CHUNK_B64_LEN) {
           const chunk = b64.slice(offset, offset + REMOTE_PUT_CHUNK_B64_LEN);
           const isFirst = offset === 0;
           const isLast = offset + REMOTE_PUT_CHUNK_B64_LEN >= b64.length;
+          if (isFirst) attemptedTmp = true;
           const script = [
             'const fs = require("node:fs");',
             'const path = require("node:path");',
@@ -1924,11 +1965,10 @@ export function createDriver(deps = {}) {
               `remote chunked put failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
             );
           }
-          if (isFirst) createdTmp = true;
-          if (isLast) createdTmp = false;
+          if (isLast) attemptedTmp = false;
         }
       } catch (err) {
-        if (createdTmp) {
+        if (attemptedTmp) {
           try {
             await execRemote(
               host,
@@ -1953,6 +1993,10 @@ export function createDriver(deps = {}) {
 
       /** @type {string} */
       let workspaceId;
+      /** @type {string | null} */
+      let createdWorkspaceId = null;
+      /** @type {string[]} */
+      const createdTabIds = [];
       /** @type {Array<{ win: OpenOpts["windows"][number], tabId: string, paneToId: Map<number, string> }>} */
       const createdWindows = [];
 
@@ -2029,6 +2073,7 @@ export function createDriver(deps = {}) {
         if (typeof tabId !== "string" || tabId.length === 0 || typeof rootPaneId !== "string" || rootPaneId.length === 0) {
           throw new LaneError("error", "herdr tab create returned no tab/pane ID");
         }
+        createdTabIds.push(tabId);
         await populateWindowPanes(win, tabId, rootPaneId);
       }
 
@@ -2059,6 +2104,7 @@ export function createDriver(deps = {}) {
           throw new LaneError("error", "herdr workspace create returned incomplete IDs");
         }
         workspaceId = wsId;
+        createdWorkspaceId = wsId;
         if (typeof initialTabLabel === "string" && initialTabLabel.length > 0) {
           const renRes = await runHerdr(host, ["tab", "rename", tabId, initialTabLabel]);
           if (renRes.code !== 0) failHerdr(renRes, "herdr tab rename");
@@ -2066,131 +2112,142 @@ export function createDriver(deps = {}) {
         await populateWindowPanes(win0, tabId, rootPaneId);
       }
 
-      if (opts.mode === "session") {
-        const tab0Name =
-          typeof opts.windows[0].name === "string" && opts.windows[0].name.length > 0
-            ? opts.windows[0].name
-            : null;
-        await createWorkspaceWithFirstWindow(opts.name, tab0Name);
-        for (let wIdx = 1; wIdx < opts.windows.length; wIdx += 1) {
-          const win = opts.windows[wIdx];
-          const label = typeof win.name === "string" && win.name.length > 0 ? win.name : null;
-          await createTabWindow(win, label, false);
-        }
-      } else {
-        const snapshot = await readSnapshot(host);
-        if (opts.group) {
-          let callerTabLabel = null;
-          let callerWorkspaceLabel = null;
-          if (host === null) {
-            const wsEnv = typeof env.HERDR_WORKSPACE_ID === "string" ? env.HERDR_WORKSPACE_ID.trim() : "";
-            const tabEnv = typeof env.HERDR_TAB_ID === "string" ? env.HERDR_TAB_ID.trim() : "";
-            if (wsEnv) {
-              const wsObj = (snapshot.workspaces ?? []).find((w) => isPlainObject(w) && w.workspace_id === wsEnv);
-              if (typeof wsObj?.label === "string") callerWorkspaceLabel = wsObj.label;
-            }
-            if (tabEnv) {
-              const tabObj = (snapshot.tabs ?? []).find((t) => isPlainObject(t) && t.tab_id === tabEnv);
-              if (typeof tabObj?.label === "string") callerTabLabel = tabObj.label;
-            }
-          }
-          const groupLabel = groupedSessionLabel({
-            callerTabLabel,
-            callerWorkspaceLabel,
-            project: opts.group.project,
-            isLocal: host === null,
-          });
-          const existingGroupWs = (snapshot.workspaces ?? []).find(
-            (w) => isPlainObject(w) && w.label === groupLabel && typeof w.workspace_id === "string",
-          );
-          if (existingGroupWs) {
-            workspaceId = existingGroupWs.workspace_id;
-            await createTabWindow(opts.windows[0], opts.name, Boolean(opts.focus));
-          } else {
-            await createWorkspaceWithFirstWindow(groupLabel, opts.name);
+      try {
+        if (opts.mode === "session") {
+          const tab0Name =
+            typeof opts.windows[0].name === "string" && opts.windows[0].name.length > 0
+              ? opts.windows[0].name
+              : null;
+          await createWorkspaceWithFirstWindow(opts.name, tab0Name);
+          for (let wIdx = 1; wIdx < opts.windows.length; wIdx += 1) {
+            const win = opts.windows[wIdx];
+            const label = typeof win.name === "string" && win.name.length > 0 ? win.name : null;
+            await createTabWindow(win, label, false);
           }
         } else {
-          const targetWsId = pickExistingWorkspaceId(host, snapshot);
-          if (targetWsId) {
-            workspaceId = targetWsId;
-            await createTabWindow(opts.windows[0], opts.name, Boolean(opts.focus));
+          const snapshot = await readSnapshot(host);
+          if (opts.group) {
+            let callerTabLabel = null;
+            let callerWorkspaceLabel = null;
+            if (host === null) {
+              const wsEnv = typeof env.HERDR_WORKSPACE_ID === "string" ? env.HERDR_WORKSPACE_ID.trim() : "";
+              const tabEnv = typeof env.HERDR_TAB_ID === "string" ? env.HERDR_TAB_ID.trim() : "";
+              if (wsEnv) {
+                const wsObj = (snapshot.workspaces ?? []).find((w) => isPlainObject(w) && w.workspace_id === wsEnv);
+                if (typeof wsObj?.label === "string") callerWorkspaceLabel = wsObj.label;
+              }
+              if (tabEnv) {
+                const tabObj = (snapshot.tabs ?? []).find((t) => isPlainObject(t) && t.tab_id === tabEnv);
+                if (typeof tabObj?.label === "string") callerTabLabel = tabObj.label;
+              }
+            }
+            const groupLabel = groupedSessionLabel({
+              callerTabLabel,
+              callerWorkspaceLabel,
+              project: opts.group.project,
+              isLocal: host === null,
+            });
+            const existingGroupWs = (snapshot.workspaces ?? []).find(
+              (w) => isPlainObject(w) && w.label === groupLabel && typeof w.workspace_id === "string",
+            );
+            if (existingGroupWs) {
+              workspaceId = existingGroupWs.workspace_id;
+              await createTabWindow(opts.windows[0], opts.name, Boolean(opts.focus));
+            } else {
+              await createWorkspaceWithFirstWindow(groupLabel, opts.name);
+            }
           } else {
-            const bootstrapWsLabel = opts.name === "lane" ? "lane-workspace" : "lane";
-            await createWorkspaceWithFirstWindow(bootstrapWsLabel, opts.name);
-          }
-        }
-        for (let wIdx = 1; wIdx < opts.windows.length; wIdx += 1) {
-          const win = opts.windows[wIdx];
-          const label = typeof win.name === "string" && win.name.length > 0 ? win.name : null;
-          await createTabWindow(win, label, false);
-        }
-      }
-
-      /** @type {{ tabId: string, paneId: string } | null} */
-      let focusTargetPane = null;
-      /** @type {string[]} */
-      const zoomedPaneIds = [];
-
-      for (const cw of createdWindows) {
-        for (let pIdx = 0; pIdx < cw.win.panes.length; pIdx += 1) {
-          const paneId = cw.paneToId.get(pIdx);
-          if (!paneId) continue;
-          const pane = cw.win.panes[pIdx];
-          if (pane.focus || pane.zoom) {
-            focusTargetPane = { tabId: cw.tabId, paneId };
-          }
-          if (pane.zoom) {
-            zoomedPaneIds.push(paneId);
-          }
-          await launchPaneProgram(host, paneId, pane);
-        }
-      }
-
-      if (opts.focus) {
-        const chosenFocus = focusTargetPane ?? {
-          tabId: createdWindows[0].tabId,
-          paneId: /** @type {string} */ (createdWindows[0].paneToId.get(0)),
-        };
-        await focusTarget(host, workspaceId, chosenFocus.tabId, chosenFocus.paneId);
-      }
-
-      for (const zPaneId of zoomedPaneIds) {
-        try {
-          await runHerdr(host, ["pane", "zoom", zPaneId, "--on"]);
-        } catch {}
-      }
-
-      /** @type {{ tabId: string, paneId: string } | null} */
-      let returnedPane = null;
-      for (const cw of createdWindows) {
-        for (let pIdx = 0; pIdx < cw.win.panes.length; pIdx += 1) {
-          if (cw.win.panes[pIdx].agent === true) {
-            const paneId = cw.paneToId.get(pIdx);
-            if (paneId) {
-              returnedPane = { tabId: cw.tabId, paneId };
-              break;
+            const targetWsId = pickExistingWorkspaceId(host, snapshot);
+            if (targetWsId) {
+              workspaceId = targetWsId;
+              await createTabWindow(opts.windows[0], opts.name, Boolean(opts.focus));
+            } else {
+              const bootstrapWsLabel = opts.name === "lane" ? "lane-workspace" : "lane";
+              await createWorkspaceWithFirstWindow(bootstrapWsLabel, opts.name);
             }
           }
+          for (let wIdx = 1; wIdx < opts.windows.length; wIdx += 1) {
+            const win = opts.windows[wIdx];
+            const label = typeof win.name === "string" && win.name.length > 0 ? win.name : null;
+            await createTabWindow(win, label, false);
+          }
         }
-        if (returnedPane) break;
-      }
 
-      if (!returnedPane) {
-        const firstWin = createdWindows[0];
-        returnedPane = {
-          tabId: firstWin.tabId,
-          paneId: /** @type {string} */ (firstWin.paneToId.get(0)),
-        };
-      }
+        /** @type {{ tabId: string, paneId: string, zoom: boolean } | null} */
+        let focusTargetPane = null;
 
-      return encodeRef({
-        v: 1,
-        kind: opts.mode === "session" ? "session" : "window",
-        host,
-        workspaceId,
-        tabId: returnedPane.tabId,
-        paneId: returnedPane.paneId,
-      });
+        for (const cw of createdWindows) {
+          for (let pIdx = 0; pIdx < cw.win.panes.length; pIdx += 1) {
+            const paneId = cw.paneToId.get(pIdx);
+            if (!paneId) continue;
+            const pane = cw.win.panes[pIdx];
+            if (pane.focus || pane.zoom) {
+              focusTargetPane = { tabId: cw.tabId, paneId, zoom: Boolean(pane.zoom) };
+            }
+            await launchPaneProgram(host, paneId, pane);
+          }
+        }
+
+        const openKind = opts.mode === "session" ? "session" : "window";
+        if (opts.focus) {
+          const chosenFocus = focusTargetPane ?? {
+            tabId: createdWindows[0].tabId,
+            paneId: /** @type {string} */ (createdWindows[0].paneToId.get(0)),
+            zoom: false,
+          };
+          await focusTarget(host, workspaceId, chosenFocus.tabId, chosenFocus.paneId, openKind);
+          if (chosenFocus.zoom) {
+            try {
+              await runHerdr(host, ["pane", "zoom", chosenFocus.paneId, "--on"]);
+            } catch {}
+          }
+        }
+
+        /** @type {{ tabId: string, paneId: string } | null} */
+        let returnedPane = null;
+        for (const cw of createdWindows) {
+          for (let pIdx = 0; pIdx < cw.win.panes.length; pIdx += 1) {
+            if (cw.win.panes[pIdx].agent === true) {
+              const paneId = cw.paneToId.get(pIdx);
+              if (paneId) {
+                returnedPane = { tabId: cw.tabId, paneId };
+                break;
+              }
+            }
+          }
+          if (returnedPane) break;
+        }
+
+        if (!returnedPane) {
+          const firstWin = createdWindows[0];
+          returnedPane = {
+            tabId: firstWin.tabId,
+            paneId: /** @type {string} */ (firstWin.paneToId.get(0)),
+          };
+        }
+
+        return encodeRef({
+          v: 1,
+          kind: openKind,
+          host,
+          workspaceId,
+          tabId: returnedPane.tabId,
+          paneId: returnedPane.paneId,
+        });
+      } catch (err) {
+        if (createdWorkspaceId) {
+          try {
+            await runHerdr(host, ["workspace", "close", createdWorkspaceId]);
+          } catch {}
+        } else {
+          for (const tabId of [...createdTabIds].reverse()) {
+            try {
+              await runHerdr(host, ["tab", "close", tabId]);
+            } catch {}
+          }
+        }
+        throw err;
+      }
     },
 
     async split(session, pane) {
@@ -2220,17 +2277,24 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", "herdr pane split returned no pane ID");
       }
 
-      if (typeof pane.name === "string" && pane.name.length > 0) {
-        const renRes = await runHerdr(ref.host, ["pane", "rename", newPaneId, pane.name]);
-        if (renRes.code !== 0) failHerdr(renRes, "herdr pane rename");
-      }
+      try {
+        if (typeof pane.name === "string" && pane.name.length > 0) {
+          const renRes = await runHerdr(ref.host, ["pane", "rename", newPaneId, pane.name]);
+          if (renRes.code !== 0) failHerdr(renRes, "herdr pane rename");
+        }
 
-      await launchPaneProgram(ref.host, newPaneId, pane);
+        await launchPaneProgram(ref.host, newPaneId, pane);
 
-      if (pane.zoom) {
+        if (pane.zoom) {
+          try {
+            await runHerdr(ref.host, ["pane", "zoom", newPaneId, "--on"]);
+          } catch {}
+        }
+      } catch (err) {
         try {
-          await runHerdr(ref.host, ["pane", "zoom", newPaneId, "--on"]);
+          await runHerdr(ref.host, ["pane", "close", newPaneId]);
         } catch {}
+        throw err;
       }
 
       return encodeRef({
@@ -2500,11 +2564,19 @@ export function createDriver(deps = {}) {
 
     async alive(session) {
       const ref = decodeRef(session);
-      const args = ref.paneId
-        ? ["pane", "get", ref.paneId]
-        : ref.tabId
-          ? ["tab", "get", ref.tabId]
-          : ["workspace", "get", ref.workspaceId];
+      /** @type {string[]} */
+      let args;
+      if (ref.kind === "session") {
+        args = ["workspace", "get", ref.workspaceId];
+      } else if (ref.kind === "window") {
+        args = ref.tabId ? ["tab", "get", ref.tabId] : ["workspace", "get", ref.workspaceId];
+      } else {
+        args = ref.paneId
+          ? ["pane", "get", ref.paneId]
+          : ref.tabId
+            ? ["tab", "get", ref.tabId]
+            : ["workspace", "get", ref.workspaceId];
+      }
       const res = await runHerdr(ref.host, args);
       if (res.code === 0) return true;
       if (isObjectNotFoundError(res)) return false;
@@ -2537,7 +2609,7 @@ export function createDriver(deps = {}) {
 
     async focus(session) {
       const ref = decodeRef(session);
-      await focusTarget(ref.host, ref.workspaceId, ref.tabId, ref.paneId);
+      await focusTarget(ref.host, ref.workspaceId, ref.tabId, ref.paneId, ref.kind);
     },
 
     async close(session) {
@@ -2585,30 +2657,6 @@ export function createDriver(deps = {}) {
       const tabs = Array.isArray(snapshot.tabs) ? snapshot.tabs : [];
       const panes = Array.isArray(snapshot.panes) ? snapshot.panes : [];
 
-      const wsMatch = workspaces.find(
-        (w) => isPlainObject(w) && w.label === name && typeof w.workspace_id === "string",
-      );
-      if (wsMatch) {
-        const wsTabs = tabs.filter((t) => isPlainObject(t) && t.workspace_id === wsMatch.workspace_id);
-        const activeTab =
-          (typeof wsMatch.active_tab_id === "string" &&
-            wsTabs.find((t) => t.tab_id === wsMatch.active_tab_id)) ||
-          wsTabs[0] ||
-          null;
-        const tabId = typeof activeTab?.tab_id === "string" ? activeTab.tab_id : null;
-        const paneId = tabId
-          ? pickPaneForTab(snapshot, tabId)
-          : panes.find((p) => isPlainObject(p) && p.workspace_id === wsMatch.workspace_id)?.pane_id ?? null;
-        return encodeRef({
-          v: 1,
-          kind: "session",
-          host,
-          workspaceId: wsMatch.workspace_id,
-          tabId,
-          paneId,
-        });
-      }
-
       const matchingTabs = tabs.filter(
         (t) => isPlainObject(t) && t.label === name && typeof t.tab_id === "string" && typeof t.workspace_id === "string",
       );
@@ -2641,6 +2689,30 @@ export function createDriver(deps = {}) {
           workspaceId: chosenTab.workspace_id,
           tabId: chosenTab.tab_id,
           paneId: pickPaneForTab(snapshot, chosenTab.tab_id),
+        });
+      }
+
+      const wsMatch = workspaces.find(
+        (w) => isPlainObject(w) && w.label === name && typeof w.workspace_id === "string",
+      );
+      if (wsMatch) {
+        const wsTabs = tabs.filter((t) => isPlainObject(t) && t.workspace_id === wsMatch.workspace_id);
+        const activeTab =
+          (typeof wsMatch.active_tab_id === "string" &&
+            wsTabs.find((t) => t.tab_id === wsMatch.active_tab_id)) ||
+          wsTabs[0] ||
+          null;
+        const tabId = typeof activeTab?.tab_id === "string" ? activeTab.tab_id : null;
+        const paneId = tabId
+          ? pickPaneForTab(snapshot, tabId)
+          : panes.find((p) => isPlainObject(p) && p.workspace_id === wsMatch.workspace_id)?.pane_id ?? null;
+        return encodeRef({
+          v: 1,
+          kind: "session",
+          host,
+          workspaceId: wsMatch.workspace_id,
+          tabId,
+          paneId,
         });
       }
 

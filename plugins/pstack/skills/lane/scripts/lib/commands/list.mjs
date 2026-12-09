@@ -430,7 +430,7 @@ async function collectRepoRows(context, config, mainRoot) {
     const detached = item.branch === null;
     const branch = item.branch ?? "(detached)";
     const handle = item.lane?.handle ?? basename(normWt);
-    const mode = item.lane?.mode ?? "window";
+    const mode = item.lane?.headless ? "window" : (item.lane?.mode ?? "window");
 
     let hasUncommittedChanges = false;
     try {

@@ -1367,4 +1367,95 @@ describe("lane list command", () => {
     expect(await main(["list", "--all"], t.ctx)).toBe(1);
     expect(t.stderr).toContain("Error:");
   });
+
+  test("list --json reports mode window for headless worktrees while preserving session mode for non-headless lanes", async () => {
+    const root = await makeTempDir("lane-list-headless-mode-");
+    const repoDir = await createRepo(root, "headless-mode-repo");
+    const headlessWt = await addWorktree(repoDir, "wt-headless", "feat/headless");
+    const liveSessionWt = await addWorktree(repoDir, "wt-live-sess", "feat/live-sess");
+    const closedSessionWt = await addWorktree(repoDir, "wt-closed-sess", "feat/closed-sess");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const liveSession = await driver.open(null, {
+      name: "wr-live-sess",
+      cwd: liveSessionWt,
+      windows: [{ panes: [{ run: "agent", agent: true }] }],
+      mode: "session",
+      focus: false,
+    });
+    const closedSession = await driver.open(null, {
+      name: "wr-closed-sess",
+      cwd: closedSessionWt,
+      windows: [{ panes: [{ run: "agent", agent: true }] }],
+      mode: "session",
+      focus: false,
+    });
+    await driver.close(closedSession);
+
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const tAdd = createTestContext({ cwd: repoDir, stateDir, configDir, driver });
+    expect(await main(["add", "feat/headless-cli", "--headless"], tAdd.ctx)).toBe(0);
+
+    await writeLane(
+      tAdd.ctx.local,
+      makeLane({
+        handle: "wt-headless",
+        project: "headless-mode-repo",
+        worktree: headlessWt,
+        branch: "feat/headless",
+        mode: "session",
+        session: null,
+        headless: true,
+      }),
+    );
+    await writeLane(
+      tAdd.ctx.local,
+      makeLane({
+        handle: "wt-live-sess",
+        project: "headless-mode-repo",
+        worktree: liveSessionWt,
+        branch: "feat/live-sess",
+        mode: "session",
+        session: liveSession,
+        headless: false,
+      }),
+    );
+    await writeLane(
+      tAdd.ctx.local,
+      makeLane({
+        handle: "wt-closed-sess",
+        project: "headless-mode-repo",
+        worktree: closedSessionWt,
+        branch: "feat/closed-sess",
+        mode: "session",
+        session: closedSession,
+        headless: false,
+      }),
+    );
+
+    const tList = createTestContext({ cwd: repoDir, stateDir, configDir, driver });
+    expect(await main(["list", "--json"], tList.ctx)).toBe(0);
+    const entries = JSON.parse(tList.stdout);
+
+    const cliHeadless = entries.find((e) => e.branch === "feat/headless-cli");
+    expect(cliHeadless).toBeDefined();
+    expect(cliHeadless.mode).toBe("window");
+    expect(cliHeadless.is_open).toBe(false);
+
+    const persistedHeadless = entries.find((e) => e.handle === "wt-headless");
+    expect(persistedHeadless).toBeDefined();
+    expect(persistedHeadless.mode).toBe("window");
+    expect(persistedHeadless.is_open).toBe(false);
+
+    const liveEntry = entries.find((e) => e.handle === "wt-live-sess");
+    expect(liveEntry).toBeDefined();
+    expect(liveEntry.mode).toBe("session");
+    expect(liveEntry.is_open).toBe(true);
+
+    const closedEntry = entries.find((e) => e.handle === "wt-closed-sess");
+    expect(closedEntry).toBeDefined();
+    expect(closedEntry.mode).toBe("session");
+    expect(closedEntry.is_open).toBe(false);
+  });
 });

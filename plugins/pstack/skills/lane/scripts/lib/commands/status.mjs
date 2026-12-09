@@ -271,18 +271,22 @@ async function observeLanes(context, lanes, unreachable) {
 /**
  * @param {Context} context
  * @param {Lane} lane
- * @param {string} branch
+ * @param {string | null} branch
  * @returns {Promise<GitStatus | undefined>}
  */
 async function inspectGitStatus(context, lane, branch) {
   try {
     const clean = await isClean(context.local, lane.worktree);
-    const mainBranch = await defaultBranch(context.local, lane.worktree);
-    const merged = await isMerged(context.local, lane.worktree, { branch, into: mainBranch });
+    let hasUnmerged = false;
+    if (branch !== null) {
+      const mainBranch = await defaultBranch(context.local, lane.worktree);
+      const merged = await isMerged(context.local, lane.worktree, { branch, into: mainBranch });
+      hasUnmerged = !merged;
+    }
     return {
       has_staged: clean.staged.length > 0,
       has_unstaged: clean.unstaged.length > 0,
-      has_unmerged_commits: !merged,
+      has_unmerged_commits: hasUnmerged,
     };
   } catch {
     return undefined;
@@ -396,10 +400,22 @@ export const command = {
       const updatedTs = activeMs !== null ? Math.floor(activeMs / 1000) : null;
 
       let branch = lane.branch;
+      /** @type {string | null} */
+      let gitBranch = lane.branch;
+      let branchProbeFailed = false;
       if (lane.host === "local") {
         try {
-          branch = (await currentBranch(context.local, lane.worktree)) ?? lane.branch;
-        } catch {}
+          const live = await currentBranch(context.local, lane.worktree);
+          if (live !== null && live.length > 0) {
+            branch = live;
+            gitBranch = live;
+          } else {
+            branch = "(detached)";
+            gitBranch = null;
+          }
+        } catch {
+          branchProbeFailed = true;
+        }
       }
 
       /** @type {StatusEntry} */
@@ -419,8 +435,8 @@ export const command = {
         window_name: lane.target ?? lane.handle,
         updated_ts: updatedTs,
       };
-      if (includeGit && lane.host === "local") {
-        const git = await inspectGitStatus(context, lane, branch);
+      if (includeGit && lane.host === "local" && !branchProbeFailed) {
+        const git = await inspectGitStatus(context, lane, gitBranch);
         if (git) {
           entry.git = git;
         }

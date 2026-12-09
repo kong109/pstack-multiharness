@@ -27,7 +27,7 @@ Positionals: `[WORKTREES]...` (optional, variadic). Each argument is a lane hand
 - If any named targets failed to resolve, prints `<target>: <message>` to standard error for each failure before the table.
 - If any host could not be reached, reports the unreachable host(s) on standard error (`Unreachable host(s): <hosts>`) and never treats those lanes as gone.
 - If no active agents match and there are no target errors, prints `No active agents\n` to standard output.
-- Otherwise prints a plain blank-style table with uppercase headers, two spaces between columns, and a trailing single space on every line (`Style::blank()`, `Padding::new(0, 1, 0, 0)` in `src/command/status.rs:559-577`):
+- Otherwise prints a plain blank-style table with uppercase headers and two spaces between columns where every cell, including the last column, is padded to its column width plus one trailing space of right padding (`Style::blank()`, `Padding::new(0, 1, 0, 0)` in `src/command/status.rs:559-577`):
   - Full column order: `PROJECT`, `SESSION`, `WORKTREE`, `STATUS`, `ELAPSED`, `GIT`, `TITLE`.
   - `PROJECT` and `SESSION` are hidden when scoped to a single repository and all rows belong to the same project.
   - When `PROJECT` is shown and every row's `SESSION` equals its `PROJECT`, `SESSION` is hidden.
@@ -87,7 +87,7 @@ Pretty-printed JSON (`JSON.stringify(output, null, 2)` + trailing newline):
 }
 ```
 
-- `git` is omitted on an entry unless `--git` is passed on a local lane (remote lanes omit `git` and perform no remote git probes, matching `src/command/status.rs:220-252`; if git inspection fails on a local lane, `git` is omitted rather than failing the command).
+- `git` is omitted on an entry unless `--git` is passed on a local lane (remote lanes skip branch, cleanliness, and merge inspection and omit `git`, matching `src/command/status.rs:220-252`; if git inspection fails on a local lane, `git` is omitted rather than failing the command).
 - `has_unstaged` checks tracked unstaged changes only (`clean.unstaged.length > 0`), matching Workrex `git diff --quiet` (`src/git/status.rs:144-146`); untracked-only worktrees report `clean`.
 - `status` is `"working"`, `"waiting"`, `"done"`, `"stalled"`, or `"-"`.
 - `elapsed_secs` is whole seconds (`number | null`).

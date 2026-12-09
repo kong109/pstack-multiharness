@@ -7,7 +7,7 @@ import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { worktreeAdd } from "../plugins/pstack/skills/lane/scripts/lib/git.mjs";
-import { writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+import { listPointers, writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 
 /** @type {string[]} */
 const tempDirs = [];
@@ -326,7 +326,6 @@ describe("lane shell", () => {
       extraWindows: [],
     });
     await writeLane(context.local, otherLane);
-    await writePointer(context, otherLane);
     driver.setCurrent("remote-session-other");
 
     const res = await runCli(["shell", "feat-remote"]);
@@ -335,6 +334,38 @@ describe("lane shell", () => {
     expect(res.stdout).toBe("");
     expect(res.stderr).toContain("this pane is already on the server, in the workspace's worktree");
     expect(driver.calls.open).toHaveLength(0);
+  });
+
+  test("never contacts unrelated offline hosts or deletes pointers", async () => {
+    const { driver, context, runCli } = await createFixture();
+    const deadLane = makeLane({
+      handle: "other-proj-lane",
+      project: "other/repo",
+      host: "deadhost",
+      worktree: "/nonexistent/deadhost/worktree",
+      branch: "other-proj-lane",
+      session: "dead-session-1",
+      extraWindows: [],
+    });
+    await writePointer(context, deadLane);
+
+    const ioForHosts = [];
+    const origIoFor = context.ioFor.bind(context);
+    context.ioFor = async (host, mux) => {
+      ioForHosts.push(host);
+      if (host === "deadhost") {
+        throw new Error("should never contact deadhost");
+      }
+      return origIoFor(host, mux);
+    };
+
+    const res = await runCli(["shell", "feat-remote"]);
+
+    expect(res.code).toBe(0);
+    expect(ioForHosts).not.toContain("deadhost");
+    expect(driver.calls.open).toHaveLength(1);
+    const pointers = await listPointers(context);
+    expect(pointers.some((p) => p.host === "deadhost" && p.handle === "other-proj-lane")).toBe(true);
   });
 
   test("fails with exit 1 for an unknown workspace name", async () => {

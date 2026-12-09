@@ -707,16 +707,18 @@ describe("lane status", () => {
     runGitSync(switched.wtDir, ["add", "new-commit.txt"]);
     runGitSync(switched.wtDir, ["commit", "-m", "live branch commit"]);
 
-    const broken = await addLocalLane({
+    const detached = await addLocalLane({
       ctx: h.ctx,
       repoDir: repo,
-      handle: "brk",
-      branch: "brk-gone",
+      handle: "det",
+      branch: "det-gone",
       project: "acme/alpha",
       driver,
     });
-    runGitSync(broken.wtDir, ["checkout", "--detach"]);
-    runGitSync(repo, ["branch", "-D", "brk-gone"]);
+    runGitSync(detached.wtDir, ["checkout", "--detach"]);
+    runGitSync(repo, ["branch", "-D", "det-gone"]);
+    await writeFile(join(detached.wtDir, "det-staged.txt"), "d\n", "utf8");
+    runGitSync(detached.wtDir, ["add", "det-staged.txt"]);
 
     const remoteSess = await driver.open("node-1", {
       name: "rem-a",
@@ -736,7 +738,7 @@ describe("lane status", () => {
     await writeLane(h.ctx.local, remoteLane);
     await writePointer(h.ctx, remoteLane);
 
-    for (const s of [switched.session, broken.session, remoteSess]) {
+    for (const s of [switched.session, detached.session, remoteSess]) {
       driver.setStatus(s, {
         state: "working",
         changedAt: "2026-01-01T00:09:30.000Z",
@@ -756,15 +758,75 @@ describe("lane status", () => {
       has_unstaged: false,
       has_unmerged_commits: true,
     });
-    expect("git" in byHandle.get("brk")).toBe(false);
+    expect(byHandle.get("det").branch).toBe("(detached)");
+    expect(byHandle.get("det").git).toEqual({
+      has_staged: true,
+      has_unstaged: false,
+      has_unmerged_commits: false,
+    });
     expect("git" in byHandle.get("rem-a")).toBe(false);
 
     h.resetOutput();
     expect(await main(["status", "--git"], h.ctx)).toBe(0);
     const out = h.readStdout();
     expect(out).toMatch(/sw \(sw-live\)\s+working\s+30s\s+unmerged\s+-/);
-    expect(out).toMatch(/brk \(brk-gone\)\s+working\s+30s\s+-\s+-/);
+    expect(out).toMatch(/det \(\(detached\)\)\s+working\s+30s\s+staged\s+-/);
     expect(out).toMatch(/rem-a@node-1\s+working\s+30s\s+-\s+-/);
+  });
+
+  test("failed currentBranch probe keeps lane.branch and omits git without failing status", async () => {
+    const root = await makeTempDir();
+    const repo = await initRepo(join(root, "alpha"), { origin: "https://github.com/acme/alpha.git" });
+    const fixedNow = new Date("2026-01-01T00:10:00.000Z");
+    const driver = createTestDriver({ now: () => fixedNow });
+    const h = makeHarness({
+      cwd: repo,
+      stateDir: join(root, "state"),
+      configDir: join(root, "config"),
+      driver,
+      now: () => fixedNow,
+    });
+
+    const lane = await addLocalLane({
+      ctx: h.ctx,
+      repoDir: repo,
+      handle: "probe-fail",
+      branch: "saved-branch",
+      project: "acme/alpha",
+      driver,
+    });
+    driver.setStatus(lane.session, {
+      state: "working",
+      changedAt: "2026-01-01T00:09:30.000Z",
+      now: "2026-01-01T00:10:00.000Z",
+    });
+
+    const realExec = h.ctx.local.exec.bind(h.ctx.local);
+    let isCleanCalled = false;
+    h.ctx.local = {
+      ...h.ctx.local,
+      async exec(argv, opts) {
+        if (argv[0] === "git" && argv.includes("branch") && argv.includes("--show-current")) {
+          return { code: 128, stdout: "", stderr: "fatal: not a git repository" };
+        }
+        if (argv[0] === "git" && argv.includes("status") && argv.includes("--porcelain=v1")) {
+          isCleanCalled = true;
+        }
+        return realExec(argv, opts);
+      },
+    };
+
+    const code = await main(["status", "--git", "--json"], h.ctx);
+    expect(code).toBe(0);
+    expect(isCleanCalled).toBe(false);
+    const json = JSON.parse(h.readStdout());
+    expect(json.agents).toHaveLength(1);
+    expect(json.agents[0].branch).toBe("saved-branch");
+    expect("git" in json.agents[0]).toBe(false);
+
+    h.resetOutput();
+    expect(await main(["status", "--git"], h.ctx)).toBe(0);
+    expect(h.readStdout()).toMatch(/probe-fail \(saved-branch\)\s+working\s+30s\s+-\s+-/);
   });
 
   test("table spacing matches tabled blank style and shows SESSION under --all when session is null", async () => {

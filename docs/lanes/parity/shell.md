@@ -37,7 +37,7 @@ Positionals: `<NAME>` (required). Remote lane handle, branch, `project:handle`, 
 - `context.config()` for `layout.windowPrefix` (used with `sessionName` to name the shell session).
 - `context.driverFor(lane.mux)` and `context.hostName(lane.host, lane.mux)`.
 - `findTarget` in `lib/lanes.mjs` to distinguish remote lanes, local worktrees, and unknown names.
-- `driver.isCurrent(ref)` on `lane.session`, `lane.extraWindows`, and any other lanes on the same `lane.host` (with `lane.mux`) from `allLanes` to detect when the caller is already inside a lane's session on that host.
+- `driver.isCurrent(ref)` on `lane.session`, `lane.extraWindows`, and sibling lanes in the target repository on `(lane.host, lane.mux)` read via `listLanes` on `context.ioFor(lane.host, lane.mux)` (never contacting other hosts or touching pointers).
 
 ## Behavior no flag shows
 

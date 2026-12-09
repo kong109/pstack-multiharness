@@ -1,5 +1,5 @@
 import { LaneError } from "../errors.mjs";
-import { allLanes, findTarget, sessionName } from "../lanes.mjs";
+import { findTarget, listLanes, sessionName } from "../lanes.mjs";
 
 /** @type {import("../types.mjs").Command} */
 export const command = {
@@ -50,13 +50,16 @@ export const command = {
     for (const ref of [lane.session, ...(lane.extraWindows ?? [])]) {
       if (typeof ref === "string" && ref.length > 0) sessionRefs.add(ref);
     }
-    const { lanes: allKnown } = await allLanes(context, {});
-    for (const other of allKnown) {
-      if (other.host !== lane.host || other.mux !== lane.mux) continue;
-      for (const ref of [other.session, ...(other.extraWindows ?? [])]) {
-        if (typeof ref === "string" && ref.length > 0) sessionRefs.add(ref);
+    try {
+      const io = await context.ioFor(lane.host, lane.mux);
+      const repoLanes = await listLanes(io, lane.worktree, { host: lane.host });
+      for (const other of repoLanes) {
+        if (!other.lane || other.foreign || other.lane.mux !== lane.mux) continue;
+        for (const ref of [other.lane.session, ...(other.lane.extraWindows ?? [])]) {
+          if (typeof ref === "string" && ref.length > 0) sessionRefs.add(ref);
+        }
       }
-    }
+    } catch {}
     for (const ref of sessionRefs) {
       if (await driver.isCurrent(ref)) {
         throw new LaneError(

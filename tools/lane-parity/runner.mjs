@@ -1109,6 +1109,13 @@ export async function runParity(options = {}) {
         }
       }
 
+      const laneTarget =
+        hostSession?.hostPlatform === "win32" ||
+        hostPlan?.hostEntry?.os === "windows" ||
+        (!hostSession && process.platform === "win32")
+          ? "windows"
+          : "posix";
+
       buildToolConfigs({
         xdgConfigHome: runDirs.config,
         stubPath: agentStubPath,
@@ -1117,6 +1124,7 @@ export async function runParity(options = {}) {
         sourceEnv: srcEnv,
         laneHosts,
         workrexRemotes,
+        laneTarget,
       });
 
       const normCtx = {

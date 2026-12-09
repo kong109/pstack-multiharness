@@ -2065,6 +2065,183 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     ]);
   });
 
+  test("zero-session server handles two exec calls and a put sequentially and overlapping without cross-caller teardown", async () => {
+    const createZeroSessionTransport = ({ overlap = false } = {}) => {
+      let nextSession = 1;
+      let nextBlock = 1;
+      /** @type {Map<string, { label: string }>} */
+      const sessions = new Map();
+      /** @type {Map<string, { sessionId: string, output: string }>} */
+      const blocks = new Map();
+      let exec1EnteredWait;
+      const exec1Waiting = new Promise((r) => {
+        exec1EnteredWait = r;
+      });
+      let releaseExec1Wait;
+      const exec1MayFinish = new Promise((r) => {
+        releaseExec1Wait = r;
+      });
+      let exec1Killed;
+      const exec1Done = new Promise((r) => {
+        exec1Killed = r;
+      });
+      let waitCount = 0;
+      let exec1SessionId = null;
+
+      const { transport, calls } = createFakeTransport(async (args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "ls") {
+          const list = Array.from(sessions.entries()).map(([session_id, meta]) => ({
+            session_id,
+            label: meta.label,
+          }));
+          return { code: 0, stdout: JSON.stringify(list) };
+        }
+        if (sub[0] === "api" && sub[2] === "session.create") {
+          const payload = JSON.parse(sub[3] ?? "{}");
+          const sid = `session:temp-${nextSession++}`;
+          sessions.set(sid, { label: typeof payload.label === "string" ? payload.label : "" });
+          return { code: 0, stdout: JSON.stringify({ session_id: sid }) };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_block") {
+          const sid = sub[3];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          const payload = JSON.parse(sub[5] ?? "{}");
+          const cmd = payload?.options?.command ?? [];
+          const helperArg = JSON.parse(cmd[cmd.length - 1] ?? "{}");
+          const outText = Array.isArray(helperArg.argv) ? helperArg.argv.join(" ") : "ok";
+          const bid = `block:b-${nextBlock++}`;
+          blocks.set(bid, { sessionId: sid, output: outText });
+          return { code: 0, stdout: JSON.stringify({ block_id: bid }) };
+        }
+        if (sub[0] === "wait") {
+          const sid = sub[2];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          waitCount += 1;
+          if (overlap && waitCount === 1) {
+            exec1SessionId = sid;
+            exec1EnteredWait();
+            await exec1MayFinish;
+          } else if (overlap && waitCount === 2) {
+            releaseExec1Wait();
+            await exec1Done;
+          }
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          return { code: 0, stdout: JSON.stringify({ exit_code: 0 }) };
+        }
+        if (sub[0] === "capture") {
+          const sid = sub[2];
+          const bid = sub[4];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          const blk = blocks.get(bid);
+          return { code: 0, stdout: frameExecOutput({ code: 0, stdout: blk?.output ?? "" }) };
+        }
+        if (sub[0] === "block" && sub[1] === "close") {
+          const sid = sub[3];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          blocks.delete(sub[4]);
+          return { code: 0, stdout: "" };
+        }
+        if (sub[0] === "cp") {
+          if (sub[1] === "-s") {
+            const sid = sub[2];
+            if (overlap && sid === exec1SessionId) {
+              await exec1Done;
+            }
+            if (!sessions.has(sid)) {
+              return { code: 3, stderr: `Error: session ${sid} not found` };
+            }
+            return { code: 0, stdout: "" };
+          }
+          if (sessions.size === 0) {
+            return {
+              code: 3,
+              stderr: "Error: the server has no session to hold the copy's block; create one with rex new",
+            };
+          }
+          const picked = sessions.keys().next().value;
+          if (overlap && picked === exec1SessionId) {
+            await exec1Done;
+          }
+          if (!sessions.has(picked)) {
+            return { code: 3, stderr: `Error: session ${picked} not found` };
+          }
+          return { code: 0, stdout: "" };
+        }
+        if (sub[0] === "kill") {
+          const sid = sub[1];
+          if (!sessions.has(sid)) {
+            return { code: 3, stderr: `Error: session ${sid} not found` };
+          }
+          sessions.delete(sid);
+          if (overlap && sid === exec1SessionId) {
+            exec1Killed();
+          }
+          return { code: 0, stdout: "" };
+        }
+        return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+      });
+
+      return { transport, calls, sessions, exec1Waiting };
+    };
+
+    // Sequential: two exec calls and a put on an empty server.
+    {
+      const { transport, sessions } = createZeroSessionTransport({ overlap: false });
+      const driver = createDriver({
+        transport,
+        env: {},
+        existsLocal: (p) => p === "/local/f.txt",
+      });
+
+      const r1 = await driver.exec("linux-box", ["echo", "one"], {});
+      expect(r1.code).toBe(0);
+      expect(r1.stdout).toBe("echo one");
+      expect(sessions.size).toBe(0);
+
+      const r2 = await driver.exec("linux-box", ["echo", "two"], {});
+      expect(r2.code).toBe(0);
+      expect(r2.stdout).toBe("echo two");
+      expect(sessions.size).toBe(0);
+
+      await driver.put("linux-box", "/local/f.txt", "/remote/f.txt");
+      expect(sessions.size).toBe(0);
+    }
+
+    // Overlapping: exec #2 and put start while exec #1's temp session is live,
+    // and exec #1 kills its temp session before exec #2 captures or put finishes.
+    {
+      const { transport, sessions, exec1Waiting } = createZeroSessionTransport({ overlap: true });
+      const driver = createDriver({
+        transport,
+        env: {},
+        existsLocal: (p) => p === "/local/f.txt",
+      });
+
+      const pExec1 = driver.exec("linux-box", ["echo", "first"], {});
+      await exec1Waiting;
+      const pExec2 = driver.exec("linux-box", ["echo", "second"], {});
+      const pPut = driver.put("linux-box", "/local/f.txt", "/remote/f.txt");
+
+      const [r1, r2] = await Promise.all([pExec1, pExec2, pPut]);
+      expect(r1.code).toBe(0);
+      expect(r1.stdout).toBe("echo first");
+      expect(r2.code).toBe(0);
+      expect(r2.stdout).toBe("echo second");
+      expect(sessions.size).toBe(0);
+    }
+  });
+
   test("put does not create a temporary session when defaultSession is explicitly configured", async () => {
     const { transport, calls } = createFakeTransport((args) => {
       const sub = stripHostPrefix(args);

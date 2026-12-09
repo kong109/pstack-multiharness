@@ -4250,4 +4250,77 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
     ).rejects.toThrow(ParityRefusalError);
     expect(existsSync(join(symlinkTarget, "0l"))).toBe(false);
   });
+
+  test("Rex cleanup treats already-gone run-created sessions as closed while failing on leftover run-created sessions", async () => {
+    const runPrefix = "lp-369";
+    let listPhase = 0;
+
+    // Already-gone temporary, prefixed, and exclusive run-created sessions should succeed.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              listPhase += 1;
+              if (listPhase === 1) {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    sessions: [
+                      { id: "s-tmp-1", label: "lane-tmp-abc123" },
+                      { id: "s-pref-1", label: `wr-${runPrefix}-gone` },
+                      { id: "s-excl-1", label: "proj-a1b2c3d4" },
+                    ],
+                  }),
+                  stderr: "",
+                };
+              }
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [{ id: "s-tmp-2", label: "lane-tmp-def456" }],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.view" || argv[4] === "session.destroy") {
+              return { code: 3, stdout: "", stderr: "Error: session not found" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+        [],
+        { exclusiveSessionIds: new Set(["s-excl-1"]) },
+      ),
+    ).resolves.toBeUndefined();
+
+    // A run-created session that actually survives verification must still fail.
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [{ id: "s-leftover", label: `wr-${runPrefix}-leftover` }],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.destroy") {
+              return { code: 3, stdout: "", stderr: "Error: session not found" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/surviving prefixed host sessions\/windows: session:wr-lp-369-leftover/);
+  });
 });

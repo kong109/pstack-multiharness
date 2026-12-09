@@ -3809,4 +3809,64 @@ describe("Herdr driver real-Herdr conformance on controller", () => {
     },
     60_000,
   );
+
+  test("defaultSleep keeps Node alive across awaited waitForPaneShell polls without exiting 13", () => {
+    const herdrModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/drivers/herdr.mjs",
+      import.meta.url,
+    ).href;
+    const probeScript = [
+      `import { createDriver } from ${JSON.stringify(herdrModuleUrl)};`,
+      "let infoPolls = 0;",
+      "let sentSentinel = '';",
+      "const driver = createDriver({",
+      "  env: {},",
+      "  timings: { readyPollMs: 40, readyTimeoutMs: 2000 },",
+      "  transport: {",
+      "    async run(args) {",
+      "      if (args.includes('snapshot')) {",
+      "        return { code: 0, stdout: JSON.stringify({ result: { snapshot: { workspaces: [], tabs: [], panes: [] } } }), stderr: '' };",
+      "      }",
+      "      if (args.includes('workspace') && args.includes('create')) {",
+      "        return { code: 0, stdout: JSON.stringify({ result: { workspace: { workspace_id: 'ws-1' }, root_pane: { pane_id: 'pane-1' } } }), stderr: '' };",
+      "      }",
+      "      if (args.includes('workspace') && args.includes('list')) {",
+      "        return { code: 0, stdout: JSON.stringify({ result: { workspaces: [] } }), stderr: '' };",
+      "      }",
+      "      if (args.includes('pane') && args.includes('info')) {",
+      "        infoPolls += 1;",
+      "        if (infoPolls === 1) {",
+      "          return { code: 0, stdout: JSON.stringify({ result: { shell_pid: 100, foreground_processes: [] } }), stderr: '' };",
+      "        }",
+      "        return { code: 0, stdout: JSON.stringify({ result: { shell_pid: 100, foreground_processes: [{ pid: 100, pgid: 100, name: 'bash' }] } }), stderr: '' };",
+      "      }",
+      "      if (args.includes('pane') && args.includes('run')) {",
+      "        return { code: 0, stdout: '{}', stderr: '' };",
+      "      }",
+      "      if (args.includes('pane') && args.includes('wait-output')) {",
+      "        const matchIdx = args.indexOf('--match');",
+      "        sentSentinel = matchIdx >= 0 ? args[matchIdx + 1] : '';",
+      "        const startSentinel = sentSentinel.replace('__LANE_HERDR_EXEC_END_', '__LANE_HERDR_EXEC_START_');",
+      "        const envelope = Buffer.from(JSON.stringify({ code: 0, stdout: Buffer.from('ok').toString('base64'), stderr: '' })).toString('base64');",
+      "        return { code: 0, stdout: `${startSentinel}${envelope}${sentSentinel}`, stderr: '' };",
+      "      }",
+      "      if (args.includes('workspace') && args.includes('close')) {",
+      "        return { code: 0, stdout: '{}', stderr: '' };",
+      "      }",
+      "      return { code: 0, stdout: '{}', stderr: '' };",
+      "    },",
+      "    connectSocket() { throw new Error('unused'); },",
+      "  },",
+      "});",
+      "const res = await driver.exec('linux-box', ['echo', 'ok'], {});",
+      "process.stdout.write(`POLLS=${infoPolls} OUT=${res.stdout}\\n`);",
+    ].join("\n");
+
+    const res = spawnSync("node", ["--input-type=module", "-e", probeScript], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("POLLS=2 OUT=ok");
+  });
 });

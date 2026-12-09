@@ -315,6 +315,11 @@ describe("Rex driver pure helpers & contract shape", () => {
     ];
     expect(selectProgramStatus(blockedAndWorking, fg)?.state).toBe("blocked");
 
+    const namedOnly = blockedAndWorking.map((record) => ({ ...record, id: record.state }));
+    expect(selectProgramStatus(namedOnly, fg)?.state).toBe("blocked");
+    const foreignRoot = { state: "working", owner: { pid: 99, name: "claude" } };
+    expect(selectProgramStatus([foreignRoot, ...namedOnly], fg)?.state).toBe("blocked");
+
     const tied = [
       { state: "working", updated_at: "2026-01-01T00:00:01Z", owner: { pid: 42, name: "claude" } },
       { state: "working", updated_at: "2026-01-01T00:00:07Z", owner: { pid: 42, name: "claude" } },
@@ -1485,6 +1490,31 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(seen2).toEqual([]);
   });
 
+  test("status reports the root harness while its subagent is blocked", async () => {
+    const owner = { pid: 42, name: "codex" };
+    const rootTime = "2026-06-01T12:00:05.000Z";
+    const records = [
+      { id: "subagent-1", state: "blocked", owner, updated_at: "2026-06-01T12:00:10.000Z" },
+      { state: "working", owner, updated_at: rootTime },
+    ];
+    const { transport } = createFakeTransport((args) => {
+      const method = stripHostPrefix(args)[6];
+      if (method?.endsWith("program_status")) return { stdout: JSON.stringify({ records }) };
+      if (method?.endsWith("process")) return { stdout: JSON.stringify({ foreground: owner }) };
+      return { stdout: JSON.stringify({ title: "Codex" }) };
+    });
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "pane",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+    expect(await driver.status(ref)).toMatchObject({ state: "working", changedAt: rootTime, activeAt: rootTime });
+  });
+
   test("isCurrent checks remote host, REX_BLOCK presence, and session/window/pane scope", async () => {
     const { transport, calls } = createFakeTransport(() => ({
       stdout: JSON.stringify({
@@ -1518,13 +1548,14 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       windowId: "window:me",
       blockId: "block:other",
     });
+    const localPrimaryWinRef = encodeRef({ ...decodeRef(localWinRef), blockId: "block:me" });
     const localOtherWinRef = encodeRef({
       v: 1,
       kind: "window",
       host: null,
       sessionId: "session:me",
       windowId: "window:other",
-      blockId: "block:other",
+      blockId: "block:me",
     });
     const localPaneRef = encodeRef({
       v: 1,
@@ -1551,7 +1582,8 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     const insideDriver = createDriver({ transport, env: { REX_BLOCK: "block:me" } });
     expect(await insideDriver.isCurrent(remoteRef)).toBe(false);
     expect(await insideDriver.isCurrent(localSessRef)).toBe(true);
-    expect(await insideDriver.isCurrent(localWinRef)).toBe(true);
+    expect(await insideDriver.isCurrent(localWinRef)).toBe(false);
+    expect(await insideDriver.isCurrent(localPrimaryWinRef)).toBe(true);
     expect(await insideDriver.isCurrent(localOtherWinRef)).toBe(false);
     expect(await insideDriver.isCurrent(localPaneRef)).toBe(true);
     expect(await insideDriver.isCurrent(localOtherPaneRef)).toBe(false);
@@ -2862,7 +2894,7 @@ describe("Rex driver real-Rex conformance on controller", () => {
     conformanceTitle,
     async () => {
       const runId = randomBytes(3).toString("hex");
-      const prefix = `probe-61-${runId}-`;
+      const prefix = `probe-279-conformance-${runId}-`;
       const mainLabel = `${prefix}main`;
 
       const runRawRex = (args) =>
@@ -3016,7 +3048,7 @@ describe("Rex driver real-Rex conformance on controller", () => {
     parentWhitespaceTitle,
     async () => {
       const runId = randomBytes(3).toString("hex");
-      const prefix = `probe-246-${runId}-`;
+      const prefix = `probe-279-parent-${runId}-`;
       const mainLabel = `${prefix}main`;
       const paddedLabel = `${prefix}padded`;
       const nelLabel = `${prefix}nel`;

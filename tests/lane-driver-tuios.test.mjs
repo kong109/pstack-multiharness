@@ -942,6 +942,585 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     );
   });
 
+  for (const host of [null, "remote-linux"]) {
+    const label = host === null ? "local (host=null)" : `remote (host=${host})`;
+
+    test(`${label}: open parentSession create, exact-name reuse, precedence, literal metacharacters, defaults, validation, focus, and Rule 1 stateless`, async () => {
+      let winSeq = 0;
+      /** @type {Map<string, { name: string, id: string, windows: Array<{ window_id: string, workspace: number }> }>} */
+      const sessionsByName = new Map([
+        ["existing-parent", { name: "existing-parent", id: "sid-existing", windows: [] }],
+        ["other-by-id", { name: "other-by-id", id: "parent-id-only", windows: [] }],
+        ["env-sess", { name: "env-sess", id: "sid-env", windows: [] }],
+        ["default-sess", { name: "default-sess", id: "sid-def", windows: [] }],
+      ]);
+
+      const { transport, calls } = createFakeTransport({
+        call(_h, verb, params) {
+          if (verb === "list-sessions") {
+            return {
+              sessions: [...sessionsByName.values()].map((s) => ({
+                name: s.name,
+                id: s.id,
+                session_id: s.id,
+              })),
+            };
+          }
+          if (verb === "new-session") {
+            const name = String(params.name);
+            sessionsByName.set(name, { name, id: `sid-${name}`, windows: [] });
+            return { session: name, session_id: `sid-${name}` };
+          }
+          if (verb === "list-workspaces") {
+            return {
+              current_workspace: 1,
+              workspaces: [
+                { workspace: 1, window_count: 0, name: "" },
+                { workspace: 2, window_count: 0, name: "" },
+                { workspace: 3, window_count: 0, name: "" },
+              ],
+            };
+          }
+          if (verb === "new-window") {
+            const wid = `w-p-${++winSeq}`;
+            const sess = sessionsByName.get(String(params.session));
+            if (sess) sess.windows.push({ window_id: wid, workspace: params.workspace ?? 1 });
+            return { window_id: wid, workspace: params.workspace ?? 1 };
+          }
+          if (verb === "list-windows") {
+            const sess = sessionsByName.get(String(params.session));
+            if (!sess) throw rpcError("session_not_found", "not found");
+            return { shell: "zsh", windows: sess.windows };
+          }
+          if (verb === "get-window") {
+            const sess = sessionsByName.get(String(params.session));
+            if (!sess || !sess.windows.some((w) => w.window_id === params.window)) {
+              throw rpcError("window_not_found", "not found");
+            }
+            return { window_id: params.window, at_prompt: true };
+          }
+          if (verb === "close-window") {
+            const sess = sessionsByName.get(String(params.session));
+            if (!sess) throw rpcError("window_not_found", "not found");
+            const idx = sess.windows.findIndex((w) => w.window_id === params.window);
+            if (idx === -1) throw rpcError("window_not_found", "not found");
+            sess.windows.splice(idx, 1);
+            return {};
+          }
+          if (verb === "switch-session") {
+            throw rpcError("needs_client", "detached");
+          }
+          return {};
+        },
+      });
+
+      const makeDriver = (opts = {}) =>
+        createDriver({
+          transport,
+          env: opts.env ?? {},
+          defaultSession: opts.defaultSession ?? null,
+          hostOsByHost: { local: "macos", "remote-linux": "linux" },
+        });
+
+      const baseWinOpts = {
+        cwd: "/work",
+        mode: /** @type {const} */ ("window"),
+        focus: false,
+        windows: [{ panes: [{ argv: ["node", "-v"], agent: true }] }],
+      };
+
+      calls.length = 0;
+      const createdRef = await makeDriver().open(host, {
+        ...baseWinOpts,
+        name: "lane-create",
+        parentSession: "brand-new-parent",
+      });
+      expect(decodeRef(createdRef).session).toBe("brand-new-parent");
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          host,
+          verb: "new-session",
+          params: expect.objectContaining({ name: "brand-new-parent", window: false }),
+        }),
+      );
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          host,
+          verb: "new-window",
+          params: expect.objectContaining({ session: "brand-new-parent" }),
+        }),
+      );
+
+      calls.length = 0;
+      const reuseRef = await makeDriver().open(host, {
+        ...baseWinOpts,
+        name: "lane-reuse",
+        parentSession: "existing-parent",
+      });
+      expect(decodeRef(reuseRef).session).toBe("existing-parent");
+      expect(calls.some((c) => c.verb === "new-session")).toBe(false);
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          host,
+          verb: "new-window",
+          params: expect.objectContaining({ session: "existing-parent" }),
+        }),
+      );
+
+      calls.length = 0;
+      const idOnlyRef = await makeDriver().open(host, {
+        ...baseWinOpts,
+        name: "lane-id-only",
+        parentSession: "parent-id-only",
+      });
+      expect(decodeRef(idOnlyRef).session).toBe("parent-id-only");
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          host,
+          verb: "new-session",
+          params: expect.objectContaining({ name: "parent-id-only", window: false }),
+        }),
+      );
+
+      calls.length = 0;
+      const precRef = await makeDriver({
+        env: { TUIOS_SESSION: "env-sess" },
+        defaultSession: "default-sess",
+      }).open(host, {
+        ...baseWinOpts,
+        name: "lane-prec",
+        group: { project: "grp-proj" },
+        parentSession: "existing-parent",
+      });
+      expect(decodeRef(precRef).session).toBe("existing-parent");
+      expect(calls.some((c) => c.verb === "new-session")).toBe(false);
+
+      const literalName = "parent $(echo x) ; echo";
+      calls.length = 0;
+      const litRef = await makeDriver().open(host, {
+        ...baseWinOpts,
+        name: "lane-literal",
+        parentSession: literalName,
+      });
+      expect(decodeRef(litRef).session).toBe(literalName);
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          host,
+          verb: "new-session",
+          params: expect.objectContaining({ name: literalName, window: false }),
+        }),
+      );
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          host,
+          verb: "new-window",
+          params: expect.objectContaining({ session: literalName }),
+        }),
+      );
+
+      const stickyDriver = makeDriver({
+        env: { TUIOS_SESSION: "env-sess" },
+        defaultSession: "default-sess",
+      });
+      await stickyDriver.open(host, { ...baseWinOpts, name: "lane-named", parentSession: "existing-parent" });
+      const expectedEnvOrDef = host === null ? "env-sess" : "default-sess";
+      for (const emptyParent of [undefined, null, ""]) {
+        const opts =
+          emptyParent === undefined
+            ? { ...baseWinOpts, name: "lane-default-omitted" }
+            : { ...baseWinOpts, name: `lane-default-${String(emptyParent)}`, parentSession: emptyParent };
+        const defRef = await stickyDriver.open(host, opts);
+        expect(decodeRef(defRef).session).toBe(expectedEnvOrDef);
+      }
+
+      const fallbackRef = await makeDriver().open(host, {
+        ...baseWinOpts,
+        name: "lane-fallback",
+        parentSession: null,
+      });
+      expect(decodeRef(fallbackRef).session).toBe("__lane_window_host__");
+
+      calls.length = 0;
+      await expect(
+        makeDriver().open(host, {
+          name: "sess-bad",
+          cwd: "/work",
+          mode: "session",
+          parentSession: "existing-parent",
+          focus: false,
+          windows: [{ panes: [{ argv: ["node", "-v"], agent: true }] }],
+        }),
+      ).rejects.toThrow(LaneError);
+      expect(calls).toEqual([]);
+
+      for (const allowedParent of [undefined, null, ""]) {
+        const opts =
+          allowedParent === undefined
+            ? {
+                name: "sess-ok-undef",
+                cwd: "/work",
+                mode: /** @type {const} */ ("session"),
+                focus: false,
+                windows: [{ panes: [{ argv: ["node", "-v"], agent: true }] }],
+              }
+            : {
+                name: `sess-ok-${String(allowedParent)}`,
+                cwd: "/work",
+                mode: /** @type {const} */ ("session"),
+                parentSession: allowedParent,
+                focus: false,
+                windows: [{ panes: [{ argv: ["node", "-v"], agent: true }] }],
+              };
+        const sessRef = await makeDriver().open(host, opts);
+        expect(decodeRef(sessRef).kind).toBe("session");
+      }
+
+      for (const badParent of [42, {}, "bad\0parent"]) {
+        calls.length = 0;
+        await expect(
+          makeDriver().open(host, {
+            ...baseWinOpts,
+            name: "lane-invalid-parent",
+            parentSession: /** @type {any} */ (badParent),
+          }),
+        ).rejects.toThrow(LaneError);
+        expect(calls).toEqual([]);
+      }
+
+      calls.length = 0;
+      await makeDriver().open(host, {
+        ...baseWinOpts,
+        name: "lane-focus-existing",
+        parentSession: "existing-parent",
+        focus: true,
+      });
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          host,
+          verb: "switch-session",
+          params: { name: "existing-parent" },
+        }),
+      );
+
+      const r1Parent = "stateless-parent";
+      const r1Ref1 = await makeDriver().open(host, { ...baseWinOpts, name: "r1-w1", parentSession: r1Parent });
+      const r1Ref2 = await makeDriver().open(host, { ...baseWinOpts, name: "r1-w2", parentSession: r1Parent });
+      expect(decodeRef(r1Ref1).session).toBe(r1Parent);
+      expect(decodeRef(r1Ref2).session).toBe(r1Parent);
+      expect(await makeDriver().alive(r1Ref1)).toBe(true);
+      expect(await makeDriver().alive(r1Ref2)).toBe(true);
+      await makeDriver().close(r1Ref1);
+      expect(await makeDriver().alive(r1Ref1)).toBe(false);
+      expect(await makeDriver().alive(r1Ref2)).toBe(true);
+      await makeDriver().close(r1Ref2);
+      expect(await makeDriver().alive(r1Ref2)).toBe(false);
+    });
+  }
+
+  test("open rejects leading/trailing/whitespace-only and reserved __lane_* parentSession before any transport call", async () => {
+    const { transport, calls } = createFakeTransport({});
+    const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "macos" } });
+
+    for (const mode of /** @type {const} */ (["window", "session"])) {
+      for (const badParent of [
+        " foo",
+        "foo ",
+        "   ",
+        "\tfoo\n",
+        "\u0085foo",
+        "foo\u0085",
+        "\u0085",
+        "__lane_custom",
+        "__lane_window_host__",
+      ]) {
+        calls.length = 0;
+        await expect(
+          driver.open(null, {
+            name: "lane-bad-parent",
+            cwd: "/work",
+            mode,
+            parentSession: badParent,
+            focus: false,
+            windows: [{ panes: [{ argv: ["node", "-v"], agent: true }] }],
+          }),
+        ).rejects.toThrow(LaneError);
+        expect(calls).toEqual([]);
+      }
+    }
+  });
+
+  test("open window mode recovers from session_exists TOCTOU race and keeps createdNewSession=false", async () => {
+    {
+      let listCount = 0;
+      const { transport, calls } = createFakeTransport({
+        call(_h, verb, params) {
+          if (verb === "list-sessions") {
+            listCount += 1;
+            return { sessions: listCount === 1 ? [] : [{ name: "race-parent" }] };
+          }
+          if (verb === "new-session") {
+            throw rpcError("session_exists", `session "${params.name}" already exists`);
+          }
+          if (verb === "list-workspaces") {
+            return { current_workspace: 1, workspaces: [{ workspace: 1, window_count: 1, name: "other" }] };
+          }
+          if (verb === "new-window") {
+            return { window_id: "w-race-ok", workspace: params.workspace };
+          }
+          return {};
+        },
+      });
+      const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "macos" } });
+      const ref = await driver.open(null, {
+        name: "lane-race-ok",
+        cwd: "/work",
+        mode: "window",
+        parentSession: "race-parent",
+        focus: false,
+        windows: [{ panes: [{ argv: ["node", "-v"], agent: true }] }],
+      });
+      const decoded = decodeRef(ref);
+      expect(decoded.kind).toBe("window");
+      expect(decoded.session).toBe("race-parent");
+      expect(decoded.windowId).toBe("w-race-ok");
+      expect(listCount).toBe(2);
+      expect(calls.some((c) => c.verb === "kill-session")).toBe(false);
+    }
+
+    {
+      let listCount = 0;
+      const { transport, calls } = createFakeTransport({
+        call(_h, verb, params) {
+          if (verb === "list-sessions") {
+            listCount += 1;
+            return { sessions: listCount === 1 ? [] : [{ name: "race-shared" }] };
+          }
+          if (verb === "new-session") {
+            throw rpcError("session_exists", `session "${params.name}" already exists`);
+          }
+          if (verb === "list-workspaces") {
+            return { current_workspace: 1, workspaces: [{ workspace: 1, window_count: 0, name: "" }] };
+          }
+          if (verb === "new-window") {
+            return { window_id: "w-race-pane1", workspace: params.workspace };
+          }
+          if (verb === "split-window") {
+            throw rpcError("split_failed", "split boom");
+          }
+          return {};
+        },
+      });
+      const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "macos" } });
+      await expect(
+        driver.open(null, {
+          name: "lane-race-split-fail",
+          cwd: "/work",
+          mode: "window",
+          parentSession: "race-shared",
+          focus: false,
+          windows: [{ panes: [{ argv: ["node", "-v"], agent: true }, { argv: ["node", "-v"], split: "horizontal" }] }],
+        }),
+      ).rejects.toThrow(LaneError);
+      expect(calls.some((c) => c.verb === "kill-session")).toBe(false);
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          verb: "close-window",
+          params: { session: "race-shared", window: "w-race-pane1" },
+        }),
+      );
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          verb: "set-workspace-name",
+          params: { session: "race-shared", workspace: 1, name: "" },
+        }),
+      );
+    }
+  });
+
+  test("open window mode recovers from session_not_found reverse TOCTOU race on new-window", async () => {
+    let sessionAlive = true;
+    let newWindowAttempts = 0;
+    const { transport, calls } = createFakeTransport({
+      call(_h, verb, params) {
+        if (verb === "list-sessions") {
+          return { sessions: sessionAlive ? [{ name: "vanishing-parent" }] : [] };
+        }
+        if (verb === "new-session") {
+          sessionAlive = true;
+          return { session: params.name };
+        }
+        if (verb === "list-workspaces") {
+          return { current_workspace: 1, workspaces: [{ workspace: 1, window_count: 0, name: "" }] };
+        }
+        if (verb === "new-window") {
+          newWindowAttempts += 1;
+          if (newWindowAttempts === 1) {
+            sessionAlive = false;
+            throw rpcError("session_not_found", `session "${params.session}" not found`);
+          }
+          return { window_id: "w-revived", workspace: params.workspace };
+        }
+        return {};
+      },
+    });
+
+    const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "macos" } });
+    const ref = await driver.open(null, {
+      name: "lane-vanish-recover",
+      cwd: "/work",
+      mode: "window",
+      parentSession: "vanishing-parent",
+      focus: false,
+      windows: [{ panes: [{ argv: ["node", "-v"], agent: true }] }],
+    });
+    const decoded = decodeRef(ref);
+    expect(decoded.session).toBe("vanishing-parent");
+    expect(decoded.windowId).toBe("w-revived");
+    expect(newWindowAttempts).toBe(2);
+    expect(calls.filter((c) => c.verb === "new-session").length).toBe(1);
+    expect(calls.some((c) => c.verb === "kill-session")).toBe(false);
+    expect(calls.some((c) => c.verb === "close-window")).toBe(false);
+  });
+
+  test("open rolls back partial failures: window mode closes only its own panes without kill-session (preserving concurrent siblings), session mode kills its session", async () => {
+    const windowScenarios = [
+      { label: "window createdNewSession + split-window failure", existing: false, failVerb: "split-window", focus: false },
+      { label: "window createdNewSession + non-needs_client switch-session failure", existing: false, failVerb: "switch-session", focus: true },
+      { label: "window reused parentSession + split-window failure", existing: true, failVerb: "split-window", focus: false },
+      { label: "window reused parentSession + non-needs_client switch-session failure", existing: true, failVerb: "switch-session", focus: true },
+    ];
+
+    for (const sc of windowScenarios) {
+      let winSeq = 0;
+      const liveWindows = new Set(sc.existing ? ["w-sibling"] : []);
+      let parentExists = sc.existing;
+      const { transport, calls } = createFakeTransport({
+        call(_h, verb, params) {
+          if (verb === "list-sessions") {
+            return { sessions: parentExists ? [{ name: "rollback-parent" }] : [] };
+          }
+          if (verb === "new-session") {
+            parentExists = true;
+            liveWindows.add("w-concurrent-sibling");
+            return { session: params.name };
+          }
+          if (verb === "list-workspaces") {
+            const ownAlive = [...liveWindows].some((id) => id.startsWith("w-rb-"));
+            return {
+              current_workspace: 1,
+              workspaces: [{ workspace: 1, window_count: ownAlive ? 1 : 0, name: ownAlive ? "lane-rb" : "" }],
+            };
+          }
+          if (verb === "new-window") {
+            const wid = `w-rb-${++winSeq}`;
+            liveWindows.add(wid);
+            return { window_id: wid, workspace: params.workspace };
+          }
+          if (verb === "split-window") {
+            if (sc.failVerb === "split-window") throw rpcError("split_failed", "boom");
+            const wid = `w-rb-${++winSeq}`;
+            liveWindows.add(wid);
+            return { window_id: wid, workspace: 1 };
+          }
+          if (verb === "switch-session" && sc.failVerb === "switch-session") {
+            throw rpcError("internal_error", "switch boom");
+          }
+          if (verb === "close-window") {
+            liveWindows.delete(params.window);
+            return {};
+          }
+          if (verb === "kill-session") {
+            parentExists = false;
+            liveWindows.clear();
+            return {};
+          }
+          return {};
+        },
+      });
+
+      const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "macos" } });
+      await expect(
+        driver.open(null, {
+          name: "lane-rb",
+          cwd: "/work",
+          mode: "window",
+          parentSession: "rollback-parent",
+          focus: sc.focus,
+          windows: [
+            {
+              panes: [
+                { argv: ["node", "-v"], agent: true },
+                { argv: ["node", "-v"], split: "horizontal" },
+              ],
+            },
+          ],
+        }),
+        sc.label,
+      ).rejects.toThrow(LaneError);
+
+      expect(calls.some((c) => c.verb === "kill-session"), sc.label).toBe(false);
+      expect(parentExists, sc.label).toBe(true);
+      expect(liveWindows.has(sc.existing ? "w-sibling" : "w-concurrent-sibling"), sc.label).toBe(true);
+      expect(liveWindows.has("w-rb-1"), sc.label).toBe(false);
+      expect(calls, sc.label).toContainEqual(
+        expect.objectContaining({
+          verb: "close-window",
+          params: { session: "rollback-parent", window: "w-rb-1" },
+        }),
+      );
+      if (sc.failVerb === "switch-session") {
+        expect(liveWindows.has("w-rb-2"), sc.label).toBe(false);
+        expect(calls, sc.label).toContainEqual(
+          expect.objectContaining({
+            verb: "close-window",
+            params: { session: "rollback-parent", window: "w-rb-2" },
+          }),
+        );
+      }
+      expect(calls, sc.label).toContainEqual(
+        expect.objectContaining({
+          verb: "set-workspace-name",
+          params: { session: "rollback-parent", workspace: 1, name: "" },
+        }),
+      );
+    }
+
+    {
+      const { transport, calls } = createFakeTransport({
+        call(_h, verb, params) {
+          if (verb === "new-session") return { session: params.name };
+          if (verb === "new-window") return { window_id: "w-sess-1", workspace: params.workspace };
+          if (verb === "split-window") throw rpcError("split_failed", "boom");
+          return {};
+        },
+      });
+      const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "macos" } });
+      await expect(
+        driver.open(null, {
+          name: "lane-sess-rb",
+          cwd: "/work",
+          mode: "session",
+          focus: false,
+          windows: [
+            {
+              panes: [
+                { argv: ["node", "-v"], agent: true },
+                { argv: ["node", "-v"], split: "horizontal" },
+              ],
+            },
+          ],
+        }),
+      ).rejects.toThrow(LaneError);
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          verb: "kill-session",
+          params: { session: "lane-sess-rb" },
+        }),
+      );
+      expect(calls.some((c) => c.verb === "close-window")).toBe(false);
+    }
+  });
+
   test("split returns kind:'pane' ref with argv/run support and respects direction/ratio", async () => {
     const { transport, calls } = createFakeTransport({
       call(h, verb, params) {
@@ -2609,7 +3188,7 @@ describe("tuios driver real-tuios conformance on controller", () => {
     async () => {
       const sockPath = /** @type {string} */ (localTuios.socket);
       const runId = randomBytes(3).toString("hex");
-      const prefix = `probe-62-${runId}-`;
+      const prefix = `probe-247-${runId}-`;
       const mainSession = `${prefix}main`;
 
       const created = await rawTuiosCall(sockPath, "new-session", {
@@ -2642,7 +3221,7 @@ describe("tuios driver real-tuios conformance on controller", () => {
         const unreachableSession = encodeRef({
           v: 1,
           kind: "window",
-          host: "probe-62-unreachable.invalid",
+          host: "probe-247-unreachable.invalid",
           session: "unreachable-session",
           windowId: "00000000-0000-0000-0000-000000000000",
           workspace: 1,
@@ -2659,7 +3238,11 @@ describe("tuios driver real-tuios conformance on controller", () => {
           return {
             ...base,
             open(host, opts) {
-              return base.open(host, { ...opts, name: prefixName(opts.name) });
+              const nextOpts = { ...opts, name: prefixName(opts.name) };
+              if (typeof opts.parentSession === "string" && opts.parentSession.length > 0) {
+                nextOpts.parentSession = prefixName(opts.parentSession);
+              }
+              return base.open(host, nextOpts);
             },
             find(host, name) {
               return base.find(host, prefixName(name));
@@ -2718,6 +3301,25 @@ describe("tuios driver real-tuios conformance on controller", () => {
               ? listRes.focused_window_id
               : null;
           },
+          async readParentSession(_driver, _host, ref) {
+            const decoded = decodeRef(ref);
+            const [sessRes, winRes] = await Promise.all([
+              rawTuiosCall(sockPath, "list-sessions", {}),
+              rawTuiosCall(sockPath, "list-windows", { session: decoded.session }),
+            ]);
+            const sessions = Array.isArray(sessRes?.sessions) ? sessRes.sessions : [];
+            const matchedSession = sessions.find((s) => s?.name === decoded.session);
+            expect(matchedSession).toBeTruthy();
+            const windows = Array.isArray(winRes?.windows) ? winRes.windows : [];
+            expect(windows.some((w) => (w?.window_id ?? w?.id) === decoded.windowId)).toBe(true);
+            const strippedName = decoded.session.startsWith(prefix)
+              ? decoded.session.slice(prefix.length)
+              : decoded.session;
+            return {
+              name: strippedName,
+              id: matchedSession?.id ?? matchedSession?.session_id ?? null,
+            };
+          },
           async triggerState(_driver, ref, state) {
             const decoded = decodeRef(ref);
             await rawTuiosCall(sockPath, "set-agent-state", {
@@ -2730,9 +3332,9 @@ describe("tuios driver real-tuios conformance on controller", () => {
         });
 
         expect(summary.failed).toBe(0);
-        expect(summary.skipped.filter((s) => !s.includes("parentSession"))).toEqual([]);
-        expect(summary.skipped.some((s) => s.includes("parentSession"))).toBe(true);
-        expect(summary.passed).toBe(22);
+        expect(summary.skipped).toEqual([]);
+        expect(summary.passed).toBe(23);
+        expect(summary.results.some((r) => r.name.includes("parentSession") && r.passed)).toBe(true);
         expect(checkedObservations).toBeGreaterThan(0);
       } finally {
         await rawTuiosCall(sockPath, "kill-session", { session: mainSession }).catch(() => {});
@@ -3061,6 +3663,184 @@ describe("tuios driver real-tuios conformance on controller", () => {
       } finally {
         if (winRef) await freshDriver().close(winRef).catch(() => {});
         if (sessRef) await freshDriver().close(sessRef).catch(() => {});
+        const listed = await rawTuiosCall(sockPath, "list-sessions", {}).catch(() => ({ sessions: [] }));
+        for (const s of Array.isArray(listed?.sessions) ? listed.sessions : []) {
+          if (typeof s?.name === "string" && s.name.startsWith(prefix)) {
+            await rawTuiosCall(sockPath, "kill-session", { session: s.name }).catch(() => {});
+          }
+        }
+        const verify = await rawTuiosCall(sockPath, "list-sessions", {});
+        const remaining = (Array.isArray(verify?.sessions) ? verify.sessions : []).filter(
+          (s) => typeof s?.name === "string" && s.name.startsWith(prefix),
+        );
+        expect(remaining).toEqual([]);
+      }
+    },
+    30_000,
+  );
+
+  const liveParentTitle = localTuios.available
+    ? "live tuios (Rule 1): fresh driver per call creates/reuses parentSession and keeps sibling alive on close"
+    : `live tuios (Rule 1): parentSession stateless multi-call [skipped: ${localTuios.reason}]`;
+
+  test.skipIf(!localTuios.available)(
+    liveParentTitle,
+    async () => {
+      const sockPath = /** @type {string} */ (localTuios.socket);
+      const runId = randomBytes(3).toString("hex");
+      const prefix = `probe-247-parent-${runId}-`;
+      const parentName = `${prefix}shared`;
+
+      const isolatedEnv = { ...process.env };
+      delete isolatedEnv.TUIOS_PANE_ID;
+      delete isolatedEnv.TUIOS_SESSION;
+      delete isolatedEnv.TUIOS_ENV;
+      isolatedEnv.TUIOS_SOCKET = sockPath;
+
+      const freshDriver = () => createDriver({ env: isolatedEnv });
+      const stayArgv = [process.execPath, "-e", "setTimeout(()=>process.exit(0),30000)"];
+
+      /** @type {string | null} */
+      let ref1 = null;
+      /** @type {string | null} */
+      let ref2 = null;
+      try {
+        ref1 = await freshDriver().open(null, {
+          name: `${prefix}win-1`,
+          cwd: tmpdir(),
+          mode: "window",
+          parentSession: parentName,
+          focus: false,
+          windows: [{ panes: [{ argv: stayArgv, agent: true }] }],
+        });
+        const d1 = decodeRef(ref1);
+        expect(d1.kind).toBe("window");
+        expect(d1.session).toBe(parentName);
+
+        const sessAfter1 = await rawTuiosCall(sockPath, "list-sessions", {});
+        const matched1 = (Array.isArray(sessAfter1?.sessions) ? sessAfter1.sessions : []).find(
+          (s) => s?.name === parentName,
+        );
+        expect(matched1).toBeTruthy();
+
+        ref2 = await freshDriver().open(null, {
+          name: `${prefix}win-2`,
+          cwd: tmpdir(),
+          mode: "window",
+          parentSession: parentName,
+          focus: false,
+          windows: [{ panes: [{ argv: stayArgv, agent: true }] }],
+        });
+        const d2 = decodeRef(ref2);
+        expect(d2.kind).toBe("window");
+        expect(d2.session).toBe(parentName);
+        expect(d2.windowId).not.toBe(d1.windowId);
+
+        const sessAfter2 = await rawTuiosCall(sockPath, "list-sessions", {});
+        const matchedAll = (Array.isArray(sessAfter2?.sessions) ? sessAfter2.sessions : []).filter(
+          (s) => s?.name === parentName,
+        );
+        expect(matchedAll.length).toBe(1);
+        if (matched1?.id ?? matched1?.session_id) {
+          expect(matchedAll[0]?.id ?? matchedAll[0]?.session_id).toBe(matched1?.id ?? matched1?.session_id);
+        }
+
+        expect(await freshDriver().alive(ref1)).toBe(true);
+        expect(await freshDriver().alive(ref2)).toBe(true);
+
+        await freshDriver().close(ref1);
+        expect(await freshDriver().alive(ref1)).toBe(false);
+        expect(await freshDriver().alive(ref2)).toBe(true);
+
+        await freshDriver().close(ref2);
+        expect(await freshDriver().alive(ref2)).toBe(false);
+      } finally {
+        if (ref1) await freshDriver().close(ref1).catch(() => {});
+        if (ref2) await freshDriver().close(ref2).catch(() => {});
+        const listed = await rawTuiosCall(sockPath, "list-sessions", {}).catch(() => ({ sessions: [] }));
+        for (const s of Array.isArray(listed?.sessions) ? listed.sessions : []) {
+          if (typeof s?.name === "string" && s.name.startsWith(prefix)) {
+            await rawTuiosCall(sockPath, "kill-session", { session: s.name }).catch(() => {});
+          }
+        }
+        const verify = await rawTuiosCall(sockPath, "list-sessions", {});
+        const remaining = (Array.isArray(verify?.sessions) ? verify.sessions : []).filter(
+          (s) => typeof s?.name === "string" && s.name.startsWith(prefix),
+        );
+        expect(remaining).toEqual([]);
+      }
+    },
+    30_000,
+  );
+
+  const liveRaceTitle = localTuios.available
+    ? "live tuios (Act-on 1): concurrent open into same absent parentSession succeeds with zero leftovers"
+    : `live tuios (Act-on 1): concurrent parentSession open [skipped: ${localTuios.reason}]`;
+
+  test.skipIf(!localTuios.available)(
+    liveRaceTitle,
+    async () => {
+      const sockPath = /** @type {string} */ (localTuios.socket);
+      const runId = randomBytes(3).toString("hex");
+      const prefix = `probe-247-race-${runId}-`;
+      const parentName = `${prefix}parent`;
+
+      const isolatedEnv = { ...process.env };
+      delete isolatedEnv.TUIOS_PANE_ID;
+      delete isolatedEnv.TUIOS_SESSION;
+      delete isolatedEnv.TUIOS_ENV;
+      isolatedEnv.TUIOS_SOCKET = sockPath;
+
+      const freshDriver = () => createDriver({ env: isolatedEnv });
+      const stayArgv = [process.execPath, "-e", "setTimeout(()=>process.exit(0),30000)"];
+
+      /** @type {string | null} */
+      let ref1 = null;
+      /** @type {string | null} */
+      let ref2 = null;
+      try {
+        [ref1, ref2] = await Promise.all([
+          freshDriver().open(null, {
+            name: `${prefix}win-1`,
+            cwd: tmpdir(),
+            mode: "window",
+            parentSession: parentName,
+            focus: false,
+            windows: [{ panes: [{ argv: stayArgv, agent: true }] }],
+          }),
+          freshDriver().open(null, {
+            name: `${prefix}win-2`,
+            cwd: tmpdir(),
+            mode: "window",
+            parentSession: parentName,
+            focus: false,
+            windows: [{ panes: [{ argv: stayArgv, agent: true }] }],
+          }),
+        ]);
+
+        const d1 = decodeRef(ref1);
+        const d2 = decodeRef(ref2);
+        expect(d1.kind).toBe("window");
+        expect(d2.kind).toBe("window");
+        expect(d1.session).toBe(parentName);
+        expect(d2.session).toBe(parentName);
+        expect(d1.session).toBe(d2.session);
+        expect(d1.windowId).toBeTruthy();
+        expect(d2.windowId).toBeTruthy();
+        expect(d1.windowId).not.toBe(d2.windowId);
+
+        expect(await freshDriver().alive(ref1)).toBe(true);
+        expect(await freshDriver().alive(ref2)).toBe(true);
+
+        await freshDriver().close(ref1);
+        expect(await freshDriver().alive(ref1)).toBe(false);
+        expect(await freshDriver().alive(ref2)).toBe(true);
+
+        await freshDriver().close(ref2);
+        expect(await freshDriver().alive(ref2)).toBe(false);
+      } finally {
+        if (ref1) await freshDriver().close(ref1).catch(() => {});
+        if (ref2) await freshDriver().close(ref2).catch(() => {});
         const listed = await rawTuiosCall(sockPath, "list-sessions", {}).catch(() => ({ sessions: [] }));
         for (const s of Array.isArray(listed?.sessions) ? listed.sessions : []) {
           if (typeof s?.name === "string" && s.name.startsWith(prefix)) {

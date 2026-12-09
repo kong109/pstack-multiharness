@@ -55,6 +55,7 @@ import { LaneError } from "../errors.mjs";
 const REF_PREFIX = "tuios:1:";
 const RESERVED_NAME_PREFIX = "__lane_";
 const FALLBACK_WINDOW_SESSION = "__lane_window_host__";
+const MAX_WINDOW_SESSION_ATTEMPTS = 3;
 const VALID_REF_KINDS = new Set(["session", "window", "pane"]);
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const POSIX_EXEC_SH_SCRIPT = 'if (PATH=/dev/null exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
@@ -855,6 +856,34 @@ function isNotFoundRpcError(err) {
   if (/** @type {any} */ (err).isConnectionError) return false;
   const msg = String(/** @type {any} */ (err).rpcMessage ?? /** @type {any} */ (err).message ?? "");
   return /window_not_found|session_not_found|no window found|session .* not found/i.test(msg);
+}
+
+/**
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isSessionExistsRpcError(err) {
+  if (!err || typeof err !== "object") return false;
+  const anyErr = /** @type {any} */ (err);
+  const code = anyErr.rpcCode ?? anyErr.code;
+  if (code === "session_exists") return true;
+  if (anyErr.isConnectionError) return false;
+  const msg = `${anyErr.rpcMessage ?? ""}\n${anyErr.message ?? ""}`;
+  return /already exists/i.test(msg);
+}
+
+/**
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isSessionNotFoundRpcError(err) {
+  if (!err || typeof err !== "object") return false;
+  const anyErr = /** @type {any} */ (err);
+  const code = anyErr.rpcCode ?? anyErr.code;
+  if (code === "session_not_found") return true;
+  if (anyErr.isConnectionError) return false;
+  const msg = `${anyErr.rpcMessage ?? ""}\n${anyErr.message ?? ""}`;
+  return /session.*not found/i.test(msg);
 }
 
 /**
@@ -2119,6 +2148,105 @@ export function createDriver(deps = {}) {
     return [...front, ...rest];
   }
 
+  /**
+   * @param {string | null} host
+   * @param {Array<Record<string, any>>} sessions
+   * @param {OpenOpts} opts
+   * @param {string | null} requestedParent
+   * @returns {Promise<{ kind: "existing", sessionName: string } | { kind: "create", sessionName: string, errorLabel: string }>}
+   */
+  async function resolveWindowSessionTarget(host, sessions, opts, requestedParent) {
+    if (requestedParent !== null) {
+      const existing = sessions.find((s) => s.name === requestedParent);
+      if (existing?.name) {
+        return { kind: "existing", sessionName: existing.name };
+      }
+      return {
+        kind: "create",
+        sessionName: requestedParent,
+        errorLabel: "tuios new-session (parentSession) failed",
+      };
+    }
+
+    if (opts.group) {
+      /** @type {string | null} */
+      let callerTabLabel = null;
+      /** @type {string | null} */
+      let callerSessionLabel = null;
+      if (host === null && typeof env.TUIOS_SESSION === "string" && env.TUIOS_SESSION.trim().length > 0) {
+        callerSessionLabel = env.TUIOS_SESSION.trim();
+        const callerPaneId = typeof env.TUIOS_PANE_ID === "string" ? env.TUIOS_PANE_ID.trim() : "";
+        try {
+          const [callerWins, callerWs] = await Promise.all([
+            transport.call(null, "list-windows", { session: callerSessionLabel }),
+            transport.call(null, "list-workspaces", { session: callerSessionLabel }),
+          ]);
+          const matchedWin = callerPaneId
+            ? extractWindows(callerWins).find((w) => extractWindowId(w) === callerPaneId)
+            : null;
+          if (matchedWin) {
+            const wsEntry = extractWorkspaces(callerWs).find((ws) => ws?.workspace === matchedWin.workspace);
+            callerTabLabel =
+              (typeof wsEntry?.name === "string" && wsEntry.name.length > 0 ? wsEntry.name : null) ??
+              (typeof matchedWin.custom_name === "string" && matchedWin.custom_name.length > 0
+                ? matchedWin.custom_name
+                : null);
+          }
+        } catch {}
+      }
+      const groupLabel = groupedSessionLabel({
+        callerTabLabel,
+        callerSessionLabel,
+        project: opts.group.project,
+        isLocal: host === null,
+      });
+      const existing = sessions.find((s) => s.name === groupLabel);
+      if (existing?.name) {
+        return { kind: "existing", sessionName: existing.name };
+      }
+      return {
+        kind: "create",
+        sessionName: groupLabel,
+        errorLabel: "tuios new-session (grouped) failed",
+      };
+    }
+
+    const envSess = host === null && typeof env.TUIOS_SESSION === "string" ? env.TUIOS_SESSION.trim() : "";
+    if (envSess && sessions.some((s) => s.name === envSess)) {
+      return { kind: "existing", sessionName: envSess };
+    }
+
+    if (defaultSession) {
+      const matchedDef = sessions.find(
+        (s) => s.name === defaultSession || s.id === defaultSession || s.session_id === defaultSession,
+      );
+      if (matchedDef?.name) {
+        return { kind: "existing", sessionName: matchedDef.name };
+      }
+      const containerName = defaultSession === opts.name ? FALLBACK_WINDOW_SESSION : defaultSession;
+      const existingContainer = sessions.find((s) => s.name === containerName);
+      if (existingContainer?.name) {
+        return { kind: "existing", sessionName: existingContainer.name };
+      }
+      return {
+        kind: "create",
+        sessionName: containerName,
+        errorLabel: "tuios new-session failed",
+      };
+    }
+
+    const containerName = FALLBACK_WINDOW_SESSION;
+    const existingContainer = sessions.find((s) => s.name === containerName);
+    if (existingContainer?.name) {
+      return { kind: "existing", sessionName: existingContainer.name };
+    }
+    return {
+      kind: "create",
+      sessionName: containerName,
+      errorLabel: "tuios new-session failed",
+    };
+  }
+
   /** @type {LaneDriver} */
   const driver = {
     id: "tuios",
@@ -2346,6 +2474,26 @@ export function createDriver(deps = {}) {
           throw new LaneError("error", "each window requires at least one pane");
         }
       }
+      if (opts.parentSession !== undefined && opts.parentSession !== null && typeof opts.parentSession !== "string") {
+        throw new LaneError("error", "open parentSession must be a string or null");
+      }
+      if (typeof opts.parentSession === "string" && opts.parentSession.includes("\0")) {
+        throw new LaneError("error", "open parentSession must not contain NUL bytes");
+      }
+      if (typeof opts.parentSession === "string" && /^[\s\u0085]|[\s\u0085]$/.test(opts.parentSession)) {
+        throw new LaneError("error", "open parentSession must not have leading or trailing whitespace");
+      }
+      const requestedParent =
+        typeof opts.parentSession === "string" && opts.parentSession.length > 0 ? opts.parentSession : null;
+      if (requestedParent !== null && isReservedContainerName(requestedParent)) {
+        throw new LaneError(
+          "error",
+          `open parentSession "${requestedParent}" uses reserved prefix "${RESERVED_NAME_PREFIX}"`,
+        );
+      }
+      if (opts.mode === "session" && requestedParent !== null) {
+        throw new LaneError("error", "open cannot set parentSession in session mode");
+      }
 
       const hostOs = await resolveHostOs(host);
 
@@ -2367,8 +2515,94 @@ export function createDriver(deps = {}) {
       }
 
       /** @type {string} */
-      let sessionName;
+      let sessionName = "";
       let createdNewSession = false;
+      /** @type {Record<string, any> | null} */
+      let wsListRes = null;
+      /** @type {Set<number>} */
+      const reservedWorkspaces = new Set();
+      /** @type {Set<number>} */
+      const namedDedicatedWorkspaces = new Set();
+      /** @type {Array<{ wIdx: number, workspace: number, dedicated: boolean, paneToWindowId: Map<number, string> }>} */
+      const createdWindows = [];
+      /** @type {string[]} */
+      const allPaneIds = [];
+      /** @type {Array<{ windowId: string, run: string | null, filteredEnv: Record<string, string> }>} */
+      const startupTasks = [];
+
+      /**
+       * @param {number} wIdx
+       * @param {number} workspace
+       * @returns {Promise<{ createdId: string, startupTask: { windowId: string, run: string | null, filteredEnv: Record<string, string> } | null }>}
+       */
+      const createFirstPaneOfWindow = async (wIdx, workspace) => {
+        const pane = opts.windows[wIdx].panes[0];
+        const isPrimary = wIdx === primaryPos.wIdx && primaryPos.pIdx === 0;
+        const paneName =
+          typeof pane.name === "string" && pane.name.length > 0
+            ? pane.name
+            : opts.mode === "window" && isPrimary
+              ? opts.name
+              : undefined;
+        const { verbFields, filteredEnv } = buildPaneVerbFields(host, pane, {
+          cwd: opts.cwd,
+          env: opts.env,
+          hostOs,
+        });
+        /** @type {Record<string, unknown>} */
+        const newWinParams = {
+          session: sessionName,
+          workspace,
+          focus: false,
+          ...verbFields,
+        };
+        if (paneName) newWinParams.name = paneName;
+
+        const nwRes = await transport.call(host, "new-window", newWinParams);
+        const createdId = extractWindowId(nwRes);
+        if (!createdId) {
+          throw new LaneError("error", "tuios new-window returned no window_id");
+        }
+        /** @type {{ windowId: string, run: string | null, filteredEnv: Record<string, string> } | null} */
+        let startupTask = null;
+        if (!Array.isArray(pane.argv) || pane.argv.length === 0) {
+          const runCmd = typeof pane.run === "string" && pane.run.length > 0 ? pane.run : null;
+          if (runCmd !== null || (host !== null && Object.keys(filteredEnv).length > 0)) {
+            startupTask = { windowId: createdId, run: runCmd, filteredEnv };
+          }
+        }
+        return { createdId, startupTask };
+      };
+
+      const rollbackOpen = async () => {
+        if (!sessionName) return;
+        if (opts.mode === "session" && createdNewSession) {
+          await transport.call(host, "kill-session", { session: sessionName }).catch(() => {});
+          return;
+        }
+        if (allPaneIds.length > 0) {
+          for (const wid of allPaneIds) {
+            await transport.call(host, "close-window", { session: sessionName, window: wid }).catch(() => {});
+          }
+        }
+        if (namedDedicatedWorkspaces.size > 0) {
+          try {
+            const latestWsRes = await transport.call(host, "list-workspaces", { session: sessionName });
+            const wsEntries = extractWorkspaces(latestWsRes);
+            for (const wsNum of namedDedicatedWorkspaces) {
+              const wsEntry = wsEntries.find((w) => w?.workspace === wsNum);
+              if (!wsEntry || (wsEntry.window_count ?? 0) === 0) {
+                await transport
+                  .call(host, "set-workspace-name", { session: sessionName, workspace: wsNum, name: "" })
+                  .catch(() => {});
+              }
+            }
+          } catch {}
+        }
+      };
+
+      /** @type {{ workspace: number, dedicated: boolean, createdId: string } | null} */
+      let initialWindowFirstPane = null;
 
       if (opts.mode === "session") {
         const created = await transport
@@ -2385,213 +2619,171 @@ export function createDriver(deps = {}) {
         sessionName = typeof created?.session === "string" && created.session.length > 0 ? created.session : opts.name;
         createdNewSession = true;
       } else {
-        const sessions = extractSessions(
-          await transport.call(host, "list-sessions", {}).catch((err) => {
-            throw wrapTransportError(err, "tuios list-sessions failed");
-          }),
-        );
+        for (let attempt = 0; attempt < MAX_WINDOW_SESSION_ATTEMPTS; attempt += 1) {
+          sessionName = "";
+          createdNewSession = false;
+          wsListRes = null;
+          reservedWorkspaces.clear();
+          namedDedicatedWorkspaces.clear();
 
-        /** @type {string | null} */
-        let targetSession = null;
-
-        if (opts.group) {
-          /** @type {string | null} */
-          let callerTabLabel = null;
-          /** @type {string | null} */
-          let callerSessionLabel = null;
-          if (host === null && typeof env.TUIOS_SESSION === "string" && env.TUIOS_SESSION.trim().length > 0) {
-            callerSessionLabel = env.TUIOS_SESSION.trim();
-            const callerPaneId = typeof env.TUIOS_PANE_ID === "string" ? env.TUIOS_PANE_ID.trim() : "";
-            try {
-              const [callerWins, callerWs] = await Promise.all([
-                transport.call(null, "list-windows", { session: callerSessionLabel }),
-                transport.call(null, "list-workspaces", { session: callerSessionLabel }),
-              ]);
-              const matchedWin = callerPaneId
-                ? extractWindows(callerWins).find((w) => extractWindowId(w) === callerPaneId)
-                : null;
-              if (matchedWin) {
-                const wsEntry = extractWorkspaces(callerWs).find((ws) => ws?.workspace === matchedWin.workspace);
-                callerTabLabel =
-                  (typeof wsEntry?.name === "string" && wsEntry.name.length > 0 ? wsEntry.name : null) ??
-                  (typeof matchedWin.custom_name === "string" && matchedWin.custom_name.length > 0
-                    ? matchedWin.custom_name
-                    : null);
-              }
-            } catch {}
-          }
-          const groupLabel = groupedSessionLabel({
-            callerTabLabel,
-            callerSessionLabel,
-            project: opts.group.project,
-            isLocal: host === null,
-          });
-          const existing = sessions.find((s) => s.name === groupLabel);
-          if (existing?.name) {
-            targetSession = existing.name;
+          const sessions = extractSessions(
+            await transport.call(host, "list-sessions", {}).catch((err) => {
+              throw wrapTransportError(err, "tuios list-sessions failed");
+            }),
+          );
+          const target = await resolveWindowSessionTarget(host, sessions, opts, requestedParent);
+          if (target.kind === "existing") {
+            sessionName = target.sessionName;
+            createdNewSession = false;
           } else {
-            const created = await transport
-              .call(host, "new-session", {
-                name: groupLabel,
+            try {
+              const created = await transport.call(host, "new-session", {
+                name: target.sessionName,
                 window: false,
                 cwd: opts.cwd,
                 width: 120,
                 height: 40,
-              })
-              .catch((err) => {
-                throw wrapTransportError(err, "tuios new-session (grouped) failed");
               });
-            targetSession =
-              typeof created?.session === "string" && created.session.length > 0 ? created.session : groupLabel;
-            createdNewSession = true;
-          }
-        } else {
-          const envSess = host === null && typeof env.TUIOS_SESSION === "string" ? env.TUIOS_SESSION.trim() : "";
-          if (envSess && sessions.some((s) => s.name === envSess)) {
-            targetSession = envSess;
-          } else if (defaultSession) {
-            const matchedDef = sessions.find(
-              (s) => s.name === defaultSession || s.id === defaultSession || s.session_id === defaultSession,
-            );
-            if (matchedDef?.name) {
-              targetSession = matchedDef.name;
-            } else {
-              const containerName = defaultSession === opts.name ? FALLBACK_WINDOW_SESSION : defaultSession;
-              const existingContainer = sessions.find((s) => s.name === containerName);
-              if (existingContainer?.name) {
-                targetSession = existingContainer.name;
+              sessionName =
+                typeof created?.session === "string" && created.session.length > 0
+                  ? created.session
+                  : target.sessionName;
+              createdNewSession = true;
+            } catch (err) {
+              if (!isSessionExistsRpcError(err)) {
+                throw wrapTransportError(err, target.errorLabel);
+              }
+              const refreshed = extractSessions(
+                await transport.call(host, "list-sessions", {}).catch((listErr) => {
+                  throw wrapTransportError(listErr, "tuios list-sessions failed");
+                }),
+              );
+              const existing = refreshed.find((s) => s.name === target.sessionName);
+              if (existing?.name) {
+                sessionName = existing.name;
+                createdNewSession = false;
+              } else if (attempt + 1 < MAX_WINDOW_SESSION_ATTEMPTS) {
+                continue;
               } else {
-                const created = await transport
-                  .call(host, "new-session", {
-                    name: containerName,
-                    window: false,
-                    cwd: opts.cwd,
-                    width: 120,
-                    height: 40,
-                  })
-                  .catch((err) => {
-                    throw wrapTransportError(err, "tuios new-session failed");
-                  });
-                targetSession =
-                  typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
-                createdNewSession = true;
+                throw wrapTransportError(err, target.errorLabel);
               }
             }
-          } else {
-            const containerName = FALLBACK_WINDOW_SESSION;
-            const existingContainer = sessions.find((s) => s.name === containerName);
-            if (existingContainer?.name) {
-              targetSession = existingContainer.name;
-            } else {
-              const created = await transport
-                .call(host, "new-session", {
-                  name: containerName,
-                  window: false,
-                  cwd: opts.cwd,
-                  width: 120,
-                  height: 40,
-                })
-                .catch((err) => {
-                  throw wrapTransportError(err, "tuios new-session failed");
-                });
-              targetSession =
-                typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
-              createdNewSession = true;
+          }
+
+          let stepLabel = "tuios list-workspaces failed";
+          try {
+            try {
+              wsListRes = await transport.call(host, "list-workspaces", { session: sessionName });
+            } catch (err) {
+              if (isSessionNotFoundRpcError(err)) throw err;
+              wsListRes = null;
             }
-          }
-        }
 
-        sessionName = targetSession;
-      }
-
-      /** @type {Record<string, any> | null} */
-      let wsListRes = null;
-      if (opts.mode === "window") {
-        wsListRes = await transport.call(host, "list-workspaces", { session: sessionName }).catch(() => null);
-      }
-      /** @type {Set<number>} */
-      const reservedWorkspaces = new Set();
-
-      /** @type {Array<{ wIdx: number, workspace: number, dedicated: boolean, paneToWindowId: Map<number, string> }>} */
-      const createdWindows = [];
-      /** @type {string[]} */
-      const allPaneIds = [];
-      /** @type {Array<{ windowId: string, run: string | null, filteredEnv: Record<string, string> }>} */
-      const startupTasks = [];
-
-      for (let wIdx = 0; wIdx < opts.windows.length; wIdx += 1) {
-        const win = opts.windows[wIdx];
-        let workspace;
-        let dedicated = true;
-
-        if (opts.mode === "session") {
-          workspace = Math.min(wIdx + 1, 9);
-          if (typeof win.name === "string" && win.name.length > 0) {
-            await transport
-              .call(host, "set-workspace-name", { session: sessionName, workspace, name: win.name })
-              .catch((err) => {
-                throw wrapTransportError(err, "tuios set-workspace-name failed");
+            const picked = wsListRes
+              ? pickWorkspace(wsListRes, opts.after, reservedWorkspaces)
+              : { workspace: 1, dedicated: true };
+            if (picked.dedicated && typeof opts.name === "string" && opts.name.length > 0) {
+              stepLabel = "tuios set-workspace-name failed";
+              await transport.call(host, "set-workspace-name", {
+                session: sessionName,
+                workspace: picked.workspace,
+                name: opts.name,
               });
-          }
-        } else {
-          const picked = wsListRes
-            ? pickWorkspace(wsListRes, opts.after, reservedWorkspaces)
-            : { workspace: Math.min(wIdx + 1, 9), dedicated: true };
-          workspace = picked.workspace;
-          dedicated = picked.dedicated;
-          const wsLabel = wIdx === 0 ? opts.name : win.name;
-          if (dedicated && typeof wsLabel === "string" && wsLabel.length > 0) {
-            await transport
-              .call(host, "set-workspace-name", { session: sessionName, workspace, name: wsLabel })
-              .catch((err) => {
-                throw wrapTransportError(err, "tuios set-workspace-name failed");
-              });
-          }
-        }
+              namedDedicatedWorkspaces.add(picked.workspace);
+            }
 
-        /** @type {Map<number, string>} */
-        const paneToWindowId = new Map();
-        let lastCreatedPaneIndex = 0;
-
-        for (let pIdx = 0; pIdx < win.panes.length; pIdx += 1) {
-          const pane = win.panes[pIdx];
-          if (pIdx > 0 && pane.split !== "horizontal" && pane.split !== "vertical") {
-            continue;
-          }
-
-          const isPrimary = wIdx === primaryPos.wIdx && pIdx === primaryPos.pIdx;
-          const paneName =
-            typeof pane.name === "string" && pane.name.length > 0
-              ? pane.name
-              : opts.mode === "window" && isPrimary
-                ? opts.name
-                : undefined;
-
-          const { verbFields, filteredEnv } = buildPaneVerbFields(host, pane, {
-            cwd: opts.cwd,
-            env: opts.env,
-            hostOs,
-          });
-
-          let createdId;
-          if (pIdx === 0) {
-            /** @type {Record<string, unknown>} */
-            const newWinParams = {
-              session: sessionName,
-              workspace,
-              focus: false,
-              ...verbFields,
+            stepLabel = "tuios new-window failed";
+            const { createdId, startupTask } = await createFirstPaneOfWindow(0, picked.workspace);
+            allPaneIds.push(createdId);
+            if (startupTask) startupTasks.push(startupTask);
+            initialWindowFirstPane = {
+              workspace: picked.workspace,
+              dedicated: picked.dedicated,
+              createdId,
             };
-            if (paneName) newWinParams.name = paneName;
+            break;
+          } catch (err) {
+            if (isSessionNotFoundRpcError(err) && attempt + 1 < MAX_WINDOW_SESSION_ATTEMPTS) {
+              continue;
+            }
+            await rollbackOpen();
+            throw wrapTransportError(err, stepLabel);
+          }
+        }
+      }
 
-            const nwRes = await transport.call(host, "new-window", newWinParams).catch((err) => {
-              throw wrapTransportError(err, "tuios new-window failed");
-            });
-            createdId = extractWindowId(nwRes);
-            if (!createdId) {
-              throw new LaneError("error", "tuios new-window returned no window_id");
+      try {
+        for (let wIdx = 0; wIdx < opts.windows.length; wIdx += 1) {
+          const win = opts.windows[wIdx];
+          let workspace;
+          let dedicated = true;
+          /** @type {Map<number, string>} */
+          const paneToWindowId = new Map();
+          let lastCreatedPaneIndex = 0;
+          let startPaneIdx = 0;
+
+          if (opts.mode === "window" && wIdx === 0 && initialWindowFirstPane) {
+            workspace = initialWindowFirstPane.workspace;
+            dedicated = initialWindowFirstPane.dedicated;
+            paneToWindowId.set(0, initialWindowFirstPane.createdId);
+            startPaneIdx = 1;
+          } else if (opts.mode === "session") {
+            workspace = Math.min(wIdx + 1, 9);
+            if (typeof win.name === "string" && win.name.length > 0) {
+              await transport
+                .call(host, "set-workspace-name", { session: sessionName, workspace, name: win.name })
+                .catch((err) => {
+                  throw wrapTransportError(err, "tuios set-workspace-name failed");
+                });
             }
           } else {
+            const picked = wsListRes
+              ? pickWorkspace(wsListRes, opts.after, reservedWorkspaces)
+              : { workspace: Math.min(wIdx + 1, 9), dedicated: true };
+            workspace = picked.workspace;
+            dedicated = picked.dedicated;
+            const wsLabel = wIdx === 0 ? opts.name : win.name;
+            if (dedicated && typeof wsLabel === "string" && wsLabel.length > 0) {
+              await transport
+                .call(host, "set-workspace-name", { session: sessionName, workspace, name: wsLabel })
+                .catch((err) => {
+                  throw wrapTransportError(err, "tuios set-workspace-name failed");
+                });
+              namedDedicatedWorkspaces.add(workspace);
+            }
+          }
+
+          for (let pIdx = startPaneIdx; pIdx < win.panes.length; pIdx += 1) {
+            const pane = win.panes[pIdx];
+            if (pIdx > 0 && pane.split !== "horizontal" && pane.split !== "vertical") {
+              continue;
+            }
+
+            if (pIdx === 0) {
+              const { createdId, startupTask } = await createFirstPaneOfWindow(wIdx, workspace).catch((err) => {
+                throw wrapTransportError(err, "tuios new-window failed");
+              });
+              paneToWindowId.set(0, createdId);
+              allPaneIds.push(createdId);
+              lastCreatedPaneIndex = 0;
+              if (startupTask) startupTasks.push(startupTask);
+              continue;
+            }
+
+            const isPrimary = wIdx === primaryPos.wIdx && pIdx === primaryPos.pIdx;
+            const paneName =
+              typeof pane.name === "string" && pane.name.length > 0
+                ? pane.name
+                : opts.mode === "window" && isPrimary
+                  ? opts.name
+                  : undefined;
+
+            const { verbFields, filteredEnv } = buildPaneVerbFields(host, pane, {
+              cwd: opts.cwd,
+              env: opts.env,
+              hostOs,
+            });
+
             const targetIdx =
               typeof pane.target === "number" && Number.isInteger(pane.target) && paneToWindowId.has(pane.target)
                 ? pane.target
@@ -2615,99 +2807,108 @@ export function createDriver(deps = {}) {
             const swRes = await transport.call(host, "split-window", splitParams).catch((err) => {
               throw wrapTransportError(err, "tuios split-window failed");
             });
-            createdId = extractWindowId(swRes);
+            const createdId = extractWindowId(swRes);
             if (!createdId) {
               throw new LaneError("error", "tuios split-window returned no window_id");
             }
-          }
 
-          paneToWindowId.set(pIdx, createdId);
-          allPaneIds.push(createdId);
-          lastCreatedPaneIndex = pIdx;
+            paneToWindowId.set(pIdx, createdId);
+            allPaneIds.push(createdId);
+            lastCreatedPaneIndex = pIdx;
 
-          if (!Array.isArray(pane.argv) || pane.argv.length === 0) {
-            const runCmd = typeof pane.run === "string" && pane.run.length > 0 ? pane.run : null;
-            if (runCmd !== null || (host !== null && Object.keys(filteredEnv).length > 0)) {
-              startupTasks.push({ windowId: createdId, run: runCmd, filteredEnv });
+            if (!Array.isArray(pane.argv) || pane.argv.length === 0) {
+              const runCmd = typeof pane.run === "string" && pane.run.length > 0 ? pane.run : null;
+              if (runCmd !== null || (host !== null && Object.keys(filteredEnv).length > 0)) {
+                startupTasks.push({ windowId: createdId, run: runCmd, filteredEnv });
+              }
             }
           }
+
+          createdWindows.push({ wIdx, workspace, dedicated, paneToWindowId });
         }
 
-        createdWindows.push({ wIdx, workspace, dedicated, paneToWindowId });
-      }
-
-      if (startupTasks.length > 0) {
-        let shellName = null;
-        try {
-          const listRes = await transport.call(host, "list-windows", { session: sessionName });
-          shellName = typeof listRes?.shell === "string" ? listRes.shell : null;
-        } catch {}
-
-        await Promise.all(
-          startupTasks.map((task) =>
-            typePaneStartup(host, sessionName, task.windowId, task.run, task.filteredEnv, shellName, hostOs).catch(
-              (err) => {
-                throw wrapTransportError(err, "tuios pane startup failed");
-              },
-            ),
-          ),
-        );
-      }
-
-      /** @type {string | null} */
-      let focusWindowId = createdWindows[0]?.paneToWindowId.get(0) ?? allPaneIds[0] ?? null;
-      let hasExplicitFocus = false;
-      /** @type {string | null} */
-      let zoomWindowId = null;
-
-      for (const cw of createdWindows) {
-        const panes = opts.windows[cw.wIdx].panes;
-        for (let pIdx = 0; pIdx < panes.length; pIdx += 1) {
-          const wid = cw.paneToWindowId.get(pIdx);
-          if (!wid) continue;
-          const pane = panes[pIdx];
-          if (pane.focus || pane.zoom) {
-            focusWindowId = wid;
-            hasExplicitFocus = true;
-          }
-          if (pane.zoom) {
-            zoomWindowId = wid;
-          }
-        }
-      }
-
-      if (opts.focus === true) {
-        if (focusWindowId) {
-          await transport.call(host, "focus-window", { session: sessionName, window: focusWindowId }).catch((err) => {
-            throw wrapTransportError(err, "tuios focus-window failed");
-          });
-        }
-        if (zoomWindowId) {
-          await transport
-            .call(host, "zoom-window", { session: sessionName, window: zoomWindowId, zoom: true })
-            .catch(() => {});
-        }
-        if (opts.mode === "session" || createdNewSession || opts.group || isReservedContainerName(sessionName)) {
+        if (startupTasks.length > 0) {
+          let shellName = null;
           try {
-            await transport.call(host, "switch-session", { name: sessionName });
-          } catch (err) {
-            const code = /** @type {any} */ (err)?.rpcCode ?? /** @type {any} */ (err)?.code;
-            if (code !== "needs_client") {
-              throw wrapTransportError(err, "tuios switch-session failed");
+            const listRes = await transport.call(host, "list-windows", { session: sessionName });
+            shellName = typeof listRes?.shell === "string" ? listRes.shell : null;
+          } catch {}
+
+          await Promise.all(
+            startupTasks.map((task) =>
+              typePaneStartup(host, sessionName, task.windowId, task.run, task.filteredEnv, shellName, hostOs).catch(
+                (err) => {
+                  throw wrapTransportError(err, "tuios pane startup failed");
+                },
+              ),
+            ),
+          );
+        }
+
+        /** @type {string | null} */
+        let focusWindowId = createdWindows[0]?.paneToWindowId.get(0) ?? allPaneIds[0] ?? null;
+        let hasExplicitFocus = false;
+        /** @type {string | null} */
+        let zoomWindowId = null;
+
+        for (const cw of createdWindows) {
+          const panes = opts.windows[cw.wIdx].panes;
+          for (let pIdx = 0; pIdx < panes.length; pIdx += 1) {
+            const wid = cw.paneToWindowId.get(pIdx);
+            if (!wid) continue;
+            const pane = panes[pIdx];
+            if (pane.focus || pane.zoom) {
+              focusWindowId = wid;
+              hasExplicitFocus = true;
+            }
+            if (pane.zoom) {
+              zoomWindowId = wid;
             }
           }
         }
-      } else if (createdNewSession && hasExplicitFocus) {
-        if (focusWindowId) {
-          await transport.call(host, "focus-window", { session: sessionName, window: focusWindowId }).catch((err) => {
-            throw wrapTransportError(err, "tuios focus-window failed");
-          });
+
+        if (opts.focus === true) {
+          if (focusWindowId) {
+            await transport.call(host, "focus-window", { session: sessionName, window: focusWindowId }).catch((err) => {
+              throw wrapTransportError(err, "tuios focus-window failed");
+            });
+          }
+          if (zoomWindowId) {
+            await transport
+              .call(host, "zoom-window", { session: sessionName, window: zoomWindowId, zoom: true })
+              .catch(() => {});
+          }
+          if (
+            opts.mode === "session" ||
+            createdNewSession ||
+            opts.group ||
+            requestedParent !== null ||
+            isReservedContainerName(sessionName)
+          ) {
+            try {
+              await transport.call(host, "switch-session", { name: sessionName });
+            } catch (err) {
+              const code = /** @type {any} */ (err)?.rpcCode ?? /** @type {any} */ (err)?.code;
+              if (code !== "needs_client") {
+                throw wrapTransportError(err, "tuios switch-session failed");
+              }
+            }
+          }
+        } else if (createdNewSession && hasExplicitFocus) {
+          if (focusWindowId) {
+            await transport.call(host, "focus-window", { session: sessionName, window: focusWindowId }).catch((err) => {
+              throw wrapTransportError(err, "tuios focus-window failed");
+            });
+          }
+          if (zoomWindowId) {
+            await transport
+              .call(host, "zoom-window", { session: sessionName, window: zoomWindowId, zoom: true })
+              .catch(() => {});
+          }
         }
-        if (zoomWindowId) {
-          await transport
-            .call(host, "zoom-window", { session: sessionName, window: zoomWindowId, zoom: true })
-            .catch(() => {});
-        }
+      } catch (err) {
+        await rollbackOpen();
+        throw err;
       }
 
       const primaryCw = createdWindows[primaryPos.wIdx] ?? createdWindows[0];

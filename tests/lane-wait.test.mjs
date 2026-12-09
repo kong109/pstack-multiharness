@@ -7,7 +7,7 @@ import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { WAIT_CLOCK, decide, runLoop } from "../plugins/pstack/skills/lane/scripts/lib/commands/wait.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
-import { writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+import { writeLane, writePointer, writeSent } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 import { POLL_INTERVAL_MS } from "../plugins/pstack/skills/lane/scripts/lib/status.mjs";
 import { loadCases } from "../tools/lane-parity/cases.mjs";
 
@@ -23,9 +23,11 @@ afterEach(async () => {
   }
 });
 
-function createFakeClock(startWallMs = BASE_MS) {
+/** @param {number} [startWallMs] @param {(n: number) => Promise<void>} [onSleep] */
+function createFakeClock(startWallMs = BASE_MS, onSleep) {
   let monoMs = 0;
   let wallMs = startWallMs;
+  let sleepCount = 0;
   /** @type {number[]} */
   const sleeps = [];
   return {
@@ -38,13 +40,13 @@ function createFakeClock(startWallMs = BASE_MS) {
         sleeps.push(ms);
         monoMs += ms;
         wallMs += ms;
+        if (onSleep) await onSleep(++sleepCount);
       },
     },
     /** @param {number} ms */
-    advance(ms) {
-      monoMs += ms;
-      wallMs += ms;
-    },
+    advance(ms) { monoMs += ms; wallMs += ms; },
+    /** @param {number} ms */
+    advanceWall(ms) { wallMs += ms; },
   };
 }
 
@@ -60,56 +62,51 @@ function live(state, extra = {}) {
     seen: extra.seen ?? obs(state),
     fence: extra.fence ?? null,
     launch: extra.launch ?? null,
+    mux: extra.mux ?? "rex",
   };
 }
+
+/** @param {string} [host] */
+const gone = (host = "local") => ({ kind: "gone", host });
 
 /** @param {string} name @param {any} [over] */
-function lane(name, over = {}) {
-  return {
-    name,
-    host: over.host ?? "local",
-    mux: over.mux ?? "rex",
-    seenAgent: over.seenAgent ?? false,
-    reached: over.reached ?? false,
-  };
-}
+const lane = (name, over = {}) => ({ name, seenAgent: over.seenAgent ?? false, reached: over.reached ?? false });
 
-/** @param {any[]} lanes @param {any} [over] */
-function carried(lanes, over = {}) {
-  return {
-    targetStatus: over.targetStatus ?? "done",
-    any: over.any ?? false,
-    startMs: over.startMs ?? BASE_MS,
-    lanes,
-  };
+/** @param {any} [over] */
+const dOpts = (over = {}) => ({ targetStatus: over.targetStatus ?? "done", any: over.any ?? false, elapsedMs: over.elapsedMs ?? 5_000 });
+
+/** @param {ReturnType<typeof createTestDriver>} driver @param {string} name @param {string} cwd */
+function openAgent(driver, name, cwd) {
+  return driver.open(null, {
+    name, cwd,
+    windows: [{ panes: [{ run: "stub-agent", agent: true }] }],
+    mode: "window", focus: false,
+  });
 }
 
 /** @param {string[]} args @param {string} cwd */
 function git(args, cwd) {
   execFileSync("git", args, {
-    cwd,
-    stdio: "pipe",
+    cwd, stdio: "pipe",
     env: {
       ...process.env,
-      GIT_AUTHOR_NAME: "Test User",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "Test User",
-      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_AUTHOR_NAME: "Test User", GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test User", GIT_COMMITTER_EMAIL: "test@example.com",
     },
   });
 }
 
-/** @param {{ driverWrap?: (d: ReturnType<typeof createTestDriver>) => any, clock?: any, remoteIo?: any }} [opts] */
-async function createFixture(opts = {}) {
+/** @param {{ driverWrap?: (d: ReturnType<typeof createTestDriver>) => any, onDriverFor?: (mux: string) => void, clock?: any, remoteIo?: any }} [fOpts] */
+async function createFixture(fOpts = {}) {
   const root = await mkdtemp(join(tmpdir(), "lane-wait-"));
   tempDirs.push(root);
   const repo = join(root, "repo");
   git(["init", "-b", "main", repo], root);
   git(["commit", "--allow-empty", "-m", "init"], repo);
 
-  const now = () => new Date(opts.clock ? opts.clock.wallNowMs() : BASE_MS);
+  const now = () => new Date(fOpts.clock ? fOpts.clock.wallNowMs() : BASE_MS);
   const rawDriver = createTestDriver({ id: "rex", now });
-  const driver = opts.driverWrap ? opts.driverWrap(rawDriver) : rawDriver;
+  const driver = fOpts.driverWrap ? fOpts.driverWrap(rawDriver) : rawDriver;
   let stdout = "";
   let stderr = "";
 
@@ -120,10 +117,10 @@ async function createFixture(opts = {}) {
     now,
     stdout: { write(chunk) { stdout += chunk; } },
     stderr: { write(chunk) { stderr += chunk; } },
-    driverFor: async () => driver,
-    ioFor: async (host) => (host === "local" ? ctx.local : (opts.remoteIo ?? ctx.local)),
+    driverFor: async (mux) => { fOpts.onDriverFor?.(mux); return driver; },
+    ioFor: async (host) => (host === "local" ? ctx.local : (fOpts.remoteIo ?? ctx.local)),
   });
-  if (opts.clock) /** @type {any} */ (ctx)[WAIT_CLOCK] = opts.clock;
+  if (fOpts.clock) /** @type {any} */ (ctx)[WAIT_CLOCK] = fOpts.clock;
 
   /** @param {string} handle @param {any} [laneOpts] */
   async function addLane(handle, laneOpts = {}) {
@@ -132,42 +129,17 @@ async function createFixture(opts = {}) {
     git(["worktree", "add", "-b", branch, wtPath, "main"], repo);
 
     let session = laneOpts.session ?? null;
-    if (laneOpts.openSession !== false && session === null) {
-      session = await rawDriver.open(null, {
-        name: handle,
-        cwd: wtPath,
-        windows: [{ panes: [{ run: "stub-agent", agent: true }] }],
-        mode: "window",
-        focus: false,
-      });
-    }
-    if (session !== null && laneOpts.observation !== undefined) {
-      rawDriver.setStatus(session, laneOpts.observation);
-    }
+    if (laneOpts.openSession !== false && session === null) session = await openAgent(rawDriver, handle, wtPath);
+    if (session !== null && laneOpts.observation !== undefined) rawDriver.setStatus(session, laneOpts.observation);
 
     /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Lane} */
     const record = {
-      handle,
-      project: laneOpts.project ?? "repo",
-      host: laneOpts.host ?? "local",
-      mux: laneOpts.mux ?? "rex",
-      worktree: wtPath,
-      branch,
-      base: "main",
-      agent: "claude",
-      session,
-      launch: laneOpts.launch ?? null,
-      epoch: "test-epoch-1",
-      extraWindows: [],
-      mode: "window",
-      target: null,
-      parentSession: null,
-      headless: false,
-      homecoming: null,
-      createdAt: new Date(BASE_MS).toISOString(),
+      handle, project: laneOpts.project ?? "repo", host: laneOpts.host ?? "local", mux: laneOpts.mux ?? "rex",
+      worktree: wtPath, branch, base: "main", agent: "claude", session, launch: laneOpts.launch ?? null,
+      epoch: "test-epoch-1", extraWindows: [], mode: "window", target: null, parentSession: null,
+      headless: false, homecoming: null, createdAt: new Date(BASE_MS).toISOString(),
     };
-
-    await writeLane(record.host === "local" ? ctx.local : (opts.remoteIo ?? ctx.local), record);
+    await writeLane(record.host === "local" ? ctx.local : (fOpts.remoteIo ?? ctx.local), record);
     await writePointer(ctx, record);
     return { lane: record, worktree: wtPath, session };
   }
@@ -189,217 +161,125 @@ describe("decide table", () => {
   const t35 = new Date(BASE_MS + 35_000);
   const prompted = { at: t0.toISOString(), prompted: true };
   const unknown35 = obs("unknown", null, t35.toISOString());
-  const fence = {
-    at: t0.toISOString(),
-    state: /** @type {const} */ ("done"),
-    changedAt: new Date(BASE_MS - 1_000).toISOString(),
-  };
+  const fence = { at: t0.toISOString(), state: /** @type {const} */ ("done"), changedAt: new Date(BASE_MS - 1_000).toISOString() };
 
   const rows = [
     {
       name: "exit 0: all lanes reached target (done + error->done)",
-      carried: carried([lane("a"), lane("b")]),
-      pass: { a: live("done"), b: live("error") },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "a: done (5s)\nb: done (5s)\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true, reached: true }), lane("b", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("a"), lane("b")], pass: { a: live("done"), b: live("error") }, now: t5, opts: dOpts(),
+      expect: { exit: { code: 0, text: "a: done (5s)\nb: done (5s)\n" }, output: "", carried: [lane("a", { seenAgent: true, reached: true }), lane("b", { seenAgent: true, reached: true })] },
     },
     {
       name: "exit 0: --any succeeds when one lane reaches target",
-      carried: carried([lane("a"), lane("b")], { any: true }),
-      pass: { a: live("working"), b: live("done") },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "b: done (5s)\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true }), lane("b", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("a"), lane("b")], pass: { a: live("working"), b: live("done") }, now: t5, opts: dOpts({ any: true }),
+      expect: { exit: { code: 0, text: "b: done (5s)\n" }, output: "", carried: [lane("a", { seenAgent: true }), lane("b", { seenAgent: true, reached: true })] },
+    },
+    {
+      name: "exit 0: --any prints only the first winner in CLI order when two lanes reach target",
+      carried: [lane("a"), lane("b")], pass: { a: live("done"), b: live("done") }, now: t5, opts: dOpts({ any: true }),
+      expect: { exit: { code: 0, text: "a: done (5s)\n" }, output: "", carried: [lane("a", { seenAgent: true, reached: true }), lane("b", { seenAgent: true })] },
     },
     {
       name: "exit 0: local worktree removed (seenAgent=true) -> merged",
-      carried: carried([lane("a", { seenAgent: true })]),
-      pass: { a: { kind: "gone" } },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "a: merged (5s)\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("a", { seenAgent: true })], pass: { a: gone("local") }, now: t5, opts: dOpts(),
+      expect: { exit: { code: 0, text: "a: merged (5s)\n" }, output: "", carried: [lane("a", { seenAgent: true, reached: true })] },
     },
     {
       name: "exit 0: local worktree removed (seenAgent=false) -> merged",
-      carried: carried([lane("a")]),
-      pass: { a: { kind: "gone" } },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "a: merged (5s)\n" },
-        output: "",
-        lanes: [lane("a", { reached: true })],
-      },
+      carried: [lane("a")], pass: { a: gone("local") }, now: t5, opts: dOpts(),
+      expect: { exit: { code: 0, text: "a: merged (5s)\n" }, output: "", carried: [lane("a", { reached: true })] },
     },
     {
       name: "exit 0: remote worktree removed (seenAgent=true) -> removed",
-      carried: carried([lane("r", { host: "box", seenAgent: true })]),
-      pass: { r: { kind: "gone" } },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "r: removed (5s)\n" },
-        output: "",
-        lanes: [lane("r", { host: "box", seenAgent: true, reached: true })],
-      },
+      carried: [lane("r", { seenAgent: true })], pass: { r: gone("box") }, now: t5, opts: dOpts(),
+      expect: { exit: { code: 0, text: "r: removed (5s)\n" }, output: "", carried: [lane("r", { seenAgent: true, reached: true })] },
     },
     {
       name: "exit 0: remote worktree removed (seenAgent=false) -> removed",
-      carried: carried([lane("r", { host: "box" })]),
-      pass: { r: { kind: "gone" } },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "r: removed (5s)\n" },
-        output: "",
-        lanes: [lane("r", { host: "box", reached: true })],
-      },
+      carried: [lane("r")], pass: { r: gone("box") }, now: t5, opts: dOpts(),
+      expect: { exit: { code: 0, text: "r: removed (5s)\n" }, output: "", carried: [lane("r", { reached: true })] },
     },
     {
       name: "exit 3: agent exited after seenAgent=true",
-      carried: carried([lane("a", { seenAgent: true })]),
-      pass: { a: { kind: "no_agent" } },
-      now: t5,
-      expect: {
-        exit: { code: 3, text: "a: agent exited unexpectedly\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true })],
-      },
+      carried: [lane("a", { seenAgent: true })], pass: { a: { kind: "no_agent" } }, now: t5, opts: dOpts(),
+      expect: { exit: { code: 3, text: "a: agent exited unexpectedly\n" }, output: "", carried: [lane("a", { seenAgent: true })] },
     },
     {
       name: "never exits 3 when seenAgent=false and no_agent",
-      carried: carried([lane("a")]),
-      pass: { a: { kind: "no_agent" } },
-      now: t5,
-      expect: { exit: null, output: "", lanes: [lane("a")] },
+      carried: [lane("a")], pass: { a: { kind: "no_agent" } }, now: t5, opts: dOpts(),
+      expect: { exit: null, output: "", carried: [lane("a")] },
     },
     {
       name: "exit 4: prompted agent stalled past 30s grace",
-      carried: carried([lane("a")]),
-      pass: { a: live("unknown", { seen: unknown35, launch: prompted }) },
-      now: t35,
+      carried: [lane("a")], pass: { a: live("unknown", { seen: unknown35, launch: prompted }) }, now: t35, opts: dOpts({ elapsedMs: 35_000 }),
       expect: {
-        exit: {
-          code: 4,
-          text: "a: stalled: no status hook 30s after launch. Run `lane capture a` to see its screen, and answer any prompt with `lane send a`.\n",
-        },
-        output: "",
-        lanes: [lane("a", { seenAgent: true })],
+        exit: { code: 4, text: "a: stalled: no status hook 30s after launch. Run `lane capture a` to see its screen, and answer any prompt with `lane send a`.\n" },
+        output: "", carried: [lane("a", { seenAgent: true })],
       },
     },
     {
       name: "--any: reached wins over stalled in same pass",
-      carried: carried([lane("a"), lane("b")], { any: true }),
-      pass: { a: live("unknown", { seen: unknown35, launch: prompted }), b: live("done") },
-      now: t35,
-      expect: {
-        exit: { code: 0, text: "b: done (35s)\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true }), lane("b", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("a"), lane("b")], pass: { a: live("unknown", { seen: unknown35, launch: prompted }), b: live("done") }, now: t35, opts: dOpts({ any: true, elapsedMs: 35_000 }),
+      expect: { exit: { code: 0, text: "b: done (35s)\n" }, output: "", carried: [lane("a", { seenAgent: true }), lane("b", { seenAgent: true, reached: true })] },
     },
     {
       name: "--any: reached wins over exited in same pass",
-      carried: carried([lane("a", { seenAgent: true }), lane("b")], { any: true }),
-      pass: { a: { kind: "no_agent" }, b: live("done") },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "b: done (5s)\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true }), lane("b", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("a", { seenAgent: true }), lane("b")], pass: { a: { kind: "no_agent" }, b: live("done") }, now: t5, opts: dOpts({ any: true }),
+      expect: { exit: { code: 0, text: "b: done (5s)\n" }, output: "", carried: [lane("a", { seenAgent: true }), lane("b", { seenAgent: true, reached: true })] },
     },
     {
       name: "without --any: A reaches done while B is still working",
-      carried: carried([lane("a"), lane("b")]),
-      pass: { a: live("done"), b: live("working") },
-      now: t5,
-      expect: {
-        exit: null,
-        output: "a: done (5s)\n",
-        lanes: [lane("a", { seenAgent: true, reached: true }), lane("b", { seenAgent: true })],
-      },
+      carried: [lane("a"), lane("b")], pass: { a: live("done"), b: live("working") }, now: t5, opts: dOpts(),
+      expect: { exit: null, output: "a: done (5s)\n", carried: [lane("a", { seenAgent: true, reached: true }), lane("b", { seenAgent: true })] },
     },
     {
       name: "sent fence blocks stale done before 120s",
-      carried: carried([lane("a")]),
-      pass: { a: live("done", { seen: obs("done", fence.changedAt, new Date(BASE_MS + 60_000).toISOString()), fence }) },
-      now: new Date(BASE_MS + 60_000),
-      expect: { exit: null, output: "", lanes: [lane("a", { seenAgent: true })] },
+      carried: [lane("a")], pass: { a: live("done", { seen: obs("done", fence.changedAt, new Date(BASE_MS + 60_000).toISOString()), fence }) },
+      now: new Date(BASE_MS + 60_000), opts: dOpts({ elapsedMs: 60_000 }),
+      expect: { exit: null, output: "", carried: [lane("a", { seenAgent: true })] },
     },
     {
       name: "sent fence admits newer changedAt",
-      carried: carried([lane("a")]),
-      pass: { a: live("done", { seen: obs("done", new Date(BASE_MS + 2_000).toISOString(), t5.toISOString()), fence }) },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "a: done (5s)\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("a")], pass: { a: live("done", { seen: obs("done", new Date(BASE_MS + 2_000).toISOString(), t5.toISOString()), fence }) },
+      now: t5, opts: dOpts(),
+      expect: { exit: { code: 0, text: "a: done (5s)\n" }, output: "", carried: [lane("a", { seenAgent: true, reached: true })] },
     },
     {
       name: "sent fence lapses at 120s",
-      carried: carried([lane("a")]),
-      pass: { a: live("done", { seen: obs("done", fence.changedAt, new Date(BASE_MS + 120_000).toISOString()), fence }) },
-      now: new Date(BASE_MS + 120_000),
-      expect: {
-        exit: { code: 0, text: "a: done (2m 00s)\n" },
-        output: "",
-        lanes: [lane("a", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("a")], pass: { a: live("done", { seen: obs("done", fence.changedAt, new Date(BASE_MS + 120_000).toISOString()), fence }) },
+      now: new Date(BASE_MS + 120_000), opts: dOpts({ elapsedMs: 120_000 }),
+      expect: { exit: { code: 0, text: "a: done (2m 00s)\n" }, output: "", carried: [lane("a", { seenAgent: true, reached: true })] },
     },
     {
       name: "tmux lane never stalls past 30s grace even with prompted launch",
-      carried: carried([lane("t", { mux: "tmux" })]),
-      pass: { t: live("unknown", { seen: unknown35, launch: prompted }) },
-      now: t35,
-      expect: { exit: null, output: "", lanes: [lane("t", { mux: "tmux", seenAgent: true })] },
+      carried: [lane("t")], pass: { t: live("unknown", { seen: unknown35, launch: prompted, mux: "tmux" }) },
+      now: t35, opts: dOpts({ elapsedMs: 35_000 }),
+      expect: { exit: null, output: "", carried: [lane("t", { seenAgent: true })] },
     },
     {
       name: "unreachable host keeps carried state and never triggers exit 3 or gone",
-      carried: carried([lane("r", { host: "box", seenAgent: true })]),
-      pass: { r: { kind: "unreachable" } },
-      now: t35,
-      expect: { exit: null, output: "", lanes: [lane("r", { host: "box", seenAgent: true })] },
+      carried: [lane("r", { seenAgent: true })], pass: { r: { kind: "unreachable" } }, now: t35, opts: dOpts({ elapsedMs: 35_000 }),
+      expect: { exit: null, output: "", carried: [lane("r", { seenAgent: true })] },
     },
     {
       name: "exit 3 precedes exit 4 when both occur without --any",
-      carried: carried([lane("s"), lane("e", { seenAgent: true })]),
-      pass: { s: live("unknown", { seen: unknown35, launch: prompted }), e: { kind: "no_agent" } },
-      now: t35,
-      expect: {
-        exit: { code: 3, text: "e: agent exited unexpectedly\n" },
-        output: "",
-        lanes: [lane("s", { seenAgent: true }), lane("e", { seenAgent: true })],
-      },
+      carried: [lane("s"), lane("e", { seenAgent: true })], pass: { s: live("unknown", { seen: unknown35, launch: prompted }), e: { kind: "no_agent" } },
+      now: t35, opts: dOpts({ elapsedMs: 35_000 }),
+      expect: { exit: { code: 3, text: "e: agent exited unexpectedly\n" }, output: "", carried: [lane("s", { seenAgent: true }), lane("e", { seenAgent: true })] },
     },
     {
       name: "target status waiting matches blocked driver state",
-      carried: carried([lane("w")], { targetStatus: "waiting" }),
-      pass: { w: live("blocked") },
-      now: t5,
-      expect: {
-        exit: { code: 0, text: "w: waiting (5s)\n" },
-        output: "",
-        lanes: [lane("w", { seenAgent: true, reached: true })],
-      },
+      carried: [lane("w")], pass: { w: live("blocked") }, now: t5, opts: dOpts({ targetStatus: "waiting" }),
+      expect: { exit: { code: 0, text: "w: waiting (5s)\n" }, output: "", carried: [lane("w", { seenAgent: true, reached: true })] },
     },
   ];
 
   for (const row of rows) {
     test(row.name, () => {
-      const res = decide(row.carried, row.pass, row.now);
+      const res = decide(row.carried, row.pass, row.now, row.opts);
       expect(res.exit).toEqual(row.expect.exit);
       expect(res.output).toBe(row.expect.output);
-      expect(res.carried.lanes).toEqual(row.expect.lanes);
+      expect(res.carried).toEqual(row.expect.carried);
     });
   }
 });
@@ -410,26 +290,59 @@ describe("runLoop", () => {
     let reads = 0;
     let stderr = "";
     const code = await runLoop(
-      carried([lane("a"), lane("b")]),
+      [lane("a"), lane("b")],
       async () => { reads++; return {}; },
-      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, timeoutMs: 0 },
+      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, targetStatus: "done", any: false, timeoutMs: 0 },
     );
     expect(code).toBe(1);
     expect(reads).toBe(0);
     expect(stderr).toBe("Timeout waiting for: a, b\n");
   });
 
-  test("times out with --timeout 1 and lists only remaining lanes in CLI order", async () => {
+  test("sleeps full 2000ms tick even when remaining timeout is shorter, and lists remaining in CLI order", async () => {
     const fake = createFakeClock();
     let stderr = "";
     const code = await runLoop(
-      carried([lane("first"), lane("done-one"), lane("last")]),
+      [lane("first"), lane("done-one"), lane("last")],
       async () => ({ first: live("working"), "done-one": live("done"), last: live("working") }),
-      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, timeoutMs: 1_000 },
+      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, targetStatus: "done", any: false, timeoutMs: 1_000 },
     );
     expect(code).toBe(1);
-    expect(fake.sleeps).toEqual([1_000]);
+    expect(fake.sleeps).toEqual([POLL_INTERVAL_MS.wait]);
     expect(stderr).toBe("done-one: done (0s)\nTimeout waiting for: first, last\n");
+  });
+
+  test("exact deadline elapsed === timeoutMs gets a pass; elapsed > timeoutMs times out", async () => {
+    const fake = createFakeClock();
+    /** @type {number[]} */
+    const passAt = [];
+    let stderr = "";
+    const code = await runLoop(
+      [lane("a")],
+      async () => { passAt.push(fake.clock.nowMs()); return { a: live("working") }; },
+      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, targetStatus: "done", any: false, timeoutMs: 4_000 },
+    );
+    expect(code).toBe(1);
+    expect(passAt).toEqual([0, 2_000, 4_000]);
+    expect(fake.sleeps).toEqual([2_000, 2_000, 2_000]);
+    expect(stderr).toBe("Timeout waiting for: a\n");
+  });
+
+  test("wall clock jump during wait does not distort printed monotonic elapsed time", async () => {
+    const fake = createFakeClock();
+    let round = 0;
+    let stderr = "";
+    const code = await runLoop(
+      [lane("a")],
+      async () => {
+        round++;
+        if (round === 1) { fake.advanceWall(600_000); return { a: live("working") }; }
+        return { a: live("done") };
+      },
+      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, targetStatus: "done", any: false, timeoutMs: 10_000 },
+    );
+    expect(code).toBe(0);
+    expect(stderr).toBe("a: done (2s)\n");
   });
 
   test("paces passes >= 2000ms apart and makes <= 6 rounds for 15 lanes over 10s", async () => {
@@ -439,13 +352,13 @@ describe("runLoop", () => {
     const passStarts = [];
     let stderr = "";
     const code = await runLoop(
-      carried(lanes),
+      lanes,
       async (st) => {
         passStarts.push(fake.clock.nowMs());
         fake.advance(50);
-        return Object.fromEntries(st.lanes.map((l) => [l.name, live("working")]));
+        return Object.fromEntries(st.map((l) => [l.name, live("working")]));
       },
-      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, timeoutMs: 10_000 },
+      { clock: fake.clock, stderr: { write(t) { stderr += t; } }, targetStatus: "done", any: false, timeoutMs: 10_000 },
     );
     expect(code).toBe(1);
     expect(passStarts.length).toBeLessThanOrEqual(6);
@@ -463,7 +376,7 @@ describe("runLoop", () => {
     /** @type {string[]} */
     const chunks = [];
     const code = await runLoop(
-      carried([lane("a"), lane("b")]),
+      [lane("a"), lane("b")],
       async () => {
         active++;
         maxActive = Math.max(maxActive, active);
@@ -473,7 +386,7 @@ describe("runLoop", () => {
         active--;
         return pass;
       },
-      { clock: fake.clock, stderr: { write(t) { chunks.push(t); } }, timeoutMs: 10_000 },
+      { clock: fake.clock, stderr: { write(t) { chunks.push(t); } }, targetStatus: "done", any: false, timeoutMs: 10_000 },
     );
     expect(code).toBe(0);
     expect(maxActive).toBe(1);
@@ -486,11 +399,8 @@ describe("lane wait integration", () => {
     const fx = await createFixture();
     await fx.addLane("alpha", { branch: "feat/alpha", observation: { state: "done" } });
 
-    const badStatus = await fx.runCli(["wait", "--status", "bogus", "alpha"]);
-    expect(badStatus).toEqual({
-      code: 1,
-      stdout: "",
-      stderr: "Error: Invalid status 'bogus'. Must be: working, waiting, done\n",
+    expect(await fx.runCli(["wait", "--status", "bogus", "alpha"])).toEqual({
+      code: 1, stdout: "", stderr: "Error: Invalid status 'bogus'. Must be: working, waiting, done\n",
     });
 
     const missing = await fx.runCli(["wait", "does-not-exist"]);
@@ -499,12 +409,7 @@ describe("lane wait integration", () => {
     expect(missing.stderr).toContain("Error:");
 
     await fx.addLane("dup", { project: "proj-a", branch: "feat/dup-a", observation: { state: "done" } });
-    await fx.addLane("dup", {
-      project: "proj-b",
-      branch: "feat/dup-b",
-      worktreePath: join(fx.root, "repo__worktrees", "dup-b"),
-      observation: { state: "done" },
-    });
+    await fx.addLane("dup", { project: "proj-b", branch: "feat/dup-b", worktreePath: join(fx.root, "repo__worktrees", "dup-b"), observation: { state: "done" } });
     const ambig = await fx.runCli(["wait", "dup"]);
     expect(ambig.code).toBe(1);
     expect(ambig.stdout).toBe("");
@@ -522,8 +427,7 @@ describe("lane wait integration", () => {
       expect(res.stdout).toBe("");
     }
 
-    const deduped = await fx.runCli(["wait", "alpha", "alpha"]);
-    expect(deduped).toEqual({ code: 0, stdout: "", stderr: "alpha: done (0s)\n" });
+    expect(await fx.runCli(["wait", "alpha", "alpha"])).toEqual({ code: 0, stdout: "", stderr: "alpha: done (0s)\n" });
   });
 
   test("batches 15 lanes via statusMany (<= 6 calls over 10s), skips bystanders, stops querying reached lanes", async () => {
@@ -649,90 +553,172 @@ describe("lane wait integration", () => {
     expect(res.stderr).toBe("flaky: done (4s)\n");
   });
 
-  test("discovers mid-wait agent attachment via readLane when session starts null", async () => {
-    const fake = createFakeClock();
-    let sleeps = 0;
-    /** @type {(() => Promise<void>) | null} */
-    let onFirstSleep = null;
-    const fx = await createFixture({
-      clock: {
-        nowMs: () => fake.clock.nowMs(),
-        wallNowMs: () => fake.clock.wallNowMs(),
-        sleep: async (ms) => {
-          await fake.clock.sleep(ms);
-          if (++sleeps === 1 && onFirstSleep) await onFirstSleep();
-        },
-      },
-    });
-    const created = await fx.addLane("late", { openSession: false, session: null });
-    onFirstSleep = async () => {
-      const session = await fx.driver.open(null, {
-        name: "late",
-        cwd: created.worktree,
-        windows: [{ panes: [{ run: "stub-agent", agent: true }] }],
-        mode: "window",
-        focus: false,
-      });
-      fx.driver.setStatus(session, { state: "done" });
-      await writeLane(fx.ctx.local, { ...created.lane, session });
+  test("mid-wait sent.json update blocks stale done on pass 2 (no fence caching)", async () => {
+    /** @type {((n: number) => Promise<void>) | null} */
+    let onSleep = null;
+    const fake = createFakeClock(BASE_MS, async (n) => { if (onSleep) await onSleep(n); });
+    const fx = await createFixture({ clock: fake.clock });
+    const staleAt = new Date(BASE_MS - 1_000).toISOString();
+    const created = await fx.addLane("fenced", { observation: { state: "working", changedAt: staleAt } });
+    onSleep = async (n) => {
+      if (n === 1) {
+        await writeSent(fx.ctx.local, created.worktree, { at: new Date(BASE_MS + 2_000).toISOString(), state: "done", changedAt: staleAt });
+        fx.driver.setStatus(/** @type {string} */ (created.session), { state: "done", changedAt: staleAt });
+      } else if (n === 2) {
+        fx.driver.setStatus(/** @type {string} */ (created.session), { state: "done", changedAt: new Date(BASE_MS + 4_000).toISOString() });
+      }
     };
+    expect(await fx.runCli(["wait", "--timeout", "10", "fenced"])).toEqual({ code: 0, stdout: "", stderr: "fenced: done (4s)\n" });
+  });
 
-    const res = await fx.runCli(["wait", "--timeout", "10", "late"]);
-    expect(res).toEqual({ code: 0, stdout: "", stderr: "late: done (2s)\n" });
+  test("replacement session after seenAgent=true is discovered via readLane instead of false exit 3", async () => {
+    /** @type {((n: number) => Promise<void>) | null} */
+    let onSleep = null;
+    const fake = createFakeClock(BASE_MS, async (n) => { if (onSleep) await onSleep(n); });
+    const fx = await createFixture({ clock: fake.clock });
+    const created = await fx.addLane("restarted", { observation: { state: "working" } });
+    onSleep = async (n) => {
+      if (n !== 1) return;
+      await fx.driver.close(/** @type {string} */ (created.session));
+      const nextSession = await openAgent(fx.driver, "restarted-2", created.worktree);
+      fx.driver.setStatus(nextSession, { state: "done" });
+      await writeLane(fx.ctx.local, { ...created.lane, session: nextSession });
+    };
+    expect(await fx.runCli(["wait", "--timeout", "10", "restarted"])).toEqual({ code: 0, stdout: "", stderr: "restarted: done (2s)\n" });
+  });
+
+  test("multiple newly attached lanes batch via statusMany without calling status", async () => {
+    /** @type {string[][]} */
+    const batchCalls = [];
+    let statusCalls = 0;
+    /** @type {((n: number) => Promise<void>) | null} */
+    let onSleep = null;
+    const fake = createFakeClock(BASE_MS, async (n) => { if (onSleep) await onSleep(n); });
+    const fx = await createFixture({
+      clock: fake.clock,
+      driverWrap: (raw) => ({
+        ...raw,
+        async status(s) { statusCalls++; return raw.status(s); },
+        async statusMany(sessions) {
+          batchCalls.push([...sessions]);
+          const map = new Map();
+          for (const s of sessions) map.set(s, await raw.status(s));
+          return map;
+        },
+      }),
+    });
+    const a = await fx.addLane("late-a", { openSession: false, session: null });
+    const b = await fx.addLane("late-b", { openSession: false, session: null });
+    onSleep = async (n) => {
+      if (n !== 1) return;
+      for (const item of [a, b]) {
+        const s = await openAgent(fx.driver, item.lane.handle, item.worktree);
+        fx.driver.setStatus(s, { state: "done" });
+        await writeLane(fx.ctx.local, { ...item.lane, session: s });
+      }
+    };
+    const res = await fx.runCli(["wait", "--timeout", "10", "late-a", "late-b"]);
+    expect(res.code).toBe(0);
+    expect(statusCalls).toBe(0);
+    expect(batchCalls.some((c) => c.length === 2)).toBe(true);
+  });
+
+  test("mid-wait mux update (rex->tmux prevents stall; tmux->rex detects stall)", async () => {
+    for (const [fromMux, toMux, wantCode] of [["rex", "tmux", 1], ["tmux", "rex", 4]]) {
+      /** @type {((n: number) => Promise<void>) | null} */
+      let onSleep = null;
+      const fake = createFakeClock(BASE_MS, async (n) => { if (onSleep) await onSleep(n); });
+      const fx = await createFixture({ clock: fake.clock });
+      const created = await fx.addLane("flip", { mux: fromMux, openSession: false, session: null });
+      onSleep = async (n) => {
+        if (n !== 1) return;
+        const s = await openAgent(fx.driver, "flip", created.worktree);
+        fx.driver.setStatus(s, { state: "unknown", changedAt: null });
+        await writeLane(fx.ctx.local, {
+          ...created.lane,
+          mux: /** @type {"rex" | "tmux"} */ (toMux),
+          session: s,
+          launch: { at: new Date(BASE_MS - 40_000).toISOString(), prompted: true },
+        });
+      };
+      expect((await fx.runCli(["wait", "--timeout", "2", "flip"])).code).toBe(wantCode);
+    }
+  });
+
+  test("agent reporting working on pass 1 then unknown past 30s does not falsely stall", async () => {
+    /** @type {((n: number) => Promise<void>) | null} */
+    let onSleep = null;
+    const fake = createFakeClock(BASE_MS, async (n) => { if (onSleep) await onSleep(n); });
+    const fx = await createFixture({ clock: fake.clock });
+    const created = await fx.addLane("hooked", {
+      launch: { at: new Date(BASE_MS - 40_000).toISOString(), prompted: true },
+      observation: { state: "working" },
+    });
+    onSleep = async (n) => {
+      if (n === 1) fx.driver.setStatus(/** @type {string} */ (created.session), { state: "unknown", changedAt: null });
+    };
+    const res = await fx.runCli(["wait", "--timeout", "2", "hooked"]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toBe("Timeout waiting for: hooked\n");
+  });
+
+  test("slow target resolution consuming timeout budget times out immediately on loop entry", async () => {
+    const fake = createFakeClock();
+    let statusCalls = 0;
+    const fx = await createFixture({
+      clock: fake.clock,
+      onDriverFor: () => fake.advance(5_000),
+      driverWrap: (raw) => ({
+        ...raw,
+        async status(s) { statusCalls++; return raw.status(s); },
+        async statusMany(sessions) { statusCalls++; return new Map(sessions.map((s) => [s, obs("done")])); },
+      }),
+    });
+    await fx.addLane("slow-lookup", { observation: { state: "done" } });
+    expect(await fx.runCli(["wait", "--timeout", "3", "slow-lookup"])).toEqual({
+      code: 1, stdout: "", stderr: "Timeout waiting for: slow-lookup\n",
+    });
+    expect(statusCalls).toBe(0);
   });
 
   test("worktree removed mid-wait exits 0 with merged (local) and removed (remote)", async () => {
-    const fakeLocal = createFakeClock();
-    let localSleeps = 0;
-    /** @type {(() => Promise<void>) | null} */
+    /** @type {((n: number) => Promise<void>) | null} */
     let onLocalSleep = null;
-    const fxLocal = await createFixture({
-      clock: {
-        nowMs: () => fakeLocal.clock.nowMs(),
-        wallNowMs: () => fakeLocal.clock.wallNowMs(),
-        sleep: async (ms) => {
-          await fakeLocal.clock.sleep(ms);
-          if (++localSleeps === 1 && onLocalSleep) await onLocalSleep();
-        },
-      },
-    });
+    const fakeLocal = createFakeClock(BASE_MS, async (n) => { if (onLocalSleep) await onLocalSleep(n); });
+    const fxLocal = await createFixture({ clock: fakeLocal.clock });
     const localLane = await fxLocal.addLane("gone-local", { observation: { state: "working" } });
-    onLocalSleep = async () => {
+    onLocalSleep = async (n) => {
+      if (n !== 1) return;
       await fxLocal.driver.close(/** @type {string} */ (localLane.session));
       await rm(localLane.worktree, { recursive: true, force: true });
     };
-    const localRes = await fxLocal.runCli(["wait", "--timeout", "10", "gone-local"]);
-    expect(localRes).toEqual({ code: 0, stdout: "", stderr: "gone-local: merged (2s)\n" });
+    expect(await fxLocal.runCli(["wait", "--timeout", "10", "gone-local"])).toEqual({
+      code: 0, stdout: "", stderr: "gone-local: merged (2s)\n",
+    });
 
-    const fakeRemote = createFakeClock();
     let remoteMissing = false;
-    let remoteSleeps = 0;
+    /** @type {((n: number) => Promise<void>) | null} */
+    let onRemoteSleep = null;
+    const fakeRemote = createFakeClock(BASE_MS, async (n) => { if (onRemoteSleep) await onRemoteSleep(n); });
     const fxRemote = await createFixture({
-      clock: {
-        nowMs: () => fakeRemote.clock.nowMs(),
-        wallNowMs: () => fakeRemote.clock.wallNowMs(),
-        sleep: async (ms) => {
-          await fakeRemote.clock.sleep(ms);
-          if (++remoteSleeps === 1) {
-            await fxRemote.driver.close(/** @type {string} */ (remoteLane.session));
-            remoteMissing = true;
-          }
-        },
-      },
+      clock: fakeRemote.clock,
       remoteIo: {
         os: "linux",
-        exec: async (argv, opts) => {
-          if (remoteMissing && argv[0] === "node") return { code: 0, stdout: "missing\n", stderr: "" };
-          return fxRemote.ctx.local.exec(argv, opts);
-        },
+        exec: async (argv, opts) => (remoteMissing && argv[0] === "node" ? { code: 0, stdout: "missing\n", stderr: "" } : fxRemote.ctx.local.exec(argv, opts)),
         put: (a, b) => fxRemote.ctx.local.put(a, b),
         read: (p) => fxRemote.ctx.local.read(p),
         shellArgv: (t) => fxRemote.ctx.local.shellArgv(t),
       },
     });
     const remoteLane = await fxRemote.addLane("gone-remote", { host: "box", observation: { state: "working" } });
-    const remoteRes = await fxRemote.runCli(["wait", "--timeout", "10", "gone-remote"]);
-    expect(remoteRes).toEqual({ code: 0, stdout: "", stderr: "gone-remote: removed (2s)\n" });
+    onRemoteSleep = async (n) => {
+      if (n !== 1) return;
+      await fxRemote.driver.close(/** @type {string} */ (remoteLane.session));
+      remoteMissing = true;
+    };
+    expect(await fxRemote.runCli(["wait", "--timeout", "10", "gone-remote"])).toEqual({
+      code: 0, stdout: "", stderr: "gone-remote: removed (2s)\n",
+    });
   });
 
   test("tools/lane-parity/cases/wait.mjs passes loadCases policy validation", async () => {

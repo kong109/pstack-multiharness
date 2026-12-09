@@ -824,6 +824,16 @@ function isMissingParentDirError(res) {
 }
 
 /**
+ * @param {TransportResult} res
+ * @returns {boolean}
+ */
+function isNoSessionError(res) {
+  if (isConnectionError(res)) return false;
+  const msg = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+  return /has no session|no session to hold/i.test(msg);
+}
+
+/**
  * @param {any} data
  */
 function extractWhoamiFields(data) {
@@ -2063,40 +2073,62 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", `local file not found: ${localPath}`);
       }
       const remoteTarget = formatRexRemotePath(hostPath);
-      const cpArgs = defaultSession
-        ? ["cp", "-s", defaultSession, "--", localPath, remoteTarget]
-        : ["cp", "--", localPath, remoteTarget];
+      const cpArgsFor = (sessionId) =>
+        sessionId
+          ? ["cp", "-s", sessionId, "--", localPath, remoteTarget]
+          : ["cp", "--", localPath, remoteTarget];
 
+      let cpArgs = cpArgsFor(defaultSession);
       let res = await runRex(host, cpArgs);
       if (res.code === 0) return;
 
-      if (isMissingParentDirError(res)) {
-        const jsBin = jsBinFor(host);
-        const mkRes = await driver.exec(
-          host,
-          [
-            jsBin,
-            "-e",
-            'require("node:fs").mkdirSync(require("node:path").dirname(process.argv[1]),{recursive:true})',
-            "--",
-            hostPath,
-          ],
-          {},
-        );
-        if (mkRes.code !== 0) {
-          throw new LaneError(
-            "error",
-            `failed to create parent directory for "${hostPath}": ${mkRes.stderr.trim() || mkRes.stdout.trim()}`,
-          );
+      let working = null;
+      try {
+        if (!defaultSession && isNoSessionError(res)) {
+          workingSessionCache.delete(hostKey(host));
+          working = await ensureWorkingSession(host, { bypassCache: true });
+          cpArgs = cpArgsFor(working.sessionId);
+          res = await runRex(host, cpArgs);
+          if (res.code === 0) return;
         }
-        res = await runRex(host, cpArgs);
-        if (res.code === 0) return;
-      }
 
-      throw new LaneError(
-        "error",
-        `rex cp failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
-      );
+        if (isMissingParentDirError(res)) {
+          const jsBin = jsBinFor(host);
+          const mkRes = await driver.exec(
+            host,
+            [
+              jsBin,
+              "-e",
+              'require("node:fs").mkdirSync(require("node:path").dirname(process.argv[1]),{recursive:true})',
+              "--",
+              hostPath,
+            ],
+            {},
+          );
+          if (mkRes.code !== 0) {
+            throw new LaneError(
+              "error",
+              `failed to create parent directory for "${hostPath}": ${mkRes.stderr.trim() || mkRes.stdout.trim()}`,
+            );
+          }
+          res = await runRex(host, cpArgs);
+          if (res.code === 0) return;
+        }
+
+        throw new LaneError(
+          "error",
+          `rex cp failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+        );
+      } finally {
+        if (working?.temporary) {
+          if (workingSessionCache.get(hostKey(host)) === working.sessionId) {
+            workingSessionCache.delete(hostKey(host));
+          }
+          try {
+            await runRex(host, ["kill", working.sessionId]);
+          } catch {}
+        }
+      }
     },
 
     async open(host, opts) {

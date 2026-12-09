@@ -457,6 +457,76 @@ export function selectProgramStatus(records, foreground = null) {
 }
 
 /**
+ * Derive a single `AgentObservation` (or `null` when no agent runs in the foreground)
+ * from one set of `program_status`, `process`, and `title` replies plus the host clock.
+ *
+ * @param {{
+ *   programStatus: any,
+ *   process: any,
+ *   title?: string | undefined,
+ *   hostNowMs: number,
+ * }} input
+ * @returns {AgentObservation | null}
+ */
+export function buildStatusObservation({ programStatus, process: proc, title, hostNowMs }) {
+  const fg = isPlainObject(proc?.foreground) ? proc.foreground : null;
+  const hasLastExit = proc?.last_exit !== null && proc?.last_exit !== undefined;
+
+  if (!fg || hasLastExit || isShellForeground(proc)) {
+    return null;
+  }
+
+  const records = Array.isArray(programStatus)
+    ? programStatus
+    : Array.isArray(programStatus?.records)
+      ? programStatus.records
+      : Array.isArray(programStatus?.statuses)
+        ? programStatus.statuses
+        : [];
+
+  const selected = selectProgramStatus(records, fg);
+
+  const rawApp =
+    (typeof fg.name === "string" && fg.name) ||
+    (typeof fg.argv0 === "string" && exeBasename(fg.argv0)) ||
+    (typeof fg.command === "string" && exeBasename(fg.command)) ||
+    (Array.isArray(fg.argv) && typeof fg.argv[0] === "string" && exeBasename(fg.argv[0])) ||
+    undefined;
+  const app = typeof rawApp === "string" && rawApp.length > 0 ? rawApp : undefined;
+
+  if (selected !== null) {
+    /** @type {DriverState} */
+    const state = VALID_DRIVER_STATES.has(selected.state)
+      ? /** @type {DriverState} */ (selected.state)
+      : "unknown";
+    const activeAt = truncateToWholeSecond(selected.updatedAt);
+    const changedAt = activeAt;
+
+    const activeMs = activeAt ? Date.parse(activeAt) : 0;
+    const flooredNowMs = Math.max(hostNowMs, activeMs);
+    const nowIso = truncateToWholeSecond(flooredNowMs) ?? new Date(flooredNowMs).toISOString();
+
+    /** @type {AgentObservation} */
+    const obs = { state, changedAt, activeAt, now: nowIso };
+    if (title !== undefined) obs.title = title;
+    if (app !== undefined) obs.app = app;
+    return obs;
+  }
+
+  const nowIso = truncateToWholeSecond(hostNowMs) ?? new Date(hostNowMs).toISOString();
+  /** @type {AgentObservation} */
+  const obs = {
+    state: "unknown",
+    changedAt: null,
+    activeAt: null,
+    now: nowIso,
+  };
+  if (title !== undefined) obs.title = title;
+  if (app !== undefined) obs.app = app;
+  return obs;
+}
+
+/**
  * @param {string} p
  * @returns {boolean}
  */
@@ -1117,8 +1187,6 @@ export function createDriver(deps = {}) {
   const apiRevisionCache = new Map();
   /** @type {Set<string>} */
   const shortBlockMethodHosts = new Set();
-  /** @type {Map<string, { state: DriverState, changedAt: string | null }>} */
-  const changedAtTracker = new Map();
   /** @type {Map<string, number>} */
   const remoteClockOffsetCache = new Map();
 
@@ -1128,14 +1196,6 @@ export function createDriver(deps = {}) {
    */
   function hostKey(host) {
     return host ?? "";
-  }
-
-  /**
-   * @param {RexRef} ref
-   * @returns {string}
-   */
-  function blockTrackerKey(ref) {
-    return `${hostKey(ref.host)}::${ref.sessionId}::${ref.blockId ?? ""}`;
   }
 
   /**
@@ -1549,9 +1609,7 @@ export function createDriver(deps = {}) {
    * @returns {Promise<AgentObservation | null>}
    */
   async function readStatus(ref, opts = {}) {
-    const trackerKey = blockTrackerKey(ref);
     if (!ref.blockId) {
-      changedAtTracker.delete(trackerKey);
       return null;
     }
 
@@ -1572,7 +1630,6 @@ export function createDriver(deps = {}) {
       (procRes.code !== 0 && isNotFoundError(procRes)) ||
       (titleRes.code !== 0 && isNotFoundError(titleRes))
     ) {
-      changedAtTracker.delete(trackerKey);
       return null;
     }
 
@@ -1601,71 +1658,18 @@ export function createDriver(deps = {}) {
     const hasLastExit = proc.last_exit !== null && proc.last_exit !== undefined;
 
     if (!fg || hasLastExit || isShellForeground(proc)) {
-      changedAtTracker.delete(trackerKey);
       return null;
     }
-
-    const records = Array.isArray(psRes.parsed)
-      ? psRes.parsed
-      : Array.isArray(psRes.parsed?.records)
-        ? psRes.parsed.records
-        : Array.isArray(psRes.parsed?.statuses)
-          ? psRes.parsed.statuses
-          : [];
-
-    const selected = selectProgramStatus(records, fg);
-    const title = extractTitle(titleRes);
-
-    const rawApp =
-      (typeof fg.name === "string" && fg.name) ||
-      (typeof fg.argv0 === "string" && exeBasename(fg.argv0)) ||
-      (typeof fg.command === "string" && exeBasename(fg.command)) ||
-      (Array.isArray(fg.argv) && typeof fg.argv[0] === "string" && exeBasename(fg.argv[0])) ||
-      undefined;
-    const app = typeof rawApp === "string" && rawApp.length > 0 ? rawApp : undefined;
 
     const serverNowRaw = psRes.parsed?.now ?? psRes.parsed?.server_time ?? null;
     const hostNowMs = await resolveHostNowMs(ref.host, ref.sessionId, serverNowRaw, opts.signal);
 
-    if (selected !== null) {
-      /** @type {DriverState} */
-      const state = VALID_DRIVER_STATES.has(selected.state)
-        ? /** @type {DriverState} */ (selected.state)
-        : "unknown";
-      const activeAt = truncateToWholeSecond(selected.updatedAt);
-      const prev = changedAtTracker.get(trackerKey);
-      let changedAt;
-      if (prev && prev.state === state && prev.changedAt !== null) {
-        changedAt = prev.changedAt;
-      } else {
-        changedAt = activeAt;
-        changedAtTracker.set(trackerKey, { state, changedAt });
-      }
-
-      const activeMs = activeAt ? Date.parse(activeAt) : 0;
-      const changedMs = changedAt ? Date.parse(changedAt) : 0;
-      const flooredNowMs = Math.max(hostNowMs, activeMs, changedMs);
-      const nowIso = truncateToWholeSecond(flooredNowMs) ?? new Date(flooredNowMs).toISOString();
-
-      /** @type {AgentObservation} */
-      const obs = { state, changedAt, activeAt, now: nowIso };
-      if (title !== undefined) obs.title = title;
-      if (app !== undefined) obs.app = app;
-      return obs;
-    }
-
-    changedAtTracker.delete(trackerKey);
-    const nowIso = truncateToWholeSecond(hostNowMs) ?? new Date(hostNowMs).toISOString();
-    /** @type {AgentObservation} */
-    const obs = {
-      state: "unknown",
-      changedAt: null,
-      activeAt: null,
-      now: nowIso,
-    };
-    if (title !== undefined) obs.title = title;
-    if (app !== undefined) obs.app = app;
-    return obs;
+    return buildStatusObservation({
+      programStatus: psRes.parsed,
+      process: proc,
+      title: extractTitle(titleRes),
+      hostNowMs,
+    });
   }
 
   /**
@@ -2448,7 +2452,10 @@ export function createDriver(deps = {}) {
         let attachEventSynced = false;
         /** @type {string | null} */
         let lastEmittedKey = null;
-        let queue = Promise.resolve();
+        /** @type {Promise<void> | null} */
+        let inFlight = null;
+        let pendingRefresh = false;
+        let pendingEmitUnknown = false;
 
         /**
          * @param {AgentObservation} obs
@@ -2469,6 +2476,7 @@ export function createDriver(deps = {}) {
         const finish = (emitNull, err = null) => {
           if (finished) return;
           finished = true;
+          pendingRefresh = false;
           clearAttachSyncTimer();
           signal?.removeEventListener("abort", onAbort);
           watchAc.abort();
@@ -2488,9 +2496,9 @@ export function createDriver(deps = {}) {
         const onAbort = () => finish(false);
         signal?.addEventListener("abort", onAbort, { once: true });
 
-        const enqueueRefresh = (emitUnknown = false) => {
-          queue = queue.then(async () => {
-            if (finished || watchAc.signal.aborted) return;
+        const runRefreshLoop = async (initialEmitUnknown) => {
+          let emitUnknown = initialEmitUnknown;
+          while (!finished && !watchAc.signal.aborted) {
             let obs;
             try {
               obs = await readStatus(ref, { signal: watchAc.signal });
@@ -2511,6 +2519,28 @@ export function createDriver(deps = {}) {
                 lastEmittedKey = key;
                 onChange(obs);
               }
+            }
+            if (!pendingRefresh) return;
+            emitUnknown = pendingEmitUnknown;
+            pendingRefresh = false;
+            pendingEmitUnknown = false;
+          }
+        };
+
+        const enqueueRefresh = (emitUnknown = false) => {
+          if (finished || watchAc.signal.aborted) return;
+          if (inFlight !== null) {
+            pendingRefresh = true;
+            pendingEmitUnknown = pendingEmitUnknown || emitUnknown;
+            return;
+          }
+          inFlight = runRefreshLoop(emitUnknown).finally(() => {
+            inFlight = null;
+            if (pendingRefresh && !finished && !watchAc.signal.aborted) {
+              const nextEmitUnknown = pendingEmitUnknown;
+              pendingRefresh = false;
+              pendingEmitUnknown = false;
+              enqueueRefresh(nextEmitUnknown);
             }
           });
         };
@@ -2606,7 +2636,9 @@ export function createDriver(deps = {}) {
 
         stream.onClose((code, stderrText) => {
           if (finished || watchAc.signal.aborted) return;
-          queue = queue.then(async () => {
+          pendingRefresh = false;
+          const wait = inFlight ?? Promise.resolve();
+          wait.then(async () => {
             if (finished || watchAc.signal.aborted) return;
             try {
               const obs = await readStatus(ref, { signal: watchAc.signal });
@@ -2715,7 +2747,6 @@ export function createDriver(deps = {}) {
 
     async close(session) {
       const ref = decodeRef(session);
-      changedAtTracker.delete(blockTrackerKey(ref));
 
       const args =
         ref.kind === "session"

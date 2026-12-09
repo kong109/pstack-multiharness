@@ -2328,4 +2328,29 @@ describe("preapprove and forgetTrust", () => {
     ).toEqual([]);
     expect(statSync(agyPath).mode & 0o777).toBe(0o644);
   });
+
+  test("preapprove remote probe readError preserves io.read host error message format", async () => {
+    const home = await makeTempDir("lane-trust-remote-readerr-");
+    const repo = join(home, "repo");
+    await mkdir(repo, { recursive: true });
+    // Create a directory at ~/.claude.json so fs.readFileSync fails with EISDIR in PREAPPROVE_PROBE_SCRIPT
+    await mkdir(join(home, ".claude.json"), { recursive: true });
+    const ctx = defaultContext({ cwd: home, env: { ...process.env, HOME: home } });
+    /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io} */
+    const remoteIo = {
+      ...ctx.local,
+      async read(hostPath) {
+        throw new Error(`failed to read "${hostPath}" on "remote-box": EISDIR: illegal operation on a directory`);
+      },
+    };
+    const warnings = await preapprove(remoteIo, {
+      kind: "claude",
+      repo,
+      worktree: repo,
+      workingDir: repo,
+      env: {},
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(`failed to read "${join(home, ".claude.json")}" on "remote-box":`);
+  });
 });

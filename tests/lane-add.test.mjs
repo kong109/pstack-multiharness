@@ -1675,4 +1675,55 @@ describe("lane add", () => {
     expect(steady.rexCalls.filter((c) => c.kind === "api call session.new_block").length).toBeLessThanOrEqual(5);
     expect(steady.rexCalls.length).toBeLessThanOrEqual(28);
   }, 20_000);
+
+  test("lane add --remote handles >1 MiB git fetch stderr in REMOTE_PREPARE_SCRIPT without ENOBUFS", async () => {
+    const root = makeTempDir("lane-add-remote-big-fetch-");
+    const { repoDir } = initRepoWithOrigin(root, "big-fetch-proj");
+    const remoteProjectsDir = join(root, "remote-projects");
+    mkdirSync(remoteProjectsDir, { recursive: true });
+
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+    const noisyBin = join(root, "noisy-bin");
+    mkdirSync(noisyBin, { recursive: true });
+    writeExecutableScript(
+      join(noisyBin, "git"),
+      [
+        "#!/bin/sh",
+        'case " $* " in *" fetch "*)',
+        `  "${process.execPath}" -e 'process.stderr.write("r".repeat(1200 * 1024) + "\\n")'`,
+        "  ;;",
+        "esac",
+        `exec "${realGit}" "$@"`,
+      ].join("\n"),
+    );
+
+    const h = makeHarness({ root, repoDir, stdin: "" });
+    writeUserConfig(
+      h.configDir,
+      [
+        "hosts:",
+        "  box:",
+        "    rex: box-rex",
+        "    os: linux",
+        `    projects: "${remoteProjectsDir}"`,
+      ].join("\n"),
+    );
+    const origIoFor = h.ctx.ioFor;
+    h.ctx.ioFor = async (host, mux) => {
+      const io = await origIoFor(host, mux);
+      if (host === "local") return io;
+      return {
+        ...io,
+        exec(argv, opts) {
+          return io.exec(argv, {
+            ...opts,
+            env: { ...(opts?.env ?? {}), PATH: `${noisyBin}:${process.env.PATH}` },
+          });
+        },
+      };
+    };
+
+    expect(await h.run(["add", "--remote", "box", "--background", "-C", "big-fetch"])).toBe(0);
+    expect(existsSync(join(remoteProjectsDir, "big-fetch-proj__worktrees", "big-fetch"))).toBe(true);
+  }, 20_000);
 });

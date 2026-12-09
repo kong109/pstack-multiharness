@@ -1306,11 +1306,13 @@ export function createDriver(deps = {}) {
     const key = hostKey(host);
     const hasLocalBlock =
       host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0;
-    if (defaultSession === null && !hasLocalBlock && !workingSessionCache.has(key)) {
+    if (defaultSession === null && !hasLocalBlock) {
       const first = list.find((s) => typeof (s?.session_id ?? s?.id) === "string" && (s?.session_id ?? s?.id).length > 0);
       const firstId = first ? (first.session_id ?? first.id) : null;
       if (firstId) {
         workingSessionCache.set(key, firstId);
+      } else {
+        workingSessionCache.delete(key);
       }
     }
     return list;
@@ -2948,11 +2950,15 @@ export function createDriver(deps = {}) {
       }
 
       const orderedSessionIds = await orderSessionIds(host, sessions);
-      const inspected = await Promise.all(orderedSessionIds.map((sid) => inspectSession(host, sid)));
+      const inspected = await Promise.allSettled(orderedSessionIds.map((sid) => inspectSession(host, sid)));
 
       for (let idx = 0; idx < orderedSessionIds.length; idx += 1) {
         const sid = orderedSessionIds[idx];
-        const insp = inspected[idx];
+        const outcome = inspected[idx];
+        if (outcome.status === "rejected") {
+          throw outcome.reason;
+        }
+        const insp = outcome.value;
         if (!insp) continue;
         for (const win of extractWindowsList(insp)) {
           const wLabel = win?.label ?? win?.name;

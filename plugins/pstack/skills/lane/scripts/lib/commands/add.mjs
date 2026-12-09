@@ -157,24 +157,34 @@ const FOREACH_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 
 const REMOTE_PREPARE_SCRIPT = [
+  "(()=>{",
   'const fs=require("node:fs"),{spawnSync}=require("node:child_process");',
   "const p=JSON.parse(process.argv[1]);",
   'const env=Object.assign({},process.env,{GIT_TERMINAL_PROMPT:"0"});',
-  'const git=(a)=>spawnSync("git",["-C",p.repo,...a],{encoding:"utf8",env});',
-  'const gitRo=(a)=>spawnSync("git",["--no-optional-locks","-C",p.repo,...a],{encoding:"utf8",env});',
-  'const detail=(r)=>(String(r.stderr||"").trim()||String(r.stdout||"").trim()||("exit "+r.status));',
+  "const opts={encoding:\"utf8\",env,maxBuffer:64*1024*1024};",
+  'const git=(a)=>spawnSync("git",["-C",p.repo,...a],opts);',
+  'const gitRo=(a)=>spawnSync("git",["--no-optional-locks","-C",p.repo,...a],opts);',
+  'const write=(o)=>process.stdout.write(JSON.stringify(o));',
+  'const clip=(s)=>String(s||"").trim().slice(-16384);',
+  'const detail=(r)=>(clip(r.stderr)||clip(r.stdout)||("exit "+r.status));',
   'const fetched=git(["fetch","origin"]);',
-  'if(fetched.status!==0){process.stdout.write(JSON.stringify({fetchError:"git fetch origin: "+detail(fetched)}));process.exit(0);}',
+  'if(fetched.error){write({spawnError:fetched.error.message||String(fetched.error)});return;}',
+  'if(fetched.status!==0){write({fetchError:"git fetch origin: "+detail(fetched)});return;}',
   'let wtState="missing";',
-  "try{const s=fs.lstatSync(p.wtDir);wtState=s.isDirectory()?(fs.readdirSync(p.wtDir).length===0?\"empty\":\"nonempty\"):\"file\";}catch(e){if(!e||e.code!==\"ENOENT\"){process.stdout.write(JSON.stringify({inspectError:String(e&&e.message||e)}));process.exit(0);}}",
-  'if(wtState!=="missing"){process.stdout.write(JSON.stringify({wtState}));process.exit(0);}',
-  'const branchExisted=gitRo(["show-ref","--verify","--quiet","refs/heads/"+p.branch]).status===0;',
+  "try{const s=fs.lstatSync(p.wtDir);wtState=s.isDirectory()?(fs.readdirSync(p.wtDir).length===0?\"empty\":\"nonempty\"):\"file\";}catch(e){if(!e||e.code!==\"ENOENT\"){write({inspectError:String(e&&e.message||e)});return;}}",
+  'if(wtState!=="missing"){write({wtState});return;}',
+  'const brCheck=gitRo(["show-ref","--verify","--quiet","refs/heads/"+p.branch]);',
+  'if(brCheck.error){write({spawnError:brCheck.error.message||String(brCheck.error)});return;}',
+  "const branchExisted=brCheck.status===0;",
   "const out={wtState,branchExisted};",
   "if(p.remoteBranchSpec){",
   '  const ref="refs/remotes/"+p.remoteBranchSpec.remote+"/"+p.remoteBranchSpec.branch;',
-  '  if(gitRo(["rev-parse","--verify","--quiet",ref]).status!==0){',
+  '  const refCheck=gitRo(["rev-parse","--verify","--quiet",ref]);',
+  '  if(refCheck.error){write({spawnError:refCheck.error.message||String(refCheck.error)});return;}',
+  "  if(refCheck.status!==0){",
   '    const rf=git(["fetch",p.remoteBranchSpec.remote,"refs/heads/"+p.remoteBranchSpec.branch+":"+ref]);',
-  '    if(rf.status!==0){process.stdout.write(JSON.stringify({fetchError:"git fetch "+p.remoteBranchSpec.remote+": "+detail(rf)}));process.exit(0);}',
+  '    if(rf.error){write({spawnError:rf.error.message||String(rf.error)});return;}',
+  '    if(rf.status!==0){write({fetchError:"git fetch "+p.remoteBranchSpec.remote+": "+detail(rf)});return;}',
   "  }",
   "  if(branchExisted){",
   '    const ls=gitRo(["rev-parse","--verify","--quiet","refs/heads/"+p.branch]);',
@@ -186,7 +196,8 @@ const REMOTE_PREPARE_SCRIPT = [
   '  out.originBaseExists=gitRo(["rev-parse","--verify","--quiet","refs/remotes/origin/"+p.base]).status===0;',
   '  out.baseExists=out.originBaseExists?false:gitRo(["rev-parse","--verify","--quiet",p.base]).status===0;',
   "}",
-  "process.stdout.write(JSON.stringify(out));",
+  "write(out);",
+  "})();",
 ].join("");
 
 /**
@@ -2923,6 +2934,9 @@ async function createRemoteLane(context, params) {
     prep = JSON.parse(prepRes.stdout);
   } catch {
     throw new LaneError("error", `Failed to parse remote repository probe for '${remoteRepo}' on '${host}'`);
+  }
+  if (prep.spawnError) {
+    throw new LaneError("error", `failed to run "git": ${prep.spawnError}`);
   }
   if (prep.fetchError) {
     throw new LaneError("error", prep.fetchError);

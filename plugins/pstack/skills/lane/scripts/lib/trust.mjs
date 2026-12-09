@@ -69,11 +69,12 @@ const CANONICALIZE_SCRIPT =
   'const fs=require("node:fs");process.stdout.write(JSON.stringify(process.argv.slice(1).map((d)=>{try{return fs.realpathSync(d)}catch{return null}})))';
 
 const PREAPPROVE_PROBE_SCRIPT = [
+  "(()=>{",
   'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");',
   "const cfg=JSON.parse(process.argv[1]);",
   "const rawDirs=process.argv.slice(2);",
   "const home=cfg.home||os.homedir();",
-  'if(!home){console.log(JSON.stringify({error:"cannot determine home directory"}));process.exit(0);}',
+  'if(!home){process.stdout.write(JSON.stringify({error:"cannot determine home directory"}));return;}',
   "let storePath=cfg.storePath;",
   "if(!storePath){",
   "  if(cfg.override){",
@@ -89,6 +90,7 @@ const PREAPPROVE_PROBE_SCRIPT = [
   "let existing=null,readError=null;",
   'try{existing=fs.readFileSync(storePath,"utf8");}catch(e){if(!e||e.code!=="ENOENT"){readError=String(e&&e.message||e);}}',
   "process.stdout.write(JSON.stringify({home,storePath,canonical,existing,readError}));",
+  "})();",
 ].join("");
 
 const INSPECT_PATH_SCRIPT = `
@@ -1814,13 +1816,16 @@ export async function preapprove(io, opts) {
 
       if (probed && typeof probed === "object") {
         if (probed.error) throw new Error(probed.error);
-        if (probed.readError) throw new Error(probed.readError);
         storePath = resolveStorePath(store, {
           io,
           home: probed.home,
           env: opts.env,
           workingDir: opts.workingDir,
         });
+        if (probed.readError) {
+          await io.read(storePath);
+          throw new Error(`failed to read "${storePath}": ${probed.readError}`);
+        }
         dirs = [];
         const canonical = Array.isArray(probed.canonical) ? probed.canonical : [];
         for (let i = 0; i < uniqueRaw.length; i++) {

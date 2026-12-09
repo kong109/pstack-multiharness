@@ -2001,6 +2001,7 @@ export function createDriver(deps = {}) {
     }
 
     const { stateRes, win, detect } = tuple;
+    const rawState = typeof stateRes?.state === "string" ? stateRes.state : "none";
     const stateAtNs =
       typeof stateRes?.agent_state_at === "number" && Number.isFinite(stateRes.agent_state_at)
         ? stateRes.agent_state_at
@@ -2018,10 +2019,11 @@ export function createDriver(deps = {}) {
       return null;
     }
 
+    const isUnknownObs = rawState === "none" || !(stateAtNs > 0);
     let hostNowMs;
     if (stateAtNs > 0 && evidenceAgeMs !== null) {
       hostNowMs = Math.floor(stateAtNs / 1e6) + evidenceAgeMs;
-    } else if (ref.host === null) {
+    } else if (!isUnknownObs || ref.host === null) {
       hostNowMs = now().getTime();
     } else if (remoteClockOffsetCache.has(hostKey(ref.host))) {
       hostNowMs = now().getTime() + /** @type {number} */ (remoteClockOffsetCache.get(hostKey(ref.host)));
@@ -3005,6 +3007,9 @@ export function createDriver(deps = {}) {
         let refreshing = false;
         let pendingRefresh = false;
         let pendingEmitUnknown = false;
+        let streamClosed = false;
+        /** @type {Error | null} */
+        let streamCloseErr = null;
         /** @type {ReturnType<typeof setInterval> | null} */
         let livenessTimer = null;
 
@@ -3059,7 +3064,13 @@ export function createDriver(deps = {}) {
                 obs = await readStatus(ref, { signal: watchAc.signal });
               } catch (err) {
                 if (!finished && !watchAc.signal.aborted) {
-                  finish(false, wrapTransportError(err, "tuios watch status refresh failed"));
+                  finish(
+                    false,
+                    wrapTransportError(
+                      err,
+                      streamClosed ? "tuios subscribe stream disconnected" : "tuios watch status refresh failed",
+                    ),
+                  );
                 }
                 return;
               }
@@ -3075,6 +3086,15 @@ export function createDriver(deps = {}) {
                   onChange(obs);
                 }
               }
+            }
+            if (streamClosed && !finished && !watchAc.signal.aborted) {
+              finish(
+                false,
+                new LaneError(
+                  "error",
+                  `tuios subscribe stream closed unexpectedly${streamCloseErr ? `: ${streamCloseErr.message}` : ""}`,
+                ),
+              );
             }
           } finally {
             refreshing = false;
@@ -3106,27 +3126,9 @@ export function createDriver(deps = {}) {
 
         sub.onClose((closeErr) => {
           if (finished || watchAc.signal.aborted) return;
-          void (async () => {
-            try {
-              const obs = await readStatus(ref, { signal: watchAc.signal });
-              if (finished || watchAc.signal.aborted) return;
-              if (obs === null) {
-                finish(true);
-              } else {
-                finish(
-                  false,
-                  new LaneError(
-                    "error",
-                    `tuios subscribe stream closed unexpectedly${closeErr ? `: ${closeErr.message}` : ""}`,
-                  ),
-                );
-              }
-            } catch (err) {
-              if (!finished && !watchAc.signal.aborted) {
-                finish(false, wrapTransportError(err, "tuios subscribe stream disconnected"));
-              }
-            }
-          })();
+          streamClosed = true;
+          streamCloseErr = closeErr ?? null;
+          scheduleRefresh(false);
         });
 
         if (typeof timings.watchLivenessPollMs === "number" && timings.watchLivenessPollMs > 0) {
@@ -3146,6 +3148,10 @@ export function createDriver(deps = {}) {
       const ref = decodeRef(session);
 
       try {
+        if (ref.kind === "session") {
+          const live = await findSessionForRef(ref);
+          return live !== null;
+        }
         if (ref.windowId) {
           await withResolvedWindowSession(ref, (sessionName) =>
             transport.call(ref.host, "get-window", { session: sessionName, window: ref.windowId }),
@@ -3223,17 +3229,27 @@ export function createDriver(deps = {}) {
       let resolvedSession;
 
       try {
-        if (ref.windowId) {
+        if (ref.kind === "session") {
+          const live = await findSessionForRef(ref);
+          if (!live) {
+            throw new LaneError("notFound", `focus target "${ref.windowId ?? ref.session}" not found`);
+          }
+          resolvedSession = live.session;
+          const liveIds = new Set(
+            live.windows.map((w) => extractWindowId(w)).filter((id) => typeof id === "string"),
+          );
+          const targetWindowId =
+            ref.windowId && liveIds.has(ref.windowId)
+              ? ref.windowId
+              : (refPaneIds(ref).find((id) => liveIds.has(id)) ?? null);
+          if (targetWindowId) {
+            await transport.call(ref.host, "focus-window", { session: resolvedSession, window: targetWindowId });
+          }
+        } else if (ref.windowId) {
           const { sessionName } = await withResolvedWindowSession(ref, (sName) =>
             transport.call(ref.host, "focus-window", { session: sName, window: ref.windowId }),
           );
           resolvedSession = sessionName;
-        } else if (ref.kind === "session") {
-          const live = await findSessionForRef(ref);
-          if (!live) {
-            throw new LaneError("notFound", `focus target "${ref.session}" not found`);
-          }
-          resolvedSession = live.session;
         } else {
           throw new LaneError("notFound", "cannot focus a reference without a windowId");
         }
@@ -3352,6 +3368,9 @@ export function createDriver(deps = {}) {
 
       if (!callerPaneId) return false;
 
+      const refIds = refPaneIds(ref);
+      if (refIds.length === 0 || !refIds.includes(callerPaneId)) return false;
+
       let live;
       try {
         live = await findSessionForRef(ref);
@@ -3361,32 +3380,7 @@ export function createDriver(deps = {}) {
       }
       if (!live) return false;
 
-      const windows = live.windows;
-      const callerWin = windows.find((w) => extractWindowId(w) === callerPaneId);
-      if (!callerWin) return false;
-
-      if (ref.kind === "session") return true;
-      if (ref.kind === "pane") return ref.windowId !== null && callerPaneId === ref.windowId;
-
-      if (Array.isArray(ref.paneIds) && ref.paneIds.length > 0 && ref.paneIds.includes(callerPaneId)) {
-        return true;
-      }
-      if (ref.windowId !== null && callerPaneId === ref.windowId) {
-        return true;
-      }
-      if (ref.workspace !== null && callerWin.workspace === ref.workspace) {
-        const windowIds = new Set(
-          windows
-            .filter((w) => w?.workspace === ref.workspace)
-            .map((w) => extractWindowId(w))
-            .filter((id) => typeof id === "string"),
-        );
-        const refIds = refPaneIds(ref);
-        if (refIds.length === 0 || refIds.some((id) => windowIds.has(id))) {
-          return true;
-        }
-      }
-      return false;
+      return live.windows.some((w) => extractWindowId(w) === callerPaneId);
     },
 
     async find(host, name) {

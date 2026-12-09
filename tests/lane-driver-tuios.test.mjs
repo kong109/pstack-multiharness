@@ -625,7 +625,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       expect(calls).toContainEqual(
         expect.objectContaining({
           host,
-          verb: "get-window",
+          verb: "focus-window",
           params: { session: "sess-new", window: "win-s1" },
         }),
       );
@@ -2235,6 +2235,300 @@ describe("tuios driver Overseer Ruling 2 stateless rules (Rules 1-6)", () => {
     }
     expect(calls).toEqual([]);
   });
+
+  test("Rule 4 (Act-on 1): isCurrent checks strict pane membership for window and session refs", async () => {
+    const { transport } = createFakeTransport({
+      call(h, verb, params) {
+        if (verb === "list-sessions") {
+          return { sessions: [{ name: "shared-ws-sess" }, { name: "multi-sess" }] };
+        }
+        if (verb === "list-windows") {
+          if (params.session === "shared-ws-sess") {
+            return {
+              windows: [
+                { window_id: "w-lane-1", workspace: 2 },
+                { window_id: "w-unrelated-same-ws", workspace: 2 },
+              ],
+            };
+          }
+          if (params.session === "multi-sess") {
+            return {
+              windows: [
+                { window_id: "w-s1", workspace: 1 },
+                { window_id: "w-s2", workspace: 1 },
+                { window_id: "w-s-unrelated", workspace: 1 },
+              ],
+            };
+          }
+          throw rpcError("session_not_found", "not found");
+        }
+        return {};
+      },
+    });
+
+    const winRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "shared-ws-sess",
+      windowId: "w-lane-1",
+      workspace: 2,
+      paneIds: ["w-lane-1"],
+    });
+    const sessRef = encodeRef({
+      v: 1,
+      kind: "session",
+      host: null,
+      session: "multi-sess",
+      windowId: "w-s1",
+      workspace: 1,
+      paneIds: ["w-s1", "w-s2"],
+    });
+
+    const inPane = (paneId) => createDriver({ transport, env: { TUIOS_ENV: "1", TUIOS_PANE_ID: paneId } });
+
+    expect(await inPane("w-lane-1").isCurrent(winRef)).toBe(true);
+    expect(await inPane("w-unrelated-same-ws").isCurrent(winRef)).toBe(false);
+
+    expect(await inPane("w-s1").isCurrent(sessRef)).toBe(true);
+    expect(await inPane("w-s2").isCurrent(sessRef)).toBe(true);
+    expect(await inPane("w-s-unrelated").isCurrent(sessRef)).toBe(false);
+  });
+
+  test("Rule 4 + A5 (Act-on 2): 2-pane session stays alive and focusable when primary pane closes", async () => {
+    /** @type {Map<string, Set<string>>} */
+    const sessions = new Map();
+    let seq = 0;
+    const focusedCalls = [];
+    const switchedCalls = [];
+
+    const { transport } = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "list-sessions") {
+          return { sessions: [...sessions.keys()].map((name) => ({ name })) };
+        }
+        if (verb === "new-session") {
+          sessions.set(params.name, new Set());
+          return { session: params.name };
+        }
+        if (verb === "new-window" || verb === "split-window") {
+          const wins = sessions.get(params.session);
+          if (!wins) throw rpcError("session_not_found", "no session");
+          const id = `pane-${++seq}`;
+          wins.add(id);
+          return { window_id: id, workspace: params.workspace ?? 1 };
+        }
+        if (verb === "list-windows") {
+          const wins = sessions.get(params.session);
+          if (!wins) throw rpcError("session_not_found", "no session");
+          return {
+            shell: "zsh",
+            windows: [...wins].map((id) => ({ window_id: id, workspace: 1 })),
+          };
+        }
+        if (verb === "list-workspaces") {
+          return { current_workspace: 1, workspaces: [] };
+        }
+        if (verb === "close-window") {
+          const wins = sessions.get(params.session);
+          if (!wins || !wins.has(params.window)) throw rpcError("window_not_found", "gone");
+          wins.delete(params.window);
+          return {};
+        }
+        if (verb === "focus-window") {
+          const wins = sessions.get(params.session);
+          if (!wins || !wins.has(params.window)) throw rpcError("window_not_found", "gone");
+          focusedCalls.push({ session: params.session, window: params.window });
+          return {};
+        }
+        if (verb === "switch-session") {
+          switchedCalls.push({ name: params.name });
+          throw rpcError("needs_client", "detached");
+        }
+        return {};
+      },
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = await driver.open(null, {
+      name: "two-pane-sess",
+      cwd: "/repo",
+      mode: "session",
+      focus: false,
+      windows: [{ panes: [{ agent: true }, { split: "horizontal" }] }],
+    });
+    const decoded = decodeRef(ref);
+    expect(decoded.kind).toBe("session");
+    expect(decoded.paneIds?.length).toBe(2);
+    const primaryId = decoded.windowId;
+    const siblingId = decoded.paneIds?.find((id) => id !== primaryId);
+    expect(siblingId).toBeTruthy();
+
+    await transport.call(null, "close-window", { session: decoded.session, window: primaryId });
+
+    expect(await driver.alive(ref)).toBe(true);
+    await driver.focus(ref);
+    expect(focusedCalls.at(-1)).toEqual({ session: decoded.session, window: siblingId });
+    expect(switchedCalls.at(-1)).toEqual({ name: decoded.session });
+
+    await transport.call(null, "close-window", { session: decoded.session, window: siblingId });
+
+    expect(await driver.alive(ref)).toBe(false);
+    await expect(driver.focus(ref)).rejects.toMatchObject({ kind: "notFound" });
+  });
+
+  test("Rule 3 (Act-on 3): watch onClose serializes with in-flight readStatus (max concurrency 1)", async () => {
+    for (const goneAfterClose of [false, true]) {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let stateCalls = 0;
+      let alive = true;
+      /** @type {(() => void) | null} */
+      let releaseFirst = null;
+      const firstStarted = new Promise((resolve) => {
+        releaseFirst = resolve;
+      });
+      /** @type {(() => void) | null} */
+      let unblockFirst = null;
+      const firstGate = new Promise((resolve) => {
+        unblockFirst = resolve;
+      });
+
+      const { transport, subs } = createFakeTransport({
+        async call(h, verb) {
+          if (verb === "list-windows") {
+            return { windows: alive ? [{ window_id: "w-ser", title: "Agent" }] : [] };
+          }
+          if (verb === "list-sessions") {
+            return { sessions: [{ name: "ser-sess" }] };
+          }
+          if (verb === "get-agent-state") {
+            stateCalls += 1;
+            inFlight += 1;
+            if (inFlight > maxInFlight) maxInFlight = inFlight;
+            try {
+              if (stateCalls === 1) {
+                releaseFirst?.();
+                await firstGate;
+              }
+              if (!alive) throw rpcError("window_not_found", "gone");
+              return { state: "working", agent_state_at: 1_760_000_000_000_000_000, evidence_age_ms: 50 };
+            } finally {
+              inFlight -= 1;
+            }
+          }
+          if (verb === "get-window") {
+            if (!alive) throw rpcError("window_not_found", "gone");
+            return { window_id: "w-ser", title: "Agent" };
+          }
+          if (verb === "explain-agent-detect") {
+            return { process: { comm: "claude" } };
+          }
+          return {};
+        },
+      });
+
+      const driver = createDriver({ transport, env: {}, timings: { watchLivenessPollMs: 0 } });
+      const ref = encodeRef({
+        v: 1,
+        kind: "window",
+        host: null,
+        session: "ser-sess",
+        windowId: "w-ser",
+        workspace: 1,
+      });
+
+      const seen = [];
+      const ac = new AbortController();
+      const watchP = driver.watch(ref, (obs) => seen.push(obs), ac.signal);
+
+      await firstStarted;
+      expect(inFlight).toBe(1);
+
+      if (goneAfterClose) alive = false;
+      subs[0].emitClose(new Error("eof"));
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(maxInFlight).toBe(1);
+      expect(stateCalls).toBe(1);
+
+      unblockFirst?.();
+
+      if (goneAfterClose) {
+        await watchP;
+        expect(seen.at(-1)).toBeNull();
+      } else {
+        await expect(watchP).rejects.toThrow(LaneError);
+        expect(stateCalls).toBe(2);
+      }
+      expect(maxInFlight).toBe(1);
+    }
+  });
+
+  test("Rule 1 (Consider 1): remote non-unknown observation without evidence_age_ms ignores remoteClockOffsetCache", async () => {
+    const localClockMs = Date.parse("2026-06-01T10:00:00.000Z");
+    const stateAtMs = Date.parse("2026-06-01T09:59:50.000Z");
+    let mode = "unknown";
+    let execCount = 0;
+
+    const { transport } = createFakeTransport({
+      call(h, verb) {
+        if (verb === "get-agent-state") {
+          if (mode === "unknown") {
+            return { state: "none", agent_state_at: 0, evidence_age_ms: null };
+          }
+          return { state: "working", agent_state_at: stateAtMs * 1e6, evidence_age_ms: null };
+        }
+        if (verb === "get-window") return { window_id: "w-clk", title: "Agent" };
+        if (verb === "explain-agent-detect") return { process: { comm: "claude" } };
+        if (verb === "exec") {
+          execCount += 1;
+          return {
+            exit: 0,
+            stdout: Buffer.from(`${Math.floor(Date.parse("2026-06-01T10:15:00.000Z") / 1000)}\n`).toString("base64"),
+            stderr: "",
+          };
+        }
+        return {};
+      },
+    });
+
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: "linux-box",
+      session: "s",
+      windowId: "w-clk",
+      workspace: 1,
+    });
+
+    const warmDriver = createDriver({
+      transport,
+      env: {},
+      now: () => new Date(localClockMs),
+      hostOsByHost: { "linux-box": "linux" },
+    });
+    const coldDriver = createDriver({
+      transport,
+      env: {},
+      now: () => new Date(localClockMs),
+      hostOsByHost: { "linux-box": "linux" },
+    });
+
+    mode = "unknown";
+    const unknownObs = await warmDriver.status(ref);
+    expect(unknownObs?.now).toBe("2026-06-01T10:15:00.000Z");
+    expect(execCount).toBe(1);
+
+    mode = "working";
+    const warmObs = await warmDriver.status(ref);
+    const coldObs = await coldDriver.status(ref);
+    assertObservationInvariants(warmObs);
+    assertObservationInvariants(coldObs);
+    expect(warmObs).toEqual(coldObs);
+    expect(warmObs?.now).toBe("2026-06-01T10:00:00.000Z");
+    expect(execCount).toBe(1);
+  });
 });
 
 function probeLocalTuios() {
@@ -2650,6 +2944,123 @@ describe("tuios driver real-tuios conformance on controller", () => {
       } finally {
         if (oldRef) await freshDriver().close(oldRef).catch(() => {});
         if (newRef) await freshDriver().close(newRef).catch(() => {});
+        const listed = await rawTuiosCall(sockPath, "list-sessions", {}).catch(() => ({ sessions: [] }));
+        for (const s of Array.isArray(listed?.sessions) ? listed.sessions : []) {
+          if (typeof s?.name === "string" && s.name.startsWith(prefix)) {
+            await rawTuiosCall(sockPath, "kill-session", { session: s.name }).catch(() => {});
+          }
+        }
+        const verify = await rawTuiosCall(sockPath, "list-sessions", {});
+        const remaining = (Array.isArray(verify?.sessions) ? verify.sessions : []).filter(
+          (s) => typeof s?.name === "string" && s.name.startsWith(prefix),
+        );
+        expect(remaining).toEqual([]);
+      }
+    },
+    30_000,
+  );
+
+  const liveR2FixesTitle = localTuios.available
+    ? "live tuios (Act-on 1 & 2): pane-membership isCurrent and surviving 2-pane session alive/focus"
+    : `live tuios (Act-on 1 & 2): isCurrent and 2-pane session survival [skipped: ${localTuios.reason}]`;
+
+  test.skipIf(!localTuios.available)(
+    liveR2FixesTitle,
+    async () => {
+      const sockPath = /** @type {string} */ (localTuios.socket);
+      const runId = randomBytes(3).toString("hex");
+      const prefix = `probe-62-r2fix-${runId}-`;
+      const hostSessName = `${prefix}winhost`;
+      const multiSessName = `${prefix}multi`;
+
+      const isolatedEnv = { ...process.env };
+      delete isolatedEnv.TUIOS_PANE_ID;
+      delete isolatedEnv.TUIOS_SESSION;
+      delete isolatedEnv.TUIOS_ENV;
+      isolatedEnv.TUIOS_SOCKET = sockPath;
+
+      const freshDriver = (extraEnv = {}) => createDriver({ env: { ...isolatedEnv, ...extraEnv } });
+      const stayArgv = [process.execPath, "-e", "setTimeout(()=>process.exit(0),30000)"];
+
+      /** @type {string | null} */
+      let winRef = null;
+      /** @type {string | null} */
+      let sessRef = null;
+      try {
+        // Act-on 1 (window ref): unrelated pane sharing the same workspace must return isCurrent === false
+        winRef = await freshDriver().open(null, {
+          name: `${prefix}lane-win`,
+          cwd: tmpdir(),
+          mode: "window",
+          group: { project: hostSessName },
+          focus: false,
+          windows: [{ panes: [{ argv: stayArgv, agent: true }] }],
+        });
+        const winDecoded = decodeRef(winRef);
+        expect(winDecoded.kind).toBe("window");
+        expect(winDecoded.session).toBe(hostSessName);
+        expect(winDecoded.windowId).toBeTruthy();
+
+        const extraWin = await rawTuiosCall(sockPath, "split-window", {
+          session: winDecoded.session,
+          window: winDecoded.windowId,
+          side: "right",
+          focus: false,
+          cwd: tmpdir(),
+          command: stayArgv,
+          close_on_exit: true,
+        });
+        const extraWinId = extraWin?.window_id ?? extraWin?.id;
+        expect(typeof extraWinId).toBe("string");
+
+        expect(await freshDriver({ TUIOS_ENV: "1", TUIOS_PANE_ID: winDecoded.windowId }).isCurrent(winRef)).toBe(true);
+        expect(await freshDriver({ TUIOS_ENV: "1", TUIOS_PANE_ID: extraWinId }).isCurrent(winRef)).toBe(false);
+
+        // Act-on 1 (session ref) & Act-on 2 (2-pane session survives primary pane close)
+        sessRef = await freshDriver().open(null, {
+          name: multiSessName,
+          cwd: tmpdir(),
+          mode: "session",
+          focus: false,
+          windows: [{ panes: [{ argv: stayArgv, agent: true }, { argv: stayArgv, split: "horizontal" }] }],
+        });
+        const sessDecoded = decodeRef(sessRef);
+        expect(sessDecoded.kind).toBe("session");
+        expect(sessDecoded.paneIds?.length).toBe(2);
+        const primaryId = /** @type {string} */ (sessDecoded.windowId);
+        const siblingId = /** @type {string} */ (sessDecoded.paneIds?.find((id) => id !== primaryId));
+        expect(siblingId).toBeTruthy();
+
+        const extraSessPane = await rawTuiosCall(sockPath, "split-window", {
+          session: sessDecoded.session,
+          window: siblingId,
+          side: "down",
+          focus: false,
+          cwd: tmpdir(),
+          command: stayArgv,
+          close_on_exit: true,
+        });
+        const extraSessPaneId = extraSessPane?.window_id ?? extraSessPane?.id;
+        expect(typeof extraSessPaneId).toBe("string");
+
+        expect(await freshDriver({ TUIOS_ENV: "1", TUIOS_PANE_ID: primaryId }).isCurrent(sessRef)).toBe(true);
+        expect(await freshDriver({ TUIOS_ENV: "1", TUIOS_PANE_ID: siblingId }).isCurrent(sessRef)).toBe(true);
+        expect(await freshDriver({ TUIOS_ENV: "1", TUIOS_PANE_ID: extraSessPaneId }).isCurrent(sessRef)).toBe(false);
+
+        // Close primary pane: session lane must remain alive and focusable via surviving sibling
+        await rawTuiosCall(sockPath, "close-window", { session: sessDecoded.session, window: primaryId });
+        expect(await freshDriver().alive(sessRef)).toBe(true);
+        await freshDriver().focus(sessRef);
+        const afterFocus = await rawTuiosCall(sockPath, "list-windows", { session: sessDecoded.session });
+        expect(afterFocus?.focused_window_id).toBe(siblingId);
+
+        // Close surviving sibling pane: even with extraSessPaneId still in the session, ref.paneIds are all gone
+        await rawTuiosCall(sockPath, "close-window", { session: sessDecoded.session, window: siblingId });
+        expect(await freshDriver().alive(sessRef)).toBe(false);
+        await expect(freshDriver().focus(sessRef)).rejects.toMatchObject({ kind: "notFound" });
+      } finally {
+        if (winRef) await freshDriver().close(winRef).catch(() => {});
+        if (sessRef) await freshDriver().close(sessRef).catch(() => {});
         const listed = await rawTuiosCall(sockPath, "list-sessions", {}).catch(() => ({ sessions: [] }));
         for (const s of Array.isArray(listed?.sessions) ? listed.sessions : []) {
           if (typeof s?.name === "string" && s.name.startsWith(prefix)) {

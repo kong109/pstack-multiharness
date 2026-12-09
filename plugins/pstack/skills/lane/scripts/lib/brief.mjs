@@ -3,29 +3,50 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 
 import { splitShellWords } from "./agents.mjs";
 import { LaneError } from "./errors.mjs";
 import { parseYaml } from "./yaml.mjs";
 
-const TRANSLITERATE_MAP = new Map([
-  ["ß", "ss"],
-  ["æ", "ae"],
-  ["Æ", "ae"],
-  ["œ", "oe"],
-  ["Œ", "oe"],
-  ["ø", "o"],
-  ["Ø", "o"],
-  ["ł", "l"],
-  ["Ł", "l"],
-  ["đ", "d"],
-  ["Đ", "d"],
-  ["ð", "d"],
-  ["Ð", "d"],
-  ["þ", "th"],
-  ["Þ", "th"],
-]);
+const SILENT_UNDEFINED = Symbol("silent_undefined");
+const FLOAT_TAG = Symbol("float");
+
+/**
+ * @typedef {{ [FLOAT_TAG]: number }} FloatBox
+ */
+
+/**
+ * @param {number} n
+ * @returns {FloatBox}
+ */
+function makeFloat(n) {
+  return { [FLOAT_TAG]: n };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is FloatBox}
+ */
+function isFloatBox(value) {
+  return typeof value === "object" && value !== null && Object.hasOwn(value, FLOAT_TAG);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function unwrapNumber(value) {
+  return isFloatBox(value) ? value[FLOAT_TAG] : value;
+}
+
+/**
+ * @param {number} n
+ * @returns {string}
+ */
+function formatFloat(n) {
+  return Number.isInteger(n) ? `${n}.0` : String(n);
+}
 
 /**
  * @typedef {import("./types.mjs").Command} Command
@@ -80,6 +101,7 @@ export const briefFlags = Object.freeze([
  */
 function isPlainObject(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  if (Object.hasOwn(value, FLOAT_TAG)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
@@ -255,10 +277,10 @@ function getLookupPath(env) {
 /**
  * @param {string} bin
  * @param {Record<string, string | undefined> | undefined} envObj
- * @returns {boolean}
+ * @returns {string | null}
  */
-function isExecutableAvailable(bin, envObj) {
-  if (bin.length === 0) return false;
+function resolveExecutable(bin, envObj) {
+  if (bin.length === 0) return null;
   const isWin = process.platform === "win32";
   const winExts = isWin
     ? (envObj?.PATHEXT ?? process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
@@ -266,28 +288,35 @@ function isExecutableAvailable(bin, envObj) {
         .filter((ext) => ext.length > 0)
     : [];
 
-  /** @param {string} target */
+  /**
+   * @param {string} target
+   * @returns {string | null}
+   */
   function checkTarget(target) {
-    if (isExecutableFile(target)) return true;
+    if (isExecutableFile(target)) return target;
     if (isWin && !/\.[^\\/]+$/.test(target)) {
       for (const ext of winExts) {
-        if (isExecutableFile(`${target}${ext}`)) return true;
+        const withExt = `${target}${ext}`;
+        if (isExecutableFile(withExt)) return withExt;
       }
     }
-    return false;
+    return null;
   }
 
   if (bin.includes("/") || (isWin && bin.includes("\\"))) {
     return checkTarget(bin);
   }
 
-  const dirs = getLookupPath(envObj)
-    .split(delimiter)
-    .filter((dir) => dir.length > 0);
+  const rawPath = getLookupPath(envObj);
+  if (rawPath.length === 0) return null;
+  const dirs = isWin
+    ? rawPath.split(delimiter).filter((dir) => dir.length > 0)
+    : rawPath.split(delimiter).map((dir) => (dir === "" ? "." : dir));
   for (const dir of dirs) {
-    if (checkTarget(join(dir, bin))) return true;
+    const found = checkTarget(resolve(dir, bin));
+    if (found !== null) return found;
   }
-  return false;
+  return null;
 }
 
 /**
@@ -300,7 +329,19 @@ function fallbackEditorCandidates() {
   if (process.platform === "darwin") {
     return ["nano", "pico", "vim", "nvim", "vi", "emacs"];
   }
-  return ["sensible-editor", "nano", "pico", "vim", "nvim", "vi", "emacs"];
+  return [
+    "sensible-editor",
+    "nano",
+    "pico",
+    "vim",
+    "nvim",
+    "vi",
+    "emacs",
+    "code",
+    "subl",
+    "gedit",
+    "kate",
+  ];
 }
 
 /**
@@ -320,14 +361,18 @@ function resolveEditorCommand(env) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new LaneError("error", `Failed to open editor or read content: ${msg}`);
     }
-    if (words.length > 0 && isExecutableAvailable(words[0], env)) {
-      return words;
+    if (words.length > 0) {
+      const resolved = resolveExecutable(words[0], env);
+      if (resolved !== null) {
+        return [resolved, ...words.slice(1)];
+      }
     }
   }
 
   for (const candidate of fallbackEditorCandidates()) {
-    if (isExecutableAvailable(candidate, env)) {
-      return [candidate];
+    const resolved = resolveExecutable(candidate, env);
+    if (resolved !== null) {
+      return [resolved];
     }
   }
 
@@ -855,7 +900,7 @@ const KNOWN_TESTS = new Set([
 
 /**
  * @typedef {
- *   | { kind: "literal", value: string | number | boolean | null }
+ *   | { kind: "literal", value: string | number | boolean | null | FloatBox }
  *   | { kind: "list", elements: ExprNode[] }
  *   | { kind: "ident", name: string }
  *   | { kind: "member", object: ExprNode, property: string }
@@ -1126,7 +1171,8 @@ function parseExpr(input) {
       return { kind: "literal", value: tok.value };
     }
     if (tok.type === "number") {
-      return { kind: "literal", value: Number(tok.value) };
+      const num = Number(tok.value);
+      return { kind: "literal", value: tok.value.includes(".") ? makeFloat(num) : num };
     }
     if (tok.type === "ident") {
       if (tok.value === "true" || tok.value === "True") return { kind: "literal", value: true };
@@ -1360,6 +1406,25 @@ function parseTemplate(tokens) {
  * @param {Set<string>} bound
  * @param {Set<string>} out
  */
+function collectDefaultTargetVars(expr, bound, out) {
+  if (expr.kind === "ident") return;
+  if (expr.kind === "member") {
+    collectDefaultTargetVars(expr.object, bound, out);
+    return;
+  }
+  if (expr.kind === "index") {
+    collectDefaultTargetVars(expr.object, bound, out);
+    collectExprVars(expr.index, bound, out);
+    return;
+  }
+  collectExprVars(expr, bound, out);
+}
+
+/**
+ * @param {ExprNode} expr
+ * @param {Set<string>} bound
+ * @param {Set<string>} out
+ */
 function collectExprVars(expr, bound, out) {
   switch (expr.kind) {
     case "literal":
@@ -1399,7 +1464,9 @@ function collectExprVars(expr, bound, out) {
       collectExprVars(expr.target, bound, out);
       return;
     case "filter":
-      if (!(expr.name === "default" && expr.target.kind === "ident")) {
+      if (expr.name === "default") {
+        collectDefaultTargetVars(expr.target, bound, out);
+      } else {
         collectExprVars(expr.target, bound, out);
       }
       for (const arg of expr.args) {
@@ -1422,38 +1489,50 @@ function collectExprVars(expr, bound, out) {
  * @param {Set<string>} out
  */
 function collectTemplateVars(nodes, bound, out) {
-  const blockBound = new Set(bound);
   for (const node of nodes) {
     if (node.kind === "text") continue;
     if (node.kind === "output") {
-      collectExprVars(node.expr, blockBound, out);
+      collectExprVars(node.expr, bound, out);
       continue;
     }
     if (node.kind === "set") {
-      collectExprVars(node.value, blockBound, out);
-      blockBound.add(node.varName);
+      collectExprVars(node.value, bound, out);
+      bound.add(node.varName);
       continue;
     }
     if (node.kind === "if") {
+      /** @type {Set<string>} */
+      const branchAdded = new Set();
       for (const branch of node.branches) {
-        collectExprVars(branch.condition, blockBound, out);
-        collectTemplateVars(branch.body, blockBound, out);
+        collectExprVars(branch.condition, bound, out);
+        const branchBound = new Set(bound);
+        collectTemplateVars(branch.body, branchBound, out);
+        for (const name of branchBound) {
+          if (!bound.has(name)) branchAdded.add(name);
+        }
       }
       if (node.elseBody) {
-        collectTemplateVars(node.elseBody, blockBound, out);
+        const elseBound = new Set(bound);
+        collectTemplateVars(node.elseBody, elseBound, out);
+        for (const name of elseBound) {
+          if (!bound.has(name)) branchAdded.add(name);
+        }
+      }
+      for (const name of branchAdded) {
+        bound.add(name);
       }
       continue;
     }
     if (node.kind === "for") {
-      collectExprVars(node.iterable, blockBound, out);
-      const innerBound = new Set(blockBound);
+      collectExprVars(node.iterable, bound, out);
+      const innerBound = new Set(bound);
       for (const varName of node.varNames) {
         innerBound.add(varName);
       }
       innerBound.add("loop");
       collectTemplateVars(node.body, innerBound, out);
       if (node.elseBody) {
-        collectTemplateVars(node.elseBody, blockBound, out);
+        collectTemplateVars(node.elseBody, new Set(bound), out);
       }
     }
   }
@@ -1464,8 +1543,9 @@ function collectTemplateVars(nodes, bound, out) {
  * @returns {boolean}
  */
 function isTruthy(value) {
-  if (value === null || value === undefined || value === false) return false;
-  if (typeof value === "number") return value !== 0 && !Number.isNaN(value);
+  if (value === null || value === undefined || value === SILENT_UNDEFINED || value === false) return false;
+  const num = unwrapNumber(value);
+  if (typeof num === "number") return num !== 0 && !Number.isNaN(num);
   if (typeof value === "string") return value.length > 0;
   if (Array.isArray(value)) return value.length > 0;
   if (isPlainObject(value)) return Object.keys(value).length > 0;
@@ -1478,15 +1558,23 @@ function isTruthy(value) {
  * @returns {boolean}
  */
 function valuesEqual(a, b) {
-  if (a === b) return true;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, idx) => valuesEqual(item, b[idx]));
+  const ua = unwrapNumber(a);
+  const ub = unwrapNumber(b);
+  if (ua === ub) return true;
+  if (
+    (ua === undefined || ua === SILENT_UNDEFINED) &&
+    (ub === undefined || ub === SILENT_UNDEFINED)
+  ) {
+    return true;
   }
-  if (isPlainObject(a) && isPlainObject(b)) {
-    const keysA = Object.keys(a);
-    const keysB = Object.keys(b);
+  if (Array.isArray(ua) && Array.isArray(ub)) {
+    return ua.length === ub.length && ua.every((item, idx) => valuesEqual(item, ub[idx]));
+  }
+  if (isPlainObject(ua) && isPlainObject(ub)) {
+    const keysA = Object.keys(ua);
+    const keysB = Object.keys(ub);
     if (keysA.length !== keysB.length) return false;
-    return keysA.every((k) => Object.hasOwn(b, k) && valuesEqual(a[k], b[k]));
+    return keysA.every((k) => Object.hasOwn(ub, k) && valuesEqual(ua[k], ub[k]));
   }
   return false;
 }
@@ -1497,7 +1585,8 @@ function valuesEqual(a, b) {
  */
 function formatRepr(value) {
   if (value === null) return "none";
-  if (value === undefined) return "";
+  if (value === undefined || value === SILENT_UNDEFINED) return "";
+  if (isFloatBox(value)) return formatFloat(value[FLOAT_TAG]);
   if (typeof value === "string") return JSON.stringify(value);
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (Array.isArray(value)) {
@@ -1516,7 +1605,8 @@ function formatRepr(value) {
  */
 function toOutputString(value) {
   if (value === null) return "none";
-  if (value === undefined) return "";
+  if (value === undefined || value === SILENT_UNDEFINED) return "";
+  if (isFloatBox(value)) return formatFloat(value[FLOAT_TAG]);
   if (typeof value === "string") return value;
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (Array.isArray(value) || isPlainObject(value)) return formatRepr(value);
@@ -1528,13 +1618,7 @@ function toOutputString(value) {
  * @returns {string}
  */
 function slugifyText(input) {
-  let mapped = "";
-  for (const ch of input) {
-    mapped += TRANSLITERATE_MAP.get(ch) ?? ch;
-  }
-  return mapped
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
+  return input
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
@@ -1550,13 +1634,15 @@ function applyTest(name, value) {
     case "none":
       return value === null;
     case "defined":
-      return value !== undefined;
+      return value !== undefined && value !== SILENT_UNDEFINED;
     case "undefined":
-      return value === undefined;
+      return value === undefined || value === SILENT_UNDEFINED;
     case "string":
       return typeof value === "string";
-    case "number":
-      return typeof value === "number" && !Number.isNaN(value);
+    case "number": {
+      const num = unwrapNumber(value);
+      return typeof num === "number" && !Number.isNaN(num);
+    }
     case "sequence":
       return Array.isArray(value) || typeof value === "string";
     case "mapping":
@@ -1567,10 +1653,14 @@ function applyTest(name, value) {
       return value === false;
     case "boolean":
       return typeof value === "boolean";
-    case "odd":
-      return typeof value === "number" && Number.isInteger(value) && Math.abs(value % 2) === 1;
-    case "even":
-      return typeof value === "number" && Number.isInteger(value) && value % 2 === 0;
+    case "odd": {
+      const num = unwrapNumber(value);
+      return typeof num === "number" && Number.isInteger(num) && Math.abs(num % 2) === 1;
+    }
+    case "even": {
+      const num = unwrapNumber(value);
+      return typeof num === "number" && Number.isInteger(num) && num % 2 === 0;
+    }
     default:
       renderError(`unknown test '${name}'`);
   }
@@ -1620,7 +1710,7 @@ function applyFilter(name, value, args) {
       if (treatFalsy) {
         return isTruthy(value) ? value : fallback;
       }
-      return value === undefined ? fallback : value;
+      return value === undefined || value === SILENT_UNDEFINED ? fallback : value;
     }
     case "replace": {
       if (args.length < 2 || args.length > 3) {
@@ -1629,16 +1719,17 @@ function applyFilter(name, value, args) {
       const str = toOutputString(value);
       const oldStr = toOutputString(args[0]);
       const newStr = toOutputString(args[1]);
-      if (args.length === 2 || args[2] === null || args[2] === undefined) {
+      if (args.length === 2 || args[2] === null || args[2] === undefined || args[2] === SILENT_UNDEFINED) {
         if (oldStr.length === 0) {
           return `${newStr}${Array.from(str).join(newStr)}${str.length > 0 ? newStr : ""}`;
         }
         return str.split(oldStr).join(newStr);
       }
-      if (typeof args[2] !== "number" || !Number.isInteger(args[2])) {
+      const rawCount = unwrapNumber(args[2]);
+      if (typeof rawCount !== "number" || !Number.isInteger(rawCount)) {
         renderError("filter 'replace' count must be an integer");
       }
-      const count = args[2];
+      const count = rawCount;
       if (count < 0) {
         if (oldStr.length === 0) {
           return `${newStr}${Array.from(str).join(newStr)}${str.length > 0 ? newStr : ""}`;
@@ -1738,7 +1829,7 @@ function applyFilter(name, value, args) {
  * @returns {boolean}
  */
 function evalContains(needle, haystack) {
-  if (haystack === null || haystack === undefined) return false;
+  if (haystack === null || haystack === undefined || haystack === SILENT_UNDEFINED) return false;
   if (typeof haystack === "string") return haystack.includes(toOutputString(needle));
   if (Array.isArray(haystack)) return haystack.some((item) => valuesEqual(item, needle));
   if (isPlainObject(haystack)) {
@@ -1753,11 +1844,13 @@ function evalContains(needle, haystack) {
  * @returns {number}
  */
 function compareOrdered(left, right) {
-  if (typeof left === "number" && typeof right === "number") {
-    return left < right ? -1 : left > right ? 1 : 0;
+  const l = unwrapNumber(left);
+  const r = unwrapNumber(right);
+  if (typeof l === "number" && typeof r === "number") {
+    return l < r ? -1 : l > r ? 1 : 0;
   }
-  if (typeof left === "string" && typeof right === "string") {
-    return left < right ? -1 : left > right ? 1 : 0;
+  if (typeof l === "string" && typeof r === "string") {
+    return l < r ? -1 : l > r ? 1 : 0;
   }
   renderError("ordering comparison requires two numbers or two strings");
 }
@@ -1765,10 +1858,10 @@ function compareOrdered(left, right) {
 /**
  * @param {ExprNode} expr
  * @param {Record<string, unknown>} scope
- * @param {boolean} [allowMissingDereference]
+ * @param {boolean} [lenient]
  * @returns {unknown}
  */
-function evaluateExpr(expr, scope, allowMissingDereference = false) {
+function evaluateExpr(expr, scope, lenient = false) {
   switch (expr.kind) {
     case "literal":
       return expr.value;
@@ -1777,25 +1870,25 @@ function evaluateExpr(expr, scope, allowMissingDereference = false) {
     case "ident":
       return Object.hasOwn(scope, expr.name) ? scope[expr.name] : undefined;
     case "member": {
-      const obj = evaluateExpr(expr.object, scope, allowMissingDereference);
-      if (obj === null || obj === undefined) {
-        if (allowMissingDereference) return undefined;
+      const obj = evaluateExpr(expr.object, scope, lenient);
+      if (obj === null || obj === undefined || obj === SILENT_UNDEFINED) {
+        if (lenient) return undefined;
         renderError("cannot access property on undefined or none");
       }
-      if (typeof obj !== "object") return undefined;
+      if (typeof obj !== "object" || isFloatBox(obj)) return undefined;
       return Object.hasOwn(obj, expr.property)
         ? /** @type {Record<string, unknown>} */ (obj)[expr.property]
         : undefined;
     }
     case "index": {
-      const obj = evaluateExpr(expr.object, scope, allowMissingDereference);
-      const key = evaluateExpr(expr.index, scope, allowMissingDereference);
-      if (obj === null || obj === undefined) {
-        if (allowMissingDereference) return undefined;
+      const obj = evaluateExpr(expr.object, scope, lenient);
+      const key = unwrapNumber(evaluateExpr(expr.index, scope, lenient));
+      if (obj === null || obj === undefined || obj === SILENT_UNDEFINED) {
+        if (lenient) return undefined;
         renderError("cannot access property on undefined or none");
       }
-      if (key === undefined) {
-        if (allowMissingDereference) return undefined;
+      if (key === undefined || key === SILENT_UNDEFINED) {
+        if (lenient) return undefined;
         renderError("cannot index with undefined key");
       }
       if (Array.isArray(obj)) {
@@ -1809,16 +1902,14 @@ function evaluateExpr(expr, scope, allowMissingDereference = false) {
         const idx = key < 0 ? chars.length + key : key;
         return idx >= 0 && idx < chars.length ? chars[idx] : undefined;
       }
-      if (typeof obj === "object") {
+      if (isPlainObject(obj)) {
         const prop = typeof key === "string" ? key : String(key);
-        return Object.hasOwn(obj, prop)
-          ? /** @type {Record<string, unknown>} */ (obj)[prop]
-          : undefined;
+        return Object.hasOwn(obj, prop) ? obj[prop] : undefined;
       }
       return undefined;
     }
     case "call": {
-      const fn = evaluateExpr(expr.callee, scope, allowMissingDereference);
+      const fn = evaluateExpr(expr.callee, scope, lenient);
       if (typeof fn !== "function") {
         renderError("attempted to call a non-callable value");
       }
@@ -1828,12 +1919,13 @@ function evaluateExpr(expr, scope, allowMissingDereference = false) {
     case "unary": {
       const val = evaluateExpr(expr.arg, scope);
       if (expr.op === "not") return !isTruthy(val);
+      const num = unwrapNumber(val);
       if (expr.op === "+") {
-        if (typeof val !== "number") renderError("unary '+' requires a numeric operand");
-        return +val;
+        if (typeof num !== "number") renderError("unary '+' requires a numeric operand");
+        return isFloatBox(val) ? makeFloat(+num) : +num;
       }
-      if (typeof val !== "number") renderError("unary '-' requires a numeric operand");
-      return -val;
+      if (typeof num !== "number") renderError("unary '-' requires a numeric operand");
+      return isFloatBox(val) ? makeFloat(-num) : -num;
     }
     case "binary": {
       if (expr.op === "or") {
@@ -1846,6 +1938,15 @@ function evaluateExpr(expr, scope, allowMissingDereference = false) {
       }
       const left = evaluateExpr(expr.left, scope);
       const right = evaluateExpr(expr.right, scope);
+      const leftFloat = isFloatBox(left);
+      const rightFloat = isFloatBox(right);
+      const lNum = unwrapNumber(left);
+      const rNum = unwrapNumber(right);
+      const eitherFloat =
+        leftFloat ||
+        rightFloat ||
+        (typeof lNum === "number" && !Number.isInteger(lNum)) ||
+        (typeof rNum === "number" && !Number.isInteger(rNum));
       switch (expr.op) {
         case "==":
           return valuesEqual(left, right);
@@ -1870,45 +1971,60 @@ function evaluateExpr(expr, scope, allowMissingDereference = false) {
           return toOutputString(left) + toOutputString(right);
         }
         case "+": {
-          if (typeof left === "number" && typeof right === "number") return left + right;
+          if (typeof lNum === "number" && typeof rNum === "number") {
+            const res = lNum + rNum;
+            return eitherFloat || !Number.isInteger(res) ? makeFloat(res) : res;
+          }
           if (typeof left === "string" && typeof right === "string") return left + right;
           if (Array.isArray(left) && Array.isArray(right)) return [...left, ...right];
           renderError("operator '+' requires matching number, string, or list operands");
         }
         case "-": {
-          if (typeof left === "number" && typeof right === "number") return left - right;
+          if (typeof lNum === "number" && typeof rNum === "number") {
+            const res = lNum - rNum;
+            return eitherFloat || !Number.isInteger(res) ? makeFloat(res) : res;
+          }
           renderError("operator '-' requires numeric operands");
         }
         case "*": {
-          if (typeof left === "number" && typeof right === "number") return left * right;
-          if (typeof left === "string" && typeof right === "number" && Number.isInteger(right)) {
-            return right > 0 ? left.repeat(right) : "";
+          if (typeof lNum === "number" && typeof rNum === "number") {
+            const res = lNum * rNum;
+            return eitherFloat || !Number.isInteger(res) ? makeFloat(res) : res;
           }
-          if (typeof left === "number" && Number.isInteger(left) && typeof right === "string") {
-            return left > 0 ? right.repeat(left) : "";
+          if (typeof left === "string" && typeof rNum === "number" && !rightFloat && Number.isInteger(rNum)) {
+            return rNum > 0 ? left.repeat(rNum) : "";
+          }
+          if (typeof lNum === "number" && !leftFloat && Number.isInteger(lNum) && typeof right === "string") {
+            return lNum > 0 ? right.repeat(lNum) : "";
           }
           renderError("operator '*' requires numeric operands or string and integer");
         }
         case "/": {
-          if (typeof left !== "number" || typeof right !== "number") {
+          if (typeof lNum !== "number" || typeof rNum !== "number") {
             renderError("operator '/' requires numeric operands");
           }
-          if (right === 0) renderError("division by zero");
-          return left / right;
+          if (rNum === 0) renderError("division by zero");
+          return makeFloat(lNum / rNum);
         }
         case "//": {
-          if (typeof left !== "number" || typeof right !== "number") {
+          if (typeof lNum !== "number" || typeof rNum !== "number") {
             renderError("operator '//' requires numeric operands");
           }
-          if (right === 0) renderError("division by zero");
-          return Math.floor(left / right);
+          if (rNum === 0) renderError("division by zero");
+          const r = lNum % rNum;
+          const q = Math.trunc(lNum / rNum);
+          const res = r < 0 ? (rNum > 0 ? q - 1 : q + 1) : (q === 0 ? 0 : q);
+          return eitherFloat ? makeFloat(res) : res;
         }
         case "%": {
-          if (typeof left !== "number" || typeof right !== "number") {
+          if (typeof lNum !== "number" || typeof rNum !== "number") {
             renderError("operator '%' requires numeric operands");
           }
-          if (right === 0) renderError("modulo by zero");
-          return left % right;
+          if (rNum === 0) renderError("modulo by zero");
+          let r = lNum % rNum;
+          if (r < 0) r += Math.abs(rNum);
+          const res = r === 0 ? 0 : r;
+          return eitherFloat ? makeFloat(res) : res;
         }
         default:
           renderError(`unknown operator '${expr.op}'`);
@@ -1916,23 +2032,23 @@ function evaluateExpr(expr, scope, allowMissingDereference = false) {
     }
     case "test": {
       const safe = expr.name === "defined" || expr.name === "undefined";
-      const target = evaluateExpr(expr.target, scope, safe);
+      const target = evaluateExpr(expr.target, scope, safe || lenient);
       const result = applyTest(expr.name, target);
       return expr.negated ? !result : result;
     }
     case "filter": {
-      const target = evaluateExpr(expr.target, scope);
+      const target = evaluateExpr(expr.target, scope, expr.name === "default" ? true : lenient);
       const args = expr.args.map((arg) => evaluateExpr(arg, scope));
       return applyFilter(expr.name, target, args);
     }
     case "conditional": {
       if (isTruthy(evaluateExpr(expr.condition, scope))) {
-        return evaluateExpr(expr.trueExpr, scope, allowMissingDereference);
+        return evaluateExpr(expr.trueExpr, scope, lenient);
       }
       if (expr.falseExpr !== null) {
-        return evaluateExpr(expr.falseExpr, scope, allowMissingDereference);
+        return evaluateExpr(expr.falseExpr, scope, lenient);
       }
-      return "";
+      return SILENT_UNDEFINED;
     }
   }
 }
@@ -1943,8 +2059,6 @@ function evaluateExpr(expr, scope, allowMissingDereference = false) {
  * @returns {string}
  */
 function evaluateNodes(nodes, scope) {
-  /** @type {Record<string, unknown>} */
-  const localScope = { ...scope };
   let out = "";
   for (const node of nodes) {
     if (node.kind === "text") {
@@ -1952,7 +2066,7 @@ function evaluateNodes(nodes, scope) {
       continue;
     }
     if (node.kind === "output") {
-      const value = evaluateExpr(node.expr, localScope);
+      const value = evaluateExpr(node.expr, scope);
       if (value === undefined) {
         throw new LaneError("error", "Template uses undefined variable or property");
       }
@@ -1960,8 +2074,8 @@ function evaluateNodes(nodes, scope) {
       continue;
     }
     if (node.kind === "set") {
-      const val = evaluateExpr(node.value, localScope);
-      Object.defineProperty(localScope, node.varName, {
+      const val = evaluateExpr(node.value, scope);
+      Object.defineProperty(scope, node.varName, {
         value: val,
         enumerable: true,
         writable: true,
@@ -1972,22 +2086,22 @@ function evaluateNodes(nodes, scope) {
     if (node.kind === "if") {
       let matched = false;
       for (const branch of node.branches) {
-        if (isTruthy(evaluateExpr(branch.condition, localScope))) {
-          out += evaluateNodes(branch.body, localScope);
+        if (isTruthy(evaluateExpr(branch.condition, scope))) {
+          out += evaluateNodes(branch.body, scope);
           matched = true;
           break;
         }
       }
       if (!matched && node.elseBody) {
-        out += evaluateNodes(node.elseBody, localScope);
+        out += evaluateNodes(node.elseBody, scope);
       }
       continue;
     }
     if (node.kind === "for") {
-      const iterable = evaluateExpr(node.iterable, localScope);
+      const iterable = evaluateExpr(node.iterable, scope);
       /** @type {unknown[]} */
       let items;
-      if (iterable === null || iterable === undefined) {
+      if (iterable === null || iterable === undefined || iterable === SILENT_UNDEFINED) {
         items = [];
       } else if (Array.isArray(iterable)) {
         items = iterable;
@@ -2001,7 +2115,7 @@ function evaluateNodes(nodes, scope) {
 
       if (items.length === 0) {
         if (node.elseBody) {
-          out += evaluateNodes(node.elseBody, localScope);
+          out += evaluateNodes(node.elseBody, scope);
         }
         continue;
       }
@@ -2015,8 +2129,8 @@ function evaluateNodes(nodes, scope) {
           first: i === 0,
           last: i === items.length - 1,
           length: items.length,
-          previtem: i > 0 ? items[i - 1] : undefined,
-          nextitem: i < items.length - 1 ? items[i + 1] : undefined,
+          previtem: i > 0 ? items[i - 1] : SILENT_UNDEFINED,
+          nextitem: i < items.length - 1 ? items[i + 1] : SILENT_UNDEFINED,
           /** @param {...unknown} cycleArgs */
           cycle(...cycleArgs) {
             if (cycleArgs.length === 0) {
@@ -2026,7 +2140,7 @@ function evaluateNodes(nodes, scope) {
           },
         };
         /** @type {Record<string, unknown>} */
-        const childScope = { ...localScope, loop: loopObj };
+        const childScope = { ...scope, loop: loopObj };
         if (node.varNames.length === 1) {
           Object.defineProperty(childScope, node.varNames[0], {
             value: items[i],
@@ -2086,5 +2200,5 @@ export function renderBrief(body, vars = {}) {
     );
   }
 
-  return evaluateNodes(ast, vars);
+  return evaluateNodes(ast, { ...vars });
 }

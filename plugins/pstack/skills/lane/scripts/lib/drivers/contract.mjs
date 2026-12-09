@@ -94,7 +94,7 @@ function joinHostPath(root, ...parts) {
  * @param {boolean} windows
  * @returns {string}
  */
-function formatNodeRun(nodeBin, jsCode, windows) {
+export function formatNodeRun(nodeBin, jsCode, windows) {
   const quote = windows
     ? (arg) => "'" + arg.replaceAll("'", "''") + "'"
     : (arg) => "'" + arg.replaceAll("'", `'"'"'`) + "'";
@@ -170,6 +170,7 @@ async function assertStatusManyMatches(driver, sessions, expectedByRef, unreques
  *   cwd?: string,
  *   nodeBin?: string,
  *   stayAliveRun?: string,
+ *   stayAliveReadyMarker?: string,
  *   exitRun?: string,
  *   agentKind?: string,
  *   readPaneMarker?: (driver: LaneDriver, host: string | null, path: string) => string | null | Promise<string | null>,
@@ -225,6 +226,17 @@ export async function conformance(makeDriver, options = {}) {
   async function waitForStatus(driver, ref) {
     let observation = null;
     const ready = await waitUntil(async () => {
+      if (typeof options.stayAliveReadyMarker === "string" && options.stayAliveReadyMarker.length > 0) {
+        let captured;
+        try {
+          captured = await captureText(driver, ref);
+        } catch {
+          return false;
+        }
+        if (!captured.includes(options.stayAliveReadyMarker)) {
+          return false;
+        }
+      }
       observation = await driver.status(ref);
       return observation !== null;
     });

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
-import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
+import { assertDriver, conformance, formatNodeRun } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
 import {
   buildStatusObservation,
@@ -3036,6 +3036,98 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(targetedSessions).toEqual(["session:a", "session:b"]);
   });
 
+  test("open keeps child Windows shell when a startup helper is in the foreground", async () => {
+    const runCmd = "& 'C:\\bun.exe' -e 'console.log(1)'";
+    for (const helperClears of [true, false]) {
+      let procPolls = 0;
+      const sentTexts = [];
+      const { transport } = createFakeTransport((args) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] === "whoami") {
+          return { stdout: JSON.stringify({ api_revision: 31 }) };
+        }
+        if (sub[0] === "api" && sub[4] === "session.new_window") {
+          return { stdout: JSON.stringify({ window_id: "window:w1", block_ids: ["block:b1"] }) };
+        }
+        if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+          procPolls += 1;
+          const fg =
+            helperClears && procPolls >= 2
+              ? { pid: 10, name: "pwsh.exe" }
+              : { pid: 20, name: "starship.exe" };
+          return { stdout: JSON.stringify({ child: { pid: 10, name: "pwsh.exe" }, foreground: fg }) };
+        }
+        if (sub[0] === "send") {
+          sentTexts.push(sub.at(-1));
+          return { code: 0, stdout: "" };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({
+        transport,
+        env: {},
+        defaultSession: "session:s1",
+        timings: { readyTimeoutMs: 40, readyPollMs: 5 },
+      });
+      await driver.open(null, {
+        name: "win-startup-helper",
+        cwd: "C:\\work",
+        mode: "window",
+        focus: false,
+        windows: [{ panes: [{ run: runCmd, agent: true }] }],
+      });
+
+      expect(sentTexts).toEqual([runCmd]);
+      if (helperClears) {
+        expect(procPolls).toBeGreaterThanOrEqual(2);
+      }
+    }
+  });
+
+  test("open wraps run for a recognized foreground non-POSIX shell nested inside a POSIX child shell", async () => {
+    const runCmd = "case x in x) echo matched;; esac";
+    const sentTexts = [];
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") {
+        return { stdout: JSON.stringify({ api_revision: 31 }) };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: "window:w1", block_ids: ["block:b1"] }) };
+      }
+      if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+        return {
+          stdout: JSON.stringify({
+            child: { pid: 10, name: "bash" },
+            foreground: { pid: 20, name: "fish" },
+          }),
+        };
+      }
+      if (sub[0] === "send") {
+        sentTexts.push(sub.at(-1));
+        return { code: 0, stdout: "" };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      defaultSession: "session:s1",
+      timings: { readyTimeoutMs: 40, readyPollMs: 5 },
+    });
+    await driver.open(null, {
+      name: "nested-fish",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ run: runCmd, agent: true }] }],
+    });
+
+    expect(sentTexts).toEqual([`sh -c '${runCmd}'`]);
+  });
+
   test("find seeds workingSessionCache for exec/open, open retries stale cached session, and find preserves precedence across parallel inspects", async () => {
     let activeSessions = [
       { session_id: "session:first", label: "one" },
@@ -3315,15 +3407,15 @@ describe("Rex driver real-Rex conformance on controller", () => {
           "setTimeout(()=>process.exit(0),60000);" +
           'rl.on("line",l=>{const m=/__LANE_TRIGGER__:([a-z]+)/.exec(l);' +
           'if(m)process.stdout.write("\\x1b]7501;state="+m[1]+":app=probe61\\x07");' +
-          "else console.log(l);});";
-        const quote = (arg) => "'" + arg.replaceAll("'", `'"'"'`) + "'";
-        const stayAliveRun = `${quote(process.execPath)} -e ${quote(stayAliveCode)}`;
+          'else console.log(l);});console.log("__LANE_"+"READY__");';
+        const stayAliveRun = formatNodeRun(process.execPath, stayAliveCode, process.platform === "win32");
 
         const summary = await conformance(makeIsolatedDriver, {
           host: null,
           timeoutMs: 10_000,
           nodeBin: process.execPath,
           stayAliveRun,
+          stayAliveReadyMarker: "__LANE_READY__",
           agentKind: "claude",
           unreachableSession,
           scriptedAdoptId: adoptBlockId,

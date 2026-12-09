@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
+import { assertDriver, conformance, formatNodeRun } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 
@@ -969,4 +969,50 @@ test("createTestDriver registers mode: session as parentSession and cascades clo
   expect(await driver.alive(child2)).toBe(false);
   expect(driver.readParentSession(child2)).toBeNull();
   expect(driver.hasParentSession(null, "existing")).toBe(false);
+});
+
+test("formatNodeRun quotes PowerShell and POSIX node -e invocations", () => {
+  expect(formatNodeRun("C:\\Program Files\\bun.exe", "console.log('hi')", true)).toBe(
+    "& 'C:\\Program Files\\bun.exe' -e 'console.log(''hi'')'",
+  );
+  expect(formatNodeRun("/usr/bin/node", "console.log('hi')", false)).toBe(
+    `'/usr/bin/node' -e 'console.log('"'"'hi'"'"')'`,
+  );
+});
+
+test("conformance stayAliveReadyMarker waits for capture marker before sending", async () => {
+  let sendBeforeReady = false;
+  const summary = await conformance(
+    () => {
+      const driver = createTestDriver();
+      const readyAfter = new Map();
+      const stayAliveRefs = new Set();
+      return {
+        ...driver,
+        async open(host, opts) {
+          const ref = await driver.open(host, opts);
+          readyAfter.set(ref, 0);
+          if (opts.windows.some((w) => w.panes.some((p) => p.run === "stay-alive-probe"))) {
+            stayAliveRefs.add(ref);
+          }
+          return ref;
+        },
+        async capture(ref, opts) {
+          const raw = await driver.capture(ref, opts);
+          const count = (readyAfter.get(ref) ?? 0) + 1;
+          readyAfter.set(ref, count);
+          if (opts?.lines !== undefined) return raw;
+          if (stayAliveRefs.has(ref) && count === 1) throw new Error("transient capture failure");
+          return count >= 3 ? `${raw}\n__READY_MARKER__\n` : raw;
+        },
+        async send(ref, text, opts) {
+          if (stayAliveRefs.has(ref) && (readyAfter.get(ref) ?? 0) < 3) sendBeforeReady = true;
+          return driver.send(ref, text, opts);
+        },
+      };
+    },
+    { stayAliveRun: "stay-alive-probe", stayAliveReadyMarker: "__READY_MARKER__" },
+  );
+  expect(summary.failed).toBe(0);
+  expect(sendBeforeReady).toBe(false);
 });

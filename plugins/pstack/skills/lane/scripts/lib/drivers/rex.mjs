@@ -1453,16 +1453,33 @@ export function createDriver(deps = {}) {
       if (procRes.code === 0 && isPlainObject(procRes.parsed)) {
         const fg = procRes.parsed.foreground;
         const child = procRes.parsed.child;
-        const candidate = isPlainObject(fg)
+        const fgName = isPlainObject(fg)
           ? (typeof fg.name === "string" && fg.name) ||
             (typeof fg.argv0 === "string" && fg.argv0) ||
-            (isPlainObject(child) && typeof child.name === "string" && child.name) ||
             null
-          : isPlainObject(child) && typeof child.name === "string"
-            ? child.name
-            : null;
-        if (candidate && !LOGIN_WRAPPERS.has(normalizeExeName(candidate))) {
-          shellName = candidate;
+          : null;
+        const childName = isPlainObject(child)
+          ? (typeof child.name === "string" && child.name) ||
+            (typeof child.argv0 === "string" && child.argv0) ||
+            null
+          : null;
+        const fgNorm = normalizeExeName(fgName);
+        const childNorm = normalizeExeName(childName);
+
+        if (fgNorm && SHELL_NAMES.has(fgNorm)) {
+          shellName = fgName;
+          break;
+        }
+        if (childNorm && SHELL_NAMES.has(childNorm)) {
+          shellName = childName;
+          if (!fgNorm) {
+            break;
+          }
+        } else if (fgNorm && !LOGIN_WRAPPERS.has(fgNorm)) {
+          shellName = fgName;
+          break;
+        } else if (childNorm && !LOGIN_WRAPPERS.has(childNorm)) {
+          shellName = childName;
           break;
         }
       }

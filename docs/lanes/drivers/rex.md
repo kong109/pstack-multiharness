@@ -202,11 +202,11 @@ Rex does not expose every `OpenOpts` field directly. `drivers/rex.mjs` applies t
 
 ### `OpenOpts.parentSession`
 
-In `mode: "window"`, a non-empty `OpenOpts.parentSession` string overrides `OpenOpts.group`, any configured `defaultSession`, and the caller's session:
+In `mode: "window"`, a non-empty `OpenOpts.parentSession` string (after trimming leading and trailing whitespace to match Rex's `session.create` label trimming) overrides `OpenOpts.group`, any configured `defaultSession`, and the caller's session:
 
-- **Reuse or create**: The driver lists sessions on the target host and matches `(session.label ?? session.name) === parentSession`. If a matching session exists, it adds the new window(s) there with `session.new_window`. Otherwise it creates a new session with `label: parentSession` and `initial_windows[0].window_label: opts.name`, passing the label literally inside the JSON payload argument (never shell-interpolated). The returned `kind: "window"` reference encodes the target `sessionId` so closing the window leaves sibling windows in that parent session alive.
-- **Omitted, `null`, or `""`**: Preserves the default window-mode resolution order (`opts.group`, then `defaultSession`, then caller session, then first existing session or a new unlabeled session).
-- **Validation**: Non-string, non-nullish values and any non-empty `parentSession` with `mode: "session"` reject immediately with `LaneError("error", ...)` before making any Rex transport call. `mode: "session"` with `parentSession: null` or omitted succeeds normally.
+- **Reuse or create**: The driver trims leading and trailing whitespace from `parentSession`, lists sessions on the target host, and matches `(session.label ?? session.name) === trimmedParent`. If a matching session exists, it adds the new window(s) there with `session.new_window`. Otherwise it creates a new session with `label: trimmedParent` and `initial_windows[0].window_label: opts.name`, passing the label literally inside the JSON payload argument (never shell-interpolated). The returned `kind: "window"` reference encodes the target `sessionId` so closing the window leaves sibling windows in that parent session alive.
+- **Omitted, `null`, `""`, or whitespace-only**: Preserves the default window-mode resolution order (`opts.group`, then `defaultSession`, then caller session, then first existing session or a new unlabeled session).
+- **Validation**: Non-string, non-nullish values and any non-empty (after trimming) `parentSession` with `mode: "session"` reject immediately with `LaneError("error", ...)` before making any Rex transport call. `mode: "session"` with `parentSession: null`, omitted, `""`, or whitespace-only succeeds normally.
 
 ### `epoch` and `resurrect`
 

@@ -1,0 +1,656 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
+import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
+import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import {
+  localBranchExists,
+  normalizeGitPath,
+  worktreeAdd,
+} from "../plugins/pstack/skills/lane/scripts/lib/git.mjs";
+import {
+  listPointers,
+  projectOf,
+  readLane,
+  writeLane,
+  writePointer,
+} from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+
+/** @typedef {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Lane} Lane */
+/** @typedef {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Context} Context */
+
+/** @type {string[]} */
+const tempDirs = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+/**
+ * @param {string} cwd
+ * @param {string[]} args
+ */
+function gitSync(cwd, args) {
+  execFileSync("git", args, {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+    stdio: "pipe",
+  });
+}
+
+/**
+ * @param {string} root
+ * @param {string} name
+ * @param {string} [remoteUrl]
+ */
+async function createRepo(root, name, remoteUrl = `https://github.com/acme/${name}.git`) {
+  const repoDir = join(root, name);
+  await mkdir(repoDir, { recursive: true });
+  gitSync(repoDir, ["init", "-b", "main"]);
+  await writeFile(join(repoDir, "README.md"), "# test\n", "utf8");
+  gitSync(repoDir, ["add", "README.md"]);
+  gitSync(repoDir, ["commit", "-m", "initial"]);
+  if (remoteUrl) {
+    gitSync(repoDir, ["remote", "add", "origin", remoteUrl]);
+  }
+  return normalizeGitPath(await realpath(repoDir));
+}
+
+/**
+ * @param {string} root
+ * @param {string} cwd
+ * @param {Partial<Context>} [overrides]
+ */
+function makeContext(root, cwd, overrides = {}) {
+  let stdoutText = "";
+  let stderrText = "";
+  const ctx = defaultContext({
+    cwd,
+    home: join(root, "home"),
+    dirs: {
+      config: join(root, "config"),
+      state: join(root, "state"),
+    },
+    now: () => new Date("2026-06-02T10:00:00.000Z"),
+    stdout: {
+      write(chunk) {
+        stdoutText += chunk;
+      },
+    },
+    stderr: {
+      write(chunk) {
+        stderrText += chunk;
+      },
+    },
+    ...overrides,
+  });
+  return {
+    ctx,
+    readStdout: () => stdoutText,
+    readStderr: () => stderrText,
+  };
+}
+
+/**
+ * @param {Partial<Lane> & { handle: string, project: string, worktree: string, branch: string }} fields
+ * @returns {Lane}
+ */
+function makeLane(fields) {
+  return {
+    host: "local",
+    mux: "rex",
+    base: "main",
+    agent: null,
+    session: null,
+    launch: null,
+    epoch: null,
+    extraWindows: [],
+    mode: "window",
+    target: null,
+    parentSession: null,
+    headless: true,
+    homecoming: null,
+    createdAt: "2026-06-01T12:00:00.000Z",
+    ...fields,
+  };
+}
+
+/**
+ * @param {Context} ctx
+ * @param {string} repoDir
+ * @param {string} handle
+ * @param {string} [branch]
+ * @param {Partial<Lane>} [extra]
+ */
+async function addTrackedLane(ctx, repoDir, handle, branch = handle, extra = {}) {
+  const wtDir = normalizeGitPath(join(`${repoDir}__worktrees`, handle));
+  await worktreeAdd(ctx.local, repoDir, { path: wtDir, branch, base: "main", createBranch: true });
+  const project = await projectOf(ctx.local, repoDir);
+  const lane = makeLane({
+    handle,
+    project,
+    worktree: wtDir,
+    branch,
+    ...extra,
+  });
+  await writeLane(ctx.local, lane);
+  await writePointer(ctx, lane);
+  return lane;
+}
+
+describe("lane rename", () => {
+  test("renames worktree in place without changing branch, updates lane.json and pointer", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+
+    const oldLane = await addTrackedLane(setup.ctx, repoDir, "old-name", "feat/old-name");
+
+    const run = makeContext(root, repoDir);
+    const code = await main(["rename", "old-name", "new-name"], run.ctx);
+    expect(code).toBe(0);
+    expect(run.readStdout()).toBe("✓ Renamed worktree 'old-name' -> 'new-name'\n");
+    expect(run.readStderr()).toBe("");
+
+    const expectedPath = normalizeGitPath(join(dirname(oldLane.worktree), "new-name"));
+    expect(existsSync(oldLane.worktree)).toBe(false);
+    expect(existsSync(expectedPath)).toBe(true);
+
+    expect(await localBranchExists(run.ctx.local, repoDir, "feat/old-name")).toBe(true);
+    expect(await localBranchExists(run.ctx.local, repoDir, "new-name")).toBe(false);
+
+    const updated = await readLane(run.ctx.local, expectedPath);
+    expect(updated).not.toBeNull();
+    expect(updated?.handle).toBe("new-name");
+    expect(updated?.worktree).toBe(expectedPath);
+    expect(updated?.branch).toBe("feat/old-name");
+    expect(updated?.createdAt).toBe(oldLane.createdAt);
+
+    const pointers = await listPointers(run.ctx);
+    expect(pointers).toHaveLength(1);
+    expect(pointers[0].handle).toBe("new-name");
+    expect(pointers[0].worktree).toBe(expectedPath);
+  });
+
+  test("renames worktree and branch with --branch / -b", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+
+    const oldLane = await addTrackedLane(setup.ctx, repoDir, "alpha", "feat/alpha");
+
+    const run = makeContext(root, repoDir);
+    const code = await main(["rename", "--branch", "alpha", "beta"], run.ctx);
+    expect(code).toBe(0);
+    expect(run.readStdout()).toBe(
+      "✓ Renamed worktree 'alpha' -> 'beta'\n✓ Renamed branch 'feat/alpha' -> 'beta'\n",
+    );
+    expect(run.readStderr()).toBe("");
+
+    const newPath = normalizeGitPath(join(dirname(oldLane.worktree), "beta"));
+    expect(existsSync(newPath)).toBe(true);
+    expect(await localBranchExists(run.ctx.local, repoDir, "feat/alpha")).toBe(false);
+    expect(await localBranchExists(run.ctx.local, repoDir, "beta")).toBe(true);
+
+    const updated = await readLane(run.ctx.local, newPath);
+    expect(updated?.handle).toBe("beta");
+    expect(updated?.branch).toBe("beta");
+
+    const runShort = makeContext(root, repoDir);
+    const code2 = await main(["rename", "-b", "beta", "gamma"], runShort.ctx);
+    expect(code2).toBe(0);
+    expect(runShort.readStdout()).toBe(
+      "✓ Renamed worktree 'beta' -> 'gamma'\n✓ Renamed branch 'beta' -> 'gamma'\n",
+    );
+    expect(await localBranchExists(runShort.ctx.local, repoDir, "gamma")).toBe(true);
+  });
+
+  test("renames only branch when new handle matches current handle with -b", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+
+    const lane = await addTrackedLane(setup.ctx, repoDir, "same", "feat/original");
+
+    const run = makeContext(root, lane.worktree);
+    const code = await main(["rename", "-b", "same"], run.ctx);
+    expect(code).toBe(0);
+    expect(run.readStdout()).toBe("✓ Renamed branch 'feat/original' -> 'same'\n");
+    expect(run.readStderr()).toBe("");
+
+    expect(existsSync(lane.worktree)).toBe(true);
+    expect(await localBranchExists(run.ctx.local, repoDir, "feat/original")).toBe(false);
+    expect(await localBranchExists(run.ctx.local, repoDir, "same")).toBe(true);
+
+    const updated = await readLane(run.ctx.local, lane.worktree);
+    expect(updated?.handle).toBe("same");
+    expect(updated?.branch).toBe("same");
+  });
+
+  test("1-arg form renames current worktree and emits stale-cwd note on stderr", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+
+    const lane = await addTrackedLane(setup.ctx, repoDir, "cur-wt");
+    const nested = join(lane.worktree, "sub", "dir");
+    await mkdir(nested, { recursive: true });
+
+    const run = makeContext(root, nested);
+    const code = await main(["rename", "moved-wt"], run.ctx);
+    expect(code).toBe(0);
+
+    const newPath = normalizeGitPath(join(dirname(lane.worktree), "moved-wt"));
+    expect(run.readStdout()).toBe("✓ Renamed worktree 'cur-wt' -> 'moved-wt'\n");
+    expect(run.readStderr()).toBe(
+      `\nNote: your shell's working directory is stale. Run 'cd ${newPath}' (or 'cd .') to refresh.\n`,
+    );
+    expect(existsSync(newPath)).toBe(true);
+  });
+
+  test("bypasses worktree_prefix and worktree_naming and slugifies newName", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    await writeFile(
+      join(repoDir, ".lane.yaml"),
+      "worktree_prefix: pfx-\nworktree_naming: basename\n",
+      "utf8",
+    );
+
+    const setup = makeContext(root, repoDir);
+    const lane = await addTrackedLane(setup.ctx, repoDir, "start");
+
+    const run = makeContext(root, repoDir);
+    const code = await main(["rename", "start", "Feature/My_Cool Name!"], run.ctx);
+    expect(code).toBe(0);
+    expect(run.readStdout()).toBe("✓ Renamed worktree 'start' -> 'feature-my-cool-name'\n");
+
+    const expectedPath = normalizeGitPath(join(dirname(lane.worktree), "feature-my-cool-name"));
+    expect(existsSync(expectedPath)).toBe(true);
+  });
+
+  test("renames live primary session and live extraWindows with windowPrefix", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    await writeFile(join(repoDir, ".lane.yaml"), "window_prefix: wx-\n", "utf8");
+
+    const driver = createTestDriver();
+    const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+
+    const primary = await driver.open(null, {
+      name: "wx-live",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+    const extra1 = await driver.open(null, {
+      name: "wx-live-2",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "shell" }] }],
+      mode: "window",
+      focus: false,
+    });
+    const deadExtra = await driver.open(null, {
+      name: "wx-live-3",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "shell" }] }],
+      mode: "window",
+      focus: false,
+    });
+    await driver.close(deadExtra);
+
+    await addTrackedLane(setup.ctx, repoDir, "live", "live", {
+      headless: false,
+      session: primary,
+      extraWindows: [extra1, deadExtra],
+    });
+
+    const run = makeContext(root, repoDir, { driverFor: async () => driver });
+    const code = await main(["rename", "live", "renamed-live"], run.ctx);
+    expect(code).toBe(0);
+    expect(run.readStdout()).toBe(
+      "✓ Renamed worktree 'live' -> 'renamed-live'\n✓ Renamed 2 targets\n",
+    );
+    expect(driver.calls.rename).toEqual([
+      { session: primary, name: "wx-renamed-live" },
+      { session: extra1, name: "wx-renamed-live-2" },
+    ]);
+  });
+
+  test("prints singular 'target' when only primary session is renamed", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+
+    const driver = createTestDriver();
+    const primary = await driver.open(null, {
+      name: "solo",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+
+    const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+    await addTrackedLane(setup.ctx, repoDir, "solo", "solo", {
+      headless: false,
+      session: primary,
+    });
+
+    const run = makeContext(root, repoDir, { driverFor: async () => driver });
+    expect(await main(["rename", "solo", "solo-next"], run.ctx)).toBe(0);
+    expect(run.readStdout()).toBe(
+      "✓ Renamed worktree 'solo' -> 'solo-next'\n✓ Renamed 1 target\n",
+    );
+  });
+
+  test("works on untracked worktrees and detached HEAD worktrees without -b, creating lane.json and pointer", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+
+    const untracked = normalizeGitPath(join(`${repoDir}__worktrees`, "raw-wt"));
+    await worktreeAdd(setup.ctx.local, repoDir, {
+      path: untracked,
+      branch: "raw-branch",
+      base: "main",
+      createBranch: true,
+    });
+
+    const run1 = makeContext(root, repoDir);
+    expect(await main(["rename", "raw-wt", "tracked-now"], run1.ctx)).toBe(0);
+    const moved1 = normalizeGitPath(join(`${repoDir}__worktrees`, "tracked-now"));
+    const lane1 = await readLane(run1.ctx.local, moved1);
+    expect(lane1).not.toBeNull();
+    expect(lane1?.handle).toBe("tracked-now");
+    expect(lane1?.branch).toBe("raw-branch");
+    expect(lane1?.worktree).toBe(moved1);
+
+    const detachedPath = normalizeGitPath(join(`${repoDir}__worktrees`, "det-wt"));
+    await worktreeAdd(setup.ctx.local, repoDir, {
+      path: detachedPath,
+      branch: null,
+      base: "HEAD",
+      createBranch: false,
+    });
+
+    const run2 = makeContext(root, repoDir);
+    expect(await main(["rename", "det-wt", "det-renamed"], run2.ctx)).toBe(0);
+    const moved2 = normalizeGitPath(join(`${repoDir}__worktrees`, "det-renamed"));
+    const lane2 = await readLane(run2.ctx.local, moved2);
+    expect(lane2).not.toBeNull();
+    expect(lane2?.handle).toBe("det-renamed");
+    expect(lane2?.branch).toBe("");
+    expect(lane2?.worktree).toBe(moved2);
+
+    const pointers = await listPointers(run2.ctx);
+    expect(pointers.map((p) => p.handle).sort()).toEqual(["det-renamed", "tracked-now"]);
+  });
+
+  test("refuses main worktree, same handle without -b, and detached HEAD with -b before any mutation", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+
+    const lane = await addTrackedLane(setup.ctx, repoDir, "steady");
+
+    const detachedPath = normalizeGitPath(join(`${repoDir}__worktrees`, "det-wt"));
+    await worktreeAdd(setup.ctx.local, repoDir, {
+      path: detachedPath,
+      branch: null,
+      base: "HEAD",
+      createBranch: false,
+    });
+
+    const mainRefuse = makeContext(root, repoDir);
+    expect(await main(["rename", "main", "other"], mainRefuse.ctx)).toBe(1);
+    expect(mainRefuse.readStderr()).toBe("Error: Cannot rename the main worktree\n");
+
+    const sameRefuse = makeContext(root, repoDir);
+    expect(await main(["rename", "steady", "steady"], sameRefuse.ctx)).toBe(1);
+    expect(sameRefuse.readStderr()).toBe(
+      "Error: Nothing to rename: new name 'steady' matches current handle\n",
+    );
+    expect(existsSync(lane.worktree)).toBe(true);
+
+    const detRefuse = makeContext(root, repoDir);
+    expect(await main(["rename", "-b", "det-wt", "det-new"], detRefuse.ctx)).toBe(1);
+    expect(detRefuse.readStderr()).toBe(
+      "Error: Cannot rename the branch of a detached HEAD worktree. Omit --branch to rename only the worktree and session.\n",
+    );
+    expect(existsSync(detachedPath)).toBe(true);
+  });
+
+  test("refuses not found (exit 1) and ambiguous (exit 1)", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoA = await createRepo(root, "alpha-repo");
+    const repoB = await createRepo(root, "beta-repo");
+    const outsideDir = join(root, "outside");
+    await mkdir(outsideDir, { recursive: true });
+
+    await addTrackedLane(makeContext(root, repoA).ctx, repoA, "dup");
+    await addTrackedLane(makeContext(root, repoB).ctx, repoB, "dup");
+
+    const notFound = makeContext(root, repoA);
+    expect(await main(["rename", "ghost", "dest"], notFound.ctx)).toBe(1);
+    expect(notFound.readStderr()).toBe(
+      "Error: Worktree 'ghost' not found. Use 'lane list' to see available worktrees.\n",
+    );
+
+    const ambiguous = makeContext(root, outsideDir);
+    expect(await main(["rename", "dup", "dest"], ambiguous.ctx)).toBe(1);
+    expect(ambiguous.readStderr()).toContain("Error: Ambiguous target 'dup'");
+  });
+
+  test("refuses remote source (requireLocal and requireLocalRef) and remote handle/branch collision", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const localRepo = await createRepo(root, "app");
+    const remoteRepo = await createRepo(root, "remote-app", "https://github.com/acme/app.git");
+
+    const driver = createTestDriver();
+    const setup = makeContext(root, localRepo);
+    const localLane = await addTrackedLane(setup.ctx, localRepo, "local-one");
+
+    const remoteWt = normalizeGitPath(join(`${remoteRepo}__worktrees`, "rem-one"));
+    await worktreeAdd(setup.ctx.local, remoteRepo, {
+      path: remoteWt,
+      branch: "rem-branch",
+      base: "main",
+      createBranch: true,
+    });
+    const remoteLane = makeLane({
+      handle: "rem-one",
+      project: "acme/app",
+      host: "box-1",
+      worktree: remoteWt,
+      branch: "rem-branch",
+      headless: false,
+      session: "rem-pane-1",
+      extraWindows: ["rem-pane-2"],
+    });
+    await writeLane(setup.ctx.local, remoteLane);
+    await writePointer(setup.ctx, remoteLane);
+
+    const overrides = {
+      driverFor: async () => driver,
+      ioFor: async () => setup.ctx.local,
+    };
+
+    const byHandle = makeContext(root, localRepo, overrides);
+    expect(await main(["rename", "rem-one", "rem-two"], byHandle.ctx)).toBe(1);
+    expect(byHandle.readStderr()).toBe(
+      "Error: 'rem-one' is a remote workspace on 'box-1'; `lane rename` does not support remote workspaces yet\n",
+    );
+
+    const byRef = makeContext(root, localRepo, overrides);
+    expect(await main(["rename", "rem-pane-1", "rem-two"], byRef.ctx)).toBe(1);
+    expect(byRef.readStderr()).toBe(
+      "Error: 'rem-pane-1' is the pane of a remote agent; `lane rename` takes a local worktree or session reference\n",
+    );
+
+    const byExtra = makeContext(root, localRepo, overrides);
+    expect(await main(["rename", "rem-pane-2", "rem-two"], byExtra.ctx)).toBe(1);
+    expect(byExtra.readStderr()).toBe(
+      "Error: 'rem-pane-2' is the pane of a remote agent; `lane rename` takes a local worktree or session reference\n",
+    );
+
+    const handleCollision = makeContext(root, localRepo, overrides);
+    expect(await main(["rename", "local-one", "rem-one"], handleCollision.ctx)).toBe(1);
+    expect(handleCollision.readStderr()).toContain("already in use");
+    expect(existsSync(localLane.worktree)).toBe(true);
+
+    const branchCollision = makeContext(root, localRepo, overrides);
+    expect(await main(["rename", "-b", "local-one", "rem-branch"], branchCollision.ctx)).toBe(1);
+    expect(branchCollision.readStderr()).toContain("already in use");
+    expect(existsSync(localLane.worktree)).toBe(true);
+  });
+
+  test("preflight refuses existing path, untracked worktree, local branch, and mux session without mutating", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+
+    const driver = createTestDriver();
+    const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+    const cfg = await setup.ctx.config();
+    const takenFull = `${cfg.layout.windowPrefix}taken-session`;
+    const primary = await driver.open(null, {
+      name: `${cfg.layout.windowPrefix}src`,
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+    await driver.open(null, {
+      name: takenFull,
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+
+    const srcLane = await addTrackedLane(setup.ctx, repoDir, "src", "src", {
+      headless: false,
+      session: primary,
+    });
+
+    const blockedPath = join(dirname(srcLane.worktree), "occupied-dir");
+    await mkdir(blockedPath, { recursive: true });
+    const runPath = makeContext(root, repoDir, { driverFor: async () => driver });
+    expect(await main(["rename", "src", "occupied-dir"], runPath.ctx)).toBe(1);
+    expect(runPath.readStderr()).toContain("already exists");
+    expect(existsSync(srcLane.worktree)).toBe(true);
+
+    const altParent = join(root, "elsewhere");
+    await mkdir(altParent, { recursive: true });
+    await worktreeAdd(setup.ctx.local, repoDir, {
+      path: normalizeGitPath(join(altParent, "other-wt")),
+      branch: "other-wt-branch",
+      base: "main",
+      createBranch: true,
+    });
+    const runUntracked = makeContext(root, repoDir, { driverFor: async () => driver });
+    expect(await main(["rename", "src", "other-wt"], runUntracked.ctx)).toBe(1);
+    expect(runUntracked.readStderr()).toBe("Error: Worktree 'other-wt' already exists\n");
+    expect(existsSync(srcLane.worktree)).toBe(true);
+
+    gitSync(repoDir, ["branch", "taken-branch"]);
+    const runBranch = makeContext(root, repoDir, { driverFor: async () => driver });
+    expect(await main(["rename", "-b", "src", "taken-branch"], runBranch.ctx)).toBe(1);
+    expect(runBranch.readStderr()).toBe("Error: Branch 'taken-branch' already exists\n");
+    expect(existsSync(srcLane.worktree)).toBe(true);
+    expect(await localBranchExists(runBranch.ctx.local, repoDir, "src")).toBe(true);
+
+    const runSession = makeContext(root, repoDir, { driverFor: async () => driver });
+    expect(await main(["rename", "src", "taken-session"], runSession.ctx)).toBe(1);
+    expect(runSession.readStderr()).toBe(`Error: Session '${takenFull}' already exists\n`);
+    expect(existsSync(srcLane.worktree)).toBe(true);
+    expect(driver.calls.rename).toHaveLength(0);
+  });
+
+  test("proceeds when driver is unavailable and warns on best-effort mux rename error", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+
+    const unavailDriver = createTestDriver({ available: false });
+    const setup1 = makeContext(root, repoDir, { driverFor: async () => unavailDriver });
+    const lane1 = await addTrackedLane(setup1.ctx, repoDir, "off-mux", "off-mux", {
+      headless: false,
+      session: "ghost-pane",
+    });
+
+    const run1 = makeContext(root, repoDir, { driverFor: async () => unavailDriver });
+    expect(await main(["rename", "off-mux", "off-mux-new"], run1.ctx)).toBe(0);
+    expect(run1.readStdout()).toBe("✓ Renamed worktree 'off-mux' -> 'off-mux-new'\n");
+    expect(existsSync(normalizeGitPath(join(dirname(lane1.worktree), "off-mux-new")))).toBe(true);
+
+    const baseDriver = createTestDriver();
+    const primary = await baseDriver.open(null, {
+      name: "flaky",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+    const flakyDriver = {
+      ...baseDriver,
+      async rename() {
+        throw new Error("mux boom");
+      },
+    };
+    const setup2 = makeContext(root, repoDir, { driverFor: async () => flakyDriver });
+    const lane2 = await addTrackedLane(setup2.ctx, repoDir, "flaky", "flaky", {
+      headless: false,
+      session: primary,
+    });
+
+    const run2 = makeContext(root, repoDir, { driverFor: async () => flakyDriver });
+    expect(await main(["rename", "flaky", "flaky-new"], run2.ctx)).toBe(0);
+    expect(run2.readStdout()).toBe("✓ Renamed worktree 'flaky' -> 'flaky-new'\n");
+    expect(run2.readStderr()).toContain("Warning: failed to rename target");
+    const moved2 = normalizeGitPath(join(dirname(lane2.worktree), "flaky-new"));
+    expect((await readLane(run2.ctx.local, moved2))?.handle).toBe("flaky-new");
+  });
+
+  test("returns exit 2 for usage errors and exit 0 for --help", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+
+    expect(await main(["rename"], makeContext(root, repoDir).ctx)).toBe(2);
+    expect(await main(["rename", "a", "b", "c"], makeContext(root, repoDir).ctx)).toBe(2);
+    expect(await main(["rename", "--bogus", "a"], makeContext(root, repoDir).ctx)).toBe(2);
+
+    const help = makeContext(root, repoDir);
+    expect(await main(["rename", "--help"], help.ctx)).toBe(0);
+    expect(help.readStdout()).toContain("--branch");
+  });
+});

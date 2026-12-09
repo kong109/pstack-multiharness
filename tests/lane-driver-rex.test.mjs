@@ -3084,6 +3084,49 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       }
     }
   });
+
+  test("open wraps run for a recognized foreground non-POSIX shell nested inside a POSIX child shell", async () => {
+    const runCmd = "case x in x) echo matched;; esac";
+    const sentTexts = [];
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") {
+        return { stdout: JSON.stringify({ api_revision: 31 }) };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: "window:w1", block_ids: ["block:b1"] }) };
+      }
+      if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+        return {
+          stdout: JSON.stringify({
+            child: { pid: 10, name: "bash" },
+            foreground: { pid: 20, name: "fish" },
+          }),
+        };
+      }
+      if (sub[0] === "send") {
+        sentTexts.push(sub.at(-1));
+        return { code: 0, stdout: "" };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      defaultSession: "session:s1",
+      timings: { readyTimeoutMs: 40, readyPollMs: 5 },
+    });
+    await driver.open(null, {
+      name: "nested-fish",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ run: runCmd, agent: true }] }],
+    });
+
+    expect(sentTexts).toEqual([`sh -c '${runCmd}'`]);
+  });
 });
 
 function probeLocalRex() {

@@ -1,0 +1,1 @@
+- Cache the working Rex session ID per host inside `drivers/rex.mjs` `exec()` (revalidating on stale-session errors) to avoid a redundant `rex ls --json` round-trip on every remote command.

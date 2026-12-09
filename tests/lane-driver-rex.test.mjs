@@ -2923,6 +2923,118 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     await burstWatch;
     expect(statusReads).toBe(2);
   });
+
+  test("exec caches the working session ID per host and revalidates once when stale", async () => {
+    let lsCalls = 0;
+    let activeSession = "session:s1";
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        lsCalls += 1;
+        return { stdout: JSON.stringify([{ session_id: activeSession, label: "main" }]) };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        const sid = sub[3];
+        if (sid !== activeSession) {
+          return { code: 3, stderr: "session not found" };
+        }
+        return { stdout: JSON.stringify({ block_id: "block:exec-cached" }) };
+      }
+      if (sub[0] === "wait") return { stdout: JSON.stringify({ exit_code: 0 }) };
+      if (sub[0] === "capture") return { stdout: frameExecOutput({ code: 0, stdout: "ok" }) };
+      if (sub[0] === "block" && sub[1] === "close") return { code: 0 };
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const r1 = await driver.exec("win-host", ["git", "--version"], {});
+    const r2 = await driver.exec("win-host", ["git", "--version"], {});
+    expect(r1).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(r2).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(lsCalls).toBe(1);
+
+    activeSession = "session:s2";
+    const r3 = await driver.exec("win-host", ["git", "--version"], {});
+    expect(r3).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(lsCalls).toBe(2);
+  });
+
+  test("exec does not retry non-not-found new_block errors and closes a leaked block_id on non-zero exit", async () => {
+    let lsCalls = 0;
+    let newBlockCalls = 0;
+    let mode = "ok";
+    const closedBlocks = [];
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        lsCalls += 1;
+        return { stdout: JSON.stringify([{ session_id: "session:s1", label: "main" }]) };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        newBlockCalls += 1;
+        if (mode === "quota") {
+          return { code: 1, stderr: "block quota exceeded" };
+        }
+        if (mode === "interrupted-with-id") {
+          return { code: 3, stdout: JSON.stringify({ block_id: "block:leaked-1" }), stderr: "not found after create" };
+        }
+        return { stdout: JSON.stringify({ block_id: "block:ok" }) };
+      }
+      if (sub[0] === "wait") return { stdout: JSON.stringify({ exit_code: 0 }) };
+      if (sub[0] === "capture") return { stdout: frameExecOutput({ code: 0, stdout: "ok" }) };
+      if (sub[0] === "block" && sub[1] === "close") {
+        closedBlocks.push(sub[4]);
+        return { code: 0 };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    await driver.exec("win-host", ["git", "--version"], {});
+    expect(lsCalls).toBe(1);
+    expect(newBlockCalls).toBe(1);
+
+    mode = "quota";
+    await expect(driver.exec("win-host", ["git", "--version"], {})).rejects.toThrow("block quota exceeded");
+    expect(lsCalls).toBe(1);
+    expect(newBlockCalls).toBe(2);
+
+    mode = "interrupted-with-id";
+    await expect(driver.exec("win-host", ["git", "--version"], {})).rejects.toThrow(LaneError);
+    expect(lsCalls).toBe(1);
+    expect(newBlockCalls).toBe(3);
+    expect(closedBlocks).toContain("block:leaked-1");
+  });
+
+  test("exec follows label-based defaultSession reassignment instead of serving a cached session", async () => {
+    let workTarget = "session:a";
+    const targetedSessions = [];
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "ls") {
+        return {
+          stdout: JSON.stringify([
+            { session_id: "session:a", label: workTarget === "session:a" ? "work" : "old" },
+            { session_id: "session:b", label: workTarget === "session:b" ? "work" : "other" },
+          ]),
+        };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        targetedSessions.push(sub[3]);
+        return { stdout: JSON.stringify({ block_id: "block:lbl" }) };
+      }
+      if (sub[0] === "wait") return { stdout: JSON.stringify({ exit_code: 0 }) };
+      if (sub[0] === "capture") return { stdout: frameExecOutput({ code: 0, stdout: "ok" }) };
+      if (sub[0] === "block" && sub[1] === "close") return { code: 0 };
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({ transport, env: {}, defaultSession: "work" });
+    await driver.exec("win-host", ["git", "--version"], {});
+    workTarget = "session:b";
+    await driver.exec("win-host", ["git", "--version"], {});
+    expect(targetedSessions).toEqual(["session:a", "session:b"]);
+  });
 });
 
 function probeLocalRex() {

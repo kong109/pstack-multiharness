@@ -1480,6 +1480,9 @@ export function createDriver(deps = {}) {
   /** @type {Map<string, number>} */
   const remoteClockOffsetCache = new Map();
 
+  /** @type {Map<string, string>} */
+  const execWorkspaceCache = new Map();
+
   /**
    * @param {string | null} host
    * @returns {string}
@@ -1543,7 +1546,33 @@ export function createDriver(deps = {}) {
     if (!isPlainObject(snapshot)) {
       throw new LaneError("error", "herdr api snapshot returned invalid JSON");
     }
+    const existingWsId = pickExistingWorkspaceId(host, snapshot);
+    if (existingWsId) {
+      execWorkspaceCache.set(hostKey(host), existingWsId);
+    } else {
+      execWorkspaceCache.delete(hostKey(host));
+    }
     return snapshot;
+  }
+
+  /**
+   * @param {TransportResult} waitRes
+   * @param {string} startSentinel
+   * @param {string} endSentinel
+   * @returns {string | null}
+   */
+  function extractWaitOutputText(waitRes, startSentinel, endSentinel) {
+    const parsed = tryParseJson(waitRes.stdout);
+    const readObj = parsed?.result?.read;
+    if (!isPlainObject(readObj) || typeof readObj.text !== "string" || readObj.truncated === true) {
+      return null;
+    }
+    const clean = stripVTControlCharacters(readObj.text);
+    const startIdx = clean.indexOf(startSentinel);
+    if (startIdx < 0) return null;
+    const endIdx = clean.indexOf(endSentinel, startIdx + startSentinel.length);
+    if (endIdx < 0) return null;
+    return clean;
   }
 
   /**
@@ -1822,8 +1851,13 @@ export function createDriver(deps = {}) {
       LANE_HERDR_E: "base64",
     };
 
-    const snapshot = await readSnapshot(host, { signal });
-    const existingWsId = pickExistingWorkspaceId(host, snapshot);
+    const hKey = hostKey(host);
+    let cachedWsId = execWorkspaceCache.get(hKey) ?? null;
+    let existingWsId = cachedWsId;
+    if (!existingWsId) {
+      const snapshot = await readSnapshot(host, { signal });
+      existingWsId = pickExistingWorkspaceId(host, snapshot);
+    }
 
     /** @type {string | null} */
     let disposableWsId = null;
@@ -1842,12 +1876,28 @@ export function createDriver(deps = {}) {
         const createArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${token}`];
         appendEnvArgs(createArgs, helperEnv);
         createArgs.push("--no-focus");
-        const created = await runHerdr(host, createArgs, { signal });
-        if (created.code !== 0) failHerdr(created, "herdr tab create (exec)");
-        const r = tryParseJson(created.stdout)?.result ?? {};
-        disposableTabId = r.tab?.tab_id ?? null;
-        paneId = r.root_pane?.pane_id ?? null;
-      } else {
+        let created = await runHerdr(host, createArgs, { signal });
+        if (created.code !== 0 && cachedWsId && isObjectNotFoundError(created)) {
+          execWorkspaceCache.delete(hKey);
+          const snapshot = await readSnapshot(host, { signal });
+          existingWsId = pickExistingWorkspaceId(host, snapshot);
+          if (existingWsId) {
+            const retryArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${token}`];
+            appendEnvArgs(retryArgs, helperEnv);
+            retryArgs.push("--no-focus");
+            created = await runHerdr(host, retryArgs, { signal });
+          } else {
+            created = null;
+          }
+        }
+        if (created !== null) {
+          if (created.code !== 0) failHerdr(created, "herdr tab create (exec)");
+          const r = tryParseJson(created.stdout)?.result ?? {};
+          disposableTabId = r.tab?.tab_id ?? null;
+          paneId = r.root_pane?.pane_id ?? null;
+        }
+      }
+      if (!existingWsId) {
         const createArgs = ["workspace", "create", "--label", `lane-exec-${token}`];
         appendEnvArgs(createArgs, helperEnv);
         createArgs.push("--no-focus");
@@ -1901,29 +1951,43 @@ export function createDriver(deps = {}) {
         failHerdr(waitRes, "herdr pane wait-output (exec)");
       }
 
-      const readRes = await runHerdr(
-        host,
-        ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
-        { signal },
-      );
-      if (readRes.code !== 0) failHerdr(readRes, "herdr pane read (exec)");
-
-      const clean = stripVTControlCharacters(readRes.stdout);
-      const startIdx = clean.indexOf(startSentinel);
-      const endIdx = startIdx >= 0 ? clean.indexOf(endSentinel, startIdx + startSentinel.length) : -1;
-      if (startIdx < 0 || endIdx < 0) {
-        throw new LaneError("error", "herdr remote exec output missing framing sentinels");
+      let envelope = null;
+      const waitClean = extractWaitOutputText(waitRes, startSentinel, endSentinel);
+      if (waitClean !== null) {
+        const wStart = waitClean.indexOf(startSentinel);
+        const wEnd = wStart >= 0 ? waitClean.indexOf(endSentinel, wStart + startSentinel.length) : -1;
+        if (wStart >= 0 && wEnd >= 0) {
+          const wB64 = waitClean.slice(wStart + startSentinel.length, wEnd).replace(/\s+/g, "");
+          try {
+            const parsed = JSON.parse(Buffer.from(wB64, "base64").toString("utf8"));
+            if (isPlainObject(parsed)) {
+              envelope = parsed;
+            }
+          } catch {}
+        }
       }
-
-      const framedB64 = clean.slice(startIdx + startSentinel.length, endIdx).replace(/\s+/g, "");
-      let envelope;
-      try {
-        envelope = JSON.parse(Buffer.from(framedB64, "base64").toString("utf8"));
-      } catch {
-        throw new LaneError("error", "herdr remote exec returned corrupt framing payload");
-      }
-      if (!isPlainObject(envelope)) {
-        throw new LaneError("error", "herdr remote exec returned non-object framing payload");
+      if (envelope === null) {
+        const readRes = await runHerdr(
+          host,
+          ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
+          { signal },
+        );
+        if (readRes.code !== 0) failHerdr(readRes, "herdr pane read (exec)");
+        const clean = stripVTControlCharacters(readRes.stdout);
+        const startIdx = clean.indexOf(startSentinel);
+        const endIdx = startIdx >= 0 ? clean.indexOf(endSentinel, startIdx + startSentinel.length) : -1;
+        if (startIdx < 0 || endIdx < 0) {
+          throw new LaneError("error", "herdr remote exec output missing framing sentinels");
+        }
+        const framedB64 = clean.slice(startIdx + startSentinel.length, endIdx).replace(/\s+/g, "");
+        try {
+          envelope = JSON.parse(Buffer.from(framedB64, "base64").toString("utf8"));
+        } catch {
+          throw new LaneError("error", "herdr remote exec returned corrupt framing payload");
+        }
+        if (!isPlainObject(envelope)) {
+          throw new LaneError("error", "herdr remote exec returned non-object framing payload");
+        }
       }
 
       if (
@@ -1975,14 +2039,16 @@ export function createDriver(deps = {}) {
           );
           if (chunkWaitRes.code !== 0) failHerdr(chunkWaitRes, "herdr pane wait-output (exec chunk)");
 
-          const chunkReadRes = await runHerdr(
-            host,
-            ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
-            { signal },
-          );
-          if (chunkReadRes.code !== 0) failHerdr(chunkReadRes, "herdr pane read (exec chunk)");
-
-          const chunkClean = stripVTControlCharacters(chunkReadRes.stdout);
+          let chunkClean = extractWaitOutputText(chunkWaitRes, chunkStart, chunkEnd);
+          if (chunkClean === null) {
+            const chunkReadRes = await runHerdr(
+              host,
+              ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
+              { signal },
+            );
+            if (chunkReadRes.code !== 0) failHerdr(chunkReadRes, "herdr pane read (exec chunk)");
+            chunkClean = stripVTControlCharacters(chunkReadRes.stdout);
+          }
           const cStart = chunkClean.indexOf(chunkStart);
           const cEnd = cStart >= 0 ? chunkClean.indexOf(chunkEnd, cStart + chunkStart.length) : -1;
           if (cStart < 0 || cEnd < 0) {

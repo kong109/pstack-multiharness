@@ -4390,7 +4390,7 @@ describe("PR #238 round 1 review regressions", () => {
               }
             }
           }
-          if (rest[0] === "ls" && cleanupKillAttempts >= 2 && !verifyLsIntercepted) {
+          if (rest[0] === "ls" && cleanupKillAttempts >= 2) {
             verifyLsIntercepted = true;
             const res = await next();
             return { ...res, code: 0, timedOut: true };

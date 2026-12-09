@@ -118,7 +118,10 @@ export const CLEANUP_ERROR_KINDS = Object.freeze([
 ]);
 
 const NON_SESSION_NOT_FOUND_RE =
-  /\b(?:host|transport|endpoint|network|connection|socket|server|file|dir|directory|path|command|binary|executable|device|address|route|user|exec)\b/i;
+  /\b(?:host|transport|endpoint|network|connection|socket|file|dir|directory|path|command|binary|executable|device|address|route|user|exec)\b/i;
+
+const EXPLICIT_SESSION_NOT_FOUND_RE =
+  /\bsession(?:\s+[^\s:;,\r\n]+)?\s+not\s+found\b|\bno\s+such\s+session\b|\bunknown\s+session\b/i;
 
 const OS_ROLE_LABELS = Object.freeze({
   linux: "the Linux host",
@@ -1502,10 +1505,9 @@ async function runOpSafe(fn, fallbackCommand = "-", recordRaw = null, opName = "
 
 function isSessionNotFoundStderr(stderr) {
   if (typeof stderr !== "string" || !stderr) return false;
-  if (/\bsession\s+(?:[^\r\n]+\s+)?not\s+found\b|\bno\s+such\s+session\b|\bunknown\s+session\b/i.test(stderr)) {
-    return true;
-  }
   if (NON_SESSION_NOT_FOUND_RE.test(stderr)) return false;
+  if (EXPLICIT_SESSION_NOT_FOUND_RE.test(stderr)) return true;
+  if (/\bserver\b/i.test(stderr)) return false;
   return /\b(?:not_found|not\s+found)\b/i.test(stderr);
 }
 
@@ -1519,7 +1521,7 @@ async function killSessionWithRetry({ runner, rexHost, sessionId, timings, recor
       const killRes = await runner.run(rexArgs(rexHost, ["kill", sessionId]), {
         timeoutMs: timings.commandTimeoutMs,
       });
-      if (killRes.code === 0 || isSessionNotFoundStderr(killRes.stderr)) {
+      if (isCommandOk(killRes) || (!killRes.timedOut && !killRes.aborted && isSessionNotFoundStderr(killRes.stderr))) {
         if (killRes.stderr) {
           recordRaw(scope, "stderr", killRes.stderr);
         }
@@ -1666,7 +1668,7 @@ async function cleanupHost({
         timeoutMs: timings.commandTimeoutMs,
       });
       const sweepList = extractSessionsList(tryParseJson(sweepLsRes.stdout));
-      if (sweepLsRes.code === 0 && Array.isArray(sweepList)) {
+      if (isCommandOk(sweepLsRes) && Array.isArray(sweepList)) {
         const orphans = sweepList.filter((sess) => {
           const id = sess?.session_id ?? sess?.id ?? "";
           const label = sess?.label ?? sess?.name ?? "";
@@ -1742,7 +1744,7 @@ async function cleanupHost({
       });
       const parsed = tryParseJson(lsRes.stdout);
       const list = extractSessionsList(parsed);
-      if (lsRes.code !== 0 || !list) {
+      if (!isCommandOk(lsRes) || !list) {
         const withheldBytes =
           recordRaw("cleanup.verifyLs", "stderr", lsRes.stderr) +
           recordRaw("cleanup.verifyLs", "stdout", lsRes.stdout);
@@ -1756,7 +1758,7 @@ async function cleanupHost({
             aborted: lsRes.aborted,
             stdout: lsRes.stdout,
             stderr: lsRes.stderr,
-            badReply: lsRes.code === 0 && !list,
+            badReply: isCommandOk(lsRes) && !list,
           }),
           target: null,
           exitCode,
@@ -3533,24 +3535,24 @@ export async function probeHost({
               rexArgs(target.rexHost, ["block", "inspect", "-s", mainSessionId, origBlock, "--json"]),
               { timeoutMs: effectiveTimings.commandTimeoutMs },
             );
-            const origAlive = origInspectRes.code === 0 && Boolean(tryParseJson(origInspectRes.stdout));
+            const origAlive = isCommandOk(origInspectRes) && Boolean(tryParseJson(origInspectRes.stdout));
             const winInspectRes = await runner.run(
               rexArgs(target.rexHost, ["session", "inspect", mainSessionId, "--json"]),
               { timeoutMs: effectiveTimings.commandTimeoutMs },
             );
             if (winInspectRes.stderr) withheldBytes += recordRaw("operations.close.winInspect", "stderr", winInspectRes.stderr);
-            const winInspectJson = winInspectRes.code === 0 ? tryParseJson(winInspectRes.stdout) : null;
+            const winInspectJson = isCommandOk(winInspectRes) ? tryParseJson(winInspectRes.stdout) : null;
             const liveWinList = winInspectJson ? extractLiveWindowsList(winInspectJson) : null;
             const targetWin = Array.isArray(liveWinList)
               ? liveWinList.find((w) => (w?.window_id ?? w?.id) === winId)
               : null;
             const winBlocks = targetWin ? extractWindowBlockList(targetWin) : null;
             const splitGone =
-              winInspectRes.code === 0 &&
+              isCommandOk(winInspectRes) &&
               Array.isArray(winBlocks) &&
               !winBlocks.includes(splitBlock) &&
               winBlocks.includes(origBlock);
-            paneCloseOk = bcRes.code === 0 && splitGone && origAlive;
+            paneCloseOk = isCommandOk(bcRes) && splitGone && origAlive;
           }
         }
 
@@ -3565,11 +3567,11 @@ export async function probeHost({
             timeoutMs: effectiveTimings.commandTimeoutMs,
           });
           if (inspRes.stderr) withheldBytes += recordRaw("operations.close.afterWinClose", "stderr", inspRes.stderr);
-          const insp = inspRes.code === 0 ? tryParseJson(inspRes.stdout) : null;
+          const insp = isCommandOk(inspRes) ? tryParseJson(inspRes.stdout) : null;
           const inspWindows = insp ? extractLiveWindowsList(insp) : null;
           windowCloseOk =
-            wc.code === 0 &&
-            inspRes.code === 0 &&
+            isCommandOk(wc) &&
+            isCommandOk(inspRes) &&
             Array.isArray(inspWindows) &&
             !inspWindows.some((w) => (w?.window_id ?? w?.id) === winId);
           if (windowCloseOk) {
@@ -3594,10 +3596,10 @@ export async function probeHost({
             timeoutMs: effectiveTimings.commandTimeoutMs,
           });
           if (lsRes.stderr) withheldBytes += recordRaw("operations.close.ls", "stderr", lsRes.stderr);
-          const lsList = lsRes.code === 0 ? extractSessionsList(tryParseJson(lsRes.stdout)) : null;
+          const lsList = isCommandOk(lsRes) ? extractSessionsList(tryParseJson(lsRes.stdout)) : null;
           sessionCloseOk =
-            killRes.code === 0 &&
-            lsRes.code === 0 &&
+            isCommandOk(killRes) &&
+            isCommandOk(lsRes) &&
             Array.isArray(lsList) &&
             !lsList.some((s) => (s?.session_id ?? s?.id) === sessId);
           if (sessionCloseOk) {
@@ -3630,7 +3632,7 @@ export async function probeHost({
           const k = await runner.run(rexArgs(target.rexHost, ["kill", sessId]), {
             timeoutMs: effectiveTimings.commandTimeoutMs,
           });
-          if (k.code === 0) tracker.untrackSession(sessId);
+          if (isCommandOk(k)) tracker.untrackSession(sessId);
         }
       }
     }, target.rexHost ? "rex -S <host> block close / window close / kill" : "rex block close / window close / kill", recordRaw, "close");
@@ -3640,12 +3642,13 @@ export async function probeHost({
         ? env.REX_BLOCK.trim()
         : null;
       const callerBlock = whoami.blockId ?? null;
+      const callerWindow = whoami.windowId ?? null;
       const callerSession = whoami.sessionId ?? null;
       const probeIsCurrent = callerSession !== null && callerSession === mainSessionId;
       let withheldBytes = 0;
 
       if (target.rexHost !== null) {
-        const ok = callerBlock === null && !probeIsCurrent;
+        const ok = callerSession === null && callerWindow === null && callerBlock === null && !probeIsCurrent;
         return {
           status: ok ? "pass" : "fail",
           ok,
@@ -3672,7 +3675,7 @@ export async function probeHost({
             { timeoutMs: effectiveTimings.commandTimeoutMs },
           );
           if (inspRes.stderr) withheldBytes += recordRaw("operations.isCurrent.inspect", "stderr", inspRes.stderr);
-          liveBlockVerified = inspRes.code === 0 && Boolean(tryParseJson(inspRes.stdout));
+          liveBlockVerified = isCommandOk(inspRes) && Boolean(tryParseJson(inspRes.stdout));
         }
         const envMatches = callerBlock !== null && callerBlock === envBlock;
         const ownIsCurrent = Boolean(callerSession && envMatches && liveBlockVerified);
@@ -3702,9 +3705,9 @@ export async function probeHost({
           { timeoutMs: effectiveTimings.commandTimeoutMs },
         );
         if (inspRes.stderr) withheldBytes += recordRaw("operations.isCurrent.inspect", "stderr", inspRes.stderr);
-        liveBlockVerified = inspRes.code === 0 && Boolean(tryParseJson(inspRes.stdout));
+        liveBlockVerified = isCommandOk(inspRes) && Boolean(tryParseJson(inspRes.stdout));
       }
-      const insideRex = Boolean(callerSession || callerBlock);
+      const insideRex = Boolean(callerSession || callerWindow || callerBlock);
       const ownIsCurrent = Boolean(callerSession && callerBlock && liveBlockVerified);
       const ok = !probeIsCurrent && (!insideRex || ownIsCurrent);
       return {

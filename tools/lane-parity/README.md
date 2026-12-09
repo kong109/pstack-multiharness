@@ -25,3 +25,10 @@ The runner enforces five rules before starting either tool:
 ## Gate 1 trade-off
 
 No value class allows `$`, backtick, `(`, `)`, `;`, `|`, `&`, `<`, `>`, `\`, `"`, `'`, `*`, `?`, `!`, `#`, or `~`. A case that requires any of those characters is not a parity case. How `lane` quotes shell metacharacters or special characters is verified in each command's own unit tests against the test driver, not by handing those payloads to `workrex`.
+
+## Operational behavior and limits
+
+- **Signal cleanup:** On `SIGINT`, `SIGTERM`, and `SIGHUP`, the runner kills any active tool child, stops its own Rex server through its handle, removes the run's socket and temporary directories after verifying ownership, and re-raises the signal. A synchronous `exit` handler sends `SIGKILL` to the recorded server PID if `finally` does not run.
+- **Tool timeouts and delayed helpers:** When a tool invocation exceeds `toolTimeoutMs`, the runner kills only the timed-out tool process (`SIGKILL`), records that case as `timeout` (exiting non-zero without aborting the remaining cases), and resets that case's Rex sessions. Any delayed helpers that `workrex` spawned before timing out remain pinned to the run's isolated Rex socket and exit when the run's Rex server stops at the end of the run.
+- **First real run order:** The runner does not restrict the first real run of a new case set to `list` in code. Running a read-only check first (for example with `--filter list`) before executing write commands is the operator's order to keep.
+- **Opt-in live Rex server test:** `bun test tests/` never starts a real Rex server by default. Set `LANE_PARITY_REAL_REX=1` to enable the live isolated Rex server test in `tests/lane-parity.test.mjs`.

@@ -57,7 +57,7 @@ Positional argument: optional `[BRANCH_NAME]` (required unless `--pr` or `-A/--a
 |---|---|---|---|
 | 0 | Lane(s) created (or dry-run / headless receipt printed, or `--open-if-exists` opened existing lane, and `--wait` finished if requested). | `src/command/add.rs:368, 1416` | carry |
 | 1 | Validation or runtime failure: unknown/ambiguous placement, incompatible flag combination checked at runtime (`--headless` with disallowed options, remote with unsupported options, `--with-changes` with `--base`/`--pr`/stdin/>1 `-a`/detached HEAD/clean tree/existing branch, `--parent-session` in session mode, `--name`/`--target-name`/`--parent-session` in multi mode, frontmatter `foreach` conflicts, stdin + `--foreach`), not in a git repo, multiplexer unavailable, missing branch name, invalid branch/handle, unknown layout, missing agent executable, fork source missing or unsupported, `--auto-name` missing prompt or LLM failure, `assertFree` collision, pre-existing worktree or target collision (including remote leftover tree naming `lane remote gc`), unpushed remote base, git/file/hook/session failure. | `src/command/add.rs`, `src/workflow/create.rs`, `src/llm.rs`, `src/template.rs` | carry |
-| 2 | CLI parse error: unknown flag, missing required flag value, invalid enum or integer value (`--mode`, `--count`, `--max-concurrent`), unexpected extra positional argument (`cli.mjs` `UsageError`). | `src/cli.rs:313-402` | carry |
+| 2 | CLI parse error: unknown flag, missing required flag value, invalid enum or integer value (`--mode`, `--count`, `--max-concurrent`), mutually exclusive CLI flags (`--pr` with `--base`/`--auto-name`, `--mode` with `-s`, `--remote` with `--local`, `--continue` with `--fork`, `--json` without `--headless`, `--patch`/`-u` without `--with-changes`, `--count`/`--agent` with `--foreach`, `--agent` with `--layout`), unexpected extra positional argument (`cli.mjs` `UsageError`). | `src/cli.rs:313-402` | carry |
 
 ## Output
 
@@ -92,7 +92,7 @@ Positional argument: optional `[BRANCH_NAME]` (required unless `--pr` or `-A/--a
   ```text
   Worktree: <worktree_path>
   Branch:   <branch_name>
-  Base:     <base_display>
+  [Base:     <base_display>]
   Target:   <full_target_name> (<window|session>)
   [Handle:   <handle>]
   [Changes:  move <description> from <source>]

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { fstatSync, readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, fstatSync, readFileSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, delimiter, isAbsolute, join } from "node:path";
 import {
   extractExecutableStem,
   parseAgentCommand,
@@ -38,6 +38,7 @@ import {
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
+  parseRemoteBranchSpec,
   remoteUrl,
   repoRoot,
   resolveBase,
@@ -61,7 +62,14 @@ import {
   writeLane,
   writePointer,
 } from "../lanes.mjs";
-import { startSession } from "../session.mjs";
+import {
+  classifyPaneCommand,
+  resolvePaneConfiguration,
+  startSession,
+  validatePanesConfig,
+  validatePromptConsumption,
+  validateWindowsConfig,
+} from "../session.mjs";
 import { removeLane } from "../teardown.mjs";
 import { preapprove } from "../trust.mjs";
 
@@ -296,6 +304,9 @@ export function parseAndValidateOptions(args) {
   if (pr !== null && autoName) {
     throw new UsageError("the argument '--pr' cannot be used with '--auto-name'");
   }
+  if (pr !== null && base !== null) {
+    throw new UsageError("the argument '--pr <NUMBER|URL>' cannot be used with '--base <BASE>'");
+  }
 
   return {
     branch,
@@ -351,7 +362,7 @@ function readPipedStdin(context) {
   }
   try {
     const st = fstatSync(0);
-    if (!st.isFile() && !st.isFIFO()) {
+    if (!st.isFile() && !st.isFIFO() && !st.isSocket()) {
       return "";
     }
     return readFileSync(0, "utf8");
@@ -822,6 +833,121 @@ function workingDirFor(wtPath, config) {
 }
 
 /**
+ * Resolve the effective working directory inside an existing worktree, falling back
+ * to the worktree root if the subproject directory does not exist on the checked-out base.
+ *
+ * @param {Io} io
+ * @param {string} wtPath
+ * @param {Config} config
+ * @returns {Promise<string>}
+ */
+async function resolveWorkingDir(io, wtPath, config) {
+  const candidate = workingDirFor(wtPath, config);
+  if (normalizeGitPath(candidate) === normalizeGitPath(wtPath)) {
+    return wtPath;
+  }
+  const state = await inspectPath(io, candidate);
+  if (state === "missing" || state === "file") {
+    return wtPath;
+  }
+  return candidate;
+}
+
+/**
+ * @param {string} filePath
+ * @param {boolean} isWin
+ * @returns {boolean}
+ */
+function isExecutableFile(filePath, isWin) {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (!isWin) {
+      accessSync(filePath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate that an explicitly requested `--agent` executable is available locally.
+ * Skips shell expressions and relative paths (`./`, `../`).
+ *
+ * @param {string} specAgent
+ * @param {AgentLaunch} launch
+ * @param {Record<string, string>} env
+ * @param {Io["os"]} os
+ */
+function validateExplicitAgentExecutable(specAgent, launch, env, os) {
+  if (/[|&;`$()<>]/.test(specAgent)) {
+    return;
+  }
+  const program = launch.argv?.[0];
+  if (typeof program !== "string" || program.length === 0) {
+    return;
+  }
+  if (
+    program.startsWith("./") ||
+    program.startsWith("../") ||
+    program.startsWith(".\\") ||
+    program.startsWith("..\\")
+  ) {
+    return;
+  }
+
+  const isWin = os === "windows";
+  const pathExts = isWin
+    ? (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+        .split(";")
+        .map((ext) => ext.trim())
+        .filter((ext) => ext.length > 0)
+    : [""];
+
+  /**
+   * @param {string} candidate
+   * @returns {boolean}
+   */
+  const existsWithExts = (candidate) => {
+    if (isExecutableFile(candidate, isWin)) return true;
+    if (isWin && !/\.[A-Za-z0-9]+$/.test(candidate)) {
+      for (const ext of pathExts) {
+        if (isExecutableFile(`${candidate}${ext}`, true)) return true;
+      }
+    }
+    return false;
+  };
+
+  if (isAbsolute(program) || /^[A-Za-z]:[\\/]/.test(program)) {
+    if (!existsWithExts(program)) {
+      throw new LaneError(
+        "error",
+        `Agent executable '${program}' not found or not executable. Check --agent or your agent configuration.`,
+      );
+    }
+    return;
+  }
+
+  if (program.includes("/") || program.includes("\\")) {
+    return;
+  }
+
+  const rawPath = env.PATH ?? (isWin ? env.Path : undefined) ?? "";
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue;
+    if (existsWithExts(join(dir, program))) {
+      return;
+    }
+  }
+
+  throw new LaneError(
+    "error",
+    `Agent executable '${program}' not found or not executable. Check --agent or your agent configuration.`,
+  );
+}
+
+/**
  * @param {AddOptions} options
  * @param {boolean} isMulti
  * @param {string} host
@@ -835,6 +961,7 @@ function validateHeadlessRestrictions(options, isMulti, host) {
   }
   /** @type {Array<[boolean, string]>} */
   const disallowed = [
+    [options.agents.length > 0, "--agent"],
     [options.autoName, "--auto-name"],
     [options.targetName !== null, "--target-name"],
     [options.parentSession !== null, "--parent-session"],
@@ -904,13 +1031,14 @@ function validateWithChangesRestrictions(options, isMulti) {
  * @param {Config} config
  * @param {AddOptions} options
  * @param {string} host
+ * @param {"window" | "session" | null} [savedMode]
  * @returns {{ layout: SessionLayout, effectiveMode: "window" | "session" }}
  */
-function resolveEffectiveLayout(config, options, host) {
+function resolveEffectiveLayout(config, options, host, savedMode = null) {
   const modeOverride = options.mode !== null;
-  const effectiveMode = options.mode ?? config.layout.mode;
+  const baseMode = options.mode ?? savedMode ?? config.layout.mode;
 
-  if (options.parentSession !== null && effectiveMode === "session") {
+  if (options.parentSession !== null && baseMode === "session") {
     throw new LaneError("error", "--parent-session cannot be used in session mode");
   }
   if (options.parentSession !== null) {
@@ -923,15 +1051,108 @@ function resolveEffectiveLayout(config, options, host) {
     options.parentSession === null &&
     !config.layout.fromWindowsKey;
 
+  const sessionGrouping = keepSourceTab ? config.layout.sessionGrouping : "none";
+  const effectiveMode = sessionGrouping === "source_tab" ? "window" : baseMode;
+
   /** @type {SessionLayout} */
   const layout = {
     ...config.layout,
     mode: effectiveMode,
-    sessionGrouping: keepSourceTab ? config.layout.sessionGrouping : "none",
+    sessionGrouping,
     promptFileOnly: Boolean(options.promptFileOnly || config.layout.promptFileOnly),
   };
 
   return { layout, effectiveMode };
+}
+
+/**
+ * Validate layout and brief consumption before mutating disk or returning from `--dry-run`.
+ *
+ * @param {{
+ *   layout: SessionLayout,
+ *   effectiveMode: "window" | "session",
+ *   launch: AgentLaunch | null,
+ *   agents: Config["agents"],
+ *   agentOpts: { resume?: boolean, env?: Record<string, string | undefined> },
+ *   brief: string | null,
+ *   runCommands: boolean,
+ * }} opts
+ */
+function validateLayoutAndBrief(opts) {
+  const { layout, effectiveMode, launch, agents, agentOpts, brief, runCommands } = opts;
+  const rawWindows = Array.isArray(layout.windows) ? layout.windows : [];
+  if (layout.fromWindowsKey) {
+    if (effectiveMode !== "session") {
+      throw new LaneError(
+        "error",
+        "'windows' configuration requires 'mode: session'. Add 'mode: session' to your config.",
+      );
+    }
+    validateWindowsConfig(rawWindows);
+  } else {
+    if (effectiveMode === "window" && rawWindows.length > 1) {
+      throw new LaneError(
+        "error",
+        "Window mode supports only a single window; use 'mode: session' for multiple windows.",
+      );
+    }
+    for (const win of rawWindows) {
+      validatePanesConfig(win.panes ?? []);
+    }
+  }
+
+  const hasBrief = brief !== null && brief !== undefined;
+  const deliverPrompt = hasBrief && !layout.promptFileOnly;
+  if (deliverPrompt) {
+    const normalizedWindows = rawWindows.length === 0 ? [{ name: null, panes: [] }] : rawWindows;
+    const resolvedWindows = normalizedWindows.map((win) => ({
+      name: win.name ?? null,
+      panes: resolvePaneConfiguration(win.panes ?? [], launch),
+    }));
+    const classifiedWindows = resolvedWindows.map((win) =>
+      win.panes.map((pane) =>
+        runCommands ? classifyPaneCommand(pane.command, launch, agents, agentOpts) : { kind: "shell" },
+      ),
+    );
+    const allResolvedPanes = resolvedWindows.flatMap((win) => win.panes);
+    validatePromptConsumption(classifiedWindows, allResolvedPanes, launch, runCommands);
+  }
+}
+
+/**
+ * Run `--with-changes` preflight checks before dry-run return or any disk mutation.
+ *
+ * @param {Context} context
+ * @param {string} sourceWorktree
+ * @param {string} localMainRoot
+ * @param {string} branch
+ * @param {AddOptions} options
+ */
+async function validateWithChangesPreflight(context, sourceWorktree, localMainRoot, branch, options) {
+  const cur = await currentBranch(context.local, sourceWorktree);
+  if (!cur) {
+    throw new LaneError("error", "Cannot use --with-changes from a detached HEAD");
+  }
+  if (await localBranchExists(context.local, localMainRoot, branch)) {
+    throw new LaneError(
+      "error",
+      `Cannot use --with-changes with existing branch '${branch}'`,
+    );
+  }
+  const status = await isClean(context.local, sourceWorktree);
+  if (options.patch && status.staged.length > 0) {
+    throw new LaneError(
+      "error",
+      "Cannot use --patch when there are staged changes; unstage them first",
+    );
+  }
+  const hasChanges =
+    status.staged.length > 0 ||
+    status.unstaged.length > 0 ||
+    (options.includeUntracked && status.untracked.length > 0);
+  if (!hasChanges) {
+    throw new LaneError("error", "No uncommitted changes to move");
+  }
 }
 
 /**
@@ -977,18 +1198,23 @@ async function rollbackProvisioned(context, state, sourceWorktree) {
     return;
   }
   if (state.createdWorktree && state.worktree) {
+    const isRemotePreExistingBranch = state.host !== "local" && !state.createdBranch;
+    const rollbackLane =
+      isRemotePreExistingBranch && state.lane
+        ? { ...state.lane, branch: null }
+        : state.lane;
     try {
       await removeLane(
         context,
         {
-          lane: state.lane,
+          lane: rollbackLane,
           worktree: state.worktree,
-          branch: state.branch,
+          branch: isRemotePreExistingBranch ? null : state.branch,
           host: state.host,
         },
         {
           hooks: false,
-          keepBranch: !state.createdBranch,
+          keepBranch: isRemotePreExistingBranch ? false : !state.createdBranch,
           checked: true,
         },
       );
@@ -1071,6 +1297,7 @@ function resolveHeadlessMux(context, explicitMux) {
  *   worktreeDir: string,
  *   branch: string,
  *   base: string,
+ *   branchAlreadyExisted: boolean,
  *   targetFullName: string,
  *   effectiveMode: "window" | "session",
  *   handle: string,
@@ -1086,6 +1313,7 @@ async function printDryRun(context, plan) {
     worktreeDir,
     branch,
     base,
+    branchAlreadyExisted,
     targetFullName,
     effectiveMode,
     handle,
@@ -1098,9 +1326,13 @@ async function printDryRun(context, plan) {
 
   context.stdout.write(`Worktree: ${worktreeDir}\n`);
   context.stdout.write(`Branch:   ${branch}\n`);
-  context.stdout.write(`Base:     ${base}\n`);
+  if (!branchAlreadyExisted && base) {
+    context.stdout.write(`Base:     ${base}\n`);
+  }
   context.stdout.write(`Target:   ${targetFullName} (${effectiveMode})\n`);
-  context.stdout.write(`Handle:   ${handle}\n`);
+  if (handle !== branch) {
+    context.stdout.write(`Handle:   ${handle}\n`);
+  }
   if (options.withChanges) {
     const desc = options.includeUntracked
       ? "uncommitted and untracked changes"
@@ -1401,7 +1633,17 @@ export const command = {
 
     const prelimMulti =
       foreachRows.length > 0 || options.count !== null || options.agents.length > 1;
+    const willCreateMultiple =
+      foreachRows.length > 1 ||
+      (options.count !== null && options.count > 1) ||
+      options.agents.length > 1;
 
+    if (options.count !== null && options.agents.length > 1) {
+      throw new LaneError(
+        "error",
+        `--count can only be used with zero or one --agent, but ${options.agents.length} were provided`,
+      );
+    }
     if (options.headless) {
       validateHeadlessRestrictions(options, prelimMulti, host);
     }
@@ -1411,13 +1653,10 @@ export const command = {
     if (options.withChanges) {
       validateWithChangesRestrictions(options, prelimMulti);
     }
-    if (options.pr !== null && options.base !== null) {
-      throw new LaneError("error", "--pr cannot be used with --base");
-    }
     if (options.pr !== null && prelimMulti) {
       throw new LaneError("error", "--pr only supports creating a single worktree");
     }
-    if (prelimMulti) {
+    if (willCreateMultiple) {
       if (options.name !== null) {
         throw new LaneError("error", "--name cannot be used in multi-worktree mode");
       }
@@ -1445,18 +1684,36 @@ export const command = {
     /** @type {string | null} */
     let baseName = options.branch;
     if (prRecord !== null) {
-      baseName = options.branch ?? prRecord.branch;
+      if (options.branch !== null) {
+        baseName = options.branch;
+      } else if (prRecord.fork && prRecord.headOwner) {
+        baseName = `${prRecord.headOwner}-${prRecord.branch}`;
+      } else {
+        baseName = prRecord.branch;
+      }
     } else if (baseName === null && !options.autoName) {
       throw new LaneError("error", "Branch name is required (or pass --pr or --auto-name)");
     }
 
-    if (baseName !== null && !prelimMulti && prRecord === null) {
+    /** @type {{ remote: string, branch: string } | null} */
+    let remoteBranchSpec = null;
+    if (baseName !== null && prRecord === null) {
       const remotes = await listRemotes(context.local, localMainRoot);
-      baseName = deriveBranchName(baseName, { remotes });
+      const parsedRemote = parseRemoteBranchSpec(baseName);
+      if (parsedRemote !== null && remotes.includes(parsedRemote.remote)) {
+        if (options.headless) {
+          throw new LaneError("error", "Remote branch references cannot be used with --headless");
+        }
+        if (!prelimMulti) {
+          remoteBranchSpec = parsedRemote;
+        }
+      }
+      if (!prelimMulti) {
+        baseName = deriveBranchName(baseName, { remotes });
+      }
     }
 
-    const deferAutoName = options.autoName && (prelimMulti || hasFrontmatterForeach);
-    let autoNameBackground = Boolean(initialConfig.auto_name?.background);
+    const deferAutoName = options.autoName && (foreachRows.length > 0 || hasFrontmatterForeach);
     if (options.autoName && !deferAutoName) {
       const initialLaunch = resolveAgent(initialConfig.agents, initialConfig.agent, {
         env: context.env,
@@ -1509,10 +1766,6 @@ export const command = {
         layout: options.layout ?? undefined,
       });
 
-      if (options.autoName && config.auto_name?.background) {
-        autoNameBackground = true;
-      }
-
       const laneHost = resolvePlacement(config, {
         remote: options.remote,
         local: options.local,
@@ -1527,6 +1780,16 @@ export const command = {
         resume: options.continueAgent,
         env: context.env,
       });
+
+      if (
+        spec.agent !== null &&
+        laneHost === "local" &&
+        !options.noPaneCmds &&
+        !options.dryRun &&
+        !options.headless
+      ) {
+        validateExplicitAgentExecutable(spec.agent, preForkLaunch, context.env, context.local.os);
+      }
 
       let laneBranch = spec.branch;
       if (laneBranch === null) {
@@ -1546,6 +1809,28 @@ export const command = {
         throw new LaneError("error", `Invalid git branch name '${laneBranch}'`);
       }
 
+      if (options.withChanges) {
+        await validateWithChangesPreflight(
+          context,
+          sourceWorktree,
+          localMainRoot,
+          laneBranch,
+          options,
+        );
+      }
+
+      if (!options.headless && !options.openIfExists) {
+        validateLayoutAndBrief({
+          layout,
+          effectiveMode,
+          launch: preForkLaunch,
+          agents: config.agents,
+          agentOpts: { resume: options.continueAgent, env: context.env },
+          brief: renderedBrief,
+          runCommands: !options.noPaneCmds,
+        });
+      }
+
       if (specs.length > 1) {
         if (options.dryRun) {
           context.stdout.write(`\n--- [${i + 1}/${specs.length}] Worktree: ${laneBranch} ---\n`);
@@ -1559,7 +1844,7 @@ export const command = {
           ? prRecord.base
           : await resolveBase(context.local, sourceWorktree, {
               base: options.base,
-              configBase: config.base_branch,
+              configBase: options.withChanges ? null : config.base_branch,
               mainBranch: config.main_branch,
             });
 
@@ -1571,7 +1856,7 @@ export const command = {
 
       const relDir = config.location?.relDir ?? "";
       const localFileOpsSource = relDir ? join(localMainRoot, relDir) : localMainRoot;
-      const focus = !options.background && !autoNameBackground;
+      const focus = !options.background && !(options.autoName && Boolean(config.auto_name?.background));
 
       if (options.dryRun) {
         const dryWtDir = worktreePath(localMainRoot, handle, {
@@ -1581,10 +1866,12 @@ export const command = {
         });
         const dryWorkingDir = workingDirFor(dryWtDir, config);
         const dryTarget = sessionName(layout.windowPrefix, options.targetName ?? handle);
+        const dryBranchExisted = await localBranchExists(context.local, localMainRoot, laneBranch);
         await printDryRun(context, {
           worktreeDir: dryWtDir,
           branch: laneBranch,
           base,
+          branchAlreadyExisted: dryBranchExisted,
           targetFullName: dryTarget,
           effectiveMode,
           handle,
@@ -1619,15 +1906,28 @@ export const command = {
           home: context.home,
           projectName: repoDirName,
         });
-        const existingWt = existingWorktrees.find(
-          (wt) =>
-            !wt.bare &&
-            (wt.branch === laneBranch ||
-              normalizeGitPath(wt.path) === normalizeGitPath(candidateWtDir)),
+        const wtAtPath = existingWorktrees.find(
+          (wt) => !wt.bare && normalizeGitPath(wt.path) === normalizeGitPath(candidateWtDir),
         );
+        if (wtAtPath && wtAtPath.branch !== laneBranch) {
+          throw new LaneError(
+            "error",
+            `Worktree at '${wtAtPath.path}' is on branch '${wtAtPath.branch ?? "(detached)"}', not '${laneBranch}'`,
+          );
+        }
+        const existingWt =
+          wtAtPath ?? existingWorktrees.find((wt) => !wt.bare && wt.branch === laneBranch);
         if (existingWt) {
           const existingLane = await readLane(context.local, existingWt.path);
+          if (existingLane && existingLane.branch && existingLane.branch !== laneBranch) {
+            throw new LaneError(
+              "error",
+              `Lane at '${existingWt.path}' is on branch '${existingLane.branch}', not '${laneBranch}'`,
+            );
+          }
           if (existingLane?.session && driver && (await driver.alive(existingLane.session))) {
+            await writeLane(context.local, existingLane);
+            await writePointer(context, existingLane);
             if (focus) {
               await driver.focus(existingLane.session);
             }
@@ -1639,7 +1939,44 @@ export const command = {
             continue;
           }
 
-          const existingWorkingDir = workingDirFor(existingWt.path, config);
+          const { layout: reopenLayout, effectiveMode: reopenMode } = resolveEffectiveLayout(
+            config,
+            options,
+            laneHost,
+            existingLane?.mode ?? null,
+          );
+          validateLayoutAndBrief({
+            layout: reopenLayout,
+            effectiveMode: reopenMode,
+            launch: preForkLaunch,
+            agents: config.agents,
+            agentOpts: { resume: options.continueAgent, env: context.env },
+            brief: renderedBrief,
+            runCommands: !options.noPaneCmds,
+          });
+
+          const existingWorkingDir = await resolveWorkingDir(context.local, existingWt.path, config);
+
+          /** @type {{ session: string, worktree?: string, cwd?: string } | null} */
+          let reopenForkResult = null;
+          let reopenLaunch = preForkLaunch;
+          if (options.fork !== null) {
+            const forkSession =
+              typeof options.fork === "string" && options.fork.length > 0 ? options.fork : null;
+            reopenForkResult = await prepareFork(context.local, {
+              kind: preForkLaunch.kind ?? config.agent,
+              sourceRepo: sourceWorktree,
+              worktree: existingWt.path,
+              session: forkSession,
+              workingDir: existingWorkingDir,
+              env: { ...context.env, ...preForkLaunch.env },
+            });
+            reopenLaunch = resolveAgent(config.agents, config.agent, {
+              fork: reopenForkResult,
+              env: context.env,
+            });
+          }
+
           const epoch = driver ? await driver.epoch(muxHost) : null;
           const openTargetName = options.targetName ?? existingLane?.target ?? handle;
           const started = await startSession(/** @type {LaneDriver} */ (driver), context.local, {
@@ -1647,11 +1984,15 @@ export const command = {
             name: openTargetName,
             cwd: existingWorkingDir,
             worktree: existingWt.path,
-            launch: preForkLaunch,
+            launch: reopenLaunch,
             agents: config.agents,
-            agentOpts: { resume: options.continueAgent, env: context.env },
+            agentOpts: {
+              resume: options.continueAgent,
+              fork: reopenForkResult,
+              env: context.env,
+            },
             brief: renderedBrief,
-            layout,
+            layout: reopenLayout,
             runCommands: !options.noPaneCmds,
             focus,
             project: repoDirName,
@@ -1671,7 +2012,7 @@ export const command = {
             launch: started.launch,
             epoch,
             extraWindows: existingLane?.extraWindows ?? [],
-            mode: effectiveMode,
+            mode: reopenMode,
             target: options.targetName ?? existingLane?.target ?? null,
             parentSession: options.parentSession ?? existingLane?.parentSession ?? null,
             headless: false,
@@ -1682,10 +2023,61 @@ export const command = {
           await writePointer(context, updatedLane);
           createdSessions.push({ driver: /** @type {LaneDriver} */ (driver), session: started.session });
           context.stdout.write(
-            `✓ Successfully opened ${muxId} ${effectiveMode} for '${laneBranch}'\n`,
+            `✓ Successfully opened ${muxId} ${reopenMode} for '${laneBranch}'\n`,
           );
           context.stdout.write(`  Worktree: ${existingWt.path}\n`);
           continue;
+        }
+        validateLayoutAndBrief({
+          layout,
+          effectiveMode,
+          launch: preForkLaunch,
+          agents: config.agents,
+          agentOpts: { resume: options.continueAgent, env: context.env },
+          brief: renderedBrief,
+          runCommands: !options.noPaneCmds,
+        });
+      }
+
+      if (specs.length > 1 && laneHost === "local" && !options.openIfExists) {
+        const candidateWtDir = worktreePath(localMainRoot, handle, {
+          worktreeDir: config.worktree_dir,
+          home: context.home,
+          projectName: repoDirName,
+        });
+        const existingWorktrees = await worktreeList(context.local, localMainRoot);
+        const matchedWt = existingWorktrees.find(
+          (wt) =>
+            !wt.bare &&
+            normalizeGitPath(wt.path) === normalizeGitPath(candidateWtDir) &&
+            wt.branch === laneBranch,
+        );
+        if (matchedWt) {
+          const existingLane = await readLane(context.local, matchedWt.path);
+          if (
+            existingLane &&
+            existingLane.handle === handle &&
+            existingLane.branch === laneBranch
+          ) {
+            if (options.headless && existingLane.headless) {
+              await writePointer(context, existingLane);
+              context.stdout.write(`✓ Reused existing headless worktree for '${laneBranch}'\n`);
+              continue;
+            }
+            if (
+              !options.headless &&
+              existingLane.session &&
+              driver &&
+              (await driver.alive(existingLane.session))
+            ) {
+              await writePointer(context, existingLane);
+              context.stdout.write(
+                `✓ Reused existing ${muxId} ${existingLane.mode} for '${laneBranch}'\n`,
+              );
+              createdSessions.push({ driver, session: existingLane.session });
+              continue;
+            }
+          }
         }
       }
 
@@ -1760,6 +2152,7 @@ export const command = {
           localFileOpsSource,
           branch: laneBranch,
           base,
+          remoteBranchSpec,
           prRecord,
           prFetchRef,
           handle,
@@ -1798,6 +2191,7 @@ export const command = {
  *   localFileOpsSource: string,
  *   branch: string,
  *   base: string,
+ *   remoteBranchSpec: { remote: string, branch: string } | null,
  *   prRecord: import("../types.mjs").Pr | null,
  *   prFetchRef: string | null,
  *   handle: string,
@@ -1823,6 +2217,7 @@ async function createLocalLane(context, params) {
     localFileOpsSource,
     branch,
     base,
+    remoteBranchSpec,
     prRecord,
     prFetchRef,
     handle,
@@ -1837,7 +2232,6 @@ async function createLocalLane(context, params) {
     home: context.home,
     projectName: repoDirName,
   });
-  const workingDir = workingDirFor(targetWtDir, config);
 
   const existingWts = await worktreeList(context.local, localMainRoot);
   if (existingWts.some((wt) => normalizeGitPath(wt.path) === normalizeGitPath(targetWtDir))) {
@@ -1846,6 +2240,14 @@ async function createLocalLane(context, params) {
       `Worktree already exists at '${targetWtDir}'. Use --open-if-exists to open it.`,
     );
   }
+  const branchAlreadyExisted = await localBranchExists(context.local, localMainRoot, branch);
+  if (prRecord !== null && branchAlreadyExisted) {
+    throw new LaneError(
+      "error",
+      `Local branch '${branch}' already exists; pass a custom branch name or delete the local branch before checking out PR #${prRecord.number}`,
+    );
+  }
+
   const pathState = await inspectPath(context.local, targetWtDir);
   if (pathState === "file") {
     throw new LaneError("error", `Target worktree path '${targetWtDir}' exists and is a file`);
@@ -1861,38 +2263,12 @@ async function createLocalLane(context, params) {
     await rm(targetWtDir, { recursive: true, force: true });
   }
 
-  const branchAlreadyExisted = await localBranchExists(context.local, localMainRoot, branch);
-
-  if (options.withChanges) {
-    const cur = await currentBranch(context.local, sourceWorktree);
-    if (!cur) {
-      throw new LaneError("error", "Cannot use --with-changes from a detached HEAD");
-    }
-    if (branchAlreadyExisted) {
-      throw new LaneError(
-        "error",
-        `Cannot use --with-changes with existing branch '${branch}'`,
-      );
-    }
-    const status = await isClean(context.local, sourceWorktree);
-    if (options.patch && status.staged.length > 0) {
-      throw new LaneError(
-        "error",
-        "Cannot use --patch when there are staged changes; unstage them first",
-      );
-    }
-    const hasChanges =
-      status.staged.length > 0 ||
-      status.unstaged.length > 0 ||
-      (options.includeUntracked && status.untracked.length > 0);
-    if (!hasChanges) {
-      throw new LaneError("error", "No uncommitted changes to move");
-    }
-  }
-
   // Fetch PR target branch refresh first, then PR head so FETCH_HEAD points to the PR head
   /** @type {string | null} */
   let startRef = base;
+  let trackUpstream = false;
+  /** @type {string | null} */
+  let prUpstreamRef = null;
   if (prRecord !== null && prFetchRef !== null) {
     try {
       await fetchRemote(context.local, localMainRoot, "origin", {
@@ -1903,8 +2279,44 @@ async function createLocalLane(context, params) {
         `warning: could not refresh base branch '${prRecord.base}' from 'origin'; using the existing local ref\n`,
       );
     }
-    await fetchRemote(context.local, localMainRoot, "origin", { refspec: prFetchRef });
-    startRef = "FETCH_HEAD";
+    const originBranchRef = `refs/remotes/origin/${prRecord.branch}`;
+    let fetchedViaPrRef = false;
+    try {
+      await fetchRemote(context.local, localMainRoot, "origin", { refspec: prFetchRef });
+      fetchedViaPrRef = true;
+    } catch {
+      await fetchRemote(context.local, localMainRoot, "origin", {
+        refspec: `refs/heads/${prRecord.branch}:${originBranchRef}`,
+      });
+    }
+
+    if (fetchedViaPrRef) {
+      const shaRes = await context.local.exec(["git", "-C", localMainRoot, "rev-parse", "FETCH_HEAD"]);
+      startRef = shaRes.code === 0 && shaRes.stdout.trim() ? shaRes.stdout.trim() : "FETCH_HEAD";
+      if (!prRecord.fork) {
+        try {
+          await fetchRemote(context.local, localMainRoot, "origin", {
+            refspec: `refs/heads/${prRecord.branch}:${originBranchRef}`,
+          });
+        } catch {
+        }
+      }
+    } else {
+      startRef = originBranchRef;
+    }
+
+    if (!prRecord.fork && (await branchExists(context.local, localMainRoot, originBranchRef))) {
+      prUpstreamRef = `origin/${prRecord.branch}`;
+    }
+  } else if (remoteBranchSpec !== null && !branchAlreadyExisted) {
+    const remoteTrackingRef = `refs/remotes/${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
+    if (!(await branchExists(context.local, localMainRoot, remoteTrackingRef))) {
+      await fetchRemote(context.local, localMainRoot, remoteBranchSpec.remote, {
+        refspec: `refs/heads/${remoteBranchSpec.branch}:${remoteTrackingRef}`,
+      });
+    }
+    startRef = `${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
+    trackUpstream = true;
   }
 
   /** @type {ProvisionedState} */
@@ -1941,9 +2353,23 @@ async function createLocalLane(context, params) {
       branch,
       base: createBranch ? startRef : null,
       createBranch,
+      trackUpstream,
     });
     state.createdWorktree = true;
     state.createdBranch = createBranch;
+
+    if (createBranch && prUpstreamRef !== null) {
+      await context.local.exec([
+        "git",
+        "-C",
+        localMainRoot,
+        "branch",
+        `--set-upstream-to=${prUpstreamRef}`,
+        branch,
+      ]);
+    }
+
+    const workingDir = await resolveWorkingDir(context.local, targetWtDir, config);
 
     if (!options.noFileOps) {
       if (normalizeGitPath(localFileOpsSource) !== normalizeGitPath(localMainRoot)) {
@@ -1964,7 +2390,25 @@ async function createLocalLane(context, params) {
 
     let hooksRun = 0;
     if (!options.noHooks && config.hooks.post_create.length > 0) {
-      await runHooks(context.local, {
+      const hookIo =
+        options.headless && options.json
+          ? {
+              ...context.local,
+              /**
+               * @param {string[]} argv
+               * @param {Parameters<Io["exec"]>[1]} [execOpts]
+               */
+              async exec(argv, execOpts) {
+                const res = await context.local.exec(argv, execOpts);
+                if (res.code === 0) {
+                  if (res.stdout) context.stderr.write(res.stdout);
+                  if (res.stderr) context.stderr.write(res.stderr);
+                }
+                return res;
+              },
+            }
+          : context.local;
+      await runHooks(hookIo, {
         hooks: config.hooks.post_create,
         vars: {
           kind: "post_create",
@@ -2200,10 +2644,9 @@ async function createRemoteLane(context, params) {
   await fetchRemote(hostIo, remoteRepo, "origin");
 
   const remoteWtDir = worktreePath(remoteRepo, handle, {
-    worktreeDir: config.worktree_dir,
+    worktreeDir: null,
     projectName: repoDirName,
   });
-  const remoteWorkingDir = workingDirFor(remoteWtDir, config);
 
   const remoteState = await inspectPath(hostIo, remoteWtDir);
   if (remoteState !== "missing") {
@@ -2245,6 +2688,8 @@ async function createRemoteLane(context, params) {
     });
     state.createdWorktree = true;
     state.createdBranch = createBranch;
+
+    const remoteWorkingDir = await resolveWorkingDir(hostIo, remoteWtDir, config);
 
     if (!options.noFileOps) {
       await sendFiles(context.local, hostIo, {

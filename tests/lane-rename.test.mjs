@@ -1106,4 +1106,237 @@ describe("lane rename", () => {
     );
     expect(existsSync(lane.worktree)).toBe(true);
   });
+
+  test("refuses rename on Windows when primary session is alive without mutating anything", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+
+    const driver = createTestDriver();
+    const primary = await driver.open(null, {
+      name: "win-live",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+
+    const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+    const lane = await addTrackedLane(setup.ctx, repoDir, "win-live", "feat/win-live", {
+      headless: false,
+      session: primary,
+    });
+
+    let worktreeMoveCalled = false;
+    const run = makeContext(root, repoDir, {
+      driverFor: async () => driver,
+      local: {
+        ...setup.ctx.local,
+        os: "windows",
+        exec(argv, opts) {
+          if (argv[0] === "git" && argv[1] === "worktree" && argv[2] === "move") {
+            worktreeMoveCalled = true;
+          }
+          return setup.ctx.local.exec(argv, opts);
+        },
+      },
+    });
+
+    const code = await main(["rename", "-b", "win-live", "win-renamed"], run.ctx);
+    expect(code).toBe(1);
+    expect(run.readStdout()).toBe("");
+    expect(run.readStderr()).toContain("Windows");
+    expect(run.readStderr()).toContain("lane close win-live");
+    expect(worktreeMoveCalled).toBe(false);
+
+    const newPath = normalizeGitPath(join(dirname(lane.worktree), "win-renamed"));
+    expect(existsSync(lane.worktree)).toBe(true);
+    expect(existsSync(newPath)).toBe(false);
+    expect(await localBranchExists(setup.ctx.local, repoDir, "feat/win-live")).toBe(true);
+    expect(await localBranchExists(setup.ctx.local, repoDir, "win-renamed")).toBe(false);
+
+    const stored = await readLane(setup.ctx.local, lane.worktree);
+    expect(stored?.handle).toBe("win-live");
+    expect(stored?.worktree).toBe(lane.worktree);
+    expect(stored?.branch).toBe("feat/win-live");
+    expect(stored?.session).toBe(primary);
+
+    const pointers = await listPointers(run.ctx);
+    expect(pointers).toHaveLength(1);
+    expect(pointers[0].handle).toBe("win-live");
+    expect(pointers[0].worktree).toBe(lane.worktree);
+
+    expect(driver.calls.rename).toEqual([]);
+    expect(await driver.alive(primary)).toBe(true);
+    expect(await driver.find(null, "win-live")).toBe(primary);
+  });
+
+  test("refuses rename on Windows when an extra window is alive without mutating anything", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+
+    const driver = createTestDriver();
+    const closedPrimary = await driver.open(null, {
+      name: "win-extra",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+    await driver.close(closedPrimary);
+    const liveExtra = await driver.open(null, {
+      name: "win-extra-2",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "shell" }] }],
+      mode: "window",
+      focus: false,
+    });
+
+    const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+    const lane = await addTrackedLane(setup.ctx, repoDir, "win-extra", "feat/win-extra", {
+      headless: false,
+      session: closedPrimary,
+      extraWindows: [liveExtra],
+    });
+
+    let worktreeMoveCalled = false;
+    const run = makeContext(root, repoDir, {
+      driverFor: async () => driver,
+      local: {
+        ...setup.ctx.local,
+        os: "windows",
+        exec(argv, opts) {
+          if (argv[0] === "git" && argv[1] === "worktree" && argv[2] === "move") {
+            worktreeMoveCalled = true;
+          }
+          return setup.ctx.local.exec(argv, opts);
+        },
+      },
+    });
+
+    const code = await main(["rename", "-b", "win-extra", "win-extra-renamed"], run.ctx);
+    expect(code).toBe(1);
+    expect(run.readStdout()).toBe("");
+    expect(run.readStderr()).toContain("Windows");
+    expect(run.readStderr()).toContain("lane close win-extra");
+    expect(worktreeMoveCalled).toBe(false);
+
+    const newPath = normalizeGitPath(join(dirname(lane.worktree), "win-extra-renamed"));
+    expect(existsSync(lane.worktree)).toBe(true);
+    expect(existsSync(newPath)).toBe(false);
+    expect(await localBranchExists(setup.ctx.local, repoDir, "feat/win-extra")).toBe(true);
+    expect(await localBranchExists(setup.ctx.local, repoDir, "win-extra-renamed")).toBe(false);
+
+    const stored = await readLane(setup.ctx.local, lane.worktree);
+    expect(stored?.handle).toBe("win-extra");
+    expect(stored?.worktree).toBe(lane.worktree);
+    expect(stored?.branch).toBe("feat/win-extra");
+    expect(stored?.extraWindows).toEqual([liveExtra]);
+
+    expect(driver.calls.rename).toEqual([]);
+    expect(await driver.alive(liveExtra)).toBe(true);
+    expect(await driver.find(null, "win-extra-2")).toBe(liveExtra);
+  });
+
+  test("renames normally on Windows when session and extra windows are closed", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-rename-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+
+    const driver = createTestDriver();
+    const closedPrimary = await driver.open(null, {
+      name: "win-closed",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "agent" }] }],
+      mode: "window",
+      focus: false,
+    });
+    const closedExtra = await driver.open(null, {
+      name: "win-closed-2",
+      cwd: repoDir,
+      windows: [{ panes: [{ run: "shell" }] }],
+      mode: "window",
+      focus: false,
+    });
+    await driver.close(closedPrimary);
+    await driver.close(closedExtra);
+
+    const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+    const lane = await addTrackedLane(setup.ctx, repoDir, "win-closed", "feat/win-closed", {
+      headless: false,
+      session: closedPrimary,
+      extraWindows: [closedExtra],
+    });
+
+    const run = makeContext(root, repoDir, {
+      driverFor: async () => driver,
+      local: {
+        ...setup.ctx.local,
+        os: "windows",
+      },
+    });
+
+    const code = await main(["rename", "-b", "win-closed", "win-moved"], run.ctx);
+    expect(code).toBe(0);
+    expect(run.readStdout()).toBe(
+      "✓ Renamed worktree 'win-closed' -> 'win-moved'\n✓ Renamed branch 'feat/win-closed' -> 'win-moved'\n",
+    );
+    expect(run.readStderr()).toBe("");
+
+    const newPath = normalizeGitPath(join(dirname(lane.worktree), "win-moved"));
+    expect(existsSync(lane.worktree)).toBe(false);
+    expect(existsSync(newPath)).toBe(true);
+    expect(await localBranchExists(setup.ctx.local, repoDir, "feat/win-closed")).toBe(false);
+    expect(await localBranchExists(setup.ctx.local, repoDir, "win-moved")).toBe(true);
+    expect(driver.calls.rename).toEqual([]);
+
+    const stored = await readLane(setup.ctx.local, newPath);
+    expect(stored?.handle).toBe("win-moved");
+    expect(stored?.worktree).toBe(newPath);
+    expect(stored?.branch).toBe("win-moved");
+  });
+
+  test("renames with a live session on macOS and Linux as before", async () => {
+    for (const os of /** @type {const} */ (["macos", "linux"])) {
+      const root = await realpath(await mkdtemp(join(tmpdir(), `lane-rename-${os}-`)));
+      tempDirs.push(root);
+      const repoDir = await createRepo(root, "app");
+
+      const driver = createTestDriver();
+      const primary = await driver.open(null, {
+        name: `${os}-live`,
+        cwd: repoDir,
+        windows: [{ panes: [{ run: "agent" }] }],
+        mode: "window",
+        focus: false,
+      });
+
+      const setup = makeContext(root, repoDir, { driverFor: async () => driver });
+      const lane = await addTrackedLane(setup.ctx, repoDir, `${os}-live`, `feat/${os}-live`, {
+        headless: false,
+        session: primary,
+      });
+
+      const run = makeContext(root, repoDir, {
+        driverFor: async () => driver,
+        local: {
+          ...setup.ctx.local,
+          os,
+        },
+      });
+
+      const code = await main(["rename", "-b", `${os}-live`, `${os}-moved`], run.ctx);
+      expect(code).toBe(0);
+      expect(run.readStdout()).toBe(
+        `✓ Renamed worktree '${os}-live' -> '${os}-moved'\n✓ Renamed branch 'feat/${os}-live' -> '${os}-moved'\n✓ Renamed 1 Rex target\n`,
+      );
+      expect(run.readStderr()).toBe("");
+
+      const newPath = normalizeGitPath(join(dirname(lane.worktree), `${os}-moved`));
+      expect(existsSync(lane.worktree)).toBe(false);
+      expect(existsSync(newPath)).toBe(true);
+      expect(driver.calls.rename).toEqual([{ session: primary, name: `wr-${os}-moved` }]);
+    }
+  });
 });

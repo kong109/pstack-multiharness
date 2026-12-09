@@ -17,6 +17,8 @@ import {
 } from "node:fs";
 import { basename, delimiter as PATH_DELIMITER, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
+import { assertWorkrexHostNodeRoot } from "./hosts.mjs";
+import { MUX_ENV_ALLOWLIST } from "./mux.mjs";
 import { assertSocketInsideDir, joinCheckedCasePath } from "./path-guard.mjs";
 import {
   ALLOWED_STUB_AGENTS,
@@ -29,7 +31,7 @@ import {
 } from "./policy.mjs";
 import { assertProjectConfigsSafe } from "./project-config.mjs";
 
-export const TOOL_ENV_ALLOWLIST = new Set([
+export const BASE_TOOL_ENV_ALLOWLIST = new Set([
   "HOME",
   "USER",
   "LOGNAME",
@@ -45,9 +47,6 @@ export const TOOL_ENV_ALLOWLIST = new Set([
   "GITHUB_TOKEN",
   "GIT_CONFIG_NOSYSTEM",
   "GIT_CONFIG_GLOBAL",
-  "REX_SERVER",
-  "REX_SESSION",
-  "REX_BLOCK",
   "XDG_CONFIG_HOME",
   "XDG_STATE_HOME",
   "XDG_CACHE_HOME",
@@ -56,6 +55,18 @@ export const TOOL_ENV_ALLOWLIST = new Set([
   "GROK_HOME",
   "PI_CODING_AGENT_DIR",
 ]);
+
+export const TOOL_ENV_ALLOWLIST = new Set([
+  ...BASE_TOOL_ENV_ALLOWLIST,
+  "REX_SERVER",
+  "REX_SESSION",
+  "REX_BLOCK",
+]);
+
+export function allowedEnvKeysForMux(mux = "rex") {
+  if (mux === "rex") return TOOL_ENV_ALLOWLIST;
+  return new Set([...BASE_TOOL_ENV_ALLOWLIST, ...(MUX_ENV_ALLOWLIST[mux] ?? [])]);
+}
 
 export const REX_SERVER_ENV_ALLOWLIST = new Set([
   "HOME",
@@ -147,7 +158,23 @@ export function readSourceEnv(rawEnv = process.env) {
     REX_SESSION: rawEnv.REX_SESSION,
     REX_BLOCK: rawEnv.REX_BLOCK,
     XDG_CONFIG_HOME: rawEnv.XDG_CONFIG_HOME,
+    XDG_RUNTIME_DIR: rawEnv.XDG_RUNTIME_DIR,
     WORKREX_NODE_ROOT: rawEnv.WORKREX_NODE_ROOT,
+    HERDR_SOCKET_PATH: rawEnv.HERDR_SOCKET_PATH,
+    HERDR_CONFIG_PATH: rawEnv.HERDR_CONFIG_PATH,
+    HERDR_SESSION: rawEnv.HERDR_SESSION,
+    HERDR_ENV: rawEnv.HERDR_ENV,
+    HERDR_WORKSPACE_ID: rawEnv.HERDR_WORKSPACE_ID,
+    HERDR_TAB_ID: rawEnv.HERDR_TAB_ID,
+    HERDR_PANE_ID: rawEnv.HERDR_PANE_ID,
+    TUIOS_SERVER: rawEnv.TUIOS_SERVER,
+    TUIOS_SOCKET: rawEnv.TUIOS_SOCKET,
+    TUIOS_ENV: rawEnv.TUIOS_ENV,
+    TUIOS_SESSION: rawEnv.TUIOS_SESSION,
+    TUIOS_PANE_ID: rawEnv.TUIOS_PANE_ID,
+    TUIOS_WINDOW_ID: rawEnv.TUIOS_WINDOW_ID,
+    TMUX: rawEnv.TMUX,
+    TMUX_PANE: rawEnv.TMUX_PANE,
   };
 }
 
@@ -393,7 +420,92 @@ export function resolveLaneEntry(repoRoot) {
   return { path, exists: existsSync(path) };
 }
 
-function serializeYamlConfig({ worktreeDir, agents }) {
+export function resolveMuxBinary({ mux = "rex", muxBin = null, sourceEnv = {} } = {}) {
+  const binName = typeof mux === "string" && mux.length > 0 ? mux : "rex";
+  const pathEntries = (sourceEnv.PATH ?? "").split(PATH_DELIMITER).filter(Boolean);
+
+  if (typeof muxBin === "string" && muxBin.length > 0) {
+    if (isAbsolute(muxBin) || muxBin.includes("/") || muxBin.includes("\\")) {
+      const resolved = resolve(muxBin);
+      return isExecutableFile(resolved) ? resolved : null;
+    }
+    for (const dir of pathEntries) {
+      const candidate = join(dir, muxBin);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
+    return null;
+  }
+
+  const binNames = process.platform === "win32" ? [`${binName}.exe`, binName] : [binName];
+  for (const dir of pathEntries) {
+    for (const name of binNames) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
+  }
+
+  if (binName === "rex" && typeof sourceEnv.HOME === "string" && sourceEnv.HOME.length > 0) {
+    const macBundle = join(
+      sourceEnv.HOME,
+      "Library",
+      "Application Support",
+      "com.superlogical.rex",
+      "RexServer",
+      "Versions",
+      "Current",
+      "Rex Server.app",
+      "Contents",
+      "MacOS",
+      "rex",
+    );
+    if (isExecutableFile(macBundle)) return macBundle;
+  }
+
+  return null;
+}
+
+function formatYamlKey(key) {
+  return /^[A-Za-z0-9._-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+function appendYamlValue(lines, key, value, indent) {
+  const pad = " ".repeat(indent);
+  const k = formatYamlKey(key);
+  if (value === null || value === undefined) {
+    lines.push(`${pad}${k}: null`);
+    return;
+  }
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    lines.push(`${pad}${k}: ${JSON.stringify(value)}`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      lines.push(`${pad}${k}: []`);
+      return;
+    }
+    lines.push(`${pad}${k}:`);
+    for (const item of value) {
+      lines.push(`${pad}  - ${JSON.stringify(item)}`);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length === 0) {
+      lines.push(`${pad}${k}: {}`);
+      return;
+    }
+    lines.push(`${pad}${k}:`);
+    for (const [childKey, childVal] of entries) {
+      appendYamlValue(lines, childKey, childVal, indent + 2);
+    }
+  }
+}
+
+function serializeYamlConfig({ worktreeDir, agents, hosts = null, remotes = null }) {
   const lines = [
     "auto_update_check: false",
     `worktree_dir: ${JSON.stringify(worktreeDir)}`,
@@ -419,6 +531,12 @@ function serializeYamlConfig({ worktreeDir, agents }) {
         lines.push(`      ${k}: ${JSON.stringify(v)}`);
       }
     }
+  }
+  if (hosts && typeof hosts === "object" && Object.keys(hosts).length > 0) {
+    appendYamlValue(lines, "hosts", hosts, 0);
+  }
+  if (remotes && typeof remotes === "object" && Object.keys(remotes).length > 0) {
+    appendYamlValue(lines, "remotes", remotes, 0);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -517,7 +635,15 @@ export function buildRunGitConfig({ sourceEnv = {}, destPath, cwd } = {}) {
   return output;
 }
 
-export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDir, sourceEnv = {} }) {
+export function buildToolConfigs({
+  xdgConfigHome,
+  stubPath,
+  nodePath,
+  worktreeDir,
+  sourceEnv = {},
+  laneHosts = null,
+  workrexRemotes = null,
+}) {
   const agents = {
     claude: {
       type: "claude",
@@ -562,7 +688,16 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
 
   validateAgentConfigs(agents, { stubPath, nodePath });
 
-  const yamlText = serializeYamlConfig({ worktreeDir, agents });
+  const workrexYamlText = serializeYamlConfig({
+    worktreeDir,
+    agents,
+    remotes: workrexRemotes,
+  });
+  const laneYamlText = serializeYamlConfig({
+    worktreeDir,
+    agents,
+    hosts: laneHosts,
+  });
   const workrexDir = join(xdgConfigHome, "workrex");
   const laneDir = join(xdgConfigHome, "lane");
   mkdirSync(workrexDir, { recursive: true });
@@ -571,8 +706,8 @@ export function buildToolConfigs({ xdgConfigHome, stubPath, nodePath, worktreeDi
   const workrexConfig = join(workrexDir, "config.yaml");
   const laneConfig = join(laneDir, "config.yaml");
   const gitConfig = join(xdgConfigHome, "gitconfig");
-  writeFileSync(workrexConfig, yamlText, "utf8");
-  writeFileSync(laneConfig, yamlText, "utf8");
+  writeFileSync(workrexConfig, workrexYamlText, "utf8");
+  writeFileSync(laneConfig, laneYamlText, "utf8");
   buildRunGitConfig({ sourceEnv, destPath: gitConfig, cwd: xdgConfigHome });
 
   return { workrexConfig, laneConfig, gitConfig, agents };
@@ -632,12 +767,15 @@ export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {
 export function buildToolEnv({
   runDirs,
   sourceEnv = {},
+  mux = "rex",
+  muxEnv = {},
   rexServer,
   rexSession,
   rexBlock,
   nodeRoots = [],
   rexBinDir = null,
   rexBin = null,
+  muxBin = null,
 }) {
   const allRoots = [
     ...nodeRoots,
@@ -683,37 +821,81 @@ export function buildToolEnv({
     .split(PATH_DELIMITER)
     .filter(Boolean);
 
-  const effectiveRexBin = rexBin ? resolve(rexBin) : rexBinDir ? join(resolve(rexBinDir), "rex") : null;
-  const effectiveRexBinDir = rexBinDir ? resolve(rexBinDir) : effectiveRexBin ? dirname(effectiveRexBin) : null;
+  let effectiveMuxBin = null;
+  let effectiveMuxBinDir = null;
+  if (mux === "rex") {
+    const explicitBin = muxBin ?? rexBin;
+    effectiveMuxBin = explicitBin
+      ? resolve(explicitBin)
+      : rexBinDir
+        ? join(resolve(rexBinDir), "rex")
+        : null;
+    effectiveMuxBinDir = rexBinDir && !explicitBin
+      ? resolve(rexBinDir)
+      : effectiveMuxBin
+        ? dirname(effectiveMuxBin)
+        : null;
+  } else {
+    const resolvedBin = muxBin
+      ? resolve(muxBin)
+      : resolveMuxBinary({ mux, sourceEnv });
+    effectiveMuxBin = resolvedBin;
+    effectiveMuxBinDir = effectiveMuxBin ? dirname(effectiveMuxBin) : null;
+  }
 
-  if (effectiveRexBinDir) {
-    const canonRexDir = canonicalPath(effectiveRexBinDir);
-    const alreadyOnPath = pathEntries.some((entry) => {
+  const explicitBinOverride = Boolean(muxBin || (mux === "rex" && rexBin));
+  if (effectiveMuxBinDir) {
+    const canonMuxDir = canonicalPath(effectiveMuxBinDir);
+    const existingIdx = pathEntries.findIndex((entry) => {
       const r = resolve(entry);
       const c = canonicalPath(entry);
-      return r === effectiveRexBinDir || c === canonRexDir;
+      return r === effectiveMuxBinDir || c === canonMuxDir;
     });
-    if (!alreadyOnPath) {
-      const forbiddenNode = isWorkrexNodePathEntry(effectiveRexBinDir, canonRexDir, normalizedRoots);
+    if (existingIdx !== -1) {
+      if (explicitBinOverride && existingIdx > 0) {
+        const [existing] = pathEntries.splice(existingIdx, 1);
+        pathEntries.unshift(existing);
+      }
+    } else {
+      const forbiddenNode = isWorkrexNodePathEntry(effectiveMuxBinDir, canonMuxDir, normalizedRoots);
       const hasTools =
-        dirContainsInstalledTools(effectiveRexBinDir) || dirContainsInstalledTools(canonRexDir);
+        dirContainsInstalledTools(effectiveMuxBinDir) || dirContainsInstalledTools(canonMuxDir);
+      const symlinkDir =
+        mux === "rex"
+          ? (runDirs?.rexBin ?? runDirs?.muxBin)
+          : (runDirs?.muxBin ?? runDirs?.rexBin);
+      const linkName =
+        process.platform === "win32" && effectiveMuxBin?.toLowerCase().endsWith(".exe")
+          ? `${mux}.exe`
+          : mux;
+
       if (!forbiddenNode && !hasTools) {
-        pathEntries.push(effectiveRexBinDir);
-      } else if (runDirs?.rexBin && effectiveRexBin && existsSync(effectiveRexBin)) {
-        mkdirSync(runDirs.rexBin, { recursive: true });
-        const linkPath = join(runDirs.rexBin, "rex");
+        pathEntries.unshift(effectiveMuxBinDir);
+      } else if (symlinkDir && effectiveMuxBin && existsSync(effectiveMuxBin)) {
+        mkdirSync(symlinkDir, { recursive: true });
+        const linkPath = join(symlinkDir, linkName);
         rmSync(linkPath, { force: true });
-        symlinkSync(effectiveRexBin, linkPath);
-        pathEntries.push(runDirs.rexBin);
+        symlinkSync(effectiveMuxBin, linkPath);
+        pathEntries.unshift(symlinkDir);
       }
     }
   }
 
   env.PATH = pathEntries.join(PATH_DELIMITER);
   if (ghConfigDir) env.GH_CONFIG_DIR = ghConfigDir;
-  if (rexServer) env.REX_SERVER = rexServer;
-  if (rexSession) env.REX_SESSION = rexSession;
-  if (rexBlock) env.REX_BLOCK = rexBlock;
+
+  if (mux === "rex") {
+    if (rexServer) env.REX_SERVER = rexServer;
+    if (rexSession) env.REX_SESSION = rexSession;
+    if (rexBlock) env.REX_BLOCK = rexBlock;
+  } else {
+    const muxKeys = new Set(MUX_ENV_ALLOWLIST[mux] ?? []);
+    for (const [k, v] of Object.entries(muxEnv ?? {})) {
+      if (muxKeys.has(k) && typeof v === "string" && v.length > 0) {
+        env[k] = v;
+      }
+    }
+  }
 
   env.XDG_CONFIG_HOME = runDirs.config;
   env.XDG_STATE_HOME = runDirs.state;
@@ -738,6 +920,14 @@ export function assertLaunchGuard({
   runCtx,
   skipBinaryCheck = false,
 }) {
+  const mux = runCtx?.mux ?? "rex";
+  if (tool === "workrex" && mux !== "rex") {
+    throw new ParityRefusalError(
+      "workrex-requires-rex",
+      `refused to start workrex under mux "${mux}" (workrex runs only under rex)`,
+    );
+  }
+
   if (typeof binaryPath !== "string" || !isAbsolute(binaryPath)) {
     throw new ParityRefusalError(
       "non-absolute-binary",
@@ -828,6 +1018,7 @@ export function assertLaunchGuard({
     );
   }
 
+  const allowedEnvKeys = allowedEnvKeysForMux(mux);
   for (const key of Object.keys(env ?? {})) {
     if (key.startsWith("WORKREX_")) {
       throw new ParityRefusalError(
@@ -835,10 +1026,16 @@ export function assertLaunchGuard({
         `WORKREX_* variable "${key}" is forbidden in tool environment`,
       );
     }
-    if (!TOOL_ENV_ALLOWLIST.has(key)) {
+    if (mux !== "rex" && key.startsWith("REX_")) {
+      throw new ParityRefusalError(
+        "forbidden-env-key",
+        `REX_* variable "${key}" is forbidden when running under mux "${mux}"`,
+      );
+    }
+    if (!allowedEnvKeys.has(key)) {
       throw new ParityRefusalError(
         "unallowlisted-env-key",
-        `environment variable "${key}" is outside TOOL_ENV_ALLOWLIST`,
+        `environment variable "${key}" is outside ${mux === "rex" ? "TOOL_ENV_ALLOWLIST" : `allowed env keys for mux "${mux}"`}`,
       );
     }
   }
@@ -850,34 +1047,43 @@ export function assertLaunchGuard({
     );
   }
 
-  const rexServer = env?.REX_SERVER;
-  if (typeof rexServer !== "string" || !rexServer.startsWith("unix://")) {
-    throw new ParityRefusalError(
-      "invalid-rex-server",
-      `REX_SERVER must be a run-owned unix:// socket address, got "${rexServer ?? ""}"`,
-    );
-  }
-  if (runCtx.rexServer && rexServer !== runCtx.rexServer) {
-    throw new ParityRefusalError(
-      "invalid-rex-server",
-      `REX_SERVER (${rexServer}) does not match the run's isolated Rex server (${runCtx.rexServer})`,
-    );
-  }
-  const socketPath = rexServer.slice("unix://".length);
-  if (!isAbsolute(socketPath)) {
-    throw new ParityRefusalError(
-      "invalid-rex-server",
-      `REX_SERVER socket path must be absolute: "${socketPath}"`,
-    );
-  }
-  const allowedSocketRoot = runCtx.socketDir ?? runCtx.runRoot;
-  assertSocketInsideDir(socketPath, allowedSocketRoot, "invalid-rex-server");
+  if (mux === "rex") {
+    const rexServer = env?.REX_SERVER;
+    if (typeof rexServer !== "string" || !rexServer.startsWith("unix://")) {
+      throw new ParityRefusalError(
+        "invalid-rex-server",
+        `REX_SERVER must be a run-owned unix:// socket address, got "${rexServer ?? ""}"`,
+      );
+    }
+    if (runCtx.rexServer && rexServer !== runCtx.rexServer) {
+      throw new ParityRefusalError(
+        "invalid-rex-server",
+        `REX_SERVER (${rexServer}) does not match the run's isolated Rex server (${runCtx.rexServer})`,
+      );
+    }
+    const socketPath = rexServer.slice("unix://".length);
+    if (!isAbsolute(socketPath)) {
+      throw new ParityRefusalError(
+        "invalid-rex-server",
+        `REX_SERVER socket path must be absolute: "${socketPath}"`,
+      );
+    }
+    const allowedSocketRoot = runCtx.socketDir ?? runCtx.runRoot;
+    assertSocketInsideDir(socketPath, allowedSocketRoot, "invalid-rex-server");
 
-  if (typeof runCtx.isRexServerRunning !== "function" || !runCtx.isRexServerRunning()) {
-    throw new ParityRefusalError(
-      "rex-server-not-running",
-      "refused to start tool because the run's isolated Rex server is not running",
-    );
+    if (typeof runCtx.isRexServerRunning !== "function" || !runCtx.isRexServerRunning()) {
+      throw new ParityRefusalError(
+        "rex-server-not-running",
+        "refused to start tool because the run's isolated Rex server is not running",
+      );
+    }
+  } else {
+    if (typeof runCtx.isDriverSessionActive !== "function" || !runCtx.isDriverSessionActive()) {
+      throw new ParityRefusalError(
+        "driver-session-not-active",
+        `refused to start tool because the run's "${mux}" session is not active`,
+      );
+    }
   }
 
   const normalizedRoots = normalizeRoots(runCtx.nodeRoots ?? []);
@@ -911,35 +1117,98 @@ export function assertLaunchGuard({
     }
   }
 
-  if (!env.REX_SESSION || !env.REX_BLOCK) {
-    throw new ParityRefusalError(
-      "missing-rex-identity",
-      "REX_SESSION and REX_BLOCK must point to the run's dedicated pane",
-    );
+  if (mux === "rex") {
+    if (!env.REX_SESSION || !env.REX_BLOCK) {
+      throw new ParityRefusalError(
+        "missing-rex-identity",
+        "REX_SESSION and REX_BLOCK must point to the run's dedicated pane",
+      );
+    }
+    if (runCtx.callerRexSession && env.REX_SESSION === runCtx.callerRexSession) {
+      throw new ParityRefusalError(
+        "caller-rex-leak",
+        "refused to pass caller's REX_SESSION to tool",
+      );
+    }
+    if (runCtx.callerRexBlock && env.REX_BLOCK === runCtx.callerRexBlock) {
+      throw new ParityRefusalError(
+        "caller-rex-leak",
+        "refused to pass caller's REX_BLOCK to tool",
+      );
+    }
+    if (runCtx.activeRexSession && env.REX_SESSION !== runCtx.activeRexSession) {
+      throw new ParityRefusalError(
+        "wrong-rex-identity",
+        "REX_SESSION does not match the run's dedicated session",
+      );
+    }
+    if (runCtx.activeRexBlock && env.REX_BLOCK !== runCtx.activeRexBlock) {
+      throw new ParityRefusalError(
+        "wrong-rex-identity",
+        "REX_BLOCK does not match the case's dedicated pane",
+      );
+    }
+  } else if (mux === "herdr") {
+    if (runCtx.callerHerdrPane && env.HERDR_PANE_ID === runCtx.callerHerdrPane) {
+      throw new ParityRefusalError(
+        "caller-mux-leak",
+        "refused to pass caller's HERDR_PANE_ID to tool",
+      );
+    }
+    if (runCtx.callerHerdrWorkspace && env.HERDR_WORKSPACE_ID === runCtx.callerHerdrWorkspace) {
+      throw new ParityRefusalError(
+        "caller-mux-leak",
+        "refused to pass caller's HERDR_WORKSPACE_ID to tool",
+      );
+    }
+    if (runCtx.callerHerdrTab && env.HERDR_TAB_ID === runCtx.callerHerdrTab) {
+      throw new ParityRefusalError(
+        "caller-mux-leak",
+        "refused to pass caller's HERDR_TAB_ID to tool",
+      );
+    }
+  } else if (mux === "tuios") {
+    if (runCtx.callerTuiosPane && env.TUIOS_PANE_ID === runCtx.callerTuiosPane) {
+      throw new ParityRefusalError(
+        "caller-mux-leak",
+        "refused to pass caller's TUIOS_PANE_ID to tool",
+      );
+    }
+    if (runCtx.callerTuiosSession && env.TUIOS_SESSION === runCtx.callerTuiosSession) {
+      throw new ParityRefusalError(
+        "caller-mux-leak",
+        "refused to pass caller's TUIOS_SESSION to tool",
+      );
+    }
+    if (runCtx.callerTuiosWindow && env.TUIOS_WINDOW_ID === runCtx.callerTuiosWindow) {
+      throw new ParityRefusalError(
+        "caller-mux-leak",
+        "refused to pass caller's TUIOS_WINDOW_ID to tool",
+      );
+    }
+  } else if (mux === "tmux") {
+    if (runCtx.callerTmuxPane && env.TMUX_PANE === runCtx.callerTmuxPane) {
+      throw new ParityRefusalError(
+        "caller-mux-leak",
+        "refused to pass caller's TMUX_PANE to tool",
+      );
+    }
   }
-  if (runCtx.callerRexSession && env.REX_SESSION === runCtx.callerRexSession) {
-    throw new ParityRefusalError(
-      "caller-rex-leak",
-      "refused to pass caller's REX_SESSION to tool",
-    );
-  }
-  if (runCtx.callerRexBlock && env.REX_BLOCK === runCtx.callerRexBlock) {
-    throw new ParityRefusalError(
-      "caller-rex-leak",
-      "refused to pass caller's REX_BLOCK to tool",
-    );
-  }
-  if (runCtx.activeRexSession && env.REX_SESSION !== runCtx.activeRexSession) {
-    throw new ParityRefusalError(
-      "wrong-rex-identity",
-      "REX_SESSION does not match the run's dedicated session",
-    );
-  }
-  if (runCtx.activeRexBlock && env.REX_BLOCK !== runCtx.activeRexBlock) {
-    throw new ParityRefusalError(
-      "wrong-rex-identity",
-      "REX_BLOCK does not match the case's dedicated pane",
-    );
+
+  if (tool === "workrex" && runCtx.hostMode) {
+    assertWorkrexHostNodeRoot({
+      workrexConfigPath: expectedConfig,
+      hostName: runCtx.hostName,
+      expectedNodeRoot: runCtx.expectedWorkrexNodeRoot,
+      operatorNodeRoot: runCtx.operatorNodeRoot,
+      runPrefix: runCtx.runPrefix,
+    });
+    if (Buffer.byteLength(env.XDG_STATE_HOME, "utf8") > 64) {
+      throw new ParityRefusalError(
+        "state-path-too-long",
+        `XDG_STATE_HOME (${Buffer.byteLength(env.XDG_STATE_HOME, "utf8")} bytes) exceeds 64-byte SSH ControlPath safety limit`,
+      );
+    }
   }
 
   const classification = classifyInvocation(argv, {

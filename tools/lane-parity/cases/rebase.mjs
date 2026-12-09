@@ -1,0 +1,61 @@
+export const cases = [
+  {
+    name: "rebase-clean-onto-updated-main",
+    command: "rebase",
+    setup: [
+      ["branch", "{prefix}-feat"],
+      ["checkout", "{prefix}-feat"],
+      ["write", "feature.txt", "feature line\n"],
+      ["commit", "add feature file"],
+      ["checkout", "main"],
+      ["write", "base.txt", "base line\n"],
+      ["commit", "advance main"],
+      ["{tool}", "add", "--headless", "{prefix}-feat"],
+    ],
+    argv: ["rebase", "{prefix}-feat"],
+    compare: ["exit", "stdout", "branches", "files"],
+  },
+  {
+    name: "rebase-self-on-main-refused",
+    command: "rebase",
+    setup: [],
+    argv: ["rebase"],
+    compare: ["exit"],
+  },
+  {
+    name: "rebase-nonexistent-worktree",
+    command: "rebase",
+    setup: [],
+    argv: ["rebase", "{prefix}-missing"],
+    compare: ["exit"],
+  },
+  {
+    name: "rebase-conflict-exits-nonzero",
+    command: "rebase",
+    setup: [
+      ["branch", "{prefix}-conflict"],
+      ["checkout", "{prefix}-conflict"],
+      ["write", "README.md", "feature version\n"],
+      ["commit", "feature edit"],
+      ["checkout", "main"],
+      ["write", "README.md", "main version\n"],
+      ["commit", "main edit"],
+      ["{tool}", "add", "--headless", "{prefix}-conflict"],
+    ],
+    argv: ["rebase", "{prefix}-conflict"],
+    compare: ["exit"],
+  },
+  {
+    name: "rebase-remote-host",
+    command: "rebase",
+    setup: [
+      ["{tool}", "add", "--headless", "--remote", "{host}", "{prefix}-remote"],
+      ["write", "upstream.txt", "remote base update\n"],
+      ["commit", "advance main for remote"],
+    ],
+    argv: ["rebase", "{prefix}-remote"],
+    compare: ["exit", "stdout"],
+    expectedDifference:
+      "Decision 0002: lane requires base pushed to origin and fetches on host instead of Workrex SSH push and node REBASE RPC.",
+  },
+];

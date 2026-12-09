@@ -18,17 +18,40 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { loadDriver } from "../../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
 import { LOADED_CASE_META, expandCase, loadCases } from "./cases.mjs";
 import { compareFacts, detectLeakage, formatCaseLine } from "./compare.mjs";
 import {
   assertLaunchGuard,
+  buildRunGitConfig,
   buildToolConfigs,
   buildToolEnv,
   readSourceEnv,
   resolveLaneEntry,
+  resolveMuxBinary,
   resolveWorkrexBinary,
   scrubPath,
 } from "./env.mjs";
+import {
+  buildHostLaneTable,
+  cleanupHostRun,
+  cleanupHostSlot,
+  cloneScratchRepo,
+  collectHostFacts,
+  loadHostTarget,
+  prepareHostRun,
+  prepareHostWorkrexSlot,
+  resolveWorkrexPinName,
+} from "./hosts.mjs";
+import {
+  VALID_MUXES,
+  caseNeedsAgentState,
+  createDriverSessionAdapter,
+  extractPrefixedSessionCandidates,
+  injectMuxFlag,
+  resolveCaseAgentKind,
+  resolveMuxServerEnv,
+} from "./mux.mjs";
 import { normalizeValue } from "./normalize.mjs";
 import { ensureRealDir, joinCheckedCasePath } from "./path-guard.mjs";
 import {
@@ -70,7 +93,15 @@ class ParityInterruptedError extends Error {
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, "../..");
 const STUB_AGENT_PATH = join(MODULE_DIR, "stub-agent.mjs");
+const PLUGIN_PATH = join(DEFAULT_REPO_ROOT, "tools", "plugin.mjs");
 const PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const DEFAULT_STUB_AGENT_TYPES = Object.freeze({
+  claude: { type: "claude" },
+  codex: { type: "codex" },
+  grok: { type: "grok" },
+  muse: { type: "muse" },
+  stub: { type: "claude" },
+});
 const TERMINATION_SIGNALS =
   process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
 const SIGNAL_NUMBERS = Object.freeze({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15 });
@@ -517,6 +548,9 @@ function normalizeInputCases(rawCases) {
 export async function runParity(options = {}) {
   const repoRoot = resolve(options.repoRoot ?? DEFAULT_REPO_ROOT);
   const only = options.only ?? null;
+  const host = options.host ?? null;
+  const rawMux = options.mux ?? null;
+  const mux = rawMux ?? "rex";
   const writeBaseline = options.writeBaseline ?? null;
   const baselinePath = options.baseline ?? null;
   const strict = Boolean(options.strict);
@@ -533,8 +567,17 @@ export async function runParity(options = {}) {
     );
   }
 
-  if (only && only !== "workrex") {
-    throw new ParityRefusalError("invalid-only", `unsupported --only value "${only}" (expected "workrex")`);
+  if (only && only !== "workrex" && only !== "lane") {
+    throw new ParityRefusalError(
+      "invalid-only",
+      `unsupported --only value "${only}" (expected "workrex" or "lane")`,
+    );
+  }
+  if (!VALID_MUXES.includes(mux)) {
+    throw new ParityRefusalError(
+      "invalid-mux",
+      `unsupported --mux value "${mux}" (expected one of ${VALID_MUXES.join(", ")})`,
+    );
   }
   if (baselinePath && only === "workrex") {
     throw new ParityRefusalError(
@@ -546,6 +589,18 @@ export async function runParity(options = {}) {
     throw new ParityRefusalError(
       "conflicting-options",
       "--baseline cannot be combined with --write-baseline",
+    );
+  }
+  if (mux !== "rex" && only === "workrex") {
+    throw new ParityRefusalError(
+      "conflicting-options",
+      `--mux ${mux} cannot be combined with --only workrex (workrex runs only under rex)`,
+    );
+  }
+  if (mux !== "rex" && !baselinePath && only !== "lane") {
+    throw new ParityRefusalError(
+      "conflicting-options",
+      `--mux ${mux} requires --baseline <file> or --only lane (workrex runs only under rex)`,
     );
   }
 
@@ -566,11 +621,15 @@ export async function runParity(options = {}) {
   const baselineData = baselinePath ? readBaselineFile(baselinePath) : null;
   const laneInfo = options.laneEntry ?? resolveLaneEntry(repoRoot);
 
-  const hasRunnableBothCase = cases.some((c) => !c.hasHost && c.mode === "both");
-  const hasRunnableLaneOnlyCase = cases.some((c) => !c.hasHost && c.mode === "lane-only");
+  const isCaseSelected = (c) => (host ? Boolean(c.hasHost) : !c.hasHost);
+  const selectedCases = cases.filter(isCaseSelected);
+  const hasRunnableBothCase = selectedCases.some((c) => c.mode === "both");
+  const hasRunnableLaneOnlyCase = selectedCases.some((c) => c.mode === "lane-only");
 
   const needsWorkrex =
+    mux === "rex" &&
     !baselinePath &&
+    only !== "lane" &&
     hasRunnableBothCase &&
     (only === "workrex" || Boolean(writeBaseline) || laneInfo.exists);
 
@@ -578,6 +637,21 @@ export async function runParity(options = {}) {
     only !== "workrex" &&
     laneInfo.exists &&
     (hasRunnableBothCase || hasRunnableLaneOnlyCase);
+
+  let hostPlan = null;
+  if (host) {
+    hostPlan = await loadHostTarget({
+      hostName: host,
+      mux,
+      sourceEnv: srcEnv,
+      repoRoot,
+      needsWorkrex,
+      operatorConfigDir: options.operatorConfigDir,
+      operatorWorkrexConfigPath: options.operatorWorkrexConfigPath,
+      laneConfig: options.laneConfig,
+      execCommand,
+    });
+  }
 
   let workrexBinary = null;
   if (options.workrexPath) {
@@ -603,10 +677,18 @@ export async function runParity(options = {}) {
   }
 
   const rand = randomBytes(4).toString("hex");
-  const runPrefix = options.prefix ? `${options.prefix}-${rand}` : `lp-${rand}`;
+  const runPrefix = options.prefix
+    ? options.prefix.endsWith("-")
+      ? `${options.prefix}${rand}`
+      : `${options.prefix}-${rand}`
+    : `lp-${rand}`;
 
   const needsAnyToolExecution = needsWorkrex || needsLane;
-  const runRoot = needsAnyToolExecution ? realpathSync(mkdtempSync(join(tmpdir(), "lp-"))) : null;
+  const runRootBase = host ? (process.platform === "win32" ? tmpdir() : "/tmp") : tmpdir();
+  const runRootPrefix = host ? "lp" : "lp-";
+  const runRoot = needsAnyToolExecution
+    ? realpathSync(mkdtempSync(join(runRootBase, runRootPrefix)))
+    : null;
 
   let rexAdapter = null;
   let rexServer = options.rexServer ?? null;
@@ -614,7 +696,17 @@ export async function runParity(options = {}) {
   let ownedSocketDir = null;
   let rexServerHandle = null;
   let resolvedRexBin = null;
+  let resolvedMuxBin = null;
   let templateRepoDir = null;
+  let activeDriver = null;
+  let driverSessionAdapter = null;
+  let muxServerEnv = {};
+  let hostSession = null;
+  let hostGitConfigPath = null;
+  let hostRepoName = null;
+  let defaultBranch = "main";
+  const runLocalCandidateNames = new Set();
+  const runHostCandidateNames = new Set();
 
   const results = [];
   const lines = [];
@@ -666,6 +758,35 @@ export async function runParity(options = {}) {
           } catch {
           }
           activeToolChild = null;
+        }
+        if (hostSession && activeDriver && hostPlan) {
+          try {
+            await cleanupHostRun({
+              driver: activeDriver,
+              muxHost: hostPlan.muxHost,
+              hostSession,
+              runPrefix,
+              templateRepoDir,
+              gitConfigPath: hostGitConfigPath,
+              sourceEnv: srcEnv,
+              nodeRoots,
+              execCommand,
+              runRoot,
+              mux,
+              candidateNames: [...runHostCandidateNames],
+              onCleanupStep: options.onCleanupStep,
+              inspectProcessOwnership: options.inspectProcessOwnership,
+            });
+          } catch (err) {
+            if (!cleanupError) cleanupError = err;
+          }
+        }
+        if (driverSessionAdapter) {
+          try {
+            await driverSessionAdapter.resetSessions([...runLocalCandidateNames]);
+          } catch (err) {
+            if (!cleanupError) cleanupError = err;
+          }
         }
         if (rexServerHandle) {
           try {
@@ -750,12 +871,63 @@ export async function runParity(options = {}) {
 
   try {
     if (needsAnyToolExecution) {
-      const recordHandle = (handle) => {
-        rexServerHandle = handle;
-      };
-      if (options.rex) {
-        rexAdapter = options.rex;
-        if (typeof options.startRexServer === "function") {
+      if (options.driver) {
+        activeDriver = options.driver;
+      } else if (host || mux !== "rex" || needsLane) {
+        const driverLoader = options.loadDriver ?? loadDriver;
+        activeDriver = await driverLoader(mux);
+      }
+
+      if (mux === "rex") {
+        const recordHandle = (handle) => {
+          rexServerHandle = handle;
+        };
+        if (options.rex) {
+          rexAdapter = options.rex;
+          if (typeof options.startRexServer === "function") {
+            const ownedSocketInfo = createShortSocketDir();
+            ownedSocketDir = ownedSocketInfo.socketDir;
+            const serverDirs = {
+              home: join(runRoot, "_rex", "h"),
+              config: join(runRoot, "_rex", "c"),
+              state: join(runRoot, "_rex", "s"),
+              cache: join(runRoot, "_rex", "k"),
+              claude: join(runRoot, "_rex", "cl"),
+              codex: join(runRoot, "_rex", "cx"),
+              grok: join(runRoot, "_rex", "gr"),
+              pi: join(runRoot, "_rex", "pi"),
+              tmp: join(runRoot, "_rex", "t"),
+            };
+            rexServerHandle = await options.startRexServer({
+              rexBin: options.rexBin,
+              serverDirs,
+              sourceEnv: srcEnv,
+              readyTimeoutMs: options.rexReadyTimeoutMs,
+              socketInfo: ownedSocketInfo,
+              onHandle: recordHandle,
+            });
+            rexSocketDir = assertRunCreatedSocketDir(rexServerHandle?.socketDir, {
+              ownedSocketDir,
+              runRoot,
+            });
+            rexServer = rexServer ?? rexServerHandle.address;
+          } else {
+            ownedSocketDir = ensureRealDir(join(runRoot, "_sock"));
+            rexSocketDir = ownedSocketDir;
+            const defaultSocketAddr = `unix://${join(rexSocketDir, "s.sock")}`;
+            rexServer = rexServer ?? defaultSocketAddr;
+            let fakeStopped = false;
+            rexServerHandle = {
+              address: rexServer,
+              socketDir: rexSocketDir,
+              isAlive: () => !fakeStopped,
+              async stop() {
+                fakeStopped = true;
+              },
+            };
+          }
+        } else {
+          resolvedRexBin = resolveRexBinary({ rexBin: options.rexBin, sourceEnv: srcEnv });
           const ownedSocketInfo = createShortSocketDir();
           ownedSocketDir = ownedSocketInfo.socketDir;
           const serverDirs = {
@@ -769,116 +941,125 @@ export async function runParity(options = {}) {
             pi: join(runRoot, "_rex", "pi"),
             tmp: join(runRoot, "_rex", "t"),
           };
-          rexServerHandle = await options.startRexServer({
-            rexBin: options.rexBin,
+          const starter = options.startRexServer ?? startRexServer;
+          rexServerHandle = await starter({
+            rexBin: resolvedRexBin ?? options.rexBin,
             serverDirs,
             sourceEnv: srcEnv,
             readyTimeoutMs: options.rexReadyTimeoutMs,
             socketInfo: ownedSocketInfo,
             onHandle: recordHandle,
           });
+          assertNotInterrupted();
           rexSocketDir = assertRunCreatedSocketDir(rexServerHandle?.socketDir, {
             ownedSocketDir,
             runRoot,
           });
           rexServer = rexServer ?? rexServerHandle.address;
-        } else {
-          ownedSocketDir = ensureRealDir(join(runRoot, "_sock"));
-          rexSocketDir = ownedSocketDir;
-          const defaultSocketAddr = `unix://${join(rexSocketDir, "s.sock")}`;
-          rexServer = rexServer ?? defaultSocketAddr;
-          let fakeStopped = false;
-          rexServerHandle = {
-            address: rexServer,
+          rexAdapter = createRexAdapter({
+            rexBin: resolvedRexBin ?? options.rexBin ?? "rex",
+            server: rexServer,
             socketDir: rexSocketDir,
-            isAlive: () => !fakeStopped,
-            async stop() {
-              fakeStopped = true;
-            },
-          };
+            serverEnv: rexServerHandle.env ?? {},
+          });
         }
-      } else {
-        resolvedRexBin = resolveRexBinary({ rexBin: options.rexBin, sourceEnv: srcEnv });
-        const ownedSocketInfo = createShortSocketDir();
-        ownedSocketDir = ownedSocketInfo.socketDir;
-        const serverDirs = {
-          home: join(runRoot, "_rex", "h"),
-          config: join(runRoot, "_rex", "c"),
-          state: join(runRoot, "_rex", "s"),
-          cache: join(runRoot, "_rex", "k"),
-          claude: join(runRoot, "_rex", "cl"),
-          codex: join(runRoot, "_rex", "cx"),
-          grok: join(runRoot, "_rex", "gr"),
-          pi: join(runRoot, "_rex", "pi"),
-          tmp: join(runRoot, "_rex", "t"),
-        };
-        const starter = options.startRexServer ?? startRexServer;
-        rexServerHandle = await starter({
-          rexBin: resolvedRexBin ?? options.rexBin,
-          serverDirs,
-          sourceEnv: srcEnv,
-          readyTimeoutMs: options.rexReadyTimeoutMs,
-          socketInfo: ownedSocketInfo,
-          onHandle: recordHandle,
-        });
-        assertNotInterrupted();
-        rexSocketDir = assertRunCreatedSocketDir(rexServerHandle?.socketDir, {
-          ownedSocketDir,
-          runRoot,
-        });
-        rexServer = rexServer ?? rexServerHandle.address;
-        rexAdapter = createRexAdapter({
-          rexBin: resolvedRexBin ?? options.rexBin ?? "rex",
-          server: rexServer,
-          socketDir: rexSocketDir,
-          serverEnv: rexServerHandle.env ?? {},
-        });
-      }
 
-      const probeDir = join(runRoot, "_probe");
-      if (typeof options.verifyPaneIsolation === "function") {
-        const probeReport = await options.verifyPaneIsolation({
-          rexAdapter,
-          serverEnv: rexServerHandle?.env ?? {},
-          probeDir,
-          prefix: runPrefix,
-        });
-        if (probeReport !== undefined) {
-          assertPaneIsolationReport(probeReport, rexServerHandle?.env ?? {});
+        const probeDir = join(runRoot, "_probe");
+        if (typeof options.verifyPaneIsolation === "function") {
+          const probeReport = await options.verifyPaneIsolation({
+            rexAdapter,
+            serverEnv: rexServerHandle?.env ?? {},
+            probeDir,
+            prefix: runPrefix,
+          });
+          if (probeReport !== undefined) {
+            assertPaneIsolationReport(probeReport, rexServerHandle?.env ?? {});
+          }
+        } else if (!options.rex) {
+          await verifyRexPaneIsolation({
+            rexAdapter,
+            serverEnv: rexServerHandle?.env ?? {},
+            probeDir,
+            prefix: runPrefix,
+          });
         }
-      } else if (!options.rex) {
-        await verifyRexPaneIsolation({
-          rexAdapter,
-          serverEnv: rexServerHandle?.env ?? {},
-          probeDir,
-          prefix: runPrefix,
+        assertNotInterrupted();
+      } else {
+        resolvedMuxBin = resolveMuxBinary({ mux, muxBin: options.muxBin, sourceEnv: srcEnv });
+        muxServerEnv = resolveMuxServerEnv(mux, srcEnv, execCommand);
+        driverSessionAdapter = createDriverSessionAdapter({
+          mux,
+          driver: activeDriver,
+          runPrefix,
+          muxServerEnv,
+          sourceEnv: srcEnv,
         });
       }
-      assertNotInterrupted();
 
       templateRepoDir = join(runRoot, "_tpl");
-      const tplTmp = join(runRoot, "_tmp");
-      const tplHome = join(runRoot, "_home");
-      mkdirSync(templateRepoDir, { recursive: true });
-      mkdirSync(tplTmp, { recursive: true });
-      mkdirSync(tplHome, { recursive: true });
-      initTempGitRepo(
-        templateRepoDir,
-        buildTemplateGitEnv(srcEnv, tplTmp, tplHome, nodeRoots),
-        execCommand,
-      );
+      if (hostPlan) {
+        hostGitConfigPath = join(runRoot, "_git", "gitconfig");
+        buildRunGitConfig({ sourceEnv: srcEnv, destPath: hostGitConfigPath, cwd: runRoot });
+        const workrexPinName = needsWorkrex
+          ? resolveWorkrexPinName({
+              workrexBinary,
+              binaryOverride: hostPlan.binaryOverride,
+              sourceEnv: srcEnv,
+              execCommand,
+            })
+          : null;
+        hostSession = await prepareHostRun({
+          driver: activeDriver,
+          muxHost: hostPlan.muxHost,
+          hostPlan,
+          runPrefix,
+          workrexPinName,
+          needsWorkrex,
+          localStubPath: STUB_AGENT_PATH,
+          localPluginPath: PLUGIN_PATH,
+          onPartialSession: (partial) => {
+            hostSession = partial;
+          },
+        });
+        assertNotInterrupted();
+        const cloned = cloneScratchRepo({
+          parityRepo: hostPlan.parityRepo,
+          destDir: templateRepoDir,
+          gitConfigPath: hostGitConfigPath,
+          sourceEnv: srcEnv,
+          nodeRoots,
+          execCommand,
+        });
+        defaultBranch = cloned.defaultBranch;
+        hostRepoName = cloned.repoName;
+      } else {
+        const tplTmp = join(runRoot, "_tmp");
+        const tplHome = join(runRoot, "_home");
+        mkdirSync(templateRepoDir, { recursive: true });
+        mkdirSync(tplTmp, { recursive: true });
+        mkdirSync(tplHome, { recursive: true });
+        initTempGitRepo(
+          templateRepoDir,
+          buildTemplateGitEnv(srcEnv, tplTmp, tplHome, nodeRoots),
+          execCommand,
+        );
+      }
     }
 
     const runSingleTool = async (tool, parityCase, caseIdx) => {
       assertNotInterrupted();
       const binaryPath = tool === "workrex" ? workrexBinary : laneInfo.path;
+      const slotId = `${caseIdx}${tool[0]}`;
+      const agentNodePath = hostSession ? hostSession.hostNodePath : nodePath;
+      const agentStubPath = hostSession ? hostSession.hostStubPath : STUB_AGENT_PATH;
       const expanded = expandCase(parityCase, {
         prefix: runPrefix,
-        nodePath,
-        stubPath: STUB_AGENT_PATH,
+        host: host ?? undefined,
+        nodePath: agentNodePath,
+        stubPath: agentStubPath,
       });
 
-      const slotRoot = join(runRoot, `${caseIdx}${tool[0]}`);
+      const slotRoot = join(runRoot, slotId);
       const runDirs = {
         config: join(slotRoot, "c"),
         state: join(slotRoot, "s"),
@@ -890,6 +1071,7 @@ export async function runParity(options = {}) {
         tmp: join(slotRoot, "t"),
         helperHome: join(slotRoot, "h"),
         rexBin: join(slotRoot, "rb"),
+        muxBin: join(slotRoot, "mb"),
       };
       const rawRepoDir = join(slotRoot, "r");
       const rawWorktreeDir = join(slotRoot, "w");
@@ -903,12 +1085,38 @@ export async function runParity(options = {}) {
 
       const helperEnv = buildCleanHelperEnv(srcEnv, runDirs, nodeRoots);
 
+      let slotWorkrexNodeRoot = null;
+      let laneHosts = null;
+      let workrexRemotes = null;
+      if (hostSession && hostPlan) {
+        laneHosts = buildHostLaneTable(hostPlan.operatorHosts, runPrefix, slotId, {
+          targetHostName: host,
+          targetHostHome: hostSession.hostHome,
+        });
+        if (tool === "workrex") {
+          slotWorkrexNodeRoot = await prepareHostWorkrexSlot({
+            driver: activeDriver,
+            muxHost: hostPlan.muxHost,
+            hostSession,
+            slotId,
+          });
+          workrexRemotes = {
+            [host]: {
+              ...(hostSession.workrexRemoteBase ?? {}),
+              path: slotWorkrexNodeRoot,
+            },
+          };
+        }
+      }
+
       buildToolConfigs({
         xdgConfigHome: runDirs.config,
-        stubPath: STUB_AGENT_PATH,
-        nodePath,
+        stubPath: agentStubPath,
+        nodePath: agentNodePath,
         worktreeDir,
         sourceEnv: srcEnv,
+        laneHosts,
+        workrexRemotes,
       });
 
       const normCtx = {
@@ -918,43 +1126,110 @@ export async function runParity(options = {}) {
         runRoot,
         home: srcEnv.HOME,
         prefix: runPrefix,
+        ...(hostSession
+          ? {
+              hostProjectsDir: `${hostSession.hostProjectsRunDir}/${slotId}`,
+              hostWorkrexNodeRoot: slotWorkrexNodeRoot ?? hostSession.hostWorkrexRunRoot,
+              hostHome: hostSession.hostHome,
+              hostName: host,
+            }
+          : {}),
       };
 
-      const slotSession = rexAdapter.createSession(runPrefix, slotRoot);
+      const slotSession =
+        mux === "rex"
+          ? rexAdapter.createSession(runPrefix, slotRoot)
+          : await driverSessionAdapter.createSession(runPrefix, slotRoot);
       let slotError = null;
       let slotCleanupError = null;
       let slotResult = null;
+      let slotLocalWorktrees = [];
+      let slotLocalBranches = [];
+      let slotHostWorktrees = [];
+      let slotHostBranches = [];
+      for (const name of extractPrefixedSessionCandidates({ expandedCase: expanded, runPrefix })) {
+        runLocalCandidateNames.add(name);
+        if (hostSession) runHostCandidateNames.add(name);
+      }
 
       try {
-        const pane = rexAdapter.createCasePane(slotSession.sessionId, `case-${caseIdx}-${tool}`, repoDir);
-        const toolEnv = buildToolEnv({
-          runDirs,
-          sourceEnv: srcEnv,
-          rexServer,
-          rexSession: pane.sessionId,
-          rexBlock: pane.blockId,
-          nodeRoots,
-          rexBin: resolvedRexBin,
-        });
-
-        const runCtx = {
-          runRoot,
-          repoDir,
-          repoDirReal: repoDir,
-          worktreeDir,
-          ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
-          rexServer,
-          socketDir: rexSocketDir,
-          isRexServerRunning: () => Boolean(rexServerHandle?.isAlive()),
-          nodeRoots,
-          callerRexSession: srcEnv.REX_SESSION,
-          callerRexBlock: srcEnv.REX_BLOCK,
-          activeRexSession: pane.sessionId,
-          activeRexBlock: pane.blockId,
-          allowedAgents: ALLOWED_STUB_AGENTS,
-          nodePath,
-          stubPath: STUB_AGENT_PATH,
-        };
+        let toolEnv;
+        let runCtx;
+        if (mux === "rex") {
+          const pane = rexAdapter.createCasePane(
+            slotSession.sessionId,
+            `case-${caseIdx}-${tool}`,
+            repoDir,
+          );
+          toolEnv = buildToolEnv({
+            runDirs,
+            sourceEnv: srcEnv,
+            mux: "rex",
+            rexServer,
+            rexSession: pane.sessionId,
+            rexBlock: pane.blockId,
+            nodeRoots,
+            rexBin: resolvedRexBin,
+          });
+          runCtx = {
+            mux: "rex",
+            runRoot,
+            repoDir,
+            repoDirReal: repoDir,
+            worktreeDir,
+            ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+            rexServer,
+            socketDir: rexSocketDir,
+            isRexServerRunning: () => Boolean(rexServerHandle?.isAlive()),
+            nodeRoots,
+            callerRexSession: srcEnv.REX_SESSION,
+            callerRexBlock: srcEnv.REX_BLOCK,
+            activeRexSession: pane.sessionId,
+            activeRexBlock: pane.blockId,
+            allowedAgents: ALLOWED_STUB_AGENTS,
+            nodePath: agentNodePath,
+            stubPath: agentStubPath,
+            hostMode: Boolean(hostSession),
+            hostName: host,
+            runPrefix,
+            expectedWorkrexNodeRoot: slotWorkrexNodeRoot,
+            operatorNodeRoot: hostSession?.operatorNodeRoot ?? null,
+          };
+        } else {
+          toolEnv = buildToolEnv({
+            runDirs,
+            sourceEnv: srcEnv,
+            mux,
+            muxEnv: slotSession.env,
+            nodeRoots,
+            muxBin: resolvedMuxBin,
+          });
+          runCtx = {
+            mux,
+            runRoot,
+            repoDir,
+            repoDirReal: repoDir,
+            worktreeDir,
+            ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+            isDriverSessionActive: () => driverSessionAdapter.isActive(),
+            nodeRoots,
+            callerHerdrPane: srcEnv.HERDR_PANE_ID,
+            callerHerdrWorkspace: srcEnv.HERDR_WORKSPACE_ID,
+            callerHerdrTab: srcEnv.HERDR_TAB_ID,
+            callerTuiosPane: srcEnv.TUIOS_PANE_ID,
+            callerTuiosSession: srcEnv.TUIOS_SESSION,
+            callerTuiosWindow: srcEnv.TUIOS_WINDOW_ID,
+            callerTmuxPane: srcEnv.TMUX_PANE,
+            allowedAgents: ALLOWED_STUB_AGENTS,
+            nodePath: agentNodePath,
+            stubPath: agentStubPath,
+            hostMode: Boolean(hostSession),
+            hostName: host,
+            runPrefix,
+            expectedWorkrexNodeRoot: slotWorkrexNodeRoot,
+            operatorNodeRoot: hostSession?.operatorNodeRoot ?? null,
+          };
+        }
 
         for (let stepIdx = 0; stepIdx < expanded.setup.length; stepIdx += 1) {
           const step = expanded.setup[stepIdx];
@@ -970,13 +1245,14 @@ export async function runParity(options = {}) {
               runCtx,
               skipBinaryCheck,
             });
+            const execStepArgv = tool === "lane" && rawMux ? injectMuxFlag(stepArgv, mux) : stepArgv;
             let res;
             try {
               res = await execTool({
                 tool,
                 binaryPath,
                 nodePath,
-                argv: stepArgv,
+                argv: execStepArgv,
                 cwd: repoDir,
                 env: toolEnv,
                 stdin: "ignore",
@@ -1009,7 +1285,7 @@ export async function runParity(options = {}) {
               return slotResult;
             }
           } else {
-            validateSetupStep(step, { nodePath, stubPath: STUB_AGENT_PATH });
+            validateSetupStep(step, { nodePath: agentNodePath, stubPath: agentStubPath });
             if (step[0] === "write") {
               writeSetupFile(repoDir, step[1], step[2]);
             } else if (step[0] === "commit") {
@@ -1035,6 +1311,8 @@ export async function runParity(options = {}) {
           runCtx,
           skipBinaryCheck,
         });
+        const execMainArgv =
+          tool === "lane" && rawMux ? injectMuxFlag(expanded.argv, mux) : expanded.argv;
 
         let mainRes;
         try {
@@ -1042,7 +1320,7 @@ export async function runParity(options = {}) {
             tool,
             binaryPath,
             nodePath,
-            argv: expanded.argv,
+            argv: execMainArgv,
             cwd: repoDir,
             env: toolEnv,
             stdin: "ignore",
@@ -1068,8 +1346,10 @@ export async function runParity(options = {}) {
           ["-C", repoDir, "worktree", "list", "--porcelain"],
           helperEnv,
         );
-        const worktrees = parseWorktreePorcelain(worktreeStdout);
-        const branches = collectBranches(execCommand, repoDir, helperEnv);
+        let worktrees = parseWorktreePorcelain(worktreeStdout);
+        let branches = collectBranches(execCommand, repoDir, helperEnv);
+        slotLocalWorktrees = worktrees;
+        slotLocalBranches = branches;
 
         let jsonValue = undefined;
         const trimmedOut = mainRes.stdout.trim();
@@ -1084,6 +1364,64 @@ export async function runParity(options = {}) {
           }
         }
 
+        let filesSnapshot = parityCase.compare.includes("files")
+          ? collectFilesSnapshot(repoDir, worktreeDir, worktrees)
+          : undefined;
+
+        let sessionSnapshot = undefined;
+        if (parityCase.compare.includes("session")) {
+          if (mux === "rex") {
+            sessionSnapshot = rexAdapter.collectSessions(slotSession.sessionId, runPrefix);
+          } else {
+            const candidates = extractPrefixedSessionCandidates({
+              expandedCase: expanded,
+              worktrees,
+              branches,
+              runPrefix,
+            });
+            sessionSnapshot = await driverSessionAdapter.collectSessions(
+              slotSession,
+              runPrefix,
+              candidates,
+            );
+          }
+        }
+
+        if (hostSession && hostPlan) {
+          const hostFacts = await collectHostFacts({
+            driver: activeDriver,
+            muxHost: hostPlan.muxHost,
+            hostSession,
+            slotId,
+            tool,
+            repoName: hostRepoName,
+            runPrefix,
+            compare: parityCase.compare,
+            mux,
+            expandedCase: expanded,
+          });
+          slotHostWorktrees = hostFacts.worktrees;
+          slotHostBranches = hostFacts.branches;
+          if (hostFacts.worktrees.length > 0) {
+            worktrees = [...worktrees, ...hostFacts.worktrees].sort((a, b) =>
+              a.path.localeCompare(b.path),
+            );
+          }
+          const taggedLocalBranches = branches.map((b) => ({ ...b, location: "local" }));
+          const taggedHostBranches = hostFacts.branches.map((b) => ({ ...b, location: "host" }));
+          branches = [...taggedLocalBranches, ...taggedHostBranches].sort(
+            (a, b) => a.location.localeCompare(b.location) || a.name.localeCompare(b.name),
+          );
+          if (parityCase.compare.includes("files") && hostFacts.files) {
+            filesSnapshot = { ...(filesSnapshot ?? {}), ...hostFacts.files };
+          }
+          if (parityCase.compare.includes("session") && Array.isArray(hostFacts.session)) {
+            sessionSnapshot = [...(sessionSnapshot ?? []), ...hostFacts.session].sort(
+              (a, b) => a.kind.localeCompare(b.kind) || a.label.localeCompare(b.label),
+            );
+          }
+        }
+
         const rawFacts = {
           exit: mainRes.code,
           stdout: mainRes.stdout,
@@ -1091,13 +1429,15 @@ export async function runParity(options = {}) {
           worktrees,
           branches,
         };
+        if (filesSnapshot !== undefined) rawFacts.files = filesSnapshot;
+        if (sessionSnapshot !== undefined) rawFacts.session = sessionSnapshot;
 
-        if (parityCase.compare.includes("files")) {
-          rawFacts.files = collectFilesSnapshot(repoDir, worktreeDir, worktrees);
-        }
-        if (parityCase.compare.includes("session")) {
-          rawFacts.session = rexAdapter.collectSessions(slotSession.sessionId, runPrefix);
-        }
+        const allowedRemoteRoots = hostSession
+          ? [
+              `${hostSession.hostProjectsRunDir}/${slotId}`,
+              ...(slotWorkrexNodeRoot ? [slotWorkrexNodeRoot] : []),
+            ]
+          : [];
 
         detectLeakage(rawFacts, {
           prefix: runPrefix,
@@ -1105,14 +1445,35 @@ export async function runParity(options = {}) {
           worktreeDir,
           slotRoot,
           command: parityCase.command,
+          allowedRemoteRoots,
+          defaultBranch,
         });
+
+        const normalizedWorktrees = normalizeValue(rawFacts.worktrees, normCtx);
+        if (Array.isArray(normalizedWorktrees)) {
+          normalizedWorktrees.sort(
+            (a, b) =>
+              String(a?.path ?? "").localeCompare(String(b?.path ?? "")) ||
+              String(a?.branch ?? "").localeCompare(String(b?.branch ?? "")),
+          );
+        }
+
+        const normalizedBranches = Array.isArray(rawFacts.branches)
+          ? rawFacts.branches.map((branch) => {
+              if (branch && typeof branch === "object" && typeof branch.location === "string") {
+                const { location, ...rest } = branch;
+                return { ...normalizeValue(rest, normCtx), location };
+              }
+              return normalizeValue(branch, normCtx);
+            })
+          : normalizeValue(rawFacts.branches, normCtx);
 
         const normalizedFacts = {
           exit: rawFacts.exit,
           stdout: normalizeValue(rawFacts.stdout, normCtx),
           json: normalizeValue(rawFacts.json, normCtx),
-          worktrees: normalizeValue(rawFacts.worktrees, normCtx),
-          branches: normalizeValue(rawFacts.branches, normCtx),
+          worktrees: normalizedWorktrees,
+          branches: normalizedBranches,
         };
         if (rawFacts.files !== undefined) {
           normalizedFacts.files = normalizeValue(rawFacts.files, {
@@ -1131,15 +1492,84 @@ export async function runParity(options = {}) {
         return null;
       } finally {
         if (!interruptedSignal) {
+          let finalLocalWorktrees = slotLocalWorktrees;
+          let finalLocalBranches = slotLocalBranches;
+          if (finalLocalWorktrees.length === 0) {
+            try {
+              const wtOut = runSafeGit(
+                execCommand,
+                repoDir,
+                ["-C", repoDir, "worktree", "list", "--porcelain"],
+                helperEnv,
+              );
+              finalLocalWorktrees = parseWorktreePorcelain(wtOut);
+            } catch {
+            }
+          }
+          if (finalLocalBranches.length === 0) {
+            try {
+              finalLocalBranches = collectBranches(execCommand, repoDir, helperEnv);
+            } catch {
+            }
+          }
+
+          const localCandidateNames = extractPrefixedSessionCandidates({
+            expandedCase: expanded,
+            worktrees: finalLocalWorktrees,
+            branches: finalLocalBranches,
+            runPrefix,
+          });
+          for (const name of localCandidateNames) runLocalCandidateNames.add(name);
+
+          const hostCandidateNames = extractPrefixedSessionCandidates({
+            expandedCase: expanded,
+            worktrees: [...finalLocalWorktrees, ...slotHostWorktrees],
+            branches: [...finalLocalBranches, ...slotHostBranches],
+            runPrefix,
+          });
+          if (hostSession) {
+            for (const name of hostCandidateNames) runHostCandidateNames.add(name);
+          }
+
           try {
-            if (typeof rexAdapter.resetSessions === "function") {
-              rexAdapter.resetSessions();
-            } else if (typeof rexAdapter.cleanup === "function") {
-              rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+            if (mux === "rex") {
+              if (typeof rexAdapter.resetSessions === "function") {
+                rexAdapter.resetSessions();
+              } else if (typeof rexAdapter.cleanup === "function") {
+                rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+              }
+            } else if (driverSessionAdapter) {
+              await driverSessionAdapter.resetSessions(localCandidateNames);
             }
           } catch (err) {
             slotCleanupError = err;
           }
+          if (hostSession && hostPlan) {
+            try {
+              await cleanupHostSlot({
+                driver: activeDriver,
+                muxHost: hostPlan.muxHost,
+                hostSession,
+                slotId,
+                runPrefix,
+                mux,
+                tool,
+                runRoot,
+                execCommand,
+                candidateNames: hostCandidateNames,
+                onCleanupStep: options.onSlotCleanupStep,
+                inspectProcessOwnership: options.inspectProcessOwnership,
+              });
+            } catch (err) {
+              if (!slotCleanupError) slotCleanupError = err;
+            }
+          }
+        }
+        if (slotCleanupError && slotError && !(slotError instanceof ParityTimeoutError)) {
+          const errMsg = slotError instanceof Error ? slotError.message : String(slotError);
+          const cleanMsg =
+            slotCleanupError instanceof Error ? slotCleanupError.message : String(slotCleanupError);
+          throw new Error(`${errMsg}; slot cleanup also failed: ${cleanMsg}`, { cause: slotError });
         }
         if (slotCleanupError && (!slotError || slotError instanceof ParityTimeoutError)) {
           throw slotCleanupError;
@@ -1153,13 +1583,33 @@ export async function runParity(options = {}) {
       const c = cases[i];
 
       try {
-        if (c.hasHost) {
+        if (host && !c.hasHost) {
+          emitResult({
+            name: c.name,
+            status: "skip",
+            reason: "local case; skipped under --host",
+          });
+          continue;
+        }
+        if (!host && c.hasHost) {
           emitResult({
             name: c.name,
             status: "skip",
             reason: "remote {host} case; requires --host",
           });
           continue;
+        }
+
+        if (activeDriver && only !== "workrex" && caseNeedsAgentState(c)) {
+          const agentKind = resolveCaseAgentKind(c, DEFAULT_STUB_AGENT_TYPES);
+          if (typeof activeDriver.reportsState === "function" && !activeDriver.reportsState(agentKind)) {
+            emitResult({
+              name: c.name,
+              status: "not-possible",
+              reason: `driver "${mux}" does not report state for stub agent "${agentKind}"`,
+            });
+            continue;
+          }
         }
 
         if (c.mode === "lane-only") {
@@ -1178,11 +1628,40 @@ export async function runParity(options = {}) {
           const laneRes = await runSingleTool("lane", c, i);
           if (laneRes.missing) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+          } else if (baselineData && baselineData.cases[c.name]) {
+            const expectedFacts = baselineData.cases[c.name];
+            const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
+            emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
           } else {
+            if (only === "lane" && writeBaseline) {
+              baselineCases[c.name] = laneRes.facts;
+            }
             emitResult({
               name: c.name,
               status: "lane-only",
               note: c.laneOnlyReason ?? "lane only",
+              facts: laneRes.facts,
+            });
+          }
+          continue;
+        }
+
+        if (only === "lane" && !baselineData) {
+          if (!laneInfo.exists) {
+            emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
+            continue;
+          }
+          const laneRes = await runSingleTool("lane", c, i);
+          if (laneRes.missing) {
+            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+          } else {
+            if (writeBaseline) {
+              baselineCases[c.name] = laneRes.facts;
+            }
+            emitResult({
+              name: c.name,
+              status: "lane",
+              setupFailed: Boolean(laneRes.setupFailed),
               facts: laneRes.facts,
             });
           }
@@ -1288,6 +1767,11 @@ export async function runParity(options = {}) {
     detachProcessHandlers();
   }
 
+  if (primaryError && cleanupError) {
+    const primaryMsg = primaryError instanceof Error ? primaryError.message : String(primaryError);
+    const cleanupMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+    throw new Error(`${primaryMsg}; cleanup also failed: ${cleanupMsg}`, { cause: primaryError });
+  }
   if (primaryError) throw primaryError;
   if (cleanupError) throw cleanupError;
 

@@ -20,6 +20,7 @@ import {
   deliverToAgent,
   formatAgentLaunchLine,
   placeBrief,
+  resolvePaneConfiguration,
   shellQuote,
   startSession,
 } from "../plugins/pstack/skills/lane/scripts/lib/session.mjs";
@@ -186,9 +187,10 @@ function expectLaneErrorSync(fn, kind, expectedMessage) {
  * @returns {string}
  */
 function extractRelBriefPath(sentence) {
-  const m = /^Read and follow the instructions in (\.lane\/brief-[A-Za-z0-9]+-[a-f0-9]+\.md)\.$/.exec(
-    sentence,
-  );
+  const m =
+    /^Read and follow the instructions in (\.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md)\.$/.exec(
+      sentence,
+    );
   expect(m).not.toBeNull();
   return /** @type {RegExpExecArray} */ (m)[1];
 }
@@ -370,6 +372,52 @@ describe("loadBrief and parseBriefDocument", () => {
       "error",
       /^Failed to read prompt file:/,
     );
+
+    const invalidUtf8File = join(dir, "invalid-utf8.md");
+    await writeFile(invalidUtf8File, Buffer.from([0xff, 0xfe, 0x80, 0x81]));
+    await expectLaneErrorAsync(
+      loadBrief({ file: invalidUtf8File }),
+      "error",
+      /^Failed to read prompt file:/,
+    );
+  });
+
+  test("preserves YAML frontmatter scalars as source strings and handles UTF-8 BOM before ---", async () => {
+    const dir = await makeTempDir();
+    const rawDoc =
+      "\uFEFF---\nforeach:\n  node: [18, 20]\n  python: [3.10, 3.12]\n  flag: [true, false]\n  tilde: [~, ~]\n---\nRun {{ node }} {{ python }} {{ flag }} {{ tilde }}\n";
+
+    const parsed = parseBriefDocument(rawDoc);
+    expect(parsed).toEqual({
+      frontmatter: {
+        foreach: {
+          node: ["18", "20"],
+          python: ["3.10", "3.12"],
+          flag: ["true", "false"],
+          tilde: ["~", "~"],
+        },
+      },
+      body: "Run {{ node }} {{ python }} {{ flag }} {{ tilde }}\n",
+    });
+
+    const rows = foreachFromFrontmatter(parsed.frontmatter?.foreach);
+    expect(rows).toEqual([
+      { flag: "true", node: "18", python: "3.10", tilde: "~" },
+      { flag: "false", node: "20", python: "3.12", tilde: "~" },
+    ]);
+
+    const singleTilde = parseBriefDocument("---\nforeach:\n  tilde: [~]\n---\nBody\n");
+    expect(foreachFromFrontmatter(singleTilde.frontmatter?.foreach)).toEqual([{ tilde: "~" }]);
+
+    const bomFile = join(dir, "bom.md");
+    await writeFile(
+      bomFile,
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("---\nver: 3.10\n---\nHello\n")]),
+    );
+    expect(await loadBrief({ file: bomFile })).toEqual({
+      frontmatter: { ver: "3.10" },
+      body: "Hello\n",
+    });
   });
 
   test("loads editor content via openEditor callback, parses frontmatter, trims, and rejects empty", async () => {
@@ -516,6 +564,57 @@ exit 3`,
     expect(existsSync(failTmpPath)).toBe(false);
   });
 
+  test("falls back from stale VISUAL to EDITOR, then to platform fallback on PATH, and errors when no editor exists", async () => {
+    const dir = await makeTempDir();
+    const editorScript = await writeEditorScript(
+      dir,
+      "fallback-editor.sh",
+      `printf 'from working editor\n' > "$1"`,
+    );
+
+    const fromFallbackEditor = await loadBrief({
+      editor: true,
+      env: {
+        VISUAL: join(dir, "does-not-exist-visual"),
+        EDITOR: editorScript,
+      },
+    });
+    expect(fromFallbackEditor).toEqual({
+      frontmatter: null,
+      body: "from working editor",
+    });
+
+    const binDir = join(dir, "bin");
+    await mkdir(binDir, { recursive: true });
+    await writeEditorScript(binDir, "nano", `printf 'from path nano\n' > "$1"`);
+
+    const fromPathFallback = await loadBrief({
+      editor: true,
+      env: {
+        VISUAL: join(dir, "missing-visual"),
+        EDITOR: "missing-editor-binary",
+        PATH: binDir,
+      },
+    });
+    expect(fromPathFallback).toEqual({
+      frontmatter: null,
+      body: "from path nano",
+    });
+
+    await expectLaneErrorAsync(
+      loadBrief({
+        editor: true,
+        env: {
+          VISUAL: "",
+          EDITOR: "",
+          PATH: "",
+        },
+      }),
+      "error",
+      "Failed to open editor or read content: could not find any available editor",
+    );
+  });
+
   test("rejects mutually exclusive brief flags", async () => {
     const dir = await makeTempDir();
     const file = join(dir, "brief.md");
@@ -580,6 +679,12 @@ describe("foreachFromFrontmatter", () => {
     );
 
     expectLaneErrorSync(
+      () => foreachFromFrontmatter({ a: ["west"], b: [] }),
+      "error",
+      "All foreach variables must have the same number of values (expected 1, but 'b' has 0)",
+    );
+
+    expectLaneErrorSync(
       () => foreachFromFrontmatter({ env: ["dev", 42] }),
       "error",
       "foreach variable 'env' must contain only strings",
@@ -596,6 +701,28 @@ describe("foreachFromFrontmatter", () => {
       "error",
       "foreach in frontmatter must be a mapping",
     );
+  });
+
+  test("preserves __proto__ key as an own enumerable property without mutating prototype", () => {
+    /** @type {Record<string, string[]>} */
+    const input = {};
+    Object.defineProperty(input, "__proto__", {
+      value: ["val"],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+
+    const rows = foreachFromFrontmatter(input);
+    expect(rows).toHaveLength(1);
+    expect(Object.hasOwn(rows[0], "__proto__")).toBe(true);
+    expect(rows[0]["__proto__"]).toBe("val");
+    expect(Object.getPrototypeOf(rows[0])).toBe(Object.prototype);
+
+    const parsed = parseBriefDocument("---\nforeach:\n  __proto__: [val]\n---\nBody\n");
+    const parsedRows = foreachFromFrontmatter(parsed.frontmatter?.foreach);
+    expect(Object.hasOwn(parsedRows[0], "__proto__")).toBe(true);
+    expect(parsedRows[0]["__proto__"]).toBe("val");
   });
 });
 
@@ -619,6 +746,9 @@ describe("renderBrief", () => {
           "trim={{ padded | trim }}",
           "trimchars={{ slashed | trim('/') }}",
           "def_null={{ missing_val | default('fallback') }}",
+          "def_null_bool={{ missing_val | default('fallback', true) }}",
+          "def_missing_prop={{ row.missing | default('fallback') }}",
+          "def_missing_top={{ undeclared | default('fallback') }}",
           "def_falsy={{ empty_str | default('alt', true) }}",
           "def_keep={{ empty_str | default('alt') }}",
           "chain={{ padded | trim | upper | slugify }}",
@@ -629,6 +759,7 @@ describe("renderBrief", () => {
           padded: "  spaced out \t ",
           slashed: "///path/to/file///",
           missing_val: null,
+          row: {},
           empty_str: "",
         },
       ),
@@ -639,11 +770,122 @@ describe("renderBrief", () => {
         "upper=ABCD",
         "trim=spaced out",
         "trimchars=path/to/file",
-        "def_null=fallback",
+        "def_null=none",
+        "def_null_bool=fallback",
+        "def_missing_prop=fallback",
+        "def_missing_top=fallback",
         "def_falsy=alt",
         "def_keep=",
         "chain=spaced-out",
       ].join("\n"),
+    );
+  });
+
+  test("supports MiniJinja null repr, expressions, tests, set, list literals, filters, loop metadata, tuple unpacking, and markers", () => {
+    expect(renderBrief("{{ v }}", { v: null })).toBe("none");
+    expect(renderBrief("{{ obj }}", { obj: { platform: "iOS" } })).toBe('{"platform": "iOS"}');
+    expect(renderBrief("{{ arr }}", { arr: ["a", 1, null] })).toBe('["a", 1, none]');
+
+    expect(
+      renderBrief(
+        [
+          "add={{ 2 + 3 }}",
+          "sub={{ 10 - 4 }}",
+          "mul={{ 3 * 4 }}",
+          "div={{ 7 / 2 }}",
+          "fdiv={{ 7 // 2 }}",
+          "mod={{ 7 % 3 }}",
+          "cat={{ 'v' ~ 2 ~ '-' ~ nil }}",
+          "tern={{ 'yes' if ok else 'no' }}:{{ 'yes' if not ok else 'no' }}",
+        ].join(" "),
+        { nil: null, ok: true },
+      ),
+    ).toBe("add=5 sub=6 mul=12 div=3.5 fdiv=3 mod=1 cat=v2-none tern=yes:no");
+
+    expectLaneErrorSync(
+      () => renderBrief("{{ 5 / 0 }}", {}),
+      "error",
+      /^Failed to render prompt template: division by zero$/,
+    );
+    expectLaneErrorSync(
+      () => renderBrief("{{ 5 // 0 }}", {}),
+      "error",
+      /^Failed to render prompt template: division by zero$/,
+    );
+    expectLaneErrorSync(
+      () => renderBrief("{{ 5 % 0 }}", {}),
+      "error",
+      /^Failed to render prompt template: modulo by zero$/,
+    );
+
+    expect(
+      renderBrief(
+        [
+          "{{ nil is none }}",
+          "{{ s is not none }}",
+          "{{ s is defined }}",
+          "{{ nope is undefined }}",
+          "{{ s is string }}",
+          "{{ n is number }}",
+          "{{ seq is sequence }}",
+          "{{ m is mapping }}",
+          "{{ t is true }}",
+          "{{ f is false }}",
+          "{{ f is boolean }}",
+          "{{ 3 is odd }}",
+          "{{ 4 is even }}",
+        ].join(","),
+        { nil: null, s: "hi", n: 4, seq: ["a"], m: { a: 1 }, t: true, f: false },
+      ),
+    ).toBe("true,true,true,true,true,true,true,true,true,true,true,true,true");
+
+    expect(
+      renderBrief(
+        "{% set items_list = ['alpha', 'beta', 'gamma'] %}{{ items_list | join('-') }}|len={{ items_list | length }}|first={{ items_list | first }}|last={{ items_list | last }}",
+        {},
+      ),
+    ).toBe("alpha-beta-gamma|len=3|first=alpha|last=gamma");
+
+    expect(
+      renderBrief(
+        "{{ 'foo bar foo' | replace('foo', 'baz', 1) }}|{{ 'hello world' | title }}",
+        {},
+      ),
+    ).toBe("baz bar foo|Hello World");
+
+    expect(
+      renderBrief(
+        "{% for x in ['a', 'b', 'c'] %}{{ loop.revindex }}/{{ loop.revindex0 }}:{{ loop.previtem | default('-') }}->{{ x }}->{{ loop.nextitem | default('-') }}({{ loop.cycle('odd', 'even') }});{% endfor %}",
+        {},
+      ),
+    ).toBe("3/2:-->a->b(odd);2/1:a->b->c(even);1/0:b->c->-(odd);");
+
+    expect(
+      renderBrief("{% for k, v in obj | items %}{{ k }}={{ v }};{% endfor %}", {
+        obj: { z: 2, a: 1 },
+      }),
+    ).toBe("a=1;z=2;");
+
+    expect(renderBrief("A  {%+ if true %}B{%+ endif %}  C", {})).toBe("A  B  C");
+  });
+
+  test("handles raw blocks with braces/quotes, comment-bounded Unicode whitespace trim, slugify transliteration, escapes, and code-point indexing", () => {
+    expect(renderBrief("{% raw %}Literal {% marker{% endraw %}", {})).toBe("Literal {% marker");
+    expect(renderBrief("{% raw %}Use {% it's %} here{% endraw %}", {})).toBe("Use {% it's %} here");
+
+    expect(renderBrief("before  {# note #}{%- if true %}after{% endif %}", {})).toBe(
+      "before  after",
+    );
+    expect(renderBrief("a\u00a0{{- b -}}\u00a0c", { b: "B" })).toBe("aBc");
+
+    expect(renderBrief("{{ s | slugify }}", { s: "Café über naïve ß æ" })).toBe(
+      "cafe-uber-naive-ss-ae",
+    );
+    expect(renderBrief("{{ s | slugify }}", { s: "résumé" })).toBe("resume");
+
+    expect(renderBrief("{{ '\\u00e9\\x41' }}", {})).toBe("éA");
+    expect(renderBrief("{{ agent[0] }}:{{ agent[-1] }}:{{ agent | length }}", { agent: "😀abc" })).toBe(
+      "😀:c:4",
     );
   });
 
@@ -714,6 +956,18 @@ describe("renderBrief", () => {
       "error",
       /^Failed to render prompt template: unknown filter 'unknown_filter'/,
     );
+
+    expectLaneErrorSync(
+      () => renderBrief("{{ row.missing.name }}", { row: {} }),
+      "error",
+      /^Failed to render prompt template: cannot access property on undefined or none$/,
+    );
+
+    expectLaneErrorSync(
+      () => renderBrief("{{ row.missing }}", { row: {} }),
+      "error",
+      "Template uses undefined variable or property",
+    );
   });
 });
 
@@ -732,6 +986,13 @@ describe("placeBrief", () => {
     const rel1 = extractRelBriefPath(sentence1);
     const rel2 = extractRelBriefPath(sentence2);
     expect(rel1).not.toBe(rel2);
+    const m1 = /^\.lane\/brief-20261208T102030400Z-(\d+)-([a-f0-9]{16})\.md$/.exec(rel1);
+    const m2 = /^\.lane\/brief-20261208T102030400Z-(\d+)-([a-f0-9]{16})\.md$/.exec(rel2);
+    expect(m1).not.toBeNull();
+    expect(m2).not.toBeNull();
+    expect(Number(/** @type {RegExpExecArray} */ (m2)[1])).toBe(
+      Number(/** @type {RegExpExecArray} */ (m1)[1]) + 1,
+    );
     expect(sentence1).not.toContain("Secret instructions");
     expect(sentence2).not.toContain("Second brief");
 
@@ -791,6 +1052,65 @@ describe("placeBrief", () => {
     const rel = extractRelBriefPath(sentence);
     expect(await readFile(join(plainDir, rel), "utf8")).toBe("standalone brief");
   });
+
+  test("matches .lane/ exactly in info/exclude, preserves trailing spaces and POSIX backslashes, and wraps staging errors", async () => {
+    const { repoDir, io } = await initTempGitRepo();
+    const excludePath = join(repoDir, ".git", "info", "exclude");
+    await writeFile(excludePath, " .lane/\n", "utf8");
+
+    await placeBrief(io, { workingDir: repoDir, text: "leading-space test" });
+    const updatedExclude = await readFile(excludePath, "utf8");
+    expect(updatedExclude).toBe(" .lane/\n# lane brief files\n.lane/\n");
+
+    /** @type {Array<{ hostPath: string, content: string }>} */
+    const mockPuts = [];
+    /** @type {string[]} */
+    const mockReads = [];
+    /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io} */
+    const mockIo = {
+      os: "linux",
+      async exec() {
+        return { code: 0, stdout: ".git-dir \n", stderr: "" };
+      },
+      async put(localPath, hostPath) {
+        mockPuts.push({ hostPath, content: await readFile(localPath, "utf8") });
+      },
+      async read(hostPath) {
+        mockReads.push(hostPath);
+        return "";
+      },
+      shellArgv(text) {
+        return shellArgvFor("linux", text);
+      },
+    };
+
+    const posixBackslashDir = "/tmp/repo\\dir";
+    const sentence = await placeBrief(mockIo, {
+      workingDir: posixBackslashDir,
+      text: "posix backslash body",
+    });
+    const rel = extractRelBriefPath(sentence);
+    expect(mockPuts[0].hostPath).toBe(`/tmp/repo\\dir/${rel}`);
+    expect(mockReads).toEqual(["/tmp/repo\\dir/.git-dir /info/exclude"]);
+    expect(mockPuts[1].hostPath).toBe("/tmp/repo\\dir/.git-dir /info/exclude");
+
+    const origTmpdir = process.env.TMPDIR;
+    const missingTmp = join(repoDir, "nonexistent-tmpdir");
+    process.env.TMPDIR = missingTmp;
+    try {
+      await expectLaneErrorAsync(
+        placeBrief(mockIo, { workingDir: repoDir, text: "will fail staging" }),
+        "error",
+        /^Failed to stage temporary file/,
+      );
+    } finally {
+      if (origTmpdir === undefined) {
+        delete process.env.TMPDIR;
+      } else {
+        process.env.TMPDIR = origTmpdir;
+      }
+    }
+  });
 });
 
 describe("formatAgentLaunchLine and deliverToAgent", () => {
@@ -826,6 +1146,14 @@ describe("formatAgentLaunchLine and deliverToAgent", () => {
     );
     expect(copilotLine).toBe(
       "copilot '--interactive=Read and follow the instructions in .lane/brief-2.md.'",
+    );
+
+    const dollarSentence = "Check $& and $$ literally";
+    expect(formatAgentLaunchLine(resolveAgent({}, "claude"), dollarSentence)).toBe(
+      "claude -- 'Check $& and $$ literally'",
+    );
+    expect(formatAgentLaunchLine(copilotLaunch, dollarSentence)).toBe(
+      "copilot '--interactive=Check $& and $$ literally'",
     );
 
     expect(shellQuote("")).toBe("''");
@@ -1045,6 +1373,32 @@ describe("startSession", () => {
       /Timed out waiting for agent/,
     );
     expect(driverTimeout.calls.send).toHaveLength(0);
+
+    const driverSlowStatus = createTestDriver();
+    const origStatus = driverSlowStatus.status.bind(driverSlowStatus);
+    driverSlowStatus.status = async (session) => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await origStatus(session);
+      return { state: "waiting" };
+    };
+
+    await expectLaneErrorAsync(
+      startSession(driverSlowStatus, io, {
+        host: null,
+        name: "deferred-slow-status",
+        cwd: dir,
+        worktree: dir,
+        launch: deferredTypeLaunch,
+        brief: "Slow status probe",
+        layout: makeLayout(),
+        now: fixedNow,
+        readyPollMs: 5,
+        readyTimeoutMs: 15,
+      }),
+      "timeout",
+      /Timed out waiting for agent/,
+    );
+    expect(driverSlowStatus.calls.send).toHaveLength(0);
   });
 
   test("resolves <agent:name>, <agent:name> --extra with resume, <agent> --extra, known CLI, and literal lane-agent env inheritance", async () => {
@@ -1108,12 +1462,131 @@ describe("startSession", () => {
       "env REVIEW_MODE=1 claude --model opus --permission-mode plan --extra flag --continue",
     );
     expect(panes[2].run).toBe(
-      "env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch claude --model sonnet --verbose",
+      "env OVERRIDE_KEY=from-launch SHARED_KEY=from-launch claude --model sonnet --verbose --continue",
     );
-    expect(panes[3].run).toBe("codex --no-daemon --yolo resume --last");
-    expect(panes[4].run).toBe(
-      "env OVERRIDE_KEY=from-pane SHARED_KEY=from-launch claude --debug --continue",
+    expect(panes[3].run).toBe("codex --yolo");
+    expect(panes[4].run).toBe("OVERRIDE_KEY=from-pane claude --debug");
+  });
+
+  test("routes <agent> <extra> through resolveAgent before fork/resume without duplicating launchFlags", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const codexLaunch = resolveAgent({}, "codex");
+
+    await startSession(driver, io, {
+      host: null,
+      name: "codex-fork",
+      cwd: dir,
+      worktree: dir,
+      launch: codexLaunch,
+      agentOpts: { fork: { session: "s1", worktree: "/tmp/wt" } },
+      layout: makeLayout({
+        windows: [
+          {
+            name: null,
+            panes: [
+              makePane({ command: "<agent> --model o3" }),
+              makePane({ command: "<agent> --no-daemon", split: "horizontal" }),
+            ],
+          },
+        ],
+      }),
+    });
+
+    const panes = driver.calls.open[0].opts.windows[0].panes;
+    expect(panes[0].run).toBe("codex --no-daemon --model o3 fork -C /tmp/wt s1");
+    expect(panes[1].run).toBe("codex --no-daemon fork -C /tmp/wt s1");
+  });
+
+  test("keeps compound shell commands non-agent and preserves raw POSIX literal agent commands with env prefix and prompt", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const claudeLaunch = resolveAgent(
+      {
+        main: {
+          command: "claude --model sonnet",
+          type: "claude",
+          args: [],
+          env: { SHARED_KEY: "from-launch" },
+        },
+      },
+      "main",
     );
+
+    await startSession(driver, io, {
+      host: null,
+      name: "compound-and-literal",
+      cwd: dir,
+      worktree: dir,
+      launch: claudeLaunch,
+      brief: "Review PR",
+      layout: makeLayout({
+        windows: [
+          {
+            name: null,
+            panes: [
+              makePane({ command: "claude --version && clear" }),
+              makePane({ command: "claude | tee out.log", split: "horizontal" }),
+              makePane({ command: "claude; echo done", split: "vertical" }),
+              makePane({ command: 'claude --model "$REVIEW_MODEL"', split: "vertical" }),
+            ],
+          },
+        ],
+      }),
+    });
+
+    const panes = driver.calls.open[0].opts.windows[0].panes;
+    expect(panes[0]).toMatchObject({ run: "claude --version && clear" });
+    expect(panes[0].agent).toBeUndefined();
+    expect(panes[1]).toMatchObject({ run: "claude | tee out.log" });
+    expect(panes[1].agent).toBeUndefined();
+    expect(panes[2]).toMatchObject({ run: "claude; echo done" });
+    expect(panes[2].agent).toBeUndefined();
+
+    expect(panes[3].agent).toBe(true);
+    expect(panes[3].run).toMatch(
+      /^env SHARED_KEY=from-launch claude --model "\$REVIEW_MODEL" -- 'Read and follow the instructions in \.lane\/brief-/,
+    );
+
+    await expectLaneErrorAsync(
+      startSession(createTestDriver(), io, {
+        host: null,
+        name: "compound-only-brief",
+        cwd: dir,
+        worktree: dir,
+        launch: claudeLaunch,
+        brief: "Should fail",
+        layout: makeLayout({
+          windows: [{ name: null, panes: [makePane({ command: "claude --version && clear" })] }],
+        }),
+      }),
+      "error",
+      /Prompt provided, but no pane is configured to run the agent 'main'/,
+    );
+  });
+
+  test("does not inject <agent> into an explicit whitespace pane command", async () => {
+    const launch = resolveAgent({}, "claude");
+    const resolved = resolvePaneConfiguration([makePane({ command: " " })], launch);
+    expect(resolved[0].command).toBe(" ");
+
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const res = await startSession(driver, io, {
+      host: null,
+      name: "blank-cmd",
+      cwd: dir,
+      worktree: dir,
+      launch,
+      layout: makeLayout({
+        windows: [{ name: null, panes: [makePane({ command: " " })] }],
+      }),
+    });
+    expect(res.launch).toBeNull();
+    expect(driver.calls.open[0].opts.windows[0].panes).toEqual([{}]);
   });
 
   test("selects the agent pane according to Workrex resolve_pane_configuration rules", async () => {
@@ -1276,7 +1749,7 @@ describe("startSession", () => {
     });
     expect(knownCli.launch?.prompted).toBe(true);
     expect(driver.calls.open[1].opts.windows[0].panes[0].run).toMatch(
-      /^codex --no-daemon --yolo -- 'Read and follow the instructions in \.lane\/brief-/,
+      /^codex --yolo -- 'Read and follow the instructions in \.lane\/brief-/,
     );
 
     const namedAgent = await startSession(driver, io, {
@@ -1387,6 +1860,20 @@ describe("startSession", () => {
       }),
       "error",
       "'windows' configuration requires 'mode: session'. Add 'mode: session' to your config.",
+    );
+
+    await expectLaneErrorAsync(
+      startSession(driver, io, {
+        host: null,
+        name: "bad-mode-custom-hint",
+        cwd: dir,
+        worktree: dir,
+        launch,
+        layout: { ...multiLayout, mode: "window" },
+        windowsModeHint: "Add 'mode: session' to your config or use --session flag.",
+      }),
+      "error",
+      "'windows' configuration requires 'mode: session'. Add 'mode: session' to your config or use --session flag.",
     );
   });
 
@@ -1689,15 +2176,28 @@ describe("startSession", () => {
 
     await startSession(driver, io, {
       host: null,
+      name: "grouped-worktrees-dir",
+      cwd: dir,
+      worktree: "/repos/my-app__worktrees/feat-1",
+      launch,
+      layout: makeLayout({
+        mode: "session",
+        sessionGrouping: "source_tab",
+      }),
+    });
+    expect(driver.calls.open[3].opts.group).toEqual({ project: "my-app" });
+
+    await startSession(driver, io, {
+      host: null,
       name: "sess-only",
       cwd: dir,
       worktree: dir,
       launch,
       layout: makeLayout({ mode: "session" }),
     });
-    expect(driver.calls.open[3].opts.mode).toBe("session");
-    expect("after" in driver.calls.open[3].opts).toBe(false);
-    expect("group" in driver.calls.open[3].opts).toBe(false);
+    expect(driver.calls.open[4].opts.mode).toBe("session");
+    expect("after" in driver.calls.open[4].opts).toBe(false);
+    expect("group" in driver.calls.open[4].opts).toBe(false);
   });
 
   test("builds argv/env panes with no run on Windows hosts (agent, non-agent, and plain shell)", async () => {
@@ -1764,5 +2264,40 @@ describe("startSession", () => {
     expect("run" in panes[3]).toBe(false);
     expect("argv" in panes[3]).toBe(false);
     expect(panes[3].agent).toBeUndefined();
+
+    const dollarDir = join(dir, "wt-$&-$$");
+    await mkdir(dollarDir, { recursive: true });
+    /** @type {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Io} */
+    const winDollarIo = {
+      os: "windows",
+      async exec() {
+        return { code: 1, stdout: "", stderr: "" };
+      },
+      async put() {},
+      async read() {
+        return null;
+      },
+      shellArgv(text) {
+        return shellArgvFor("windows", text);
+      },
+    };
+    const dollarDriver = createTestDriver();
+    const dollarLaunch = {
+      ...resolveAgent({}, "copilot"),
+      prompt: ["--flag=$&-{prompt}-$$"],
+    };
+    await startSession(dollarDriver, winDollarIo, {
+      host: null,
+      name: "win-dollar",
+      cwd: dollarDir,
+      worktree: dollarDir,
+      launch: dollarLaunch,
+      brief: "brief",
+      layout: makeLayout(),
+    });
+    const winPromptArg = dollarDriver.calls.open[0].opts.windows[0].panes[0].argv?.[1];
+    expect(winPromptArg).toMatch(
+      /^--flag=\$&-Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.-\$\$$/,
+    );
   });
 });

@@ -1,6 +1,6 @@
 # Session start and briefs (`lib/session.mjs`, `lib/brief.mjs`)
 
-Parity reference for unit 42, derived from Workrex at tag `v0.1.284-rex.2`: `src/workflow/setup.rs`, `src/workflow/open.rs`, `src/remote/lifecycle.rs`, `src/prompt.rs`, `src/workflow/prompt_loader.rs`, `src/command/args.rs`, `src/command/add.rs`, `src/command/open.rs`, `src/template.rs`, `src/config.rs`, `src/multiplexer/util.rs`, `src/multiplexer/agent.rs`, `src/multiplexer/mod.rs`, `src/multiplexer/types.rs`, and `src/shell.rs`.
+Parity reference for unit 42, derived from Workrex at tag `v0.1.284-rex.2`: `src/workflow/setup.rs`, `src/workflow/open.rs`, `src/workflow/create.rs`, `src/remote/lifecycle.rs`, `src/prompt.rs`, `src/workflow/prompt_loader.rs`, `src/command/args.rs`, `src/command/add.rs`, `src/command/open.rs`, `src/template.rs`, `src/config.rs`, `src/multiplexer/util.rs`, `src/multiplexer/agent.rs`, `src/multiplexer/mod.rs`, `src/multiplexer/types.rs`, and `src/shell.rs`.
 
 ## Flags
 
@@ -9,8 +9,8 @@ Parity reference for unit 42, derived from Workrex at tag `v0.1.284-rex.2`: `src
 | Long name | Short name | Value | Default | Effect | Verdict |
 |---|---|---|---|---|---|
 | `--prompt` | `-p` | `<PROMPT>` | unset | Inline brief text. Conflicts with `-P` and `-e`. Frontmatter is never parsed from inline text. | carry |
-| `--prompt-file` | `-P` | `<PROMPT_FILE>` | unset | Path to a file containing the brief. Conflicts with `-p` and `-e`. YAML frontmatter is parsed when present. | carry |
-| `--prompt-editor` | `-e` | none | `false` | Opens `$VISUAL` or `$EDITOR` (fallback `vi`, or `notepad` on Windows) on a `.md` temporary file to author the brief. Conflicts with `-p` and `-P`. YAML frontmatter is parsed when present. Empty trimmed content is an error. | carry |
+| `--prompt-file` | `-P` | `<PROMPT_FILE>` | unset | Path to a file containing the brief. Conflicts with `-p` and `-e`. Decoded as strict UTF-8; YAML frontmatter is parsed when present. | carry |
+| `--prompt-editor` | `-e` | none | `false` | Probes `$VISUAL`, `$EDITOR`, and platform fallback editors on `PATH` and opens the first available editor on a `.md` temporary file to author the brief. Conflicts with `-p` and `-P`. Decoded as strict UTF-8; YAML frontmatter is parsed when present. Empty trimmed content is an error. | carry |
 | `--prompt-file-only` | none | none | `false` | Places the brief file under `.lane/` in the lane's working directory and passes no prompt to any agent pane. No agent pane is required. Combines with `config.layout.promptFileOnly`. | carry |
 
 ## Exit codes
@@ -20,16 +20,17 @@ Libraries never print, exit, or write an exit code. Every refusal throws `LaneEr
 | Code | Condition | Verdict |
 |---|---|---|
 | `LaneError("error", ...)` (maps to 1) | `loadBrief` receives more than one of `text`, `file`, and `editor`. | carry |
-| `LaneError("error", ...)` (maps to 1) | `loadBrief` fails to read `file` (`Failed to read prompt file: <path>`) or fails to launch or read the editor (`Failed to open editor or read content`). | carry |
+| `LaneError("error", ...)` (maps to 1) | `loadBrief` fails to read or UTF-8-decode `file` (`Failed to read prompt file: <path>: ...`), finds no available editor, or fails to launch, wait on, or UTF-8-decode editor output (`Failed to open editor or read content: ...`). | carry |
 | `LaneError("error", ...)` (maps to 1) | `loadBrief` receives empty or whitespace-only content from the editor (`Aborting: prompt is empty`, `src/workflow/prompt_loader.rs:27`). | carry |
 | `LaneError("error", ...)` (maps to 1) | `loadBrief` or `parseBriefDocument` finds malformed or non-mapping YAML frontmatter (`Failed to parse YAML frontmatter`). | carry |
-| `LaneError("error", ...)` (maps to 1) | `foreachFromFrontmatter` receives an empty `foreach` mapping, a variable with zero values, or variables with mismatched lengths (`src/prompt.rs:104-132`). | carry |
-| `LaneError("error", ...)` (maps to 1) | `renderBrief` encounters invalid template syntax, an unknown filter, or an undefined variable (`Template uses undefined variables: ...`, `src/template.rs:36-73`). | carry |
-| `LaneError("error", ...)` (maps to 1) | `startSession` detects `layout.fromWindowsKey` in window mode (`'windows' configuration requires 'mode: session'. Add 'mode: session' to your config.`, `src/workflow/open.rs:92-95`). | carry |
+| `LaneError("error", ...)` (maps to 1) | `foreachFromFrontmatter` receives a non-mapping, an empty `foreach` mapping, a non-list or non-string value, a first variable with zero values, or a variable whose length differs from the first ASCII-sorted variable (`src/prompt.rs:104-132`). | carry |
+| `LaneError("error", ...)` (maps to 1) | `renderBrief` encounters invalid template syntax, an unknown tag/filter/test, division or modulo by zero, an undefined top-level variable (`Template uses undefined variables: ...`, `src/template.rs:36-73`), or an undefined property or nested path dereference (`Template uses undefined variable or property` / `cannot access property on undefined or none`). | carry |
+| `LaneError("error", ...)` (maps to 1) | `placeBrief` fails to stage its temporary file under `tmpdir()` before calling `io.put` (`Failed to stage temporary file '<path>': ...`). | carry |
+| `LaneError("error", ...)` (maps to 1) | `startSession` detects `layout.fromWindowsKey` in window mode (`'windows' configuration requires 'mode: session'. <windowsModeHint>`, default hint `Add 'mode: session' to your config.`, `src/workflow/open.rs:92-95`; `add` passes `Add 'mode: session' to your config or use --session flag.` per `src/workflow/create.rs:161-164`). | carry |
 | `LaneError("error", ...)` (maps to 1) | `startSession` finds an invalid `windows` or `panes` layout: empty `windows`, empty pane `name`, `split`/`size`/`percentage` on pane 0, missing `split` on pane `i > 0`, both `size` and `percentage`, `percentage` outside `1..100`, `target >= i`, or more than one `zoom: true` pane (`src/config.rs:2709-2794`). | carry |
 | `LaneError("error", ...)` (maps to 1) | `startSession` receives a brief without `promptFileOnly` when `runCommands` is `false` (`Prompt provided (-p/-P/-e) but pane commands are disabled (--no-pane-cmds). The prompt would be ignored.`, `src/workflow/setup.rs:623-628`). | carry |
 | `LaneError("error", ...)` (maps to 1) | `startSession` receives a brief without `promptFileOnly` when no pane runs an agent (`Prompt provided but no agent is configured to consume it...` when `launch` is `null`, or `Prompt provided, but no pane is configured to run the agent '<name>'...` when `launch` is set, `src/workflow/setup.rs:645-672`). | carry |
-| `LaneError("timeout", ...)` (maps to 124) | `startSession` needs deferred prompt delivery (`launch.prompt === null`), and `driver.status(session)` still returns `null` past the readiness deadline. | carry |
+| `LaneError("timeout", ...)` (maps to 124) | `startSession` needs deferred prompt delivery (`launch.prompt === null`), and `driver.status(session)` still returns `null` or resolves at or past the readiness deadline. | carry |
 
 ## Output
 
@@ -37,10 +38,10 @@ Both modules are libraries and write nothing to standard output or standard erro
 
 - `briefFlags` (`lib/brief.mjs`): frozen `Command["flags"]` array containing `--prompt` (`-p`), `--prompt-file` (`-P`), `--prompt-editor` (`-e`), and `--prompt-file-only`.
 - `loadBrief({ text, file, editor, env?, openEditor? })` (`lib/brief.mjs`): returns `Promise<{ body: string, frontmatter: Record<string, unknown> | null } | null>`. Returns `null` when none of `text`, `file`, or `editor` is provided.
-- `parseBriefDocument(content)` (`lib/brief.mjs`): parses optional YAML frontmatter delimited by `---` and closing `---` or `...` and returns `{ body: string, frontmatter: Record<string, unknown> | null }`.
-- `foreachFromFrontmatter(foreachMap)` (`lib/brief.mjs`): validates equal-length string arrays and zips them into `Array<Record<string, string>>`.
+- `parseBriefDocument(content)` (`lib/brief.mjs`): parses optional YAML frontmatter delimited by `---` and closing `---` or `...` (stripping a leading UTF-8 BOM if present, preserving scalars as source text via `parseYaml(yaml, { scalars: "text" })`) and returns `{ body: string, frontmatter: Record<string, unknown> | null }`.
+- `foreachFromFrontmatter(foreachMap)` (`lib/brief.mjs`): validates equal-length string arrays and zips them into `Array<Record<string, string>>` with own enumerable properties (safe for keys such as `__proto__`).
 - `renderBrief(body, vars)` (`lib/brief.mjs`): renders MiniJinja-compatible template syntax against `vars` and returns the rendered string.
-- `placeBrief(io, { workingDir, text, now })` (`lib/session.mjs`): writes the brief file under `<workingDir>/.lane/` through `io.put`, appends `.lane/` to the repository's `info/exclude` once, and returns one fixed sentence naming the relative path: `Read and follow the instructions in .lane/brief-<timestamp>-<rand>.md.`
+- `placeBrief(io, { workingDir, text, now })` (`lib/session.mjs`): writes the brief file under `<workingDir>/.lane/` through `io.put`, appends `.lane/` to the repository's `info/exclude` once, and returns one fixed sentence naming the relative path: `Read and follow the instructions in .lane/brief-<compactIso>-<seq>-<16hex>.md.`
 - `startSession(driver, io, opts)` (`lib/session.mjs`): builds `OpenOpts`, calls `driver.open(host, openOpts)`, sends the brief sentence via `driver.send` when the primary agent pane has `prompt === null`, and returns `Promise<{ session: string, launch: Lane["launch"] }>`.
 - `formatAgentLaunchLine(agentLaunch, promptSentence)` (`lib/session.mjs`): pure helper that formats a POSIX shell launch string from an `AgentLaunch` and optional prompt sentence.
 - `deliverToAgent(driver, session, text, agentLaunch)` (`lib/session.mjs`): delivers text to a running agent pane according to `agentLaunch.input` and `agentLaunch.bangDelay`.
@@ -50,15 +51,15 @@ Both modules are libraries and write nothing to standard output or standard erro
 ### On disk
 
 - `placeBrief(io, { workingDir, text, now })`:
-  - Writes `text` to a uniquely named file `<workingDir>/.lane/brief-<timestamp>-<rand>.md` through `io.put` using a local temporary file that is unlinked in `finally`. Later briefs never overwrite earlier files.
-  - Runs `git rev-parse --git-common-dir` through `io.exec` with `cwd: workingDir` (the only git call in unit 42). When that succeeds, reads `<commonDir>/info/exclude` through `io.read`. If no trimmed line equals `.lane/`, appends `# lane brief files\n.lane/\n` through `io.put`.
-- `loadBrief({ editor: true })`: creates a temporary `.md` file, opens the editor on it, reads it back, and removes the temporary file in `finally`.
+  - Writes `text` to a uniquely named file `<workingDir>/.lane/brief-<compactIso>-<seq>-<16hex>.md` (compact ISO-8601 UTC timestamp, monotonically incrementing process sequence counter, and 8 random bytes as 16 lowercase hex characters) through `io.put` using a local temporary file under `tmpdir()` that is unlinked in `finally`. Local staging filesystem errors are wrapped in `LaneError("error", ...)`. Later briefs never overwrite earlier files, even with the same `now`.
+  - Runs `git rev-parse --git-common-dir` through `io.exec` with `cwd: workingDir` (the only git call in unit 42). Strips only trailing CR/LF characters so trailing spaces in directory names survive, and preserves literal `\` characters on POSIX hosts. When that succeeds, reads `<commonDir>/info/exclude` through `io.read`. If no line equals `.lane/` exactly (after stripping only a trailing `\r`; lines with leading spaces such as `" .lane/"` do not match), appends `# lane brief files\n.lane/\n` through `io.put`.
+- `loadBrief({ editor: true })`: creates a temporary `.md` file with mode `0600`, opens the resolved editor on it, reads it back with fatal UTF-8 decoding (`TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`), and removes the temporary file in `finally`.
 
 ### In the multiplexer
 
 - `startSession(driver, io, opts)`:
   - Calls `driver.open(host, openOpts)` once with `name`, `cwd`, optional `env`, `windows`, `mode`, optional `after`, optional `group`, and `focus`.
-  - When a brief is active (`brief !== null && !layout.promptFileOnly`) and the primary agent pane has `prompt === null`, polls `driver.status(session)` until it returns a non-null `AgentObservation`, then calls `driver.send(session, sentence, { submit, paste })` (splitting a leading `!` with a 50 ms delay when `bangDelay` is true and `input` is `"type"`).
+  - When a brief is active (`brief !== null && !layout.promptFileOnly`) and the primary agent pane has `prompt === null`, polls `driver.status(session)` until it returns a non-null `AgentObservation`, checking the deadline immediately after `await driver.status(session)` resolves so a slow status call cannot deliver past `readyTimeoutMs`, then calls `driver.send(session, sentence, { submit, paste })` (splitting a leading `!` with a 50 ms delay when `bangDelay` is true and `input` is `"type"`).
   - Never calls `driver.focus`, `driver.split`, or `driver.close`. Focus is controlled strictly through `OpenOpts.focus`.
 
 ## Inputs
@@ -67,8 +68,9 @@ Both modules are libraries and write nothing to standard output or standard erro
 
 | Variable | Reader | Effect | Verdict |
 |---|---|---|---|
-| `VISUAL` | `loadBrief({ editor: true })` | Preferred editor command line (from `opts.env` when passed, else `process.env`), split with POSIX shell word rules. | carry |
-| `EDITOR` | `loadBrief({ editor: true })` | Fallback editor command line when `VISUAL` is unset or blank. Falls back to `vi` on POSIX or `notepad` on Windows. | carry |
+| `VISUAL` | `loadBrief({ editor: true })` | First editor candidate (from `opts.env` when passed, else `process.env`), split with POSIX shell word rules. Probed for executable availability before launching; if unavailable or blank, falls through to `EDITOR`. | carry |
+| `EDITOR` | `loadBrief({ editor: true })` | Second editor candidate when `VISUAL` is unset, blank, or unavailable on `PATH`/disk. When also unavailable, falls through to platform fallback candidates (`sensible-editor`, `nano`, `pico`, `vim`, `nvim`, `vi`, `emacs` on Linux; `nano`, `pico`, `vim`, `nvim`, `vi`, `emacs` on macOS; `code`, `notepad++`, `notepad` on Windows). | carry |
+| `PATH` (`Path`, `PATHEXT`) | `loadBrief({ editor: true })` | Used to probe editor binary availability (`edit::get_editor()` behavior in Workrex) when a candidate has no path separator. | carry |
 | `SHELL` | Driver (`setup_panes` in Workrex) | Read by drivers when launching interactive shell panes for `Pane.run`, not by `session.mjs`. | carry (in drivers) |
 
 ### Config keys
@@ -81,60 +83,88 @@ Neither `session.mjs` nor `brief.mjs` reads config files or global state. Caller
 | `layout.fromWindowsKey` | When `true`, requires resolved `mode === "session"` and validates with `validateWindowsConfig`. | carry |
 | `layout.mode` | `"window"` or `"session"`, already resolved by the caller (`--mode` > `Lane.mode` > config default). Forced to `"window"` when `sessionGrouping === "source_tab"`. | carry |
 | `layout.windowPlacement` | Maps `"after_current"` to `OpenOpts.after = "current"` and `"rightmost"` to `OpenOpts.after = "last"` in window mode; omitted in session mode. | carry |
-| `layout.sessionGrouping` | When `"source_tab"`, forces `mode: "window"` and sets `OpenOpts.group = { project }`. Callers clear `sessionGrouping` to `"none"` when remote, `--mode`, `--parent-session`, or `windows` apply (`config.md` L6). | carry |
+| `layout.sessionGrouping` | When `"source_tab"`, forces `mode: "window"` and sets `OpenOpts.group = { project }`. When `opts.project` is omitted, derives `project` from an ancestor `*__worktrees/<handle>` directory before falling back to `basename(worktree)`. Callers clear `sessionGrouping` to `"none"` when remote, `--mode`, `--parent-session`, or `windows` apply (`config.md` L6). | carry |
 | `layout.windowPrefix` | Joined directly before `name` with nothing between via `sessionName(layout.windowPrefix, name)` (`config.md` L1, `prefixed` in `src/multiplexer/util.rs:21-23`). | carry |
 | `layout.promptFileOnly` | Places the brief file under `.lane/` without validating an agent pane or delivering the prompt to any agent; `Lane.launch.prompted` stays `false` (`config.md` L8). | carry |
-| `opts.agents` | Passed to `resolveAgent` from `agents.mjs` for `<agent:name>` placeholders and literal agent pane commands. | carry |
+| `opts.agents` | Passed to `resolveAgent` from `agents.mjs` for `<agent> <extra>`, `<agent:name>`, and literal agent pane commands. | carry |
+| `opts.windowsModeHint` | Optional suffix for the `'windows' configuration requires 'mode: session'.` error. Defaults to `Add 'mode: session' to your config.` (matching `src/workflow/open.rs:92-95`); `add` can pass `Add 'mode: session' to your config or use --session flag.` (matching `src/workflow/create.rs:161-164`). | carry |
 
 ## Behavior no flag shows
 
-### Brief loading and frontmatter (`src/prompt.rs`, `src/workflow/prompt_loader.rs`)
+### Brief loading, frontmatter, and UTF-8 (`src/prompt.rs`, `src/workflow/prompt_loader.rs`)
 
 - **Standard input is never a brief (`config.md` W5).** `loadBrief` has no `stdin` option. `add` reads standard input as `--foreach` rows, and `send` reads its own input.
-- **Frontmatter scope (`config.md` S10).** Frontmatter is parsed only for `file` and `editor`, never for inline `text`. A document starts frontmatter only when line 0 trimmed equals `---` and a later line trimmed equals `---` or `...`. Without a closing fence, the whole content stays the body and `frontmatter` is `null`. Empty frontmatter returns `frontmatter: null`.
-- **Editor empty check (`config.md` W6).** Editor content is trimmed; an empty result throws `LaneError("error", "Aborting: prompt is empty")`. Non-empty trimmed content is parsed for frontmatter. An empty inline `-p ""` string is valid and returns `{ body: "", frontmatter: null }`.
-- **Template rendering (`src/template.rs`, `src/command/add.rs:1146-1160`).** `renderBrief(body, vars)` supports MiniJinja variable interpolation (`{{ var }}`, `{{ map.key }}`, `{{ map[key] }}`), filters (`slugify`, `lower`, `upper`, `trim`, `default`), `{% if %}...{% elif %}...{% else %}...{% endif %}`, `{% for key in expr %}...{% endfor %}` (iterating plain object keys in sorted ASCII order to match Rust `BTreeMap`), `{# comments #}`, `{% raw %}...{% endraw %}`, and whitespace trim markers (`{{-`, `-}}`, `{%-`, `-%}`). Trailing newlines are preserved. Undefined variable references fail with `Template uses undefined variables: ...`.
+- **Strict UTF-8 decoding.** Both `--prompt-file` and `--prompt-editor` decode bytes using `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })` so malformed UTF-8 byte sequences fail with `LaneError("error", ...)` instead of silently substituting `U+FFFD`.
+- **Frontmatter scope and text scalars (`config.md` S10).** Frontmatter is parsed only for `file` and `editor`, never for inline `text`. A document starts frontmatter only when line 0 (after stripping an optional leading UTF-8 BOM) trimmed equals `---` and a later line trimmed equals `---` or `...`. Without a closing fence, the whole content stays the body and `frontmatter` is `null`. Empty frontmatter returns `frontmatter: null`. YAML frontmatter is parsed with `parseYaml(yaml, { scalars: "text" })`, preserving plain numeric (`18`, `3.10`), boolean (`true`, `false`), and tilde (`~`) scalars as their exact source strings rather than coercing types.
+- **Foreach validation order and safe keys (`src/prompt.rs:104-132`).** `foreachFromFrontmatter` sorts variable names in ASCII order, verifies each variable is an array of strings, checks whether the first sorted variable is empty (`foreach variables must have at least one value`), and then checks every variable against that expected length (`All foreach variables must have the same number of values (expected <N>, but '<key>' has <M>)`). An empty later column therefore reports the length-mismatch message rather than the empty-list message. Row properties are attached with `Object.defineProperty` so keys such as `__proto__` stay own enumerable properties without mutating object prototypes.
+- **Editor resolution and empty check (`config.md` W6, `edit::get_editor()`).** `loadBrief({ editor: true })` probes `VISUAL`, then `EDITOR`, then platform fallback executables (`sensible-editor`, `nano`, `pico`, `vim`, `nvim`, `vi`, `emacs` on Linux; `nano`, `pico`, `vim`, `nvim`, `vi`, `emacs` on macOS; `code`, `notepad++`, `notepad` on Windows), verifying that each candidate's command binary exists and is executable before spawning it. A stale or nonexistent `VISUAL` falls through to `EDITOR` (and then to the platform list) instead of failing with `ENOENT`. Editor output is trimmed; an empty result throws `LaneError("error", "Aborting: prompt is empty")`. Non-empty trimmed content is parsed for frontmatter. An empty inline `-p ""` string is valid and returns `{ body: "", frontmatter: null }`.
+
+### Template rendering and single-lane verbatim rule (`src/template.rs`, `src/command/add.rs:1146-1160`)
+
+- **Single-lane verbatim rule (`prompt_template_enabled`, `src/command/add.rs:1146-1160`).** Workrex enables template rendering (`prompt_template_enabled = true`) only in multi-lane mode: when `foreach` rows are present (CLI `--foreach` or frontmatter `foreach`), `--count` is specified, or multiple `-a/--agent` values are passed. In single-lane mode, Workrex passes the brief body verbatim without invoking MiniJinja. Unit 16 (`commands/add.mjs`) must therefore call `renderBrief` only when multi-lane mode is active, so single-lane briefs containing literal `{{` expressions (such as GitHub Actions `${{ github.sha }}`) are never broken by template parsing.
+- **Supported MiniJinja surface in `renderBrief(body, vars)`.**
+  - **Interpolation and values:** `{{ var }}`, `{{ map.key }}`, `{{ map[key] }}`, list literals (`['a', 'b']`), `\uXXXX` and `\xHH` string escapes, and code-point string indexing (`s[0]`, negative indices). `null` renders as `"none"`; maps and arrays render in MiniJinja repr (`{"key": "val"}` with sorted ASCII keys, `["a", "b"]`). Trailing newlines are preserved.
+  - **Missing variables and paths:** Undefined top-level variables fail with `Template uses undefined variables: <sorted>\nAvailable variables: <sorted>`. Missing nested property accesses (`{{ row.missing.name }}`) and direct output of missing properties (`{{ row.missing }}`) throw `LaneError`.
+  - **Operators and expressions:** Arithmetic (`+`, `-`, `*`, `/`, `//`, `%`, unary `+`/`-`, failing on division/modulo by zero), `~` string concatenation, comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), membership (`in`, `not in`), boolean logic (`and`, `or`, `not`), and inline conditionals (`a if cond else b`).
+  - **Tests (`is` / `is not`):** `none`, `defined`, `undefined`, `string`, `number`, `sequence`, `mapping`, `true`, `false`, `boolean`, `odd`, `even`.
+  - **Control flow and bindings:** `{% set name = expr %}`, `{% if %}...{% elif %}...{% else %}...{% endif %}`, `{% for item in expr %}...{% else %}...{% endfor %}` (plain object keys iterate in sorted ASCII order to match Rust `BTreeMap`; strings iterate by Unicode code point), and tuple unpacking `{% for k, v in obj | items %}`.
+  - **Loop metadata:** `loop.index`, `loop.index0`, `loop.revindex`, `loop.revindex0`, `loop.first`, `loop.last`, `loop.length`, `loop.previtem`, `loop.nextitem`, and `loop.cycle(...)`.
+  - **Filters:** `slugify` (with Latin transliteration matching `lib/lanes.mjs`: `ß->ss`, `æ->ae`, `œ->oe`, `ø->o`, `ł->l`, `đ->d`, `ð->d`, `þ->th`, plus NFKD diacritic stripping), `lower`, `upper`, `trim`, `default` (replaces only `undefined` by default, leaving `null` as `"none"`; with second argument `true`, replaces any falsy value including `null` and `""`), `replace`, `length`, `title`, `join`, `first`, `last`, and `items`.
+  - **Comments, raw blocks, and whitespace control:** `{# comments #}`, direct-regex `{% raw %}...{% endraw %}` (so literal `{%` or quotes inside raw text do not break lexing), trim markers (`{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}`), preserve markers (`{{+`, `+}}`, `{%+`, `+%}`, `{#+`, `+#}`), and comment-bounded Unicode whitespace trimming (`\p{White_Space}`): a left-trim marker after a comment does not trim whitespace before `{# ... #}`.
+- **Unsupported MiniJinja constructs (`drop` / out of scope).**
+  - Macros and imports (`{% macro %}`, `{% import %}`, `{% from %}`): `drop` (out of scope for prompt templates; throws unknown tag `LaneError`).
+  - Template inheritance and includes (`{% extends %}`, `{% block %}`, `{% include %}`): `drop` (briefs are standalone strings with no template loader; throws unknown tag `LaneError`).
+  - `{% do %}`, `{% with %}`, `{% call %}`, and `{% filter %}` blocks: `drop` (out of scope for prompt templates; throws unknown tag `LaneError`).
+  - Filters and tests outside the supported sets above (such as `safe`, `escape`, `tojson`, `map`, `select`, `sort`, `batch`): `drop` (throws unknown filter/test `LaneError`).
 
 ### Agent-pane selection and resolution (`config.md` S1, S8, S9, W7)
 
-- **Window-level agent injection (`resolve_pane_configuration`, `src/workflow/setup.rs:477-529`).** When `launch` is non-null, `startSession` inspects each window's `PaneSpec[]`. If any pane already runs an agent (`<agent>`, `<agent> ...`, `<agent:name>`, `<agent:name> ...`, a known agent CLI via `isKnownAgent`, or a command whose executable stem matches `launch`'s executable or `launch.kind`), the panes stay as configured. Otherwise `<agent>` is injected into the first focused pane with no command, else the first pane with no command, else a single new focused pane when the pane list is empty. When every pane has an explicit non-agent command, nothing is overwritten.
+- **Window-level agent injection (`resolve_pane_configuration`, `src/workflow/setup.rs:477-529`).** When `launch` is non-null, `startSession` inspects each window's `PaneSpec[]`. If any pane already runs an agent (`<agent>`, `<agent> ...`, `<agent:name>`, `<agent:name> ...`, a known agent CLI via `isKnownAgent`, or a non-compound command whose executable stem matches `launch`'s executable or `launch.kind`), the panes stay as configured. Otherwise `<agent>` is injected into the first focused pane with `pane.command == null` (`command.is_none()`), else the first pane with `pane.command == null`, else a single new focused pane when the pane list is empty. Explicit blank strings such as `" "` are non-null commands and never receive `<agent>` injection; when every pane has a non-null non-agent command, nothing is overwritten.
 - **Empty window fallback.** If a window has zero panes after agent injection (for example `launch` is `null` and `panes` is `[]`), `startSession` emits one empty shell pane `{}` so `OpenOpts` always satisfies the driver contract of at least one pane per window.
 - **Pane command resolution (`resolve_pane_command_with_config`, `src/multiplexer/util.rs:239-344`).**
   - With `runCommands: false` (`-C`), no pane gets `run`, `argv`, or `agent: true`, and `Lane.launch` is `null`.
   - `<agent>` uses the lane's pre-resolved `launch` and sets `agent: true`. If `launch` is `null`, the pane opens as a plain shell.
-  - `<agent> <extra args>` appends the extra shell-split arguments to `launch` and sets `agent: true`.
+  - `<agent> <extra args>` routes through `resolveAgent` with the extra shell-split arguments merged into the agent definition before `fork`/`resume` and `launchFlags` (such as `--no-daemon`, without duplicating flags already present), and sets `agent: true`.
   - `<agent:name>` and `<agent:name> <extra args>` resolve `name` through `resolveAgent(agents, name, agentOpts)` (merging extra args before resume/fork flags when present) and set `agent: true`.
-  - A command matching `launch`'s executable stem or `launch.kind` resolves with `launch.kind` and `launch.env` plus `agentOpts`, keeps the pane's own arguments, and sets `agent: true`.
-  - Any other command whose executable matches `isKnownAgent` resolves through `resolveAgent(agents, rawCommand, agentOpts)` and sets `agent: true`.
+  - Compound shell commands containing unquoted `;`, `|`, `&`, or `\n` (for example `claude --version && clear`, `claude | tee out.log`, or `claude; echo done`) are always classified as non-agent shell commands (`kind: "command"`), never as agent panes.
+  - A simple literal command matching `launch`'s executable stem or `launch.kind` resolves with `launch.kind` and inherited `launch.env` plus `agentOpts` and sets `agent: true`. On POSIX hosts, `rawCommand` is preserved verbatim (keeping `$VAR` shell expansion and user flags intact), prepending `env KEY=VAL ...` only when inherited env is non-empty and `rawCommand` starts with `launch`'s executable, and appending shell-quoted prompt tokens when a brief is active.
+  - Any other simple literal command whose executable matches `isKnownAgent` resolves through `resolveAgent(agents, rawCommand, agentOpts)` and sets `agent: true`; on POSIX hosts it likewise preserves `rawCommand` verbatim and appends shell-quoted prompt tokens when a brief is active.
   - All other commands are non-agent pane commands.
 - **Prompt consumption check (`validate_prompt_consumption`, `src/workflow/setup.rs:617-675`).** Runs across all windows' resolved panes whenever `brief !== null && !layout.promptFileOnly`, before placing any file or opening any session.
 
 ### Pane command form by host OS (`config.md` S3, W2)
 
 - **macOS and Linux (`io.os !== "windows"`).**
-  - Each agent pane gets `Pane.run` formatted by `formatAgentLaunchLine(agentLaunch, promptSentence)`: `env KEY=VAL ...` (keys sorted, values quoted with `shellQuote`), then `argv` quoted with `shellQuote`, then `prompt` tokens with `{prompt}` replaced by `promptSentence` and quoted with `shellQuote` (when both `promptSentence` and `agentLaunch.prompt` are non-null). Neither `argv` nor `env` is set on the pane.
+  - Each placeholder agent pane (`<agent>`, `<agent> <extra>`, `<agent:name>`, `<agent:name> <extra>`) gets `Pane.run` formatted by `formatAgentLaunchLine(agentLaunch, promptSentence)`: `env KEY=VAL ...` (keys sorted, values quoted with `shellQuote`), then `argv` quoted with `shellQuote`, then `prompt` tokens with `{prompt}` replaced via callback (`() => promptSentence`, so `$&` and `$$` are never expanded) and quoted with `shellQuote` (when both `promptSentence` and `agentLaunch.prompt` are non-null). Neither `argv` nor `env` is set on the pane.
+  - Each literal agent command pane preserves `rawCommand` verbatim (preserving `$VAR` expansion), optionally prepends sorted `env KEY=VAL ...` when inherited from `launch`, and appends shell-quoted prompt tokens when active.
   - Each non-agent command pane gets `Pane.run = rawCommand`.
   - Plain shell panes have neither `run` nor `argv`.
 - **Windows (`io.os === "windows"`).**
   - No shell text is built (`Pane.run` is never set).
-  - Each agent pane gets `Pane.argv = [...agentLaunch.argv, ...expandedPromptArgs]` and, when `agentLaunch.env` is non-empty, `Pane.env = { ...agentLaunch.env }`.
+  - Each agent pane gets `Pane.argv = [...agentLaunch.argv, ...expandedPromptArgs]` (replacing `{prompt}` via callback so `$&` and `$$` are never expanded) and, when `agentLaunch.env` is non-empty, `Pane.env = { ...agentLaunch.env }`.
   - Each non-agent command pane gets `Pane.argv = io.shellArgv(rawCommand)`.
   - Plain shell panes have neither `run` nor `argv`.
 
 ### Focus, deferred prompt delivery, and launch record (`status.md` A4, A5, A14; `config.md` L7)
 
 - **Focus (`config.md` L7).** `Pane.focus` and `Pane.zoom` (`zoom: true` sets `focus: true`) pass through to `OpenOpts`. The driver focuses the last pane with `focus` or `zoom`, else the first pane. `OpenOpts.focus` is `opts.focus`; when `false` (`-b/--background`), neither window nor session takes focus.
-- **Deferred prompt delivery (`status.md` A5, A14).** When `brief !== null && !layout.promptFileOnly` and the first `agent: true` pane has `prompt === null`, `startSession` waits for `driver.status(session)` to stop returning `null` (meaning the agent process is running in the pane), then sends the brief sentence with `driver.send` using `paste: agentLaunch.input === "paste"` and, when `input === "type"` and `bangDelay` is true and the text starts with `!`, sends `!` alone (`submit: false`), waits 50 ms, then sends the rest (`submit: true`).
+- **Deferred prompt delivery (`status.md` A5, A14).** When `brief !== null && !layout.promptFileOnly` and the first `agent: true` pane has `prompt === null`, `startSession` waits for `driver.status(session)` to stop returning `null` (meaning the agent process is running in the pane), enforcing the `readyTimeoutMs` deadline immediately after `await driver.status(session)` returns so a slow status probe never delivers after timeout, then sends the brief sentence with `driver.send` using `paste: agentLaunch.input === "paste"` and, when `input === "type"` and `bangDelay` is true and the text starts with `!`, sends `!` alone (`submit: false`), waits 50 ms, then sends the rest (`submit: true`).
 - **Launch record (`status.md` A4).** `startSession` captures `at = now().toISOString()` on the controller's clock just before `driver.open`. It returns `launch: { at, prompted }` when there is at least one `agent: true` pane and `primaryAgentLaunch.kind !== null && driver.reportsState(primaryAgentLaunch.kind)`, where `prompted` is `brief !== null && !layout.promptFileOnly`. Otherwise it returns `launch: null`.
 
 ### Expected differences from Workrex
 
-1. **Brief file placement and delivery (`docs/lanes/plan.md`, "Deliberate differences from Workrex"; `config.md` W11).** Workrex writes `.workrex/PROMPT-<branch>.md` (or a temp file in `open`) and injects shell substitution (`-- "$(cat PROMPT.md)"`) into the command line (`src/multiplexer/agent.rs`, `src/workflow/setup.rs:531-589`). `placeBrief` always writes a uniquely named `.lane/brief-<timestamp>-<rand>.md` inside `workingDir`, excludes `.lane/` via `git rev-parse --git-common-dir` -> `info/exclude`, and returns one fixed sentence naming that file. Brief text never travels as a raw command-line argument so native Windows hosts work identically.
+1. **Brief file placement and delivery (`docs/lanes/plan.md`, "Deliberate differences from Workrex"; `config.md` W11).** Workrex writes `.workrex/PROMPT-<branch>.md` (or a temp file in `open`) and injects shell substitution (`-- "$(cat PROMPT.md)"`) into the command line (`src/multiplexer/agent.rs`, `src/workflow/setup.rs:531-589`). `placeBrief` always writes a uniquely named `.lane/brief-<compactIso>-<seq>-<16hex>.md` inside `workingDir`, excludes `.lane/` via `git rev-parse --git-common-dir` -> `info/exclude`, and returns one fixed sentence naming that file. Brief text never travels as a raw command-line argument so native Windows hosts work identically.
 2. **Windows pane form (`docs/lanes/plan.md`, "Deliberate differences from Workrex"; `config.md` W2).** Workrex has no Windows build and always types commands into a POSIX shell. On a Windows host (`io.os === "windows"`), `session.mjs` populates `Pane.argv` (and `Pane.env` for agents, `io.shellArgv` for config panes) instead of `Pane.run`.
 3. **Single `startSession` for local and remote lanes.** Workrex splits local (`workflow/setup.rs`, `workflow/open.rs`) and remote (`remote/lifecycle.rs`, `remote/node/`) session startup. `lane` handles both through one `startSession(driver, io, opts)` over `LaneDriver` and `Io`.
-4. **Source-tab grouping label resolution (`config.md` L6).** Workrex computes `grouped_session_label` in `add.rs` / `open.rs` by querying the Rex backend directly. In `lane`, `startSession` passes `OpenOpts.group = { project }` (using `opts.project`, falling back to the basename of `worktree`) and lets the driver resolve the tab label and collision suffix.
+4. **Source-tab grouping label resolution (`config.md` L6).** Workrex computes `grouped_session_label` in `add.rs` / `open.rs` by querying the Rex backend directly. In `lane`, `startSession` passes `OpenOpts.group = { project }` (using `opts.project`, else stripping `__worktrees` from an ancestor `*__worktrees/<handle>` segment, else `basename(worktree)`) and lets the driver resolve the tab label and collision suffix.
 5. **No leading space or non-POSIX wrapping in `session.mjs`.** Workrex prepends a space before prompt-injected commands and wraps non-POSIX shells with `sh -c '...'` inside `resolve_pane_command_with_config`. In `lane`, drivers own shell readiness and non-POSIX shell wrapping (`docs/lanes/plan.md`, pane rule).
 6. **Dropped Workrex features.** Container and Lima sandboxing (`pre_boot_lima_vm`, `sandbox` wrapping, `-S/--sandbox`) and Workrex hook-based status wrappers (`command_with_status_target`, `needs_auto_status`, `status_format`, `WORKREX_STATUS_*`) are not rebuilt (`drop`).
+
+#### Deliberate fixes vs Workrex bugs
+
+1. **UTF-8 BOM and CRLF frontmatter handling.** Workrex advances line offsets by `l.len() + 1`, which mis-slices CRLF frontmatter and fails to recognize `---` when a UTF-8 BOM (`\uFEFF`) precedes the opening fence. `parseBriefDocument` strips an optional leading UTF-8 BOM and tracks exact newline offsets across LF and CRLF.
+2. **Dotted-path template validation.** Workrex's `template.rs` only checks top-level undeclared identifiers before rendering, allowing missing nested paths such as `{{ row.missing.name }}` or `{{ row.missing }}` to render silently as blank. `renderBrief` throws `LaneError` when evaluating an undefined nested property or outputting an undefined value.
+3. **`<agent:name> <extra>` recognition in agent-pane detection.** Workrex's `resolve_pane_configuration` checks `<agent:name>` without trailing arguments, which can inject an unintended duplicate `<agent>` pane when a window already contains `<agent:name> --extra`. `resolvePaneConfiguration` recognizes `<agent:name> <extra>` alongside `<agent:name>` via `parseAgentPlaceholder`.
 
 ### Workrex code mapping
 
@@ -163,4 +193,4 @@ Every item listed under "Workrex code" in issue #67:
 | `workflow/setup.rs::provision_environment` | `syncFiles` (`files.mjs`) and `runHooks` (`hooks.mjs`) (unit 41) | carry (unit 41) |
 | `workflow/setup.rs::resolve_window_placement_target` | `layout.windowPlacement` mapped to `OpenOpts.after` (`"current"` / `"last"`) in `startSession`; drivers resolve the target window | carry |
 | `workflow/setup.rs::setup_environment` | `startSession` in `session.mjs` (Lima and container sandbox pre-boot dropped) | carry |
-| `workflow/setup.rs::write_prompt_file` | `placeBrief` in `session.mjs` (writes `.lane/brief-<timestamp>-<rand>.md` in `workingDir` and updates `info/exclude`) | carry |
+| `workflow/setup.rs::write_prompt_file` | `placeBrief` in `session.mjs` (writes `.lane/brief-<compactIso>-<seq>-<16hex>.md` in `workingDir` and updates `info/exclude`) | carry |

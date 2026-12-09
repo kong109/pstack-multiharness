@@ -1639,7 +1639,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       expect(cands).toContain(`wr-${base}`);
     }
 
-    // Non-Rex host session cleanup under herdr closes both <name> and wr-<name> and verifies zero survivors.
     const herdrHostDriver = createTestDriver({ id: "herdr" });
     const hostRef1 = await herdrHostDriver.open("linux-host", {
       name: "wr-lp-h1-feat",
@@ -1669,7 +1668,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(await herdrHostDriver.alive(hostRef1)).toBe(false);
     expect(await herdrHostDriver.alive(hostRef2)).toBe(true);
 
-    // Non-Rex host session cleanup throws explicitly when a prefixed session survives close().
     const stubbornDriver = {
       async find(_host, name) {
         return name === "wr-lp-stubborn-a" ? "herdr:ref:stubborn" : null;
@@ -1689,7 +1687,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       ]),
     ).rejects.toThrow(/surviving prefixed host sessions.*wr-lp-stubborn-a/);
 
-    // Non-Rex local session cleanup closes tool-created sessions even on exit-only AND throwing cases.
     const dir = makeTempDir("lp-fix1-local-");
     const lanePath = join(dir, "lane.mjs");
     writeFileSync(lanePath, "// fake lane\n", "utf8");
@@ -1728,7 +1725,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(createdToolRef).toBeTruthy();
     expect(await localDriver.alive(createdToolRef)).toBe(false);
 
-    // Local adapter resetSessions throws if a candidate survives close().
     const stubbornLocalAdapter = createDriverSessionAdapter({
       mux: "herdr",
       driver: {
@@ -1749,7 +1745,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       /surviving local sessions.*wr-lp-loc-x/,
     );
 
-    // collectHostFacts under herdr discovers wr-<name> from Windows backslash worktree paths & deduplicates refs.
     const winFindDriver = {
       async exec(_h, argv) {
         if (argv[0] === "herdr") return { code: 1, stdout: "", stderr: "" };
@@ -1793,7 +1788,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     const runRoot = makeTempDir("lp-fix2-run-");
     const opRoot = makeTempDir("lp-fix2-op-");
 
-    // 1. Deterministic test with injected inspectProcessOwnership + killProcess.
     const signals = [];
     const aliveSet = new Set([41001, 41002, 41003]);
     const fakePsExec = (cmd) => {
@@ -1825,7 +1819,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(killed.sort((a, b) => a - b)).toEqual([41001, 41003]);
     expect(signals.some((s) => s.pid === 41002)).toBe(false);
 
-    // 2. Real POSIX child process test: run-owned _remote-observer dies, operator _remote-observer stays alive.
     if (process.platform !== "win32") {
       const { spawn } = await import("node:child_process");
       const runStateDir = join(runRoot, "0w", "s");
@@ -1866,7 +1859,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
         expect(isAlive(runObs.pid)).toBe(false);
         expect(isAlive(opObs.pid)).toBe(true);
 
-        // Also verify remote KILL_MATCHING_PROCS_SCRIPT via stopHostBackgroundProcesses.
         const remoteObsRoot = makeTempDir("lp-fix2-rem-");
         const remoteStateDir = join(remoteObsRoot, "0w");
         mkdirSync(remoteStateDir, { recursive: true });
@@ -1898,7 +1890,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
   test("fix 3: Rex host session cleanup checks exit codes on list/view/destroy/close and rejects survivors", async () => {
     const runPrefix = "lp-rexerr";
 
-    // session.list non-zero fails explicitly
     await expect(
       closePrefixedHostSessions(
         { async exec() { return { code: 1, stdout: "", stderr: "server down" }; } },
@@ -1908,7 +1899,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       ),
     ).rejects.toThrow(/session\.list failed/);
 
-    // session.view non-zero fails explicitly
     await expect(
       closePrefixedHostSessions(
         {
@@ -1928,7 +1918,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       ),
     ).rejects.toThrow(/session\.view\(s1\) failed/);
 
-    // session.destroy non-zero fails explicitly
     await expect(
       closePrefixedHostSessions(
         {
@@ -1952,7 +1941,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       ),
     ).rejects.toThrow(/session\.destroy.*failed/);
 
-    // window close non-zero fails explicitly
     await expect(
       closePrefixedHostSessions(
         {
@@ -1987,7 +1975,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       ),
     ).rejects.toThrow(/window close.*failed/);
 
-    // zero-exit destroy that leaves a survivor fails verification
     await expect(
       closePrefixedHostSessions(
         {
@@ -2074,7 +2061,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(res.exitCode).toBe(0);
     expect(shimContentWhenSlotRemoved).toBe(origContent);
     expect(shimContentAtCase1Start).toBe(origContent);
-    // First workrex slot runs the exact ordered 4-step sequence before removing slot dirs
     const firstRestoreIdx = slotSteps.indexOf("restore-shim");
     expect(firstRestoreIdx).toBeGreaterThanOrEqual(0);
     expect(slotSteps.slice(firstRestoreIdx, firstRestoreIdx + 4)).toEqual([
@@ -2086,7 +2072,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
   });
 
   test("fix 5: partial failure inside prepareHostRun cleans up created host dirs via runner finally and direct rollback", async () => {
-    // 1. Through runParity when second driver.put fails after mkdir + first put
     const fx = setupHostFixture();
     let putCount = 0;
     const failingDriver = {
@@ -2129,7 +2114,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       readdirSync(fx.fakeHostHome).filter((n) => n.startsWith(".workrex-parity-fix5run")),
     ).toEqual([]);
 
-    // 2. Direct prepareHostRun call without onPartialSession rolls back created remote dirs
     const fx2 = setupHostFixture();
     const hostPlan = await loadHostTarget({
       hostName: "linux-host",
@@ -2189,7 +2173,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     );
     expect(winTable["win-host"].projects).toBe("C:/Users/dev/work/projects/lp-tilde/0l");
 
-    // End-to-end through runParity with ~/host-projects in operator lane config
     const fx = setupHostFixture({ includeWorkrexRemote: false, includeHostBinary: false, shimMode: "absent" });
     writeFileSync(
       join(fx.opConfigDir, "config.yaml"),
@@ -2327,7 +2310,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
   });
 
   test("fix 8: controller vs host branches are tagged distinctly, worktrees sort after normalization, and host git errors propagate", async () => {
-    // 1. Missing controller branch cannot be shadowed by host branch
     const fx = setupHostFixture();
     const diffRes = await runParity({
       host: "linux-host",
@@ -2351,7 +2333,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
         const branchName = argv[argv.length - 1];
         const prefix = branchName.replace(/-feat$/, "");
         if (tool === "workrex") {
-          // Workrex creates BOTH controller branch and host branch
           runGit(["branch", branchName], cwd);
           const parsed = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "workrex", "config.yaml"), "utf8"));
           const hostRepo = join(parsed.remotes["linux-host"].path, "repos", "scratch-repo");
@@ -2359,7 +2340,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
           runGit(["clone", fx.bareRepo, hostRepo], fx.root);
           runGit(["branch", branchName], hostRepo);
         } else {
-          // Lane creates ONLY host branch (missing controller branch!)
           const parsed = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"));
           const hostRepo = join(parsed.hosts["linux-host"].projects, "scratch-repo");
           mkdirSync(hostRepo, { recursive: true });
@@ -2374,14 +2354,31 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(diffRes.results[0].status).toBe("differs");
     expect(diffRes.results[0].firstDiff.fact).toBe("branches");
 
-    // 2. Post-normalization worktree sorting avoids false differs when raw host paths sort before vs after repoDir
-    const sortRoot = makeTempDir("lp-fix8-sort-");
-    const laneProjDir = join(sortRoot, "zzz-lane-projects");
-    const wxHomeDir = join(sortRoot, "aaa-wx-home");
-    mkdirSync(laneProjDir, { recursive: true });
-    mkdirSync(wxHomeDir, { recursive: true });
+    const sortBase = process.platform === "win32" ? tmpdir() : "/tmp";
+    const laneProjDir = realpathSync(mkdtempSync(join(sortBase, "zzz-lp-sort-")));
+    const wxHomeDir = realpathSync(mkdtempSync(join(sortBase, "aaa-lp-sort-")));
+    tempDirs.push(laneProjDir, wxHomeDir);
     const sortFx = setupHostFixture();
-    // Override operator lane config projects to laneProjDir (sorts AFTER /tmp/...) and hostHome to wxHomeDir
+    const wxOpBinDir = join(wxHomeDir, ".workrex-node", "bin");
+    mkdirSync(wxOpBinDir, { recursive: true });
+    writeFileSync(join(wxOpBinDir, "workrex-1.2.3"), "#!/bin/sh\necho 'workrex 1.2.3'\n", "utf8");
+    chmodSync(join(wxOpBinDir, "workrex-1.2.3"), 0o755);
+    const sortRawDriver = createTestDriver({
+      id: "rex",
+      env: { ...process.env, HOME: wxHomeDir },
+    });
+    const sortDriver = {
+      ...sortRawDriver,
+      async exec(host, argv, opts) {
+        if (Array.isArray(argv) && argv[0] === "rex") {
+          if (argv.includes("session.list")) {
+            return { code: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return sortRawDriver.exec(host, argv, opts);
+      },
+    };
     writeFileSync(
       join(sortFx.opConfigDir, "config.yaml"),
       [
@@ -2409,7 +2406,7 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       workrexPath: sortFx.workrexBin,
       laneEntry: { path: sortFx.laneEntryPath, exists: true },
       rex: createFakeRex(),
-      driver: sortFx.driver,
+      driver: sortDriver,
       operatorConfigDir: sortFx.opConfigDir,
       operatorWorkrexConfigPath: sortFx.opWxConfigPath,
       execCommand: sortFx.baseExecCommand,
@@ -2440,7 +2437,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(sameSortRes.exitCode).toBe(0);
     expect(sameSortRes.results[0].status).toBe("same");
 
-    // 3. collectHostFacts propagates git errors instead of returning empty worktrees/branches
     const badRepoRoot = makeTempDir("lp-fix8-badgit-");
     const badSlotRepo = join(badRepoRoot, "lp-bad", "0l", "scratch-repo");
     mkdirSync(join(badSlotRepo, ".git"), { recursive: true });
@@ -2506,7 +2502,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       }),
     ).toBe(false);
 
-    // 1. Local Rex (no driver override) loads real drivers/rex.mjs and marks --agent stub and --agent grok not-possible, while --agent claude runs!
     const localRexSeen = [];
     const localRexRes = await runParity({
       only: "lane",
@@ -2547,7 +2542,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     ]);
     expect(localRexSeen).toHaveLength(2);
 
-    // 2. Non-Rex driver that returns false for "stub" and true for "claude" skips --agent stub, runs --agent claude
     const herdrStubDriver = createTestDriver({
       id: "herdr",
       reportsState: (kind) => kind !== "stub",
@@ -2581,7 +2575,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       ["herdr-claude-wait", "lane"],
     ]);
 
-    // 3. Absent-target wait/send --wait/status with setup: [] under reportsState=false are NOT skipped, so --strict catches exit 70!
     const strictRes = await runParity({
       mux: "tmux",
       only: "lane",
@@ -2732,7 +2725,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(st.mode & 0o111).toBeGreaterThan(0);
     expect(readFileSync(copiedPin, "utf8")).toContain("workrex 1.2.3");
 
-    // Refuses non-executable pin
     chmodSync(realTarget, 0o644);
     await expect(
       prepareHostWorkrexSlot({
@@ -2747,7 +2739,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       }),
     ).rejects.toThrow(/not executable/);
 
-    // Refuses broken relative symlink
     rmSync(realTarget, { force: true });
     await expect(
       prepareHostWorkrexSlot({
@@ -2764,7 +2755,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
   });
 
   test("fix 12: resolveScratchRepoUrl always expands owner/repo slugs even if a matching local dir exists", () => {
-    // tools/lane-parity exists in the repo checkout cwd, yet as an owner/name slug it MUST expand to GitHub URL
     expect(existsSync("tools/lane-parity")).toBe(true);
     expect(resolveScratchRepoUrl("tools/lane-parity")).toBe(
       "https://github.com/tools/lane-parity.git",
@@ -2777,7 +2767,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
   });
 
   test("consider 1: prepareHostRun refuses when ~/.local/bin/workrex already points into .workrex-parity-", async () => {
-    // 1. Regular file shim referencing .workrex-parity-
     const fxFile = setupHostFixture({
       shimMode: "existing",
       shimContent: "#!/bin/sh\nexec /home/dev/.workrex-parity-other/0w/bin/workrex-1.2.3 \"$@\"\n",
@@ -2797,7 +2786,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       }),
     ).rejects.toMatchObject({ code: "shim-points-to-parity-root" });
 
-    // 2. Symlink shim targeting .workrex-parity-
     const fxSym = setupHostFixture({ shimMode: "absent" });
     mkdirSync(join(fxSym.fakeHostHome, ".local", "bin"), { recursive: true });
     symlinkSync(
@@ -2849,7 +2837,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
     expect(existsSync(binDir)).toBe(false);
     expect(existsSync(localDir)).toBe(false);
 
-    // When another file lives in ~/.local/bin, keep ~/.local/bin and the other file!
     const fxKeep = setupHostFixture({ shimMode: "absent" });
     const keepBinDir = join(fxKeep.fakeHostHome, ".local", "bin");
     const otherTool = join(keepBinDir, "other-tool");
@@ -2915,7 +2902,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
   });
 
   test("consider 4: collectHostFacts captures real windowCount/blockCount from herdr/tuios snapshots and driver.sessionStats", async () => {
-    // 1. herdr api snapshot
     const herdrDriver = {
       async exec(_h, argv) {
         if (argv[0] === "herdr" && argv[1] === "api" && argv[2] === "snapshot") {
@@ -2968,7 +2954,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       { kind: "session", label: "wr-lp-c4-feat", windowCount: 2, blockCount: 3 },
     ]);
 
-    // 2. tuios list-sessions --json
     const tuiosDriver = {
       async exec(_h, argv) {
         if (argv[0] === "tuios" && argv[1] === "list-sessions") {
@@ -3008,7 +2993,6 @@ describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
       { kind: "session", label: "wr-lp-c4-t", windowCount: 3, blockCount: 5 },
     ]);
 
-    // 3. driver.sessionStats takes precedence and falls back to 1, 1 when unavailable
     const statsDriver = {
       async exec() {
         return {

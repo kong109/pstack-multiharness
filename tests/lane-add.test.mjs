@@ -295,6 +295,8 @@ describe("lane add", () => {
       epoch: "tmux-ep",
       launch: null,
     });
+    const tmuxDriver = await h.ctx.driverFor("tmux");
+    expect(tmuxDriver.calls.open.at(-1).opts.parentSession).toBe("main-sess");
 
     const code2 = await h.run(["add", "-s", "feat/sess-flag"]);
     expect(code2).toBe(0);
@@ -1394,9 +1396,21 @@ describe("lane add", () => {
     expect(await h.run(["add", "--mode", "window", "widget"])).toBe(0);
     await h.driver.close(h.driver.calls.open.at(-1).session);
     expect(await h.run(["add", "-o", "--parent-session", "chosen", "widget"])).toBe(0);
+    expect(h.driver.calls.open.at(-1).opts.parentSession).toBe("chosen");
     const widgetLane = await readLane(h.ctx.local, join(h.root, "demo__worktrees", "widget"));
     expect(widgetLane?.mode).toBe("window");
     expect(widgetLane?.parentSession).toBe("chosen");
+
+    await h.driver.close(h.driver.calls.open.at(-1).session);
+    expect(await h.run(["add", "-o", "widget"])).toBe(0);
+    expect(h.driver.calls.open.at(-1).opts.parentSession).toBe("chosen");
+
+    await h.driver.close(h.driver.calls.open.at(-1).session);
+    expect(await h.run(["add", "-o", "--mode", "session", "widget"])).toBe(0);
+    expect(h.driver.calls.open.at(-1).opts.parentSession).toBeUndefined();
+    const widgetSessionLane = await readLane(h.ctx.local, join(h.root, "demo__worktrees", "widget"));
+    expect(widgetSessionLane?.mode).toBe("session");
+    expect(widgetSessionLane?.parentSession).toBeNull();
 
     // Saved session mode stays session even when config has session_grouping: source_tab
     writeFileSync(join(h.repoDir, ".lane.yaml"), "mode: session\n", "utf8");

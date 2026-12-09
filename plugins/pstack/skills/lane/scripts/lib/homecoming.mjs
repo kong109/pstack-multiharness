@@ -6,6 +6,7 @@ import {
   bringHome,
   dropRemoteBranch,
   gitCommonDir,
+  gitDir,
   inspectPath,
   isClean,
   mainWorktreeRoot,
@@ -212,7 +213,7 @@ async function copyExists(io, copyPath) {
   try {
     return (await inspectPath(io, joinNormalized(copyPath, ".git"))) !== "missing";
   } catch (err) {
-    if (/ENOTDIR/i.test(errorDetail(err))) return false;
+    if (/ENOTDIR|ELOOP/i.test(errorDetail(err))) return false;
     throw err;
   }
 }
@@ -465,11 +466,41 @@ async function readLocalBranchSha(localIo, mainRoot, branch) {
     const sha = res.stdout.trim();
     return sha.length > 0 ? sha : null;
   }
-  if (res.code === 1 && !res.stderr.trim() && !res.stdout.trim()) {
+  if (res.code === 1 && !res.stdout.trim() && !/(?:^|[\r\n])\s*(?:fatal|error):/i.test(res.stderr)) {
     return null;
   }
   const detail = res.stderr.trim() || res.stdout.trim() || `exit ${res.code}`;
   throw new LaneError("error", `git rev-parse refs/heads/${branch} in '${mainRoot}': ${detail}`);
+}
+
+/**
+ * @param {Io} localIo
+ * @param {string} mainRoot
+ * @param {string} branch
+ * @returns {Promise<boolean>}
+ */
+async function isBranchCheckedOutLocally(localIo, mainRoot, branch) {
+  const worktrees = await worktreeList(localIo, mainRoot);
+  const fullRef = `refs/heads/${branch}`;
+  for (const wt of worktrees) {
+    if (wt.bare) continue;
+    if (wt.branch === branch) return true;
+    if (wt.detached) {
+      let wtGitDir;
+      try {
+        wtGitDir = await gitDir(localIo, wt.path);
+      } catch {
+        continue;
+      }
+      for (const rel of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
+        const headName = await localIo.read(joinNormalized(wtGitDir, rel));
+        if (headName && headName.trim() === fullRef) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -590,17 +621,17 @@ async function resolveWorkingDir(io, copyPath, relDir) {
  * @returns {Promise<boolean>}
  */
 async function deleteUnusedLocalBranch(localIo, mainRoot, branch, expectedHead) {
-  const worktrees = await worktreeList(localIo, mainRoot);
-  const checkedOut = worktrees.some((wt) => wt.branch === branch);
-  if (checkedOut) {
-    return false;
-  }
   const tip = await readLocalBranchSha(localIo, mainRoot, branch);
   if (tip === null) {
     return true;
   }
   if (isNonEmptyString(expectedHead) && tip !== expectedHead) {
     return true;
+  }
+  const worktrees = await worktreeList(localIo, mainRoot);
+  const checkedOut = worktrees.some((wt) => wt.branch === branch);
+  if (checkedOut) {
+    return false;
   }
   await branchDelete(localIo, mainRoot, { branch, force: true });
   return true;
@@ -829,6 +860,12 @@ async function materializeCopy(context, lane, opts) {
       );
     }
     const predictedHead = await readHostBranchHead(hostIo, lane.worktree, lane.branch);
+    if (await isBranchCheckedOutLocally(context.local, mainRoot, lane.branch)) {
+      throw new LaneError(
+        "error",
+        `Branch '${lane.branch}' is checked out in a local worktree; remove that worktree first`,
+      );
+    }
     existedLocally = (await readLocalBranchSha(context.local, mainRoot, lane.branch)) !== null;
     originShaBefore = await readOriginBranchSha(context.local, mainRoot, lane.branch);
     predicted = {

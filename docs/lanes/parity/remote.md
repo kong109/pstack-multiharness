@@ -45,15 +45,15 @@ Every flag captured in `tests/fixtures/lane-parity/help/remote*.txt` is listed b
 
 - `lane remote` (bare):
   - When `config.hosts` is empty: `No hosts configured. Add one under \`hosts:\` in your global config (<config_path>).\n`.
-  - Otherwise: aligned table with header `NAME  HOST  STATUS`, one row per configured host, appending ` (default)` to the default placement host's name. `HOST` shows the host's primary multiplexer target (or the host key). `STATUS` summarizes configured multiplexers and availability (`ready (...)` or `unreachable (...)`).
+  - Otherwise: aligned table with header `NAME  HOST  STATUS`, one row per configured host, appending `(default)` after the default placement host's name. `HOST` shows the host's primary multiplexer target (or the host key). `STATUS` summarizes configured multiplexers and availability (`ready (...)` or `unreachable (...)`).
 - `lane remote list`:
-  - Text: aligned table with header `NAME  HOST`, default target first (with ` (default)` suffix), `local` showing `-` in `HOST`, followed by remaining targets sorted by name.
+  - Text: aligned table with header `NAME  HOST`, default target first (with `(default)` suffix), `local` showing `-` in `HOST`, followed by remaining targets sorted by name.
   - `--json`: pretty-printed JSON array of `{ "name": string, "host": string | null, "is_local": boolean, "is_default": boolean }`.
 - `lane remote logs <host> [request]`:
   - Without `request`: `No remote operation logs for '<host>'\n` when no logs exist, otherwise one sorted absolute `.log` path per line.
   - With `request`: writes raw log file contents to stdout.
 - `lane remote doctor [host]`:
-  - For each checked host, prints `Remote <name> (<os>, projects: <projects>)\n`, followed by indented status rows (`  ✓ <label>  <detail>`, `  ✗ <label>  <detail>`, `  ! <label>  <detail>`, `  - <label>  <detail>`). On failure, throws `LaneError("error", "remote '<name>' is not ready: fix the ✗ rows above, then run \`lane remote doctor <name>\` again")`.
+  - For each checked host, prints `Remote <name> (<os>, projects: <projects>)\n`, followed by two-space-indented status rows (`✓ <label>  <detail>`, `✗ <label>  <detail>`, `! <label>  <detail>`, `- <label>  <detail>`). On failure, throws `LaneError("error", "remote '<name>' is not ready: fix the ✗ rows above, then run \`lane remote doctor <name>\` again")`.
 - `lane remote login <host> <agent>`:
   - `--import`: prints `✓ Wrote <host_path> on '<host>'\n` for each copied credential file.
   - Interactive / `--setup-token`: forwards command stdout and stderr.
@@ -62,7 +62,7 @@ Every flag captured in `tests/fixtures/lane-parity/help/remote*.txt` is listed b
   - If `startSession` fails during landing, writes `lane: could not open a window for '<handle>': <reason>\n` to stderr and continues.
 - `lane remote gc <host>`:
   - When nothing is unused: `Nothing to clean up on '<host>'.\n`.
-  - Otherwise: `Unused on '<host>':\n` followed by `  <detail>\n` per finding (appending ` (kept without --force)` is not needed when `checked: false` lets git decide, or shown for clarity when applicable).
+  - Otherwise: `Unused on '<host>':\n` followed by two-space-indented `<detail>\n` per finding.
   - After apply: `✓ Removed <N> item(s) from '<host>'\n` to stdout, `✗ <error>\n` to stderr for each item that failed removal.
 
 ## 4. Effects

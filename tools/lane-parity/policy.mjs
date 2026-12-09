@@ -53,6 +53,17 @@ export const COMPARE_FIELDS = Object.freeze([
   "session",
 ]);
 
+export const CASE_ALLOWED_KEYS = Object.freeze([
+  "name",
+  "command",
+  "setup",
+  "argv",
+  "compare",
+  "expectedDifference",
+]);
+
+const CASE_ALLOWED_KEY_SET = new Set(CASE_ALLOWED_KEYS);
+
 export const PROJECT_CONFIG_ALLOWED_KEYS = new Set([
   "main_branch",
   "base_branch",
@@ -91,6 +102,7 @@ const COMPLETION_SHELLS = new Set(["bash", "zsh", "fish", "powershell", "elvish"
 const MUX_MODES = new Set(["window", "session"]);
 const WAIT_STATUSES = new Set(["working", "waiting", "done"]);
 const STUB_MODES = new Set(["agent", "print", "exit", "marker", "auto-name", "editor"]);
+const ENDING_STUB_MODES = new Set(["print", "exit", "marker", "auto-name", "editor"]);
 export const BRANCH_TEMPLATE_VARIABLES = Object.freeze(["base_name", "agent", "num", "index", "input"]);
 export const RULE4_ALPHABETS = Object.freeze([
   "none",
@@ -1734,6 +1746,7 @@ export function validateTestProgramArgs(
     agentModeOnly = false,
     allowNoDaemon = false,
     requireTrailingSeparator = false,
+    requireEndingMode = false,
   } = {},
 ) {
   if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
@@ -1757,6 +1770,11 @@ export function validateTestProgramArgs(
     }
     return null;
   };
+
+  let explicitMode = null;
+  let hasMarker = false;
+  let hasPrint = false;
+  let hasExit = false;
 
   for (let i = 0; i < optionArgs.length; i += 1) {
     const tok = optionArgs[i];
@@ -1800,6 +1818,7 @@ export function validateTestProgramArgs(
         } else if (!STUB_MODES.has(val)) {
           return { ok: false, reason: `unsupported test program mode "${val}"` };
         }
+        explicitMode = val;
         break;
       case "--agent":
         if (!SAFE_AGENT_TOKEN_RE.test(val)) {
@@ -1827,6 +1846,7 @@ export function validateTestProgramArgs(
             reason: `test program flag "${flag}" value "${val}" must use Rule 4 free-text characters and must not start with "-"`,
           };
         }
+        if (flag === "--print") hasPrint = true;
         break;
       case "--exit":
         if (agentModeOnly) {
@@ -1838,6 +1858,7 @@ export function validateTestProgramArgs(
         if (!/^\d+$/.test(val)) {
           return { ok: false, reason: `invalid non-negative integer for --exit: "${val}"` };
         }
+        hasExit = true;
         break;
       case "--marker": {
         if (agentModeOnly) {
@@ -1848,6 +1869,7 @@ export function validateTestProgramArgs(
         }
         const markerErr = validateMarkerRelPath(val);
         if (markerErr) return { ok: false, reason: markerErr };
+        hasMarker = true;
         break;
       }
       case "--name":
@@ -1863,6 +1885,19 @@ export function validateTestProgramArgs(
         break;
       default:
         return { ok: false, reason: `disallowed test program flag "${flag}"` };
+    }
+  }
+
+  if (requireEndingMode) {
+    const effectiveMode =
+      explicitMode ?? (hasMarker ? "marker" : hasPrint ? "print" : hasExit ? "exit" : "agent");
+    if (!ENDING_STUB_MODES.has(effectiveMode)) {
+      return {
+        ok: false,
+        code: "disallowed-run-command",
+        reason:
+          "run test program requires an ending mode (--mode print|exit|marker|auto-name, or --print/--exit/--marker)",
+      };
     }
   }
 
@@ -2459,7 +2494,10 @@ function validateRunCommandAfterSep(afterSep, { nodePath, stubPath } = {}) {
     };
   }
 
-  const argCheck = validateTestProgramArgs(stubArgs, { forShellString: true });
+  const argCheck = validateTestProgramArgs(stubArgs, {
+    forShellString: true,
+    requireEndingMode: true,
+  });
   if (!argCheck.ok) {
     return {
       kind: "refuse",
@@ -2669,6 +2707,16 @@ export function validateSetupStep(step, opts = {}) {
     assertPrintableAscii(step[1], "write path", { allowNewline: false });
     assertPrintableAscii(step[2], `write content (${step[1]})`, { allowNewline: true });
     validateWrittenRelPath(step[1]);
+    const normPath = posix.normalize(step[1].replace(/\\/g, "/"));
+    if (PROJECT_CONFIG_NAMES.has(posix.basename(normPath))) {
+      const parsed = parseYamlStrict(step[2], step[1]);
+      validateProjectConfigObject(parsed, {
+        allowedAgents: opts.allowedAgents ?? ALLOWED_STUB_AGENTS,
+        nodePath: opts.nodePath ?? null,
+        stubPath: opts.stubPath ?? null,
+        filePath: step[1],
+      });
+    }
     return { kind: "write" };
   }
 
@@ -2726,6 +2774,14 @@ export function validateSetupStep(step, opts = {}) {
 export function validateCase(parityCase, opts = {}) {
   if (!parityCase || typeof parityCase !== "object" || Array.isArray(parityCase)) {
     throw new ParityRefusalError("invalid-case", "parity case must be an object");
+  }
+  for (const key of Object.keys(parityCase)) {
+    if (!CASE_ALLOWED_KEY_SET.has(key)) {
+      throw new ParityRefusalError(
+        "unknown-case-field",
+        `parity case contains unknown field "${key}" (allowed: ${CASE_ALLOWED_KEYS.join(", ")})`,
+      );
+    }
   }
   if (typeof parityCase.name !== "string" || parityCase.name.length === 0 || /^ +$/.test(parityCase.name)) {
     throw new ParityRefusalError("invalid-case", "parity case must have a non-empty name");
@@ -2810,7 +2866,43 @@ export function validateCase(parityCase, opts = {}) {
   let mode = "both";
   let laneOnlyReason = null;
   const writtenFiles = new Map();
+  const repoRootLayoutsByFile = new Map();
   const allowedAgents = opts.allowedAgents ?? ALLOWED_STUB_AGENTS;
+  const projectConfigOpts = {
+    allowedAgents,
+    nodePath: opts.nodePath ?? null,
+    stubPath: opts.stubPath ?? null,
+  };
+
+  const checkWrittenProjectConfigsAndLayouts = (configPaths, layoutNames) => {
+    const explicitLayouts = new Set();
+    for (const cfgPath of configPaths ?? []) {
+      if (typeof cfgPath !== "string" || cfgPath.length === 0) continue;
+      const normCfg = posix.normalize(cfgPath.replace(/\\/g, "/"));
+      if (writtenFiles.has(normCfg)) {
+        const parsed = parseYamlStrict(writtenFiles.get(normCfg), cfgPath);
+        const res = validateProjectConfigObject(parsed, {
+          ...projectConfigOpts,
+          filePath: cfgPath,
+        });
+        for (const name of res.layouts) explicitLayouts.add(name);
+      }
+    }
+    if ((layoutNames ?? []).length > 0) {
+      const activeLayouts =
+        (configPaths ?? []).length > 0
+          ? explicitLayouts
+          : new Set([...repoRootLayoutsByFile.values()].flatMap((s) => [...s]));
+      for (const layoutName of layoutNames) {
+        if (!activeLayouts.has(layoutName)) {
+          throw new ParityRefusalError(
+            "unknown-layout",
+            `requested layout "${layoutName}" is not defined in a validated project config`,
+          );
+        }
+      }
+    }
+  };
 
   const checkWrittenPromptFiles = (promptFiles) => {
     for (const pf of promptFiles ?? []) {
@@ -2857,11 +2949,21 @@ export function validateCase(parityCase, opts = {}) {
   for (const step of parityCase.setup) {
     const stepClass = validateSetupStep(step, opts);
     if (stepClass.kind === "write") {
-      writtenFiles.set(posix.normalize(step[1].replace(/\\/g, "/")), step[2]);
+      const normPath = posix.normalize(step[1].replace(/\\/g, "/"));
+      writtenFiles.set(normPath, step[2]);
+      if (posix.dirname(normPath) === "." && PROJECT_CONFIG_NAMES.has(posix.basename(normPath))) {
+        const parsed = parseYamlStrict(step[2], step[1]);
+        const res = validateProjectConfigObject(parsed, {
+          ...projectConfigOpts,
+          filePath: step[1],
+        });
+        repoRootLayoutsByFile.set(normPath, res.layouts);
+      }
     } else if (step[0] === "{tool}") {
       checkStaticOptionPaths(stepClass.pathOptions);
       checkWrittenPromptFiles(stepClass.promptFiles);
       checkWrittenSendFiles(stepClass.sendFiles);
+      checkWrittenProjectConfigsAndLayouts(stepClass.configPaths, stepClass.layoutNames);
     }
     if (stepClass.kind === "lane-only") {
       mode = "lane-only";
@@ -2879,6 +2981,7 @@ export function validateCase(parityCase, opts = {}) {
   checkStaticOptionPaths(argvClass.pathOptions);
   checkWrittenPromptFiles(argvClass.promptFiles);
   checkWrittenSendFiles(argvClass.sendFiles);
+  checkWrittenProjectConfigsAndLayouts(argvClass.configPaths, argvClass.layoutNames);
   if (argvClass.kind === "lane-only") {
     mode = "lane-only";
     laneOnlyReason = laneOnlyReason ?? argvClass.reason;

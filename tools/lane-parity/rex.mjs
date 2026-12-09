@@ -231,6 +231,7 @@ export async function startRexServer({
   readyTimeoutMs = 15_000,
   readyPollIntervalMs = MIN_READY_POLL_INTERVAL_MS,
   socketInfo = null,
+  onHandle = null,
   exec = defaultExec,
 } = {}) {
   const resolvedBin = resolveRexBinary({ rexBin, sourceEnv });
@@ -329,6 +330,10 @@ export async function startRexServer({
       return stopRexServer(handle);
     },
   };
+
+  if (typeof onHandle === "function") {
+    onHandle(handle);
+  }
 
   const readLogTail = () => {
     try {

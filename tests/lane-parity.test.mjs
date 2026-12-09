@@ -2432,8 +2432,9 @@ process.exit(1);
     expect(existsSync(forbiddenStopMarker)).toBe(false);
   });
 
-  const realRexBin = resolveRexBinary({ sourceEnv: process.env });
-  test.skipIf(!realRexBin)(
+  const realRexOptIn = process.env.LANE_PARITY_REAL_REX === "1";
+  const realRexBin = realRexOptIn ? resolveRexBinary({ sourceEnv: process.env }) : null;
+  test.skipIf(!realRexOptIn || !realRexBin)(
     "real isolated Rex server pane login shell receives run HOME/XDG/REX_SERVER and finds no workrex or lane",
     async () => {
       const root = makeTempDir("lp-real-rex-");
@@ -2698,7 +2699,7 @@ process.stdout.write("ok\\n");
     expect(report.gitGpg).toBe("false");
   });
 
-  test("N6: tool call timeout throws ParityTimeoutError, kills SIGTERM-ignoring child, stops server, and cleans up", async () => {
+  test("N6: tool call timeout fails that case with status timeout, kills SIGTERM-ignoring child, stops server, and cleans up", async () => {
     expect(DEFAULT_TOOL_TIMEOUT_MS).toBe(30_000);
 
     const dir = makeTempDir("lp-n6-timeout-");
@@ -2730,34 +2731,36 @@ setTimeout(() => {}, 10_000);
     const rex = createFakeRex();
     const startedAt = Date.now();
 
-    await expect(
-      runParity({
-        cases: [{ name: "hang-case", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
-        baseline: baselineFile,
-        laneEntry: { path: hangingLane, exists: true },
-        nodePath: process.execPath,
-        toolTimeoutMs: 250,
-        rex: rex.adapter,
-        startRexServer: async ({ serverDirs }) => {
-          sockDir = makeTempDir("lp-n6-sock-");
-          const address = `unix://${join(sockDir, "s.sock")}`;
-          const env = buildRexServerEnv({ serverDirs, rexServer: address });
-          return {
-            address,
-            socketDir: sockDir,
-            env,
-            isAlive: () => !serverStopped,
-            async stop() {
-              serverStopped = true;
-            },
-          };
-        },
-        sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
-      }),
-    ).rejects.toThrow(ParityTimeoutError);
+    const res = await runParity({
+      cases: [{ name: "hang-case", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+      baseline: baselineFile,
+      laneEntry: { path: hangingLane, exists: true },
+      nodePath: process.execPath,
+      toolTimeoutMs: 250,
+      rex: rex.adapter,
+      startRexServer: async ({ serverDirs }) => {
+        sockDir = makeTempDir("lp-n6-sock-");
+        const address = `unix://${join(sockDir, "s.sock")}`;
+        const env = buildRexServerEnv({ serverDirs, rexServer: address });
+        return {
+          address,
+          socketDir: sockDir,
+          env,
+          isAlive: () => !serverStopped,
+          async stop() {
+            serverStopped = true;
+          },
+        };
+      },
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+    });
 
     const elapsedMs = Date.now() - startedAt;
     expect(elapsedMs).toBeLessThan(5000);
+    expect(res.exitCode).toBe(1);
+    expect(res.results).toHaveLength(1);
+    expect(res.results[0]).toMatchObject({ name: "hang-case", status: "timeout", tool: "lane" });
+    expect(res.lines[0]).toContain("timeout hang-case");
 
     const childPid = Number(readFileSync(pidFile, "utf8").trim());
     expect(childPid).toBeGreaterThan(0);

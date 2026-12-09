@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
@@ -62,6 +62,9 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, "../..");
 const STUB_AGENT_PATH = join(MODULE_DIR, "stub-agent.mjs");
 const PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const TERMINATION_SIGNALS =
+  process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+const SIGNAL_NUMBERS = Object.freeze({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15 });
 
 const SAFE_GIT_FLAGS = Object.freeze([
   "-c",
@@ -107,28 +110,76 @@ function defaultExecCommand(cmd, args, opts = {}) {
   };
 }
 
-function defaultExecTool({ tool, binaryPath, nodePath, argv, cwd, env, timeoutMs = DEFAULT_TOOL_TIMEOUT_MS }) {
+function defaultExecTool({
+  tool,
+  binaryPath,
+  nodePath,
+  argv,
+  cwd,
+  env,
+  timeoutMs = DEFAULT_TOOL_TIMEOUT_MS,
+  onSpawn,
+}) {
   const execCmd = tool === "lane" ? nodePath : binaryPath;
   const execArgs = tool === "lane" ? [binaryPath, ...argv] : argv;
-  const res = spawnSync(execCmd, execArgs, {
-    cwd,
-    env,
-    timeout: timeoutMs,
-    killSignal: "SIGKILL",
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(execCmd, execArgs, {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (typeof onSpawn === "function") onSpawn(child);
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(value);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    }, timeoutMs);
+
+    child.once("error", (err) => {
+      finish(err);
+    });
+
+    child.once("exit", () => {
+      if (timedOut) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(new ParityTimeoutError(tool, argv, timeoutMs));
+      }
+    });
+
+    child.once("close", (code) => {
+      if (timedOut) {
+        finish(new ParityTimeoutError(tool, argv, timeoutMs));
+      } else {
+        finish(null, { code: code ?? 1, stdout, stderr });
+      }
+    });
   });
-  if (res.error) {
-    if (res.error.code === "ETIMEDOUT") {
-      throw new ParityTimeoutError(tool, argv, timeoutMs);
-    }
-    throw res.error;
-  }
-  return {
-    code: res.status ?? 1,
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? "",
-  };
 }
 
 function buildCleanHelperEnv(sourceEnv, runDirs, nodeRoots) {
@@ -496,9 +547,119 @@ export async function runParity(options = {}) {
 
   let primaryError = null;
   let cleanupError = null;
+  let activeToolChild = null;
+  let interruptedSignal = null;
+  let cleanupPromise = null;
+  let handlersAttached = false;
+
+  const removeTempDirsSync = () => {
+    if (rexSocketDir && existsSync(rexSocketDir)) {
+      rmSync(rexSocketDir, { recursive: true, force: true });
+      if (existsSync(rexSocketDir) && !cleanupError) {
+        cleanupError = new Error(`parity Rex socket directory survived cleanup: ${rexSocketDir}`);
+      }
+    }
+    if (runRoot && existsSync(runRoot)) {
+      rmSync(runRoot, { recursive: true, force: true });
+      if (existsSync(runRoot) && !cleanupError) {
+        cleanupError = new Error(`parity temp directory survived cleanup: ${runRoot}`);
+      }
+    }
+  };
+
+  const cleanupResources = () => {
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        if (activeToolChild) {
+          try {
+            activeToolChild.kill("SIGKILL");
+          } catch {
+          }
+          activeToolChild = null;
+        }
+        if (rexServerHandle) {
+          try {
+            await rexServerHandle.stop();
+          } catch (err) {
+            if (!cleanupError) cleanupError = err;
+          }
+        }
+        try {
+          removeTempDirsSync();
+        } catch (err) {
+          if (!cleanupError) cleanupError = err;
+        }
+      })();
+    }
+    return cleanupPromise;
+  };
+
+  const onExit = () => {
+    if (activeToolChild && Number.isInteger(activeToolChild.pid) && activeToolChild.pid > 0) {
+      try {
+        process.kill(activeToolChild.pid, "SIGKILL");
+      } catch {
+      }
+    }
+    if (rexServerHandle && !rexServerHandle._stopped) {
+      const pid = rexServerHandle.pid;
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+        }
+        if (process.platform !== "win32") {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+          }
+        }
+      }
+    }
+    try {
+      removeTempDirsSync();
+    } catch {
+    }
+  };
+
+  const detachProcessHandlers = () => {
+    if (!handlersAttached) return;
+    handlersAttached = false;
+    for (const sig of TERMINATION_SIGNALS) {
+      process.off(sig, onSignal);
+    }
+    process.off("exit", onExit);
+  };
+
+  const onSignal = (sig) => {
+    if (interruptedSignal) return;
+    interruptedSignal = sig;
+    void cleanupResources().finally(() => {
+      detachProcessHandlers();
+      try {
+        process.kill(process.pid, sig);
+      } catch {
+        process.exit(128 + (SIGNAL_NUMBERS[sig] ?? 1));
+      }
+    });
+  };
+
+  if (needsAnyToolExecution) {
+    for (const sig of TERMINATION_SIGNALS) {
+      process.on(sig, onSignal);
+    }
+    process.on("exit", onExit);
+    handlersAttached = true;
+  }
 
   try {
     if (needsAnyToolExecution) {
+      const recordHandle = (handle) => {
+        rexServerHandle = handle;
+        if (handle?.socketDir) {
+          rexSocketDir = handle.socketDir;
+        }
+      };
       if (options.rex) {
         rexAdapter = options.rex;
         if (typeof options.startRexServer === "function") {
@@ -518,6 +679,7 @@ export async function runParity(options = {}) {
             serverDirs,
             sourceEnv: srcEnv,
             readyTimeoutMs: options.rexReadyTimeoutMs,
+            onHandle: recordHandle,
           });
           rexServer = rexServer ?? rexServerHandle.address;
           rexSocketDir = rexServerHandle.socketDir;
@@ -554,6 +716,7 @@ export async function runParity(options = {}) {
           serverDirs,
           sourceEnv: srcEnv,
           readyTimeoutMs: options.rexReadyTimeoutMs,
+          onHandle: recordHandle,
         });
         rexServer = rexServer ?? rexServerHandle.address;
         rexSocketDir = rexServerHandle.socketDir;
@@ -598,7 +761,7 @@ export async function runParity(options = {}) {
       );
     }
 
-    const runSingleTool = (tool, parityCase, caseIdx) => {
+    const runSingleTool = async (tool, parityCase, caseIdx) => {
       const binaryPath = tool === "workrex" ? workrexBinary : laneInfo.path;
       const expanded = expandCase(parityCase, {
         prefix: runPrefix,
@@ -695,16 +858,24 @@ export async function runParity(options = {}) {
               runCtx,
               skipBinaryCheck,
             });
-            const res = execTool({
-              tool,
-              binaryPath,
-              nodePath,
-              argv: stepArgv,
-              cwd: repoDir,
-              env: toolEnv,
-              stdin: "ignore",
-              timeoutMs: toolTimeoutMs,
-            });
+            let res;
+            try {
+              res = await execTool({
+                tool,
+                binaryPath,
+                nodePath,
+                argv: stepArgv,
+                cwd: repoDir,
+                env: toolEnv,
+                stdin: "ignore",
+                timeoutMs: toolTimeoutMs,
+                onSpawn: (child) => {
+                  activeToolChild = child;
+                },
+              });
+            } finally {
+              activeToolChild = null;
+            }
             if (tool === "lane" && res.code === 70) {
               slotResult = { missing: true, reason: "not implemented (exit 70 in setup)" };
               return slotResult;
@@ -751,16 +922,24 @@ export async function runParity(options = {}) {
           skipBinaryCheck,
         });
 
-        const mainRes = execTool({
-          tool,
-          binaryPath,
-          nodePath,
-          argv: expanded.argv,
-          cwd: repoDir,
-          env: toolEnv,
-          stdin: "ignore",
-          timeoutMs: toolTimeoutMs,
-        });
+        let mainRes;
+        try {
+          mainRes = await execTool({
+            tool,
+            binaryPath,
+            nodePath,
+            argv: expanded.argv,
+            cwd: repoDir,
+            env: toolEnv,
+            stdin: "ignore",
+            timeoutMs: toolTimeoutMs,
+            onSpawn: (child) => {
+              activeToolChild = child;
+            },
+          });
+        } finally {
+          activeToolChild = null;
+        }
 
         if (tool === "lane" && mainRes.code === 70) {
           slotResult = { missing: true, reason: "not implemented (exit 70)" };
@@ -835,14 +1014,16 @@ export async function runParity(options = {}) {
         slotError = err;
         return null;
       } finally {
-        try {
-          if (typeof rexAdapter.resetSessions === "function") {
-            rexAdapter.resetSessions();
-          } else if (typeof rexAdapter.cleanup === "function") {
-            rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+        if (!interruptedSignal) {
+          try {
+            if (typeof rexAdapter.resetSessions === "function") {
+              rexAdapter.resetSessions();
+            } else if (typeof rexAdapter.cleanup === "function") {
+              rexAdapter.cleanup(slotSession.sessionId, runPrefix);
+            }
+          } catch (err) {
+            slotCleanupError = err;
           }
-        } catch (err) {
-          slotCleanupError = err;
         }
         if (slotError) throw slotError;
         if (slotCleanupError) throw slotCleanupError;
@@ -850,113 +1031,128 @@ export async function runParity(options = {}) {
     };
 
     for (let i = 0; i < cases.length; i += 1) {
+      if (interruptedSignal) break;
       const c = cases[i];
 
-      if (c.hasHost) {
-        emitResult({
-          name: c.name,
-          status: "skip",
-          reason: "remote {host} case; requires --host",
-        });
-        continue;
-      }
-
-      if (c.mode === "lane-only") {
-        if (only === "workrex") {
+      try {
+        if (c.hasHost) {
           emitResult({
             name: c.name,
             status: "skip",
-            reason: "lane-only case skipped under --only workrex",
+            reason: "remote {host} case; requires --host",
           });
           continue;
         }
-        if (!laneInfo.exists) {
-          emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
+
+        if (c.mode === "lane-only") {
+          if (only === "workrex") {
+            emitResult({
+              name: c.name,
+              status: "skip",
+              reason: "lane-only case skipped under --only workrex",
+            });
+            continue;
+          }
+          if (!laneInfo.exists) {
+            emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
+            continue;
+          }
+          const laneRes = await runSingleTool("lane", c, i);
+          if (laneRes.missing) {
+            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+          } else {
+            emitResult({
+              name: c.name,
+              status: "lane-only",
+              note: c.laneOnlyReason ?? "lane only",
+              facts: laneRes.facts,
+            });
+          }
           continue;
         }
-        const laneRes = runSingleTool("lane", c, i);
-        if (laneRes.missing) {
-          emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
-        } else {
+
+        if (only === "workrex") {
+          const wxRes = await runSingleTool("workrex", c, i);
+          baselineCases[c.name] = wxRes.facts;
           emitResult({
             name: c.name,
-            status: "lane-only",
-            note: c.laneOnlyReason ?? "lane only",
-            facts: laneRes.facts,
+            status: "workrex",
+            setupFailed: Boolean(wxRes.setupFailed),
+            facts: wxRes.facts,
           });
+          continue;
         }
-        continue;
-      }
 
-      if (only === "workrex") {
-        const wxRes = runSingleTool("workrex", c, i);
-        baselineCases[c.name] = wxRes.facts;
-        emitResult({
-          name: c.name,
-          status: "workrex",
-          setupFailed: Boolean(wxRes.setupFailed),
-          facts: wxRes.facts,
-        });
-        continue;
-      }
+        if (baselineData) {
+          if (!laneInfo.exists) {
+            emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
+            continue;
+          }
+          const expectedFacts = baselineData.cases[c.name];
+          if (!expectedFacts) {
+            emitResult({
+              name: c.name,
+              status: "differs",
+              firstDiff: {
+                fact: "baseline",
+                expected: "present",
+                actual: "missing",
+                summary: `case "${c.name}" not found in baseline`,
+              },
+            });
+            continue;
+          }
+          const laneRes = await runSingleTool("lane", c, i);
+          if (laneRes.missing) {
+            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+          } else {
+            const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
+            emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
+          }
+          continue;
+        }
 
-      if (baselineData) {
+        if (writeBaseline) {
+          const wxRes = await runSingleTool("workrex", c, i);
+          baselineCases[c.name] = wxRes.facts;
+          if (!laneInfo.exists) {
+            emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
+            continue;
+          }
+          const laneRes = await runSingleTool("lane", c, i);
+          if (laneRes.missing) {
+            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+          } else {
+            emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });
+          }
+          continue;
+        }
+
         if (!laneInfo.exists) {
           emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
           continue;
         }
-        const expectedFacts = baselineData.cases[c.name];
-        if (!expectedFacts) {
+
+        const laneRes = await runSingleTool("lane", c, i);
+        if (laneRes.missing) {
+          emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+          continue;
+        }
+        const wxRes = await runSingleTool("workrex", c, i);
+        emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });
+      } catch (err) {
+        if (err instanceof ParityTimeoutError) {
           emitResult({
             name: c.name,
-            status: "differs",
-            firstDiff: {
-              fact: "baseline",
-              expected: "present",
-              actual: "missing",
-              summary: `case "${c.name}" not found in baseline`,
-            },
+            status: "timeout",
+            tool: err.tool,
+            timeoutMs: err.timeoutMs,
+            reason: err.message,
           });
           continue;
         }
-        const laneRes = runSingleTool("lane", c, i);
-        if (laneRes.missing) {
-          emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
-        } else {
-          const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
-          emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
-        }
-        continue;
+        throw err;
       }
-
-      if (writeBaseline) {
-        const wxRes = runSingleTool("workrex", c, i);
-        baselineCases[c.name] = wxRes.facts;
-        if (!laneInfo.exists) {
-          emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
-          continue;
-        }
-        const laneRes = runSingleTool("lane", c, i);
-        if (laneRes.missing) {
-          emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
-        } else {
-          emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });
-        }
-        continue;
-      }
-
-      if (!laneInfo.exists) {
-        emitResult({ name: c.name, status: "missing", reason: "lane.mjs not found" });
-        continue;
-      }
-
-      const laneRes = runSingleTool("lane", c, i);
-      if (laneRes.missing) {
-        emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
-        continue;
-      }
-      const wxRes = runSingleTool("workrex", c, i);
-      emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });
     }
 
     if (writeBaseline) {
@@ -967,33 +1163,20 @@ export async function runParity(options = {}) {
   } catch (err) {
     primaryError = err;
   } finally {
-    if (rexServerHandle) {
-      try {
-        await rexServerHandle.stop();
-      } catch (err) {
-        if (!cleanupError) cleanupError = err;
-      }
+    await cleanupResources();
+    if (interruptedSignal) {
+      await new Promise(() => {});
     }
-    if (rexSocketDir && existsSync(rexSocketDir)) {
-      rmSync(rexSocketDir, { recursive: true, force: true });
-      if (existsSync(rexSocketDir) && !cleanupError) {
-        cleanupError = new Error(`parity Rex socket directory survived cleanup: ${rexSocketDir}`);
-      }
-    }
-    if (runRoot) {
-      rmSync(runRoot, { recursive: true, force: true });
-      if (existsSync(runRoot) && !cleanupError) {
-        cleanupError = new Error(`parity temp directory survived cleanup: ${runRoot}`);
-      }
-    }
+    detachProcessHandlers();
   }
 
   if (primaryError) throw primaryError;
   if (cleanupError) throw cleanupError;
 
   const hasDiff = results.some((r) => r.status === "differs");
+  const hasTimeout = results.some((r) => r.status === "timeout");
   const hasStrictMissing = strict && results.some((r) => r.status === "missing");
-  const exitCode = hasDiff || hasStrictMissing ? 1 : 0;
+  const exitCode = hasDiff || hasTimeout || hasStrictMissing ? 1 : 0;
 
   return { exitCode, runPrefix, results, lines };
 }

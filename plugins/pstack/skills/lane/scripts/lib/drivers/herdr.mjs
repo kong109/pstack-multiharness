@@ -703,6 +703,19 @@ function validateOpenOpts(opts) {
   if (typeof opts.cwd !== "string" || opts.cwd.length === 0) {
     throw new LaneError("error", "open requires a non-empty cwd");
   }
+  if (
+    opts.parentSession !== undefined &&
+    opts.parentSession !== null &&
+    typeof opts.parentSession !== "string"
+  ) {
+    throw new LaneError("error", "open parentSession must be a string or null");
+  }
+  if (typeof opts.parentSession === "string" && opts.parentSession.includes("\0")) {
+    throw new LaneError("error", "open parentSession must not contain NUL bytes");
+  }
+  if (opts.mode === "session" && typeof opts.parentSession === "string" && opts.parentSession.length > 0) {
+    throw new LaneError("error", "open cannot set parentSession in session mode");
+  }
   if (!Array.isArray(opts.windows) || opts.windows.length === 0) {
     throw new LaneError("error", "open requires a non-empty windows array");
   }
@@ -1644,6 +1657,63 @@ export function createDriver(deps = {}) {
   }
 
   /**
+   * @param {string | null} host
+   * @param {Record<string, any>} snapshot
+   * @param {OpenOpts} opts
+   * @returns {{ kind: "existing", workspaceId: string } | { kind: "create", label: string }}
+   */
+  function resolveWindowWorkspace(host, snapshot, opts) {
+    const workspaces = Array.isArray(snapshot.workspaces) ? snapshot.workspaces : [];
+    if (typeof opts.parentSession === "string" && opts.parentSession.length > 0) {
+      const existing = workspaces.find(
+        (w) => isPlainObject(w) && w.label === opts.parentSession && typeof w.workspace_id === "string",
+      );
+      if (existing) {
+        return { kind: "existing", workspaceId: existing.workspace_id };
+      }
+      return { kind: "create", label: opts.parentSession };
+    }
+
+    if (opts.group) {
+      let callerTabLabel = null;
+      let callerWorkspaceLabel = null;
+      if (host === null) {
+        const wsEnv = typeof env.HERDR_WORKSPACE_ID === "string" ? env.HERDR_WORKSPACE_ID.trim() : "";
+        const tabEnv = typeof env.HERDR_TAB_ID === "string" ? env.HERDR_TAB_ID.trim() : "";
+        if (wsEnv) {
+          const wsObj = workspaces.find((w) => isPlainObject(w) && w.workspace_id === wsEnv);
+          if (typeof wsObj?.label === "string") callerWorkspaceLabel = wsObj.label;
+        }
+        if (tabEnv) {
+          const tabObj = (Array.isArray(snapshot.tabs) ? snapshot.tabs : []).find(
+            (t) => isPlainObject(t) && t.tab_id === tabEnv,
+          );
+          if (typeof tabObj?.label === "string") callerTabLabel = tabObj.label;
+        }
+      }
+      const groupLabel = groupedSessionLabel({
+        callerTabLabel,
+        callerWorkspaceLabel,
+        project: opts.group.project,
+        isLocal: host === null,
+      });
+      const existingGroupWs = workspaces.find(
+        (w) => isPlainObject(w) && w.label === groupLabel && typeof w.workspace_id === "string",
+      );
+      if (existingGroupWs) {
+        return { kind: "existing", workspaceId: existingGroupWs.workspace_id };
+      }
+      return { kind: "create", label: groupLabel };
+    }
+
+    const targetWsId = pickExistingWorkspaceId(host, snapshot);
+    if (targetWsId) {
+      return { kind: "existing", workspaceId: targetWsId };
+    }
+    return { kind: "create", label: opts.name === "lane" ? "lane-workspace" : "lane" };
+  }
+
+  /**
    * @param {string} host
    * @param {string[]} argv
    * @param {{ cwd?: string, env?: Record<string, string>, timeoutMs?: number }} opts
@@ -2467,45 +2537,12 @@ export function createDriver(deps = {}) {
           }
         } else {
           const snapshot = await readSnapshot(host);
-          if (opts.group) {
-            let callerTabLabel = null;
-            let callerWorkspaceLabel = null;
-            if (host === null) {
-              const wsEnv = typeof env.HERDR_WORKSPACE_ID === "string" ? env.HERDR_WORKSPACE_ID.trim() : "";
-              const tabEnv = typeof env.HERDR_TAB_ID === "string" ? env.HERDR_TAB_ID.trim() : "";
-              if (wsEnv) {
-                const wsObj = (snapshot.workspaces ?? []).find((w) => isPlainObject(w) && w.workspace_id === wsEnv);
-                if (typeof wsObj?.label === "string") callerWorkspaceLabel = wsObj.label;
-              }
-              if (tabEnv) {
-                const tabObj = (snapshot.tabs ?? []).find((t) => isPlainObject(t) && t.tab_id === tabEnv);
-                if (typeof tabObj?.label === "string") callerTabLabel = tabObj.label;
-              }
-            }
-            const groupLabel = groupedSessionLabel({
-              callerTabLabel,
-              callerWorkspaceLabel,
-              project: opts.group.project,
-              isLocal: host === null,
-            });
-            const existingGroupWs = (snapshot.workspaces ?? []).find(
-              (w) => isPlainObject(w) && w.label === groupLabel && typeof w.workspace_id === "string",
-            );
-            if (existingGroupWs) {
-              workspaceId = existingGroupWs.workspace_id;
-              await createTabWindow(opts.windows[0], opts.name, Boolean(opts.focus));
-            } else {
-              await createWorkspaceWithFirstWindow(groupLabel, opts.name);
-            }
+          const target = resolveWindowWorkspace(host, snapshot, opts);
+          if (target.kind === "existing") {
+            workspaceId = target.workspaceId;
+            await createTabWindow(opts.windows[0], opts.name, Boolean(opts.focus));
           } else {
-            const targetWsId = pickExistingWorkspaceId(host, snapshot);
-            if (targetWsId) {
-              workspaceId = targetWsId;
-              await createTabWindow(opts.windows[0], opts.name, Boolean(opts.focus));
-            } else {
-              const bootstrapWsLabel = opts.name === "lane" ? "lane-workspace" : "lane";
-              await createWorkspaceWithFirstWindow(bootstrapWsLabel, opts.name);
-            }
+            await createWorkspaceWithFirstWindow(target.label, opts.name);
           }
           for (let wIdx = 1; wIdx < opts.windows.length; wIdx += 1) {
             const win = opts.windows[wIdx];

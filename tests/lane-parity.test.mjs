@@ -6820,3 +6820,247 @@ describe("issue #179 follow-ups: items 6-12", () => {
     expect(joinCheckedCasePath(symlinkBase, "sub/ok.txt")).toBe(join(symlinkBase, "sub", "ok.txt"));
   });
 });
+
+describe("issue #179 round 2 review fixes", () => {
+  test.skipIf(process.platform === "win32")(
+    "R1-1: tool exiting before timeout while a detached helper holds stdout/stderr open still times out promptly and stops Rex",
+    async () => {
+      const dir = makeTempDir("lp-179-r1-helper-pipe-");
+      const helperPidFile = join(dir, "helper.pid");
+      const laneScript = join(dir, "lane.mjs");
+      writeFileSync(
+        laneScript,
+        `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10_000)"], {
+  detached: true,
+  stdio: ["ignore", 1, 2],
+});
+writeFileSync(${JSON.stringify(helperPidFile)}, String(helper.pid), "utf8");
+helper.unref();
+process.exit(0);
+`,
+        "utf8",
+      );
+
+      const baselineFile = join(dir, "baseline.json");
+      writeFileSync(
+        baselineFile,
+        JSON.stringify({ version: 1, cases: { "pipe-hold": { exit: 0, stdout: "" } } }),
+        "utf8",
+      );
+
+      let rexStopped = false;
+      const startedAt = Date.now();
+      try {
+        const res = await Promise.race([
+          runParity({
+            cases: [{ name: "pipe-hold", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+            baseline: baselineFile,
+            laneEntry: { path: laneScript, exists: true },
+            nodePath: process.execPath,
+            toolTimeoutMs: 150,
+            rex: createFakeRex().adapter,
+            startRexServer: async ({ serverDirs, socketInfo }) => ({
+              address: socketInfo.address,
+              socketDir: socketInfo.socketDir,
+              env: buildRexServerEnv({ serverDirs, rexServer: socketInfo.address }),
+              isAlive: () => !rexStopped,
+              async stop() {
+                rexStopped = true;
+              },
+            }),
+            sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+          }),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("runParity hung past timeout while helper held stdio open")), 1_500),
+          ),
+        ]);
+
+        const elapsedMs = Date.now() - startedAt;
+        expect(elapsedMs).toBeLessThan(1_500);
+        expect(res.exitCode).toBe(1);
+        expect(res.results[0]).toMatchObject({ name: "pipe-hold", status: "timeout", tool: "lane" });
+        expect(rexStopped).toBe(true);
+      } finally {
+        if (existsSync(helperPidFile)) {
+          const helperPid = Number(readFileSync(helperPidFile, "utf8").trim());
+          if (helperPid > 0 && isPidAlive(helperPid)) {
+            try {
+              process.kill(helperPid, "SIGKILL");
+            } catch {
+            }
+          }
+        }
+      }
+    },
+  );
+
+  test("R1-2: static validateCase accepts {prefix} in written .workrex.yaml and --config while still refusing unsafe commands", () => {
+    expect(() =>
+      validateCase({
+        name: "prefix-in-workrex-yaml",
+        command: "add",
+        setup: [
+          [
+            "write",
+            ".workrex.yaml",
+            [
+              "main_branch: {prefix}-main",
+              "post_create:",
+              '  - "{stub} --marker {prefix}-hook.txt"',
+              "layouts:",
+              '  "{prefix}-lay":',
+              "    panes:",
+              '      - command: "exec {stub} --agent stub --"',
+              "",
+            ].join("\n"),
+          ],
+        ],
+        argv: ["add", "--layout", "{prefix}-lay", "{prefix}-a"],
+        compare: ["exit"],
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      validateCase({
+        name: "prefix-in-custom-config",
+        command: "add",
+        setup: [
+          [
+            "write",
+            "custom.yaml",
+            'main_branch: {prefix}-main\npost_create:\n  - "{stub} --marker {prefix}-custom.txt"\n',
+          ],
+        ],
+        argv: ["add", "--config", "custom.yaml", "{prefix}-a"],
+        compare: ["exit"],
+      }),
+    ).not.toThrow();
+
+    expectRefusal(
+      () =>
+        validateCase({
+          name: "prefix-still-refuses-bad-hook",
+          command: "add",
+          setup: [
+            ["write", ".workrex.yaml", 'post_create:\n  - "{stub} --marker {prefix}; id"\n'],
+          ],
+          argv: ["add", "{prefix}-a"],
+          compare: ["exit"],
+        }),
+      "disallowed-project-command",
+    );
+  });
+
+  test("R1-3: loadCases output passes cleanly into runParity({ cases }) while raw unknown keys stay refused", async () => {
+    const dir = makeTempDir("lp-179-r1-loadcases-");
+    const casesDir = join(dir, "cases");
+    mkdirSync(casesDir, { recursive: true });
+    writeFileSync(
+      join(casesDir, "list.mjs"),
+      `export const cases = [{ name: "loaded-list", command: "list", setup: [], argv: ["list"], compare: ["exit", "stdout"] }];\n`,
+      "utf8",
+    );
+
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake\n", "utf8");
+    const baselineFile = join(dir, "baseline.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({ version: 1, cases: { "loaded-list": { exit: 0, stdout: "ok\n" } } }),
+      "utf8",
+    );
+
+    const loaded = await loadCases(casesDir);
+    const res = await runParity({
+      cases: loaded,
+      baseline: baselineFile,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: createFakeRex().adapter,
+      execTool: () => ({ code: 0, stdout: "ok\n", stderr: "" }),
+    });
+    expect(res.exitCode).toBe(0);
+    expect(res.results).toHaveLength(1);
+    expect(res.results[0]).toMatchObject({ name: "loaded-list", status: "same" });
+
+    await expect(
+      runParity({
+        cases: [
+          {
+            name: "raw-mode-refused",
+            command: "list",
+            setup: [],
+            argv: ["list"],
+            compare: ["exit"],
+            mode: "lane-only",
+          },
+        ],
+        baseline: baselineFile,
+        laneEntry: { path: laneEntryPath, exists: true },
+        rex: createFakeRex().adapter,
+        execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+      }),
+    ).rejects.toMatchObject({ code: "unknown-case-field" });
+
+    loaded[0].env = { LEAK: "1" };
+    await expect(
+      runParity({
+        cases: loaded,
+        baseline: baselineFile,
+        laneEntry: { path: laneEntryPath, exists: true },
+        rex: createFakeRex().adapter,
+        execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+      }),
+    ).rejects.toMatchObject({ code: "unknown-case-field" });
+  });
+
+  test("R1-4: failed resetSessions after a tool timeout aborts the run instead of running later cases on a dirty server", async () => {
+    const dir = makeTempDir("lp-179-r1-dirty-reset-");
+    const laneScript = join(dir, "lane.mjs");
+    writeFileSync(laneScript, "// fake\n", "utf8");
+    const baselineFile = join(dir, "baseline.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({
+        version: 1,
+        cases: {
+          "first-timeout": { exit: 0 },
+          "second-case": { exit: 0 },
+        },
+      }),
+      "utf8",
+    );
+
+    const baseRex = createFakeRex();
+    const dirtyRex = {
+      ...baseRex.adapter,
+      resetSessions() {
+        throw new Error("Rex session reset left surviving sessions: stale-session");
+      },
+    };
+
+    let toolCalls = 0;
+    await expect(
+      runParity({
+        cases: [
+          { name: "first-timeout", command: "list", setup: [], argv: ["list", "--all"], compare: ["exit"] },
+          { name: "second-case", command: "list", setup: [], argv: ["list"], compare: ["exit"] },
+        ],
+        baseline: baselineFile,
+        laneEntry: { path: laneScript, exists: true },
+        toolTimeoutMs: 150,
+        rex: dirtyRex,
+        execTool: ({ argv }) => {
+          toolCalls += 1;
+          if (argv.includes("--all")) {
+            throw new ParityTimeoutError("lane", argv, 150);
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow(/Rex session reset left surviving sessions: stale-session/);
+
+    expect(toolCalls).toBe(1);
+  });
+});

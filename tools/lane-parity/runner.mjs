@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expandCase, loadCases } from "./cases.mjs";
+import { LOADED_CASE_META, expandCase, loadCases } from "./cases.mjs";
 import { compareFacts, detectLeakage, formatCaseLine } from "./compare.mjs";
 import {
   assertLaunchGuard,
@@ -188,6 +188,7 @@ function defaultExecTool({
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let childExited = false;
     let settled = false;
 
     child.stdout.setEncoding("utf8");
@@ -213,6 +214,11 @@ function defaultExecTool({
         child.kill("SIGKILL");
       } catch {
       }
+      if (childExited) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(new ParityTimeoutError(tool, argv, timeoutMs));
+      }
     }, timeoutMs);
 
     child.once("error", (err) => {
@@ -220,6 +226,7 @@ function defaultExecTool({
     });
 
     child.once("exit", () => {
+      childExited = true;
       const sig = typeof getInterruptedSignal === "function" ? getInterruptedSignal() : null;
       if (sig) {
         child.stdout?.destroy();
@@ -477,21 +484,32 @@ function readBaselineFile(filePath) {
   return parsed;
 }
 
+function stripLoadedCaseMeta(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item) || !item[LOADED_CASE_META]) {
+    return { rawItem: item, source: undefined };
+  }
+  const { mode: _mode, hasHost: _hasHost, laneOnlyReason: _reason, source, ...rawItem } = item;
+  return { rawItem, source };
+}
+
 function normalizeInputCases(rawCases) {
   const loaded = [];
   const seenNames = new Set();
   for (const item of rawCases) {
-    const meta = validateCase(item);
-    if (seenNames.has(item.name)) {
-      throw new ParityRefusalError("duplicate-case-name", `duplicate parity case name "${item.name}"`);
+    const { rawItem, source } = stripLoadedCaseMeta(item);
+    const meta = validateCase(rawItem);
+    if (seenNames.has(rawItem.name)) {
+      throw new ParityRefusalError("duplicate-case-name", `duplicate parity case name "${rawItem.name}"`);
     }
-    seenNames.add(item.name);
-    loaded.push({
-      ...item,
+    seenNames.add(rawItem.name);
+    const normalized = {
+      ...rawItem,
       mode: meta.mode,
       hasHost: meta.hasHost,
       laneOnlyReason: meta.reason,
-    });
+    };
+    if (source !== undefined) normalized.source = source;
+    loaded.push(normalized);
   }
   return loaded;
 }
@@ -640,6 +658,11 @@ export async function runParity(options = {}) {
         if (activeToolChild) {
           try {
             activeToolChild.kill("SIGKILL");
+          } catch {
+          }
+          try {
+            activeToolChild.stdout?.destroy();
+            activeToolChild.stderr?.destroy();
           } catch {
           }
           activeToolChild = null;
@@ -1118,8 +1141,10 @@ export async function runParity(options = {}) {
             slotCleanupError = err;
           }
         }
+        if (slotCleanupError && (!slotError || slotError instanceof ParityTimeoutError)) {
+          throw slotCleanupError;
+        }
         if (slotError) throw slotError;
-        if (slotCleanupError) throw slotCleanupError;
       }
     };
 

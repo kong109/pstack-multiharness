@@ -2681,6 +2681,24 @@ export function classifyInvocation(argv, opts = {}) {
   };
 }
 
+const STATIC_PLACEHOLDER_PREFIX = "lp-00000000";
+
+function expandStaticPrefix(value, { nodePath = null, stubPath = null } = {}) {
+  if (typeof value !== "string" || (nodePath && stubPath)) return value;
+  return value.replaceAll("{prefix}", STATIC_PLACEHOLDER_PREFIX);
+}
+
+function validateWrittenProjectConfig(rawContent, filePath, opts = {}) {
+  const expanded = expandStaticPrefix(rawContent, opts);
+  const parsed = parseYamlStrict(expanded, filePath);
+  return validateProjectConfigObject(parsed, {
+    allowedAgents: opts.allowedAgents ?? ALLOWED_STUB_AGENTS,
+    nodePath: opts.nodePath ?? null,
+    stubPath: opts.stubPath ?? null,
+    filePath,
+  });
+}
+
 export function validateSetupStep(step, opts = {}) {
   if (!Array.isArray(step) || step.length === 0 || !step.every((s) => typeof s === "string")) {
     throw new ParityRefusalError(
@@ -2717,13 +2735,7 @@ export function validateSetupStep(step, opts = {}) {
     validateWrittenRelPath(step[1]);
     const normPath = posix.normalize(step[1].replace(/\\/g, "/"));
     if (PROJECT_CONFIG_NAMES.has(posix.basename(normPath))) {
-      const parsed = parseYamlStrict(step[2], step[1]);
-      validateProjectConfigObject(parsed, {
-        allowedAgents: opts.allowedAgents ?? ALLOWED_STUB_AGENTS,
-        nodePath: opts.nodePath ?? null,
-        stubPath: opts.stubPath ?? null,
-        filePath: step[1],
-      });
+      validateWrittenProjectConfig(step[2], step[1], opts);
     }
     return { kind: "write" };
   }
@@ -2916,11 +2928,11 @@ export function validateCase(parityCase, opts = {}) {
       if (typeof cfgPath !== "string" || cfgPath.length === 0) continue;
       const normCfg = posix.normalize(cfgPath.replace(/\\/g, "/"));
       if (writtenFiles.has(normCfg)) {
-        const parsed = parseYamlStrict(writtenFiles.get(normCfg), cfgPath);
-        const res = validateProjectConfigObject(parsed, {
-          ...projectConfigOpts,
-          filePath: cfgPath,
-        });
+        const res = validateWrittenProjectConfig(
+          writtenFiles.get(normCfg),
+          cfgPath,
+          projectConfigOpts,
+        );
         for (const name of res.layouts) explicitLayouts.add(name);
       }
     }
@@ -2930,7 +2942,8 @@ export function validateCase(parityCase, opts = {}) {
           ? explicitLayouts
           : new Set([...repoRootLayoutsByFile.values()].flatMap((s) => [...s]));
       for (const layoutName of layoutNames) {
-        if (!activeLayouts.has(layoutName)) {
+        const resolvedLayoutName = expandStaticPrefix(layoutName, projectConfigOpts);
+        if (!activeLayouts.has(resolvedLayoutName)) {
           throw new ParityRefusalError(
             "unknown-layout",
             `requested layout "${layoutName}" is not defined in a validated project config`,
@@ -2988,11 +3001,7 @@ export function validateCase(parityCase, opts = {}) {
       const normPath = posix.normalize(step[1].replace(/\\/g, "/"));
       writtenFiles.set(normPath, step[2]);
       if (posix.dirname(normPath) === "." && PROJECT_CONFIG_NAMES.has(posix.basename(normPath))) {
-        const parsed = parseYamlStrict(step[2], step[1]);
-        const res = validateProjectConfigObject(parsed, {
-          ...projectConfigOpts,
-          filePath: step[1],
-        });
+        const res = validateWrittenProjectConfig(step[2], step[1], projectConfigOpts);
         repoRootLayoutsByFile.set(normPath, res.layouts);
       }
     } else if (step[0] === "{tool}") {

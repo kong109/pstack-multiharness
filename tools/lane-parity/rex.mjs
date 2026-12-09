@@ -18,15 +18,17 @@ import { tmpdir } from "node:os";
 import { delimiter as PATH_DELIMITER, isAbsolute, join, resolve } from "node:path";
 
 import {
+  assertAllowedShell,
   assertWindowsRexPipeAddress,
   buildRexServerEnv,
   buildServerGitConfig,
   buildWindowsRexPipeAddress,
+  resolveAllowedShell,
+  resolveWindowsSystemRoot,
 } from "./env.mjs";
 import { assertSocketInsideDir } from "./path-guard.mjs";
 import { ParityRefusalError } from "./policy.mjs";
 
-const ALLOWED_SYSTEM_SHELLS = new Set(["/bin/zsh", "/bin/bash", "/bin/sh"]);
 export const MIN_READY_POLL_INTERVAL_MS = 1_000;
 
 function isExecutableFile(filePath) {
@@ -455,11 +457,19 @@ function countSessionBlocks(session) {
   return 0;
 }
 
-function shellBlock(cwd, shell) {
+function shellBlock(cwd, shell, { platform = process.platform } = {}) {
+  let command;
+  if (platform === "win32") {
+    command = shell.toLowerCase().endsWith("\\powershell.exe")
+      ? [shell, "-NoLogo", "-NoProfile"]
+      : [shell];
+  } else {
+    command = [shell, "-l"];
+  }
   const options = {
     shell: "none",
     login: false,
-    command: [shell, "-l"],
+    command,
   };
   if (cwd) options.cwd = cwd;
   return {
@@ -479,13 +489,26 @@ export function createRexAdapter({
   timeoutMs = 15_000,
   platform = process.platform,
   runId,
+  dirExists,
 } = {}) {
   assertRunOwnedSocket(server, socketDir, { platform, runId });
 
-  const shell =
-    typeof serverEnv.SHELL === "string" && ALLOWED_SYSTEM_SHELLS.has(serverEnv.SHELL)
-      ? serverEnv.SHELL
-      : "/bin/sh";
+  let shell;
+  if (platform === "win32") {
+    const systemRoot = resolveWindowsSystemRoot(
+      serverEnv,
+      dirExists ? { dirExists } : undefined,
+    );
+    shell =
+      serverEnv.SHELL !== undefined
+        ? assertAllowedShell(serverEnv.SHELL, { platform: "win32", systemRoot })
+        : resolveAllowedShell({ shell: undefined, platform: "win32", systemRoot });
+  } else {
+    shell =
+      serverEnv.SHELL !== undefined
+        ? assertAllowedShell(serverEnv.SHELL, { platform })
+        : "/bin/sh";
+  }
 
   function runRex(args, opts = {}) {
     assertRunOwnedSocket(server, socketDir, { platform, runId });
@@ -520,7 +543,7 @@ export function createRexAdapter({
           initial_windows: [
             {
               window_label: "init",
-              layout: shellBlock(cwd, shell),
+              layout: shellBlock(cwd, shell, { platform }),
             },
           ],
         },
@@ -555,7 +578,7 @@ export function createRexAdapter({
         {
           session_id: sessionId,
           window_label: label,
-          layout: shellBlock(cwd, shell),
+          layout: shellBlock(cwd, shell, { platform }),
           focus: false,
         },
         { cwd },
@@ -654,17 +677,23 @@ export function createRexAdapter({
   };
 }
 
-function canonComparePath(p) {
+function canonComparePath(p, { platform = process.platform } = {}) {
   if (typeof p !== "string" || p.length === 0) return "";
   const abs = resolve(p);
+  let out;
   try {
-    return realpathSync(abs);
+    out = realpathSync(abs);
   } catch {
-    return abs;
+    out = abs;
   }
+  return platform === "win32" ? out.toLowerCase() : out;
 }
 
-export function assertPaneIsolationReport(report, expectedEnv = {}) {
+export function assertPaneIsolationReport(
+  report,
+  expectedEnv = {},
+  { platform = process.platform } = {},
+) {
   if (!report || typeof report !== "object") {
     throw new ParityRefusalError(
       "rex-pane-isolation-failed",
@@ -674,8 +703,8 @@ export function assertPaneIsolationReport(report, expectedEnv = {}) {
 
   for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
     if (!expectedEnv[key]) continue;
-    const actual = canonComparePath(report[key]);
-    const expected = canonComparePath(expectedEnv[key]);
+    const actual = canonComparePath(report[key], { platform });
+    const expected = canonComparePath(expectedEnv[key], { platform });
     if (!actual || actual !== expected) {
       throw new ParityRefusalError(
         "rex-pane-isolation-failed",
@@ -692,8 +721,8 @@ export function assertPaneIsolationReport(report, expectedEnv = {}) {
   }
 
   if (expectedEnv.GIT_CONFIG_GLOBAL && report.GIT_CONFIG_GLOBAL !== undefined) {
-    const actualGit = canonComparePath(report.GIT_CONFIG_GLOBAL);
-    const expectedGit = canonComparePath(expectedEnv.GIT_CONFIG_GLOBAL);
+    const actualGit = canonComparePath(report.GIT_CONFIG_GLOBAL, { platform });
+    const expectedGit = canonComparePath(expectedEnv.GIT_CONFIG_GLOBAL, { platform });
     if (!actualGit || actualGit !== expectedGit) {
       throw new ParityRefusalError(
         "rex-pane-isolation-failed",
@@ -732,6 +761,7 @@ export async function verifyRexPaneIsolation({
   probeDir,
   prefix = "lp-probe",
   timeoutMs = 10_000,
+  platform = process.platform,
 } = {}) {
   mkdirSync(probeDir, { recursive: true });
   const outFile = join(probeDir, "pane-isolation.env");
@@ -742,16 +772,56 @@ export async function verifyRexPaneIsolation({
   const session = rexAdapter.createSession(`${prefix}-probe`, probeDir);
   try {
     const pane = rexAdapter.createCasePane(session.sessionId, "probe-0", probeDir);
-    const quoteSingle = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-    const cmd = [
-      `printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_STATE_HOME=%s\\nXDG_CACHE_HOME=%s\\nREX_SERVER=%s\\nGIT_CONFIG_GLOBAL=%s\\nGIT_CONFIG_NOSYSTEM=%s\\nWORKREX=%s\\nLANE=%s\\n'`,
-      `"$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$REX_SERVER" "$GIT_CONFIG_GLOBAL" "$GIT_CONFIG_NOSYSTEM"`,
-      `"$(command -v workrex 2>/dev/null || true)"`,
-      `"$(command -v lane 2>/dev/null || true)"`,
-      `> ${quoteSingle(tmpFile)} && mv ${quoteSingle(tmpFile)} ${quoteSingle(outFile)}`,
-    ].join(" ");
+    let cmd;
+    if (platform === "win32") {
+      const quotePs = (s) => `'${String(s).replace(/'/g, "''")}'`;
+      const isCmd =
+        typeof serverEnv.SHELL === "string" && serverEnv.SHELL.toLowerCase().endsWith("\\cmd.exe");
+      if (isCmd) {
+        if (/["%&|<>^\r\n]/.test(tmpFile) || /["%&|<>^\r\n]/.test(outFile)) {
+          throw new ParityRefusalError(
+            "rex-pane-isolation-failed",
+            "Rex pane isolation probe path contains unsafe cmd.exe metacharacters",
+          );
+        }
+        cmd = [
+          `set "_LP_W="`,
+          `set "_LP_L="`,
+          `for /f "delims=" %i in ('where workrex 2^>nul') do @if not defined _LP_W set "_LP_W=%i"`,
+          `for /f "delims=" %i in ('where lane 2^>nul') do @if not defined _LP_L set "_LP_L=%i"`,
+          `> "${tmpFile}" echo HOME=%HOME%`,
+          `>> "${tmpFile}" echo XDG_CONFIG_HOME=%XDG_CONFIG_HOME%`,
+          `>> "${tmpFile}" echo XDG_STATE_HOME=%XDG_STATE_HOME%`,
+          `>> "${tmpFile}" echo XDG_CACHE_HOME=%XDG_CACHE_HOME%`,
+          `>> "${tmpFile}" echo REX_SERVER=%REX_SERVER%`,
+          `>> "${tmpFile}" echo GIT_CONFIG_GLOBAL=%GIT_CONFIG_GLOBAL%`,
+          `>> "${tmpFile}" echo GIT_CONFIG_NOSYSTEM=%GIT_CONFIG_NOSYSTEM%`,
+          `if defined _LP_W >> "${tmpFile}" echo WORKREX=%_LP_W%`,
+          `if not defined _LP_W >> "${tmpFile}" echo WORKREX=`,
+          `if defined _LP_L >> "${tmpFile}" echo LANE=%_LP_L%`,
+          `if not defined _LP_L >> "${tmpFile}" echo LANE=`,
+          `move /Y "${tmpFile}" "${outFile}"`,
+        ].join("\r\n");
+      } else {
+        cmd = [
+          `$w = (Get-Command workrex -ErrorAction SilentlyContinue | Select-Object -First 1).Source;`,
+          `$l = (Get-Command lane -ErrorAction SilentlyContinue | Select-Object -First 1).Source;`,
+          `@("HOME=$env:HOME","XDG_CONFIG_HOME=$env:XDG_CONFIG_HOME","XDG_STATE_HOME=$env:XDG_STATE_HOME","XDG_CACHE_HOME=$env:XDG_CACHE_HOME","REX_SERVER=$env:REX_SERVER","GIT_CONFIG_GLOBAL=$env:GIT_CONFIG_GLOBAL","GIT_CONFIG_NOSYSTEM=$env:GIT_CONFIG_NOSYSTEM","WORKREX=$w","LANE=$l") | Set-Content -LiteralPath ${quotePs(tmpFile)} -Encoding UTF8;`,
+          `Move-Item -Force -LiteralPath ${quotePs(tmpFile)} -Destination ${quotePs(outFile)}`,
+        ].join(" ");
+      }
+    } else {
+      const quoteSingle = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+      cmd = [
+        `printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_STATE_HOME=%s\\nXDG_CACHE_HOME=%s\\nREX_SERVER=%s\\nGIT_CONFIG_GLOBAL=%s\\nGIT_CONFIG_NOSYSTEM=%s\\nWORKREX=%s\\nLANE=%s\\n'`,
+        `"$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$REX_SERVER" "$GIT_CONFIG_GLOBAL" "$GIT_CONFIG_NOSYSTEM"`,
+        `"$(command -v workrex 2>/dev/null || true)"`,
+        `"$(command -v lane 2>/dev/null || true)"`,
+        `> ${quoteSingle(tmpFile)} && mv ${quoteSingle(tmpFile)} ${quoteSingle(outFile)}`,
+      ].join(" ");
+    }
 
-    rexAdapter.blockCall(pane.blockId, "write", { data: `${cmd}\n` });
+    rexAdapter.blockCall(pane.blockId, "write", { data: `${cmd}${platform === "win32" ? "\r\n" : "\n"}` });
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline && !existsSync(outFile)) {
@@ -765,7 +835,7 @@ export async function verifyRexPaneIsolation({
       );
     }
 
-    const raw = readFileSync(outFile, "utf8");
+    const raw = readFileSync(outFile, "utf8").replace(/^\uFEFF/, "");
     const report = {};
     for (const line of raw.split(/\r?\n/)) {
       const idx = line.indexOf("=");
@@ -773,7 +843,7 @@ export async function verifyRexPaneIsolation({
       report[line.slice(0, idx)] = line.slice(idx + 1);
     }
 
-    assertPaneIsolationReport(report, serverEnv);
+    assertPaneIsolationReport(report, serverEnv, { platform });
     return report;
   } finally {
     rmSync(outFile, { force: true });

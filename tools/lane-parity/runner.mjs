@@ -26,6 +26,7 @@ import {
   buildRunGitConfig,
   buildToolConfigs,
   buildToolEnv,
+  buildWindowsRexPipeAddress,
   readSourceEnv,
   resolveLaneEntry,
   resolveMuxBinary,
@@ -698,6 +699,7 @@ export async function runParity(options = {}) {
       ? `${options.prefix}${rand}`
       : `${options.prefix}-${rand}`
     : `lp-${rand}`;
+  const rexRunId = runPrefix.replace(/[^A-Za-z0-9_-]/g, "-");
 
   const needsAnyToolExecution = needsWorkrex || needsLane;
   const runRootBase = host ? (process.platform === "win32" ? tmpdir() : "/tmp") : tmpdir();
@@ -901,7 +903,7 @@ export async function runParity(options = {}) {
         if (options.rex) {
           rexAdapter = options.rex;
           if (typeof options.startRexServer === "function") {
-            const ownedSocketInfo = createShortSocketDir();
+            const ownedSocketInfo = createShortSocketDir({ runId: rexRunId });
             ownedSocketDir = ownedSocketInfo.socketDir;
             const serverDirs = {
               home: join(runRoot, "_rex", "h"),
@@ -920,6 +922,7 @@ export async function runParity(options = {}) {
               sourceEnv: srcEnv,
               readyTimeoutMs: options.rexReadyTimeoutMs,
               socketInfo: ownedSocketInfo,
+              runId: rexRunId,
               onHandle: recordHandle,
             });
             rexSocketDir = assertRunCreatedSocketDir(rexServerHandle?.socketDir, {
@@ -930,7 +933,10 @@ export async function runParity(options = {}) {
           } else {
             ownedSocketDir = ensureRealDir(join(runRoot, "_sock"));
             rexSocketDir = ownedSocketDir;
-            const defaultSocketAddr = `unix://${join(rexSocketDir, "s.sock")}`;
+            const defaultSocketAddr =
+              process.platform === "win32"
+                ? buildWindowsRexPipeAddress(rexRunId)
+                : `unix://${join(rexSocketDir, "s.sock")}`;
             rexServer = rexServer ?? defaultSocketAddr;
             let fakeStopped = false;
             rexServerHandle = {
@@ -944,7 +950,7 @@ export async function runParity(options = {}) {
           }
         } else {
           resolvedRexBin = resolveRexBinary({ rexBin: options.rexBin, sourceEnv: srcEnv });
-          const ownedSocketInfo = createShortSocketDir();
+          const ownedSocketInfo = createShortSocketDir({ runId: rexRunId });
           ownedSocketDir = ownedSocketInfo.socketDir;
           const serverDirs = {
             home: join(runRoot, "_rex", "h"),
@@ -964,6 +970,7 @@ export async function runParity(options = {}) {
             sourceEnv: srcEnv,
             readyTimeoutMs: options.rexReadyTimeoutMs,
             socketInfo: ownedSocketInfo,
+            runId: rexRunId,
             onHandle: recordHandle,
           });
           assertNotInterrupted();
@@ -977,6 +984,7 @@ export async function runParity(options = {}) {
             server: rexServer,
             socketDir: rexSocketDir,
             serverEnv: rexServerHandle.env ?? {},
+            runId: rexRunId,
           });
         }
 
@@ -1203,6 +1211,7 @@ export async function runParity(options = {}) {
             worktreeDir,
             ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
             rexServer,
+            rexRunId,
             socketDir: rexSocketDir,
             isRexServerRunning: () => Boolean(rexServerHandle?.isAlive()),
             nodeRoots,

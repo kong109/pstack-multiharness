@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   accessSync,
   closeSync,
@@ -16,7 +17,12 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter as PATH_DELIMITER, isAbsolute, join, resolve } from "node:path";
 
-import { buildRexServerEnv, buildServerGitConfig } from "./env.mjs";
+import {
+  assertWindowsRexPipeAddress,
+  buildRexServerEnv,
+  buildServerGitConfig,
+  buildWindowsRexPipeAddress,
+} from "./env.mjs";
 import { assertSocketInsideDir } from "./path-guard.mjs";
 import { ParityRefusalError } from "./policy.mjs";
 
@@ -74,7 +80,11 @@ function parseJsonOutput(label, stdout) {
   }
 }
 
-export function assertRunOwnedSocket(server, socketDir) {
+export function assertRunOwnedSocket(server, socketDir, { platform = process.platform, runId } = {}) {
+  if (platform === "win32") {
+    assertWindowsRexPipeAddress(server, runId);
+    return;
+  }
   if (typeof server !== "string" || !server.startsWith("unix://")) {
     throw new ParityRefusalError(
       "invalid-rex-server",
@@ -138,13 +148,32 @@ export function resolveRexBinary({ rexBin, sourceEnv = {} } = {}) {
   return null;
 }
 
-export function createShortSocketDir() {
-  const base = process.platform === "win32" ? tmpdir() : "/tmp";
+export function createShortSocketDir({ platform = process.platform, runId } = {}) {
+  const base = platform === "win32" ? tmpdir() : "/tmp";
   const rawDir = mkdtempSync(join(base, "rx"));
   const socketDir = realpathSync(rawDir);
   const socketPath = join(socketDir, "s.sock");
 
-  if (process.platform !== "win32" && Buffer.byteLength(socketPath) >= 104) {
+  if (platform === "win32") {
+    const effectiveRunId = runId ?? `lp-${randomBytes(4).toString("hex")}`;
+    let address;
+    try {
+      address = buildWindowsRexPipeAddress(effectiveRunId);
+    } catch (err) {
+      rmSync(socketDir, { recursive: true, force: true });
+      throw err;
+    }
+    return {
+      socketDir,
+      socketPath,
+      address,
+      runId: effectiveRunId,
+      stateDir: join(socketDir, "state"),
+      emptyConfigPath: join(socketDir, "empty.conf"),
+    };
+  }
+
+  if (Buffer.byteLength(socketPath) >= 104) {
     rmSync(socketDir, { recursive: true, force: true });
     throw new ParityRefusalError(
       "socket-path-too-long",
@@ -233,6 +262,8 @@ export async function startRexServer({
   socketInfo = null,
   onHandle = null,
   exec = defaultExec,
+  platform = process.platform,
+  runId,
 } = {}) {
   const resolvedBin = resolveRexBinary({ rexBin, sourceEnv });
   if (!resolvedBin) {
@@ -244,7 +275,8 @@ export async function startRexServer({
     Number.isFinite(readyPollIntervalMs) ? readyPollIntervalMs : MIN_READY_POLL_INTERVAL_MS,
   );
   const createdSocketDir = !socketInfo;
-  const sock = socketInfo ?? createShortSocketDir();
+  const sock = socketInfo ?? createShortSocketDir({ platform, runId });
+  const effectiveRunId = runId ?? sock.runId;
 
   for (const dir of [
     sock.stateDir,
@@ -267,6 +299,8 @@ export async function startRexServer({
     serverDirs,
     rexServer: sock.address,
     sourceEnv,
+    platform,
+    runId: effectiveRunId,
   });
 
   const logPath = join(sock.socketDir, "server.log");
@@ -314,6 +348,7 @@ export async function startRexServer({
 
   const handle = {
     address: sock.address,
+    runId: effectiveRunId,
     socketPath: sock.socketPath,
     socketDir: sock.socketDir,
     stateDir: sock.stateDir,
@@ -442,8 +477,10 @@ export function createRexAdapter({
   serverEnv = {},
   exec = defaultExec,
   timeoutMs = 15_000,
+  platform = process.platform,
+  runId,
 } = {}) {
-  assertRunOwnedSocket(server, socketDir);
+  assertRunOwnedSocket(server, socketDir, { platform, runId });
 
   const shell =
     typeof serverEnv.SHELL === "string" && ALLOWED_SYSTEM_SHELLS.has(serverEnv.SHELL)
@@ -451,7 +488,7 @@ export function createRexAdapter({
       : "/bin/sh";
 
   function runRex(args, opts = {}) {
-    assertRunOwnedSocket(server, socketDir);
+    assertRunOwnedSocket(server, socketDir, { platform, runId });
     const fullArgs = ["--autostart=false", "-S", server, ...args];
     const res = exec(rexBin, fullArgs, {
       cwd: opts.cwd,

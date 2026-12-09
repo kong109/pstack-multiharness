@@ -1818,6 +1818,12 @@ const TARGET_CONTEXT_ROWS = [
     target: "other-repo-invalid-cfg",
     force: true,
   },
+  {
+    name: "caller-invalid-cfg -> other-repo valid target removes cleanly without --force",
+    caller: "caller-invalid-cfg",
+    target: "other-repo-valid-from-invalid-caller",
+    force: false,
+  },
 ];
 
 for (const row of TARGET_CONTEXT_ROWS) {
@@ -2094,10 +2100,103 @@ for (const row of TARGET_CONTEXT_ROWS) {
           expect(existsSync(wtB)).toBe(true);
           expect(branchExistsLocal(repoB, "bad-b")).toBe(true);
         }
+      } else if (row.target === "other-repo-valid-from-invalid-caller") {
+        await writeRelFile(repoA, ".lane.yaml", "main_branch: [broken\n");
+        const wtB = await addWorktree(
+          repoB,
+          join(tmp, "repo-b__worktrees", "valid-b"),
+          "valid-b",
+          "trunk",
+        );
+        await registerLocal(repoB, projB, "valid-b", wtB, "valid-b", "trunk");
+
+        const res = await runLane(["remove", `${projB}:valid-b`], {
+          cwd: repoA,
+          rootDir: tmp,
+        });
+        expect(res.code).toBe(0);
+        expect(existsSync(wtB)).toBe(false);
+        expect(branchExistsLocal(repoB, "valid-b")).toBe(false);
       }
     });
   }, 15_000);
 }
+
+test("cross-repo reachable remote remove attaches pointer for target config, ignores, and --keep-branch", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, { handle: "rem-cross", branch: "rem-cross" });
+    await writeRelFile(remote.localRepo, ".lane.yaml", "confirm_unmerged_removal: false\n");
+    await writeRelFile(remote.localRepo, ".git/info/exclude", "excluded.tmp\n");
+    await commitFile(remote.hostWorktree, "feat.txt", "remote work\n", "remote unmerged commit");
+    await writeRelFile(remote.hostWorktree, "excluded.tmp", "ignored in repoA\n");
+
+    const repoB = await initRepo(join(tmp, "repo-b"), {
+      ".lane.yaml": "confirm_unmerged_removal: true\n",
+    });
+
+    const resUnm = await runLane(["remove", `${remote.project}:rem-cross`], {
+      cwd: repoB,
+      rootDir: tmp,
+      driver: remote.driver,
+    });
+    expect(resUnm.code).toBe(0);
+    expect(resUnm.stdout).not.toContain("Are you sure you want to continue?");
+    expect(resUnm.stdout).toContain("✓ Removed remote workspace 'rem-cross' from 'box'\n");
+    expect(existsSync(remote.hostWorktree)).toBe(false);
+
+    const remoteKeep = await setupRemoteFixtures(tmp, {
+      handle: "rem-keep",
+      branch: "rem-keep",
+    });
+    await commitFile(remoteKeep.hostWorktree, "keep.txt", "keep work\n", "keep commit");
+    const resKeep = await runLane(["remove", "--keep-branch", `${remoteKeep.project}:rem-keep`], {
+      cwd: repoB,
+      rootDir: tmp,
+      driver: remoteKeep.driver,
+    });
+    expect(resKeep.code).toBe(0);
+    expect(resKeep.stdout).toContain("✓ Kept branch 'rem-keep' locally\n");
+    expect(resKeep.stdout).toContain("✓ Removed remote workspace 'rem-keep' from 'box'\n");
+    expect(existsSync(remoteKeep.hostWorktree)).toBe(false);
+    expect(branchExistsLocal(remoteKeep.localRepo, "rem-keep")).toBe(true);
+    expect(branchExistsLocal(repoB, "rem-keep")).toBe(false);
+  });
+}, 15_000);
+
+test("cross-repo reachable remote --keep-branch refuses cleanly when repoRoot is null instead of leaking caller cwd", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, { handle: "rem-noroot", branch: "rem-noroot" });
+    const env = await makeContext({ cwd: remote.localRepo, rootDir: tmp, driver: remote.driver });
+    const ptrs = await listPointers(env.ctx);
+    const ptr = ptrs.find((p) => p.handle === "rem-noroot");
+    expect(ptr).toBeTruthy();
+    const ptrDir = join(tmp, ".xdg-state/lane/pointers");
+    const { readdir, writeFile } = await import("node:fs/promises");
+    for (const file of await readdir(ptrDir)) {
+      const full = join(ptrDir, file);
+      const data = JSON.parse(await readFile(full, "utf8"));
+      if (data.handle === "rem-noroot") {
+        delete data.controllerRoot;
+        await writeFile(full, JSON.stringify(data));
+      }
+    }
+
+    const repoB = await initRepo(join(tmp, "repo-b"));
+    git(repoB, ["remote", "add", "origin", remote.originReal]);
+
+    const res = await runLane(["remove", "--keep-branch", `${remote.project}:rem-noroot`], {
+      cwd: repoB,
+      rootDir: tmp,
+      driver: remote.driver,
+    });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(
+      "Cannot keep branch for remote workspace 'rem-noroot': run from inside the project's local repository",
+    );
+    expect(branchExistsLocal(repoB, "rem-noroot")).toBe(false);
+    expect(existsSync(remote.hostWorktree)).toBe(true);
+  });
+}, 15_000);
 
 test("unmerged branch in main worktree refuses exit 1 without prompting; confirmed unmerged runs after safe targets", async () => {
   await withTempDir(async (tmp) => {

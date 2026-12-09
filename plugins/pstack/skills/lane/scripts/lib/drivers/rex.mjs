@@ -2005,6 +2005,17 @@ export function createDriver(deps = {}) {
           throw new LaneError("error", "each window requires at least one pane");
         }
       }
+      if (opts.parentSession !== undefined && opts.parentSession !== null && typeof opts.parentSession !== "string") {
+        throw new LaneError("error", "open parentSession must be a string or null");
+      }
+      const trimmedParent =
+        typeof opts.parentSession === "string"
+          ? opts.parentSession.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+          : "";
+      const requestedParent = trimmedParent.length > 0 ? trimmedParent : null;
+      if (opts.mode === "session" && requestedParent !== null) {
+        throw new LaneError("error", "open cannot set parentSession in session mode");
+      }
 
       const apiRevision = await resolveApiRevision(host);
       const builtWindows = opts.windows.map((win, idx) => {
@@ -2098,6 +2109,20 @@ export function createDriver(deps = {}) {
         return createdSessionId;
       }
 
+      /**
+       * @param {string} label
+       * @returns {Promise<{ kind: "existing", sessionId: string } | { kind: "create", label: string }>}
+       */
+      async function resolveNamedSessionTarget(label) {
+        const sessions = await listSessions(host);
+        const match = sessions.find((s) => (s?.label ?? s?.name) === label);
+        const matchId = match?.session_id ?? match?.id ?? null;
+        if (typeof matchId === "string" && matchId.length > 0) {
+          return { kind: "existing", sessionId: matchId };
+        }
+        return { kind: "create", label };
+      }
+
       let createdNewSession = false;
       /** @type {ReturnType<typeof extractWhoamiFields> | null} */
       let callerInfo = null;
@@ -2106,18 +2131,20 @@ export function createDriver(deps = {}) {
         sessionId = await createSessionWithWindows(opts.name, false);
       } else {
         const needCaller =
-          Boolean(opts.group) ||
           opts.after === "current" ||
-          (!defaultSession && host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0);
+          (!requestedParent &&
+            (Boolean(opts.group) ||
+              (!defaultSession && host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0)));
         if (needCaller && host === null) {
           callerInfo = await readWhoami(null);
         }
 
-        /** @type {string | null} */
-        let parentSessionId = null;
-        let createdViaGroupSession = false;
+        /** @type {{ kind: "existing", sessionId: string } | { kind: "create", label: string | null }} */
+        let target;
 
-        if (opts.group) {
+        if (requestedParent !== null) {
+          target = await resolveNamedSessionTarget(requestedParent);
+        } else if (opts.group) {
           let callerTabLabel = null;
           let callerSessionLabel = null;
           if (callerInfo?.sessionId) {
@@ -2138,83 +2165,78 @@ export function createDriver(deps = {}) {
             project: opts.group.project,
             isLocal: host === null,
           });
-          const sessions = await listSessions(host);
-          const match = sessions.find((s) => (s?.label ?? s?.name) === targetLabel);
-          if (match) {
-            parentSessionId = match.session_id ?? match.id ?? null;
-          } else {
-            sessionId = await createSessionWithWindows(targetLabel, true);
-            createdViaGroupSession = true;
-          }
+          target = await resolveNamedSessionTarget(targetLabel);
         } else if (defaultSession) {
-          parentSessionId = await resolveDefaultSessionId(host);
+          const resolvedDefault = await resolveDefaultSessionId(host);
+          target = resolvedDefault
+            ? { kind: "existing", sessionId: resolvedDefault }
+            : { kind: "create", label: null };
         } else if (callerInfo?.sessionId) {
-          parentSessionId = callerInfo.sessionId;
+          target = { kind: "existing", sessionId: callerInfo.sessionId };
         } else {
           const sessions = await listSessions(host);
           const first = sessions.find((s) => typeof (s?.session_id ?? s?.id) === "string");
-          parentSessionId = first ? (first.session_id ?? first.id) : null;
+          const firstId = first ? (first.session_id ?? first.id) : null;
+          target = firstId ? { kind: "existing", sessionId: firstId } : { kind: "create", label: null };
         }
 
-        if (!createdViaGroupSession) {
-          if (!parentSessionId) {
-            sessionId = await createSessionWithWindows(null, true);
-          } else {
-            sessionId = parentSessionId;
-            for (let wIdx = 0; wIdx < builtWindows.length; wIdx += 1) {
-              const bw = builtWindows[wIdx];
-              const newWinPayload = {
-                window_label: wIdx === 0 ? opts.name : bw.label,
-                focus: wIdx === 0 ? Boolean(opts.focus) : false,
-                layout: bw.layout,
-              };
-              const res = await runRex(host, [
-                "api",
-                "call",
+        if (target.kind === "create") {
+          sessionId = await createSessionWithWindows(target.label, true);
+        } else {
+          sessionId = target.sessionId;
+          for (let wIdx = 0; wIdx < builtWindows.length; wIdx += 1) {
+            const bw = builtWindows[wIdx];
+            const newWinPayload = {
+              window_label: wIdx === 0 ? opts.name : bw.label,
+              focus: wIdx === 0 ? Boolean(opts.focus) : false,
+              layout: bw.layout,
+            };
+            const res = await runRex(host, [
+              "api",
+              "call",
+              "-s",
+              sessionId,
+              "session.new_window",
+              JSON.stringify(newWinPayload),
+            ]);
+            const json = tryParseJson(res.stdout);
+            const windowId = json?.window_id ?? json?.window?.window_id ?? json?.id ?? null;
+            if (res.code !== 0 || typeof windowId !== "string" || windowId.length === 0) {
+              throw new LaneError(
+                "error",
+                `rex session.new_window failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+              );
+            }
+            let blockIds = extractBlockIdsFromWindow(json?.window ?? json);
+            if (blockIds.length < bw.layoutOrder.length) {
+              const insp = await inspectSession(host, sessionId);
+              const foundWin = extractWindowsList(insp).find((w) => (w?.window_id ?? w?.id) === windowId);
+              blockIds = extractBlockIdsFromWindow(foundWin);
+            }
+            createdWindows.push({
+              windowId,
+              paneToBlock: mapBlocks(blockIds, bw.layoutOrder),
+              win: bw.win,
+            });
+          }
+
+          if (
+            opts.after === "current" &&
+            callerInfo?.sessionId === sessionId &&
+            callerInfo?.windowId &&
+            createdWindows[0]?.windowId
+          ) {
+            try {
+              await runRex(host, [
+                "window",
+                "move",
                 "-s",
                 sessionId,
-                "session.new_window",
-                JSON.stringify(newWinPayload),
+                createdWindows[0].windowId,
+                "--after",
+                callerInfo.windowId,
               ]);
-              const json = tryParseJson(res.stdout);
-              const windowId = json?.window_id ?? json?.window?.window_id ?? json?.id ?? null;
-              if (res.code !== 0 || typeof windowId !== "string" || windowId.length === 0) {
-                throw new LaneError(
-                  "error",
-                  `rex session.new_window failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
-                );
-              }
-              let blockIds = extractBlockIdsFromWindow(json?.window ?? json);
-              if (blockIds.length < bw.layoutOrder.length) {
-                const insp = await inspectSession(host, sessionId);
-                const foundWin = extractWindowsList(insp).find((w) => (w?.window_id ?? w?.id) === windowId);
-                blockIds = extractBlockIdsFromWindow(foundWin);
-              }
-              createdWindows.push({
-                windowId,
-                paneToBlock: mapBlocks(blockIds, bw.layoutOrder),
-                win: bw.win,
-              });
-            }
-
-            if (
-              opts.after === "current" &&
-              callerInfo?.sessionId === sessionId &&
-              callerInfo?.windowId &&
-              createdWindows[0]?.windowId
-            ) {
-              try {
-                await runRex(host, [
-                  "window",
-                  "move",
-                  "-s",
-                  sessionId,
-                  createdWindows[0].windowId,
-                  "--after",
-                  callerInfo.windowId,
-                ]);
-              } catch {}
-            }
+            } catch {}
           }
         }
       }

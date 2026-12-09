@@ -1,0 +1,1 @@
+- Cut `herdr` remote `exec()` SSH round trips (10 -> 4 on Linux, 7 -> 4 on Windows after warmup) by caching the host's exec workspace ID and detected shell name per driver instance with stale-workspace retry and reusing non-truncated `pane wait-output` text before falling back to `pane read`.

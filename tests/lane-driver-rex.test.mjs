@@ -3035,6 +3035,167 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     await driver.exec("win-host", ["git", "--version"], {});
     expect(targetedSessions).toEqual(["session:a", "session:b"]);
   });
+
+  test("find seeds workingSessionCache for exec/open, open retries stale cached session, and find preserves precedence across parallel inspects", async () => {
+    let activeSessions = [
+      { session_id: "session:first", label: "one" },
+      { session_id: "session:second", label: "two" },
+    ];
+    let firstAlive = true;
+    const { transport, calls } = createFakeTransport(async (args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") {
+        return { stdout: JSON.stringify({ api_revision: 31, instance_id: "i1" }) };
+      }
+      if (sub[0] === "ls") {
+        return { stdout: JSON.stringify({ sessions: activeSessions }) };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect") {
+        // Delay first session inspect slightly so second finishes first; find() must still return first
+        if (sub[2] === "session:first") {
+          await new Promise((r) => setTimeout(r, 15));
+          return {
+            stdout: JSON.stringify({
+              session_id: "session:first",
+              windows: [{ window_id: "window:from-first", label: "shared-win", block_ids: ["block:f1"] }],
+            }),
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:second",
+            windows: [{ window_id: "window:from-second", label: "shared-win", block_ids: ["block:s1"] }],
+          }),
+        };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        return { stdout: JSON.stringify({ block_id: "block:ex1" }) };
+      }
+      if (sub[0] === "wait") return { stdout: JSON.stringify({ exit_code: 0 }) };
+      if (sub[0] === "capture") return { stdout: frameExecOutput({ code: 0, stdout: "ok" }) };
+      if (sub[0] === "block" && sub[1] === "close") return { code: 0 };
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        if (sub[3] === "session:first" && !firstAlive) {
+          return { code: 3, stderr: "session_not_found" };
+        }
+        return { stdout: JSON.stringify({ window_id: `window:new-${sub[3]}`, block_ids: ["block:n1"] }) };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    // 1. find() lists sessions once, inspects in parallel, and preserves orderedSessionIds precedence
+    const found = await driver.find("win-host", "shared-win");
+    expect(decodeRef(found).sessionId).toBe("session:first");
+    expect(decodeRef(found).windowId).toBe("window:from-first");
+    expect(calls.filter((c) => stripHostPrefix(c.args)[0] === "ls")).toHaveLength(1);
+
+    // 2. exec() and open() reuse cached session:first without another rex ls
+    await driver.exec("win-host", ["git", "--version"], {});
+    const opened1 = await driver.open("win-host", {
+      mode: "window",
+      name: "w1",
+      cwd: "/tmp",
+      focus: false,
+      windows: [{ panes: [{}] }],
+    });
+    expect(decodeRef(opened1).sessionId).toBe("session:first");
+    expect(calls.filter((c) => stripHostPrefix(c.args)[0] === "ls")).toHaveLength(1);
+
+    // 3. When session:first disappears, open() invalidates cache, re-lists once, and retries on session:second
+    firstAlive = false;
+    activeSessions = [{ session_id: "session:second", label: "two" }];
+    const opened2 = await driver.open("win-host", {
+      mode: "window",
+      name: "w2",
+      cwd: "/tmp",
+      focus: false,
+      windows: [{ panes: [{}] }],
+    });
+    expect(decodeRef(opened2).sessionId).toBe("session:second");
+    expect(calls.filter((c) => stripHostPrefix(c.args)[0] === "ls")).toHaveLength(2);
+  });
+
+  test("find returns earlier match when a later session inspect errors, and listSessions refreshes workingSessionCache order", async () => {
+    let sessions = [
+      { session_id: "session:a", label: "one" },
+      { session_id: "session:b", label: "two" },
+    ];
+    let bInspectFails = true;
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") {
+        return { stdout: JSON.stringify({ api_revision: 31, instance_id: "i2" }) };
+      }
+      if (sub[0] === "ls") {
+        return { stdout: JSON.stringify({ sessions }) };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect") {
+        if (sub[2] === "session:a") {
+          return {
+            stdout: JSON.stringify({
+              session_id: "session:a",
+              windows: [{ window_id: "window:a1", label: "target-win", block_ids: ["block:a1"] }],
+            }),
+          };
+        }
+        if (bInspectFails) {
+          return { code: 1, stderr: "transient inspect failure" };
+        }
+        return { stdout: JSON.stringify({ session_id: "session:b", windows: [] }) };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: `window:new-${sub[3]}`, block_ids: ["block:n1"] }) };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        return {
+          stdout: JSON.stringify({
+            session_id: "session:created",
+            initial_windows: [{ window_id: "window:c1", block_ids: ["block:c1"] }],
+          }),
+        };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+
+    // Finding #3: earlier match wins even when later session inspect errors
+    const found = await driver.find("win-host", "target-win");
+    expect(decodeRef(found).sessionId).toBe("session:a");
+    expect(decodeRef(found).windowId).toBe("window:a1");
+
+    // When no earlier session matches, later inspect error still propagates
+    await expect(driver.find("win-host", "missing-win")).rejects.toThrow(/rex session inspect failed/);
+
+    // Finding #4: reordering sessions on a later listSessions refreshes workingSessionCache
+    bInspectFails = false;
+    sessions = [
+      { session_id: "session:b", label: "two" },
+      { session_id: "session:a", label: "one" },
+    ];
+    expect(await driver.find("win-host", "missing-win")).toBeNull();
+    const opened = await driver.open("win-host", {
+      mode: "window",
+      name: "w-reordered",
+      cwd: "/tmp",
+      focus: false,
+      windows: [{ panes: [{}] }],
+    });
+    expect(decodeRef(opened).sessionId).toBe("session:b");
+
+    // Empty listing clears workingSessionCache so open() creates a fresh session
+    sessions = [];
+    expect(await driver.find("win-host", "missing-win")).toBeNull();
+    const created = await driver.open("win-host", {
+      mode: "window",
+      name: "w-empty",
+      cwd: "/tmp",
+      focus: false,
+      windows: [{ panes: [{}] }],
+    });
+    expect(decodeRef(created).sessionId).toBe("session:created");
+  });
 });
 
 function probeLocalRex() {

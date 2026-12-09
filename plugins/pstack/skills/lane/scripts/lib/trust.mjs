@@ -68,6 +68,31 @@ const HOMEDIR_SCRIPT = "process.stdout.write(require('node:os').homedir())";
 const CANONICALIZE_SCRIPT =
   'const fs=require("node:fs");process.stdout.write(JSON.stringify(process.argv.slice(1).map((d)=>{try{return fs.realpathSync(d)}catch{return null}})))';
 
+const PREAPPROVE_PROBE_SCRIPT = [
+  "(()=>{",
+  'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");',
+  "const cfg=JSON.parse(process.argv[1]);",
+  "const rawDirs=process.argv.slice(2);",
+  "const home=cfg.home||os.homedir();",
+  'if(!home){process.stdout.write(JSON.stringify({error:"cannot determine home directory"}));return;}',
+  "let storePath=cfg.storePath;",
+  "if(!storePath){",
+  "  if(cfg.override){",
+  '    let exp=cfg.override;',
+  '    if(exp==="~"){exp=home;}else if(exp.startsWith("~/")||(process.platform==="win32"&&exp.startsWith("~\\\\"))){exp=path.join(home,exp.slice(2));}',
+  "    if(!path.isAbsolute(exp)){exp=path.resolve(cfg.workingDir,exp);}",
+  "    storePath=path.join(exp,...cfg.file);",
+  "  }else{",
+  "    storePath=path.join(home,...cfg.homeDir,...cfg.file);",
+  "  }",
+  "}",
+  "const canonical=rawDirs.map((d)=>{try{return fs.realpathSync(d);}catch{return null;}});",
+  "let existing=null,readError=null;",
+  'try{existing=fs.readFileSync(storePath,"utf8");}catch(e){if(!e||e.code!=="ENOENT"){readError=String(e&&e.message||e);}}',
+  "process.stdout.write(JSON.stringify({home,storePath,canonical,existing,readError}));",
+  "})();",
+].join("");
+
 const INSPECT_PATH_SCRIPT = `
 const fs = require("node:fs");
 const p = process.argv[1];
@@ -414,11 +439,19 @@ async function upload(io, dest, content) {
  * @param {Io} io
  * @param {string} store
  * @param {(existing: string | null) => { changed: boolean, content: string } | null} edit
+ * @param {{ content: string | null } | undefined} [initialRead]
  */
-async function publishEdit(io, store, edit) {
+async function publishEdit(io, store, edit, initialRead = undefined) {
   const deadline = performance.now() + 10000;
+  let prefetched = initialRead;
   for (;;) {
-    const existing = await io.read(store);
+    let existing;
+    if (prefetched !== undefined) {
+      existing = prefetched.content;
+      prefetched = undefined;
+    } else {
+      existing = await io.read(store);
+    }
     const result = edit(existing);
     if (!result?.changed) return;
     const inspectArgs = existing?.includes("\uFFFD") ? [store, "check-utf8"] : [store];
@@ -463,10 +496,14 @@ async function publishEdit(io, store, edit) {
  * @param {Io} io
  * @param {string} store
  * @param {(existing: string | null) => { changed: boolean, content: string } | null} edit
+ * @param {{ content: string | null } | undefined} [initialRead]
  */
-async function updateStore(io, store, edit) {
+async function updateStore(io, store, edit, initialRead = undefined) {
+  const hasQueued = inProcessEdits.has(store);
   const prev = inProcessEdits.get(store) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(() => publishEdit(io, store, edit));
+  const next = prev
+    .catch(() => {})
+    .then(() => publishEdit(io, store, edit, hasQueued ? undefined : initialRead));
   inProcessEdits.set(store, next);
   try {
     await next;
@@ -1704,52 +1741,153 @@ export async function preapprove(io, opts) {
   }
 
   try {
-    const home = await resolveHome(io, opts.env);
-    const storePath = resolveStorePath(store, {
-      io,
-      home,
-      env: opts.env,
-      workingDir: opts.workingDir,
-    });
-
     const rawDirs =
       store.key === "repo" ? [opts.repo] : [opts.worktree, opts.workingDir];
-    const dirs = await expandCanonicalDirs(io, rawDirs);
-    if (dirs.length === 0) return [];
+    /** @type {string[]} */
+    const uniqueRaw = [];
+    for (const dir of rawDirs) {
+      if (typeof dir === "string" && dir.length > 0 && !uniqueRaw.includes(dir)) {
+        uniqueRaw.push(dir);
+      }
+    }
+    if (uniqueRaw.length === 0) return [];
 
-    await updateStore(io, storePath, (existing) => {
-      /** @type {{ changed: boolean, content: string }} */
-      let result;
-      if (store.kind === "claude") {
-        result = editClaudeJson(existing, dirs);
-      } else if (store.kind === "muse") {
-        result = editMuseJson(existing, dirs);
-      } else if (store.kind === "agy") {
-        result = editAgyJson(existing, dirs);
-      } else if (store.kind === "codex") {
-        result = editTomlTrust(existing, {
-          label: "codex trust store",
-          tableName: "projects",
-          guardKey: "trust_level",
-          fields: [{ key: "trust_level", value: '"trusted"' }],
-          dirs,
-        });
-      } else {
-        const nowSec = Math.floor(Date.now() / 1000);
-        result = editTomlTrust(existing, {
-          label: "grok trust store",
-          tableName: "folders",
-          guardKey: "trusted",
-          fields: [
-            { key: "trusted", value: "true" },
-            { key: "decided_at", value: String(nowSec) },
-          ],
-          dirs,
+    const e = opts.env ?? {};
+    const envHome =
+      io?.os === "windows"
+        ? (typeof e.USERPROFILE === "string" && e.USERPROFILE) ||
+          (typeof e.HOME === "string" && e.HOME) ||
+          (typeof e.HOMEDRIVE === "string" &&
+          e.HOMEDRIVE &&
+          typeof e.HOMEPATH === "string" &&
+          e.HOMEPATH
+            ? e.HOMEDRIVE + e.HOMEPATH
+            : "")
+        : typeof e.HOME === "string" && e.HOME.length > 0
+          ? e.HOME
+          : "";
+
+    const rawOverride =
+      store.dirEnv && e && typeof e[store.dirEnv] === "string" ? e[store.dirEnv] : "";
+    const trimmedOverride = rawOverride.trim().replace(/^['"]+|['"]+$/g, "").trim();
+
+    let storePath;
+    /** @type {string[]} */
+    let dirs;
+    /** @type {{ content: string | null } | undefined} */
+    let initialRead;
+
+    if (envHome) {
+      storePath = resolveStorePath(store, {
+        io,
+        home: envHome,
+        env: opts.env,
+        workingDir: opts.workingDir,
+      });
+      dirs = await expandCanonicalDirs(io, rawDirs);
+      if (dirs.length === 0) return [];
+    } else {
+      if (trimmedOverride.length > 0) {
+        resolveStorePath(store, {
+          io,
+          home: io?.os === "windows" ? "C:\\placeholder" : "/placeholder",
+          env: opts.env,
+          workingDir: opts.workingDir,
         });
       }
 
-      return result;
-    });
+      const probeCfg = JSON.stringify({
+        home: null,
+        storePath: null,
+        override: trimmedOverride || null,
+        homeDir: store.homeDir,
+        file: store.file,
+        workingDir: opts.workingDir ?? null,
+      });
+      const probeRes = await execJs(io, PREAPPROVE_PROBE_SCRIPT, [probeCfg, ...uniqueRaw]).catch(() => null);
+      let probed = null;
+      if (probeRes && probeRes.code === 0 && probeRes.stdout.trim().length > 0) {
+        try {
+          probed = JSON.parse(probeRes.stdout);
+        } catch {
+          probed = null;
+        }
+      }
+
+      if (probed && typeof probed === "object") {
+        if (probed.error) throw new Error(probed.error);
+        storePath = resolveStorePath(store, {
+          io,
+          home: probed.home,
+          env: opts.env,
+          workingDir: opts.workingDir,
+        });
+        if (probed.readError) {
+          await io.read(storePath);
+          throw new Error(`failed to read "${storePath}": ${probed.readError}`);
+        }
+        dirs = [];
+        const canonical = Array.isArray(probed.canonical) ? probed.canonical : [];
+        for (let i = 0; i < uniqueRaw.length; i++) {
+          const raw = uniqueRaw[i];
+          if (!dirs.includes(raw)) dirs.push(raw);
+          const canon = canonical[i];
+          if (typeof canon === "string" && canon.length > 0 && !dirs.includes(canon)) {
+            dirs.push(canon);
+          }
+        }
+        initialRead = { content: typeof probed.existing === "string" ? probed.existing : null };
+      } else {
+        const home = await resolveHome(io, opts.env);
+        storePath = resolveStorePath(store, {
+          io,
+          home,
+          env: opts.env,
+          workingDir: opts.workingDir,
+        });
+        dirs = await expandCanonicalDirs(io, rawDirs);
+        if (dirs.length === 0) return [];
+      }
+    }
+
+    await updateStore(
+      io,
+      storePath,
+      (existing) => {
+        /** @type {{ changed: boolean, content: string }} */
+        let result;
+        if (store.kind === "claude") {
+          result = editClaudeJson(existing, dirs);
+        } else if (store.kind === "muse") {
+          result = editMuseJson(existing, dirs);
+        } else if (store.kind === "agy") {
+          result = editAgyJson(existing, dirs);
+        } else if (store.kind === "codex") {
+          result = editTomlTrust(existing, {
+            label: "codex trust store",
+            tableName: "projects",
+            guardKey: "trust_level",
+            fields: [{ key: "trust_level", value: '"trusted"' }],
+            dirs,
+          });
+        } else {
+          const nowSec = Math.floor(Date.now() / 1000);
+          result = editTomlTrust(existing, {
+            label: "grok trust store",
+            tableName: "folders",
+            guardKey: "trusted",
+            fields: [
+              { key: "trusted", value: "true" },
+              { key: "decided_at", value: String(nowSec) },
+            ],
+            dirs,
+          });
+        }
+
+        return result;
+      },
+      initialRead,
+    );
     return [];
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

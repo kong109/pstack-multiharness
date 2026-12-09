@@ -614,8 +614,26 @@ describe("lane open --new, mode change, --target-name, and --parent-session", ()
       const ok = await h.run(["open", "--parent-session", "Main Session", "parent-wt"], repo);
       expect(ok.code).toBe(0);
       expect(h.driver.calls.open[0].opts.group).toBeUndefined();
+      expect(h.driver.calls.open[0].opts.parentSession).toBe("Main Session");
       const updated = await readLane(ok.ctx.local, wt);
       expect(updated.parentSession).toBe("Main Session");
+      expect(h.driver.readParentSession(updated.session)).toBe("Main Session");
+
+      await h.driver.close(updated.session);
+      const reopen = await h.run(["open", "parent-wt"], repo);
+      expect(reopen.code).toBe(0);
+      expect(h.driver.calls.open[1].opts.parentSession).toBe("Main Session");
+      const reopened = await readLane(reopen.ctx.local, wt);
+      expect(reopened.parentSession).toBe("Main Session");
+      expect(h.driver.readParentSession(reopened.session)).toBe("Main Session");
+
+      const toSession = await h.run(["open", "-s", "parent-wt"], repo);
+      expect(toSession.code).toBe(0);
+      expect(h.driver.calls.open[2].opts.mode).toBe("session");
+      expect(h.driver.calls.open[2].opts.parentSession).toBeUndefined();
+      const inSession = await readLane(toSession.ctx.local, wt);
+      expect(inSession.parentSession).toBeNull();
+      expect(h.driver.readParentSession(inSession.session)).toBeNull();
     });
   });
 

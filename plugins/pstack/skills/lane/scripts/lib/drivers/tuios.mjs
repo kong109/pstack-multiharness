@@ -2119,6 +2119,105 @@ export function createDriver(deps = {}) {
     return [...front, ...rest];
   }
 
+  /**
+   * @param {string | null} host
+   * @param {Array<Record<string, any>>} sessions
+   * @param {OpenOpts} opts
+   * @param {string | null} requestedParent
+   * @returns {Promise<{ kind: "existing", sessionName: string } | { kind: "create", sessionName: string, errorLabel: string }>}
+   */
+  async function resolveWindowSessionTarget(host, sessions, opts, requestedParent) {
+    if (requestedParent !== null) {
+      const existing = sessions.find((s) => s.name === requestedParent);
+      if (existing?.name) {
+        return { kind: "existing", sessionName: existing.name };
+      }
+      return {
+        kind: "create",
+        sessionName: requestedParent,
+        errorLabel: "tuios new-session (parentSession) failed",
+      };
+    }
+
+    if (opts.group) {
+      /** @type {string | null} */
+      let callerTabLabel = null;
+      /** @type {string | null} */
+      let callerSessionLabel = null;
+      if (host === null && typeof env.TUIOS_SESSION === "string" && env.TUIOS_SESSION.trim().length > 0) {
+        callerSessionLabel = env.TUIOS_SESSION.trim();
+        const callerPaneId = typeof env.TUIOS_PANE_ID === "string" ? env.TUIOS_PANE_ID.trim() : "";
+        try {
+          const [callerWins, callerWs] = await Promise.all([
+            transport.call(null, "list-windows", { session: callerSessionLabel }),
+            transport.call(null, "list-workspaces", { session: callerSessionLabel }),
+          ]);
+          const matchedWin = callerPaneId
+            ? extractWindows(callerWins).find((w) => extractWindowId(w) === callerPaneId)
+            : null;
+          if (matchedWin) {
+            const wsEntry = extractWorkspaces(callerWs).find((ws) => ws?.workspace === matchedWin.workspace);
+            callerTabLabel =
+              (typeof wsEntry?.name === "string" && wsEntry.name.length > 0 ? wsEntry.name : null) ??
+              (typeof matchedWin.custom_name === "string" && matchedWin.custom_name.length > 0
+                ? matchedWin.custom_name
+                : null);
+          }
+        } catch {}
+      }
+      const groupLabel = groupedSessionLabel({
+        callerTabLabel,
+        callerSessionLabel,
+        project: opts.group.project,
+        isLocal: host === null,
+      });
+      const existing = sessions.find((s) => s.name === groupLabel);
+      if (existing?.name) {
+        return { kind: "existing", sessionName: existing.name };
+      }
+      return {
+        kind: "create",
+        sessionName: groupLabel,
+        errorLabel: "tuios new-session (grouped) failed",
+      };
+    }
+
+    const envSess = host === null && typeof env.TUIOS_SESSION === "string" ? env.TUIOS_SESSION.trim() : "";
+    if (envSess && sessions.some((s) => s.name === envSess)) {
+      return { kind: "existing", sessionName: envSess };
+    }
+
+    if (defaultSession) {
+      const matchedDef = sessions.find(
+        (s) => s.name === defaultSession || s.id === defaultSession || s.session_id === defaultSession,
+      );
+      if (matchedDef?.name) {
+        return { kind: "existing", sessionName: matchedDef.name };
+      }
+      const containerName = defaultSession === opts.name ? FALLBACK_WINDOW_SESSION : defaultSession;
+      const existingContainer = sessions.find((s) => s.name === containerName);
+      if (existingContainer?.name) {
+        return { kind: "existing", sessionName: existingContainer.name };
+      }
+      return {
+        kind: "create",
+        sessionName: containerName,
+        errorLabel: "tuios new-session failed",
+      };
+    }
+
+    const containerName = FALLBACK_WINDOW_SESSION;
+    const existingContainer = sessions.find((s) => s.name === containerName);
+    if (existingContainer?.name) {
+      return { kind: "existing", sessionName: existingContainer.name };
+    }
+    return {
+      kind: "create",
+      sessionName: containerName,
+      errorLabel: "tuios new-session failed",
+    };
+  }
+
   /** @type {LaneDriver} */
   const driver = {
     id: "tuios",
@@ -2346,6 +2445,17 @@ export function createDriver(deps = {}) {
           throw new LaneError("error", "each window requires at least one pane");
         }
       }
+      if (opts.parentSession !== undefined && opts.parentSession !== null && typeof opts.parentSession !== "string") {
+        throw new LaneError("error", "open parentSession must be a string or null");
+      }
+      if (typeof opts.parentSession === "string" && opts.parentSession.includes("\0")) {
+        throw new LaneError("error", "open parentSession must not contain NUL bytes");
+      }
+      const requestedParent =
+        typeof opts.parentSession === "string" && opts.parentSession.length > 0 ? opts.parentSession : null;
+      if (opts.mode === "session" && requestedParent !== null) {
+        throw new LaneError("error", "open cannot set parentSession in session mode");
+      }
 
       const hostOs = await resolveHostOs(host);
 
@@ -2390,118 +2500,25 @@ export function createDriver(deps = {}) {
             throw wrapTransportError(err, "tuios list-sessions failed");
           }),
         );
-
-        /** @type {string | null} */
-        let targetSession = null;
-
-        if (opts.group) {
-          /** @type {string | null} */
-          let callerTabLabel = null;
-          /** @type {string | null} */
-          let callerSessionLabel = null;
-          if (host === null && typeof env.TUIOS_SESSION === "string" && env.TUIOS_SESSION.trim().length > 0) {
-            callerSessionLabel = env.TUIOS_SESSION.trim();
-            const callerPaneId = typeof env.TUIOS_PANE_ID === "string" ? env.TUIOS_PANE_ID.trim() : "";
-            try {
-              const [callerWins, callerWs] = await Promise.all([
-                transport.call(null, "list-windows", { session: callerSessionLabel }),
-                transport.call(null, "list-workspaces", { session: callerSessionLabel }),
-              ]);
-              const matchedWin = callerPaneId
-                ? extractWindows(callerWins).find((w) => extractWindowId(w) === callerPaneId)
-                : null;
-              if (matchedWin) {
-                const wsEntry = extractWorkspaces(callerWs).find((ws) => ws?.workspace === matchedWin.workspace);
-                callerTabLabel =
-                  (typeof wsEntry?.name === "string" && wsEntry.name.length > 0 ? wsEntry.name : null) ??
-                  (typeof matchedWin.custom_name === "string" && matchedWin.custom_name.length > 0
-                    ? matchedWin.custom_name
-                    : null);
-              }
-            } catch {}
-          }
-          const groupLabel = groupedSessionLabel({
-            callerTabLabel,
-            callerSessionLabel,
-            project: opts.group.project,
-            isLocal: host === null,
-          });
-          const existing = sessions.find((s) => s.name === groupLabel);
-          if (existing?.name) {
-            targetSession = existing.name;
-          } else {
-            const created = await transport
-              .call(host, "new-session", {
-                name: groupLabel,
-                window: false,
-                cwd: opts.cwd,
-                width: 120,
-                height: 40,
-              })
-              .catch((err) => {
-                throw wrapTransportError(err, "tuios new-session (grouped) failed");
-              });
-            targetSession =
-              typeof created?.session === "string" && created.session.length > 0 ? created.session : groupLabel;
-            createdNewSession = true;
-          }
+        const target = await resolveWindowSessionTarget(host, sessions, opts, requestedParent);
+        if (target.kind === "existing") {
+          sessionName = target.sessionName;
         } else {
-          const envSess = host === null && typeof env.TUIOS_SESSION === "string" ? env.TUIOS_SESSION.trim() : "";
-          if (envSess && sessions.some((s) => s.name === envSess)) {
-            targetSession = envSess;
-          } else if (defaultSession) {
-            const matchedDef = sessions.find(
-              (s) => s.name === defaultSession || s.id === defaultSession || s.session_id === defaultSession,
-            );
-            if (matchedDef?.name) {
-              targetSession = matchedDef.name;
-            } else {
-              const containerName = defaultSession === opts.name ? FALLBACK_WINDOW_SESSION : defaultSession;
-              const existingContainer = sessions.find((s) => s.name === containerName);
-              if (existingContainer?.name) {
-                targetSession = existingContainer.name;
-              } else {
-                const created = await transport
-                  .call(host, "new-session", {
-                    name: containerName,
-                    window: false,
-                    cwd: opts.cwd,
-                    width: 120,
-                    height: 40,
-                  })
-                  .catch((err) => {
-                    throw wrapTransportError(err, "tuios new-session failed");
-                  });
-                targetSession =
-                  typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
-                createdNewSession = true;
-              }
-            }
-          } else {
-            const containerName = FALLBACK_WINDOW_SESSION;
-            const existingContainer = sessions.find((s) => s.name === containerName);
-            if (existingContainer?.name) {
-              targetSession = existingContainer.name;
-            } else {
-              const created = await transport
-                .call(host, "new-session", {
-                  name: containerName,
-                  window: false,
-                  cwd: opts.cwd,
-                  width: 120,
-                  height: 40,
-                })
-                .catch((err) => {
-                  throw wrapTransportError(err, "tuios new-session failed");
-                });
-              targetSession =
-                typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
-              createdNewSession = true;
-            }
-          }
+          const created = await transport
+            .call(host, "new-session", {
+              name: target.sessionName,
+              window: false,
+              cwd: opts.cwd,
+              width: 120,
+              height: 40,
+            })
+            .catch((err) => {
+              throw wrapTransportError(err, target.errorLabel);
+            });
+          sessionName =
+            typeof created?.session === "string" && created.session.length > 0 ? created.session : target.sessionName;
+          createdNewSession = true;
         }
-
-        sessionName = targetSession;
       }
 
       /** @type {Record<string, any> | null} */
@@ -2687,7 +2704,13 @@ export function createDriver(deps = {}) {
             .call(host, "zoom-window", { session: sessionName, window: zoomWindowId, zoom: true })
             .catch(() => {});
         }
-        if (opts.mode === "session" || createdNewSession || opts.group || isReservedContainerName(sessionName)) {
+        if (
+          opts.mode === "session" ||
+          createdNewSession ||
+          opts.group ||
+          requestedParent !== null ||
+          isReservedContainerName(sessionName)
+        ) {
           try {
             await transport.call(host, "switch-session", { name: sessionName });
           } catch (err) {

@@ -64,6 +64,10 @@ export function assertDriver(driver) {
     }
   }
 
+  if (obj.statusMany !== undefined && typeof obj.statusMany !== "function") {
+    problems.push(`optional method "statusMany" must be a function when present`);
+  }
+
   if (problems.length > 0) {
     throw new LaneError("error", `invalid LaneDriver: ${problems.join("; ")}`);
   }
@@ -116,6 +120,37 @@ function assertObservation(obs) {
   if (obs.activeAt !== null) {
     assert.equal(typeof obs.activeAt, "string", "observation.activeAt must be string or null");
     assert.ok(!Number.isNaN(Date.parse(obs.activeAt)), `invalid activeAt: ${obs.activeAt}`);
+  }
+}
+
+function assertObservationMatchesStatus(actual, expected, label) {
+  if (expected === null) {
+    assert.equal(actual, null, `${label}: expected null`);
+    return;
+  }
+  assert.notEqual(actual, null, `${label}: expected non-null AgentObservation`);
+  assertObservation(actual);
+  assert.equal(actual.state, expected.state, `${label}: state mismatch`);
+  assert.equal(actual.changedAt, expected.changedAt, `${label}: changedAt mismatch`);
+  assert.equal(actual.activeAt, expected.activeAt, `${label}: activeAt mismatch`);
+  assert.equal(actual.title, expected.title, `${label}: title mismatch`);
+  assert.equal(actual.app, expected.app, `${label}: app mismatch`);
+}
+
+async function assertStatusManyMatches(driver, sessions, expectedByRef, unrequestedRef) {
+  const batch = await driver.statusMany(sessions);
+  assert.ok(batch instanceof Map, "statusMany must return a Map");
+  if (unrequestedRef !== undefined) {
+    assert.equal(batch.has(unrequestedRef), false, "statusMany must not include unrequested sessions");
+  }
+  const unique = [...new Set(sessions)];
+  for (const ref of unique) {
+    assert.ok(batch.has(ref), `statusMany result missing requested session ${ref}`);
+  }
+  assert.equal(batch.size, unique.length, "statusMany must return exactly the requested keys");
+  for (const ref of unique) {
+    const expected = expectedByRef ? expectedByRef.get(ref) : await driver.status(ref);
+    assertObservationMatchesStatus(batch.get(ref), expected, `statusMany(${ref})`);
   }
 }
 
@@ -712,12 +747,36 @@ export async function conformance(makeDriver, options = {}) {
       const afterExit = await waitUntil(async () => (await driver.status(exitedRef)) === null);
       assert.equal(afterExit, true, "expected status to be null when exited to shell");
 
+      if (typeof driver.statusMany === "function") {
+        const empty = await driver.statusMany([]);
+        assert.ok(empty instanceof Map, "statusMany([]) must return a Map");
+        assert.equal(empty.size, 0, "statusMany([]) must return an empty Map");
+
+        const unrequestedRef = track(
+          await driver.open(host, {
+            name: uniqueName("status-many-unrequested"),
+            cwd: workCwd,
+            mode: "window",
+            focus: false,
+            windows: [{ panes: [{ run: stayAliveRun, agent: true }] }],
+          }),
+        );
+        assert.notEqual(await waitForStatus(driver, unrequestedRef), null, "expected unrequested session to be ready");
+
+        await assertStatusManyMatches(driver, [liveRef, goneRef, exitedRef], null, unrequestedRef);
+        await assertStatusManyMatches(driver, [liveRef, goneRef, liveRef], null, unrequestedRef);
+      }
+
       if (options.unreachableSession !== undefined) {
         const ref =
           typeof options.unreachableSession === "function"
             ? await options.unreachableSession(driver)
             : options.unreachableSession;
         await assert.rejects(() => driver.status(ref));
+        if (typeof driver.statusMany === "function") {
+          await assert.rejects(() => driver.statusMany([ref]));
+          await assert.rejects(() => driver.statusMany([liveRef, ref]));
+        }
       } else if (typeof driver.setUnreachable === "function") {
         const remoteRef = track(
           await driver.open(unreachableHost, {
@@ -731,6 +790,10 @@ export async function conformance(makeDriver, options = {}) {
         driver.setUnreachable(unreachableHost, true);
         try {
           await assert.rejects(() => driver.status(remoteRef));
+          if (typeof driver.statusMany === "function") {
+            await assert.rejects(() => driver.statusMany([remoteRef]));
+            await assert.rejects(() => driver.statusMany([liveRef, remoteRef]));
+          }
         } finally {
           driver.setUnreachable(unreachableHost, false);
         }
@@ -772,6 +835,10 @@ export async function conformance(makeDriver, options = {}) {
         assertObservation(obs2);
         assert.equal(obs2.changedAt, obs1.changedAt);
 
+        if (typeof driver.statusMany === "function") {
+          await assertStatusManyMatches(driver, [ref], new Map([[ref, obs2]]));
+        }
+
         await driver.send(ref, "typed without changing state", { submit: false, paste: false });
         const obs3 = await driver.status(ref);
         assertObservation(obs3);
@@ -785,6 +852,10 @@ export async function conformance(makeDriver, options = {}) {
         const obs2 = await driver.status(ref);
         assertObservation(obs2);
         assert.equal(obs2.changedAt, null);
+
+        if (typeof driver.statusMany === "function") {
+          await assertStatusManyMatches(driver, [ref], new Map([[ref, obs2]]));
+        }
 
         await driver.send(ref, "typed without changing state", { submit: false, paste: false });
         const obs3 = await driver.status(ref);

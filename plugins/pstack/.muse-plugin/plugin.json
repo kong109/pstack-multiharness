@@ -91,6 +91,11 @@
         "enabledDefault": true
       },
       {
+        "id": "coordinator",
+        "path": "skills/coordinator/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "correct",
         "path": "skills/correct/SKILL.md",
         "enabledDefault": true

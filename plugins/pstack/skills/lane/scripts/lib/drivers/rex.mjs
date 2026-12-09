@@ -902,6 +902,27 @@ function extractBlockIdsFromWindow(win) {
 }
 
 /**
+ * @param {string | null} host
+ * @param {string} sessionId
+ * @param {string} windowId
+ * @param {Record<string, any>} win
+ * @param {string} [resolvedFocus]
+ */
+function encodeInspectedWindowRef(host, sessionId, windowId, win, resolvedFocus) {
+  const blockIds = extractBlockIdsFromWindow(win);
+  const focus = [win.focused_block_id, resolvedFocus].find((id) => blockIds.includes(id));
+  return encodeRef({
+    v: 1,
+    kind: "window",
+    host,
+    sessionId,
+    windowId,
+    blockId: focus ?? blockIds[0] ?? null,
+    ...(blockIds.length > 0 ? { blockIds } : {}),
+  });
+}
+
+/**
  * @param {any} parsed
  * @returns {Record<string, any> | null}
  */
@@ -2336,7 +2357,9 @@ export function createDriver(deps = {}) {
         sessionId,
         windowId: chosenWindow.windowId,
         blockId: chosenBlock,
-        ...(opts.mode === "window" ? { blockIds: [...chosenWindow.paneToBlock.values()] } : {}),
+        ...(opts.mode === "window" && chosenWindow.paneToBlock.size > 0
+          ? { blockIds: [...chosenWindow.paneToBlock.values()] }
+          : {}),
       });
     },
 
@@ -2851,18 +2874,7 @@ export function createDriver(deps = {}) {
           const wLabel = win?.label ?? win?.name;
           const wid = win?.window_id ?? win?.id;
           if (wLabel === name && typeof wid === "string" && wid.length > 0) {
-            const bid =
-              (typeof win?.focused_block_id === "string" && win.focused_block_id) ||
-              extractBlockIdsFromWindow(win)[0] ||
-              null;
-            return encodeRef({
-              v: 1,
-              kind: "window",
-              host,
-              sessionId: sid,
-              windowId: wid,
-              blockId: bid,
-            });
+            return encodeInspectedWindowRef(host, sid, wid, win);
           }
         }
       }
@@ -2936,23 +2948,9 @@ export function createDriver(deps = {}) {
         }
 
         if (hitWindowId === nativeId || (hit.kind === "window" && hit.id === nativeId)) {
-          let blockId = typeof hit.focused_block_id === "string" ? hit.focused_block_id : null;
-          if (!blockId) {
-            const insp = await inspectSession(host, sid);
-            const foundWin = extractWindowsList(insp).find((w) => (w?.window_id ?? w?.id) === nativeId);
-            blockId =
-              (typeof foundWin?.focused_block_id === "string" && foundWin.focused_block_id) ||
-              extractBlockIdsFromWindow(foundWin)[0] ||
-              null;
-          }
-          return encodeRef({
-            v: 1,
-            kind: "window",
-            host,
-            sessionId: sid,
-            windowId: nativeId,
-            blockId,
-          });
+          const insp = await inspectSession(host, sid);
+          const win = extractWindowsList(insp).find((w) => (w?.window_id ?? w?.id) === nativeId);
+          return encodeInspectedWindowRef(host, sid, nativeId, win ?? hit, hit.focused_block_id);
         }
       }
 

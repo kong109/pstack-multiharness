@@ -193,9 +193,9 @@ Unit 12 implements all 19 methods of `LaneDriver` in `plugins/pstack/skills/lane
 
 Each session reference is an opaque, self-contained `rex:1:<base64url>` string that encodes `{ v: 1, kind, host, sessionId, windowId, blockId }`. `kind` is `"session"` for session-mode `open`, `"window"` for window-mode `open`, and `"pane"` for `split` or adopted block IDs. `close`, `rename`, `focus`, and `isCurrent` branch on `kind` so closing a split closes only that block, closing a window-mode lane closes only that window, and closing a session-mode lane kills the whole session.
 
-For a window reference, `isCurrent` first matches the caller's session and window. Window-mode `open` records the selected window's initial blocks in the optional v1 field `blockIds`. Any member of that list counts as current, so a command in a sibling pane can defer closing its own window. When the list is absent or empty, the driver matches `blockId`. If the reference also lacks a block ID (`blockId: null`), the session and window match is sufficient. Session references still match any block in the session.
+For a window reference, `isCurrent` first matches the caller's session and window. Window-mode `open` records the selected window's initial blocks in the optional v1 field `blockIds`. Window references from `find` and `adopt` record the blocks visible at lookup. With the same block list and the same primary block, all three methods return the same reference string. A change in layout or focused block can produce a different reference on a later lookup. Older v1 references without `blockIds` still decode, but their strings differ from newer references that include the list. Any member of that list counts as current, so a command in a sibling pane can defer closing its own window. When the list is absent or empty, the driver matches `blockId`. If the reference also lacks a block ID (`blockId: null`), the session and window match is sufficient. Session references still match any block in the session.
 
-A split created after `open` has its own pane reference. The window's saved list excludes later splits, including manual splits and those created by `lane run`. A command in one of these panes can therefore close its containing window without deferring teardown. A window reference with no block information matches every split in that window.
+A split created after `open` has its own pane reference. The reference returned by `open` excludes later splits, including manual splits and those created by `lane run`. A command in one of these panes can therefore close its containing window without deferring teardown. A window reference with no block information matches every split in that window.
 
 ### `exec` and `put`
 
@@ -250,5 +250,5 @@ All other agent kinds (`gemini`, `grok`, `muse`, `opencode`, `copilot`, `omp`, a
 
 Verified via `bun test tests/lane-driver-rex.test.mjs`:
 
-- Pure-helper and fake-transport unit tests: 52 passed, 0 failed.
+- Pure-helper and fake-transport unit tests: 53 passed, 0 failed.
 - Real-Rex `conformance()` suite (with `readFocus`, `readParentSession`, real OSC 7501 `triggerState`, `unreachableSession`, and `scriptedAdoptId` inside an isolated `probe-279-*` session): 23 passed, 0 failed, 0 skipped, with 0 leftover `probe-279-*` sessions verified afterward.

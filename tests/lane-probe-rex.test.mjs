@@ -4277,3 +4277,200 @@ describe("overseer ruling: zero host text in report and doc, owner-only raw log"
     });
   });
 });
+
+describe("PR #238 round 1 review regressions", () => {
+  test("killSessionWithRetry retries on 'failed to kill session <id>: host not found' and cleans up orphan", async () => {
+    await withTempStateDir(async (tempStateDir) => {
+      const cfg = parseLaneConfig("hosts: {}\n");
+      let orphanId = null;
+      let orphanKillAttempts = 0;
+
+      const fake = createFakeRexCluster({
+        hosts: {
+          local: { rexVersion: "1.0.1", apiRevision: 31, instanceId: "inst-r2-1" },
+        },
+        onRun: async ({ rest, next, srv }) => {
+          if (rest[0] === "ls" && !orphanId) {
+            const existing = [...srv.sessions.values()].find((s) => s.label.startsWith("probe-107-r2host-"));
+            if (existing) {
+              orphanId = "s-orphan-host-nf";
+              srv.sessions.set(orphanId, {
+                session_id: orphanId,
+                label: "probe-107-r2host-orphan",
+                windowIds: [],
+                active_window_id: null,
+              });
+            }
+          }
+          if (rest[0] === "kill" && orphanId && rest[1] === orphanId) {
+            orphanKillAttempts += 1;
+            if (orphanKillAttempts === 1) {
+              return {
+                code: 1,
+                stdout: "",
+                stderr: `failed to kill session ${orphanId}: host not found`,
+                timedOut: false,
+              };
+            }
+          }
+          return next();
+        },
+      });
+
+      const report = await runProbe({
+        config: cfg,
+        runner: fake.runner,
+        issueNumber: 107,
+        runId: "r2host",
+        platform: "darwin",
+        env: {},
+        timings: { ...FAST_TIMINGS, cleanupKillRetries: 2 },
+        stateDir: tempStateDir,
+      });
+
+      const ctrl = report.hosts[0];
+      expect(orphanKillAttempts).toBe(2);
+      expect(ctrl.cleanup.verified).toBe(true);
+      expect(ctrl.cleanup.remainingSessions).toEqual([]);
+      expect(ctrl.cleanup.errors).toEqual([]);
+    });
+  });
+
+  test("timedOut: true with code: 0 fails close, fails isCurrent, retries kill, and fails cleanup.verified", async () => {
+    await withTempStateDir(async (tempStateDir) => {
+      const cfg = parseLaneConfig("hosts: {}\n");
+      let closeWinSeen = false;
+      let isCurrentInspectSeen = false;
+      let cleanupKillAttempts = 0;
+      let verifyLsIntercepted = false;
+
+      const fake = createFakeRexCluster({
+        hosts: {
+          local: {
+            rexVersion: "1.0.1",
+            apiRevision: 31,
+            instanceId: "inst-r2-to",
+            preExistingSession: {
+              sessionId: "caller-sess",
+              label: "existing-caller",
+              windowId: "caller-win",
+              windowLabel: "caller-tab",
+              blockId: "caller-blk",
+            },
+          },
+        },
+        onRun: async ({ rest, next, srv }) => {
+          if (rest[0] === "whoami") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                server: { rex_version: "1.0.1", api_revision: 31, instance_id: "inst-r2-to" },
+                location: { session_id: "caller-sess", window_id: "caller-win", block_id: "caller-blk" },
+              }),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (rest[0] === "window" && rest[1] === "close") {
+            closeWinSeen = true;
+            const res = await next();
+            return { ...res, code: 0, timedOut: true };
+          }
+          if (rest[0] === "block" && rest[1] === "inspect" && rest[3] === "caller-sess" && rest[4] === "caller-blk") {
+            isCurrentInspectSeen = true;
+            const res = await next();
+            return { ...res, code: 0, timedOut: true };
+          }
+          if (rest[0] === "kill" && srv.sessions.has(rest[1])) {
+            const sess = srv.sessions.get(rest[1]);
+            if (sess?.label === "probe-107-r2to-main") {
+              cleanupKillAttempts += 1;
+              if (cleanupKillAttempts === 1) {
+                return { code: 0, stdout: "", stderr: "", timedOut: true };
+              }
+            }
+          }
+          if (rest[0] === "ls" && cleanupKillAttempts >= 2 && !verifyLsIntercepted) {
+            verifyLsIntercepted = true;
+            const res = await next();
+            return { ...res, code: 0, timedOut: true };
+          }
+          return next();
+        },
+      });
+
+      const report = await runProbe({
+        config: cfg,
+        runner: fake.runner,
+        issueNumber: 107,
+        runId: "r2to",
+        platform: "darwin",
+        env: { REX_BLOCK: "caller-blk" },
+        timings: { ...FAST_TIMINGS, cleanupKillRetries: 2 },
+        stateDir: tempStateDir,
+      });
+
+      const ctrl = report.hosts[0];
+      expect(closeWinSeen).toBe(true);
+      expect(isCurrentInspectSeen).toBe(true);
+      expect(ctrl.operations.close.ok).toBe(false);
+      expect(ctrl.operations.close.data.window).toBe(false);
+      expect(ctrl.operations.isCurrent.ok).toBe(false);
+      expect(ctrl.operations.isCurrent.data.liveBlockVerified).toBe(false);
+      expect(cleanupKillAttempts).toBe(2);
+      expect(ctrl.cleanup.verified).toBe(false);
+      expect(ctrl.cleanup.errors.some((e) => e.kind === "verify-ls-failed" && e.failureKind === "timeout")).toBe(true);
+    });
+  });
+
+  test("isCurrent rejects partial caller location with window_id on local and remote hosts", async () => {
+    await withTempStateDir(async (tempStateDir) => {
+      const cfg = parseLaneConfig("hosts:\n  box-lnx:\n    os: linux\n    rex: box-lnx\n");
+      const fake = createFakeRexCluster({
+        hosts: {
+          local: {
+            rexVersion: "1.0.1",
+            apiRevision: 31,
+            instanceId: "inst-r2-loc",
+          },
+          "box-lnx": {
+            rexVersion: "1.0.1",
+            apiRevision: 31,
+            instanceId: "inst-r2-rem",
+          },
+        },
+        onRun: async ({ hostKey, rest, next }) => {
+          if (rest[0] === "whoami") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                server: { rex_version: "1.0.1", api_revision: 31, instance_id: hostKey === "local" ? "inst-r2-loc" : "inst-r2-rem" },
+                location: { session_id: null, window_id: hostKey === "local" ? "orphan-win-id" : "remote-win-id", block_id: null },
+              }),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return next();
+        },
+      });
+
+      const report = await runProbe({
+        config: cfg,
+        runner: fake.runner,
+        issueNumber: 107,
+        runId: "r2win",
+        platform: "darwin",
+        env: {},
+        timings: FAST_TIMINGS,
+        stateDir: tempStateDir,
+      });
+
+      const ctrl = report.hosts.find((h) => h.role === "the controller");
+      const lnx = report.hosts.find((h) => h.role === "the Linux host");
+      expect(ctrl.operations.isCurrent.ok).toBe(false);
+      expect(ctrl.operations.isCurrent.data.insideRex).toBe(true);
+      expect(lnx.operations.isCurrent.ok).toBe(false);
+    });
+  });
+});

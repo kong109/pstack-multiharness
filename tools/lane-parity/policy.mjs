@@ -1703,6 +1703,9 @@ export function isSafeName(value) {
   if (!SAFE_NAME_RE.test(value)) return false;
   if (value.includes("..") || value.includes("@{") || value.includes("//")) return false;
   if (value.endsWith(".") || value.endsWith("/") || value.endsWith(".lock")) return false;
+  for (const segment of value.split("/")) {
+    if (segment.length === 0 || segment.startsWith(".")) return false;
+  }
   return true;
 }
 
@@ -1711,6 +1714,9 @@ export function isSafeBranchTemplate(value) {
   if (!SAFE_BRANCH_TEMPLATE_RE.test(value)) return false;
   if (value.includes("..") || value.includes("//")) return false;
   if (value.endsWith(".") || value.endsWith("/") || value.endsWith(".lock")) return false;
+  for (const segment of value.split("/")) {
+    if (segment.length === 0 || segment.startsWith(".")) return false;
+  }
   return true;
 }
 
@@ -2683,8 +2689,12 @@ export function validateSetupStep(step, opts = {}) {
     );
   }
 
+  for (let i = 0; i < step.length; i += 1) {
+    const allowNl = step[0] === "write" && i === 2;
+    assertPrintableAscii(step[i], `setup[${i}]`, { allowNewline: allowNl });
+  }
+
   const kind = step[0];
-  assertPrintableAscii(kind, "setup[0]", { allowNewline: false });
 
   if (kind === "{tool}") {
     const classification = classifyInvocation(step.slice(1), opts);
@@ -2704,8 +2714,6 @@ export function validateSetupStep(step, opts = {}) {
         `write setup step must be ["write", relPath, content], got ${step.length} items`,
       );
     }
-    assertPrintableAscii(step[1], "write path", { allowNewline: false });
-    assertPrintableAscii(step[2], `write content (${step[1]})`, { allowNewline: true });
     validateWrittenRelPath(step[1]);
     const normPath = posix.normalize(step[1].replace(/\\/g, "/"));
     if (PROJECT_CONFIG_NAMES.has(posix.basename(normPath))) {
@@ -2718,10 +2726,6 @@ export function validateSetupStep(step, opts = {}) {
       });
     }
     return { kind: "write" };
-  }
-
-  for (let i = 1; i < step.length; i += 1) {
-    assertPrintableAscii(step[i], `setup ${kind}[${i}]`, { allowNewline: false });
   }
 
   if (kind === "commit") {
@@ -2771,10 +2775,56 @@ export function validateSetupStep(step, opts = {}) {
   );
 }
 
+function assertCaseStringsPrintableAscii(parityCase) {
+  const checkNested = (value, label) => {
+    if (typeof value === "string") {
+      assertPrintableAscii(value, label, { allowNewline: false });
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        checkNested(value[i], `${label}[${i}]`);
+      }
+      return;
+    }
+    if (isPlainObject(value)) {
+      for (const [k, v] of Object.entries(value)) {
+        assertPrintableAscii(k, `${label}.${k}`, { allowNewline: false });
+        checkNested(v, `${label}.${k}`);
+      }
+    }
+  };
+
+  for (const key of Object.keys(parityCase)) {
+    assertPrintableAscii(key, `case key "${key}"`, { allowNewline: false });
+    const val = parityCase[key];
+    if (key === "setup" && Array.isArray(val)) {
+      for (let s = 0; s < val.length; s += 1) {
+        const step = val[s];
+        if (Array.isArray(step)) {
+          for (let j = 0; j < step.length; j += 1) {
+            if (typeof step[j] === "string") {
+              const allowNl = step[0] === "write" && j === 2;
+              assertPrintableAscii(step[j], `case setup[${s}][${j}]`, { allowNewline: allowNl });
+            } else {
+              checkNested(step[j], `case setup[${s}][${j}]`);
+            }
+          }
+        } else {
+          checkNested(step, `case setup[${s}]`);
+        }
+      }
+      continue;
+    }
+    checkNested(val, `case.${key}`);
+  }
+}
+
 export function validateCase(parityCase, opts = {}) {
   if (!parityCase || typeof parityCase !== "object" || Array.isArray(parityCase)) {
     throw new ParityRefusalError("invalid-case", "parity case must be an object");
   }
+  assertCaseStringsPrintableAscii(parityCase);
   for (const key of Object.keys(parityCase)) {
     if (!CASE_ALLOWED_KEY_SET.has(key)) {
       throw new ParityRefusalError(
@@ -2786,14 +2836,12 @@ export function validateCase(parityCase, opts = {}) {
   if (typeof parityCase.name !== "string" || parityCase.name.length === 0 || /^ +$/.test(parityCase.name)) {
     throw new ParityRefusalError("invalid-case", "parity case must have a non-empty name");
   }
-  assertPrintableAscii(parityCase.name, "case.name", { allowNewline: false });
   if (hasEdgeSpace(parityCase.name)) {
     throw new ParityRefusalError("invalid-case", "parity case name must not have leading or trailing spaces");
   }
   if (typeof parityCase.command !== "string") {
     throw new ParityRefusalError("non-carried-command", "case command must be a string");
   }
-  assertPrintableAscii(parityCase.command, "case.command", { allowNewline: false });
   if (!CARRIED_COMMANDS.has(parityCase.command)) {
     throw new ParityRefusalError(
       "non-carried-command",
@@ -2833,18 +2881,12 @@ export function validateCase(parityCase, opts = {}) {
         `case "${parityCase.name}" expectedDifference must be a non-empty string when set`,
       );
     }
-    assertPrintableAscii(parityCase.expectedDifference, "case.expectedDifference", {
-      allowNewline: false,
-    });
   }
 
   for (let i = 0; i < parityCase.argv.length; i += 1) {
     if (typeof parityCase.argv[i] !== "string") {
       throw new ParityRefusalError("invalid-argv", "argv must be a non-empty string array");
     }
-    assertPrintableAscii(parityCase.argv[i], `case "${parityCase.name}" argv[${i}]`, {
-      allowNewline: false,
-    });
   }
 
   for (let s = 0; s < parityCase.setup.length; s += 1) {
@@ -2854,12 +2896,6 @@ export function validateCase(parityCase, opts = {}) {
         "invalid-setup-step",
         "each setup step must be a non-empty array of strings",
       );
-    }
-    for (let j = 0; j < step.length; j += 1) {
-      const allowNl = step[0] === "write" && j === 2;
-      assertPrintableAscii(step[j], `case "${parityCase.name}" setup[${s}][${j}]`, {
-        allowNewline: allowNl,
-      });
     }
   }
 

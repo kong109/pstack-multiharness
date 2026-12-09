@@ -9,7 +9,7 @@ export function ensureRealDir(dirPath) {
 }
 
 export function joinCheckedCasePath(
-  baseDir,
+  baseDirReal,
   relPath,
   { errorCode = "unsafe-option-path", allowDotConfig = false } = {},
 ) {
@@ -19,22 +19,15 @@ export function joinCheckedCasePath(
       `path "${relPath ?? ""}" must be a relative path using only safe characters with no "." or ".." components`,
     );
   }
-  if (typeof baseDir !== "string" || baseDir.length === 0) {
-    throw new ParityRefusalError(errorCode, `missing run directory for path "${relPath}"`);
-  }
-
-  let baseReal;
-  try {
-    baseReal = realpathSync(baseDir);
-  } catch (err) {
+  if (typeof baseDirReal !== "string" || baseDirReal.length === 0 || !isAbsolute(baseDirReal)) {
     throw new ParityRefusalError(
       errorCode,
-      `run directory "${baseDir}" is unavailable: ${err?.message ?? String(err)}`,
+      `missing absolute run directory for path "${relPath}"`,
     );
   }
 
   const segments = relPath.split("/");
-  let cur = baseReal;
+  let cur = baseDirReal;
   for (const seg of segments) {
     cur = join(cur, seg);
     let st;
@@ -57,7 +50,7 @@ export function joinCheckedCasePath(
     }
   }
 
-  return join(baseReal, ...segments);
+  return join(baseDirReal, ...segments);
 }
 
 export function assertSocketInsideDir(sockPath, socketDir, errorCode = "invalid-rex-server") {

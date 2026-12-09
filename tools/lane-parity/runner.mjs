@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expandCase, loadCases } from "./cases.mjs";
@@ -40,6 +40,7 @@ import {
 import {
   assertPaneIsolationReport,
   createRexAdapter,
+  createShortSocketDir,
   resolveRexBinary,
   startRexServer,
   verifyRexPaneIsolation,
@@ -65,6 +66,51 @@ const PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const TERMINATION_SIGNALS =
   process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
 const SIGNAL_NUMBERS = Object.freeze({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15 });
+
+function assertRunCreatedSocketDir(candidateDir, { ownedSocketDir, runRoot }) {
+  if (typeof candidateDir !== "string" || candidateDir.length === 0 || !isAbsolute(candidateDir)) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `socket directory must be an absolute path created by this run, got "${candidateDir ?? ""}"`,
+    );
+  }
+  if (typeof ownedSocketDir !== "string" || ownedSocketDir.length === 0) {
+    throw new ParityRefusalError("invalid-rex-server", "this run did not create a socket directory");
+  }
+  let st;
+  try {
+    st = lstatSync(candidateDir);
+  } catch (err) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `socket directory "${candidateDir}" is unavailable: ${err?.message ?? String(err)}`,
+    );
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `socket directory "${candidateDir}" must be a real directory created by this run`,
+    );
+  }
+  const realCandidate = realpathSync(candidateDir);
+  if (realCandidate !== ownedSocketDir) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `refused socket directory "${candidateDir}" that was not created by this run`,
+    );
+  }
+  const insideRunRoot = Boolean(runRoot) && realCandidate === join(runRoot, "_sock");
+  const shortBaseReal = realpathSync(process.platform === "win32" ? tmpdir() : "/tmp");
+  const isShortSocketDir =
+    dirname(realCandidate) === shortBaseReal && basename(realCandidate).startsWith("rx");
+  if (!insideRunRoot && !isShortSocketDir) {
+    throw new ParityRefusalError(
+      "invalid-rex-server",
+      `refused socket directory "${candidateDir}" outside allowed run socket locations`,
+    );
+  }
+  return realCandidate;
+}
 
 const SAFE_GIT_FLAGS = Object.freeze([
   "-c",
@@ -528,6 +574,7 @@ export async function runParity(options = {}) {
   let rexAdapter = null;
   let rexServer = options.rexServer ?? null;
   let rexSocketDir = null;
+  let ownedSocketDir = null;
   let rexServerHandle = null;
   let resolvedRexBin = null;
   let templateRepoDir = null;
@@ -553,10 +600,11 @@ export async function runParity(options = {}) {
   let handlersAttached = false;
 
   const removeTempDirsSync = () => {
-    if (rexSocketDir && existsSync(rexSocketDir)) {
-      rmSync(rexSocketDir, { recursive: true, force: true });
-      if (existsSync(rexSocketDir) && !cleanupError) {
-        cleanupError = new Error(`parity Rex socket directory survived cleanup: ${rexSocketDir}`);
+    if (ownedSocketDir && existsSync(ownedSocketDir)) {
+      const verifiedSocketDir = assertRunCreatedSocketDir(ownedSocketDir, { ownedSocketDir, runRoot });
+      rmSync(verifiedSocketDir, { recursive: true, force: true });
+      if (existsSync(verifiedSocketDir) && !cleanupError) {
+        cleanupError = new Error(`parity Rex socket directory survived cleanup: ${verifiedSocketDir}`);
       }
     }
     if (runRoot && existsSync(runRoot)) {
@@ -656,13 +704,12 @@ export async function runParity(options = {}) {
     if (needsAnyToolExecution) {
       const recordHandle = (handle) => {
         rexServerHandle = handle;
-        if (handle?.socketDir) {
-          rexSocketDir = handle.socketDir;
-        }
       };
       if (options.rex) {
         rexAdapter = options.rex;
         if (typeof options.startRexServer === "function") {
+          const ownedSocketInfo = createShortSocketDir();
+          ownedSocketDir = ownedSocketInfo.socketDir;
           const serverDirs = {
             home: join(runRoot, "_rex", "h"),
             config: join(runRoot, "_rex", "c"),
@@ -679,12 +726,17 @@ export async function runParity(options = {}) {
             serverDirs,
             sourceEnv: srcEnv,
             readyTimeoutMs: options.rexReadyTimeoutMs,
+            socketInfo: ownedSocketInfo,
             onHandle: recordHandle,
           });
+          rexSocketDir = assertRunCreatedSocketDir(rexServerHandle?.socketDir, {
+            ownedSocketDir,
+            runRoot,
+          });
           rexServer = rexServer ?? rexServerHandle.address;
-          rexSocketDir = rexServerHandle.socketDir;
         } else {
-          rexSocketDir = ensureRealDir(join(runRoot, "_sock"));
+          ownedSocketDir = ensureRealDir(join(runRoot, "_sock"));
+          rexSocketDir = ownedSocketDir;
           const defaultSocketAddr = `unix://${join(rexSocketDir, "s.sock")}`;
           rexServer = rexServer ?? defaultSocketAddr;
           let fakeStopped = false;
@@ -699,6 +751,8 @@ export async function runParity(options = {}) {
         }
       } else {
         resolvedRexBin = resolveRexBinary({ rexBin: options.rexBin, sourceEnv: srcEnv });
+        const ownedSocketInfo = createShortSocketDir();
+        ownedSocketDir = ownedSocketInfo.socketDir;
         const serverDirs = {
           home: join(runRoot, "_rex", "h"),
           config: join(runRoot, "_rex", "c"),
@@ -716,10 +770,14 @@ export async function runParity(options = {}) {
           serverDirs,
           sourceEnv: srcEnv,
           readyTimeoutMs: options.rexReadyTimeoutMs,
+          socketInfo: ownedSocketInfo,
           onHandle: recordHandle,
         });
+        rexSocketDir = assertRunCreatedSocketDir(rexServerHandle?.socketDir, {
+          ownedSocketDir,
+          runRoot,
+        });
         rexServer = rexServer ?? rexServerHandle.address;
-        rexSocketDir = rexServerHandle.socketDir;
         rexAdapter = createRexAdapter({
           rexBin: resolvedRexBin ?? options.rexBin ?? "rex",
           server: rexServer,
@@ -782,13 +840,15 @@ export async function runParity(options = {}) {
         helperHome: join(slotRoot, "h"),
         rexBin: join(slotRoot, "rb"),
       };
-      const repoDir = join(slotRoot, "r");
-      const worktreeDir = join(slotRoot, "w");
+      const rawRepoDir = join(slotRoot, "r");
+      const rawWorktreeDir = join(slotRoot, "w");
 
-      for (const dir of [...Object.values(runDirs), worktreeDir]) {
+      for (const dir of [...Object.values(runDirs), rawWorktreeDir]) {
         mkdirSync(dir, { recursive: true });
       }
-      cpSync(templateRepoDir, repoDir, { recursive: true });
+      cpSync(templateRepoDir, rawRepoDir, { recursive: true });
+      const repoDir = realpathSync(rawRepoDir);
+      const worktreeDir = realpathSync(rawWorktreeDir);
 
       const helperEnv = buildCleanHelperEnv(srcEnv, runDirs, nodeRoots);
 
@@ -829,6 +889,7 @@ export async function runParity(options = {}) {
         const runCtx = {
           runRoot,
           repoDir,
+          repoDirReal: repoDir,
           worktreeDir,
           ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
           rexServer,
@@ -906,7 +967,7 @@ export async function runParity(options = {}) {
               if (step[2]) args.push(step[2]);
               runSafeGit(execCommand, repoDir, args, helperEnv);
             } else if (step[0] === "checkout") {
-              runSafeGit(execCommand, repoDir, ["checkout", step[1]], helperEnv);
+              runSafeGit(execCommand, repoDir, ["switch", "--", step[1]], helperEnv);
             }
           }
         }

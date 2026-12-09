@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -33,12 +34,14 @@ import {
   buildToolConfigs,
   buildToolEnv,
   extractBinaryFromWrapper,
+  isWorkrexBinaryName,
   isWrapperScript,
   readSourceEnv,
   resolveWorkrexBinary,
   scrubPath,
 } from "../tools/lane-parity/env.mjs";
 import { normalizeString, normalizeValue } from "../tools/lane-parity/normalize.mjs";
+import { ensureRealDir, joinCheckedCasePath } from "../tools/lane-parity/path-guard.mjs";
 import {
   AGENT_DIR_ENV,
   ALLOWED_STUB_AGENTS,
@@ -58,6 +61,8 @@ import {
   assertSafeSendContent,
   classifyInvocation,
   generateCommandInventory,
+  isSafeBranchTemplate,
+  isSafeName,
   parsePromptFrontmatterStrict,
   splitPromptFrontmatter,
   validateAgentConfigs,
@@ -2001,7 +2006,7 @@ describe("runParity end-to-end orchestration with fakes", () => {
 
   test("round 2 regressions: setup isolation, session isolation, symlinks, setup failure, leakage, branch tips, and baseline order", async () => {
     const dir = makeTempDir("lp-r2-");
-    const workrexBin = writeFakeNativeBinary(join(dir, "fixture-tool"));
+    const workrexBin = writeFakeNativeBinary(join(dir, "workrex-fixture"));
     const laneEntryPath = join(dir, "lane.mjs");
     writeFileSync(laneEntryPath, "// fake lane\n");
 
@@ -2525,9 +2530,9 @@ process.exit(1);
           baseline: baselineFile,
           laneEntry: { path: laneEntryPath, exists: true },
           rex: rex.adapter,
-          startRexServer: async ({ serverDirs }) => {
-            capturedSockDir = makeTempDir("lp-probe-sock-");
-            const address = `unix://${join(capturedSockDir, "s.sock")}`;
+          startRexServer: async ({ serverDirs, socketInfo }) => {
+            capturedSockDir = socketInfo.socketDir;
+            const address = socketInfo.address;
             const env = buildRexServerEnv({ serverDirs, rexServer: address });
             return {
               address,
@@ -2569,9 +2574,9 @@ process.exit(1);
       baseline: baselineFile,
       laneEntry: { path: laneEntryPath, exists: true },
       rex: createFakeRex().adapter,
-      startRexServer: async ({ serverDirs }) => {
-        okSockDir = makeTempDir("lp-probe-ok-sock-");
-        const address = `unix://${join(okSockDir, "s.sock")}`;
+      startRexServer: async ({ serverDirs, socketInfo }) => {
+        okSockDir = socketInfo.socketDir;
+        const address = socketInfo.address;
         const env = buildRexServerEnv({ serverDirs, rexServer: address });
         return {
           address,
@@ -2738,9 +2743,9 @@ setTimeout(() => {}, 10_000);
       nodePath: process.execPath,
       toolTimeoutMs: 250,
       rex: rex.adapter,
-      startRexServer: async ({ serverDirs }) => {
-        sockDir = makeTempDir("lp-n6-sock-");
-        const address = `unix://${join(sockDir, "s.sock")}`;
+      startRexServer: async ({ serverDirs, socketInfo }) => {
+        sockDir = socketInfo.socketDir;
+        const address = socketInfo.address;
         const env = buildRexServerEnv({ serverDirs, rexServer: address });
         return {
           address,
@@ -6263,5 +6268,315 @@ if (args.includes("--all")) {
     const hangPid = Number(readFileSync(hangPidFile, "utf8").trim());
     expect(hangPid).toBeGreaterThan(0);
     expect(isPidAlive(hangPid)).toBe(false);
+  });
+});
+
+describe("issue #179 follow-ups: items 6-12", () => {
+  test("item 6: Rule 1 byte check runs strictly before compare, command, name, and unknown-key checks", () => {
+    expectRefusal(
+      () =>
+        validateCase({
+          name: "rule1-first",
+          command: "list",
+          setup: [],
+          argv: ["list", "bad\x00byte"],
+          compare: ["not-a-compare-field"],
+        }),
+      "disallowed-character",
+    );
+    expectRefusal(
+      () =>
+        validateCase({
+          name: "",
+          command: "nonexistent",
+          setup: [["write", "a.txt", "ok\x07"]],
+          argv: ["list"],
+          compare: ["bogus"],
+          extraUnknown: "ok",
+        }),
+      "disallowed-character",
+    );
+    expectRefusal(
+      () => validateSetupStep(["write", "bad\x00path"]),
+      "disallowed-character",
+    );
+  });
+
+  test("item 7: checkout setup step only switches to a branch and never reads a matching file path", async () => {
+    const dir = makeTempDir("lp-179-checkout-");
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake\n", "utf8");
+    const baselineFile = join(dir, "baseline.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({
+        version: 1,
+        cases: {
+          "checkout-file-only": { exit: 0 },
+          "checkout-colliding-branch": { exit: 0, stdout: "ok\n" },
+        },
+      }),
+      "utf8",
+    );
+
+    await expect(
+      runParity({
+        cases: [
+          {
+            name: "checkout-file-only",
+            command: "list",
+            setup: [["checkout", "README.md"]],
+            argv: ["list"],
+            compare: ["exit"],
+          },
+        ],
+        baseline: baselineFile,
+        laneEntry: { path: laneEntryPath, exists: true },
+        rex: createFakeRex().adapter,
+        execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+      }),
+    ).rejects.toThrow(/git.*switch.*failed/i);
+
+    let observedBranch = "";
+    const okRes = await runParity({
+      cases: [
+        {
+          name: "checkout-colliding-branch",
+          command: "list",
+          setup: [
+            ["write", "{prefix}-same", "file content\n"],
+            ["commit", "add colliding file"],
+            ["branch", "{prefix}-same"],
+            ["checkout", "{prefix}-same"],
+          ],
+          argv: ["list"],
+          compare: ["exit", "stdout"],
+        },
+      ],
+      baseline: baselineFile,
+      laneEntry: { path: laneEntryPath, exists: true },
+      rex: createFakeRex().adapter,
+      execTool: ({ cwd }) => {
+        const b = spawnSync("git", ["branch", "--show-current"], { cwd, encoding: "utf8" });
+        observedBranch = b.stdout.trim();
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(okRes.exitCode).toBe(0);
+    expect(observedBranch).toBe(`${okRes.runPrefix}-same`);
+  });
+
+  test("item 8: name and branch-template classes refuse components starting with a dot", () => {
+    for (const badName of ["a/.git", "a/./b", "a/.hidden", "{prefix}/.git", "a/b/.env"]) {
+      expect(isSafeName(badName)).toBe(false);
+      expect(isSafeBranchTemplate(badName)).toBe(false);
+      expect(classifyInvocation(["add", badName])).toMatchObject({
+        kind: "refuse",
+        code: "invalid-name",
+      });
+    }
+    expect(isSafeName("a/b.txt")).toBe(true);
+    expect(isSafeName("{prefix}/feat-v1.2")).toBe(true);
+    expect(isSafeBranchTemplate("{prefix}/feat/{{ agent }}")).toBe(true);
+    expect(isSafeBranchTemplate("a/.git/{{ agent }}")).toBe(false);
+  });
+
+  test("item 9: workrex binary must have a filename starting with workrex (including canonical target)", () => {
+    const dir = makeTempDir("lp-179-wx-name-");
+    const wrongBin = writeFakeNativeBinary(join(dir, "not-a-wx"));
+    const goodBin = writeFakeNativeBinary(join(dir, "workrex-0.1.284"));
+    const slyLink = join(dir, "workrex-symlink");
+    symlinkSync(wrongBin, slyLink);
+
+    expect(isWorkrexBinaryName(goodBin)).toBe(true);
+    expect(isWorkrexBinaryName(wrongBin)).toBe(false);
+    expect(isWorkrexBinaryName(slyLink)).toBe(false);
+
+    expect(resolveWorkrexBinary({ explicitPath: goodBin })).toBe(goodBin);
+    expectRefusal(
+      () => resolveWorkrexBinary({ explicitPath: wrongBin }),
+      "invalid-workrex-binary",
+    );
+    expectRefusal(
+      () => resolveWorkrexBinary({ explicitPath: slyLink }),
+      "invalid-workrex-binary",
+    );
+
+    // Wrapper pointing at a non-workrex binary is also refused
+    const shimDir = join(dir, "shim");
+    mkdirSync(shimDir, { recursive: true });
+    writeWrapperScript(join(shimDir, "workrex"), `#!/bin/sh\nexec "${wrongBin}" "$@"\n`);
+    expectRefusal(
+      () => resolveWorkrexBinary({ rawPath: `${shimDir}:/usr/bin` }),
+      "invalid-workrex-binary",
+    );
+
+    // assertLaunchGuard accepts a workrex-* binary and refuses a non-workrex binary name
+    const runRoot = ensureRealDir(makeTempDir("lp-179-guard-wx-"));
+    const runDirs = {
+      config: ensureRealDir(join(runRoot, "c")),
+      state: ensureRealDir(join(runRoot, "s")),
+      cache: ensureRealDir(join(runRoot, "k")),
+      claude: ensureRealDir(join(runRoot, "cl")),
+      codex: ensureRealDir(join(runRoot, "cx")),
+      grok: ensureRealDir(join(runRoot, "gr")),
+      pi: ensureRealDir(join(runRoot, "pi")),
+      tmp: ensureRealDir(join(runRoot, "t")),
+    };
+    const repoDir = ensureRealDir(join(runRoot, "r"));
+    const worktreeDir = ensureRealDir(join(runRoot, "w"));
+    const socketDir = ensureRealDir(join(runRoot, "sock"));
+    const rexServer = `unix://${join(socketDir, "s.sock")}`;
+    buildToolConfigs({
+      xdgConfigHome: runDirs.config,
+      stubPath: STUB_PATH,
+      nodePath: process.execPath,
+      worktreeDir,
+      sourceEnv: { HOME: runRoot },
+    });
+    const env = buildToolEnv({
+      runDirs,
+      sourceEnv: { HOME: runRoot, PATH: "/usr/bin:/bin", SHELL: "/bin/sh" },
+      rexServer,
+      rexSession: "session:parity",
+      rexBlock: "block:parity",
+    });
+    const runCtx = {
+      runRoot,
+      repoDir,
+      repoDirReal: repoDir,
+      worktreeDir,
+      ownedDirs: [...Object.values(runDirs), repoDir, worktreeDir],
+      rexServer,
+      socketDir,
+      isRexServerRunning: () => true,
+      activeRexSession: "session:parity",
+      activeRexBlock: "block:parity",
+      nodePath: process.execPath,
+      stubPath: STUB_PATH,
+    };
+
+    expect(() =>
+      assertLaunchGuard({
+        tool: "workrex",
+        binaryPath: goodBin,
+        argv: ["list"],
+        cwd: repoDir,
+        env,
+        runCtx,
+      }),
+    ).not.toThrow();
+
+    expectRefusal(
+      () =>
+        assertLaunchGuard({
+          tool: "workrex",
+          binaryPath: wrongBin,
+          argv: ["list"],
+          cwd: repoDir,
+          env,
+          runCtx,
+        }),
+      "invalid-workrex-binary",
+    );
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "item 10: buildRunGitConfig runs git config --global in the run directory, not process.cwd()",
+    () => {
+      const dir = makeTempDir("lp-179-git-cwd-");
+      const fakeBin = join(dir, "bin");
+      const configDir = join(dir, "run-config");
+      const explicitCwd = join(dir, "run-slot");
+      const pwdLog = join(dir, "git-pwd.txt");
+      mkdirSync(fakeBin, { recursive: true });
+      mkdirSync(explicitCwd, { recursive: true });
+
+      writeWrapperScript(
+        join(fakeBin, "git"),
+        `#!/bin/sh\npwd -P > ${JSON.stringify(pwdLog)}\nexit 1\n`,
+      );
+
+      buildRunGitConfig({
+        sourceEnv: { HOME: dir, PATH: `${fakeBin}:/usr/bin:/bin` },
+        destPath: join(configDir, "gitconfig"),
+      });
+      expect(readFileSync(pwdLog, "utf8").trim()).toBe(realpathSync(configDir));
+
+      buildRunGitConfig({
+        sourceEnv: { HOME: dir, PATH: `${fakeBin}:/usr/bin:/bin` },
+        destPath: join(configDir, "gitconfig2"),
+        cwd: explicitCwd,
+      });
+      expect(readFileSync(pwdLog, "utf8").trim()).toBe(realpathSync(explicitCwd));
+    },
+  );
+
+  test("item 11: recursive delete refuses a server handle socketDir not created by this run and leaves it untouched", async () => {
+    const dir = makeTempDir("lp-179-sock-own-");
+    const foreignDir = makeTempDir("lp-179-foreign-");
+    const preciousFile = join(foreignDir, "keep.txt");
+    writeFileSync(preciousFile, "do not delete\n", "utf8");
+
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake\n", "utf8");
+    const baselineFile = join(dir, "baseline.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({ version: 1, cases: { "list-1": { exit: 0 } } }),
+      "utf8",
+    );
+
+    let createdByRun = null;
+    await expect(
+      runParity({
+        cases: [{ name: "list-1", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+        baseline: baselineFile,
+        laneEntry: { path: laneEntryPath, exists: true },
+        rex: createFakeRex().adapter,
+        startRexServer: async ({ serverDirs, socketInfo }) => {
+          createdByRun = socketInfo.socketDir;
+          const address = `unix://${join(foreignDir, "s.sock")}`;
+          const env = buildRexServerEnv({ serverDirs, rexServer: address });
+          return {
+            address,
+            socketDir: foreignDir,
+            env,
+            isAlive: () => true,
+            async stop() {},
+          };
+        },
+        execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+      }),
+    ).rejects.toMatchObject({ code: "invalid-rex-server" });
+
+    expect(existsSync(foreignDir)).toBe(true);
+    expect(readFileSync(preciousFile, "utf8")).toBe("do not delete\n");
+    expect(createdByRun).toBeTruthy();
+    expect(existsSync(createdByRun)).toBe(false);
+  });
+
+  test("item 12: joinCheckedCasePath uses pre-resolved baseDirReal directly without calling realpathSync per check", () => {
+    const dir = ensureRealDir(makeTempDir("lp-179-pathguard-"));
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "ok.txt"), "ok\n", "utf8");
+    const outside = ensureRealDir(makeTempDir("lp-179-outside-"));
+    symlinkSync(outside, join(dir, "link-out"));
+
+    expect(joinCheckedCasePath(dir, "sub/ok.txt")).toBe(join(dir, "sub", "ok.txt"));
+    expectRefusal(
+      () => joinCheckedCasePath("relative/base", "sub/ok.txt"),
+      "unsafe-option-path",
+    );
+    expectRefusal(
+      () => joinCheckedCasePath(dir, "link-out/secret.txt"),
+      "unsafe-option-path",
+    );
+
+    // Passing a symlink base path without pre-resolving keeps that path verbatim (no per-check realpathSync)
+    const linkParent = makeTempDir("lp-179-linkparent-");
+    const symlinkBase = join(linkParent, "alias");
+    symlinkSync(dir, symlinkBase);
+    expect(joinCheckedCasePath(symlinkBase, "sub/ok.txt")).toBe(join(symlinkBase, "sub", "ok.txt"));
   });
 });

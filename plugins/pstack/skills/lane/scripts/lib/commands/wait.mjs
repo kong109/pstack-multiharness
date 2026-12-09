@@ -1,16 +1,1590 @@
-import { EXIT } from "../errors.mjs";
+import { UsageError } from "../cli.mjs";
+import { inspectPath } from "../git.mjs";
+import { findLane, readLane, readSent } from "../lanes.mjs";
+import {
+  FIRST_HOOK_GRACE_MS,
+  POLL_INTERVAL_MS,
+  fenceAdmits,
+  fenceLapsed,
+  formatElapsed,
+  laneStatus,
+} from "../status.mjs";
+
+/**
+ * @typedef {import("../types.mjs").AgentObservation} AgentObservation
+ * @typedef {import("../types.mjs").Context} Context
+ * @typedef {import("../types.mjs").Io} Io
+ * @typedef {import("../types.mjs").Lane} Lane
+ * @typedef {import("../types.mjs").LaneDriver} LaneDriver
+ * @typedef {import("../types.mjs").SentTurn} SentTurn
+ * @typedef {import("../status.mjs").TargetStatus} TargetStatus
+ *
+ * @typedef {"unattached" | "watching" | "inspect_gone" | "exited" | "stalled" | "reached"} LanePhase
+ *
+ * @typedef {{
+ *   seq: number,
+ *   seen: AgentObservation,
+ *   wallNowMs: number,
+ * }} PendingObservation
+ *
+ * @typedef {{
+ *   name: string,
+ *   host: string,
+ *   mux: Lane["mux"],
+ *   worktree: string,
+ *   session: string | null,
+ *   launch: Lane["launch"],
+ *   phase: LanePhase,
+ *   seenAgent: boolean,
+ *   fenceLoaded: boolean,
+ *   fence: SentTurn | null,
+ *   pendingObs: PendingObservation | null,
+ *   lastSeq: number,
+ *   watchGen: number,
+ *   reachedLabel: string | null,
+ *   pollInFlightSeq: number | null,
+ *   fenceInFlight: boolean,
+ *   lookupInFlightSeq: number | null,
+ *   inspectInFlightSeq: number | null,
+ *   watchActive: boolean,
+ * }} LaneState
+ *
+ * @typedef {{
+ *   targetStatus: TargetStatus,
+ *   any: boolean,
+ *   timeoutMs: number | undefined,
+ *   pollIntervalMs: number,
+ *   startWallMs: number,
+ *   lastRoundAtMs: number | null,
+ *   roundCount: number,
+ *   nextSeq: number,
+ *   timedOut: boolean,
+ *   exited: boolean,
+ *   lanes: LaneState[],
+ * }} WaitState
+ *
+ * @typedef {{
+ *   nowMs: () => number,
+ *   wallNowMs: () => number,
+ *   setTimer: (delayMs: number, fn: () => void) => () => void,
+ * }} WaitClock
+ *
+ * @typedef {
+ *   | { type: "tick", monoNowMs: number, wallNowMs: number }
+ *   | { type: "deadline", monoNowMs: number, wallNowMs: number }
+ *   | { type: "status_result", laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null, wallNowMs: number }
+ *   | { type: "status_batch", items: Array<{ laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null }>, wallNowMs: number }
+ *   | { type: "watch", laneIndex: number, watchGen?: number, seq?: number, seen: AgentObservation | null, wallNowMs: number }
+ *   | { type: "inspect_result", laneIndex: number, seq: number, reason: "gone" | "missing_record", ok: boolean, result?: "missing" | "exists", wallNowMs: number }
+ *   | { type: "fence_result", laneIndex: number, watchGen?: number, ok: boolean, fence?: SentTurn | null, wallNowMs: number }
+ *   | { type: "lane_lookup", laneIndex: number, seq?: number, reason: "unattached" | "unseen_null", ok: boolean, lane?: Pick<Lane, "host" | "mux" | "worktree" | "session" | "launch"> | null, lookupId?: number, wallNowMs: number }
+ * } WaitEvent
+ *
+ * @typedef {
+ *   | { type: "start_poll_round", monoNowMs: number, lanes: Array<{ laneIndex: number, seq: number }> }
+ *   | { type: "read_fence", laneIndex: number, watchGen: number }
+ *   | { type: "start_watch", laneIndex: number, watchGen: number, syncSeq?: number }
+ *   | { type: "stop_watch", laneIndex: number }
+ *   | { type: "inspect_path", laneIndex: number, seq: number, reason: "gone" | "missing_record" }
+ *   | { type: "lookup_lane", laneIndex: number, seq: number, reason: "unattached" | "unseen_null" }
+ *   | { type: "adopt_runtime", laneIndex: number, host: string, mux: Lane["mux"], lookupId?: number }
+ *   | { type: "print", text: string }
+ *   | { type: "exit", code: number }
+ * } WaitCommand
+ *
+ * @typedef {
+ *   | { code: 0, reason: "reached" }
+ *   | { code: 1, reason: "timeout", remaining: string[] }
+ *   | { code: 3, reason: "exited", lane: string }
+ *   | { code: 4, reason: "stalled", lane: string }
+ * } ExitDecision
+ */
+
+export const WAIT_CLOCK = Symbol("lane.wait.clock");
+
+/** @type {ReadonlySet<string>} */
+const VALID_STATUSES = new Set(["working", "waiting", "done"]);
+/** @type {ReadonlySet<string>} */
+const WORK_COMMAND_TYPES = new Set([
+  "start_poll_round",
+  "inspect_path",
+  "lookup_lane",
+  "read_fence",
+  "start_watch",
+  "adopt_runtime",
+]);
+
+const ROUND_READ_BUDGET_MS = 1_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const STALL_GRACE_SECS = Math.floor(FIRST_HOOK_GRACE_MS / 1000);
+
+/**
+ * @param {unknown} raw
+ * @returns {number | undefined}
+ */
+function parseTimeoutSeconds(raw) {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
+    throw new UsageError(`invalid value "${String(raw)}" for "--timeout": expected a non-negative integer`);
+  }
+  const secs = Number(raw);
+  if (!Number.isSafeInteger(secs) || !Number.isFinite(secs * 1000)) {
+    throw new UsageError(`invalid value "${raw}" for "--timeout": integer out of range`);
+  }
+  return secs * 1000;
+}
+
+/**
+ * @param {string[]} rawNames
+ * @returns {string[]}
+ */
+function dedupeNames(rawNames) {
+  /** @type {string[]} */
+  const out = [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+  for (const name of rawNames) {
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is Map<string, AgentObservation | null> | Record<string, AgentObservation | null>}
+ */
+function isValidBatchResult(value) {
+  if (value instanceof Map) return true;
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * @param {Map<string, AgentObservation | null> | Record<string, AgentObservation | null>} batch
+ * @param {string} session
+ * @returns {AgentObservation | null}
+ */
+function readBatchObservation(batch, session) {
+  if (batch instanceof Map) {
+    return batch.has(session) ? (batch.get(session) ?? null) : null;
+  }
+  return Object.hasOwn(batch, session) ? (batch[session] ?? null) : null;
+}
+
+/**
+ * @param {LaneState} lane
+ * @returns {"merged" | "removed"}
+ */
+function removalLabel(lane) {
+  return lane.host === "local" ? "merged" : "removed";
+}
+
+/**
+ * @param {LaneState} lane
+ * @returns {boolean}
+ */
+function hasFreshInspect(lane) {
+  return lane.inspectInFlightSeq !== null && lane.inspectInFlightSeq >= lane.lastSeq;
+}
+
+/**
+ * @param {LaneState} lane
+ * @returns {boolean}
+ */
+function hasFreshInFlight(lane) {
+  return (
+    hasFreshInspect(lane) ||
+    (lane.lookupInFlightSeq !== null && lane.lookupInFlightSeq >= lane.lastSeq && !lane.seenAgent) ||
+    (lane.pollInFlightSeq !== null && lane.pollInFlightSeq >= lane.lastSeq) ||
+    lane.fenceInFlight
+  );
+}
+
+/**
+ * Build the initial immutable wait state for all requested lanes.
+ *
+ * @param {{
+ *   targetStatus?: TargetStatus,
+ *   any?: boolean,
+ *   timeoutMs?: number | undefined,
+ *   pollIntervalMs?: number,
+ *   startWallMs?: number,
+ *   lanes: Array<{
+ *     name: string,
+ *     host?: string,
+ *     mux?: Lane["mux"],
+ *     worktree?: string,
+ *     session?: string | null,
+ *     launch?: Lane["launch"],
+ *   }>,
+ * }} config
+ * @returns {WaitState}
+ */
+export function createInitialState(config) {
+  return {
+    targetStatus: config.targetStatus ?? "done",
+    any: Boolean(config.any),
+    timeoutMs: config.timeoutMs,
+    pollIntervalMs: config.pollIntervalMs ?? POLL_INTERVAL_MS.wait,
+    startWallMs: config.startWallMs ?? 0,
+    lastRoundAtMs: null,
+    roundCount: 0,
+    nextSeq: 1,
+    timedOut: false,
+    exited: false,
+    lanes: config.lanes.map((spec) => {
+      const session = spec.session ?? null;
+      return {
+        name: spec.name,
+        host: spec.host ?? "local",
+        mux: spec.mux ?? "rex",
+        worktree: spec.worktree ?? `/wt/${spec.name}`,
+        session,
+        launch: spec.launch ?? null,
+        phase: session === null ? "unattached" : "watching",
+        seenAgent: false,
+        fenceLoaded: false,
+        fence: null,
+        pendingObs: null,
+        lastSeq: 0,
+        watchGen: 0,
+        reachedLabel: null,
+        pollInFlightSeq: null,
+        fenceInFlight: false,
+        lookupInFlightSeq: null,
+        inspectInFlightSeq: null,
+        watchActive: false,
+      };
+    }),
+  };
+}
+
+/**
+ * The single pure exit decider for `lane wait`.
+ *
+ * @param {WaitState} state
+ * @returns {ExitDecision | null}
+ */
+export function decide(state) {
+  if (state.exited) return null;
+
+  const { lanes } = state;
+  const isReached = state.any
+    ? lanes.some((l) => l.phase === "reached")
+    : lanes.every((l) => l.phase === "reached");
+  if (isReached) {
+    return { code: 0, reason: "reached" };
+  }
+
+  const anyFreshInFlight = lanes.some((l) => l.phase !== "reached" && hasFreshInFlight(l));
+  const zeroTimeoutDone = state.timeoutMs === 0 && state.roundCount >= 1 && !anyFreshInFlight;
+  const effectiveTimedOut = state.timedOut || zeroTimeoutDone;
+
+  const exitedIdx = lanes.findIndex((l) => l.phase === "exited");
+  const firstExited = exitedIdx >= 0 ? lanes[exitedIdx] : null;
+  const firstStalled = lanes.find((l) => l.phase === "stalled") ?? null;
+
+  if (firstExited !== null || firstStalled !== null) {
+    let mustWait = false;
+    if (!effectiveTimedOut) {
+      if (state.any) {
+        const candidate = firstExited ?? firstStalled;
+        mustWait = lanes.some(
+          (l) => l !== candidate && l.phase !== "reached" && l.phase !== "exited" && hasFreshInFlight(l),
+        );
+      } else if (firstExited !== null) {
+        for (let i = 0; i < exitedIdx; i++) {
+          if (lanes[i].phase !== "reached" && hasFreshInspect(lanes[i])) {
+            mustWait = true;
+            break;
+          }
+        }
+      } else {
+        mustWait = lanes.some(
+          (l) => l !== firstStalled && l.phase !== "reached" && hasFreshInspect(l),
+        );
+      }
+    }
+
+    if (!mustWait) {
+      if (firstExited !== null) {
+        return { code: 3, reason: "exited", lane: firstExited.name };
+      }
+      return { code: 4, reason: "stalled", lane: /** @type {LaneState} */ (firstStalled).name };
+    }
+  }
+
+  if (effectiveTimedOut) {
+    return {
+      code: 1,
+      reason: "timeout",
+      remaining: lanes.filter((l) => l.phase !== "reached").map((l) => l.name),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * @param {WaitState} state
+ * @returns {WaitState}
+ */
+function cloneState(state) {
+  return {
+    ...state,
+    lanes: state.lanes.slice(),
+  };
+}
+
+/**
+ * @param {WaitState} state
+ * @param {Set<number>} clonedIndices
+ * @param {number} laneIndex
+ * @returns {LaneState}
+ */
+function mutableLane(state, clonedIndices, laneIndex) {
+  if (!clonedIndices.has(laneIndex)) {
+    state.lanes[laneIndex] = { ...state.lanes[laneIndex] };
+    clonedIndices.add(laneIndex);
+  }
+  return state.lanes[laneIndex];
+}
+
+/**
+ * @param {WaitState} state
+ * @param {Set<number>} clonedIndices
+ * @param {number} laneIndex
+ * @param {string} label
+ * @param {number} wallNowMs
+ * @param {WaitCommand[]} commands
+ */
+function markLaneReached(state, clonedIndices, laneIndex, label, wallNowMs, commands) {
+  const lane = mutableLane(state, clonedIndices, laneIndex);
+  if (lane.phase === "reached") return;
+  if (state.any && state.lanes.some((l) => l.phase === "reached")) return;
+
+  lane.phase = "reached";
+  lane.reachedLabel = label;
+  lane.pendingObs = null;
+  if (lane.watchActive) {
+    lane.watchActive = false;
+    commands.push({ type: "stop_watch", laneIndex });
+  }
+  const elapsed = formatElapsed(Math.max(0, wallNowMs - state.startWallMs), "precise");
+  commands.push({ type: "print", text: `${lane.name}: ${label} (${elapsed})\n` });
+}
+
+/**
+ * @param {WaitState} state
+ * @param {Set<number>} clonedIndices
+ * @param {number} laneIndex
+ * @param {AgentObservation} seen
+ * @param {number} wallNowMs
+ * @param {WaitCommand[]} commands
+ */
+function evaluateLoadedSeen(state, clonedIndices, laneIndex, seen, wallNowMs, commands) {
+  const lane = mutableLane(state, clonedIndices, laneIndex);
+  if (lane.phase === "reached") return;
+
+  const evalNow = new Date(wallNowMs);
+  const effectiveFence = lane.fence !== null && fenceLapsed(lane.fence, evalNow) ? null : lane.fence;
+  const mapped = laneStatus(seen, null, evalNow);
+
+  if (mapped !== null && fenceAdmits(effectiveFence, seen)) {
+    if (mapped === state.targetStatus) {
+      markLaneReached(state, clonedIndices, laneIndex, mapped, wallNowMs, commands);
+    }
+    return;
+  }
+
+  if (laneStatus(seen, lane.launch, evalNow) === "stalled") {
+    lane.phase = "stalled";
+  }
+}
+
+/**
+ * @param {WaitState} state
+ * @param {Set<number>} clonedIndices
+ * @param {number} laneIndex
+ * @param {{
+ *   source: "poll" | "watch",
+ *   seq: number,
+ *   ok: boolean,
+ *   seen: AgentObservation | null,
+ *   wallNowMs: number,
+ * }} obs
+ * @param {WaitCommand[]} commands
+ */
+function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
+  const lane = mutableLane(state, clonedIndices, laneIndex);
+
+  if (obs.source === "poll" && lane.pollInFlightSeq === obs.seq) {
+    lane.pollInFlightSeq = null;
+  }
+
+  if (lane.phase === "reached" || lane.phase === "unattached") {
+    return;
+  }
+
+  if (obs.seq < lane.lastSeq) {
+    return;
+  }
+
+  if (!obs.ok) {
+    if (lane.phase === "inspect_gone" && lane.inspectInFlightSeq === null) {
+      const inspectSeq = state.nextSeq++;
+      lane.inspectInFlightSeq = inspectSeq;
+      commands.push({ type: "inspect_path", laneIndex, seq: inspectSeq, reason: "gone" });
+    }
+    return;
+  }
+
+  if (obs.seen === null) {
+    if (obs.source === "watch" && lane.watchActive) {
+      lane.watchActive = false;
+      commands.push({ type: "stop_watch", laneIndex });
+    }
+    lane.pendingObs = null;
+
+    if (lane.seenAgent) {
+      if (lane.phase === "exited") {
+        lane.lastSeq = obs.seq;
+        return;
+      }
+      if (lane.phase === "inspect_gone" && lane.inspectInFlightSeq !== null) {
+        return;
+      }
+      lane.lastSeq = obs.seq;
+      lane.phase = "inspect_gone";
+      const inspectSeq = state.nextSeq++;
+      lane.inspectInFlightSeq = inspectSeq;
+      commands.push({ type: "inspect_path", laneIndex, seq: inspectSeq, reason: "gone" });
+      return;
+    }
+
+    if (lane.inspectInFlightSeq !== null) {
+      return;
+    }
+    lane.lastSeq = obs.seq;
+    if (lane.lookupInFlightSeq === null) {
+      const lookupSeq = state.nextSeq++;
+      lane.lookupInFlightSeq = lookupSeq;
+      commands.push({ type: "lookup_lane", laneIndex, seq: lookupSeq, reason: "unseen_null" });
+    }
+    return;
+  }
+
+  lane.lastSeq = obs.seq;
+  lane.seenAgent = true;
+
+  const recovered =
+    lane.phase === "inspect_gone" || lane.phase === "exited" || lane.phase === "stalled";
+  if (recovered) {
+    lane.phase = "watching";
+  }
+
+  if (!lane.fenceLoaded) {
+    lane.pendingObs = { seq: obs.seq, seen: obs.seen, wallNowMs: obs.wallNowMs };
+  } else {
+    lane.pendingObs = null;
+    evaluateLoadedSeen(state, clonedIndices, laneIndex, obs.seen, obs.wallNowMs, commands);
+  }
+
+  if (recovered && lane.phase === "watching" && !lane.watchActive) {
+    lane.watchActive = true;
+    commands.push({
+      type: "start_watch",
+      laneIndex,
+      watchGen: lane.watchGen,
+      syncSeq: state.nextSeq++,
+    });
+  }
+}
+
+/**
+ * @param {WaitState} nextState
+ * @param {WaitCommand[]} commands
+ * @returns {{ state: WaitState, commands: WaitCommand[] }}
+ */
+function finalizeStep(nextState, commands) {
+  const decision = decide(nextState);
+  if (decision === null) {
+    return { state: nextState, commands };
+  }
+
+  nextState.exited = true;
+  /** @type {WaitCommand[]} */
+  const finalCommands = commands.filter((cmd) => !WORK_COMMAND_TYPES.has(cmd.type));
+
+  if (decision.reason === "exited") {
+    finalCommands.push({
+      type: "print",
+      text: `${decision.lane}: agent exited unexpectedly\n`,
+    });
+  } else if (decision.reason === "stalled") {
+    finalCommands.push({
+      type: "print",
+      text: `${decision.lane}: stalled: no status hook ${STALL_GRACE_SECS}s after launch. Run \`lane capture ${decision.lane}\` to see its screen, and answer any prompt with \`lane send ${decision.lane}\`.\n`,
+    });
+  } else if (decision.reason === "timeout") {
+    finalCommands.push({
+      type: "print",
+      text: `Timeout waiting for: ${decision.remaining.join(", ")}\n`,
+    });
+  }
+
+  finalCommands.push({ type: "exit", code: decision.code });
+  return { state: nextState, commands: finalCommands };
+}
+
+/**
+ * Pure, immutable state transition for `lane wait`.
+ *
+ * @param {WaitState} state
+ * @param {WaitEvent} event
+ * @returns {{ state: WaitState, commands: WaitCommand[] }}
+ */
+export function step(state, event) {
+  if (state.exited) {
+    return { state, commands: [] };
+  }
+
+  if (event.type === "tick") {
+    if (state.lastRoundAtMs !== null && event.monoNowMs - state.lastRoundAtMs < state.pollIntervalMs) {
+      return { state, commands: [] };
+    }
+
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+
+    nextState.lastRoundAtMs = event.monoNowMs;
+    nextState.roundCount = state.roundCount + 1;
+
+    /** @type {Array<{ laneIndex: number, seq: number }>} */
+    const pollLanes = [];
+
+    for (let i = 0; i < nextState.lanes.length; i++) {
+      const current = nextState.lanes[i];
+      if (current.phase === "reached") continue;
+
+      if (current.phase === "unattached") {
+        if (current.lookupInFlightSeq === null) {
+          const lane = mutableLane(nextState, cloned, i);
+          const lookupSeq = nextState.nextSeq++;
+          lane.lookupInFlightSeq = lookupSeq;
+          commands.push({ type: "lookup_lane", laneIndex: i, seq: lookupSeq, reason: "unattached" });
+        }
+        continue;
+      }
+
+      const lane = mutableLane(nextState, cloned, i);
+      if (!lane.fenceLoaded && !lane.fenceInFlight) {
+        lane.fenceInFlight = true;
+        commands.push({ type: "read_fence", laneIndex: i, watchGen: lane.watchGen });
+      }
+      if (!lane.watchActive && lane.phase !== "inspect_gone" && lane.phase !== "exited") {
+        lane.watchActive = true;
+        commands.push({
+          type: "start_watch",
+          laneIndex: i,
+          watchGen: lane.watchGen,
+          syncSeq: nextState.nextSeq++,
+        });
+      }
+      if (lane.phase === "inspect_gone" && lane.inspectInFlightSeq === null && lane.pollInFlightSeq !== null) {
+        const inspectSeq = nextState.nextSeq++;
+        lane.inspectInFlightSeq = inspectSeq;
+        commands.push({ type: "inspect_path", laneIndex: i, seq: inspectSeq, reason: "gone" });
+      }
+      if (lane.phase !== "exited" && lane.pollInFlightSeq === null) {
+        const pollSeq = nextState.nextSeq++;
+        lane.pollInFlightSeq = pollSeq;
+        pollLanes.push({ laneIndex: i, seq: pollSeq });
+      }
+    }
+
+    if (pollLanes.length > 0) {
+      commands.push({ type: "start_poll_round", monoNowMs: event.monoNowMs, lanes: pollLanes });
+    }
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "deadline") {
+    const nextState = cloneState(state);
+    nextState.timedOut = true;
+    return finalizeStep(nextState, []);
+  }
+
+  if (event.type === "status_result") {
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+
+    applyObservation(
+      nextState,
+      cloned,
+      event.laneIndex,
+      {
+        source: "poll",
+        seq: event.seq,
+        ok: event.ok,
+        seen: event.ok ? (event.seen ?? null) : null,
+        wallNowMs: event.wallNowMs,
+      },
+      commands,
+    );
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "status_batch") {
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+
+    for (const item of event.items) {
+      applyObservation(
+        nextState,
+        cloned,
+        item.laneIndex,
+        {
+          source: "poll",
+          seq: item.seq,
+          ok: item.ok,
+          seen: item.ok ? (item.seen ?? null) : null,
+          wallNowMs: event.wallNowMs,
+        },
+        commands,
+      );
+    }
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "watch") {
+    const existing = state.lanes[event.laneIndex];
+    if (!existing) return { state, commands: [] };
+    if (event.watchGen !== undefined && event.watchGen !== existing.watchGen) {
+      return { state, commands: [] };
+    }
+    if (existing.phase === "reached" || existing.phase === "unattached") {
+      return { state, commands: [] };
+    }
+
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+
+    const seq = event.seq !== undefined ? event.seq : nextState.nextSeq++;
+    if (seq < existing.lastSeq) {
+      return { state, commands: [] };
+    }
+
+    applyObservation(
+      nextState,
+      cloned,
+      event.laneIndex,
+      {
+        source: "watch",
+        seq,
+        ok: true,
+        seen: event.seen,
+        wallNowMs: event.wallNowMs,
+      },
+      commands,
+    );
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "inspect_result") {
+    const existing = state.lanes[event.laneIndex];
+    if (!existing) return { state, commands: [] };
+
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+    const lane = mutableLane(nextState, cloned, event.laneIndex);
+
+    if (lane.inspectInFlightSeq === event.seq) {
+      lane.inspectInFlightSeq = null;
+    }
+
+    if (lane.phase === "reached" || !event.ok || event.seq < lane.lastSeq) {
+      return finalizeStep(nextState, commands);
+    }
+
+    if (event.result === "missing") {
+      lane.lastSeq = event.seq;
+      markLaneReached(
+        nextState,
+        cloned,
+        event.laneIndex,
+        removalLabel(lane),
+        event.wallNowMs,
+        commands,
+      );
+    } else if (event.result === "exists") {
+      if (event.reason === "gone" && lane.phase === "inspect_gone") {
+        lane.lastSeq = event.seq;
+        lane.phase = "exited";
+      }
+    }
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "fence_result") {
+    const existing = state.lanes[event.laneIndex];
+    if (!existing) return { state, commands: [] };
+    if (event.watchGen !== undefined && event.watchGen !== existing.watchGen) {
+      return { state, commands: [] };
+    }
+
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+    const lane = mutableLane(nextState, cloned, event.laneIndex);
+
+    lane.fenceInFlight = false;
+    if (lane.phase === "reached" || lane.phase === "unattached" || !event.ok) {
+      return finalizeStep(nextState, commands);
+    }
+
+    lane.fenceLoaded = true;
+    lane.fence = event.fence ?? null;
+
+    if (
+      lane.pendingObs !== null &&
+      lane.phase === "watching" &&
+      lane.pendingObs.seq >= lane.lastSeq
+    ) {
+      const pending = lane.pendingObs;
+      lane.pendingObs = null;
+      evaluateLoadedSeen(
+        nextState,
+        cloned,
+        event.laneIndex,
+        pending.seen,
+        pending.wallNowMs,
+        commands,
+      );
+    }
+
+    return finalizeStep(nextState, commands);
+  }
+
+  if (event.type === "lane_lookup") {
+    const existing = state.lanes[event.laneIndex];
+    if (!existing) return { state, commands: [] };
+
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    /** @type {WaitCommand[]} */
+    const commands = [];
+    const lane = mutableLane(nextState, cloned, event.laneIndex);
+
+    if (event.seq === undefined || lane.lookupInFlightSeq === event.seq) {
+      lane.lookupInFlightSeq = null;
+    }
+    if (
+      lane.phase === "reached" ||
+      !event.ok ||
+      (event.seq !== undefined && event.seq < lane.lastSeq)
+    ) {
+      return finalizeStep(nextState, commands);
+    }
+
+    if (event.lane === null) {
+      if (event.reason === "unseen_null" && lane.seenAgent) {
+        return finalizeStep(nextState, commands);
+      }
+      if (lane.inspectInFlightSeq === null) {
+        const inspectSeq = nextState.nextSeq++;
+        lane.inspectInFlightSeq = inspectSeq;
+        commands.push({
+          type: "inspect_path",
+          laneIndex: event.laneIndex,
+          seq: inspectSeq,
+          reason: "missing_record",
+        });
+      }
+      return finalizeStep(nextState, commands);
+    }
+
+    const fresh = event.lane;
+
+    if (lane.phase === "unattached") {
+      if (fresh.session === null) {
+        lane.launch = fresh.launch ?? null;
+        return finalizeStep(nextState, commands);
+      }
+
+      const runtimeChanged = fresh.host !== lane.host || fresh.mux !== lane.mux;
+      lane.host = fresh.host;
+      lane.mux = fresh.mux;
+      lane.worktree = fresh.worktree;
+      lane.session = fresh.session;
+      lane.launch = fresh.launch ?? null;
+      lane.watchGen += 1;
+      lane.lastSeq = nextState.nextSeq++;
+      lane.seenAgent = false;
+      lane.fenceLoaded = false;
+      lane.fence = null;
+      lane.pendingObs = null;
+      lane.pollInFlightSeq = null;
+      lane.inspectInFlightSeq = null;
+      lane.phase = "watching";
+      lane.fenceInFlight = true;
+      lane.watchActive = true;
+
+      if (runtimeChanged) {
+        commands.push({
+          type: "adopt_runtime",
+          laneIndex: event.laneIndex,
+          host: fresh.host,
+          mux: fresh.mux,
+          lookupId: event.lookupId,
+        });
+      }
+      commands.push({
+        type: "start_watch",
+        laneIndex: event.laneIndex,
+        watchGen: lane.watchGen,
+        syncSeq: nextState.nextSeq++,
+      });
+      commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.watchGen });
+      return finalizeStep(nextState, commands);
+    }
+
+    if (lane.phase === "watching" && event.reason === "unseen_null") {
+      if (lane.seenAgent) {
+        return finalizeStep(nextState, commands);
+      }
+
+      if (fresh.session === null) {
+        const runtimeChanged = fresh.host !== lane.host || fresh.mux !== lane.mux;
+        if (lane.watchActive) {
+          lane.watchActive = false;
+          commands.push({ type: "stop_watch", laneIndex: event.laneIndex });
+        }
+        lane.host = fresh.host;
+        lane.mux = fresh.mux;
+        lane.worktree = fresh.worktree;
+        lane.session = null;
+        lane.launch = fresh.launch ?? null;
+        lane.watchGen += 1;
+        lane.lastSeq = nextState.nextSeq++;
+        lane.fenceLoaded = false;
+        lane.fence = null;
+        lane.fenceInFlight = false;
+        lane.pendingObs = null;
+        lane.pollInFlightSeq = null;
+        lane.inspectInFlightSeq = null;
+        lane.phase = "unattached";
+        if (runtimeChanged) {
+          commands.push({
+            type: "adopt_runtime",
+            laneIndex: event.laneIndex,
+            host: fresh.host,
+            mux: fresh.mux,
+            lookupId: event.lookupId,
+          });
+        }
+        return finalizeStep(nextState, commands);
+      }
+
+      if (
+        fresh.session !== lane.session ||
+        fresh.mux !== lane.mux ||
+        fresh.host !== lane.host
+      ) {
+        const runtimeChanged = fresh.host !== lane.host || fresh.mux !== lane.mux;
+        if (lane.watchActive) {
+          lane.watchActive = false;
+          commands.push({ type: "stop_watch", laneIndex: event.laneIndex });
+        }
+        lane.host = fresh.host;
+        lane.mux = fresh.mux;
+        lane.worktree = fresh.worktree;
+        lane.session = fresh.session;
+        lane.launch = fresh.launch ?? null;
+        lane.watchGen += 1;
+        lane.lastSeq = nextState.nextSeq++;
+        lane.seenAgent = false;
+        lane.fenceLoaded = false;
+        lane.fence = null;
+        lane.pendingObs = null;
+        lane.pollInFlightSeq = null;
+        lane.inspectInFlightSeq = null;
+        lane.phase = "watching";
+        lane.fenceInFlight = true;
+        lane.watchActive = true;
+
+        if (runtimeChanged) {
+          commands.push({
+            type: "adopt_runtime",
+            laneIndex: event.laneIndex,
+            host: fresh.host,
+            mux: fresh.mux,
+            lookupId: event.lookupId,
+          });
+        }
+        commands.push({
+          type: "start_watch",
+          laneIndex: event.laneIndex,
+          watchGen: lane.watchGen,
+          syncSeq: nextState.nextSeq++,
+        });
+        commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.watchGen });
+      }
+    }
+
+    return finalizeStep(nextState, commands);
+  }
+
+  return { state, commands: [] };
+}
+
+/**
+ * @param {Context} context
+ * @returns {WaitClock}
+ */
+function createDefaultClock(context) {
+  return {
+    nowMs: () => performance.now(),
+    wallNowMs: () => context.now().getTime(),
+    setTimer(delayMs, fn) {
+      const clampedDelay = Math.max(0, delayMs);
+      const target = performance.now() + clampedDelay;
+      let cancelled = false;
+      /** @type {ReturnType<typeof setTimeout> | null} */
+      let timer = null;
+
+      const onTick = () => {
+        if (cancelled) return;
+        const remaining = target - performance.now();
+        if (remaining <= 0) {
+          timer = null;
+          fn();
+          return;
+        }
+        const chunk = Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.ceil(remaining)));
+        timer = setTimeout(onTick, chunk);
+      };
+
+      const initialRemaining = clampedDelay === 0 ? 0 : target - performance.now();
+      const initialDelay =
+        initialRemaining <= 0 ? 0 : Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.ceil(initialRemaining)));
+      timer = setTimeout(onTick, initialDelay);
+
+      return () => {
+        cancelled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+    },
+  };
+}
+
+/**
+ * Imperative single-queue driver for `lane wait`.
+ *
+ * @param {Context} context
+ * @param {Record<string, unknown>} args
+ * @param {{ clock?: WaitClock }} [opts]
+ * @returns {Promise<number>}
+ */
+export async function runWait(context, args, opts = {}) {
+  const rawFlags = /** @type {Record<string, unknown>} */ (args.flags ?? {});
+  const rawPos = /** @type {Record<string, unknown>} */ (args.positionals ?? {});
+
+  const timeoutMs = parseTimeoutSeconds(rawFlags.timeout);
+  const any = Boolean(rawFlags.any);
+
+  const statusStr = rawFlags.status === undefined ? "done" : String(rawFlags.status);
+  if (!VALID_STATUSES.has(statusStr)) {
+    context.stderr.write(`Error: Invalid status '${statusStr}'. Must be: working, waiting, done\n`);
+    return 1;
+  }
+  const targetStatus = /** @type {TargetStatus} */ (statusStr);
+  const names = dedupeNames(/** @type {string[]} */ (rawPos.worktrees ?? []));
+
+  const clock = opts.clock ?? createDefaultClock(context);
+  const startWallMs = clock.wallNowMs();
+
+  let deadlineFired = false;
+  let queueStarted = false;
+  /** @type {(() => void) | null} */
+  let cancelDeadline = null;
+  /** @type {(() => void) | null} */
+  let resolveDeadline = null;
+  /** @type {Promise<"deadline">} */
+  const deadlinePromise = new Promise((resolve) => {
+    resolveDeadline = () => resolve("deadline");
+  });
+
+  /** @type {(event: WaitEvent) => void} */
+  let enqueue = () => {};
+
+  if (timeoutMs !== undefined) {
+    const budgetMs = timeoutMs === 0 ? ROUND_READ_BUDGET_MS : timeoutMs;
+    cancelDeadline = clock.setTimer(budgetMs, () => {
+      cancelDeadline = null;
+      deadlineFired = true;
+      resolveDeadline?.();
+      if (queueStarted) {
+        enqueue({
+          type: "deadline",
+          monoNowMs: clock.nowMs(),
+          wallNowMs: clock.wallNowMs(),
+        });
+      }
+    });
+  }
+
+  const clearDeadlineTimer = () => {
+    if (cancelDeadline !== null) {
+      cancelDeadline();
+      cancelDeadline = null;
+    }
+  };
+
+  /** @type {Array<{ name: string, lane: Lane }>} */
+  let resolvedLanes;
+  /** @type {Array<{ io: Io, driver: LaneDriver, watchAc: AbortController | null }>} */
+  let runtimes;
+  try {
+    const setupLoad = (async () => {
+      /** @type {Array<{ name: string, lane: Lane }>} */
+      const lanesOut = [];
+      for (const name of names) {
+        const lane = await findLane(context, name);
+        lanesOut.push({ name, lane });
+      }
+      const runtimesOut = await Promise.all(
+        lanesOut.map(async ({ lane }) => {
+          const io = await context.ioFor(lane.host, lane.mux);
+          const driver = await context.driverFor(lane.mux);
+          return { io, driver, watchAc: /** @type {AbortController | null} */ (null) };
+        }),
+      );
+      return { lanesOut, runtimesOut };
+    })();
+    setupLoad.catch(() => {});
+
+    if (timeoutMs !== undefined) {
+      const raced = await Promise.race([
+        setupLoad.then((value) => ({ kind: /** @type {const} */ ("ok"), value })),
+        deadlinePromise.then(() => ({ kind: /** @type {const} */ ("deadline") })),
+      ]);
+      if (raced.kind === "deadline" || deadlineFired) {
+        clearDeadlineTimer();
+        context.stderr.write(`Timeout waiting for: ${names.join(", ")}\n`);
+        return 1;
+      }
+      resolvedLanes = raced.value.lanesOut;
+      runtimes = raced.value.runtimesOut;
+    } else {
+      const loaded = await setupLoad;
+      resolvedLanes = loaded.lanesOut;
+      runtimes = loaded.runtimesOut;
+    }
+  } catch (err) {
+    clearDeadlineTimer();
+    const msg = err instanceof Error ? err.message : String(err);
+    context.stderr.write(`Error: ${msg}\n`);
+    return 1;
+  }
+
+  let state = createInitialState({
+    targetStatus,
+    any,
+    timeoutMs,
+    pollIntervalMs: POLL_INTERVAL_MS.wait,
+    startWallMs,
+    lanes: resolvedLanes.map(({ name, lane }) => ({
+      name,
+      host: lane.host,
+      mux: lane.mux,
+      worktree: lane.worktree,
+      session: lane.session,
+      launch: lane.launch,
+    })),
+  });
+
+  /** @type {WaitEvent[]} */
+  const queue = [];
+  let draining = false;
+  let done = false;
+  let nextLookupId = 1;
+  /** @type {Map<number, { driver: LaneDriver, io: Io }>} */
+  const pendingAdopted = new Map();
+  /** @type {(() => void) | null} */
+  let cancelPacing = null;
+  let nextTickTargetMs = clock.nowMs() + state.pollIntervalMs;
+  let lastPollInvokeMono = -Infinity;
+
+  /** @type {(code: number) => void} */
+  let resolveExit = () => {};
+  /** @type {Promise<number>} */
+  const exitPromise = new Promise((resolve) => {
+    resolveExit = resolve;
+  });
+
+  const stopWatchForLane = (laneIndex) => {
+    const rt = runtimes[laneIndex];
+    if (rt && rt.watchAc !== null) {
+      rt.watchAc.abort();
+      rt.watchAc = null;
+    }
+  };
+
+  const cleanup = () => {
+    done = true;
+    queue.length = 0;
+    clearDeadlineTimer();
+    if (cancelPacing !== null) {
+      cancelPacing();
+      cancelPacing = null;
+    }
+    for (let i = 0; i < runtimes.length; i++) {
+      stopWatchForLane(i);
+    }
+    pendingAdopted.clear();
+  };
+
+  const scheduleNextTick = () => {
+    if (done || timeoutMs === 0) return;
+    if (cancelPacing !== null) {
+      cancelPacing();
+      cancelPacing = null;
+    }
+    const delay = Math.max(0, nextTickTargetMs - clock.nowMs());
+    let fired = false;
+    /** @type {(() => void) | null} */
+    let cancel = null;
+    cancel = clock.setTimer(delay, () => {
+      fired = true;
+      if (cancel !== null && cancelPacing === cancel) {
+        cancelPacing = null;
+      }
+      if (done) return;
+      const now = clock.nowMs();
+      if (now < nextTickTargetMs) {
+        scheduleNextTick();
+        return;
+      }
+      enqueue({
+        type: "tick",
+        monoNowMs: now,
+        wallNowMs: clock.wallNowMs(),
+      });
+      if (!done) {
+        const anchor = Math.max(now, lastPollInvokeMono);
+        nextTickTargetMs = anchor + state.pollIntervalMs;
+        scheduleNextTick();
+      }
+    });
+    if (!done && !fired) {
+      cancelPacing = cancel;
+    } else {
+      cancel();
+    }
+  };
+
+  /** @param {WaitCommand} cmd */
+  const executeCommand = (cmd) => {
+    if (done) return;
+
+    if (cmd.type === "print") {
+      context.stderr.write(cmd.text);
+      return;
+    }
+
+    if (cmd.type === "exit") {
+      cleanup();
+      resolveExit(cmd.code);
+      return;
+    }
+
+    if (cmd.type === "stop_watch") {
+      stopWatchForLane(cmd.laneIndex);
+      return;
+    }
+
+    if (cmd.type === "adopt_runtime") {
+      if (cmd.lookupId !== undefined) {
+        const adopted = pendingAdopted.get(cmd.lookupId);
+        pendingAdopted.delete(cmd.lookupId);
+        if (adopted) {
+          runtimes[cmd.laneIndex].driver = adopted.driver;
+          runtimes[cmd.laneIndex].io = adopted.io;
+        }
+      }
+      return;
+    }
+
+    if (cmd.type === "start_watch") {
+      const rt = runtimes[cmd.laneIndex];
+      const lane = state.lanes[cmd.laneIndex];
+      stopWatchForLane(cmd.laneIndex);
+      if (lane.session === null || typeof rt.driver.watch !== "function") return;
+
+      const ac = new AbortController();
+      rt.watchAc = ac;
+      const { laneIndex, watchGen, syncSeq } = cmd;
+      let inSubscribe = true;
+
+      /** @param {AgentObservation | null} seen */
+      const onWatchChange = (seen) => {
+        if (done || ac.signal.aborted) return;
+        enqueue({
+          type: "watch",
+          laneIndex,
+          watchGen,
+          ...(inSubscribe && syncSeq !== undefined ? { seq: syncSeq } : {}),
+          seen,
+          wallNowMs: clock.wallNowMs(),
+        });
+      };
+
+      try {
+        const watchPromise = rt.driver.watch(lane.session, onWatchChange, ac.signal);
+        if (watchPromise && typeof watchPromise.catch === "function") {
+          watchPromise.catch(() => {});
+        }
+      } catch {
+      } finally {
+        inSubscribe = false;
+      }
+      return;
+    }
+
+    if (cmd.type === "read_fence") {
+      const rt = runtimes[cmd.laneIndex];
+      const lane = state.lanes[cmd.laneIndex];
+      const { laneIndex, watchGen } = cmd;
+      readSent(rt.io, lane.worktree).then(
+        (fence) => {
+          enqueue({
+            type: "fence_result",
+            laneIndex,
+            watchGen,
+            ok: true,
+            fence,
+            wallNowMs: clock.wallNowMs(),
+          });
+        },
+        () => {
+          enqueue({
+            type: "fence_result",
+            laneIndex,
+            watchGen,
+            ok: false,
+            wallNowMs: clock.wallNowMs(),
+          });
+        },
+      );
+      return;
+    }
+
+    if (cmd.type === "inspect_path") {
+      const rt = runtimes[cmd.laneIndex];
+      const lane = state.lanes[cmd.laneIndex];
+      const { laneIndex, seq, reason } = cmd;
+      inspectPath(rt.io, lane.worktree).then(
+        (pathKind) => {
+          enqueue({
+            type: "inspect_result",
+            laneIndex,
+            seq,
+            reason,
+            ok: true,
+            result: pathKind === "missing" ? "missing" : "exists",
+            wallNowMs: clock.wallNowMs(),
+          });
+        },
+        () => {
+          enqueue({
+            type: "inspect_result",
+            laneIndex,
+            seq,
+            reason,
+            ok: false,
+            wallNowMs: clock.wallNowMs(),
+          });
+        },
+      );
+      return;
+    }
+
+    if (cmd.type === "lookup_lane") {
+      const rt = runtimes[cmd.laneIndex];
+      const lane = state.lanes[cmd.laneIndex];
+      const { laneIndex, seq, reason } = cmd;
+      const curHost = lane.host;
+      const curMux = lane.mux;
+      const curIo = rt.io;
+      const curDriver = rt.driver;
+
+      (async () => {
+        try {
+          const fresh = await readLane(curIo, lane.worktree);
+          if (done) return;
+          if (fresh === null) {
+            enqueue({
+              type: "lane_lookup",
+              laneIndex,
+              seq,
+              reason,
+              ok: true,
+              lane: null,
+              wallNowMs: clock.wallNowMs(),
+            });
+            return;
+          }
+
+          let nextDriver = curDriver;
+          let nextIo = curIo;
+          /** @type {number | undefined} */
+          let lookupId;
+          if (fresh.mux !== curMux || fresh.host !== curHost) {
+            if (fresh.mux !== curMux) {
+              nextDriver = await context.driverFor(fresh.mux);
+              if (done) return;
+            }
+            nextIo = await context.ioFor(fresh.host, fresh.mux);
+            if (done) return;
+            lookupId = nextLookupId++;
+            pendingAdopted.set(lookupId, { driver: nextDriver, io: nextIo });
+          }
+
+          enqueue({
+            type: "lane_lookup",
+            laneIndex,
+            seq,
+            reason,
+            ok: true,
+            lane: fresh,
+            lookupId,
+            wallNowMs: clock.wallNowMs(),
+          });
+        } catch {
+          enqueue({
+            type: "lane_lookup",
+            laneIndex,
+            seq,
+            reason,
+            ok: false,
+            wallNowMs: clock.wallNowMs(),
+          });
+        }
+      })();
+      return;
+    }
+
+    if (cmd.type === "start_poll_round") {
+      /** @type {Map<LaneDriver, Array<{ laneIndex: number, seq: number, session: string }>>} */
+      const byDriver = new Map();
+      for (const item of cmd.lanes) {
+        const lane = state.lanes[item.laneIndex];
+        if (lane.session === null) continue;
+        const driver = runtimes[item.laneIndex].driver;
+        let group = byDriver.get(driver);
+        if (!group) {
+          group = [];
+          byDriver.set(driver, group);
+        }
+        group.push({ laneIndex: item.laneIndex, seq: item.seq, session: lane.session });
+      }
+
+      lastPollInvokeMono = clock.nowMs();
+      for (const [driver, group] of byDriver.entries()) {
+        if (typeof driver.statusMany === "function") {
+          const sessions = [...new Set(group.map((g) => g.session))];
+          /** @type {Promise<Map<string, AgentObservation | null> | Record<string, AgentObservation | null>>} */
+          let batchPromise;
+          try {
+            batchPromise = Promise.resolve(driver.statusMany(sessions));
+          } catch (err) {
+            batchPromise = Promise.reject(err);
+          }
+          batchPromise.then(
+            (batchRes) => {
+              if (!isValidBatchResult(batchRes)) {
+                enqueue({
+                  type: "status_batch",
+                  items: group.map((g) => ({ laneIndex: g.laneIndex, seq: g.seq, ok: false })),
+                  wallNowMs: clock.wallNowMs(),
+                });
+                return;
+              }
+              try {
+                const items = group.map((g) => ({
+                  laneIndex: g.laneIndex,
+                  seq: g.seq,
+                  ok: true,
+                  seen: readBatchObservation(batchRes, g.session),
+                }));
+                enqueue({
+                  type: "status_batch",
+                  items,
+                  wallNowMs: clock.wallNowMs(),
+                });
+              } catch {
+                enqueue({
+                  type: "status_batch",
+                  items: group.map((g) => ({ laneIndex: g.laneIndex, seq: g.seq, ok: false })),
+                  wallNowMs: clock.wallNowMs(),
+                });
+              }
+            },
+            () => {
+              enqueue({
+                type: "status_batch",
+                items: group.map((g) => ({ laneIndex: g.laneIndex, seq: g.seq, ok: false })),
+                wallNowMs: clock.wallNowMs(),
+              });
+            },
+          );
+        } else {
+          for (const item of group) {
+            /** @type {Promise<AgentObservation | null>} */
+            let statusPromise;
+            try {
+              statusPromise = Promise.resolve(driver.status(item.session));
+            } catch (err) {
+              statusPromise = Promise.reject(err);
+            }
+            statusPromise.then(
+              (seen) => {
+                enqueue({
+                  type: "status_result",
+                  laneIndex: item.laneIndex,
+                  seq: item.seq,
+                  ok: true,
+                  seen,
+                  wallNowMs: clock.wallNowMs(),
+                });
+              },
+              () => {
+                enqueue({
+                  type: "status_result",
+                  laneIndex: item.laneIndex,
+                  seq: item.seq,
+                  ok: false,
+                  wallNowMs: clock.wallNowMs(),
+                });
+              },
+            );
+          }
+        }
+      }
+      lastPollInvokeMono = clock.nowMs();
+    }
+  };
+
+  const drain = () => {
+    draining = true;
+    try {
+      while (!done && queue.length > 0) {
+        const event = /** @type {WaitEvent} */ (queue.shift());
+        const res = step(state, event);
+        state = res.state;
+        for (const cmd of res.commands) {
+          if (done) break;
+          executeCommand(cmd);
+        }
+        if (event.type === "lane_lookup" && event.lookupId !== undefined) {
+          pendingAdopted.delete(event.lookupId);
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  };
+
+  enqueue = (event) => {
+    if (done) return;
+    queue.push(event);
+    if (!draining) {
+      drain();
+    }
+  };
+
+  queueStarted = true;
+  if (deadlineFired) {
+    enqueue({
+      type: "deadline",
+      monoNowMs: clock.nowMs(),
+      wallNowMs: clock.wallNowMs(),
+    });
+  } else {
+    const tick0Mono = clock.nowMs();
+    enqueue({
+      type: "tick",
+      monoNowMs: tick0Mono,
+      wallNowMs: clock.wallNowMs(),
+    });
+    if (!done) {
+      const anchor = Math.max(tick0Mono, lastPollInvokeMono);
+      nextTickTargetMs = anchor + state.pollIntervalMs;
+      scheduleNextTick();
+    }
+  }
+
+  return exitPromise;
+}
 
 /** @type {import("../types.mjs").Command} */
 export const command = {
   name: "wait",
   aliases: [],
-  summary: "Wait for one or more lanes to reach a target status.",
-  stub: true,
-  flags: [],
-  positionals: [],
+  summary: "Wait for agents to reach a target status",
+  flags: [
+    {
+      long: "status",
+      value: "STATUS",
+      summary: "Target status to wait for (working, waiting, done; default: done)",
+    },
+    {
+      long: "timeout",
+      value: "TIMEOUT",
+      summary: "Maximum time to wait in seconds",
+    },
+    {
+      long: "any",
+      summary: "Return as soon as any lane reaches the target status",
+    },
+  ],
+  positionals: [{ name: "worktrees", required: true, variadic: true }],
   subcommands: [],
-  async run(context, _args) {
-    context.stdout.write("not implemented\n");
-    return EXIT.notImplemented;
+  async run(context, args) {
+    const clock = /** @type {WaitClock | undefined} */ (
+      /** @type {Record<symbol, unknown>} */ (/** @type {unknown} */ (context))[WAIT_CLOCK]
+    );
+    return runWait(context, args, { clock });
   },
 };

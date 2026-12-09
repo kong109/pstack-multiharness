@@ -790,6 +790,433 @@ describe("tmux driver: open variants, escaping, env isolation, and retries", () 
     expect(existingGroup.argvs.at(-1)).toEqual(["tmux", "kill-window", "-t", "@21"]);
   });
 
+  test("parentSession creates missing session or reuses existing session with window scope, wins over group/caller, works outside tmux, and supports after: 'last'", async () => {
+    const runParentCase = async ({ hasSessionCode, insideTmux, group, after }) => {
+      const fake = makeFakeRunner((argv) => {
+        if (argv[1] === "display-message" && argv.includes("#{pid}-#{start_time}")) {
+          return { code: 0, stdout: `${E}\n` };
+        }
+        if (argv[1] === "display-message") return { code: 0, stdout: "$1\tcaller-sess\t@1\tcaller-win\t0\n" };
+        if (argv[1] === "has-session") return { code: hasSessionCode };
+        if (argv[1] === "list-windows") return { code: 0, stdout: "0\n6\n" };
+        if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$9\t@20\t%30\n` };
+        if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$9\t@21\t%31\n` };
+        return { code: 0 };
+      });
+      const driver = createDriver({
+        run: fake.run,
+        env: insideTmux ? { TMUX: "/tmp/tmux,1,0", TMUX_PANE: "%1" } : {},
+      });
+      const ref = await driver.open(null, {
+        name: "wr-child",
+        cwd: "/work/child",
+        mode: "window",
+        parentSession: "team-parent",
+        ...(group ? { group } : {}),
+        ...(after ? { after } : {}),
+        focus: false,
+        windows: [{ panes: [{ argv: ["claude"], agent: true }] }],
+      });
+      await driver.close(ref);
+      return { ref, argvs: fake.calls.map((c) => c.argv) };
+    };
+
+    const created = await runParentCase({ hasSessionCode: 1, insideTmux: true, group: { project: "ignored-proj" } });
+    expect(created.ref).toBe(`tmux:window:@20:%30:${E}`);
+    expect(created.argvs[1]).toEqual(["tmux", "has-session", "-t", "=team-parent"]);
+    expect(created.argvs[2].slice(0, 7)).toEqual(["tmux", "new-session", "-d", "-s", "team-parent", "-n", "wr-child"]);
+    expect(created.argvs.at(-1)).toEqual(["tmux", "kill-window", "-t", "@20"]);
+
+    const reused = await runParentCase({ hasSessionCode: 0, insideTmux: true, group: { project: "ignored-proj" } });
+    expect(reused.ref).toBe(`tmux:window:@21:%31:${E}`);
+    expect(reused.argvs[1]).toEqual(["tmux", "has-session", "-t", "=team-parent"]);
+    expect(reused.argvs[2].slice(0, 7)).toEqual(["tmux", "new-window", "-d", "-t", "=team-parent:", "-n", "wr-child"]);
+    expect(reused.argvs.at(-1)).toEqual(["tmux", "kill-window", "-t", "@21"]);
+
+    const outsideTmux = await runParentCase({ hasSessionCode: 1, insideTmux: false });
+    expect(outsideTmux.ref).toBe(`tmux:window:@20:%30:${E}`);
+    expect(outsideTmux.argvs[0]).toEqual(["tmux", "has-session", "-t", "=team-parent"]);
+    expect(outsideTmux.argvs[1].slice(0, 7)).toEqual(["tmux", "new-session", "-d", "-s", "team-parent", "-n", "wr-child"]);
+    expect(outsideTmux.argvs.at(-1)).toEqual(["tmux", "kill-window", "-t", "@20"]);
+
+    const reusedLast = await runParentCase({ hasSessionCode: 0, insideTmux: false, after: "last" });
+    expect(reusedLast.ref).toBe(`tmux:window:@21:%31:${E}`);
+    expect(reusedLast.argvs[0]).toEqual(["tmux", "has-session", "-t", "=team-parent"]);
+    expect(reusedLast.argvs[1]).toEqual(["tmux", "list-windows", "-t", "=team-parent", "-F", "#{window_index}"]);
+    expect(reusedLast.argvs[2].slice(0, 8)).toEqual([
+      "tmux",
+      "new-window",
+      "-d",
+      "-a",
+      "-t",
+      "=team-parent:6",
+      "-n",
+      "wr-child",
+    ]);
+  });
+
+  test("parentSession null, undefined, and empty string keep default behavior; session mode rejects non-empty parentSession and non-string values fail validation", async () => {
+    for (const parentSession of [undefined, null, ""]) {
+      const fakeInside = makeFakeRunner((argv) => {
+        if (argv[1] === "display-message") return { code: 0, stdout: "$1\tcaller-sess\t@2\tmain\t0\n" };
+        if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$1\t@5\t%10\n` };
+        return { code: 0 };
+      });
+      const driverInside = createDriver({
+        run: fakeInside.run,
+        env: { TMUX: "/tmp/tmux,1,0", TMUX_PANE: "%2" },
+      });
+      const ref = await driverInside.open(null, {
+        name: "wr-default",
+        cwd: "/work",
+        mode: "window",
+        ...(parentSession !== undefined ? { parentSession } : {}),
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+      });
+      expect(ref).toBe(`tmux:window:@5:%10:${E}`);
+      expect(fakeInside.calls.some((c) => c.argv[1] === "has-session")).toBe(false);
+      expect(fakeInside.calls[1].argv.slice(0, 6)).toEqual(["tmux", "new-window", "-d", "-t", "$1:", "-n"]);
+    }
+
+    const fakeSessOk = makeFakeRunner((argv) => {
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$3\t@4\t%5\n` };
+      return { code: 0 };
+    });
+    const driverSessOk = createDriver({ run: fakeSessOk.run, env: {} });
+    for (const parentSession of [null, ""]) {
+      const ref = await driverSessOk.open(null, {
+        name: "wr-sess",
+        cwd: "/work",
+        mode: "session",
+        parentSession,
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+      });
+      expect(ref).toBe(`tmux:session:$3:%5:${E}`);
+    }
+
+    const fakeReject = makeFakeRunner(() => ({ code: 0 }));
+    const driverReject = createDriver({ run: fakeReject.run, env: {} });
+    for (const badOpts of [
+      {
+        name: "wr-bad-mode",
+        cwd: "/work",
+        mode: "session",
+        parentSession: "some-parent",
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+      },
+      {
+        name: "wr-bad-type",
+        cwd: "/work",
+        mode: "window",
+        parentSession: /** @type {any} */ (42),
+        focus: false,
+        windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+      },
+    ]) {
+      let caught = null;
+      try {
+        await driverReject.open(null, badOpts);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(LaneError);
+      expect(caught.kind).toBe("error");
+    }
+    expect(fakeReject.calls).toEqual([]);
+  });
+
+  test("parentSession passes literal spaces/shell metacharacters as one argv element, escapes trailing ';', and sanitizes '.' and ':'", async () => {
+    const fakeCreate = makeFakeRunner((argv) => {
+      if (argv[1] === "has-session") return { code: 1 };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$4\t@5\t%6\n` };
+      return { code: 0 };
+    });
+    const driverCreate = createDriver({ run: fakeCreate.run, env: {} });
+    await driverCreate.open(null, {
+      name: "wr-lit-1",
+      cwd: "/work",
+      mode: "window",
+      parentSession: "proj.a:b $(echo x) ; echo;",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+    });
+    expect(fakeCreate.calls[0].argv).toEqual(["tmux", "has-session", "-t", "=proj_a_b $(echo x) ; echo\\;"]);
+    expect(fakeCreate.calls[1].argv.slice(0, 7)).toEqual([
+      "tmux",
+      "new-session",
+      "-d",
+      "-s",
+      "proj_a_b $(echo x) ; echo\\;",
+      "-n",
+      "wr-lit-1",
+    ]);
+
+    const fakeReuse = makeFakeRunner((argv) => {
+      if (argv[1] === "has-session") return { code: 0 };
+      if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$4\t@6\t%7\n` };
+      return { code: 0 };
+    });
+    const driverReuse = createDriver({ run: fakeReuse.run, env: {} });
+    await driverReuse.open(null, {
+      name: "wr-lit-2",
+      cwd: "/work",
+      mode: "window",
+      parentSession: "proj.a:b $(echo x) ; echo",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+    });
+    expect(fakeReuse.calls[0].argv).toEqual(["tmux", "has-session", "-t", "=proj_a_b $(echo x) ; echo"]);
+    expect(fakeReuse.calls[1].argv.slice(0, 7)).toEqual([
+      "tmux",
+      "new-window",
+      "-d",
+      "-t",
+      "=proj_a_b $(echo x) ; echo:",
+      "-n",
+      "wr-lit-2",
+    ]);
+  });
+
+  test("parentSession rollback on split failure kills newly created session or only the created window when reusing an existing session", async () => {
+    const runSplitFail = async (hasSessionCode) => {
+      const fake = makeFakeRunner((argv) => {
+        if (argv[1] === "has-session") return { code: hasSessionCode };
+        if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$9\t@20\t%30\n` };
+        if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$9\t@21\t%31\n` };
+        if (argv[1] === "split-window") return { code: 1, stderr: "size too small" };
+        return { code: 0 };
+      });
+      const driver = createDriver({ run: fake.run, env: {} });
+      let caught = null;
+      try {
+        await driver.open(null, {
+          name: "wr-fail",
+          cwd: "/work",
+          mode: "window",
+          parentSession: "parent-rb",
+          focus: false,
+          windows: [
+            {
+              panes: [
+                { argv: ["/bin/sleep", "10"] },
+                { argv: ["/bin/sleep", "10"], split: "horizontal" },
+              ],
+            },
+          ],
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(LaneError);
+      return fake.calls.map((c) => c.argv);
+    };
+
+    const createdRollbacks = await runSplitFail(1);
+    expect(createdRollbacks.at(-1)).toEqual(["tmux", "kill-session", "-t", "$9"]);
+    expect(createdRollbacks.some((a) => a[1] === "kill-window")).toBe(false);
+
+    const reusedRollbacks = await runSplitFail(0);
+    expect(reusedRollbacks.at(-1)).toEqual(["tmux", "kill-window", "-t", "@21"]);
+    expect(reusedRollbacks.some((a) => a[1] === "kill-session")).toBe(false);
+  });
+
+  test("parentSession retries TOCTOU duplicate-session race with new-window and rolls back only its window on split failure", async () => {
+    let hasCalls = 0;
+    const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "has-session") {
+        hasCalls++;
+        return { code: hasCalls === 1 ? 1 : 0 };
+      }
+      if (argv[1] === "new-session") {
+        return { code: 1, stderr: "duplicate session: race-parent\n" };
+      }
+      if (argv[1] === "new-window") {
+        return { code: 0, stdout: `${E}\t$9\t@21\t%31\n` };
+      }
+      return { code: 0 };
+    });
+    const driver = createDriver({ run: fake.run, env: {} });
+    const ref = await driver.open(null, {
+      name: "wr-race",
+      cwd: "/work",
+      mode: "window",
+      parentSession: "race-parent",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"], agent: true }] }],
+    });
+    expect(ref).toBe(`tmux:window:@21:%31:${E}`);
+    expect(fake.calls.map((c) => c.argv.slice(0, 5))).toEqual([
+      ["tmux", "has-session", "-t", "=race-parent"],
+      ["tmux", "new-session", "-d", "-s", "race-parent"],
+      ["tmux", "has-session", "-t", "=race-parent"],
+      ["tmux", "new-window", "-d", "-t", "=race-parent:"],
+    ]);
+
+    let rbHasCalls = 0;
+    const fakeRollback = makeFakeRunner((argv) => {
+      if (argv[1] === "has-session") {
+        rbHasCalls++;
+        return { code: rbHasCalls === 1 ? 1 : 0 };
+      }
+      if (argv[1] === "new-session") {
+        return { code: 1, stderr: "duplicate session: race-parent\n" };
+      }
+      if (argv[1] === "new-window") {
+        return { code: 0, stdout: `${E}\t$9\t@22\t%32\n` };
+      }
+      if (argv[1] === "split-window") {
+        return { code: 1, stderr: "size too small" };
+      }
+      return { code: 0 };
+    });
+    const rbDriver = createDriver({ run: fakeRollback.run, env: {} });
+    let caught = null;
+    try {
+      await rbDriver.open(null, {
+        name: "wr-race-rb",
+        cwd: "/work",
+        mode: "window",
+        parentSession: "race-parent",
+        focus: false,
+        windows: [
+          {
+            panes: [
+              { argv: ["/bin/sleep", "10"] },
+              { argv: ["/bin/sleep", "10"], split: "horizontal" },
+            ],
+          },
+        ],
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(LaneError);
+    expect(fakeRollback.calls.at(-1)?.argv).toEqual(["tmux", "kill-window", "-t", "@22"]);
+    expect(fakeRollback.calls.some((c) => c.argv[1] === "kill-session")).toBe(false);
+  });
+
+  test("parentSession retries TOCTOU missing-session race on new-window by falling back to new-session with window scope", async () => {
+    const fake = makeFakeRunner((argv) => {
+      if (argv[1] === "has-session") return { code: 0 };
+      if (argv[1] === "new-window") return { code: 1, stderr: "can't find session: vanished-parent\n" };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$12\t@40\t%50\n` };
+      return { code: 0 };
+    });
+    const driver = createDriver({ run: fake.run, env: {} });
+    const ref = await driver.open(null, {
+      name: "wr-vanished",
+      cwd: "/work",
+      mode: "window",
+      parentSession: "vanished-parent",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"], agent: true }] }],
+    });
+    expect(ref).toBe(`tmux:window:@40:%50:${E}`);
+    expect(fake.calls.map((c) => c.argv.slice(0, 5))).toEqual([
+      ["tmux", "has-session", "-t", "=vanished-parent"],
+      ["tmux", "new-window", "-d", "-t", "=vanished-parent:"],
+      ["tmux", "new-session", "-d", "-s", "vanished-parent"],
+    ]);
+  });
+
+  test("parentSession doubles '#' on new-session -s to block tmux format expansion while keeping literal '#' on has-session and new-window", async () => {
+    const rawName = "proj-#(touch /tmp/x)-#hash";
+    const escapedName = "proj-##(touch /tmp/x)-##hash";
+
+    const fakeCreate = makeFakeRunner((argv) => {
+      if (argv[1] === "has-session") return { code: 1 };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$4\t@5\t%6\n` };
+      return { code: 0 };
+    });
+    const driverCreate = createDriver({ run: fakeCreate.run, env: {} });
+    await driverCreate.open(null, {
+      name: "wr-fmt-1",
+      cwd: "/work",
+      mode: "window",
+      parentSession: rawName,
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+    });
+    expect(fakeCreate.calls[0].argv).toEqual(["tmux", "has-session", "-t", `=${rawName}`]);
+    expect(fakeCreate.calls[1].argv.slice(0, 7)).toEqual([
+      "tmux",
+      "new-session",
+      "-d",
+      "-s",
+      escapedName,
+      "-n",
+      "wr-fmt-1",
+    ]);
+
+    const fakeReuse = makeFakeRunner((argv) => {
+      if (argv[1] === "has-session") return { code: 0 };
+      if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$4\t@6\t%7\n` };
+      return { code: 0 };
+    });
+    const driverReuse = createDriver({ run: fakeReuse.run, env: {} });
+    await driverReuse.open(null, {
+      name: "wr-fmt-2",
+      cwd: "/work",
+      mode: "window",
+      parentSession: rawName,
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"] }] }],
+    });
+    expect(fakeReuse.calls[0].argv).toEqual(["tmux", "has-session", "-t", `=${rawName}`]);
+    expect(fakeReuse.calls[1].argv.slice(0, 7)).toEqual([
+      "tmux",
+      "new-window",
+      "-d",
+      "-t",
+      `=${rawName}:`,
+      "-n",
+      "wr-fmt-2",
+    ]);
+  });
+
+  test("parentSession matching tmux $N session-ID syntax resolves via list-sessions exact name instead of has-session -t =$N", async () => {
+    const fakeCreate = makeFakeRunner((argv) => {
+      if (argv[1] === "list-sessions") return { code: 0, stdout: "$0\tseed\n" };
+      if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$1\t@2\t%3\n` };
+      return { code: 0 };
+    });
+    const driverCreate = createDriver({ run: fakeCreate.run, env: {} });
+    const ref1 = await driverCreate.open(null, {
+      name: "wr-id-1",
+      cwd: "/work",
+      mode: "window",
+      parentSession: "$0",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"], agent: true }] }],
+    });
+    expect(ref1).toBe(`tmux:window:@2:%3:${E}`);
+    expect(fakeCreate.calls.some((c) => c.argv[1] === "has-session")).toBe(false);
+    expect(fakeCreate.calls[0].argv).toEqual(["tmux", "list-sessions", "-F", "#{session_id}\t#{session_name}"]);
+    expect(fakeCreate.calls[1].argv.slice(0, 7)).toEqual(["tmux", "new-session", "-d", "-s", "$0", "-n", "wr-id-1"]);
+
+    const fakeReuse = makeFakeRunner((argv) => {
+      if (argv[1] === "list-sessions") return { code: 0, stdout: "$0\tseed\n$1\t$0\n" };
+      if (argv[1] === "new-window") return { code: 0, stdout: `${E}\t$1\t@3\t%4\n` };
+      return { code: 0 };
+    });
+    const driverReuse = createDriver({ run: fakeReuse.run, env: {} });
+    const ref2 = await driverReuse.open(null, {
+      name: "wr-id-2",
+      cwd: "/work",
+      mode: "window",
+      parentSession: "$0",
+      focus: false,
+      windows: [{ panes: [{ argv: ["/bin/sleep", "10"], agent: true }] }],
+    });
+    expect(ref2).toBe(`tmux:window:@3:%4:${E}`);
+    expect(fakeReuse.calls.some((c) => c.argv[1] === "has-session")).toBe(false);
+    expect(fakeReuse.calls[0].argv).toEqual(["tmux", "list-sessions", "-F", "#{session_id}\t#{session_name}"]);
+    expect(fakeReuse.calls[1].argv.slice(0, 7)).toEqual(["tmux", "new-window", "-d", "-t", "$1:", "-n", "wr-id-2"]);
+  });
+
   test("Pane.run wraps commands with sh -c for non-POSIX shells and escapes trailing semicolons", async () => {
     const fakeFish = makeFakeRunner((argv) => {
       if (argv[1] === "new-session") return { code: 0, stdout: `${E}\t$1\t@1\t%1\n` };
@@ -1414,11 +1841,29 @@ describe("tmux driver: real tmux conformance, Node lifecycle, and adversarial re
               );
               return res.status === 0 ? res.stdout.trim() : null;
             },
+            readParentSession: (_driver, _host, ref) => {
+              const paneId = ref.split(":")[3];
+              const res = spawnSync(
+                "tmux",
+                ["-L", socket, "display-message", "-p", "-t", paneId, "#{session_id}\t#{session_name}"],
+                { encoding: "utf8" },
+              );
+              if (res.status !== 0) return null;
+              const [id = "", name = ""] = res.stdout.replace(/\r?\n$/, "").split("\t");
+              return name.length > 0 ? { id: id || null, name } : null;
+            },
           },
         );
         expect(summary.failed).toBe(0);
         expect(summary.passed).toBe(summary.results.length);
+        expect(summary.results.some((r) => r.name.includes("parentSession") && r.passed)).toBe(true);
         expect(summary.skipped.some((s) => s.includes("focus:false"))).toBe(false);
+        expect(summary.skipped.some((s) => s.includes("parentSession"))).toBe(false);
+        const sessionsRes = spawnSync("tmux", ["-L", socket, "list-sessions", "-F", "#{session_name}"], {
+          encoding: "utf8",
+        });
+        expect(sessionsRes.status).toBe(0);
+        expect(sessionsRes.stdout.trim().split("\n")).toEqual(["seed-conf"]);
       } finally {
         killAndVerifyProbeSocket(socket);
       }
@@ -1896,6 +2341,230 @@ fi
         expect(staleErr).toBeInstanceOf(LaneError);
         expect(staleErr.kind).toBe("notFound");
       }),
+    30000,
+  );
+
+  realTest(
+    HAS_TMUX
+      ? "real tmux handles concurrent parentSession opens in the same session and leaves 0 sessions after closing both"
+      : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    async () => {
+      const socket = `probe-244-race-${process.pid}`;
+      const workDir = await makeTempDir("lane-tmux-244-race-");
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k, v]) => typeof v === "string" && k !== "TMUX" && k !== "TMUX_PANE"),
+      );
+      const driver = createDriver({ socket, env: cleanEnv, pollIntervalMs: 50 });
+      try {
+        const results = await Promise.allSettled([
+          driver.open(null, {
+            name: "wr-race-1",
+            cwd: workDir,
+            mode: "window",
+            parentSession: "probe-244-race",
+            focus: false,
+            windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
+          }),
+          driver.open(null, {
+            name: "wr-race-2",
+            cwd: workDir,
+            mode: "window",
+            parentSession: "probe-244-race",
+            focus: false,
+            windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
+          }),
+        ]);
+        expect(results[0].status).toBe("fulfilled");
+        expect(results[1].status).toBe("fulfilled");
+        const ref1 = /** @type {PromiseFulfilledResult<string>} */ (results[0]).value;
+        const ref2 = /** @type {PromiseFulfilledResult<string>} */ (results[1]).value;
+        expect(ref1.startsWith("tmux:window:")).toBe(true);
+        expect(ref2.startsWith("tmux:window:")).toBe(true);
+
+        const info1 = spawnSync(
+          "tmux",
+          ["-L", socket, "display-message", "-p", "-t", ref1.split(":")[3], "#{session_id}\t#{session_name}"],
+          { encoding: "utf8" },
+        ).stdout.trim();
+        const info2 = spawnSync(
+          "tmux",
+          ["-L", socket, "display-message", "-p", "-t", ref2.split(":")[3], "#{session_id}\t#{session_name}"],
+          { encoding: "utf8" },
+        ).stdout.trim();
+        const [sessId1, sessName1] = info1.split("\t");
+        const [sessId2, sessName2] = info2.split("\t");
+        expect(sessName1).toBe("probe-244-race");
+        expect(sessName2).toBe("probe-244-race");
+        expect(sessId1).toBe(sessId2);
+
+        await driver.close(ref1);
+        expect(await driver.alive(ref1)).toBe(false);
+        expect(await driver.alive(ref2)).toBe(true);
+
+        await driver.close(ref2);
+        expect(await driver.alive(ref2)).toBe(false);
+        const listRes = spawnSync("tmux", ["-L", socket, "list-sessions"], { encoding: "utf8" });
+        expect(listRes.status).not.toBe(0);
+      } finally {
+        killAndVerifyProbeSocket(socket);
+      }
+    },
+    30000,
+  );
+
+  realTest(
+    HAS_TMUX
+      ? "real tmux escapes '#' in parentSession without executing #(...) and reuses the exact literal session name"
+      : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    async () => {
+      const socket = `probe-244-fmt-${process.pid}`;
+      const workDir = await makeTempDir("lane-tmux-244-fmt-");
+      const markerPath = join(workDir, "should-not-exist");
+      const parentName = `probe-244-#(touch ${markerPath})-#hash`;
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k, v]) => typeof v === "string" && k !== "TMUX" && k !== "TMUX_PANE"),
+      );
+      const driver = createDriver({ socket, env: cleanEnv, pollIntervalMs: 50 });
+      try {
+        const ref1 = await driver.open(null, {
+          name: "wr-fmt-1",
+          cwd: workDir,
+          mode: "window",
+          parentSession: parentName,
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
+        });
+        expect(existsSync(markerPath)).toBe(false);
+        const [sessId1, sessName1] = spawnSync(
+          "tmux",
+          ["-L", socket, "display-message", "-p", "-t", ref1.split(":")[3], "#{session_id}\t#{session_name}"],
+          { encoding: "utf8" },
+        )
+          .stdout.replace(/\r?\n$/, "")
+          .split("\t");
+        expect(sessName1).toBe(parentName);
+
+        const ref2 = await driver.open(null, {
+          name: "wr-fmt-2",
+          cwd: workDir,
+          mode: "window",
+          parentSession: parentName,
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
+        });
+        expect(existsSync(markerPath)).toBe(false);
+        const [sessId2, sessName2] = spawnSync(
+          "tmux",
+          ["-L", socket, "display-message", "-p", "-t", ref2.split(":")[3], "#{session_id}\t#{session_name}"],
+          { encoding: "utf8" },
+        )
+          .stdout.replace(/\r?\n$/, "")
+          .split("\t");
+        expect(sessName2).toBe(parentName);
+        expect(sessId2).toBe(sessId1);
+
+        await driver.close(ref1);
+        await driver.close(ref2);
+        const listRes = spawnSync("tmux", ["-L", socket, "list-sessions"], { encoding: "utf8" });
+        expect(listRes.status).not.toBe(0);
+      } finally {
+        killAndVerifyProbeSocket(socket);
+      }
+    },
+    30000,
+  );
+
+  realTest(
+    HAS_TMUX
+      ? "real tmux creates and reuses a separate session literally named '$0' instead of misrouting into seed session $0"
+      : `skipped: ${REAL_TMUX_SKIP_REASON}`,
+    async () => {
+      const socket = `probe-244-dollar-${process.pid}`;
+      const workDir = await makeTempDir("lane-tmux-244-dollar-");
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k, v]) => typeof v === "string" && k !== "TMUX" && k !== "TMUX_PANE"),
+      );
+      try {
+        const seed = spawnSync(
+          "tmux",
+          [
+            "-L",
+            socket,
+            "new-session",
+            "-d",
+            "-s",
+            "seed-proj",
+            "-n",
+            "control",
+            "-c",
+            workDir,
+            "-P",
+            "-F",
+            "#{session_id}\t#{pane_id}",
+            "--",
+            "/bin/sleep",
+            "120",
+          ],
+          { encoding: "utf8" },
+        );
+        expect(seed.status).toBe(0);
+        const [seedSess, seedPane] = seed.stdout.trim().split("\t");
+        expect(seedSess).toBe("$0");
+
+        const driver = createDriver({
+          socket,
+          env: { ...cleanEnv, TMUX: `/tmp/tmux-probe/${socket},1,0`, TMUX_PANE: seedPane },
+          pollIntervalMs: 50,
+        });
+
+        const ref1 = await driver.open(null, {
+          name: "wr-dollar-1",
+          cwd: workDir,
+          mode: "window",
+          parentSession: "$0",
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
+        });
+        const [sessId1, sessName1] = spawnSync(
+          "tmux",
+          ["-L", socket, "display-message", "-p", "-t", ref1.split(":")[3], "#{session_id}\t#{session_name}"],
+          { encoding: "utf8" },
+        )
+          .stdout.replace(/\r?\n$/, "")
+          .split("\t");
+        expect(sessId1).not.toBe(seedSess);
+        expect(sessName1).toBe("$0");
+
+        const ref2 = await driver.open(null, {
+          name: "wr-dollar-2",
+          cwd: workDir,
+          mode: "window",
+          parentSession: "$0",
+          focus: false,
+          windows: [{ panes: [{ argv: ["/bin/sleep", "60"], agent: true }] }],
+        });
+        const [sessId2, sessName2] = spawnSync(
+          "tmux",
+          ["-L", socket, "display-message", "-p", "-t", ref2.split(":")[3], "#{session_id}\t#{session_name}"],
+          { encoding: "utf8" },
+        )
+          .stdout.replace(/\r?\n$/, "")
+          .split("\t");
+        expect(sessId2).toBe(sessId1);
+        expect(sessName2).toBe("$0");
+
+        await driver.close(ref1);
+        await driver.close(ref2);
+        const sessions = spawnSync("tmux", ["-L", socket, "list-sessions", "-F", "#{session_name}"], {
+          encoding: "utf8",
+        })
+          .stdout.trim()
+          .split("\n");
+        expect(sessions).toEqual(["seed-proj"]);
+      } finally {
+        killAndVerifyProbeSocket(socket);
+      }
+    },
     30000,
   );
 });

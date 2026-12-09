@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, realpathSync } from "node:fs";
 import {
   chmod,
@@ -831,6 +831,116 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
       "git.branch.-D",
       "quarantine.delete",
     ]);
+  });
+
+  test.each([
+    ["windows", "local", "checked", "EBUSY", 2, true],
+    ["windows", "remote", "checked", "EPERM", 3, true],
+    ["windows", "local", "unchecked", "Permission denied", 2, true],
+    ["windows", "remote", "unchecked", "used by another process", 2, true],
+    ["windows", "local", "checked", "EPERM", Infinity, false],
+    ["windows", "local", "unchecked", "Permission denied", Infinity, false],
+    ["windows", "local", "unchecked", "contains modified or untracked files", Infinity, false],
+    ["linux", "local", "checked", "EBUSY", Infinity, false],
+    ["linux", "local", "unchecked", "Permission denied", Infinity, false],
+  ])("pane close lock on %s %s (%s, %s)", async (os, host, mode, reason, failures, succeeds) => {
+    const checked = mode === "checked";
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const home = join(base, "home");
+    await mkdir(home);
+    const driver = createTestDriver();
+    const session = await driver.open(host === "local" ? null : host, {
+      name: "locked-pane", cwd: worktree, windows: [{ panes: [{ name: "agent" }] }],
+      mode: "window", focus: false,
+    });
+    let attempts = 0;
+    const targetIo = {
+      ...io, os,
+      async exec(argv, opts) {
+        const rename = argv[1] === "-e" && argv[2].includes("fs.renameSync(worktree,");
+        const remove = argv[0] === "git" && argv.includes("worktree") && argv.includes("remove");
+        if (checked ? rename : remove) {
+          expect(await driver.alive(session)).toBe(false);
+          if (++attempts <= failures) {
+            return rename
+              ? { code: 0, stdout: JSON.stringify({ status: "error", code: reason, message: reason }), stderr: "" }
+              : { code: 128, stdout: "", stderr: `fatal: failed to delete '${worktree}': ${reason}` };
+          }
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    const config = makeBaseConfig({ hosts: { remote: { projects: base, os, rex: "remote" } } });
+    const { ctx } = makeTestContext({
+      cwd: repoDir, home, driver, config, local: host === "local" ? targetIo : io,
+      ioFor: async () => targetIo, hostName: async () => host === "local" ? null : host,
+    });
+    const lane = makeLaneRecord({ worktree, host, session, handle: branch, branch });
+    await writeLane(io, lane);
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
+      schedule(fn, Math.min(ms, 1), ...args));
+    try {
+      const action = () => removeLane(ctx, { worktree, lane, host, branch },
+        { checked, keepBranch: false, hooks: false });
+      if (succeeds) {
+        await action();
+        expect(attempts).toBe(failures + 1);
+      } else {
+        const error = await expectLaneError(action);
+        expect(error.message).toContain(reason);
+        const expectsRetry = os === "windows" && reason !== "contains modified or untracked files";
+        if (expectsRetry) {
+          expect(attempts).toBeGreaterThan(1);
+          expect(attempts).toBeLessThanOrEqual(9);
+        } else {
+          expect(attempts).toBe(1);
+        }
+      }
+      expect(existsSync(worktree)).toBe(!succeeds);
+      expect(await localBranchExists(io, repoDir, branch)).toBe(!succeeds);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  test.each(["empty", "replaced", "repopulated"])("partial Git removal leaves a %s directory", async (state) => {
+    const base = await makeTempDir();
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const branch = "topic";
+    const worktree = await createWorktreeFixture(io, repoDir, branch);
+    const { ctx } = makeTestContext({ cwd: repoDir, home: base, driver: createTestDriver() });
+    let partial = false;
+    const targetIo = {
+      ...io, os: "windows",
+      async exec(argv, opts) {
+        if (!partial && argv[0] === "git" && argv.includes("worktree") && argv.includes("remove")) {
+          partial = true;
+          for (const entry of await readdir(worktree)) await rm(join(worktree, entry));
+          await runGit(io, repoDir, ["worktree", "prune", "--expire=now"]);
+          if (state === "replaced") {
+            await rename(worktree, join(base, "original"));
+            await mkdir(worktree);
+          } else if (state === "repopulated") {
+            await writeFile(join(worktree, "keep"), "keep");
+          }
+          return { code: 255, stdout: "", stderr: `error: failed to delete '${worktree}': Permission denied` };
+        }
+        return io.exec(argv, opts);
+      },
+    };
+    const action = () => finishDestructiveTeardown(ctx, targetIo, {
+      worktree, branch, repo: repoDir, host: "local", checked: false, keepBranch: false,
+    });
+    if (state === "empty") await action();
+    else await expectLaneError(action);
+    expect(partial).toBe(true);
+    expect(existsSync(worktree)).toBe(state !== "empty");
+    expect(await localBranchExists(io, repoDir, branch)).toBe(state !== "empty");
+    if (state === "repopulated") expect(await readFile(join(worktree, "keep"), "utf8")).toBe("keep");
   });
 
   test("converges on half-removed and already-gone lanes (including locked stale admin entry)", async () => {

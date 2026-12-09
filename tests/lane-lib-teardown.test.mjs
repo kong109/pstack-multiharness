@@ -784,6 +784,12 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
       async exec(argv, opts) {
         if (argv[0] === "bash" && argv[2]?.includes(hookMarker)) {
           steps.push("pre_remove.hook");
+        } else if (
+          argv[1] === "-e" &&
+          argv[2]?.includes(".lane-trust.publish-") &&
+          argv[4]?.includes("antigravity-cli")
+        ) {
+          steps.push("forgetTrust");
         } else if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes(".lane_trash_")) {
           steps.push("quarantine.rename");
         } else if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("TRANSIENT_CODES")) {

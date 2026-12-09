@@ -223,10 +223,22 @@ function setupHostFixture({
     writeFileSync(opWxConfigPath, "remotes: {}\n", "utf8");
   }
 
-  const driver = createTestDriver({
+  const rawDriver = createTestDriver({
     id: "rex",
     env: { ...process.env, HOME: fakeHostHome },
   });
+  const driver = {
+    ...rawDriver,
+    async exec(host, argv, opts) {
+      if (Array.isArray(argv) && argv[0] === "rex") {
+        if (argv.includes("session.list")) {
+          return { code: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+        }
+        return { code: 0, stdout: "{}", stderr: "" };
+      }
+      return rawDriver.exec(host, argv, opts);
+    },
+  };
 
   const baseExecCommand = (cmd, args, opts = {}) => {
     if (cmd === workrexBin && args[0] === "--version") {

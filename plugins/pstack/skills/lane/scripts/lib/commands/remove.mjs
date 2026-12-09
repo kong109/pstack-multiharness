@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageError } from "../cli.mjs";
 import { loadConfig } from "../config.mjs";
+import { defaultContext } from "../context.mjs";
 import { LaneError } from "../errors.mjs";
 import {
   branchExists,
@@ -557,11 +558,8 @@ async function executeLocalRemoval(context, targetCtx, opts) {
   }
 
   const effectiveKeepBranch = opts.keepBranch || !target.branch;
-  const effectiveContext = {
-    ...context,
-    cwd: repoRoot && existsSync(repoRoot) ? repoRoot : await findNonRepoDir(context),
-    config: async () => targetConfig,
-  };
+  const effectiveCwd = repoRoot && existsSync(repoRoot) ? repoRoot : await findNonRepoDir(context);
+  const effectiveContext = withConfigContext(context, targetConfig, effectiveCwd);
 
   await removeLane(
     effectiveContext,
@@ -1073,6 +1071,8 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
   let unreachable = target.unreachable;
   let existed = false;
   const branch = target.branch || lane?.branch || null;
+  const effectiveCwd = repoRoot && existsSync(repoRoot) ? repoRoot : await findNonRepoDir(context);
+  const effectiveContext = withConfigContext(context, config, effectiveCwd);
 
   if (!isCleanupOnly && !unreachable && (!force || keepBranch)) {
     const hostEntry =
@@ -1088,7 +1088,7 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
       const configuredClone = lane?.project ? clonePath(hostEntry, lane.project) : null;
 
       try {
-        hostIo = await context.ioFor(target.host, mux);
+        hostIo = await effectiveContext.ioFor(target.host, mux);
         identity = await captureWorktreeIdentity(hostIo, worktree, {
           repo: configuredClone,
           allowBrokenAdmin: true,
@@ -1168,12 +1168,6 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
       }
     }
   }
-
-  const effectiveContext = {
-    ...context,
-    cwd: repoRoot && existsSync(repoRoot) ? repoRoot : await findNonRepoDir(context),
-    config: async () => config,
-  };
 
   await removeLane(
     effectiveContext,
@@ -1307,18 +1301,49 @@ async function loadCallerConfig(context, force) {
 
 /**
  * @param {Context} context
+ * @param {Config} config
+ * @param {string} [cwd]
+ * @returns {Context}
+ */
+function withConfigContext(context, config, cwd = context.cwd) {
+  const next = defaultContext({
+    cwd,
+    home: context.home,
+    env: context.env,
+    dirs: context.dirs,
+    local: context.local,
+    self: context.self,
+    stdout: context.stdout,
+    stderr: context.stderr,
+    now: context.now,
+    driverFor: context.driverFor,
+    config: async () => config,
+  });
+  if ("stdin" in context) {
+    /** @type {Record<string, unknown>} */ (next).stdin =
+      /** @type {Record<string, unknown>} */ (context).stdin;
+  }
+  return next;
+}
+
+/**
+ * @param {Context} context
  * @param {boolean} force
- * @returns {Promise<{ config: Config, error: Error | null }>}
+ * @returns {Promise<{ config: Config, error: Error | null, usedFallback: boolean }>}
  */
 async function tryLoadCallerConfig(context, force) {
   try {
-    return { config: await context.config(), error: null };
+    return { config: await context.config(), error: null, usedFallback: false };
   } catch (err) {
     const fallback = await loadUserOnlyConfig(context);
     if (force) {
-      return { config: fallback, error: null };
+      return { config: fallback, error: null, usedFallback: true };
     }
-    return { config: fallback, error: err instanceof Error ? err : new Error(String(err)) };
+    return {
+      config: fallback,
+      error: err instanceof Error ? err : new Error(String(err)),
+      usedFallback: true,
+    };
   }
 }
 
@@ -1479,6 +1504,9 @@ function assertLocalTargetRemovable(item, { keepBranch, isWin }) {
 async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
   const isWin = context.local.os === "windows";
   const callerState = await tryLoadCallerConfig(context, force);
+  const lookupContext = callerState.usedFallback
+    ? withConfigContext(context, callerState.config)
+    : context;
   const localRepo = await inspectLocalRepoInfo(context);
   const batchPointersBefore = (await listPointers(context)).filter((p) => !p.forgotten);
 
@@ -1488,7 +1516,7 @@ async function runSpecifiedRemoval(context, names, { force, keepBranch }) {
 
   for (const rawName of names) {
     const target = await resolveSpecifiedTarget(
-      context,
+      lookupContext,
       rawName,
       localRepo,
       callerState.config,

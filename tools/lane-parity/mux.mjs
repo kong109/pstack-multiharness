@@ -558,13 +558,13 @@ async function queryTmuxTopology(driver, muxServerEnv, sourceEnv) {
     : nonEmpty(sourceEnv?.TMUX)
       ? sourceEnv.TMUX
       : null;
-  const execOpts = tmuxSocketEnv ? { env: { TMUX: tmuxSocketEnv } } : {};
+  if (!tmuxSocketEnv) return null;
   let res = null;
   try {
     res = await driver.exec(
       null,
       ["tmux", "list-panes", "-a", "-F", "#{pid}-#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}"],
-      execOpts,
+      { env: { TMUX: tmuxSocketEnv } },
     );
   } catch {
     return null;
@@ -726,13 +726,19 @@ export function createDriverSessionAdapter({
           if (!isAlive) continue;
           seenRefs.add(ref);
           const identity = parseDriverRefIdentity(ref);
+          const hasBothSessionKeys = Boolean(callerIdentity?.sessionKey && identity?.sessionKey);
           const isCallerSession =
             identity?.scope === "session" &&
-            ((callerIdentity?.sessionKey && identity.sessionKey === callerIdentity.sessionKey) ||
-              (callerRef !== null &&
-                (label === prefix || (callerLabel !== null && label === callerLabel))));
+            (hasBothSessionKeys
+              ? identity.sessionKey === callerIdentity.sessionKey
+              : callerRef !== null &&
+                (label === prefix || (callerLabel !== null && label === callerLabel)));
           if (isCallerSession) continue;
-          if (callerIdentity?.paneKey && identity?.paneKey === callerIdentity.paneKey) {
+          if (
+            identity?.scope !== "session" &&
+            callerIdentity?.paneKey &&
+            identity?.paneKey === callerIdentity.paneKey
+          ) {
             continue;
           }
           createdRefs.add(ref);

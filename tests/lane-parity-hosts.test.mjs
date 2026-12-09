@@ -8,31 +8,47 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter as PATH_DELIMITER, join } from "node:path";
 
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { parseYaml } from "../plugins/pstack/skills/lane/scripts/lib/yaml.mjs";
 import { parseCliArgs, runParity } from "../tools/lane-parity.mjs";
 import { expandCase } from "../tools/lane-parity/cases.mjs";
 import { ParityLeakError, detectLeakage, formatCaseLine } from "../tools/lane-parity/compare.mjs";
-import { assertLaunchGuard, buildToolConfigs, buildToolEnv } from "../tools/lane-parity/env.mjs";
+import {
+  assertLaunchGuard,
+  buildToolConfigs,
+  buildToolEnv,
+  resolveMuxBinary,
+} from "../tools/lane-parity/env.mjs";
 import {
   assertWorkrexHostNodeRoot,
   buildHostLaneTable,
+  cleanupHostRun,
+  cleanupHostSlot,
+  closePrefixedHostSessions,
   collectHostFacts,
+  killLocalMatchingProcesses,
   loadHostTarget,
+  prepareHostRun,
+  prepareHostWorkrexSlot,
   resolveScratchRepoUrl,
   resolveWorkrexPinName,
+  stopHostBackgroundProcesses,
 } from "../tools/lane-parity/hosts.mjs";
 import {
   caseNeedsAgentState,
   createDriverSessionAdapter,
+  extractPrefixedSessionCandidates,
   injectMuxFlag,
+  pathBase,
   resolveCaseAgentKind,
   resolveMuxServerEnv,
 } from "../tools/lane-parity/mux.mjs";
@@ -235,6 +251,9 @@ function setupHostFixture({
           return { code: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" };
         }
         return { code: 0, stdout: "{}", stderr: "" };
+      }
+      if (Array.isArray(argv) && (argv[0] === "herdr" || argv[0] === "tuios")) {
+        return { code: 1, stdout: "", stderr: "intercepted in test fixture" };
       }
       return rawDriver.exec(host, argv, opts);
     },
@@ -1290,7 +1309,7 @@ describe("remote facts collection, normalization, and leakage detection", () => 
       caseNeedsAgentState({
         name: "send-state-done",
         command: "send",
-        setup: [],
+        setup: [["{tool}", "add", "--background", "{prefix}-a"]],
         argv: ["send", "{prefix}-a", "done"],
         compare: ["exit"],
       }),
@@ -1299,16 +1318,25 @@ describe("remote facts collection, normalization, and leakage detection", () => 
       caseNeedsAgentState({
         name: "send-state-cmd",
         command: "send",
-        setup: [],
+        setup: [["{tool}", "add", "--background", "{prefix}-a"]],
         argv: ["send", "{prefix}-a", "state working"],
         compare: ["exit"],
       }),
     ).toBe(true);
     expect(
       caseNeedsAgentState({
-        name: "send-plain-text",
+        name: "send-state-missing-no-setup",
         command: "send",
         setup: [],
+        argv: ["send", "{prefix}-a", "done"],
+        compare: ["exit"],
+      }),
+    ).toBe(false);
+    expect(
+      caseNeedsAgentState({
+        name: "send-plain-text",
+        command: "send",
+        setup: [["{tool}", "add", "--background", "{prefix}-a"]],
         argv: ["send", "{prefix}-a", "hello world"],
         compare: ["exit"],
       }),
@@ -1364,39 +1392,53 @@ describe("remote facts collection, normalization, and leakage detection", () => 
   test("host Rex session collection and cleanup only touches run-prefixed sessions and windows", async () => {
     const runPrefix = "lp-sess99";
     const rexCalls = [];
+    const sessionsState = new Map([
+      [
+        "session:11111111-1111-1111-1111-111111111111",
+        {
+          id: "session:11111111-1111-1111-1111-111111111111",
+          label: "operator-work",
+          windows: [
+            { id: "window:keep", label: "editor", blocks: [{ id: "b1" }] },
+            { id: "window:drop", label: `wr-${runPrefix}-win`, blocks: [{ id: "b2" }] },
+          ],
+        },
+      ],
+      [
+        "session:22222222-2222-2222-2222-222222222222",
+        {
+          id: "session:22222222-2222-2222-2222-222222222222",
+          label: `wr-${runPrefix}-feat`,
+          windows: [{ id: "window:aaa", label: "main", blocks: [{ id: "block:1" }] }],
+        },
+      ],
+    ]);
     const fakeDriver = {
       async exec(_host, argv) {
         if (argv[0] === "rex") {
           rexCalls.push(argv);
           if (argv[4] === "session.list") {
-            return {
-              code: 0,
-              stdout: JSON.stringify({
-                sessions: [
-                  { id: "session:11111111-1111-1111-1111-111111111111", label: "operator-work" },
-                  {
-                    id: "session:22222222-2222-2222-2222-222222222222",
-                    label: `wr-${runPrefix}-feat`,
-                    windows: [{ id: "window:aaa", label: "main", blocks: [{ id: "block:1" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
+            const list = [...sessionsState.values()].map((s) =>
+              s.id.includes("11111111") ? { id: s.id, label: s.label } : s,
+            );
+            return { code: 0, stdout: JSON.stringify({ sessions: list }), stderr: "" };
           }
           if (argv[4] === "session.view") {
-            return {
-              code: 0,
-              stdout: JSON.stringify({
-                id: "session:11111111-1111-1111-1111-111111111111",
-                label: "operator-work",
-                windows: [
-                  { id: "window:keep", label: "editor", blocks: [{ id: "b1" }] },
-                  { id: "window:drop", label: `wr-${runPrefix}-win`, blocks: [{ id: "b2" }] },
-                ],
-              }),
-              stderr: "",
-            };
+            const { session_id } = JSON.parse(argv[5]);
+            const sess = sessionsState.get(session_id);
+            return { code: 0, stdout: JSON.stringify(sess ?? {}), stderr: "" };
+          }
+          if (argv[4] === "session.destroy") {
+            const { session_id } = JSON.parse(argv[5]);
+            sessionsState.delete(session_id);
+            return { code: 0, stdout: "{}", stderr: "" };
+          }
+          if (argv[2] === "window" && argv[3] === "close") {
+            const sId = argv[5];
+            const wId = argv[6];
+            const sess = sessionsState.get(sId);
+            if (sess) sess.windows = sess.windows.filter((w) => w.id !== wId);
+            return { code: 0, stdout: "{}", stderr: "" };
           }
           return { code: 0, stdout: "{}", stderr: "" };
         }
@@ -1425,7 +1467,6 @@ describe("remote facts collection, normalization, and leakage detection", () => 
       { kind: "window", label: `wr-${runPrefix}-win`, windowCount: 1, blockCount: 1 },
     ]);
 
-    const { cleanupHostSlot } = await import("../tools/lane-parity/hosts.mjs");
     rexCalls.length = 0;
     await cleanupHostSlot({
       driver: fakeDriver,
@@ -1447,6 +1488,24 @@ describe("remote facts collection, normalization, and leakage detection", () => 
   test("destroys a hashed host session when every window inside it carries runPrefix", async () => {
     const runPrefix = "probe-85-hash01";
     const rexCalls = [];
+    const sessionsState = new Map([
+      [
+        "session:11111111-1111-1111-1111-111111111111",
+        {
+          id: "session:11111111-1111-1111-1111-111111111111",
+          label: "operator-work",
+          windows: [{ id: "window:keep", label: "editor", blocks: [{ id: "b0" }] }],
+        },
+      ],
+      [
+        "session:33333333-3333-3333-3333-333333333333",
+        {
+          id: "session:33333333-3333-3333-3333-333333333333",
+          label: "wrdeadbeef.x1234-0",
+          windows: [{ id: "window:only", label: `wm-${runPrefix}-remote`, blocks: [{ id: "b1" }] }],
+        },
+      ],
+    ]);
     const fakeDriver = {
       async exec(_host, argv) {
         if (argv[0] === "rex") {
@@ -1455,35 +1514,19 @@ describe("remote facts collection, normalization, and leakage detection", () => 
             return {
               code: 0,
               stdout: JSON.stringify({
-                sessions: [
-                  { id: "session:11111111-1111-1111-1111-111111111111", label: "operator-work" },
-                  { id: "session:33333333-3333-3333-3333-333333333333", label: "wrdeadbeef.x1234-0" },
-                ],
+                sessions: [...sessionsState.values()].map((s) => ({ id: s.id, label: s.label })),
               }),
               stderr: "",
             };
           }
           if (argv[4] === "session.view") {
-            if (argv[5].includes("33333333")) {
-              return {
-                code: 0,
-                stdout: JSON.stringify({
-                  id: "session:33333333-3333-3333-3333-333333333333",
-                  label: "wrdeadbeef.x1234-0",
-                  windows: [{ id: "window:only", label: `wm-${runPrefix}-remote`, blocks: [{ id: "b1" }] }],
-                }),
-                stderr: "",
-              };
-            }
-            return {
-              code: 0,
-              stdout: JSON.stringify({
-                id: "session:11111111-1111-1111-1111-111111111111",
-                label: "operator-work",
-                windows: [{ id: "window:keep", label: "editor", blocks: [{ id: "b0" }] }],
-              }),
-              stderr: "",
-            };
+            const { session_id } = JSON.parse(argv[5]);
+            return { code: 0, stdout: JSON.stringify(sessionsState.get(session_id) ?? {}), stderr: "" };
+          }
+          if (argv[4] === "session.destroy") {
+            const { session_id } = JSON.parse(argv[5]);
+            sessionsState.delete(session_id);
+            return { code: 0, stdout: "{}", stderr: "" };
           }
           return { code: 0, stdout: "{}", stderr: "" };
         }
@@ -1491,7 +1534,6 @@ describe("remote facts collection, normalization, and leakage detection", () => 
       },
     };
 
-    const { cleanupHostSlot } = await import("../tools/lane-parity/hosts.mjs");
     await cleanupHostSlot({
       driver: fakeDriver,
       muxHost: "linux-host",
@@ -1563,5 +1605,1442 @@ describe("remote facts collection, normalization, and leakage detection", () => 
 
     expect(res.exitCode).toBe(1);
     expect(res.results[0].status).toBe("differs");
+  });
+});
+
+describe("PR #217 round 1 review fixes (12 act-on + 4 consider)", () => {
+  test("fix 1: pathBase, extractPrefixedSessionCandidates, non-Rex host/local cleanup, and Windows wr- discovery", async () => {
+    expect(pathBase("C:\\Users\\dev\\projects\\lp-win-feat\\")).toBe("lp-win-feat");
+    expect(pathBase("/srv/projects/lp-nix-feat/")).toBe("lp-nix-feat");
+
+    const cands = extractPrefixedSessionCandidates({
+      runPrefix: "lp-r1",
+      expandedCase: {
+        argv: ["add", "--name=lp-r1-from-flag", "lp-r1-main"],
+        setup: [
+          ["{tool}", "add", "--background", "lp-r1-setup"],
+          ["branch", "lp-r1-br"],
+        ],
+      },
+      worktrees: [{ path: "C:\\Users\\dev\\w\\lp-r1-wt", branch: "lp-r1-wtbr" }],
+      branches: [{ name: "lp-r1-other" }],
+    });
+    for (const base of [
+      "lp-r1",
+      "lp-r1-from-flag",
+      "lp-r1-main",
+      "lp-r1-setup",
+      "lp-r1-br",
+      "lp-r1-wt",
+      "lp-r1-wtbr",
+      "lp-r1-other",
+    ]) {
+      expect(cands).toContain(base);
+      expect(cands).toContain(`wr-${base}`);
+    }
+
+    // Non-Rex host session cleanup under herdr closes both <name> and wr-<name> and verifies zero survivors.
+    const herdrHostDriver = createTestDriver({ id: "herdr" });
+    const hostRef1 = await herdrHostDriver.open("linux-host", {
+      name: "wr-lp-h1-feat",
+      cwd: "/tmp",
+      windows: [{ panes: [{}] }],
+      mode: "session",
+      focus: false,
+    });
+    const hostRef2 = await herdrHostDriver.open("linux-host", {
+      name: "operator-keep",
+      cwd: "/tmp",
+      windows: [{ panes: [{}] }],
+      mode: "session",
+      focus: false,
+    });
+    const herdrHostWrapped = {
+      ...herdrHostDriver,
+      async exec(_h, argv) {
+        if (argv[0] === "herdr") return { code: 1, stdout: "", stderr: "no cli" };
+        return herdrHostDriver.exec(_h, argv);
+      },
+    };
+    await closePrefixedHostSessions(herdrHostWrapped, "linux-host", "lp-h1", "herdr", [
+      "lp-h1-feat",
+      "wr-lp-h1-feat",
+    ]);
+    expect(await herdrHostDriver.alive(hostRef1)).toBe(false);
+    expect(await herdrHostDriver.alive(hostRef2)).toBe(true);
+
+    // Non-Rex host session cleanup throws explicitly when a prefixed session survives close().
+    const stubbornDriver = {
+      async find(_host, name) {
+        return name === "wr-lp-stubborn-a" ? "herdr:ref:stubborn" : null;
+      },
+      async alive() {
+        return true;
+      },
+      async close() {},
+      async exec() {
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    };
+    await expect(
+      closePrefixedHostSessions(stubbornDriver, "linux-host", "lp-stubborn", "tuios", [
+        "lp-stubborn-a",
+        "wr-lp-stubborn-a",
+      ]),
+    ).rejects.toThrow(/surviving prefixed host sessions.*wr-lp-stubborn-a/);
+
+    // Non-Rex local session cleanup closes tool-created sessions even on exit-only AND throwing cases.
+    const dir = makeTempDir("lp-fix1-local-");
+    const lanePath = join(dir, "lane.mjs");
+    writeFileSync(lanePath, "// fake lane\n", "utf8");
+    const localDriver = createTestDriver({ id: "herdr", reportsState: true });
+    let createdToolRef = null;
+    await expect(
+      runParity({
+        mux: "herdr",
+        only: "lane",
+        prefix: "fix1loc",
+        driver: localDriver,
+        laneEntry: { path: lanePath, exists: true },
+        sourceEnv: { PATH: "/usr/bin:/bin", HOME: dir, HERDR_SOCKET_PATH: join(dir, "h.sock") },
+        cases: [
+          {
+            name: "exit-only-crash",
+            command: "add",
+            setup: [],
+            argv: ["add", "--background", "{prefix}-leaked"],
+            compare: ["exit"],
+          },
+        ],
+        execTool: async ({ argv }) => {
+          const handle = argv[argv.length - 1];
+          createdToolRef = await localDriver.open(null, {
+            name: `wr-${handle}`,
+            cwd: dir,
+            windows: [{ panes: [{}] }],
+            mode: "session",
+            focus: false,
+          });
+          throw new Error("boom-after-session-create");
+        },
+      }),
+    ).rejects.toThrow("boom-after-session-create");
+    expect(createdToolRef).toBeTruthy();
+    expect(await localDriver.alive(createdToolRef)).toBe(false);
+
+    // Local adapter resetSessions throws if a candidate survives close().
+    const stubbornLocalAdapter = createDriverSessionAdapter({
+      mux: "herdr",
+      driver: {
+        async open() {
+          return "local:caller";
+        },
+        async find(_host, name) {
+          return name === "wr-lp-loc-x" ? "local:leaked" : null;
+        },
+        async alive() {
+          return true;
+        },
+        async close() {},
+      },
+      runPrefix: "lp-loc",
+    });
+    await expect(stubbornLocalAdapter.resetSessions(["lp-loc-x", "wr-lp-loc-x"])).rejects.toThrow(
+      /surviving local sessions.*wr-lp-loc-x/,
+    );
+
+    // collectHostFacts under herdr discovers wr-<name> from Windows backslash worktree paths & deduplicates refs.
+    const winFindDriver = {
+      async exec(_h, argv) {
+        if (argv[0] === "herdr") return { code: 1, stdout: "", stderr: "" };
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            hostRepo: "C:\\Users\\dev\\projects\\lp-w1\\0l\\scratch-repo",
+            worktrees: [
+              { path: "C:\\Users\\dev\\projects\\lp-w1\\0l\\lp-w1-feat", branch: "lp-w1-feat" },
+            ],
+            branches: [{ name: "lp-w1-feat", commits: 1, tree: "abc" }],
+            files: null,
+          }),
+          stderr: "",
+        };
+      },
+      async find(_h, name) {
+        if (name === "wr-lp-w1-feat" || name === "lp-w1-feat") return "herdr:1:same-ref";
+        return null;
+      },
+      async alive() {
+        return true;
+      },
+    };
+    const winFacts = await collectHostFacts({
+      driver: winFindDriver,
+      muxHost: "win-host",
+      hostSession: { hostProjectsRunDir: "C:/Users/dev/projects/lp-w1", hostWorkrexRunRoot: null },
+      slotId: "0l",
+      tool: "lane",
+      repoName: "scratch-repo",
+      runPrefix: "lp-w1",
+      compare: ["session"],
+      mux: "herdr",
+    });
+    expect(winFacts.session).toHaveLength(1);
+    expect(winFacts.session[0].label).toContain("lp-w1-feat");
+  });
+
+  test("fix 2: kills run-owned _remote-observer processes locally and remotely without touching operator observers", async () => {
+    const runRoot = makeTempDir("lp-fix2-run-");
+    const opRoot = makeTempDir("lp-fix2-op-");
+
+    // 1. Deterministic test with injected inspectProcessOwnership + killProcess.
+    const signals = [];
+    const aliveSet = new Set([41001, 41002, 41003]);
+    const fakePsExec = (cmd) => {
+      if (cmd === "ps") {
+        return {
+          code: 0,
+          stdout: [
+            `41001 1 workrex _remote-observer linux-host`,
+            `41002 1 workrex _remote-observer linux-host`,
+            `41003 1 tail -f ${runRoot}/log`,
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const killed = await killLocalMatchingProcesses([runRoot, "lp-obs"], fakePsExec, {
+      runRoot,
+      inspectProcessOwnership: (pid) => pid === 41001,
+      killProcess: (pid, sig) => {
+        if (sig === 0) {
+          if (!aliveSet.has(pid)) throw new Error("ESRCH");
+          return;
+        }
+        signals.push({ pid, sig });
+        if (sig === "SIGTERM") aliveSet.delete(pid);
+      },
+    });
+    expect(killed.sort((a, b) => a - b)).toEqual([41001, 41003]);
+    expect(signals.some((s) => s.pid === 41002)).toBe(false);
+
+    // 2. Real POSIX child process test: run-owned _remote-observer dies, operator _remote-observer stays alive.
+    if (process.platform !== "win32") {
+      const { spawn } = await import("node:child_process");
+      const runStateDir = join(runRoot, "0w", "s");
+      const opStateDir = join(opRoot, "s");
+      mkdirSync(runStateDir, { recursive: true });
+      mkdirSync(opStateDir, { recursive: true });
+
+      const spawnObserver = (stateDir) =>
+        spawn(process.execPath, ["-e", "setInterval(()=>{}, 10000)", "--", "workrex", "_remote-observer", "host-a"], {
+          cwd: stateDir,
+          env: { ...process.env, XDG_STATE_HOME: stateDir },
+          stdio: "ignore",
+        });
+
+      const runObs = spawnObserver(runStateDir);
+      const opObs = spawnObserver(opStateDir);
+      const realExec = (cmd, args, opts = {}) => {
+        const res = spawnSync(cmd, args, {
+          encoding: "utf8",
+          timeout: opts.timeoutMs ?? 5000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return { code: res.status ?? 1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+      };
+      try {
+        await new Promise((r) => setTimeout(r, 150));
+        await killLocalMatchingProcesses([runRoot, "lp-real-obs"], realExec, { runRoot });
+        await new Promise((r) => setTimeout(r, 150));
+
+        const isAlive = (pid) => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        expect(isAlive(runObs.pid)).toBe(false);
+        expect(isAlive(opObs.pid)).toBe(true);
+
+        // Also verify remote KILL_MATCHING_PROCS_SCRIPT via stopHostBackgroundProcesses.
+        const remoteObsRoot = makeTempDir("lp-fix2-rem-");
+        const remoteStateDir = join(remoteObsRoot, "0w");
+        mkdirSync(remoteStateDir, { recursive: true });
+        const remObs = spawnObserver(remoteStateDir);
+        try {
+          await new Promise((r) => setTimeout(r, 150));
+          const testDriver = createTestDriver({ id: "rex" });
+          await stopHostBackgroundProcesses({
+            driver: testDriver,
+            muxHost: "linux-host",
+            hostSession: { hostWorkrexRunRoot: remoteObsRoot, hostProjectsRunDir: null },
+            runRoot: null,
+            runPrefix: "lp-rem-obs",
+            execCommand: null,
+          });
+          await new Promise((r) => setTimeout(r, 150));
+          expect(isAlive(remObs.pid)).toBe(false);
+          expect(isAlive(opObs.pid)).toBe(true);
+        } finally {
+          try { remObs.kill("SIGKILL"); } catch {}
+        }
+      } finally {
+        try { runObs.kill("SIGKILL"); } catch {}
+        try { opObs.kill("SIGKILL"); } catch {}
+      }
+    }
+  });
+
+  test("fix 3: Rex host session cleanup checks exit codes on list/view/destroy/close and rejects survivors", async () => {
+    const runPrefix = "lp-rexerr";
+
+    // session.list non-zero fails explicitly
+    await expect(
+      closePrefixedHostSessions(
+        { async exec() { return { code: 1, stdout: "", stderr: "server down" }; } },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/session\.list failed/);
+
+    // session.view non-zero fails explicitly
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return { code: 0, stdout: JSON.stringify({ sessions: [{ id: "s1", label: "other" }] }), stderr: "" };
+            }
+            if (argv[4] === "session.view") {
+              return { code: 1, stdout: "", stderr: "view failed" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/session\.view\(s1\) failed/);
+
+    // session.destroy non-zero fails explicitly
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({ sessions: [{ id: "s2", label: `wr-${runPrefix}-a` }] }),
+                stderr: "",
+              };
+            }
+            if (argv[4] === "session.destroy") {
+              return { code: 1, stdout: "", stderr: "permission denied" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/session\.destroy.*failed/);
+
+    // window close non-zero fails explicitly
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  sessions: [
+                    {
+                      id: "s1",
+                      label: "operator",
+                      windows: [
+                        { id: "w-keep", label: "editor" },
+                        { id: "w-drop", label: `wr-${runPrefix}-w` },
+                      ],
+                    },
+                  ],
+                }),
+                stderr: "",
+              };
+            }
+            if (argv[2] === "window" && argv[3] === "close") {
+              return { code: 1, stdout: "", stderr: "close refused" };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/window close.*failed/);
+
+    // zero-exit destroy that leaves a survivor fails verification
+    await expect(
+      closePrefixedHostSessions(
+        {
+          async exec(_h, argv) {
+            if (argv[4] === "session.list") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({ sessions: [{ id: "s3", label: `wr-${runPrefix}-zombie` }] }),
+                stderr: "",
+              };
+            }
+            return { code: 0, stdout: "{}", stderr: "" };
+          },
+        },
+        "linux-host",
+        runPrefix,
+        "rex",
+      ),
+    ).rejects.toThrow(/surviving prefixed host sessions\/windows: session:wr-lp-rexerr-zombie/);
+  });
+
+  test("fix 4: per-slot Workrex cleanup restores shim and stops observers BEFORE deleting slot node root", async () => {
+    const origContent = "#!/bin/sh\necho 'workrex 1.2.3'\n# untouched-orig\n";
+    const fx = setupHostFixture({ shimMode: "existing", shimContent: origContent, shimPerms: 0o750 });
+    const slotSteps = [];
+    let shimContentAtCase1Start = null;
+    let shimContentWhenSlotRemoved = null;
+
+    const trackingDriver = {
+      ...fx.driver,
+      async exec(host, argv, opts) {
+        if (
+          Array.isArray(argv) &&
+          argv[0] === "node" &&
+          typeof argv[2] === "string" &&
+          argv[2].includes("fs.rmSync") &&
+          argv.some((a) => String(a).endsWith("/0w"))
+        ) {
+          shimContentWhenSlotRemoved = readFileSync(fx.shimPath, "utf8");
+        }
+        return fx.driver.exec(host, argv, opts);
+      },
+    };
+
+    const res = await runParity({
+      host: "linux-host",
+      cases: [
+        {
+          name: "slot-0-mutates-shim",
+          command: "remote",
+          setup: [],
+          argv: ["remote", "doctor", "{host}"],
+          compare: ["exit"],
+        },
+        {
+          name: "slot-1-sees-restored-shim",
+          command: "remote",
+          setup: [],
+          argv: ["remote", "doctor", "{host}"],
+          compare: ["exit"],
+        },
+      ],
+      workrexPath: fx.workrexBin,
+      laneEntry: { path: fx.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: trackingDriver,
+      operatorConfigDir: fx.opConfigDir,
+      operatorWorkrexConfigPath: fx.opWxConfigPath,
+      execCommand: fx.baseExecCommand,
+      onSlotCleanupStep: (s) => slotSteps.push(s),
+      execTool: async ({ tool }) => {
+        if (tool === "workrex") {
+          if (shimContentWhenSlotRemoved === null) {
+            writeFileSync(fx.shimPath, "#!/bin/sh\necho 'mutated-in-slot-0'\n", "utf8");
+            chmodSync(fx.shimPath, 0o700);
+          } else {
+            shimContentAtCase1Start = readFileSync(fx.shimPath, "utf8");
+          }
+        }
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(shimContentWhenSlotRemoved).toBe(origContent);
+    expect(shimContentAtCase1Start).toBe(origContent);
+    // First workrex slot runs the exact ordered 4-step sequence before removing slot dirs
+    const firstRestoreIdx = slotSteps.indexOf("restore-shim");
+    expect(firstRestoreIdx).toBeGreaterThanOrEqual(0);
+    expect(slotSteps.slice(firstRestoreIdx, firstRestoreIdx + 4)).toEqual([
+      "restore-shim",
+      "kill-background",
+      "close-host-sessions",
+      "remove-host-dirs",
+    ]);
+  });
+
+  test("fix 5: partial failure inside prepareHostRun cleans up created host dirs via runner finally and direct rollback", async () => {
+    // 1. Through runParity when second driver.put fails after mkdir + first put
+    const fx = setupHostFixture();
+    let putCount = 0;
+    const failingDriver = {
+      ...fx.driver,
+      async put(host, localPath, hostPath) {
+        putCount += 1;
+        if (putCount === 2) {
+          throw new Error("simulated-put-failure");
+        }
+        return fx.driver.put(host, localPath, hostPath);
+      },
+    };
+    await expect(
+      runParity({
+        host: "linux-host",
+        prefix: "fix5run",
+        cases: [
+          {
+            name: "host-doc",
+            command: "remote",
+            setup: [],
+            argv: ["remote", "doctor", "{host}"],
+            compare: ["exit"],
+          },
+        ],
+        workrexPath: fx.workrexBin,
+        laneEntry: { path: fx.laneEntryPath, exists: true },
+        rex: createFakeRex(),
+        driver: failingDriver,
+        operatorConfigDir: fx.opConfigDir,
+        operatorWorkrexConfigPath: fx.opWxConfigPath,
+        execCommand: fx.baseExecCommand,
+        execTool: async () => ({ code: 0, stdout: "ok\n", stderr: "" }),
+      }),
+    ).rejects.toThrow("simulated-put-failure");
+
+    const { readdirSync } = await import("node:fs");
+    expect(readdirSync(fx.fakeHostProjects).filter((n) => n.startsWith("fix5run"))).toEqual([]);
+    expect(
+      readdirSync(fx.fakeHostHome).filter((n) => n.startsWith(".workrex-parity-fix5run")),
+    ).toEqual([]);
+
+    // 2. Direct prepareHostRun call without onPartialSession rolls back created remote dirs
+    const fx2 = setupHostFixture();
+    const hostPlan = await loadHostTarget({
+      hostName: "linux-host",
+      mux: "rex",
+      repoRoot: fx2.root,
+      needsWorkrex: true,
+      operatorConfigDir: fx2.opConfigDir,
+      operatorWorkrexConfigPath: fx2.opWxConfigPath,
+    });
+    const stubFile = join(fx2.root, "stub.mjs");
+    const pluginFile = join(fx2.root, "plugin.mjs");
+    writeFileSync(stubFile, "// stub\n");
+    writeFileSync(pluginFile, "// plugin\n");
+    let directPutCount = 0;
+    const directFailDriver = {
+      ...fx2.driver,
+      async put(h, l, r) {
+        directPutCount += 1;
+        if (directPutCount === 2) throw new Error("direct-put-boom");
+        return fx2.driver.put(h, l, r);
+      },
+    };
+    await expect(
+      prepareHostRun({
+        driver: directFailDriver,
+        muxHost: hostPlan.muxHost,
+        hostPlan,
+        runPrefix: "fix5direct",
+        workrexPinName: "workrex-1.2.3",
+        needsWorkrex: true,
+        localStubPath: stubFile,
+        localPluginPath: pluginFile,
+      }),
+    ).rejects.toThrow("direct-put-boom");
+    expect(existsSync(join(fx2.fakeHostProjects, "fix5direct"))).toBe(false);
+    expect(existsSync(join(fx2.fakeHostHome, ".workrex-parity-fix5direct"))).toBe(false);
+  });
+
+  test("fix 6: buildHostLaneTable expands leading ~ for target host and normalizes backslashes", async () => {
+    const table = buildHostLaneTable(
+      {
+        "linux-host": { os: "linux", projects: "~/projects", rex: "linux-host" },
+        "win-host": { os: "windows", projects: "~\\work\\projects", herdr: "win-host" },
+      },
+      "lp-tilde",
+      "0l",
+      { targetHostName: "linux-host", targetHostHome: "/home/dev" },
+    );
+    expect(table["linux-host"].projects).toBe("/home/dev/projects/lp-tilde/0l");
+    expect(table["linux-host"].projects.startsWith("~")).toBe(false);
+
+    const winTable = buildHostLaneTable(
+      { "win-host": { os: "windows", projects: "~\\work\\projects", herdr: "win-host" } },
+      "lp-tilde",
+      "0l",
+      { targetHostName: "win-host", targetHostHome: "C:/Users/dev" },
+    );
+    expect(winTable["win-host"].projects).toBe("C:/Users/dev/work/projects/lp-tilde/0l");
+
+    // End-to-end through runParity with ~/host-projects in operator lane config
+    const fx = setupHostFixture({ includeWorkrexRemote: false, includeHostBinary: false, shimMode: "absent" });
+    writeFileSync(
+      join(fx.opConfigDir, "config.yaml"),
+      [
+        "parity:",
+        `  repo: ${JSON.stringify(fx.bareRepo)}`,
+        "hosts:",
+        "  linux-host:",
+        '    os: "linux"',
+        '    projects: "~/tilde-projects"',
+        '    rex: "linux-host"',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    let writtenLaneProjects = null;
+    const res = await runParity({
+      host: "linux-host",
+      only: "lane",
+      cases: [
+        {
+          name: "tilde-check",
+          command: "remote",
+          setup: [],
+          argv: ["remote", "doctor", "{host}"],
+          compare: ["exit"],
+        },
+      ],
+      laneEntry: { path: fx.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: fx.driver,
+      operatorConfigDir: fx.opConfigDir,
+      operatorWorkrexConfigPath: fx.opWxConfigPath,
+      execCommand: fx.baseExecCommand,
+      execTool: async ({ env }) => {
+        const parsed = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"));
+        writtenLaneProjects = parsed.hosts["linux-host"].projects;
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(res.exitCode).toBe(0);
+    expect(writtenLaneProjects).toBe(`${fx.fakeHostHome}/tilde-projects/${res.runPrefix}/0l`);
+    expect(writtenLaneProjects.includes("~")).toBe(false);
+  });
+
+  test("fix 7: buildToolEnv rescues co-located herdr, tuios, and tmux via run-owned symlink without exposing workrex or lane", () => {
+    const root = makeTempDir("lp-fix7-muxbin-");
+    const colocatedDir = join(root, "local-bin");
+    mkdirSync(colocatedDir, { recursive: true });
+
+    const makeExec = (name) => {
+      const p = join(colocatedDir, name);
+      writeFileSync(p, "#!/bin/sh\necho ok\n", "utf8");
+      chmodSync(p, 0o755);
+      return p;
+    };
+    makeExec("workrex");
+    makeExec("lane");
+    const herdrPath = makeExec("herdr");
+    const tuiosPath = makeExec("tuios");
+    const tmuxPath = makeExec("tmux");
+
+    const sourceEnv = {
+      PATH: `${colocatedDir}${PATH_DELIMITER}/usr/bin${PATH_DELIMITER}/bin`,
+      HOME: root,
+      SHELL: "/bin/sh",
+    };
+
+    expect(resolveMuxBinary({ mux: "herdr", sourceEnv })).toBe(herdrPath);
+    expect(resolveMuxBinary({ mux: "tuios", sourceEnv })).toBe(tuiosPath);
+    expect(resolveMuxBinary({ mux: "tmux", sourceEnv })).toBe(tmuxPath);
+
+    for (const [muxName, expectedTarget] of [
+      ["herdr", herdrPath],
+      ["tuios", tuiosPath],
+      ["tmux", tmuxPath],
+    ]) {
+      const slot = makeTempDir(`lp-fix7-${muxName}-`);
+      const runDirs = {
+        config: join(slot, "c"),
+        state: join(slot, "s"),
+        cache: join(slot, "k"),
+        claude: join(slot, "cl"),
+        codex: join(slot, "cx"),
+        grok: join(slot, "gr"),
+        pi: join(slot, "pi"),
+        tmp: join(slot, "t"),
+        muxBin: join(slot, "mb"),
+      };
+      const repoDir = join(slot, "r");
+      const wtDir = join(slot, "w");
+      for (const d of [...Object.values(runDirs), repoDir, wtDir]) mkdirSync(d, { recursive: true });
+      buildToolConfigs({
+        xdgConfigHome: runDirs.config,
+        stubPath: "/usr/local/stub.mjs",
+        nodePath: process.execPath,
+        worktreeDir: wtDir,
+      });
+      const laneBin = join(slot, "lane.mjs");
+      writeFileSync(laneBin, "// lane\n");
+
+      const env = buildToolEnv({
+        runDirs,
+        sourceEnv,
+        mux: muxName,
+        muxEnv: {},
+      });
+      const entries = env.PATH.split(PATH_DELIMITER);
+      expect(entries).not.toContain(colocatedDir);
+      expect(entries).toContain(runDirs.muxBin);
+      expect(readlinkSync(join(runDirs.muxBin, muxName))).toBe(expectedTarget);
+      expect(existsSync(join(runDirs.muxBin, "workrex"))).toBe(false);
+      expect(existsSync(join(runDirs.muxBin, "lane"))).toBe(false);
+
+      expect(() =>
+        assertLaunchGuard({
+          tool: "lane",
+          binaryPath: laneBin,
+          argv: ["list"],
+          cwd: repoDir,
+          env,
+          runCtx: {
+            mux: muxName,
+            runRoot: slot,
+            repoDir,
+            repoDirReal: repoDir,
+            worktreeDir: wtDir,
+            ownedDirs: [...Object.values(runDirs), repoDir, wtDir],
+            isDriverSessionActive: () => true,
+            nodePath: process.execPath,
+            stubPath: "/usr/local/stub.mjs",
+          },
+        }),
+      ).not.toThrow();
+    }
+  });
+
+  test("fix 8: controller vs host branches are tagged distinctly, worktrees sort after normalization, and host git errors propagate", async () => {
+    // 1. Missing controller branch cannot be shadowed by host branch
+    const fx = setupHostFixture();
+    const diffRes = await runParity({
+      host: "linux-host",
+      cases: [
+        {
+          name: "branch-shadow-check",
+          command: "add",
+          setup: [],
+          argv: ["add", "--remote", "{host}", "{prefix}-feat"],
+          compare: ["exit", "branches"],
+        },
+      ],
+      workrexPath: fx.workrexBin,
+      laneEntry: { path: fx.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: fx.driver,
+      operatorConfigDir: fx.opConfigDir,
+      operatorWorkrexConfigPath: fx.opWxConfigPath,
+      execCommand: fx.baseExecCommand,
+      execTool: async ({ tool, argv, cwd, env }) => {
+        const branchName = argv[argv.length - 1];
+        const prefix = branchName.replace(/-feat$/, "");
+        if (tool === "workrex") {
+          // Workrex creates BOTH controller branch and host branch
+          runGit(["branch", branchName], cwd);
+          const parsed = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "workrex", "config.yaml"), "utf8"));
+          const hostRepo = join(parsed.remotes["linux-host"].path, "repos", "scratch-repo");
+          mkdirSync(hostRepo, { recursive: true });
+          runGit(["clone", fx.bareRepo, hostRepo], fx.root);
+          runGit(["branch", branchName], hostRepo);
+        } else {
+          // Lane creates ONLY host branch (missing controller branch!)
+          const parsed = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"));
+          const hostRepo = join(parsed.hosts["linux-host"].projects, "scratch-repo");
+          mkdirSync(hostRepo, { recursive: true });
+          runGit(["clone", fx.bareRepo, hostRepo], fx.root);
+          runGit(["branch", branchName], hostRepo);
+          expect(prefix).toBeTruthy();
+        }
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(diffRes.exitCode).toBe(1);
+    expect(diffRes.results[0].status).toBe("differs");
+    expect(diffRes.results[0].firstDiff.fact).toBe("branches");
+
+    // 2. Post-normalization worktree sorting avoids false differs when raw host paths sort before vs after repoDir
+    const sortRoot = makeTempDir("lp-fix8-sort-");
+    const laneProjDir = join(sortRoot, "zzz-lane-projects");
+    const wxHomeDir = join(sortRoot, "aaa-wx-home");
+    mkdirSync(laneProjDir, { recursive: true });
+    mkdirSync(wxHomeDir, { recursive: true });
+    const sortFx = setupHostFixture();
+    // Override operator lane config projects to laneProjDir (sorts AFTER /tmp/...) and hostHome to wxHomeDir
+    writeFileSync(
+      join(sortFx.opConfigDir, "config.yaml"),
+      [
+        "parity:",
+        `  repo: ${JSON.stringify(sortFx.bareRepo)}`,
+        "hosts:",
+        "  linux-host:",
+        '    os: "linux"',
+        `    projects: ${JSON.stringify(laneProjDir)}`,
+        '    rex: "linux-host"',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const sameSortRes = await runParity({
+      host: "linux-host",
+      cases: [
+        {
+          name: "worktree-sort-after-norm",
+          command: "add",
+          setup: [],
+          argv: ["add", "--remote", "{host}", "{prefix}-wt"],
+          compare: ["exit", "worktrees"],
+        },
+      ],
+      workrexPath: sortFx.workrexBin,
+      laneEntry: { path: sortFx.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: sortFx.driver,
+      operatorConfigDir: sortFx.opConfigDir,
+      operatorWorkrexConfigPath: sortFx.opWxConfigPath,
+      execCommand: sortFx.baseExecCommand,
+      execTool: async ({ tool, argv, env }) => {
+        const branchName = argv[argv.length - 1];
+        if (tool === "workrex") {
+          const parsed = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "workrex", "config.yaml"), "utf8"));
+          const slotRoot = parsed.remotes["linux-host"].path;
+          const hostRepo = join(slotRoot, "repos", "scratch-repo");
+          mkdirSync(hostRepo, { recursive: true });
+          runGit(["clone", sortFx.bareRepo, hostRepo], sortFx.root);
+          const wtPath = join(slotRoot, "projects", "r-deadbeef", "worktrees", branchName);
+          mkdirSync(join(slotRoot, "projects", "r-deadbeef", "worktrees"), { recursive: true });
+          runGit(["worktree", "add", "-b", branchName, wtPath], hostRepo);
+        } else {
+          const parsed = parseYaml(readFileSync(join(env.XDG_CONFIG_HOME, "lane", "config.yaml"), "utf8"));
+          const slotRoot = parsed.hosts["linux-host"].projects;
+          const hostRepo = join(slotRoot, "scratch-repo");
+          mkdirSync(hostRepo, { recursive: true });
+          runGit(["clone", sortFx.bareRepo, hostRepo], sortFx.root);
+          const wtPath = join(slotRoot, "scratch-repo__worktrees", branchName);
+          mkdirSync(join(slotRoot, "scratch-repo__worktrees"), { recursive: true });
+          runGit(["worktree", "add", "-b", branchName, wtPath], hostRepo);
+        }
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(sameSortRes.exitCode).toBe(0);
+    expect(sameSortRes.results[0].status).toBe("same");
+
+    // 3. collectHostFacts propagates git errors instead of returning empty worktrees/branches
+    const badRepoRoot = makeTempDir("lp-fix8-badgit-");
+    const badSlotRepo = join(badRepoRoot, "lp-bad", "0l", "scratch-repo");
+    mkdirSync(join(badSlotRepo, ".git"), { recursive: true });
+    writeFileSync(join(badSlotRepo, ".git", "HEAD"), "corrupted-not-a-valid-git-dir\n");
+    await expect(
+      collectHostFacts({
+        driver: createTestDriver({ id: "rex" }),
+        muxHost: "linux-host",
+        hostSession: { hostProjectsRunDir: join(badRepoRoot, "lp-bad"), hostWorkrexRunRoot: null },
+        slotId: "0l",
+        tool: "lane",
+        repoName: "scratch-repo",
+        runPrefix: "lp-bad",
+        compare: ["worktrees", "branches"],
+        mux: "rex",
+      }),
+    ).rejects.toThrow(/git worktree list --porcelain failed/);
+  });
+
+  test("fix 9: local Rex loads driver and checks reportsState, stub is not remapped to claude, and absent-target cases are not skipped", async () => {
+    const dir = makeTempDir("lp-fix9-");
+    const lanePath = join(dir, "lane.mjs");
+    writeFileSync(lanePath, "// fake lane\n", "utf8");
+
+    expect(
+      resolveCaseAgentKind(
+        {
+          name: "stub-agent-case",
+          command: "status",
+          setup: [["{tool}", "add", "--background", "--agent", "stub", "{prefix}-a"]],
+          argv: ["status", "{prefix}-a"],
+          compare: ["exit"],
+        },
+        { stub: { type: "claude" } },
+      ),
+    ).toBe("stub");
+
+    expect(
+      caseNeedsAgentState({
+        name: "wait-missing-no-setup",
+        command: "wait",
+        setup: [],
+        argv: ["wait", "{prefix}-missing"],
+        compare: ["exit"],
+      }),
+    ).toBe(false);
+    expect(
+      caseNeedsAgentState({
+        name: "send-wait-missing-no-setup",
+        command: "send",
+        setup: [],
+        argv: ["send", "--wait", "{prefix}-missing", "hi"],
+        compare: ["exit"],
+      }),
+    ).toBe(false);
+    expect(
+      caseNeedsAgentState({
+        name: "status-missing-no-setup",
+        command: "status",
+        setup: [],
+        argv: ["status", "{prefix}-missing"],
+        compare: ["exit"],
+      }),
+    ).toBe(false);
+
+    // 1. Local Rex (no driver override) loads real drivers/rex.mjs and marks --agent stub and --agent grok not-possible, while --agent claude runs!
+    const localRexSeen = [];
+    const localRexRes = await runParity({
+      only: "lane",
+      laneEntry: { path: lanePath, exists: true },
+      rex: createFakeRex(),
+      cases: [
+        {
+          name: "rex-stub-status",
+          command: "status",
+          setup: [["{tool}", "add", "--background", "--agent", "stub", "{prefix}-s"]],
+          argv: ["status", "{prefix}-s"],
+          compare: ["exit"],
+        },
+        {
+          name: "rex-grok-status",
+          command: "status",
+          setup: [["{tool}", "add", "--background", "--agent", "grok", "{prefix}-g"]],
+          argv: ["status", "{prefix}-g"],
+          compare: ["exit"],
+        },
+        {
+          name: "rex-claude-status",
+          command: "status",
+          setup: [["{tool}", "add", "--background", "--agent", "claude", "{prefix}-c"]],
+          argv: ["status", "{prefix}-c"],
+          compare: ["exit"],
+        },
+      ],
+      execTool: async ({ argv }) => {
+        localRexSeen.push(argv);
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(localRexRes.results.map((r) => [r.name, r.status])).toEqual([
+      ["rex-stub-status", "not-possible"],
+      ["rex-grok-status", "not-possible"],
+      ["rex-claude-status", "lane"],
+    ]);
+    expect(localRexSeen).toHaveLength(2);
+
+    // 2. Non-Rex driver that returns false for "stub" and true for "claude" skips --agent stub, runs --agent claude
+    const herdrStubDriver = createTestDriver({
+      id: "herdr",
+      reportsState: (kind) => kind !== "stub",
+    });
+    const herdrStubRes = await runParity({
+      mux: "herdr",
+      only: "lane",
+      driver: herdrStubDriver,
+      laneEntry: { path: lanePath, exists: true },
+      sourceEnv: { PATH: "/usr/bin:/bin", HOME: dir, HERDR_SOCKET_PATH: join(dir, "h.sock") },
+      cases: [
+        {
+          name: "herdr-stub-wait",
+          command: "wait",
+          setup: [["{tool}", "add", "--background", "--agent", "stub", "{prefix}-w"]],
+          argv: ["wait", "{prefix}-w"],
+          compare: ["exit"],
+        },
+        {
+          name: "herdr-claude-wait",
+          command: "wait",
+          setup: [["{tool}", "add", "--background", "--agent", "claude", "{prefix}-cw"]],
+          argv: ["wait", "{prefix}-cw"],
+          compare: ["exit"],
+        },
+      ],
+      execTool: async () => ({ code: 0, stdout: "ok\n", stderr: "" }),
+    });
+    expect(herdrStubRes.results.map((r) => [r.name, r.status])).toEqual([
+      ["herdr-stub-wait", "not-possible"],
+      ["herdr-claude-wait", "lane"],
+    ]);
+
+    // 3. Absent-target wait/send --wait/status with setup: [] under reportsState=false are NOT skipped, so --strict catches exit 70!
+    const strictRes = await runParity({
+      mux: "tmux",
+      only: "lane",
+      strict: true,
+      driver: createTestDriver({ id: "tmux", reportsState: false }),
+      laneEntry: { path: lanePath, exists: true },
+      sourceEnv: { PATH: "/usr/bin:/bin", HOME: dir, TMUX: "/tmp/tmux/default,1,0" },
+      cases: [
+        { name: "absent-wait", command: "wait", setup: [], argv: ["wait", "{prefix}-missing"], compare: ["exit"] },
+        {
+          name: "absent-send-wait",
+          command: "send",
+          setup: [],
+          argv: ["send", "--wait", "{prefix}-missing", "hi"],
+          compare: ["exit"],
+        },
+        {
+          name: "absent-status",
+          command: "status",
+          setup: [],
+          argv: ["status", "{prefix}-missing"],
+          compare: ["exit"],
+        },
+      ],
+      execTool: async () => ({ code: 70, stdout: "", stderr: "not implemented" }),
+    });
+    expect(strictRes.exitCode).toBe(1);
+    expect(strictRes.results.map((r) => r.status)).toEqual(["missing", "missing", "missing"]);
+  });
+
+  test("fix 10: Windows hostNodePath with backslashes (with and without spaces) expands cleanly in .lane.yaml", async () => {
+    for (const winNode of ["C:\\Program Files\\nodejs\\node.exe", "C:\\node\\node.exe"]) {
+      const fx = setupHostFixture({
+        hostName: "win-host",
+        hostOs: "windows",
+        hostMuxMappings: { herdr: "win-host" },
+        includeWorkrexRemote: false,
+        includeHostBinary: false,
+        shimMode: "absent",
+      });
+      const rawDriver = createTestDriver({ id: "herdr", env: { ...process.env, HOME: fx.fakeHostHome } });
+      const winProbeDriver = {
+        ...rawDriver,
+        async exec(host, argv, opts) {
+          if (Array.isArray(argv) && argv[0] === "herdr") {
+            return { code: 1, stdout: "", stderr: "intercepted" };
+          }
+          if (Array.isArray(argv) && argv[0] === "node" && typeof argv[2] === "string" && argv[2].includes("os.homedir()")) {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                home: "C:\\Users\\dev",
+                nodePath: winNode,
+                platform: "win32",
+              }),
+              stderr: "",
+            };
+          }
+          if (Array.isArray(argv) && argv[0] === "node" && typeof argv[2] === "string" && argv[2].includes("COLLECT_HOST_FACTS") === false && argv[2].includes("fs.mkdirSync")) {
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          if (Array.isArray(argv) && argv[0] === "node" && typeof argv[2] === "string" && argv[2].includes("fs.rmSync")) {
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          if (Array.isArray(argv) && argv[0] === "node" && typeof argv[2] === "string" && argv[2].includes("preferredRepoDir")) {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+              stderr: "",
+            };
+          }
+          return rawDriver.exec(host, argv, opts);
+        },
+        async put() {},
+      };
+
+      const res = await runParity({
+        host: "win-host",
+        mux: "herdr",
+        only: "lane",
+        driver: winProbeDriver,
+        laneEntry: { path: fx.laneEntryPath, exists: true },
+        operatorConfigDir: fx.opConfigDir,
+        operatorWorkrexConfigPath: fx.opWxConfigPath,
+        execCommand: fx.baseExecCommand,
+        cases: [
+          {
+            name: "win-lane-yaml-stub",
+            command: "add",
+            setup: [
+              [
+                "write",
+                ".lane.yaml",
+                [
+                  "panes:",
+                  '  - command: "exec {stub} --"',
+                  "post_create:",
+                  '  - "{stub} --marker ok.txt"',
+                ].join("\n") + "\n",
+              ],
+            ],
+            argv: ["add", "--background", "--remote", "{host}", "{prefix}-w"],
+            compare: ["exit"],
+          },
+        ],
+        execTool: async ({ cwd }) => {
+          const yamlText = readFileSync(join(cwd, ".lane.yaml"), "utf8");
+          expect(yamlText).not.toContain("\\");
+          expect(yamlText).toContain(winNode.replace(/\\/g, "/"));
+          return { code: 0, stdout: "ok\n", stderr: "" };
+        },
+      });
+      expect(res.exitCode).toBe(0);
+      expect(res.results[0].status).toBe("lane");
+    }
+  });
+
+  test("fix 11: prepareHostWorkrexSlot dereferences relative symlinks and verifies regular executable pin", async () => {
+    const root = makeTempDir("lp-fix11-");
+    const opRoot = join(root, "op-node");
+    const releasesDir = join(opRoot, "releases");
+    const opBinDir = join(opRoot, "bin");
+    mkdirSync(releasesDir, { recursive: true });
+    mkdirSync(opBinDir, { recursive: true });
+
+    const realTarget = join(releasesDir, "workrex-1.2.3");
+    writeFileSync(realTarget, "#!/bin/sh\necho 'workrex 1.2.3'\n", "utf8");
+    chmodSync(realTarget, 0o755);
+    symlinkSync("../releases/workrex-1.2.3", join(opBinDir, "workrex-1.2.3"));
+
+    const driver = createTestDriver({ id: "rex" });
+    const runRoot = join(root, ".workrex-parity-lp-sym");
+    const slotNodeRoot = await prepareHostWorkrexSlot({
+      driver,
+      muxHost: "linux-host",
+      hostSession: {
+        operatorNodeRoot: opRoot,
+        hostWorkrexRunRoot: runRoot,
+        workrexPinName: "workrex-1.2.3",
+      },
+      slotId: "0w",
+    });
+
+    const copiedPin = join(slotNodeRoot, "bin", "workrex-1.2.3");
+    const st = lstatSync(copiedPin);
+    expect(st.isSymbolicLink()).toBe(false);
+    expect(st.isFile()).toBe(true);
+    expect(st.mode & 0o111).toBeGreaterThan(0);
+    expect(readFileSync(copiedPin, "utf8")).toContain("workrex 1.2.3");
+
+    // Refuses non-executable pin
+    chmodSync(realTarget, 0o644);
+    await expect(
+      prepareHostWorkrexSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: {
+          operatorNodeRoot: opRoot,
+          hostWorkrexRunRoot: runRoot,
+          workrexPinName: "workrex-1.2.3",
+        },
+        slotId: "1w",
+      }),
+    ).rejects.toThrow(/not executable/);
+
+    // Refuses broken relative symlink
+    rmSync(realTarget, { force: true });
+    await expect(
+      prepareHostWorkrexSlot({
+        driver,
+        muxHost: "linux-host",
+        hostSession: {
+          operatorNodeRoot: opRoot,
+          hostWorkrexRunRoot: runRoot,
+          workrexPinName: "workrex-1.2.3",
+        },
+        slotId: "2w",
+      }),
+    ).rejects.toThrow(/failed to prepare host Workrex slot/);
+  });
+
+  test("fix 12: resolveScratchRepoUrl always expands owner/repo slugs even if a matching local dir exists", () => {
+    // tools/lane-parity exists in the repo checkout cwd, yet as an owner/name slug it MUST expand to GitHub URL
+    expect(existsSync("tools/lane-parity")).toBe(true);
+    expect(resolveScratchRepoUrl("tools/lane-parity")).toBe(
+      "https://github.com/tools/lane-parity.git",
+    );
+    expect(resolveScratchRepoUrl("./tools/lane-parity")).toBe("./tools/lane-parity");
+    expect(resolveScratchRepoUrl("../some-repo")).toBe("../some-repo");
+    expect(resolveScratchRepoUrl("/tmp/local-repo")).toBe("/tmp/local-repo");
+    expect(resolveScratchRepoUrl("file:///tmp/local-repo")).toBe("file:///tmp/local-repo");
+    expect(resolveScratchRepoUrl("C:\\repos\\local-repo")).toBe("C:\\repos\\local-repo");
+  });
+
+  test("consider 1: prepareHostRun refuses when ~/.local/bin/workrex already points into .workrex-parity-", async () => {
+    // 1. Regular file shim referencing .workrex-parity-
+    const fxFile = setupHostFixture({
+      shimMode: "existing",
+      shimContent: "#!/bin/sh\nexec /home/dev/.workrex-parity-other/0w/bin/workrex-1.2.3 \"$@\"\n",
+    });
+    await expect(
+      runParity({
+        host: "linux-host",
+        cases: [{ name: "c1", command: "remote", setup: [], argv: ["remote", "doctor", "{host}"], compare: ["exit"] }],
+        workrexPath: fxFile.workrexBin,
+        laneEntry: { path: fxFile.laneEntryPath, exists: true },
+        rex: createFakeRex(),
+        driver: fxFile.driver,
+        operatorConfigDir: fxFile.opConfigDir,
+        operatorWorkrexConfigPath: fxFile.opWxConfigPath,
+        execCommand: fxFile.baseExecCommand,
+        execTool: async () => ({ code: 0, stdout: "ok\n", stderr: "" }),
+      }),
+    ).rejects.toMatchObject({ code: "shim-points-to-parity-root" });
+
+    // 2. Symlink shim targeting .workrex-parity-
+    const fxSym = setupHostFixture({ shimMode: "absent" });
+    mkdirSync(join(fxSym.fakeHostHome, ".local", "bin"), { recursive: true });
+    symlinkSync(
+      join(fxSym.fakeHostHome, ".workrex-parity-concurrent", "0w", "bin", "workrex-1.2.3"),
+      fxSym.shimPath,
+    );
+    await expect(
+      runParity({
+        host: "linux-host",
+        cases: [{ name: "c2", command: "remote", setup: [], argv: ["remote", "doctor", "{host}"], compare: ["exit"] }],
+        workrexPath: fxSym.workrexBin,
+        laneEntry: { path: fxSym.laneEntryPath, exists: true },
+        rex: createFakeRex(),
+        driver: fxSym.driver,
+        operatorConfigDir: fxSym.opConfigDir,
+        operatorWorkrexConfigPath: fxSym.opWxConfigPath,
+        execCommand: fxSym.baseExecCommand,
+        execTool: async () => ({ code: 0, stdout: "ok\n", stderr: "" }),
+      }),
+    ).rejects.toMatchObject({ code: "shim-points-to-parity-root" });
+  });
+
+  test("consider 2: removes newly created empty ~/.local/bin and ~/.local on restore while preserving non-empty dirs", async () => {
+    const fxEmpty = setupHostFixture({ shimMode: "absent" });
+    const localDir = join(fxEmpty.fakeHostHome, ".local");
+    const binDir = join(localDir, "bin");
+    expect(existsSync(localDir)).toBe(false);
+
+    const res1 = await runParity({
+      host: "linux-host",
+      cases: [{ name: "c-empty", command: "remote", setup: [], argv: ["remote", "doctor", "{host}"], compare: ["exit"] }],
+      workrexPath: fxEmpty.workrexBin,
+      laneEntry: { path: fxEmpty.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: fxEmpty.driver,
+      operatorConfigDir: fxEmpty.opConfigDir,
+      operatorWorkrexConfigPath: fxEmpty.opWxConfigPath,
+      execCommand: fxEmpty.baseExecCommand,
+      execTool: async ({ tool }) => {
+        if (tool === "workrex") {
+          mkdirSync(binDir, { recursive: true });
+          writeFileSync(fxEmpty.shimPath, "#!/bin/sh\necho created\n", "utf8");
+        }
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(res1.exitCode).toBe(0);
+    expect(existsSync(fxEmpty.shimPath)).toBe(false);
+    expect(existsSync(binDir)).toBe(false);
+    expect(existsSync(localDir)).toBe(false);
+
+    // When another file lives in ~/.local/bin, keep ~/.local/bin and the other file!
+    const fxKeep = setupHostFixture({ shimMode: "absent" });
+    const keepBinDir = join(fxKeep.fakeHostHome, ".local", "bin");
+    const otherTool = join(keepBinDir, "other-tool");
+    mkdirSync(keepBinDir, { recursive: true });
+    writeFileSync(otherTool, "#!/bin/sh\necho keep\n", "utf8");
+
+    const res2 = await runParity({
+      host: "linux-host",
+      cases: [{ name: "c-keep", command: "remote", setup: [], argv: ["remote", "doctor", "{host}"], compare: ["exit"] }],
+      workrexPath: fxKeep.workrexBin,
+      laneEntry: { path: fxKeep.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: fxKeep.driver,
+      operatorConfigDir: fxKeep.opConfigDir,
+      operatorWorkrexConfigPath: fxKeep.opWxConfigPath,
+      execCommand: fxKeep.baseExecCommand,
+      execTool: async ({ tool }) => {
+        if (tool === "workrex") {
+          writeFileSync(fxKeep.shimPath, "#!/bin/sh\necho created\n", "utf8");
+        }
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    expect(res2.exitCode).toBe(0);
+    expect(existsSync(fxKeep.shimPath)).toBe(false);
+    expect(existsSync(otherTool)).toBe(true);
+  });
+
+  test("consider 3: treats directory at ~/.local/bin/workrex as untouched and skips workrex --version", async () => {
+    const fx = setupHostFixture({ shimMode: "absent" });
+    mkdirSync(fx.shimPath, { recursive: true });
+    const sentinelFile = join(fx.shimPath, "keep.txt");
+    writeFileSync(sentinelFile, "do-not-delete\n", "utf8");
+
+    let versionChecked = false;
+    const wrappedDriver = {
+      ...fx.driver,
+      async exec(host, argv, opts) {
+        if (Array.isArray(argv) && argv[0] === fx.shimPath && argv[1] === "--version") {
+          versionChecked = true;
+        }
+        return fx.driver.exec(host, argv, opts);
+      },
+    };
+
+    const res = await runParity({
+      host: "linux-host",
+      cases: [{ name: "dir-shim", command: "remote", setup: [], argv: ["remote", "doctor", "{host}"], compare: ["exit"] }],
+      workrexPath: fx.workrexBin,
+      laneEntry: { path: fx.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: wrappedDriver,
+      operatorConfigDir: fx.opConfigDir,
+      operatorWorkrexConfigPath: fx.opWxConfigPath,
+      execCommand: fx.baseExecCommand,
+      execTool: async () => ({ code: 0, stdout: "ok\n", stderr: "" }),
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(lstatSync(fx.shimPath).isDirectory()).toBe(true);
+    expect(readFileSync(sentinelFile, "utf8")).toBe("do-not-delete\n");
+    expect(versionChecked).toBe(false);
+  });
+
+  test("consider 4: collectHostFacts captures real windowCount/blockCount from herdr/tuios snapshots and driver.sessionStats", async () => {
+    // 1. herdr api snapshot
+    const herdrDriver = {
+      async exec(_h, argv) {
+        if (argv[0] === "herdr" && argv[1] === "api" && argv[2] === "snapshot") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              result: {
+                snapshot: {
+                  workspaces: [{ workspace_id: "ws-1", label: "wr-lp-c4-feat" }],
+                  tabs: [
+                    { tab_id: "t-1", workspace_id: "ws-1", label: "main" },
+                    { tab_id: "t-2", workspace_id: "ws-1", label: "aux" },
+                  ],
+                  panes: [
+                    { pane_id: "p-1", tab_id: "t-1", workspace_id: "ws-1" },
+                    { pane_id: "p-2", tab_id: "t-1", workspace_id: "ws-1" },
+                    { pane_id: "p-3", tab_id: "t-2", workspace_id: "ws-1" },
+                  ],
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+          stderr: "",
+        };
+      },
+      async find(_h, name) {
+        return name === "wr-lp-c4-feat" ? "herdr:1:ws1" : null;
+      },
+      async alive() {
+        return true;
+      },
+    };
+    const herdrFacts = await collectHostFacts({
+      driver: herdrDriver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsRunDir: "/srv/p/lp-c4", hostWorkrexRunRoot: null },
+      slotId: "0l",
+      tool: "lane",
+      repoName: "scratch-repo",
+      runPrefix: "lp-c4",
+      compare: ["session"],
+      mux: "herdr",
+    });
+    expect(herdrFacts.session).toEqual([
+      { kind: "session", label: "wr-lp-c4-feat", windowCount: 2, blockCount: 3 },
+    ]);
+
+    // 2. tuios list-sessions --json
+    const tuiosDriver = {
+      async exec(_h, argv) {
+        if (argv[0] === "tuios" && argv[1] === "list-sessions") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              sessions: [{ name: "wr-lp-c4-t", window_count: 3, pane_count: 5 }],
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+          stderr: "",
+        };
+      },
+      async find(_h, name) {
+        return name === "wr-lp-c4-t" ? "tuios:ref:1" : null;
+      },
+      async alive() {
+        return true;
+      },
+    };
+    const tuiosFacts = await collectHostFacts({
+      driver: tuiosDriver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsRunDir: "/srv/p/lp-c4", hostWorkrexRunRoot: null },
+      slotId: "0l",
+      tool: "lane",
+      repoName: "scratch-repo",
+      runPrefix: "lp-c4",
+      compare: ["session"],
+      mux: "tuios",
+    });
+    expect(tuiosFacts.session).toEqual([
+      { kind: "session", label: "wr-lp-c4-t", windowCount: 3, blockCount: 5 },
+    ]);
+
+    // 3. driver.sessionStats takes precedence and falls back to 1, 1 when unavailable
+    const statsDriver = {
+      async exec() {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ hostRepo: null, worktrees: [], branches: [], files: null }),
+          stderr: "",
+        };
+      },
+      async find(_h, name) {
+        return name === "lp-c4-stats" ? "ref:stats" : null;
+      },
+      async alive() {
+        return true;
+      },
+      async sessionStats(ref) {
+        return ref === "ref:stats" ? { kind: "window", windowCount: 1, blockCount: 4 } : null;
+      },
+    };
+    const statsFacts = await collectHostFacts({
+      driver: statsDriver,
+      muxHost: "linux-host",
+      hostSession: { hostProjectsRunDir: "/srv/p/lp-c4", hostWorkrexRunRoot: null },
+      slotId: "0l",
+      tool: "lane",
+      repoName: "scratch-repo",
+      runPrefix: "lp-c4",
+      compare: ["session"],
+      mux: "tmux",
+      expandedCase: { argv: ["add", "lp-c4-stats"], setup: [] },
+    });
+    expect(statsFacts.session).toEqual([
+      { kind: "window", label: "lp-c4-stats", windowCount: 1, blockCount: 4 },
+    ]);
   });
 });

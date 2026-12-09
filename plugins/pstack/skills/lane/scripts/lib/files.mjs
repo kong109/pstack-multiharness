@@ -77,11 +77,34 @@ function removeEntry(p) {
   }
 }
 
+function normalizeRealPath(p) {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function parentDirIdentity(entryPath) {
+  const dir = fs.realpathSync.native(path.dirname(entryPath));
+  const st = fs.statSync(dir, { bigint: true });
+  return { parentReal: dir, parentDev: String(st.dev), parentIno: String(st.ino) };
+}
+
+function isSameParentDir(dirPath, targetIdentity) {
+  try {
+    const st = fs.statSync(dirPath, { bigint: true });
+    if (st.ino !== 0n && targetIdentity.parentIno !== "0") {
+      return String(st.dev) === targetIdentity.parentDev && String(st.ino) === targetIdentity.parentIno;
+    }
+    const dirReal = fs.realpathSync.native(dirPath);
+    return normalizeRealPath(dirReal) === normalizeRealPath(targetIdentity.parentReal);
+  } catch {
+    return false;
+  }
+}
+
 function isSameEntry(a, b) {
   if (path.resolve(a) === path.resolve(b)) return true;
   if (path.basename(a) !== path.basename(b)) return false;
   try {
-    return fs.realpathSync(path.dirname(a)) === fs.realpathSync(path.dirname(b));
+    return isSameParentDir(path.dirname(b), parentDirIdentity(a));
   } catch {
     return false;
   }
@@ -637,16 +660,11 @@ function handle(req) {
     case "planLocal": {
       const { copyMatches, symlinkMatches } = resolveAllPatterns(req.from, req.copy, req.symlink);
       const items = [];
-      function parentIdentity(fullPath) {
-        const dir = fs.realpathSync.native(path.dirname(fullPath));
-        const st = fs.statSync(dir, { bigint: true });
-        return { parentReal: dir, parentDev: String(st.dev), parentIno: String(st.ino) };
-      }
       for (const m of copyMatches) {
-        items.push({ kind: "copy", relPath: m.relPath, localPath: m.fullPath, ...parentIdentity(m.fullPath) });
+        items.push({ kind: "copy", relPath: m.relPath, localPath: m.fullPath, ...parentDirIdentity(m.fullPath) });
       }
       for (const m of symlinkMatches) {
-        items.push({ kind: "symlink", relPath: m.relPath, localPath: m.fullPath, ...parentIdentity(m.fullPath) });
+        items.push({ kind: "symlink", relPath: m.relPath, localPath: m.fullPath, ...parentDirIdentity(m.fullPath) });
       }
       return { host: os.hostname(), items };
     }
@@ -666,23 +684,12 @@ function handle(req) {
     case "probeHost": {
       const sameEntries = [];
       if (req.localHost && os.hostname() === req.localHost && lstatOrNull(req.to)) {
-        const normalizeReal = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
         for (const c of req.candidates || []) {
           const parts = validateRelParts(c.relPath);
           const destParent = path.dirname(path.join(req.to, ...parts));
-          try {
-            const st = fs.statSync(destParent, { bigint: true });
-            if (st.ino !== 0n && c.parentIno !== "0") {
-              if (String(st.dev) === c.parentDev && String(st.ino) === c.parentIno) {
-                sameEntries.push(c.relPath);
-              }
-            } else {
-              const destParentReal = fs.realpathSync.native(destParent);
-              if (normalizeReal(destParentReal) === normalizeReal(c.parentReal)) {
-                sameEntries.push(c.relPath);
-              }
-            }
-          } catch {}
+          if (isSameParentDir(destParent, c)) {
+            sameEntries.push(c.relPath);
+          }
         }
       }
       const sameSet = new Set(sameEntries);

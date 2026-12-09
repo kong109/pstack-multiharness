@@ -1488,7 +1488,7 @@ export async function closePrefixedHostSessions(
   const exclusiveIds = exclusiveSessionIds instanceof Set ? exclusiveSessionIds : new Set();
   if (mux === "rex") {
     const isLaneTempRexSessionLabel = (label) =>
-      typeof label === "string" && label.startsWith("lane-tmp-");
+      typeof label === "string" && /^lane-tmp-[0-9a-f]{8}$/.test(label);
 
     const isRunCreatedRexSession = (sId, sLabel) =>
       isPrefixedRexSessionLabel(sLabel, runPrefix) ||
@@ -1528,18 +1528,27 @@ export async function closePrefixedHostSessions(
     };
 
     const viewRexSession = async (sId, phase, { allowGone = false } = {}) => {
-      const viewRes = await driver.exec(
-        muxHost,
-        [
-          "rex",
-          "--autostart=false",
-          "api",
-          "call",
-          "session.view",
-          JSON.stringify({ session_id: sId }),
-        ],
-        {},
-      );
+      let viewRes;
+      try {
+        viewRes = await driver.exec(
+          muxHost,
+          [
+            "rex",
+            "--autostart=false",
+            "api",
+            "call",
+            "session.view",
+            JSON.stringify({ session_id: sId }),
+          ],
+          {},
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (allowGone && isRexSessionGone({ code: 1, stderr: msg, stdout: "" })) {
+          return null;
+        }
+        throw err;
+      }
       if (!viewRes || viewRes.code !== 0 || !String(viewRes.stdout ?? "").trim()) {
         if (allowGone && isRexSessionGone(viewRes)) {
           return null;
@@ -1618,19 +1627,30 @@ export async function closePrefixedHostSessions(
       });
       const nonMatchingCount = allWindows.length - matching.length;
 
+      const ownedSession =
+        isRunCreatedRexSession(sId, sLabel) ||
+        (isWorkrexHashedSessionLabel(sLabel) && nonMatchingCount === 0 && matching.length > 0);
+
       for (const w of matching) {
         const wId = w.id ?? w.window_id ?? w.windowId;
         const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
         if (wId && sId) {
-          const closeRes = await driver.exec(
-            muxHost,
-            ["rex", "--autostart=false", "window", "close", "-s", sId, wId],
-            {},
-          );
-          if (!closeRes || closeRes.code !== 0) {
-            failures.push(
-              `window close(${wLabel || wId}) failed (exit ${closeRes?.code ?? "?"}): ${(closeRes?.stderr || closeRes?.stdout || "").trim()}`,
+          try {
+            const closeRes = await driver.exec(
+              muxHost,
+              ["rex", "--autostart=false", "window", "close", "-s", sId, wId],
+              {},
             );
+            if ((!closeRes || closeRes.code !== 0) && !(ownedSession && isRexSessionGone(closeRes))) {
+              failures.push(
+                `window close(${wLabel || wId}) failed (exit ${closeRes?.code ?? "?"}): ${(closeRes?.stderr || closeRes?.stdout || "").trim()}`,
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!(ownedSession && isRexSessionGone({ code: 1, stderr: msg, stdout: "" }))) {
+              failures.push(`window close(${wLabel || wId}) failed: ${msg}`);
+            }
           }
         }
       }
@@ -1670,6 +1690,21 @@ export async function closePrefixedHostSessions(
       const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
       if (isPrefixedRexSessionLabel(sLabel, runPrefix)) {
         survivors.push(`session:${sLabel || sId}`);
+        continue;
+      }
+      if (isLaneTempRexSessionLabel(sLabel)) {
+        if (!sId) {
+          survivors.push(`session:${sLabel}`);
+          continue;
+        }
+        try {
+          const detail = await viewRexSession(sId, "verification", { allowGone: true });
+          if (detail !== null) {
+            survivors.push(`session:${sLabel || sId}`);
+          }
+        } catch (err) {
+          failures.push(err instanceof Error ? err.message : String(err));
+        }
         continue;
       }
       let windows = Array.isArray(s.windows) ? s.windows : null;

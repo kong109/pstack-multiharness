@@ -1242,6 +1242,7 @@ export function createDriver(deps = {}) {
   /** @type {Map<string, Set<string>>} */
   const temporarySessionsByHost = new Map();
   const TEMP_SESSION_PREFIX = "lane-tmp-";
+  const TEMP_SESSION_RE = /^lane-tmp-[0-9a-f]{8}$/;
 
   /**
    * @param {string | null} host
@@ -1273,22 +1274,13 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string | null} host
-   * @returns {boolean}
-   */
-  function hasTemporarySessions(host) {
-    const set = temporarySessionsByHost.get(hostKey(host));
-    return Boolean(set && set.size > 0);
-  }
-
-  /**
-   * @param {string | null} host
    * @param {Record<string, any>} session
    * @returns {boolean}
    */
   function isTemporarySession(host, session) {
     const id = session?.session_id ?? session?.id;
     const label = session?.label ?? session?.name ?? "";
-    if (typeof label === "string" && label.startsWith(TEMP_SESSION_PREFIX)) {
+    if (typeof label === "string" && TEMP_SESSION_RE.test(label)) {
       return true;
     }
     const set = temporarySessionsByHost.get(hostKey(host));
@@ -1307,7 +1299,10 @@ export function createDriver(deps = {}) {
       workingSessionCache.delete(key);
     }
     try {
-      await runRex(host, ["kill", working.sessionId]);
+      const res = await runRex(host, ["kill", working.sessionId]);
+      if (res.code !== 0 && !isNotFoundError(res)) {
+        await runRex(host, ["kill", working.sessionId]);
+      }
     } catch {}
     untrackTemporarySession(host, working.sessionId);
   }
@@ -2161,23 +2156,21 @@ export function createDriver(deps = {}) {
           : ["cp", "--", localPath, remoteTarget];
 
       let working = null;
-      let cpArgs = cpArgsFor(defaultSession);
       try {
-        let res;
-        if (!defaultSession && hasTemporarySessions(host)) {
-          working = await ensureWorkingSession(host, { bypassCache: true });
-          cpArgs = cpArgsFor(working.sessionId);
-          res = await runRex(host, cpArgs);
-          if (res.code === 0) return;
-        } else {
-          res = await runRex(host, cpArgs);
-          if (res.code === 0) return;
+        let sessionId = defaultSession;
+        if (!sessionId) {
+          working = await ensureWorkingSession(host);
+          sessionId = working.sessionId;
         }
+        let cpArgs = cpArgsFor(sessionId);
+        let res = await runRex(host, cpArgs);
+        if (res.code === 0) return;
 
-        if (!defaultSession && !working && (isNoSessionError(res) || isNotFoundError(res))) {
+        if (!defaultSession && working?.fromCache && (isNoSessionError(res) || isNotFoundError(res))) {
           workingSessionCache.delete(hostKey(host));
           working = await ensureWorkingSession(host, { bypassCache: true });
-          cpArgs = cpArgsFor(working.sessionId);
+          sessionId = working.sessionId;
+          cpArgs = cpArgsFor(sessionId);
           res = await runRex(host, cpArgs);
           if (res.code === 0) return;
         }
@@ -2193,7 +2186,7 @@ export function createDriver(deps = {}) {
               "--",
               hostPath,
             ],
-            working ? { sessionId: working.sessionId } : {},
+            sessionId ? { sessionId } : {},
           );
           if (mkRes.code !== 0) {
             throw new LaneError(
@@ -2203,13 +2196,6 @@ export function createDriver(deps = {}) {
           }
           res = await runRex(host, cpArgs);
           if (res.code === 0) return;
-          if (!defaultSession && !working && (isNoSessionError(res) || isNotFoundError(res))) {
-            workingSessionCache.delete(hostKey(host));
-            working = await ensureWorkingSession(host, { bypassCache: true });
-            cpArgs = cpArgsFor(working.sessionId);
-            res = await runRex(host, cpArgs);
-            if (res.code === 0) return;
-          }
         }
 
         throw new LaneError(

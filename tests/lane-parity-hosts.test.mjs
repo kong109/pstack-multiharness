@@ -4407,7 +4407,7 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
                       { id: "s-excl-throw", label: "proj-11223344" },
                       {
                         id: "s-win-gone",
-                        label: "proj-55667788",
+                        label: "wr55667788.x1a2b-1",
                         windows: [{ id: "w-1", label: `wr-${runPrefix}-w1` }],
                       },
                     ],

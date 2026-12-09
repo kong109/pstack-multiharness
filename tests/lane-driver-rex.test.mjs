@@ -1946,7 +1946,6 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
     const stripped = calls.map((c) => stripHostPrefix(c.args));
     expect(stripped).toEqual([
-      ["cp", "--", "/local/src.txt", ":/C:/work/dest.txt"],
       ["ls", "--json"],
       ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/)],
       ["cp", "-s", "session:temp-put-1", "--", "/local/src.txt", ":/C:/work/dest.txt"],
@@ -2057,7 +2056,6 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
     const stripped = calls.map((c) => stripHostPrefix(c.args));
     expect(stripped).toEqual([
-      ["cp", "--", "/local/src.txt", ":/C:/locked/file.txt"],
       ["ls", "--json"],
       ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/)],
       ["cp", "-s", "session:temp-put-3", "--", "/local/src.txt", ":/C:/locked/file.txt"],
@@ -2354,6 +2352,15 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       }
       if (sub[0] === "api" && sub[4] === "session.new_window") {
         return { code: 0, stdout: JSON.stringify({ window_id: "win:w1" }) };
+      }
+      if (sub[0] === "session" && sub[1] === "inspect") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            session_id: "session:user-rel",
+            windows: [{ window_id: "win:w1", panes: [{ block_id: "block:p1" }] }],
+          }),
+        };
       }
       if (sub[0] === "api" && sub[4] === "session.new_block") {
         return { code: 0, stdout: JSON.stringify({ block_id: "block:b1" }) };

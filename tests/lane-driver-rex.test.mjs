@@ -2142,6 +2142,166 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     const ref = encodeRef({ host: null, kind: "window", sessionId: "session:s1", windowId: "window:w1", blockId: "block:b1" });
     expect(await driver.status(ref)).toBeNull();
   });
+
+  test("overlapping status() reads across done -> working -> done with watch running keep changedAt from the same read in every order", async () => {
+    const snapshots = {
+      done1: { state: "done", updated_at: "2026-06-01T12:00:10.000Z" },
+      working: { state: "working", updated_at: "2026-06-01T12:00:20.000Z" },
+      done2: { state: "done", updated_at: "2026-06-01T12:00:30.000Z" },
+    };
+
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    const cases = [
+      { first: snapshots.done1, second: snapshots.working, releaseOrder: ["first", "second"] },
+      { first: snapshots.done1, second: snapshots.working, releaseOrder: ["second", "first"] },
+      { first: snapshots.working, second: snapshots.done2, releaseOrder: ["first", "second"] },
+      { first: snapshots.working, second: snapshots.done2, releaseOrder: ["second", "first"] },
+      { first: snapshots.done1, second: snapshots.done2, releaseOrder: ["first", "second"] },
+      { first: snapshots.done1, second: snapshots.done2, releaseOrder: ["second", "first"] },
+    ];
+
+    for (const tc of cases) {
+      let current = snapshots.done1;
+      /** @type {Array<{ snapshot: { state: string, updated_at: string }, resolve: () => void, promise: Promise<void> }>} */
+      const pendingGates = [];
+
+      const queueGate = (snapshot) => {
+        let resolve;
+        const promise = new Promise((r) => {
+          resolve = r;
+        });
+        const gate = { snapshot, resolve, promise };
+        pendingGates.push(gate);
+        return gate;
+      };
+
+      const { transport, streams } = createFakeTransport(async (args, opts) => {
+        const sub = stripHostPrefix(args);
+        if (sub[0] !== "block" || sub[1] !== "call") return { code: 0, stdout: "{}" };
+        const method = sub[6];
+        if (method.endsWith("process")) {
+          return { stdout: JSON.stringify({ foreground: { pid: 42, name: "claude" } }) };
+        }
+        if (method.endsWith("title")) {
+          return { stdout: JSON.stringify({ title: "Claude" }) };
+        }
+        if (method.endsWith("program_status")) {
+          const isWatchRead = Boolean(opts?.signal);
+          if (!isWatchRead && pendingGates.length > 0) {
+            const gate = pendingGates.shift();
+            await gate.promise;
+            return {
+              stdout: JSON.stringify({
+                records: [{ ...gate.snapshot, owner: { pid: 42, name: "claude" } }],
+              }),
+            };
+          }
+          const snap = current;
+          return {
+            stdout: JSON.stringify({
+              records: [{ ...snap, owner: { pid: 42, name: "claude" } }],
+            }),
+          };
+        }
+        return { code: 0, stdout: "{}" };
+      });
+
+      const driver = createDriver({
+        transport,
+        env: {},
+        now: () => new Date("2026-06-01T12:00:35.000Z"),
+        timings: { watchAttachSyncMs: 0 },
+      });
+
+      const watched = [];
+      const ac = new AbortController();
+      const watchPromise = driver.watch(ref, (obs) => watched.push(obs), ac.signal);
+
+      const emitEvent = () => {
+        streams[0].emitLine(
+          JSON.stringify({
+            type: "session_event",
+            payload: {
+              session_id: "session:s1",
+              event: {
+                type: "block_event",
+                payload: { block_id: "block:b1", name: "program_status_changed", payload: {} },
+              },
+            },
+          }),
+        );
+      };
+
+      streams[0].emitLine(
+        JSON.stringify({
+          type: "session_event",
+          payload: { session_id: "session:s1", event: { type: "client_connected", payload: {} } },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      current = tc.first;
+      emitEvent();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const gateFirst = queueGate(tc.first);
+      const pFirst = driver.status(ref);
+
+      if (tc.first === snapshots.done1 && tc.second === snapshots.done2) {
+        current = snapshots.working;
+        emitEvent();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      current = tc.second;
+      emitEvent();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const gateSecond = queueGate(tc.second);
+      const pSecond = driver.status(ref);
+
+      const gatesByName = { first: gateFirst, second: gateSecond };
+      for (const name of tc.releaseOrder) {
+        gatesByName[name].resolve();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      const [obsFirst, obsSecond] = await Promise.all([pFirst, pSecond]);
+      expect(obsFirst?.state).toBe(tc.first.state);
+      expect(obsFirst?.changedAt).toBe(tc.first.updated_at);
+      expect(obsFirst?.activeAt).toBe(tc.first.updated_at);
+
+      expect(obsSecond?.state).toBe(tc.second.state);
+      expect(obsSecond?.changedAt).toBe(tc.second.updated_at);
+      expect(obsSecond?.activeAt).toBe(tc.second.updated_at);
+
+      current = snapshots.done2;
+      emitEvent();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const obsFinal = await driver.status(ref);
+      expect(obsFinal?.state).toBe("done");
+      expect(obsFinal?.changedAt).toBe(snapshots.done2.updated_at);
+      expect(obsFinal?.activeAt).toBe(snapshots.done2.updated_at);
+
+      ac.abort();
+      await watchPromise;
+
+      expect(watched.length).toBeGreaterThan(0);
+      for (const obs of watched) {
+        expect(obs).not.toBeNull();
+        expect(obs.changedAt).toBe(obs.activeAt);
+      }
+    }
+  });
 });
 
 function probeLocalRex() {

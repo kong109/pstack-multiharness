@@ -4,7 +4,7 @@ Results from proving `lane --mux tuios` across the controller, the Linux host, t
 
 ## Summary
 
-- **Baselines:** Initial unit 31 baselines were generated with `bun tools/lane-parity.mjs --only lane --mux rex --write-baseline <file>` on the controller (local cases), the Linux host (`{host}` cases), and the macOS host (`{host}` cases). Per the plan, the Windows host compares against the Linux host Rex baseline (for `{host}` cases) and the controller Rex baseline (for local cases). After [#294](https://github.com/kong109/pstack-multiharness/issues/294), [#295](https://github.com/kong109/pstack-multiharness/issues/295), [#298](https://github.com/kong109/pstack-multiharness/issues/298), [#299](https://github.com/kong109/pstack-multiharness/issues/299), and [#330](https://github.com/kong109/pstack-multiharness/issues/330) landed on `main`, the [#314](https://github.com/kong109/pstack-multiharness/issues/314) rerun generated fresh Rex baselines (`--prefix 314 --only lane --mux rex --write-baseline <file>`) for the affected subsets (19 local cases on the controller, 10 remote `{host}` cases against the Linux host) and re-verified only the affected cases across all four hosts. After [#345](https://github.com/kong109/pstack-multiharness/issues/345) landed via [#355](https://github.com/kong109/pstack-multiharness/pull/355), the [#352](https://github.com/kong109/pstack-multiharness/issues/352) rerun generated fresh Rex baselines (`--prefix 352 --only lane --mux rex --write-baseline <file>`) for the 5 Windows cases previously tracked against #345 (2 local on the controller, 3 remote `{host}` against the Linux host) and re-verified them on the Windows host. All 5 returned `same`. Zero `drivers/tuios.mjs` defects surfaced.
+- **Baselines:** Initial unit 31 baselines were generated with `bun tools/lane-parity.mjs --only lane --mux rex --write-baseline <file>` on the controller (local cases), the Linux host (`{host}` cases), and the macOS host (`{host}` cases). Per the plan, the Windows host compares against the Linux host Rex baseline (for `{host}` cases) and the controller Rex baseline (for local cases). After [#294](https://github.com/kong109/pstack-multiharness/issues/294), [#295](https://github.com/kong109/pstack-multiharness/issues/295), [#298](https://github.com/kong109/pstack-multiharness/issues/298), [#299](https://github.com/kong109/pstack-multiharness/issues/299), and [#330](https://github.com/kong109/pstack-multiharness/issues/330) landed on `main`, the [#314](https://github.com/kong109/pstack-multiharness/issues/314) rerun generated fresh Rex baselines (`--prefix 314 --only lane --mux rex --write-baseline <file>`) for the affected subsets (19 local cases on the controller, 10 remote `{host}` cases against the Linux host) and re-verified only the affected cases across all four hosts. After [#345](https://github.com/kong109/pstack-multiharness/issues/345) landed via [#355](https://github.com/kong109/pstack-multiharness/pull/355), the [#352](https://github.com/kong109/pstack-multiharness/issues/352) rerun generated fresh Rex baselines (`--prefix 352 --only lane --mux rex --write-baseline <file>`) for the 5 Windows cases previously tracked against #345 (2 local on the controller, 3 remote `{host}` against the Linux host) and re-verified them on the Windows host. All 5 returned `same`. For [#368](https://github.com/kong109/pstack-multiharness/issues/368), after restarting the macOS host `tuios` daemon from inside the desktop session and setting `files_roots = ["~/projects"]` in its `config.toml`, the rerun generated a fresh macOS host Rex baseline (`--prefix 368m --only lane --mux rex --host <macos-host> --write-baseline <file>`) and re-verified all 19 remote `{host}` cases on the macOS host (`1` `expected-difference` on `add-remote-basic`, `18` `same` including `remote-gc-applied-host` which ran only through `lane` against the Rex `lane` baseline and never `workrex`, `0` `differs`). Zero `drivers/tuios.mjs` defects surfaced.
 - **Driver fixes landed in `plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs`:**
   1. Append standard user bin directories (`$HOME/.local/bin`, `$HOME/.local/share/mise/shims`, `$HOME/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) as a fallback `PATH` on remote POSIX `exec` calls when `opts.env.PATH` is not explicitly set, so non-interactive SSH daemons find `node`, `gh`, `git`, and `bun`.
   2. Retry remote `tuios cp` once without `XDG_CONFIG_HOME` when an isolated XDG config directory hides the running daemon host table (`names the host ...`).
@@ -13,8 +13,8 @@ Results from proving `lane --mux tuios` across the controller, the Linux host, t
 - **Documented Windows differences (no open issue):**
   - `rename-with-live-session`: on Windows, `lane rename` refuses up front when a live session or extra window holds the worktree open and names `lane close <name>` (landed in #330).
   - `sync-files-all-headless-worktree`: Windows symlink representation differs from the POSIX baseline.
-- **macOS host daemon Keychain note:** On the macOS host, the running `tuios` daemon was started over SSH outside the GUI session, so `gh auth status` reports `The token in default is invalid` and `git clone` over HTTPS fails for the private scratch repository. Local cases on the macOS host do not require remote HTTPS clone and pass.
-- **Cleanup verification:** Verified zero leftover `352*` or `probe-352*` sessions (`tuios ls --json` shows no run-created sessions on any host), zero temporary directories, zero leftover worktrees, and zero `352*` branches on the scratch repository.
+- **macOS host daemon setup:** The `tuios` daemon on the macOS host must be started from inside the desktop session so `gh` and HTTPS `git clone` can read the macOS Keychain, and with `files_roots = ["~/projects"]` under `[hosts.<controller>]` in `config.toml` when the desktop parent lacks macOS TCC permission for `~/Downloads` (see `docs/lanes/drivers/tuios.md`).
+- **Cleanup verification:** Verified zero leftover `368m*` or `probe-368m*` sessions (`tuios ls --json` returns `[]` on both the controller and the macOS host), zero temporary directories, zero leftover worktrees, and zero `368m*` branches on the scratch repository.
 
 ## Conformance suite
 
@@ -182,22 +182,22 @@ Run from the controller with `bun tools/lane-parity.mjs --mux tuios --host <host
 
 | Case | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
-| `add-remote-basic` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
-| `close-remote-refused` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
-| `list-remote-host` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
+| `add-remote-basic` | not possible (controller is local) | same | expected-difference (`session`: in this lane-to-lane comparison against the Rex baseline, the `tuios` session collector omits `firstWindowLabel` present in the Rex session collector; `compareFacts` emits `expected-difference` because the case marks `session` as an expected difference for Workrex vs `lane` naming) | same |
+| `close-remote-refused` | not possible (controller is local) | same | same | same |
+| `list-remote-host` | not possible (controller is local) | same | same | same |
 | `merge-remote-basic` | not possible (controller is local) | same | same | same |
-| `open-remote-new-refused` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
+| `open-remote-new-refused` | not possible (controller is local) | same | same | same |
 | `path-remote-refusal` | not possible (controller is local) | same | same | same |
 | `rebase-remote-host` | not possible (controller is local) | same | same | same |
 | `remote-doctor-host` | not possible (controller is local) | same | same | same |
 | `remote-gc-dry-run-host` | not possible (controller is local) | same | same | same |
-| `remote-gc-applied-host` | not possible (controller is local) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) |
-| `remove-remote-lane` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
-| `remove-remote-keep-branch` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
+| `remote-gc-applied-host` | not possible (controller is local) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | same (ran only through `lane` against the Rex `lane` baseline, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) |
+| `remove-remote-lane` | not possible (controller is local) | same | same | same |
+| `remove-remote-keep-branch` | not possible (controller is local) | same | same | same |
 | `rename-remote-refusal` | not possible (controller is local) | same | same | same |
 | `run-refuses-remote-lane` | not possible (controller is local) | same | same | same |
 | `send-remote-headless-no-agent` | not possible (controller is local) | same | same | same |
-| `shell-remote-lane` | not possible (controller is local) | same | same (expected Workrex difference: tty check) | same |
-| `shell-remote-lane-host-flag` | not possible (controller is local) | same | same (expected Workrex difference: tty check) | same |
-| `status remote lane on host` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
-| `wait-remote-timeout` | not possible (controller is local) | same | differs (remote `git clone` failed: SSH-started `tuios` daemon cannot access macOS Keychain for `gh`) | same |
+| `shell-remote-lane` | not possible (controller is local) | same | same | same |
+| `shell-remote-lane-host-flag` | not possible (controller is local) | same | same | same |
+| `status remote lane on host` | not possible (controller is local) | same | same | same |
+| `wait-remote-timeout` | not possible (controller is local) | same | same | same |

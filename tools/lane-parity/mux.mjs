@@ -1,4 +1,5 @@
 import { isAbsolute, join } from "node:path";
+import { COMMAND_SCHEMAS } from "./policy.mjs";
 
 export const VALID_MUXES = Object.freeze(["rex", "tuios", "herdr", "tmux"]);
 export const MUX_TOP_COMMANDS = new Set(["add", "open", "worktrees"]);
@@ -61,6 +62,10 @@ export function extractPrefixedSessionCandidates({
     const base = raw.startsWith("wr-") && raw.slice(3).includes(runPrefix) ? raw.slice(3) : raw;
     candidates.add(base);
     candidates.add(`wr-${base}`);
+    if (!base.endsWith("-shell")) {
+      candidates.add(`${base}-shell`);
+      candidates.add(`wr-${base}-shell`);
+    }
     if (raw !== base) {
       candidates.add(raw);
     }
@@ -208,25 +213,141 @@ function isSendStateDependent(argv) {
   return false;
 }
 
+const MAX_NON_REX_CLOSE_PASSES = 16;
+
+function normalizeTargetHandle(raw) {
+  if (typeof raw !== "string") return "";
+  let out = raw.trim();
+  const atIdx = out.indexOf("@");
+  if (atIdx > 0) out = out.slice(0, atIdx);
+  const colonIdx = out.lastIndexOf(":");
+  if (colonIdx !== -1 && colonIdx < out.length - 1) out = out.slice(colonIdx + 1);
+  return out;
+}
+
+function buildFlagArityMaps(cmd) {
+  const valueFlags = new Set(["--mux", "--host", "--config"]);
+  const optValueFlags = new Set();
+  const schema = COMMAND_SCHEMAS[cmd];
+  for (const opt of schema?.options ?? []) {
+    const target =
+      opt.arity === "value"
+        ? valueFlags
+        : opt.arity === "opt-value"
+          ? optValueFlags
+          : null;
+    if (!target) continue;
+    if (opt.long) target.add(opt.long);
+    if (opt.short) target.add(`-${opt.short}`);
+  }
+  return { valueFlags, optValueFlags };
+}
+
+function extractCommandPositionals(argv, { captureNamedFlags = [] } = {}) {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    return { positionals: [], namedValues: [] };
+  }
+  const cmd = argv[0];
+  const { valueFlags, optValueFlags } = buildFlagArityMaps(cmd);
+  const captureSet = new Set(captureNamedFlags);
+  const sepIdx = argv.indexOf("--");
+  const limit = sepIdx === -1 ? argv.length : sepIdx;
+  const positionals = [];
+  const namedValues = [];
+
+  for (let i = 1; i < limit; i += 1) {
+    const tok = argv[i];
+    if (typeof tok !== "string") continue;
+    if (tok.startsWith("-")) {
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx !== -1) {
+        const flag = tok.slice(0, eqIdx);
+        if (captureSet.has(flag)) namedValues.push(tok.slice(eqIdx + 1));
+        continue;
+      }
+      if (valueFlags.has(tok)) {
+        if (i + 1 < limit) {
+          if (captureSet.has(tok)) namedValues.push(argv[i + 1]);
+          i += 1;
+        }
+        continue;
+      }
+      if (optValueFlags.has(tok)) {
+        if (i + 1 < limit && typeof argv[i + 1] === "string" && !argv[i + 1].startsWith("-")) {
+          let nonFlagAhead = 0;
+          for (let j = i + 1; j < limit; j += 1) {
+            if (typeof argv[j] === "string" && !argv[j].startsWith("-")) nonFlagAhead += 1;
+          }
+          if (nonFlagAhead >= 2 || argv[i + 1] === "{host}" || argv[i + 1] === "local") {
+            i += 1;
+          }
+        }
+        continue;
+      }
+      continue;
+    }
+    positionals.push(tok);
+  }
+  return { positionals, namedValues };
+}
+
+function collectCreatedAgentHandles(setupToolArgvs) {
+  const handles = new Set();
+  let hasUnnamedAgent = false;
+  for (const inv of setupToolArgvs) {
+    if (!isNonHeadlessAgentCreate(inv)) continue;
+    const { positionals, namedValues } = extractCommandPositionals(inv, {
+      captureNamedFlags: ["--name", "--target-name"],
+    });
+    const candidates = [...positionals, ...namedValues]
+      .map(normalizeTargetHandle)
+      .filter(Boolean);
+    if (candidates.length === 0) {
+      hasUnnamedAgent = true;
+    } else {
+      for (const handle of candidates) {
+        handles.add(handle);
+      }
+    }
+  }
+  return { handles, hasUnnamedAgent };
+}
+
 export function caseNeedsAgentState(parityCase) {
   const { setupToolArgvs, mainArgv } = extractToolInvocations(parityCase);
-  const setupCreatesLiveAgent = setupToolArgvs.some(isNonHeadlessAgentCreate);
-  if (!setupCreatesLiveAgent) {
+  const { handles: createdHandles, hasUnnamedAgent } = collectCreatedAgentHandles(setupToolArgvs);
+  if (createdHandles.size === 0 && !hasUnnamedAgent) {
     return false;
   }
+
+  const targetsLiveAgent = (targets) => {
+    if (hasUnnamedAgent) return true;
+    if (!Array.isArray(targets) || targets.length === 0) return true;
+    return targets.some((t) => createdHandles.has(normalizeTargetHandle(t)));
+  };
 
   for (const inv of [...setupToolArgvs, mainArgv]) {
     if (!Array.isArray(inv) || inv.length === 0) continue;
     if (inv[0] === "wait") {
-      return true;
+      const { positionals } = extractCommandPositionals(inv);
+      if (targetsLiveAgent(positionals)) {
+        return true;
+      }
     }
     if (inv[0] === "send" && isSendStateDependent(inv)) {
-      return true;
+      const { positionals } = extractCommandPositionals(inv);
+      const target = positionals.length > 0 ? [positionals[0]] : [];
+      if (targetsLiveAgent(target)) {
+        return true;
+      }
     }
   }
 
   if (parityCase?.command === "status") {
-    return true;
+    const { positionals } = extractCommandPositionals(mainArgv);
+    if (targetsLiveAgent(positionals)) {
+      return true;
+    }
   }
 
   return false;
@@ -252,9 +373,6 @@ export function resolveCaseAgentKind(parityCase, agents = {}) {
     }
   }
 
-  if (agentName === "stub") {
-    return "stub";
-  }
   const resolvedName = nonEmpty(agentName) ? agentName : "claude";
   if (agents && typeof agents === "object" && Object.hasOwn(agents, resolvedName)) {
     const entry = agents[resolvedName];
@@ -514,23 +632,11 @@ export function createDriverSessionAdapter({
         }
       }
 
-      const refs = new Set(createdRefs);
-      if (typeof driver.find === "function") {
-        for (const name of namesToCheck) {
-          let ref = null;
-          try {
-            ref = await driver.find(null, name);
-          } catch {
-            ref = null;
-          }
-          if (ref) refs.add(ref);
-        }
-      }
-
+      const initialRefs = new Set(createdRefs);
       createdRefs.clear();
       activeRef = null;
       const errors = [];
-      for (const ref of refs) {
+      for (const ref of initialRefs) {
         try {
           await driver.close(ref);
         } catch (err) {
@@ -541,22 +647,69 @@ export function createDriverSessionAdapter({
         }
       }
 
+      if (typeof driver.find === "function") {
+        for (const name of namesToCheck) {
+          const attemptedRefs = new Set();
+          for (let pass = 0; pass < MAX_NON_REX_CLOSE_PASSES; pass += 1) {
+            let ref = null;
+            try {
+              ref = await driver.find(null, name);
+            } catch (err) {
+              errors.push(
+                new Error(`find(${name}) failed: ${err?.message ?? String(err)}`),
+              );
+              break;
+            }
+            if (!ref) break;
+            if (typeof driver.alive === "function") {
+              let alive = true;
+              try {
+                alive = Boolean(await driver.alive(ref));
+              } catch (err) {
+                errors.push(
+                  new Error(`alive(${name}, ${ref}) failed: ${err?.message ?? String(err)}`),
+                );
+                break;
+              }
+              if (!alive) break;
+            }
+            if (attemptedRefs.has(ref)) break;
+            attemptedRefs.add(ref);
+            try {
+              await driver.close(ref);
+            } catch (err) {
+              const msg = err?.message ?? String(err);
+              if (!/not found|already closed|no such/i.test(msg)) {
+                errors.push(err);
+                break;
+              }
+            }
+          }
+        }
+      }
+
       const survivors = [];
       if (typeof driver.find === "function") {
         for (const name of namesToCheck) {
           let ref = null;
           try {
             ref = await driver.find(null, name);
-          } catch {
-            ref = null;
+          } catch (err) {
+            errors.push(
+              new Error(`verify find(${name}) failed: ${err?.message ?? String(err)}`),
+            );
+            continue;
           }
           if (!ref) continue;
           let stillAlive = true;
           if (typeof driver.alive === "function") {
             try {
               stillAlive = Boolean(await driver.alive(ref));
-            } catch {
-              stillAlive = false;
+            } catch (err) {
+              errors.push(
+                new Error(`verify alive(${name}, ${ref}) failed: ${err?.message ?? String(err)}`),
+              );
+              continue;
             }
           }
           if (stillAlive) {

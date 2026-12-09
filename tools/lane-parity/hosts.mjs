@@ -561,6 +561,7 @@ export async function prepareHostRun({
         `invalid shim snapshot JSON on host "${hostPlan.hostName}": ${err?.message ?? String(err)}`,
       );
     }
+    shimSnapshot.runPrefix = runPrefix;
 
     if (shimSnapshot.exists && shimSnapshot.untouched !== true) {
       const shimText = shimSnapshot.isSymlink
@@ -636,8 +637,9 @@ export async function prepareHostRun({
         (d) => typeof d === "string" && d.includes(runPrefix),
       );
       if (rollbackDirs.length > 0) {
+        let rollbackError = null;
         try {
-          await driver.exec(
+          const rmRes = await driver.exec(
             muxHost,
             [
               "node",
@@ -648,7 +650,19 @@ export async function prepareHostRun({
             ],
             {},
           );
-        } catch {
+          if (!rmRes || rmRes.code !== 0) {
+            rollbackError = new Error(
+              `rollback remove dirs failed (exit ${rmRes?.code ?? "?"}): ${(rmRes?.stderr || rmRes?.stdout || "").trim()}`,
+            );
+          }
+        } catch (rbErr) {
+          rollbackError = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+        }
+        if (rollbackError) {
+          const origMsg = err instanceof Error ? err.message : String(err);
+          throw new Error(`${origMsg}; partial host rollback also failed: ${rollbackError.message}`, {
+            cause: err,
+          });
         }
       }
     }
@@ -973,9 +987,11 @@ async function collectHostRexSessions(driver, muxHost, runPrefix) {
 
 async function inspectNonRexHostSnapshot(driver, muxHost, mux, runPrefix) {
   const labels = new Set();
+  const cleanupLabels = new Set();
+  const nestedOnlyTabLabels = new Set();
   const statsByLabel = new Map();
   if (typeof driver?.exec !== "function") {
-    return { labels, statsByLabel };
+    return { labels, cleanupLabels, nestedOnlyTabLabels, statsByLabel };
   }
 
   if (mux === "herdr") {
@@ -1006,12 +1022,16 @@ async function inspectNonRexHostSnapshot(driver, muxHost, mux, runPrefix) {
           : [];
       const tabs = Array.isArray(snapshot?.tabs) ? snapshot.tabs : [];
       const panes = Array.isArray(snapshot?.panes) ? snapshot.panes : [];
+      const prefixedWorkspaceIds = new Set();
+      const nestedTabLabels = new Set();
 
       for (const ws of workspaces) {
         const wsLabel = typeof ws?.label === "string" ? ws.label : ws?.name ?? "";
         if (!wsLabel || !wsLabel.includes(runPrefix)) continue;
         labels.add(wsLabel);
+        cleanupLabels.add(wsLabel);
         const wsId = ws.workspace_id ?? ws.id;
+        if (wsId) prefixedWorkspaceIds.add(wsId);
         const wsTabs = wsId ? tabs.filter((t) => (t?.workspace_id ?? t?.workspaceId) === wsId) : [];
         const wsTabIds = new Set(wsTabs.map((t) => t?.tab_id ?? t?.id).filter(Boolean));
         const wsPanes = panes.filter(
@@ -1041,6 +1061,12 @@ async function inspectNonRexHostSnapshot(driver, muxHost, mux, runPrefix) {
       for (const tab of tabs) {
         const tabLabel = typeof tab?.label === "string" ? tab.label : tab?.name ?? "";
         if (!tabLabel || !tabLabel.includes(runPrefix)) continue;
+        cleanupLabels.add(tabLabel);
+        const tabWsId = tab?.workspace_id ?? tab?.workspaceId;
+        if (tabWsId && prefixedWorkspaceIds.has(tabWsId)) {
+          nestedTabLabels.add(tabLabel);
+          continue;
+        }
         labels.add(tabLabel);
         if (!statsByLabel.has(tabLabel)) {
           const tabId = tab.tab_id ?? tab.id;
@@ -1054,6 +1080,11 @@ async function inspectNonRexHostSnapshot(driver, muxHost, mux, runPrefix) {
                   ? tab.block_count
                   : 1;
           statsByLabel.set(tabLabel, { kind: "window", windowCount: 1, blockCount });
+        }
+      }
+      for (const nestedLbl of nestedTabLabels) {
+        if (!labels.has(nestedLbl)) {
+          nestedOnlyTabLabels.add(nestedLbl);
         }
       }
       break;
@@ -1072,6 +1103,7 @@ async function inspectNonRexHostSnapshot(driver, muxHost, mux, runPrefix) {
           const label = typeof s?.label === "string" ? s.label : s?.name ?? "";
           if (!label || !label.includes(runPrefix)) continue;
           labels.add(label);
+          cleanupLabels.add(label);
           const windowCount = Array.isArray(s.windows)
             ? s.windows.length
             : typeof s.window_count === "number"
@@ -1108,7 +1140,7 @@ async function inspectNonRexHostSnapshot(driver, muxHost, mux, runPrefix) {
     }
   }
 
-  return { labels, statsByLabel };
+  return { labels, cleanupLabels, nestedOnlyTabLabels, statsByLabel };
 }
 
 export async function collectHostFacts({
@@ -1165,6 +1197,9 @@ export async function collectHostFacts({
       for (const lbl of snapshotInfo.labels) {
         names.add(lbl);
       }
+      for (const nestedLbl of snapshotInfo.nestedOnlyTabLabels) {
+        names.delete(nestedLbl);
+      }
 
       if (typeof driver.find === "function") {
         for (const name of names) {
@@ -1215,6 +1250,20 @@ export async function collectHostFacts({
   return out;
 }
 
+const WORKREX_HASHED_SESSION_RE = /^wr[0-9a-f]{8}\.x[0-9a-f]+-\d+$/i;
+const MAX_NON_REX_HOST_CLOSE_PASSES = 16;
+
+function isPrefixedRexSessionLabel(label, runPrefix) {
+  if (typeof label !== "string" || typeof runPrefix !== "string" || runPrefix.length === 0) {
+    return false;
+  }
+  return label.startsWith(runPrefix) || label.startsWith(`wr-${runPrefix}`);
+}
+
+function isWorkrexHashedSessionLabel(label) {
+  return typeof label === "string" && WORKREX_HASHED_SESSION_RE.test(label);
+}
+
 async function discoverExclusivePrefixedRexSessionIds(driver, muxHost, runPrefix, mux) {
   const ids = new Set();
   if (mux !== "rex" || !runPrefix || typeof driver?.exec !== "function") return ids;
@@ -1230,10 +1279,11 @@ async function discoverExclusivePrefixedRexSessionIds(driver, muxHost, runPrefix
       const sId = s.id ?? s.session_id ?? s.sessionId;
       const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
       if (!sId) continue;
-      if (sLabel.includes(runPrefix)) {
+      if (isPrefixedRexSessionLabel(sLabel, runPrefix)) {
         ids.add(sId);
         continue;
       }
+      if (!isWorkrexHashedSessionLabel(sLabel)) continue;
       let windows = Array.isArray(s.windows) ? s.windows : null;
       if (!windows) {
         const viewRes = await driver.exec(
@@ -1334,7 +1384,7 @@ export async function closePrefixedHostSessions(
     for (const s of sessions) {
       const sId = s.id ?? s.session_id ?? s.sessionId;
       const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-      if (sId && (sLabel.includes(runPrefix) || exclusiveIds.has(sId))) {
+      if (sId && isPrefixedRexSessionLabel(sLabel, runPrefix)) {
         const destroyRes = await driver.exec(
           muxHost,
           [
@@ -1366,13 +1416,47 @@ export async function closePrefixedHostSessions(
         }
       }
 
-      if (Array.isArray(windows) && windows.length > 0) {
-        const matching = windows.filter((w) => {
-          const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
-          return wLabel.includes(runPrefix);
-        });
-        if (matching.length === 0) continue;
-        if (sId && matching.length === windows.length) {
+      const allWindows = Array.isArray(windows) ? windows : [];
+      const matching = allWindows.filter((w) => {
+        const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
+        return wLabel.includes(runPrefix);
+      });
+      const nonMatchingCount = allWindows.length - matching.length;
+
+      for (const w of matching) {
+        const wId = w.id ?? w.window_id ?? w.windowId;
+        const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
+        if (wId && sId) {
+          const closeRes = await driver.exec(
+            muxHost,
+            ["rex", "--autostart=false", "window", "close", "-s", sId, wId],
+            {},
+          );
+          if (!closeRes || closeRes.code !== 0) {
+            failures.push(
+              `window close(${wLabel || wId}) failed (exit ${closeRes?.code ?? "?"}): ${(closeRes?.stderr || closeRes?.stdout || "").trim()}`,
+            );
+          }
+        }
+      }
+
+      if (
+        sId &&
+        isWorkrexHashedSessionLabel(sLabel) &&
+        nonMatchingCount === 0 &&
+        (matching.length > 0 || exclusiveIds.has(sId))
+      ) {
+        let shouldDestroyEmpty = allWindows.length === 0;
+        if (!shouldDestroyEmpty) {
+          try {
+            const afterView = await viewRexSession(sId, "post-window-close");
+            const remaining = Array.isArray(afterView?.windows) ? afterView.windows : [];
+            shouldDestroyEmpty = remaining.length === 0;
+          } catch {
+            shouldDestroyEmpty = false;
+          }
+        }
+        if (shouldDestroyEmpty) {
           const destroyRes = await driver.exec(
             muxHost,
             [
@@ -1390,23 +1474,6 @@ export async function closePrefixedHostSessions(
               `session.destroy(${sLabel || sId}) failed (exit ${destroyRes?.code ?? "?"}): ${(destroyRes?.stderr || destroyRes?.stdout || "").trim()}`,
             );
           }
-          continue;
-        }
-        for (const w of matching) {
-          const wId = w.id ?? w.window_id ?? w.windowId;
-          const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
-          if (wId && sId) {
-            const closeRes = await driver.exec(
-              muxHost,
-              ["rex", "--autostart=false", "window", "close", "-s", sId, wId],
-              {},
-            );
-            if (!closeRes || closeRes.code !== 0) {
-              failures.push(
-                `window close(${wLabel || wId}) failed (exit ${closeRes?.code ?? "?"}): ${(closeRes?.stderr || closeRes?.stdout || "").trim()}`,
-              );
-            }
-          }
         }
       }
     }
@@ -1422,7 +1489,7 @@ export async function closePrefixedHostSessions(
     for (const s of verifySessions) {
       const sId = s.id ?? s.session_id ?? s.sessionId;
       const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-      if (sLabel.includes(runPrefix) || (sId && exclusiveIds.has(sId))) {
+      if (isPrefixedRexSessionLabel(sLabel, runPrefix)) {
         survivors.push(`session:${sLabel || sId}`);
         continue;
       }
@@ -1436,7 +1503,17 @@ export async function closePrefixedHostSessions(
           continue;
         }
       }
-      for (const w of windows ?? []) {
+      const remainingWindows = Array.isArray(windows) ? windows : [];
+      if (
+        sId &&
+        isWorkrexHashedSessionLabel(sLabel) &&
+        exclusiveIds.has(sId) &&
+        remainingWindows.length === 0
+      ) {
+        survivors.push(`session:${sLabel || sId}`);
+        continue;
+      }
+      for (const w of remainingWindows) {
         const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
         if (wLabel.includes(runPrefix)) {
           survivors.push(`window:${wLabel}`);
@@ -1467,41 +1544,44 @@ export async function closePrefixedHostSessions(
   }
 
   const snapshotInfo = await inspectNonRexHostSnapshot(driver, muxHost, mux, runPrefix);
-  for (const lbl of snapshotInfo.labels) {
+  for (const lbl of snapshotInfo.cleanupLabels) {
     namesToCheck.add(lbl);
   }
 
-  const refsToClose = new Map();
+  const errors = [];
   if (typeof driver?.find === "function") {
     for (const name of namesToCheck) {
-      let ref = null;
-      try {
-        ref = await driver.find(muxHost, name);
-      } catch {
-        ref = null;
-      }
-      if (!ref) continue;
-      if (typeof driver.alive === "function") {
-        let alive = true;
+      const attemptedRefs = new Set();
+      for (let pass = 0; pass < MAX_NON_REX_HOST_CLOSE_PASSES; pass += 1) {
+        let ref = null;
         try {
-          alive = Boolean(await driver.alive(ref));
-        } catch {
-          alive = false;
+          ref = await driver.find(muxHost, name);
+        } catch (err) {
+          errors.push(`find(${name}) failed: ${err?.message ?? String(err)}`);
+          break;
         }
-        if (!alive) continue;
-      }
-      refsToClose.set(ref, name);
-    }
-  }
-
-  const errors = [];
-  for (const [ref, label] of refsToClose) {
-    try {
-      await driver.close(ref);
-    } catch (err) {
-      const msg = err?.message ?? String(err);
-      if (!/not found|already closed|no such/i.test(msg)) {
-        errors.push(`close(${label}, ${ref}) failed: ${msg}`);
+        if (!ref) break;
+        if (typeof driver.alive === "function") {
+          let alive = true;
+          try {
+            alive = Boolean(await driver.alive(ref));
+          } catch (err) {
+            errors.push(`alive(${name}, ${ref}) failed: ${err?.message ?? String(err)}`);
+            break;
+          }
+          if (!alive) break;
+        }
+        if (attemptedRefs.has(ref)) break;
+        attemptedRefs.add(ref);
+        try {
+          await driver.close(ref);
+        } catch (err) {
+          const msg = err?.message ?? String(err);
+          if (!/not found|already closed|no such/i.test(msg)) {
+            errors.push(`close(${name}, ${ref}) failed: ${msg}`);
+            break;
+          }
+        }
       }
     }
   }
@@ -1512,16 +1592,18 @@ export async function closePrefixedHostSessions(
       let ref = null;
       try {
         ref = await driver.find(muxHost, name);
-      } catch {
-        ref = null;
+      } catch (err) {
+        errors.push(`verify find(${name}) failed: ${err?.message ?? String(err)}`);
+        continue;
       }
       if (!ref) continue;
       let alive = true;
       if (typeof driver.alive === "function") {
         try {
           alive = Boolean(await driver.alive(ref));
-        } catch {
-          alive = false;
+        } catch (err) {
+          errors.push(`verify alive(${name}, ${ref}) failed: ${err?.message ?? String(err)}`);
+          continue;
         }
       }
       if (alive) {
@@ -1567,14 +1649,30 @@ export async function restoreHostShim({ driver, muxHost, shimSnapshot }) {
     '    if(process.platform!=="win32"&&(st.mode&0o7777)!==snap.mode) throw new Error("shim mode verification failed");',
     "  }",
     "}else{",
-    "  fs.rmSync(shimPath,{force:true});",
-    "  let stillExists=false;",
-    '  try{fs.lstatSync(shimPath);stillExists=true;}catch(e){if(e&&e.code!=="ENOENT")throw e;}',
-    '  if(stillExists) throw new Error("shim survived removal");',
-    "  const binDir=path.dirname(shimPath);",
-    "  const localDir=path.dirname(binDir);",
-    "  if(snap.binDirExisted===false){try{fs.rmdirSync(binDir);}catch{}}",
-    "  if(snap.localDirExisted===false){try{fs.rmdirSync(localDir);}catch{}}",
+    "  let st=null;",
+    '  try{st=fs.lstatSync(shimPath);}catch(e){if(!e||e.code!=="ENOENT")throw e;}',
+    "  let shouldRemove=true;",
+    "  if(st&&snap.runPrefix){",
+    "    if(st.isSymbolicLink()){",
+    "      shouldRemove=fs.readlinkSync(shimPath).includes(snap.runPrefix);",
+    "    }else if(st.isFile()){",
+    '      shouldRemove=fs.readFileSync(shimPath,"utf8").includes(snap.runPrefix);',
+    "    }else{",
+    "      shouldRemove=false;",
+    "    }",
+    "  }",
+    "  if(st&&shouldRemove){",
+    "    fs.rmSync(shimPath,{force:true});",
+    "    let stillExists=false;",
+    '    try{fs.lstatSync(shimPath);stillExists=true;}catch(e){if(e&&e.code!=="ENOENT")throw e;}',
+    '    if(stillExists) throw new Error("shim survived removal");',
+    "  }",
+    "  if(!st||shouldRemove){",
+    "    const binDir=path.dirname(shimPath);",
+    "    const localDir=path.dirname(binDir);",
+    "    if(snap.binDirExisted===false){try{fs.rmdirSync(binDir);}catch{}}",
+    "    if(snap.localDirExisted===false){try{fs.rmdirSync(localDir);}catch{}}",
+    "  }",
     "}",
   ].join("");
 
@@ -1666,13 +1764,26 @@ function observerOwnedByRun(pid) {
       while ((m = re.exec(text)) !== null) {
         if (pathMatchesRoots(m[1]) || needles.some((n) => m[1].includes(n))) return true;
       }
+      for (const root of roots) {
+        if (
+          text.includes(key + "=" + root + "/") ||
+          text.includes(key + "=" + root + " ") ||
+          text.trimEnd().endsWith(key + "=" + root)
+        ) {
+          return true;
+        }
+      }
     }
   }
   return false;
 }
 
 const r = spawnSync("ps", ["-eo", "pid=,ppid=,args="], { encoding: "utf8" });
-if (r.error || r.status !== 0 || !r.stdout) process.exit(0);
+if (r.error || r.status !== 0) {
+  process.stderr.write("ps failed while stopping host background processes: " + (r.error ? r.error.message : (r.stderr || "exit " + r.status)));
+  process.exit(1);
+}
+if (!r.stdout) process.exit(0);
 
 const ppidByPid = new Map();
 const rows = [];
@@ -1838,72 +1949,74 @@ export async function killLocalMatchingProcesses(
     return process.kill(pid, sig);
   };
 
-  try {
-    const res = execCommand("ps", ["-eo", "pid=,ppid=,args="], { timeoutMs: 5_000 });
-    if (!res || res.code !== 0 || !res.stdout) return [];
-    const ppidByPid = new Map();
-    const rows = [];
-    for (const line of res.stdout.split(/\r?\n/)) {
-      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
-      if (!m) continue;
-      const pid = Number(m[1]);
-      const ppid = Number(m[2]);
-      ppidByPid.set(pid, ppid);
-      rows.push({ pid, ppid, args: m[3] });
-    }
-    const protectedPids = new Set();
-    let cur = process.pid;
-    while (cur && !protectedPids.has(cur)) {
-      protectedPids.add(cur);
-      cur = ppidByPid.get(cur);
-    }
+  const res = execCommand("ps", ["-eo", "pid=,ppid=,args="], { timeoutMs: 5_000 });
+  if (!res || res.code !== 0) {
+    throw new Error(
+      `local ps failed while stopping matching processes (exit ${res?.code ?? "?"}): ${(res?.stderr || res?.stdout || "").trim()}`,
+    );
+  }
+  if (!res.stdout) return [];
+  const ppidByPid = new Map();
+  const rows = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    ppidByPid.set(pid, ppid);
+    rows.push({ pid, ppid, args: m[3] });
+  }
+  const protectedPids = new Set();
+  let cur = process.pid;
+  while (cur && !protectedPids.has(cur)) {
+    protectedPids.add(cur);
+    cur = ppidByPid.get(cur);
+  }
 
-    const targets = [];
-    for (const row of rows) {
-      if (protectedPids.has(row.pid)) continue;
-      const directMatch = filtered.some((n) => row.args.includes(n));
-      let observerMatch = false;
-      if (!directMatch && row.args.includes("_remote-observer") && roots.length > 0) {
-        observerMatch =
-          typeof inspectProcessOwnership === "function"
-            ? Boolean(await inspectProcessOwnership(row.pid, row.args, roots))
-            : defaultInspectLocalProcessOwnership(row.pid, roots, execCommand);
-      }
-      if (!directMatch && !observerMatch) continue;
-      targets.push(row.pid);
+  const targets = [];
+  for (const row of rows) {
+    if (protectedPids.has(row.pid)) continue;
+    const directMatch = filtered.some((n) => row.args.includes(n));
+    let observerMatch = false;
+    if (!directMatch && row.args.includes("_remote-observer") && roots.length > 0) {
+      observerMatch =
+        typeof inspectProcessOwnership === "function"
+          ? Boolean(await inspectProcessOwnership(row.pid, row.args, roots))
+          : defaultInspectLocalProcessOwnership(row.pid, roots, execCommand);
     }
+    if (!directMatch && !observerMatch) continue;
+    targets.push(row.pid);
+  }
 
+  for (const pid of targets) {
+    killedPids.push(pid);
+    try {
+      sendSignal(pid, "SIGTERM");
+    } catch {
+    }
+  }
+
+  if (targets.length > 0) {
+    const deadline = Date.now() + 250;
+    while (Date.now() < deadline) {
+      const anyAlive = targets.some((pid) => {
+        try {
+          sendSignal(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (!anyAlive) break;
+      await sleepMs(25);
+    }
     for (const pid of targets) {
-      killedPids.push(pid);
       try {
-        sendSignal(pid, "SIGTERM");
+        sendSignal(pid, 0);
+        sendSignal(pid, "SIGKILL");
       } catch {
       }
     }
-
-    if (targets.length > 0) {
-      const deadline = Date.now() + 250;
-      while (Date.now() < deadline) {
-        const anyAlive = targets.some((pid) => {
-          try {
-            sendSignal(pid, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        });
-        if (!anyAlive) break;
-        await sleepMs(25);
-      }
-      for (const pid of targets) {
-        try {
-          sendSignal(pid, 0);
-          sendSignal(pid, "SIGKILL");
-        } catch {
-        }
-      }
-    }
-  } catch {
   }
   return killedPids;
 }
@@ -1918,22 +2031,26 @@ export async function stopHostBackgroundProcesses({
   inspectProcessOwnership = null,
   killProcess = null,
 }) {
+  const errors = [];
   try {
     await killLocalMatchingProcesses([runRoot, runPrefix], execCommand, {
       runRoot,
       inspectProcessOwnership,
       killProcess,
     });
-  } catch {
+  } catch (err) {
+    errors.push(
+      `local process stop failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
-  try {
-    const remoteNeedles = [hostSession?.hostWorkrexRunRoot, runPrefix].filter(Boolean);
-    const remoteRoots = [
-      hostSession?.hostWorkrexRunRoot,
-      hostSession?.hostProjectsRunDir,
-    ].filter(Boolean);
-    if ((remoteNeedles.length > 0 || remoteRoots.length > 0) && typeof driver?.exec === "function") {
-      await driver.exec(
+  const remoteNeedles = [hostSession?.hostWorkrexRunRoot, runPrefix].filter(Boolean);
+  const remoteRoots = [
+    hostSession?.hostWorkrexRunRoot,
+    hostSession?.hostProjectsRunDir,
+  ].filter(Boolean);
+  if ((remoteNeedles.length > 0 || remoteRoots.length > 0) && typeof driver?.exec === "function") {
+    try {
+      const res = await driver.exec(
         muxHost,
         [
           "node",
@@ -1944,8 +2061,19 @@ export async function stopHostBackgroundProcesses({
         ],
         {},
       );
+      if (!res || res.code !== 0) {
+        errors.push(
+          `remote process stop failed (exit ${res?.code ?? "?"}): ${(res?.stderr || res?.stdout || "").trim()}`,
+        );
+      }
+    } catch (err) {
+      errors.push(
+        `remote process stop failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
-  } catch {
+  }
+  if (errors.length > 0) {
+    throw new Error(`stopHostBackgroundProcesses failed: ${errors.join("; ")}`);
   }
 }
 
@@ -1972,12 +2100,15 @@ export async function cleanupHostSlot({
     tool === "workrex" || (tool === undefined && Boolean(hostSession?.hostWorkrexRunRoot));
 
   let exclusiveSessionIds = new Set();
+  let shimRestoreFailed = false;
+  let stopBackgroundFailed = false;
   if (isWorkrexSlot) {
     step("restore-shim");
     if (hostSession?.shimSnapshot) {
       try {
         await restoreHostShim({ driver, muxHost, shimSnapshot: hostSession.shimSnapshot });
       } catch (err) {
+        shimRestoreFailed = true;
         errors.push(err instanceof Error ? err : new Error(String(err)));
       }
     }
@@ -2002,6 +2133,7 @@ export async function cleanupHostSlot({
         killProcess,
       });
     } catch (err) {
+      stopBackgroundFailed = true;
       errors.push(err instanceof Error ? err : new Error(String(err)));
     }
   }
@@ -2022,7 +2154,12 @@ export async function cleanupHostSlot({
   if (hostSession?.hostProjectsRunDir && hostSession.hostProjectsRunDir.includes(runPrefix)) {
     dirsToRemove.push(`${hostSession.hostProjectsRunDir}/${slotId}`);
   }
-  if (hostSession?.hostWorkrexRunRoot && hostSession.hostWorkrexRunRoot.includes(runPrefix)) {
+  if (
+    !shimRestoreFailed &&
+    !stopBackgroundFailed &&
+    hostSession?.hostWorkrexRunRoot &&
+    hostSession.hostWorkrexRunRoot.includes(runPrefix)
+  ) {
     dirsToRemove.push(`${hostSession.hostWorkrexRunRoot}/${slotId}`);
   }
   if (dirsToRemove.length > 0) {
@@ -2075,11 +2212,15 @@ export async function cleanupHostRun({
     if (typeof onCleanupStep === "function") onCleanupStep(name);
   };
 
+  let shimRestoreFailed = false;
+  let stopBackgroundFailed = false;
+
   step("restore-shim");
   if (hostSession?.shimSnapshot) {
     try {
       await restoreHostShim({ driver, muxHost, shimSnapshot: hostSession.shimSnapshot });
     } catch (err) {
+      shimRestoreFailed = true;
       errors.push(err instanceof Error ? err : new Error(String(err)));
     }
   }
@@ -2092,16 +2233,21 @@ export async function cleanupHostRun({
   );
 
   step("kill-background");
-  await stopHostBackgroundProcesses({
-    driver,
-    muxHost,
-    hostSession,
-    runRoot,
-    runPrefix,
-    execCommand,
-    inspectProcessOwnership,
-    killProcess,
-  });
+  try {
+    await stopHostBackgroundProcesses({
+      driver,
+      muxHost,
+      hostSession,
+      runRoot,
+      runPrefix,
+      execCommand,
+      inspectProcessOwnership,
+      killProcess,
+    });
+  } catch (err) {
+    stopBackgroundFailed = true;
+    errors.push(err instanceof Error ? err : new Error(String(err)));
+  }
 
   step("close-host-sessions");
   try {
@@ -2117,7 +2263,7 @@ export async function cleanupHostRun({
   step("remove-host-dirs");
   try {
     const dirsToRemove = [];
-    if (hostSession?.hostWorkrexRunRoot) {
+    if (hostSession?.hostWorkrexRunRoot && !shimRestoreFailed && !stopBackgroundFailed) {
       const wr = stripTrailingSlash(hostSession.hostWorkrexRunRoot);
       const op = stripTrailingSlash(hostSession.operatorNodeRoot ?? "");
       if (!wr.includes(runPrefix) || (op && wr === op)) {

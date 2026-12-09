@@ -843,14 +843,20 @@ export function buildToolEnv({
     effectiveMuxBinDir = effectiveMuxBin ? dirname(effectiveMuxBin) : null;
   }
 
+  const explicitBinOverride = Boolean(muxBin || (mux === "rex" && rexBin));
   if (effectiveMuxBinDir) {
     const canonMuxDir = canonicalPath(effectiveMuxBinDir);
-    const alreadyOnPath = pathEntries.some((entry) => {
+    const existingIdx = pathEntries.findIndex((entry) => {
       const r = resolve(entry);
       const c = canonicalPath(entry);
       return r === effectiveMuxBinDir || c === canonMuxDir;
     });
-    if (!alreadyOnPath) {
+    if (existingIdx !== -1) {
+      if (explicitBinOverride && existingIdx > 0) {
+        const [existing] = pathEntries.splice(existingIdx, 1);
+        pathEntries.unshift(existing);
+      }
+    } else {
       const forbiddenNode = isWorkrexNodePathEntry(effectiveMuxBinDir, canonMuxDir, normalizedRoots);
       const hasTools =
         dirContainsInstalledTools(effectiveMuxBinDir) || dirContainsInstalledTools(canonMuxDir);
@@ -864,13 +870,13 @@ export function buildToolEnv({
           : mux;
 
       if (!forbiddenNode && !hasTools) {
-        pathEntries.push(effectiveMuxBinDir);
+        pathEntries.unshift(effectiveMuxBinDir);
       } else if (symlinkDir && effectiveMuxBin && existsSync(effectiveMuxBin)) {
         mkdirSync(symlinkDir, { recursive: true });
         const linkPath = join(symlinkDir, linkName);
         rmSync(linkPath, { force: true });
         symlinkSync(effectiveMuxBin, linkPath);
-        pathEntries.push(symlinkDir);
+        pathEntries.unshift(symlinkDir);
       }
     }
   }

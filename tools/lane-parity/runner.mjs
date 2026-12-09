@@ -100,7 +100,7 @@ const DEFAULT_STUB_AGENT_TYPES = Object.freeze({
   codex: { type: "codex" },
   grok: { type: "grok" },
   muse: { type: "muse" },
-  stub: { type: "stub" },
+  stub: { type: "claude" },
 });
 const TERMINATION_SIGNALS =
   process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
@@ -1458,12 +1458,22 @@ export async function runParity(options = {}) {
           );
         }
 
+        const normalizedBranches = Array.isArray(rawFacts.branches)
+          ? rawFacts.branches.map((branch) => {
+              if (branch && typeof branch === "object" && typeof branch.location === "string") {
+                const { location, ...rest } = branch;
+                return { ...normalizeValue(rest, normCtx), location };
+              }
+              return normalizeValue(branch, normCtx);
+            })
+          : normalizeValue(rawFacts.branches, normCtx);
+
         const normalizedFacts = {
           exit: rawFacts.exit,
           stdout: normalizeValue(rawFacts.stdout, normCtx),
           json: normalizeValue(rawFacts.json, normCtx),
           worktrees: normalizedWorktrees,
-          branches: normalizeValue(rawFacts.branches, normCtx),
+          branches: normalizedBranches,
         };
         if (rawFacts.files !== undefined) {
           normalizedFacts.files = normalizeValue(rawFacts.files, {
@@ -1554,6 +1564,12 @@ export async function runParity(options = {}) {
               if (!slotCleanupError) slotCleanupError = err;
             }
           }
+        }
+        if (slotCleanupError && slotError && !(slotError instanceof ParityTimeoutError)) {
+          const errMsg = slotError instanceof Error ? slotError.message : String(slotError);
+          const cleanMsg =
+            slotCleanupError instanceof Error ? slotCleanupError.message : String(slotCleanupError);
+          throw new Error(`${errMsg}; slot cleanup also failed: ${cleanMsg}`, { cause: slotError });
         }
         if (slotCleanupError && (!slotError || slotError instanceof ParityTimeoutError)) {
           throw slotCleanupError;
@@ -1751,6 +1767,11 @@ export async function runParity(options = {}) {
     detachProcessHandlers();
   }
 
+  if (primaryError && cleanupError) {
+    const primaryMsg = primaryError instanceof Error ? primaryError.message : String(primaryError);
+    const cleanupMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+    throw new Error(`${primaryMsg}; cleanup also failed: ${cleanupMsg}`, { cause: primaryError });
+  }
   if (primaryError) throw primaryError;
   if (cleanupError) throw cleanupError;
 

@@ -332,7 +332,7 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
       ...base,
       lanes: [
         { ...base.lanes[0], phase: "exited" },
-        { ...base.lanes[1], phase: "inspect_gone", inspectInFlightSeq: 3, lastSeq: 2 },
+        { ...base.lanes[1], phase: "inspect_gone", inspectInFlightSeq: 3, lastSeq: 5, lastNonNullSeq: 2 },
       ],
     };
     expect(decide(anyExitedWaitsForInspect)).toBeNull();

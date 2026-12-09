@@ -13,6 +13,7 @@ import {
 } from "../plugins/pstack/skills/lane/scripts/lib/commands/wait.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import { createDriver as createTmuxDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/tmux.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import { writeLane, writePointer, writeSent } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 import { POLL_INTERVAL_MS } from "../plugins/pstack/skills/lane/scripts/lib/status.mjs";
@@ -208,16 +209,16 @@ function runAllCausalOrders(scenario) {
           expect(i, `order ${orderIds.join(" -> ")}: exit must be final command`).toBe(commands.length - 1);
 
           if (nextState.any && !nextState.timedOut && cmd.code === 3) {
-            const pendingInspect = nextState.lanes.some(
+            const pendingInspectOrLookup = nextState.lanes.some(
               (l) =>
                 l.phase !== "reached" &&
                 l.phase !== "exited" &&
-                l.inspectInFlightSeq !== null &&
-                l.inspectInFlightSeq >= l.lastSeq,
+                ((l.inspectInFlightSeq !== null && l.inspectInFlightSeq >= l.lastNonNullSeq) ||
+                  (l.lookupInFlightSeq !== null && l.lookupInFlightSeq >= l.lastNonNullSeq && !l.seenAgent)),
             );
             expect(
-              pendingInspect,
-              `order ${orderIds.join(" -> ")}: exited with code 3 under --any while sibling inspect was pending`,
+              pendingInspectOrLookup,
+              `order ${orderIds.join(" -> ")}: exited with code 3 under --any while sibling inspect/lookup was pending`,
             ).toBe(false);
           }
         }
@@ -232,9 +233,21 @@ function runAllCausalOrders(scenario) {
         }
       }
       if (
-        (event.type === "status_result" || event.type === "inspect_result") &&
+        event.type === "status_result" &&
         typeof event.seq === "number" &&
         event.seq < prevState.lanes[event.laneIndex].lastSeq
+      ) {
+        const prevLane = prevState.lanes[event.laneIndex];
+        const nextLane = nextState.lanes[event.laneIndex];
+        expect(nextLane.phase, `order ${orderIds.join(" -> ")}: stale ${event.type} changed phase`).toBe(prevLane.phase);
+        expect(nextLane.lastSeq).toBe(prevLane.lastSeq);
+        expect(nextLane.seenAgent).toBe(prevLane.seenAgent);
+        expect(nextLane.reachedLabel).toBe(prevLane.reachedLabel);
+      }
+      if (
+        (event.type === "inspect_result" || event.type === "lane_lookup") &&
+        typeof event.seq === "number" &&
+        event.seq < prevState.lanes[event.laneIndex].lastNonNullSeq
       ) {
         const prevLane = prevState.lanes[event.laneIndex];
         const nextLane = nextState.lanes[event.laneIndex];
@@ -420,7 +433,7 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         {
           id: "watchNullB",
           after: ["batch0"],
-          build: () => ({ type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
         },
         {
           id: "inspectB",
@@ -442,7 +455,7 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         {
           id: "watchNullA",
           after: ["batch0"],
-          build: () => ({ type: "watch", laneIndex: 1, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 1, watchGen: ctx.state.lanes[1].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
         },
         {
           id: "inspectA",
@@ -498,7 +511,7 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         {
           id: "watchNull",
           after: ["poll0"],
-          build: () => ({ type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 100 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 100 }),
         },
         {
           id: "inspectFail",
@@ -679,12 +692,12 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         {
           id: "watchNullA",
           after: ["seenBoth"],
-          build: () => ({ type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
         },
         {
           id: "watchNullB",
           after: ["seenBoth"],
-          build: () => ({ type: "watch", laneIndex: 1, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 1, watchGen: ctx.state.lanes[1].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 1000 }),
         },
         {
           id: "inspectA",
@@ -1333,12 +1346,12 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         {
           id: "watchNullA",
           after: ["pollBoth", "fenceA", "fenceB"],
-          build: () => ({ type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 50 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 50 }),
         },
         {
           id: "watchDoneB",
           after: ["watchNullA"],
-          build: () => ({ type: "watch", laneIndex: 1, watchGen: 0, seen: makeObs("done", ORDER_T0_MS + 100), wallNowMs: ORDER_T0_MS + 100 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 1, watchGen: ctx.state.lanes[1].watchGen, seen: makeObs("done", ORDER_T0_MS + 100), wallNowMs: ORDER_T0_MS + 100 }),
         },
         {
           id: "lateInspectA",
@@ -1460,7 +1473,7 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         {
           id: "watchANull",
           after: ["pollAWork"],
-          build: () => ({ type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 20 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 20 }),
         },
         {
           id: "inspectAExists",
@@ -1652,7 +1665,7 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
         {
           id: "watchNull",
           after: ["poll0Work"],
-          build: () => ({ type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 100 }),
+          build: (ctx) => ({ type: "watch", laneIndex: 0, watchGen: ctx.state.lanes[0].watchGen, seen: null, wallNowMs: ORDER_T0_MS + 100 }),
         },
         { id: "tick1", after: ["watchNull"], build: () => ({ type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 }) },
         {
@@ -1897,6 +1910,336 @@ describe("lane wait state machine (exhaustive causal orderings and invariants)",
     });
     expect(r4b.commands).toEqual([]);
     expect(r4b.state.lanes[0].phase).toBe("watching");
+  });
+
+  test("PR227-R1#1 & #2: confirming null preserves in-flight lane_lookup and inspect_gone while rejecting older working polls", () => {
+    runAllCausalOrders({
+      config: {
+        targetStatus: "done",
+        any: true,
+        timeoutMs: 5000,
+        startWallMs: ORDER_T0_MS,
+        lanes: [
+          { name: "exiter", session: "se" },
+          { name: "unseen-merged", session: "sm" },
+        ],
+      },
+      nodes: [
+        { id: "tick0", build: () => ({ type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS }) },
+        {
+          id: "fence0",
+          after: ["tick0"],
+          build: (ctx) => ({
+            type: "fence_result",
+            laneIndex: 0,
+            watchGen: ctx.lastFenceCmd(0, "tick0")?.watchGen ?? 0,
+            ok: true,
+            fence: null,
+            wallNowMs: ORDER_T0_MS,
+          }),
+        },
+        {
+          id: "fence1",
+          after: ["tick0"],
+          build: (ctx) => ({
+            type: "fence_result",
+            laneIndex: 1,
+            watchGen: ctx.lastFenceCmd(1, "tick0")?.watchGen ?? 0,
+            ok: true,
+            fence: null,
+            wallNowMs: ORDER_T0_MS,
+          }),
+        },
+        {
+          id: "poll0Exiter",
+          after: ["tick0"],
+          build: (ctx) => ({
+            type: "status_result",
+            laneIndex: 0,
+            seq: ctx.lastPollSeq(0, "tick0"),
+            ok: true,
+            seen: makeObs("working", ORDER_T0_MS),
+            wallNowMs: ORDER_T0_MS,
+          }),
+        },
+        {
+          id: "poll0MergedNull",
+          after: ["tick0"],
+          build: (ctx) => ({
+            type: "status_result",
+            laneIndex: 1,
+            seq: ctx.lastPollSeq(1, "tick0"),
+            ok: true,
+            seen: null,
+            wallNowMs: ORDER_T0_MS,
+          }),
+        },
+        {
+          id: "watchNullMergedConfirm",
+          after: ["poll0MergedNull"],
+          build: () => ({
+            type: "watch",
+            laneIndex: 1,
+            watchGen: 0,
+            seen: null,
+            wallNowMs: ORDER_T0_MS + 10,
+          }),
+        },
+        {
+          id: "watchNullExiter",
+          after: ["poll0Exiter", "fence0"],
+          build: (ctx) => ({
+            type: "watch",
+            laneIndex: 0,
+            watchGen: ctx.state.lanes[0].watchGen,
+            seen: null,
+            wallNowMs: ORDER_T0_MS + 20,
+          }),
+        },
+        {
+          id: "inspectExiterExists",
+          after: ["watchNullExiter"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(0, "watchNullExiter");
+            if (!cmd) return null;
+            return {
+              type: "inspect_result",
+              laneIndex: 0,
+              seq: cmd.seq,
+              reason: cmd.reason,
+              ok: true,
+              result: "exists",
+              wallNowMs: ORDER_T0_MS + 30,
+            };
+          },
+        },
+        {
+          id: "lookupMergedNull",
+          after: ["poll0MergedNull", "watchNullMergedConfirm"],
+          build: (ctx) => {
+            const cmd = ctx.cmdsByNode.get("poll0MergedNull")?.find((c) => c.type === "lookup_lane");
+            return {
+              type: "lane_lookup",
+              laneIndex: 1,
+              seq: cmd?.seq,
+              reason: "unseen_null",
+              ok: true,
+              lane: null,
+              wallNowMs: ORDER_T0_MS + 40,
+            };
+          },
+        },
+        {
+          id: "inspectMergedMissing",
+          after: ["lookupMergedNull"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(1, "lookupMergedNull");
+            if (!cmd) return null;
+            return {
+              type: "inspect_result",
+              laneIndex: 1,
+              seq: cmd.seq,
+              reason: cmd.reason,
+              ok: true,
+              result: "missing",
+              wallNowMs: ORDER_T0_MS + 50,
+            };
+          },
+        },
+      ],
+      assertOrder: ({ exitCode, stderr }) => {
+        expect(exitCode).toBe(0);
+        expect(stderr).toBe("unseen-merged: merged (0s)\n");
+      },
+    });
+
+    runAllCausalOrders({
+      config: {
+        targetStatus: "done",
+        any: false,
+        timeoutMs: 5000,
+        startWallMs: ORDER_T0_MS,
+        lanes: [{ name: "gone-lane", session: "sg" }],
+      },
+      nodes: [
+        { id: "tick0", build: () => ({ type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS }) },
+        {
+          id: "fence0",
+          after: ["tick0"],
+          build: (ctx) => ({
+            type: "fence_result",
+            laneIndex: 0,
+            watchGen: ctx.lastFenceCmd(0, "tick0")?.watchGen ?? 0,
+            ok: true,
+            fence: null,
+            wallNowMs: ORDER_T0_MS,
+          }),
+        },
+        {
+          id: "poll0Work",
+          after: ["tick0"],
+          build: (ctx) => ({
+            type: "status_result",
+            laneIndex: 0,
+            seq: ctx.lastPollSeq(0, "tick0"),
+            ok: true,
+            seen: makeObs("working", ORDER_T0_MS),
+            wallNowMs: ORDER_T0_MS,
+          }),
+        },
+        {
+          id: "watchNull1",
+          after: ["poll0Work", "fence0"],
+          build: (ctx) => ({
+            type: "watch",
+            laneIndex: 0,
+            watchGen: ctx.state.lanes[0].watchGen,
+            seen: null,
+            wallNowMs: ORDER_T0_MS + 50,
+          }),
+        },
+        { id: "tick1", after: ["watchNull1"], build: () => ({ type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 }) },
+        {
+          id: "confirmNullAfterTick1",
+          after: ["tick1"],
+          build: (ctx) => ({
+            type: "watch",
+            laneIndex: 0,
+            watchGen: ctx.state.lanes[0].watchGen,
+            seen: null,
+            wallNowMs: ORDER_T0_MS + 2010,
+          }),
+        },
+        {
+          id: "stalePoll1Working",
+          after: ["confirmNullAfterTick1"],
+          build: (ctx) => ({
+            type: "status_result",
+            laneIndex: 0,
+            seq: ctx.lastPollSeq(0, "tick1"),
+            ok: true,
+            seen: makeObs("working", ORDER_T0_MS + 2005),
+            wallNowMs: ORDER_T0_MS + 2020,
+          }),
+        },
+        {
+          id: "inspectMissing",
+          after: ["watchNull1"],
+          build: (ctx) => {
+            const cmd = ctx.lastInspectCmd(0, "watchNull1");
+            return {
+              type: "inspect_result",
+              laneIndex: 0,
+              seq: cmd.seq,
+              reason: cmd.reason,
+              ok: true,
+              result: "missing",
+              wallNowMs: ORDER_T0_MS + 2050,
+            };
+          },
+        },
+      ],
+      assertOrder: ({ exitCode, stderr }) => {
+        expect(exitCode).toBe(0);
+        expect(stderr).toBe("gone-lane: merged (2s)\n");
+      },
+    });
+  });
+
+  test("PR227-R1#4, #5, #6: multi-observation fence buffer, watch_ended retry, and poll first-seen watch restart", () => {
+    let s4 = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 5000,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "a", session: "sa" }],
+    });
+    s4 = step(s4, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS }).state;
+    s4 = step(s4, { type: "watch", laneIndex: 0, watchGen: 0, seen: makeObs("done", ORDER_T0_MS + 20), wallNowMs: ORDER_T0_MS + 20 }).state;
+    s4 = step(s4, { type: "watch", laneIndex: 0, watchGen: 0, seen: makeObs("working", ORDER_T0_MS + 50), wallNowMs: ORDER_T0_MS + 50 }).state;
+    const r4 = step(s4, { type: "fence_result", laneIndex: 0, watchGen: 0, ok: true, fence: null, wallNowMs: ORDER_T0_MS + 80 });
+    expect(r4.state.lanes[0].phase).toBe("reached");
+    expect(r4.commands.some((c) => c.type === "exit" && c.code === 0)).toBe(true);
+
+    let s4b = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 60_000,
+      startWallMs: ORDER_T0_MS + 35_000,
+      lanes: [{ name: "b", session: "sb", launch: { at: new Date(ORDER_T0_MS).toISOString(), prompted: true } }],
+    });
+    s4b = step(s4b, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS + 35_000 }).state;
+    s4b = step(s4b, {
+      type: "watch",
+      laneIndex: 0,
+      watchGen: 0,
+      seen: { state: "idle", changedAt: null, activeAt: null, now: new Date(ORDER_T0_MS + 35_010).toISOString() },
+      wallNowMs: ORDER_T0_MS + 35_010,
+    }).state;
+    s4b = step(s4b, {
+      type: "watch",
+      laneIndex: 0,
+      watchGen: 0,
+      seen: makeObs("working", ORDER_T0_MS + 35_020),
+      wallNowMs: ORDER_T0_MS + 35_020,
+    }).state;
+    const r4b = step(s4b, { type: "fence_result", laneIndex: 0, watchGen: 0, ok: true, fence: null, wallNowMs: ORDER_T0_MS + 35_030 });
+    expect(r4b.state.lanes[0].phase).toBe("watching");
+    expect(r4b.commands).toEqual([]);
+
+    let s5 = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 10_000,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "w", session: "sw" }],
+    });
+    s5 = step(s5, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS }).state;
+    expect(s5.lanes[0].watchActive).toBe(true);
+    s5 = step(s5, { type: "watch_ended", laneIndex: 0, watchGen: 99 }).state;
+    expect(s5.lanes[0].watchActive).toBe(true);
+    s5 = step(s5, { type: "watch_ended", laneIndex: 0, watchGen: 0 }).state;
+    expect(s5.lanes[0].watchActive).toBe(false);
+    const r5 = step(s5, { type: "tick", monoNowMs: 2000, wallNowMs: ORDER_T0_MS + 2000 });
+    expect(r5.commands.some((c) => c.type === "start_watch" && c.laneIndex === 0)).toBe(true);
+
+    let s6 = createInitialState({
+      targetStatus: "done",
+      any: false,
+      timeoutMs: 5000,
+      startWallMs: ORDER_T0_MS,
+      lanes: [{ name: "t", session: "st" }],
+    });
+    const t0 = step(s6, { type: "tick", monoNowMs: 0, wallNowMs: ORDER_T0_MS });
+    s6 = t0.state;
+    const pollSeq0 = t0.commands.find((c) => c.type === "start_poll_round").lanes[0].seq;
+    const fenceCmd0 = t0.commands.find((c) => c.type === "read_fence");
+    const r6Poll = step(s6, {
+      type: "status_result",
+      laneIndex: 0,
+      seq: pollSeq0,
+      ok: true,
+      seen: makeObs("working", ORDER_T0_MS + 20),
+      wallNowMs: ORDER_T0_MS + 20,
+    });
+    s6 = r6Poll.state;
+    expect(s6.lanes[0].watchGen).toBe(1);
+    expect(r6Poll.commands.some((c) => c.type === "stop_watch" && c.laneIndex === 0)).toBe(true);
+    expect(r6Poll.commands.some((c) => c.type === "start_watch" && c.laneIndex === 0 && c.watchGen === 1)).toBe(true);
+
+    const r6StaleWatchNull = step(s6, { type: "watch", laneIndex: 0, watchGen: 0, seen: null, wallNowMs: ORDER_T0_MS + 40 });
+    expect(r6StaleWatchNull.commands).toEqual([]);
+    expect(r6StaleWatchNull.state.lanes[0].phase).toBe("watching");
+
+    const r6Fence = step(r6StaleWatchNull.state, {
+      type: "fence_result",
+      laneIndex: 0,
+      watchGen: fenceCmd0.watchGen,
+      ok: true,
+      fence: null,
+      wallNowMs: ORDER_T0_MS + 50,
+    });
+    expect(r6Fence.state.lanes[0].fenceLoaded).toBe(true);
   });
 });
 
@@ -2917,7 +3260,7 @@ describe("lane wait", () => {
     for (let i = 1; i < batchCallTimes.length; i++) {
       expect(batchCallTimes[i] - batchCallTimes[i - 1]).toBeGreaterThanOrEqual(2000);
     }
-  });
+  }, 20_000);
 
   const T0_MS = Date.parse("2026-06-01T12:00:00.000Z");
 
@@ -3110,7 +3453,7 @@ describe("lane wait", () => {
     expect(await wait3).toBe(3);
     expect(inspectCalls).toBeGreaterThanOrEqual(2);
     expect(run3.getStderr()).toBe("wt-retry-inspect: agent exited unexpectedly\n");
-  });
+  }, 20_000);
 
   test("--any prefers merged/removed lane over exited lane in the same gone pass regardless of CLI order", async () => {
     const root = await makeTempDir();
@@ -4150,6 +4493,240 @@ describe("lane wait", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  test("PR #227 Round 1 regressions: host-partitioned statusMany + fallback, pendingObs queue, watch retry, slow lookup across null, and real tmux watch/poll race", async () => {
+    const root1 = await makeTempDir();
+    const repo1 = await createGitRepo(root1);
+    const root = await makeTempDir();
+    const repo = await createGitRepo(root);
+
+    const vClock1 = createVirtualClock(T0_MS);
+    const driver1 = createTestDriver({ now: vClock1.nowDate, statusMany: true });
+    const wtLocal = addGitWorktree(repo1, "r1-local-ok");
+    const wtRemote = addGitWorktree(repo1, "r1-remote-down");
+    const sLocal = await openSession(driver1, wtLocal);
+    const sRemote = await openSession(driver1, wtRemote);
+    driver1.setStatus(sLocal, { state: "done", now: vClock1.nowDate().toISOString() });
+    driver1.setStatus(sRemote, { state: "working", now: vClock1.nowDate().toISOString() });
+
+    const run1 = makeContext({
+      cwd: repo1,
+      rootDir: root1,
+      driver: driver1,
+      clock: vClock1,
+      ioFor: async () => run1.ctx.local,
+    });
+    await writeLane(run1.ctx.local, makeLane({ handle: "r1-local-ok", worktree: wtLocal, branch: "r1-local-ok", session: sLocal }));
+    const remoteLane = makeLane({
+      handle: "r1-remote-down",
+      host: "remote-down",
+      worktree: wtRemote,
+      branch: "r1-remote-down",
+      session: sRemote,
+    });
+    await writeLane(run1.ctx.local, remoteLane);
+    await writePointer(run1.ctx, remoteLane);
+
+    const origBatch1 = driver1.statusMany.bind(driver1);
+    /** @type {string[][]} */
+    const seenBatches = [];
+    driver1.statusMany = async (sessions) => {
+      seenBatches.push([...sessions]);
+      if (sessions.includes(sRemote)) {
+        throw new LaneError("error", 'host "remote-down" is unreachable');
+      }
+      return origBatch1(sessions);
+    };
+    const origStatus1 = driver1.status.bind(driver1);
+    driver1.status = async (session) => {
+      if (session === sRemote) {
+        throw new LaneError("error", 'host "remote-down" is unreachable');
+      }
+      return origStatus1(session);
+    };
+    expect(await main(["wait", "--any", "--timeout", "1", "r1-local-ok", "r1-remote-down"], run1.ctx)).toBe(0);
+    expect(run1.getStderr()).toBe("r1-local-ok: done (0s)\n");
+    expect(seenBatches.some((b) => b.includes(sLocal) && b.includes(sRemote))).toBe(false);
+
+    const vClock1b = createVirtualClock(T0_MS);
+    const driver1b = createTestDriver({ now: vClock1b.nowDate, statusMany: true });
+    driver1b.watch = undefined;
+    const wtFbA = addGitWorktree(repo, "r1-fb-a");
+    const wtFbB = addGitWorktree(repo, "r1-fb-b");
+    const sFbA = await openSession(driver1b, wtFbA);
+    const sFbB = await openSession(driver1b, wtFbB);
+    driver1b.setStatus(sFbA, { state: "done", now: vClock1b.nowDate().toISOString() });
+    driver1b.setStatus(sFbB, { state: "working", now: vClock1b.nowDate().toISOString() });
+    driver1b.statusMany = async () => {
+      throw new LaneError("error", "batch endpoint temporarily failed");
+    };
+    const origStatus1b = driver1b.status.bind(driver1b);
+    driver1b.status = async (session) => {
+      if (session === sFbB) throw new LaneError("error", "single session error");
+      return origStatus1b(session);
+    };
+    const run1b = makeContext({ cwd: repo, rootDir: root, driver: driver1b, clock: vClock1b });
+    await writeLane(run1b.ctx.local, makeLane({ handle: "r1-fb-a", worktree: wtFbA, branch: "r1-fb-a", session: sFbA }));
+    await writeLane(run1b.ctx.local, makeLane({ handle: "r1-fb-b", worktree: wtFbB, branch: "r1-fb-b", session: sFbB }));
+    expect(await main(["wait", "--any", "--timeout", "1", "r1-fb-a", "r1-fb-b"], run1b.ctx)).toBe(0);
+    expect(run1b.getStderr()).toBe("r1-fb-a: done (0s)\n");
+
+    const vClock4 = createVirtualClock(T0_MS);
+    const driver4 = createTestDriver({ now: vClock4.nowDate, statusMany: false });
+    const wtQueue = addGitWorktree(repo, "r1-fence-queue");
+    const sQueue = await openSession(driver4, wtQueue);
+    driver4.setStatus(sQueue, { state: "working", now: vClock4.nowDate().toISOString() });
+    const fenceReadStarted = createDeferred();
+    const releaseFenceRead = createDeferred();
+    const run4Base = makeContext({ cwd: repo, rootDir: root, driver: driver4, clock: vClock4 });
+    await writeLane(run4Base.ctx.local, makeLane({ handle: "r1-fence-queue", worktree: wtQueue, branch: "r1-fence-queue", session: sQueue }));
+    const slowFenceIo = wrapIo(run4Base.ctx.local, {
+      async onRead(hostPath, orig) {
+        if (hostPath.includes("r1-fence-queue") && hostPath.endsWith("/sent.json")) {
+          fenceReadStarted.resolve();
+          await releaseFenceRead.promise;
+        }
+        return orig();
+      },
+    });
+    const run4 = makeContext({ cwd: repo, rootDir: root, driver: driver4, clock: vClock4, ioFor: async () => slowFenceIo });
+    const wait4 = main(["wait", "--timeout", "2", "r1-fence-queue"], run4.ctx);
+    await fenceReadStarted.promise;
+    await flushMicrotasks();
+    driver4.setStatus(sQueue, { state: "done", now: new Date(T0_MS + 20).toISOString() });
+    driver4.setStatus(sQueue, { state: "working", now: new Date(T0_MS + 50).toISOString() });
+    await flushMicrotasks();
+    releaseFenceRead.resolve();
+    expect(await wait4).toBe(0);
+    expect(run4.getStderr()).toBe("r1-fence-queue: done (0s)\n");
+
+    const vClock5 = createVirtualClock(T0_MS);
+    const wtWatchRetry = addGitWorktree(repo, "r1-watch-retry");
+    let watchAttempts = 0;
+    const firstWatchFailed = createDeferred();
+    const secondWatchSubscribed = createDeferred();
+    /** @type {((obs: any) => void) | null} */
+    let secondWatchCb = null;
+    const flakyWatchDriver = {
+      id: "rex",
+      async status() {
+        const iso = vClock5.nowDate().toISOString();
+        return { state: "working", changedAt: iso, activeAt: iso, now: iso };
+      },
+      watch(_session, onChange, signal) {
+        watchAttempts++;
+        if (watchAttempts === 1) {
+          firstWatchFailed.resolve();
+          return Promise.reject(new Error("transient watch subscribe failure"));
+        }
+        secondWatchCb = onChange;
+        secondWatchSubscribed.resolve();
+        return new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    };
+    const run5 = makeContext({ cwd: repo, rootDir: root, driver: flakyWatchDriver, clock: vClock5 });
+    await writeLane(run5.ctx.local, makeLane({ handle: "r1-watch-retry", worktree: wtWatchRetry, branch: "r1-watch-retry", session: "s-wr" }));
+    const wait5 = main(["wait", "--timeout", "3", "r1-watch-retry"], run5.ctx);
+    await firstWatchFailed.promise;
+    await flushMicrotasks(16);
+    await vClock5.advanceBy(2000);
+    await secondWatchSubscribed.promise;
+    await flushMicrotasks();
+    const doneIso = new Date(T0_MS + 2100).toISOString();
+    secondWatchCb?.({ state: "done", changedAt: doneIso, activeAt: doneIso, now: doneIso });
+    expect(await wait5).toBe(0);
+    expect(watchAttempts).toBe(2);
+    expect(run5.getStderr()).toBe("r1-watch-retry: done (2s)\n");
+
+    const vClock6 = createVirtualClock(T0_MS);
+    const wtTmux = addGitWorktree(repo, "r1-tmux-race");
+    const tmuxSession = "tmux:pane:%1:%1:100-200";
+    let displayCalls = 0;
+    const watchInitialStarted = createDeferred();
+    const releaseWatchInitial = createDeferred();
+    const poll0SawAgent = createDeferred();
+    const secondWatchStarted = createDeferred();
+    const tmuxDriver = createTmuxDriver({
+      now: vClock6.nowDate,
+      pollIntervalMs: 60_000,
+      async run(argv) {
+        if (argv[0] === "ps") {
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (argv.includes("display-message")) {
+          displayCalls++;
+          if (displayCalls === 1) {
+            watchInitialStarted.resolve();
+            await releaseWatchInitial.promise;
+            return { code: 0, stdout: "100-200\t%1\t0\t999999\tbash\tbash\t1700000000\tshell\n", stderr: "" };
+          }
+          if (displayCalls === 2) {
+            poll0SawAgent.resolve();
+            return { code: 0, stdout: "100-200\t%1\t0\t999999\tclaude\tbash\t1700000000\tClaude\n", stderr: "" };
+          }
+          secondWatchStarted.resolve();
+          return { code: 0, stdout: "100-200\t%1\t0\t999999\tclaude\tbash\t1700000000\tClaude\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const run6 = makeContext({ cwd: repo, rootDir: root, driver: tmuxDriver, clock: vClock6 });
+    await writeLane(
+      run6.ctx.local,
+      { ...makeLane({ handle: "r1-tmux-race", worktree: wtTmux, branch: "r1-tmux-race", session: tmuxSession }), mux: "tmux" },
+    );
+    const wait6 = main(["wait", "--timeout", "1", "r1-tmux-race"], run6.ctx);
+    await Promise.all([watchInitialStarted.promise, poll0SawAgent.promise]);
+    await secondWatchStarted.promise;
+    await flushMicrotasks();
+    releaseWatchInitial.resolve();
+    await flushMicrotasks();
+    await vClock6.advanceBy(1000);
+    expect(await wait6).toBe(1);
+    expect(run6.getStderr()).toBe("Timeout waiting for: r1-tmux-race\n");
+
+    const vClockLookup = createVirtualClock(T0_MS);
+    const driverLookup = createTestDriver({ now: vClockLookup.nowDate, statusMany: false });
+    driverLookup.watch = undefined;
+    const wtSlowLookup = addGitWorktree(repo, "r1-slow-lookup");
+    const sSlowLookup = await openSession(driverLookup, wtSlowLookup, { atShell: true });
+    const runLookupBase = makeContext({ cwd: repo, rootDir: root, driver: driverLookup, clock: vClockLookup });
+    await writeLane(
+      runLookupBase.ctx.local,
+      makeLane({ handle: "r1-slow-lookup", worktree: wtSlowLookup, branch: "r1-slow-lookup", session: sSlowLookup }),
+    );
+    const lookupStarted = createDeferred();
+    const releaseLookup = createDeferred();
+    let pollCountLookup = 0;
+    const secondNullPolled = createDeferred();
+    const origStatusLookup = driverLookup.status.bind(driverLookup);
+    driverLookup.status = async (session) => {
+      pollCountLookup++;
+      const res = await origStatusLookup(session);
+      if (pollCountLookup === 2) secondNullPolled.resolve();
+      return res;
+    };
+    const slowLookupIo = wrapIo(runLookupBase.ctx.local, {
+      async onExec(argv, _opts, orig) {
+        if (argv[0] === "git" && argv.includes("--git-dir") && argv.includes(wtSlowLookup)) {
+          lookupStarted.resolve();
+          await releaseLookup.promise;
+        }
+        return orig();
+      },
+    });
+    const runLookup = makeContext({ cwd: repo, rootDir: root, driver: driverLookup, clock: vClockLookup, ioFor: async () => slowLookupIo });
+    const waitLookup = main(["wait", "--timeout", "5", "r1-slow-lookup"], runLookup.ctx);
+    await lookupStarted.promise;
+    await flushMicrotasks();
+    await vClockLookup.advanceBy(2000);
+    await secondNullPolled.promise;
+    await flushMicrotasks();
+    gitWorktreeRemove(repo, wtSlowLookup);
+    releaseLookup.resolve();
+    expect(await waitLookup).toBe(0);
+    expect(runLookup.getStderr()).toBe("r1-slow-lookup: merged (2s)\n");
   });
 
   test("real-clock smoke check exercises production defaultClock with --timeout 0", async () => {

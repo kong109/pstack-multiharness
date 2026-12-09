@@ -38,9 +38,12 @@ import {
  *   seenAgent: boolean,
  *   fenceLoaded: boolean,
  *   fence: SentTurn | null,
- *   pendingObs: PendingObservation | null,
+ *   pendingObs: PendingObservation[],
  *   lastSeq: number,
+ *   lastNonNullSeq: number,
+ *   sessionGen: number,
  *   watchGen: number,
+ *   watchSeenNonNull: boolean,
  *   reachedLabel: string | null,
  *   pollInFlightSeq: number | null,
  *   fenceInFlight: boolean,
@@ -75,6 +78,7 @@ import {
  *   | { type: "status_result", laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null, wallNowMs: number }
  *   | { type: "status_batch", items: Array<{ laneIndex: number, seq: number, ok: boolean, seen?: AgentObservation | null }>, wallNowMs: number }
  *   | { type: "watch", laneIndex: number, watchGen?: number, seq?: number, seen: AgentObservation | null, wallNowMs: number }
+ *   | { type: "watch_ended", laneIndex: number, watchGen: number }
  *   | { type: "inspect_result", laneIndex: number, seq: number, reason: "gone" | "missing_record", ok: boolean, result?: "missing" | "exists", wallNowMs: number }
  *   | { type: "fence_result", laneIndex: number, watchGen?: number, ok: boolean, fence?: SentTurn | null, wallNowMs: number }
  *   | { type: "lane_lookup", laneIndex: number, seq?: number, reason: "unattached" | "unseen_null", ok: boolean, lane?: Pick<Lane, "host" | "mux" | "worktree" | "session" | "launch"> | null, lookupId?: number, wallNowMs: number }
@@ -188,7 +192,7 @@ function removalLabel(lane) {
  * @returns {boolean}
  */
 function hasFreshInspect(lane) {
-  return lane.inspectInFlightSeq !== null && lane.inspectInFlightSeq >= lane.lastSeq;
+  return lane.inspectInFlightSeq !== null && lane.inspectInFlightSeq >= lane.lastNonNullSeq;
 }
 
 /**
@@ -198,7 +202,7 @@ function hasFreshInspect(lane) {
 function hasFreshInFlight(lane) {
   return (
     hasFreshInspect(lane) ||
-    (lane.lookupInFlightSeq !== null && lane.lookupInFlightSeq >= lane.lastSeq && !lane.seenAgent) ||
+    (lane.lookupInFlightSeq !== null && lane.lookupInFlightSeq >= lane.lastNonNullSeq && !lane.seenAgent) ||
     (lane.pollInFlightSeq !== null && lane.pollInFlightSeq >= lane.lastSeq) ||
     lane.fenceInFlight
   );
@@ -249,9 +253,12 @@ export function createInitialState(config) {
         seenAgent: false,
         fenceLoaded: false,
         fence: null,
-        pendingObs: null,
+        pendingObs: [],
         lastSeq: 0,
+        lastNonNullSeq: 0,
+        sessionGen: 0,
         watchGen: 0,
+        watchSeenNonNull: false,
         reachedLabel: null,
         pollInFlightSeq: null,
         fenceInFlight: false,
@@ -369,9 +376,10 @@ function markLaneReached(state, clonedIndices, laneIndex, label, wallNowMs, comm
 
   lane.phase = "reached";
   lane.reachedLabel = label;
-  lane.pendingObs = null;
+  lane.pendingObs = [];
   if (lane.watchActive) {
     lane.watchActive = false;
+    lane.watchSeenNonNull = false;
     commands.push({ type: "stop_watch", laneIndex });
   }
   const elapsed = formatElapsed(Math.max(0, wallNowMs - state.startWallMs), "precise");
@@ -397,11 +405,13 @@ function evaluateLoadedSeen(state, clonedIndices, laneIndex, seen, wallNowMs, co
   if (mapped !== null && fenceAdmits(effectiveFence, seen)) {
     if (mapped === state.targetStatus) {
       markLaneReached(state, clonedIndices, laneIndex, mapped, wallNowMs, commands);
+    } else if (lane.phase === "stalled") {
+      lane.phase = "watching";
     }
     return;
   }
 
-  if (laneStatus(seen, lane.launch, evalNow) === "stalled") {
+  if (lane.phase === "watching" && laneStatus(seen, lane.launch, evalNow) === "stalled") {
     lane.phase = "stalled";
   }
 }
@@ -446,19 +456,18 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
   if (obs.seen === null) {
     if (obs.source === "watch" && lane.watchActive) {
       lane.watchActive = false;
+      lane.watchSeenNonNull = false;
       commands.push({ type: "stop_watch", laneIndex });
     }
-    lane.pendingObs = null;
+    lane.lastSeq = Math.max(lane.lastSeq, obs.seq);
 
     if (lane.seenAgent) {
       if (lane.phase === "exited") {
-        lane.lastSeq = obs.seq;
         return;
       }
       if (lane.phase === "inspect_gone" && lane.inspectInFlightSeq !== null) {
         return;
       }
-      lane.lastSeq = obs.seq;
       lane.phase = "inspect_gone";
       const inspectSeq = state.nextSeq++;
       lane.inspectInFlightSeq = inspectSeq;
@@ -469,7 +478,6 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
     if (lane.inspectInFlightSeq !== null) {
       return;
     }
-    lane.lastSeq = obs.seq;
     if (lane.lookupInFlightSeq === null) {
       const lookupSeq = state.nextSeq++;
       lane.lookupInFlightSeq = lookupSeq;
@@ -478,8 +486,13 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
     return;
   }
 
-  lane.lastSeq = obs.seq;
+  const wasSeenAgent = lane.seenAgent;
+  lane.lastSeq = Math.max(lane.lastSeq, obs.seq);
+  lane.lastNonNullSeq = Math.max(lane.lastNonNullSeq, obs.seq);
   lane.seenAgent = true;
+  if (obs.source === "watch") {
+    lane.watchSeenNonNull = true;
+  }
 
   const recovered =
     lane.phase === "inspect_gone" || lane.phase === "exited" || lane.phase === "stalled";
@@ -488,20 +501,37 @@ function applyObservation(state, clonedIndices, laneIndex, obs, commands) {
   }
 
   if (!lane.fenceLoaded) {
-    lane.pendingObs = { seq: obs.seq, seen: obs.seen, wallNowMs: obs.wallNowMs };
+    lane.pendingObs = [
+      ...lane.pendingObs,
+      { seq: obs.seq, seen: obs.seen, wallNowMs: obs.wallNowMs },
+    ];
   } else {
-    lane.pendingObs = null;
+    lane.pendingObs = [];
     evaluateLoadedSeen(state, clonedIndices, laneIndex, obs.seen, obs.wallNowMs, commands);
   }
 
-  if (recovered && lane.phase === "watching" && !lane.watchActive) {
-    lane.watchActive = true;
-    commands.push({
-      type: "start_watch",
-      laneIndex,
-      watchGen: lane.watchGen,
-      syncSeq: state.nextSeq++,
-    });
+  if (lane.phase !== "reached") {
+    if (recovered && lane.phase === "watching" && !lane.watchActive) {
+      lane.watchGen += 1;
+      lane.watchActive = true;
+      lane.watchSeenNonNull = false;
+      commands.push({
+        type: "start_watch",
+        laneIndex,
+        watchGen: lane.watchGen,
+        syncSeq: state.nextSeq++,
+      });
+    } else if (obs.source === "poll" && !wasSeenAgent && lane.watchActive && !lane.watchSeenNonNull) {
+      lane.watchGen += 1;
+      lane.watchSeenNonNull = false;
+      commands.push({ type: "stop_watch", laneIndex });
+      commands.push({
+        type: "start_watch",
+        laneIndex,
+        watchGen: lane.watchGen,
+        syncSeq: state.nextSeq++,
+      });
+    }
   }
 }
 
@@ -587,10 +617,11 @@ export function step(state, event) {
       const lane = mutableLane(nextState, cloned, i);
       if (!lane.fenceLoaded && !lane.fenceInFlight) {
         lane.fenceInFlight = true;
-        commands.push({ type: "read_fence", laneIndex: i, watchGen: lane.watchGen });
+        commands.push({ type: "read_fence", laneIndex: i, watchGen: lane.sessionGen });
       }
       if (!lane.watchActive && lane.phase !== "inspect_gone" && lane.phase !== "exited") {
         lane.watchActive = true;
+        lane.watchSeenNonNull = false;
         commands.push({
           type: "start_watch",
           laneIndex: i,
@@ -711,6 +742,22 @@ export function step(state, event) {
     return finalizeStep(nextState, commands);
   }
 
+  if (event.type === "watch_ended") {
+    const existing = state.lanes[event.laneIndex];
+    if (!existing || existing.phase === "reached" || event.watchGen !== existing.watchGen) {
+      return { state, commands: [] };
+    }
+
+    const nextState = cloneState(state);
+    /** @type {Set<number>} */
+    const cloned = new Set();
+    const lane = mutableLane(nextState, cloned, event.laneIndex);
+    lane.watchActive = false;
+    lane.watchSeenNonNull = false;
+    lane.watchGen += 1;
+    return finalizeStep(nextState, []);
+  }
+
   if (event.type === "inspect_result") {
     const existing = state.lanes[event.laneIndex];
     if (!existing) return { state, commands: [] };
@@ -726,12 +773,12 @@ export function step(state, event) {
       lane.inspectInFlightSeq = null;
     }
 
-    if (lane.phase === "reached" || !event.ok || event.seq < lane.lastSeq) {
+    if (lane.phase === "reached" || !event.ok || event.seq < lane.lastNonNullSeq) {
       return finalizeStep(nextState, commands);
     }
 
     if (event.result === "missing") {
-      lane.lastSeq = event.seq;
+      lane.lastSeq = Math.max(lane.lastSeq, event.seq);
       markLaneReached(
         nextState,
         cloned,
@@ -742,7 +789,7 @@ export function step(state, event) {
       );
     } else if (event.result === "exists") {
       if (event.reason === "gone" && lane.phase === "inspect_gone") {
-        lane.lastSeq = event.seq;
+        lane.lastSeq = Math.max(lane.lastSeq, event.seq);
         lane.phase = "exited";
       }
     }
@@ -753,7 +800,7 @@ export function step(state, event) {
   if (event.type === "fence_result") {
     const existing = state.lanes[event.laneIndex];
     if (!existing) return { state, commands: [] };
-    if (event.watchGen !== undefined && event.watchGen !== existing.watchGen) {
+    if (event.watchGen !== undefined && event.watchGen !== existing.sessionGen) {
       return { state, commands: [] };
     }
 
@@ -772,21 +819,20 @@ export function step(state, event) {
     lane.fenceLoaded = true;
     lane.fence = event.fence ?? null;
 
-    if (
-      lane.pendingObs !== null &&
-      lane.phase === "watching" &&
-      lane.pendingObs.seq >= lane.lastSeq
-    ) {
-      const pending = lane.pendingObs;
-      lane.pendingObs = null;
-      evaluateLoadedSeen(
-        nextState,
-        cloned,
-        event.laneIndex,
-        pending.seen,
-        pending.wallNowMs,
-        commands,
-      );
+    if (lane.pendingObs.length > 0) {
+      const queued = lane.pendingObs;
+      lane.pendingObs = [];
+      for (const pending of queued) {
+        evaluateLoadedSeen(
+          nextState,
+          cloned,
+          event.laneIndex,
+          pending.seen,
+          pending.wallNowMs,
+          commands,
+        );
+        if (lane.phase === "reached") break;
+      }
     }
 
     return finalizeStep(nextState, commands);
@@ -809,7 +855,7 @@ export function step(state, event) {
     if (
       lane.phase === "reached" ||
       !event.ok ||
-      (event.seq !== undefined && event.seq < lane.lastSeq)
+      (event.seq !== undefined && event.seq < lane.lastNonNullSeq)
     ) {
       return finalizeStep(nextState, commands);
     }
@@ -840,17 +886,21 @@ export function step(state, event) {
       }
 
       const runtimeChanged = fresh.host !== lane.host || fresh.mux !== lane.mux;
+      const resetSeq = nextState.nextSeq++;
       lane.host = fresh.host;
       lane.mux = fresh.mux;
       lane.worktree = fresh.worktree;
       lane.session = fresh.session;
       lane.launch = fresh.launch ?? null;
+      lane.sessionGen += 1;
       lane.watchGen += 1;
-      lane.lastSeq = nextState.nextSeq++;
+      lane.watchSeenNonNull = false;
+      lane.lastSeq = resetSeq;
+      lane.lastNonNullSeq = resetSeq;
       lane.seenAgent = false;
       lane.fenceLoaded = false;
       lane.fence = null;
-      lane.pendingObs = null;
+      lane.pendingObs = [];
       lane.pollInFlightSeq = null;
       lane.inspectInFlightSeq = null;
       lane.phase = "watching";
@@ -872,7 +922,7 @@ export function step(state, event) {
         watchGen: lane.watchGen,
         syncSeq: nextState.nextSeq++,
       });
-      commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.watchGen });
+      commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.sessionGen });
       return finalizeStep(nextState, commands);
     }
 
@@ -883,8 +933,10 @@ export function step(state, event) {
 
       if (fresh.session === null) {
         const runtimeChanged = fresh.host !== lane.host || fresh.mux !== lane.mux;
+        const resetSeq = nextState.nextSeq++;
         if (lane.watchActive) {
           lane.watchActive = false;
+          lane.watchSeenNonNull = false;
           commands.push({ type: "stop_watch", laneIndex: event.laneIndex });
         }
         lane.host = fresh.host;
@@ -892,12 +944,14 @@ export function step(state, event) {
         lane.worktree = fresh.worktree;
         lane.session = null;
         lane.launch = fresh.launch ?? null;
+        lane.sessionGen += 1;
         lane.watchGen += 1;
-        lane.lastSeq = nextState.nextSeq++;
+        lane.lastSeq = resetSeq;
+        lane.lastNonNullSeq = resetSeq;
         lane.fenceLoaded = false;
         lane.fence = null;
         lane.fenceInFlight = false;
-        lane.pendingObs = null;
+        lane.pendingObs = [];
         lane.pollInFlightSeq = null;
         lane.inspectInFlightSeq = null;
         lane.phase = "unattached";
@@ -919,8 +973,10 @@ export function step(state, event) {
         fresh.host !== lane.host
       ) {
         const runtimeChanged = fresh.host !== lane.host || fresh.mux !== lane.mux;
+        const resetSeq = nextState.nextSeq++;
         if (lane.watchActive) {
           lane.watchActive = false;
+          lane.watchSeenNonNull = false;
           commands.push({ type: "stop_watch", laneIndex: event.laneIndex });
         }
         lane.host = fresh.host;
@@ -928,12 +984,15 @@ export function step(state, event) {
         lane.worktree = fresh.worktree;
         lane.session = fresh.session;
         lane.launch = fresh.launch ?? null;
+        lane.sessionGen += 1;
         lane.watchGen += 1;
-        lane.lastSeq = nextState.nextSeq++;
+        lane.watchSeenNonNull = false;
+        lane.lastSeq = resetSeq;
+        lane.lastNonNullSeq = resetSeq;
         lane.seenAgent = false;
         lane.fenceLoaded = false;
         lane.fence = null;
-        lane.pendingObs = null;
+        lane.pendingObs = [];
         lane.pollInFlightSeq = null;
         lane.inspectInFlightSeq = null;
         lane.phase = "watching";
@@ -955,7 +1014,7 @@ export function step(state, event) {
           watchGen: lane.watchGen,
           syncSeq: nextState.nextSeq++,
         });
-        commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.watchGen });
+        commands.push({ type: "read_fence", laneIndex: event.laneIndex, watchGen: lane.sessionGen });
       }
     }
 
@@ -1270,12 +1329,18 @@ export async function runWait(context, args, opts = {}) {
         });
       };
 
+      const onWatchEnded = () => {
+        if (done || ac.signal.aborted) return;
+        enqueue({ type: "watch_ended", laneIndex, watchGen });
+      };
+
       try {
         const watchPromise = rt.driver.watch(lane.session, onWatchChange, ac.signal);
-        if (watchPromise && typeof watchPromise.catch === "function") {
-          watchPromise.catch(() => {});
+        if (watchPromise && typeof watchPromise.then === "function") {
+          watchPromise.then(onWatchEnded, onWatchEnded);
         }
       } catch {
+        onWatchEnded();
       } finally {
         inSubscribe = false;
       }
@@ -1406,99 +1471,111 @@ export async function runWait(context, args, opts = {}) {
     }
 
     if (cmd.type === "start_poll_round") {
-      /** @type {Map<LaneDriver, Array<{ laneIndex: number, seq: number, session: string }>>} */
-      const byDriver = new Map();
+      /** @type {Map<LaneDriver, Map<string, Array<{ laneIndex: number, seq: number, session: string }>>>} */
+      const byDriverHost = new Map();
       for (const item of cmd.lanes) {
         const lane = state.lanes[item.laneIndex];
         if (lane.session === null) continue;
         const driver = runtimes[item.laneIndex].driver;
-        let group = byDriver.get(driver);
+        let byHost = byDriverHost.get(driver);
+        if (!byHost) {
+          byHost = new Map();
+          byDriverHost.set(driver, byHost);
+        }
+        let group = byHost.get(lane.host);
         if (!group) {
           group = [];
-          byDriver.set(driver, group);
+          byHost.set(lane.host, group);
         }
         group.push({ laneIndex: item.laneIndex, seq: item.seq, session: lane.session });
       }
 
-      lastPollInvokeMono = clock.nowMs();
-      for (const [driver, group] of byDriver.entries()) {
-        if (typeof driver.statusMany === "function") {
-          const sessions = [...new Set(group.map((g) => g.session))];
-          /** @type {Promise<Map<string, AgentObservation | null> | Record<string, AgentObservation | null>>} */
-          let batchPromise;
+      /**
+       * @param {LaneDriver} driver
+       * @param {Array<{ laneIndex: number, seq: number, session: string }>} group
+       */
+      const pollPerLane = (driver, group) => {
+        if (done) return;
+        if (typeof driver.status !== "function") {
+          enqueue({
+            type: "status_batch",
+            items: group.map((g) => ({ laneIndex: g.laneIndex, seq: g.seq, ok: false })),
+            wallNowMs: clock.wallNowMs(),
+          });
+          return;
+        }
+        for (const item of group) {
+          /** @type {Promise<AgentObservation | null>} */
+          let statusPromise;
           try {
-            batchPromise = Promise.resolve(driver.statusMany(sessions));
+            statusPromise = Promise.resolve(driver.status(item.session));
           } catch (err) {
-            batchPromise = Promise.reject(err);
+            statusPromise = Promise.reject(err);
           }
-          batchPromise.then(
-            (batchRes) => {
-              if (!isValidBatchResult(batchRes)) {
-                enqueue({
-                  type: "status_batch",
-                  items: group.map((g) => ({ laneIndex: g.laneIndex, seq: g.seq, ok: false })),
-                  wallNowMs: clock.wallNowMs(),
-                });
-                return;
-              }
-              try {
-                const items = group.map((g) => ({
-                  laneIndex: g.laneIndex,
-                  seq: g.seq,
-                  ok: true,
-                  seen: readBatchObservation(batchRes, g.session),
-                }));
-                enqueue({
-                  type: "status_batch",
-                  items,
-                  wallNowMs: clock.wallNowMs(),
-                });
-              } catch {
-                enqueue({
-                  type: "status_batch",
-                  items: group.map((g) => ({ laneIndex: g.laneIndex, seq: g.seq, ok: false })),
-                  wallNowMs: clock.wallNowMs(),
-                });
-              }
+          statusPromise.then(
+            (seen) => {
+              enqueue({
+                type: "status_result",
+                laneIndex: item.laneIndex,
+                seq: item.seq,
+                ok: true,
+                seen,
+                wallNowMs: clock.wallNowMs(),
+              });
             },
             () => {
               enqueue({
-                type: "status_batch",
-                items: group.map((g) => ({ laneIndex: g.laneIndex, seq: g.seq, ok: false })),
+                type: "status_result",
+                laneIndex: item.laneIndex,
+                seq: item.seq,
+                ok: false,
                 wallNowMs: clock.wallNowMs(),
               });
             },
           );
-        } else {
-          for (const item of group) {
-            /** @type {Promise<AgentObservation | null>} */
-            let statusPromise;
+        }
+      };
+
+      lastPollInvokeMono = clock.nowMs();
+      for (const [driver, byHost] of byDriverHost.entries()) {
+        for (const group of byHost.values()) {
+          if (typeof driver.statusMany === "function") {
+            const sessions = [...new Set(group.map((g) => g.session))];
+            /** @type {Promise<Map<string, AgentObservation | null> | Record<string, AgentObservation | null>>} */
+            let batchPromise;
             try {
-              statusPromise = Promise.resolve(driver.status(item.session));
+              batchPromise = Promise.resolve(driver.statusMany(sessions));
             } catch (err) {
-              statusPromise = Promise.reject(err);
+              batchPromise = Promise.reject(err);
             }
-            statusPromise.then(
-              (seen) => {
-                enqueue({
-                  type: "status_result",
-                  laneIndex: item.laneIndex,
-                  seq: item.seq,
-                  ok: true,
-                  seen,
-                  wallNowMs: clock.wallNowMs(),
-                });
+            batchPromise.then(
+              (batchRes) => {
+                if (!isValidBatchResult(batchRes)) {
+                  pollPerLane(driver, group);
+                  return;
+                }
+                try {
+                  const items = group.map((g) => ({
+                    laneIndex: g.laneIndex,
+                    seq: g.seq,
+                    ok: true,
+                    seen: readBatchObservation(batchRes, g.session),
+                  }));
+                  enqueue({
+                    type: "status_batch",
+                    items,
+                    wallNowMs: clock.wallNowMs(),
+                  });
+                } catch {
+                  pollPerLane(driver, group);
+                }
               },
               () => {
-                enqueue({
-                  type: "status_result",
-                  laneIndex: item.laneIndex,
-                  seq: item.seq,
-                  ok: false,
-                  wallNowMs: clock.wallNowMs(),
-                });
+                pollPerLane(driver, group);
               },
             );
+          } else {
+            pollPerLane(driver, group);
           }
         }
       }

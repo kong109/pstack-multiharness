@@ -26,7 +26,7 @@ Stdout (each line printed only when that part changed):
 
 - `✓ Renamed worktree '<old_handle>' -> '<new_handle>'\n`
 - `✓ Renamed branch '<old_branch>' -> '<new_branch>'\n`
-- `✓ Renamed <N> target\n` (or `targets` when `N !== 1`)
+- `✓ Renamed <N> <mux> target\n` (or `targets` when `N !== 1`; `<mux>` is `Rex`, `tmux`, `tuios`, or `herdr`)
 
 Stderr (when `context.cwd` was inside the moved worktree):
 
@@ -41,7 +41,7 @@ Stderr (when `context.cwd` was inside the moved worktree):
 
 ## Inputs
 
-- Config keys via `context.config()`: `layout.windowPrefix`, `layout.mode`.
+- Config keys via `context.config({ cwd: mainRoot })`: `layout.windowPrefix`, `layout.mode`, `main_branch`.
 - Context: `context.cwd`, `context.dirs.state`, `context.now()`, `context.local`, `context.driverFor`.
 
 ## Behavior no flag shows
@@ -49,12 +49,13 @@ Stderr (when `context.cwd` was inside the moved worktree):
 1. **In-place directory rename (`lifecycle.md` W1).** The new path is `<parent(old_path)>/<new_handle>`, not recomputed from `worktreePath`.
 2. **Handle derivation bypasses prefix.** `new_handle` is `deriveHandle(oldBranch, { name: newName })`, which slugifies and validates `newName` while bypassing `worktree_prefix` and `worktree_naming`, matching `add --name`.
 3. **Refusals before mutation.** All checks run before any git or driver write:
+   - Empty source name (`""` in 2-arg form): `Worktree '' not found. Use 'lane list' to see available worktrees.`
    - Main worktree: `Cannot rename the main worktree`.
-   - Same handle without `-b`: `Nothing to rename: new name '<new_handle>' matches current handle`.
+   - Same handle without `-b` (or with `-b` when the live checked-out branch already matches): `Nothing to rename: new name '<new_handle>' matches current handle`.
    - Detached HEAD with `-b`: `Cannot rename the branch of a detached HEAD worktree. Omit --branch to rename only the worktree and session.`
-   - Remote source target (`lifecycle.md` L4): `requireLocal` / `requireLocalRef`.
+   - Remote source target or remote `<NEW_NAME>` (`lifecycle.md` L4): `requireLocal` / `requireLocalRef` (including offline remote pointers).
    - Handle or branch already claimed across local or remote hosts: `assertFree` (passing `branch` only when `-b` changes the branch).
-   - Existing filesystem path at `new_path`, existing untracked worktree with handle `new_handle`, existing local git branch `new_handle` (with `-b`), or existing multiplexer target `newFull`.
+   - Existing filesystem path at `new_path`, existing untracked worktree with handle or branch `new_handle`, invalid branch ref format / existing or D/F-conflicting local git branch / existing tag `new_handle` (with `-b`), or existing multiplexer target for primary or numbered extra windows (`<newFull>`, `<newFull>-2`, ...). If `branchRename` still fails after `worktreeMove`, the worktree move is rolled back best-effort.
 4. **Works on untracked worktrees (`lifecycle.md` S3).** Uses `findTarget`, so a worktree with no `lane.json` can be renamed and receives a `Lane` record and pointer afterward.
 5. **Plain error exit code.** Catches `LaneError` of kind `notFound` or `ambiguous` from `findTarget` and rethrows `LaneError("error", ...)` so `rename` exits `1`.
 6. **Agent state migration.** Workrex migrates separate agent state files and container markers (`StateStore::migrate_worktree_paths`, `migrate_container_handle`). In `lane`, `lane.json` lives inside the worktree's gitdir and moves with `git worktree move`, so updating `lane.json` and its pointer covers state persistence; container markers are dropped with the sandbox.

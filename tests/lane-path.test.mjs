@@ -352,4 +352,53 @@ describe("lane path", () => {
     expect(await main(["path", "--help"], help.ctx)).toBe(0);
     expect(help.readStdout()).toContain("Usage: lane path <name>");
   });
+
+  test("rejects empty string '' without falling back to cwd", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-path-")));
+    tempDirs.push(root);
+    const repoDir = await createRepo(root, "app");
+    const setup = makeContext(root, repoDir);
+    const lane = await addTrackedLane(setup.ctx, repoDir, "alpha");
+
+    const run = makeContext(root, lane.worktree);
+    expect(await main(["path", ""], run.ctx)).toBe(1);
+    expect(run.readStdout()).toBe("");
+    expect(run.readStderr()).toBe(
+      "Error: Worktree '' not found. Use 'lane list' to see available worktrees.\n",
+    );
+  });
+
+  test("refuses offline remote pointer by handle, branch, and project:handle instead of Cannot reach", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lane-path-")));
+    tempDirs.push(root);
+    const localRepo = await createRepo(root, "app");
+    const setup = makeContext(root, localRepo);
+
+    const offlineLane = makeLane({
+      handle: "off-feat",
+      project: "acme/app",
+      host: "box-down",
+      worktree: "/remote/app__worktrees/off-feat",
+      branch: "feat/off-branch",
+    });
+    await writePointer(setup.ctx, offlineLane);
+
+    const offlineOverrides = {
+      ioFor: async (host) => {
+        if (host === "box-down") {
+          throw new Error("ssh: connect to host box-down: Connection refused");
+        }
+        return setup.ctx.local;
+      },
+    };
+
+    for (const query of ["off-feat", "feat/off-branch", "acme/app:off-feat", "app:off-feat"]) {
+      const run = makeContext(root, localRepo, offlineOverrides);
+      expect(await main(["path", query], run.ctx)).toBe(1);
+      expect(run.readStdout()).toBe("");
+      expect(run.readStderr()).toBe(
+        "Error: 'off-feat' is a remote workspace on 'box-down'; `lane path` does not support remote workspaces yet\n",
+      );
+    }
+  });
 });

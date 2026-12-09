@@ -6,16 +6,18 @@ import {
   branchRename,
   defaultBranch,
   inspectPath,
-  localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
+  probeGitDir,
   worktreeList,
   worktreeMove,
 } from "../git.mjs";
 import {
+  allLanes,
   assertFree,
   deriveHandle,
   findTarget,
+  listPointers,
   projectOf,
   removePointer,
   requireLocal,
@@ -26,9 +28,19 @@ import {
 } from "../lanes.mjs";
 
 /**
+ * @typedef {import("../types.mjs").Context} Context
  * @typedef {import("../types.mjs").Lane} Lane
  * @typedef {import("../types.mjs").LaneDriver} LaneDriver
+ * @typedef {import("../types.mjs").Pointer & { branch?: string, repoDir?: string }} ExtendedPointer
  */
+
+/** @type {Record<Lane["mux"], string>} */
+const MUX_LABELS = {
+  rex: "Rex",
+  tmux: "tmux",
+  tuios: "tuios",
+  herdr: "herdr",
+};
 
 /**
  * @param {string} p
@@ -53,6 +65,113 @@ function pathBaseName(p) {
   return idx === -1 ? norm : norm.slice(idx + 1);
 }
 
+/**
+ * @param {string} laneProject
+ * @param {string} projectPart
+ * @param {string | null} repoDir
+ * @returns {boolean}
+ */
+function pointerProjectMatches(laneProject, projectPart, repoDir) {
+  if (laneProject === projectPart) return true;
+  if (laneProject.includes("/")) {
+    const shortName = laneProject.slice(laneProject.lastIndexOf("/") + 1);
+    if (shortName === projectPart) return true;
+  }
+  if (repoDir && repoDir === projectPart) return true;
+  return false;
+}
+
+/**
+ * @param {Context} context
+ * @param {string} name
+ * @returns {Promise<void>}
+ */
+async function refuseOfflineRemotePointer(context, name) {
+  const remotePointers = /** @type {ExtendedPointer[]} */ (
+    (await listPointers(context)).filter((p) => !p.forgotten && p.host !== "local")
+  );
+  if (remotePointers.length === 0) return;
+
+  const colonIdx = name.indexOf(":");
+  if (colonIdx > 0 && colonIdx < name.length - 1) {
+    const projectPart = name.slice(0, colonIdx);
+    const handlePart = name.slice(colonIdx + 1);
+    const match =
+      remotePointers.find(
+        (p) =>
+          pointerProjectMatches(p.project, projectPart, p.repoDir ?? null) &&
+          p.handle === handlePart,
+      ) ??
+      remotePointers.find(
+        (p) =>
+          pointerProjectMatches(p.project, projectPart, p.repoDir ?? null) &&
+          p.branch === handlePart,
+      );
+    if (match) {
+      requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (match)), "rename");
+    }
+    return;
+  }
+
+  /** @type {string | null} */
+  let currentProject = null;
+  try {
+    const dir = await probeGitDir(context.local, context.cwd);
+    if (dir) {
+      currentProject = await projectOf(context.local, context.cwd);
+    }
+  } catch {}
+
+  const pool =
+    currentProject !== null
+      ? [
+          ...remotePointers.filter((p) => p.project === currentProject),
+          ...remotePointers.filter((p) => p.project !== currentProject),
+        ]
+      : remotePointers;
+
+  const match = pool.find((p) => p.handle === name) ?? pool.find((p) => p.branch === name);
+  if (match) {
+    requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (match)), "rename");
+  }
+}
+
+/**
+ * @param {Context} context
+ * @param {string} project
+ * @param {string} newName
+ * @param {boolean} renameBranch
+ * @returns {Promise<void>}
+ */
+async function refuseRemoteNewName(context, project, newName, renameBranch) {
+  const { lanes: allKnownLanes } = await allLanes(context, { pulled: true });
+
+  for (const lane of allKnownLanes) {
+    if (lane.host === "local") continue;
+    if (
+      lane.session === newName ||
+      (Array.isArray(lane.extraWindows) && lane.extraWindows.includes(newName))
+    ) {
+      requireLocalRef(newName, "rename");
+    }
+  }
+
+  for (const lane of allKnownLanes) {
+    if (lane.host === "local" || lane.project !== project) continue;
+    if (lane.handle === newName || (renameBranch && lane.branch === newName)) {
+      requireLocal(lane, "rename");
+    }
+  }
+
+  const pointers = /** @type {ExtendedPointer[]} */ (await listPointers(context));
+  for (const pointer of pointers) {
+    if (pointer.forgotten || pointer.host === "local" || pointer.project !== project) continue;
+    if (pointer.handle === newName || (renameBranch && pointer.branch === newName)) {
+      requireLocal(/** @type {Lane} */ (/** @type {unknown} */ (pointer)), "rename");
+    }
+  }
+}
+
 /** @type {import("../types.mjs").Command} */
 export const command = {
   name: "rename",
@@ -75,6 +194,13 @@ export const command = {
       throw new UsageError("Expected 1 or 2 positional arguments");
     }
 
+    if (names.length === 2 && names[0] === "") {
+      throw new LaneError(
+        "error",
+        "Worktree '' not found. Use 'lane list' to see available worktrees.",
+      );
+    }
+
     const oldName = names.length === 2 ? names[0] : null;
     const newName = names.length === 2 ? names[1] : names[0];
 
@@ -92,6 +218,13 @@ export const command = {
         }
         if (err.kind === "ambiguous") {
           throw new LaneError("error", err.message);
+        }
+        if (
+          oldName !== null &&
+          err.kind === "error" &&
+          err.message.startsWith("Cannot reach ")
+        ) {
+          await refuseOfflineRemotePointer(context, oldName);
         }
       }
       throw err;
@@ -115,28 +248,35 @@ export const command = {
       throw new LaneError("error", "Cannot rename the main worktree");
     }
 
+    const project = target.lane?.project ?? (await projectOf(context.local, mainRoot));
+    await refuseRemoteNewName(context, project, newName, renameBranch);
+
+    const worktrees = await worktreeList(context.local, mainRoot);
+    const liveWt = worktrees.find((wt) => !wt.bare && canonPath(wt.path) === canonOld);
+    const liveBranch = liveWt ? liveWt.branch : target.branch;
+
     const oldHandle = target.lane?.handle ?? pathBaseName(oldPath);
-    const newHandle = deriveHandle(target.branch ?? oldHandle, { name: newName });
+    const newHandle = deriveHandle(liveBranch ?? oldHandle, { name: newName });
 
-    if (newHandle === oldHandle && !renameBranch) {
-      throw new LaneError(
-        "error",
-        `Nothing to rename: new name '${newHandle}' matches current handle`,
-      );
-    }
-
-    if (renameBranch && !target.branch) {
+    if (renameBranch && !liveBranch) {
       throw new LaneError(
         "error",
         "Cannot rename the branch of a detached HEAD worktree. Omit --branch to rename only the worktree and session.",
       );
     }
 
+    const willMoveWorktree = newHandle !== oldHandle;
+    const willRenameBranch = renameBranch && liveBranch !== null && newHandle !== liveBranch;
+
+    if (!willMoveWorktree && !willRenameBranch) {
+      throw new LaneError(
+        "error",
+        `Nothing to rename: new name '${newHandle}' matches current handle`,
+      );
+    }
+
     const parent = dirname(oldPath);
     const newPath = normalizeGitPath(join(parent, newHandle));
-    const project = target.lane?.project ?? (await projectOf(context.local, mainRoot));
-    const willMoveWorktree = newHandle !== oldHandle;
-    const willRenameBranch = renameBranch && target.branch !== null && newHandle !== target.branch;
 
     if (willMoveWorktree) {
       await assertFree(context, {
@@ -158,35 +298,94 @@ export const command = {
         throw new LaneError("error", `Target path '${newPath}' already exists`);
       }
 
-      const worktrees = await worktreeList(context.local, mainRoot);
       for (const wt of worktrees) {
         if (wt.bare || wt.isMain) continue;
         if (canonPath(wt.path) === canonOld) continue;
-        if (pathBaseName(wt.path) === newHandle) {
+        if (pathBaseName(wt.path) === newHandle || wt.branch === newHandle) {
           throw new LaneError("error", `Worktree '${newHandle}' already exists`);
         }
       }
     }
 
     if (willRenameBranch) {
-      if (await localBranchExists(context.local, mainRoot, newHandle)) {
-        throw new LaneError("error", `Branch '${newHandle}' already exists`);
+      const refCheck = await context.local.exec(
+        ["git", "check-ref-format", "--branch", newHandle],
+        { cwd: mainRoot },
+      );
+      if (refCheck.code !== 0) {
+        throw new LaneError("error", `Invalid branch name '${newHandle}'`);
+      }
+
+      const refsRes = await context.local.exec(
+        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        { cwd: mainRoot },
+      );
+      if (refsRes.code !== 0) {
+        throw new LaneError(
+          "error",
+          `Failed to list branches: ${refsRes.stderr.trim() || `exit ${refsRes.code}`}`,
+        );
+      }
+      const existingBranches = refsRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      for (const b of existingBranches) {
+        if (b === liveBranch) continue;
+        if (b === newHandle) {
+          throw new LaneError("error", `Branch '${newHandle}' already exists`);
+        }
+        if (b.startsWith(`${newHandle}/`) || newHandle.startsWith(`${b}/`)) {
+          throw new LaneError(
+            "error",
+            `Branch '${newHandle}' conflicts with existing branch '${b}'`,
+          );
+        }
+      }
+
+      const tagCheck = await context.local.exec(
+        ["git", "rev-parse", "--verify", "--quiet", `refs/tags/${newHandle}`],
+        { cwd: mainRoot },
+      );
+      if (tagCheck.code === 0) {
+        throw new LaneError("error", `Tag '${newHandle}' already exists`);
       }
     }
 
-    const cfg = await context.config();
+    const cfg = await context.config({ cwd: mainRoot });
     const newFull = sessionName(cfg.layout.windowPrefix, newHandle);
+
+    const extras =
+      target.lane && Array.isArray(target.lane.extraWindows) ? target.lane.extraWindows : [];
+    /** @type {Array<{ ref: string, destName: string }>} */
+    const muxRenames = [];
+    /** @type {Set<string>} */
+    const ownRefs = new Set();
+    if (willMoveWorktree && target.lane && !target.lane.headless) {
+      if (target.lane.session) {
+        ownRefs.add(target.lane.session);
+        muxRenames.push({ ref: target.lane.session, destName: newFull });
+      }
+      for (let i = 0; i < extras.length; i++) {
+        const extraRef = extras[i];
+        if (!extraRef) continue;
+        ownRefs.add(extraRef);
+        muxRenames.push({ ref: extraRef, destName: `${newFull}-${i + 2}` });
+      }
+    }
 
     /** @type {LaneDriver | null} */
     let driver = null;
     let driverAvailable = false;
-    if (willMoveWorktree && target.lane && !target.lane.headless && target.lane.session) {
+    if (muxRenames.length > 0 && target.lane) {
       driver = await context.driverFor(target.lane.mux);
       driverAvailable = await driver.available(null);
       if (driverAvailable) {
-        const existingSession = await driver.find(null, newFull);
-        if (existingSession !== null && existingSession !== target.lane.session) {
-          throw new LaneError("error", `Session '${newFull}' already exists`);
+        for (const { destName } of muxRenames) {
+          const existingSession = await driver.find(null, destName);
+          if (existingSession !== null && !ownRefs.has(existingSession)) {
+            throw new LaneError("error", `Session '${destName}' already exists`);
+          }
         }
       }
     }
@@ -219,42 +418,36 @@ export const command = {
         ? context
         : { ...context, cwd: finalPath, local: postMoveLocal };
 
-    const oldBranch = target.branch;
-    if (willRenameBranch && oldBranch !== null) {
-      await branchRename(postMoveLocal, mainRoot, oldBranch, newHandle);
+    if (willRenameBranch && liveBranch !== null) {
+      try {
+        await branchRename(postMoveLocal, mainRoot, liveBranch, newHandle);
+      } catch (err) {
+        if (willMoveWorktree) {
+          try {
+            await worktreeMove(postMoveLocal, mainRoot, newPath, oldPath);
+          } catch {}
+        }
+        throw err;
+      }
     }
 
     let targetsRenamed = 0;
-    if (willMoveWorktree && target.lane && !target.lane.headless && target.lane.session && driver && driverAvailable) {
-      try {
-        if (await driver.alive(target.lane.session)) {
-          await driver.rename(target.lane.session, newFull);
-          targetsRenamed += 1;
-        }
-      } catch (err) {
-        context.stderr.write(
-          `Warning: failed to rename target '${target.lane.session}': ${err instanceof Error ? err.message : String(err)}\n`,
-        );
-      }
-
-      const extras = Array.isArray(target.lane.extraWindows) ? target.lane.extraWindows : [];
-      for (let i = 0; i < extras.length; i++) {
-        const extraRef = extras[i];
-        const extraName = `${newFull}-${i + 2}`;
+    if (muxRenames.length > 0 && driver && driverAvailable) {
+      for (const { ref, destName } of muxRenames) {
         try {
-          if (await driver.alive(extraRef)) {
-            await driver.rename(extraRef, extraName);
+          if (await driver.alive(ref)) {
+            await driver.rename(ref, destName);
             targetsRenamed += 1;
           }
         } catch (err) {
           context.stderr.write(
-            `Warning: failed to rename target '${extraRef}': ${err instanceof Error ? err.message : String(err)}\n`,
+            `Warning: failed to rename target '${ref}': ${err instanceof Error ? err.message : String(err)}\n`,
           );
         }
       }
     }
 
-    const finalBranch = willRenameBranch ? newHandle : (oldBranch ?? "");
+    const finalBranch = willRenameBranch ? newHandle : (liveBranch ?? "");
 
     /** @type {Lane} */
     let updatedLane;
@@ -305,12 +498,13 @@ export const command = {
     if (willMoveWorktree) {
       context.stdout.write(`✓ Renamed worktree '${oldHandle}' -> '${newHandle}'\n`);
     }
-    if (willRenameBranch && oldBranch !== null) {
-      context.stdout.write(`✓ Renamed branch '${oldBranch}' -> '${newHandle}'\n`);
+    if (willRenameBranch && liveBranch !== null) {
+      context.stdout.write(`✓ Renamed branch '${liveBranch}' -> '${newHandle}'\n`);
     }
-    if (targetsRenamed > 0) {
+    if (targetsRenamed > 0 && target.lane) {
+      const muxLabel = MUX_LABELS[target.lane.mux] ?? target.lane.mux;
       const noun = targetsRenamed === 1 ? "target" : "targets";
-      context.stdout.write(`✓ Renamed ${targetsRenamed} ${noun}\n`);
+      context.stdout.write(`✓ Renamed ${targetsRenamed} ${muxLabel} ${noun}\n`);
     }
     if (willMoveWorktree && cwdWasInside) {
       context.stderr.write(

@@ -40,8 +40,9 @@ Read-only. Writes nothing to disk or multiplexers.
 
 1. **Works on any worktree (`lifecycle.md` S3).** Uses `findTarget(context, name)`, so the main worktree and worktrees with no `lane.json` record resolve just like tracked lanes.
 2. **Handle-first resolution (`lifecycle.md` S4).** `findTarget` matches handle before branch name, and accepts `project:handle` or a session reference.
-3. **Refuses remote targets (`lifecycle.md` L4).** Matches `reject_remote("path", [&name])` in `src/cli.rs:1286-1289` by calling `requireLocalRef` when the argument matched a remote lane's session reference and `requireLocal` for any other remote lane.
-4. **Plain error exit code.** Catches `LaneError` of kind `notFound` or `ambiguous` from `findTarget` and rethrows `LaneError("error", ...)` so `path` exits `1` rather than agent exit codes `4` or `5`.
+3. **Refuses remote targets (`lifecycle.md` L4).** Matches `reject_remote("path", [&name])` in `src/cli.rs:1286-1289` by calling `requireLocalRef` when the argument matched a remote lane's session reference and `requireLocal` for any other remote lane (including offline remote pointers whose host cannot be reached).
+4. **Empty name rejected.** Passing `""` fails with `Worktree '' not found. Use 'lane list' to see available worktrees.` rather than falling back to `context.cwd`.
+5. **Plain error exit code.** Catches `LaneError` of kind `notFound` or `ambiguous` from `findTarget` and rethrows `LaneError("error", ...)` so `path` exits `1` rather than agent exit codes `4` or `5`.
 
 ## Shared code
 

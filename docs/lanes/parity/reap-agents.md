@@ -43,7 +43,7 @@ Field formatting:
 
 ## Effects
 
-- **Without `--force` (dry run):** Reads lanes and driver observations only. Mutates nothing on disk or in any multiplexer.
+- **Without `--force` (dry run):** Writes no lane or session state of its own and mutates no multiplexer state. Shared lane discovery (`allLanes` in `lanes.mjs`) may prune stale pointer entries for removed worktrees.
 - **With `--force`:** For each matching local lane, sends `driver.keys(session, ["C-c"])` and polls `driver.status(session)` up to 20 times at 100 ms intervals (up to 2 s) for `status` to become `null`. If the agent is still running, sends `driver.keys(session, ["C-d"])` and polls up to 20 times at 100 ms intervals again. If still running, reports `agent did not exit after C-c and C-d`.
 - **Session kept open:** `reap-agents` never closes the lane's window or session and never modifies `lane.json` (`lane.session` stays set).
 

@@ -7,6 +7,7 @@ import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { runReapAgents } from "../plugins/pstack/skills/lane/scripts/lib/commands/reap-agents.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 import { readLane, writeLane, writePointer } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 import { loadCases } from "../tools/lane-parity/cases.mjs";
 
@@ -663,6 +664,102 @@ describe("lane reap-agents", () => {
       { name: "reap-agents-empty-default", mode: "both" },
       { name: "reap-agents-empty-hours", mode: "both" },
       { name: "reap-agents-force-lane-only", mode: "lane-only" },
+    ]);
+  });
+
+  test("continues reaping healthy local lanes when status or statusMany throws on another lane", async () => {
+    const fxSingle = await createFixture({ driverOptions: { statusMany: false } });
+    const badA = await fxSingle.addLane("bad-a", {
+      observation: {
+        state: "done",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    const goodB = await fxSingle.addLane("good-b", {
+      observation: {
+        state: "done",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+
+    const origStatus = fxSingle.driver.status.bind(fxSingle.driver);
+    fxSingle.driver.status = async (session) => {
+      if (session === badA.session) throw new Error("status unavailable for bad-a");
+      return origStatus(session);
+    };
+
+    const resSingle = await fxSingle.runCli(["reap-agents", "--force"]);
+    expect(resSingle.code).toBe(1);
+    expect(resSingle.stdout).toContain(`Failed to inspect ${badA.session} in bad-a: status unavailable for bad-a`);
+    expect(resSingle.stdout).toContain(`Exited ${goodB.session} in good-b (48h, done, -)`);
+    expect(resSingle.stderr).toContain("Error: failed to exit 1 agent(s)");
+    expect(await fxSingle.driver.status(goodB.session)).toBeNull();
+
+    const fxBatch = await createFixture({ driverOptions: { statusMany: true } });
+    const badBatchA = await fxBatch.addLane("batch-bad-a", {
+      observation: {
+        state: "done",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    const goodBatchB = await fxBatch.addLane("batch-good-b", {
+      observation: {
+        state: "done",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    fxBatch.driver.statusMany = async () => {
+      throw new Error("batch endpoint down");
+    };
+    const origBatchStatus = fxBatch.driver.status.bind(fxBatch.driver);
+    fxBatch.driver.status = async (session) => {
+      if (session === badBatchA.session) throw new Error("pane unreadable");
+      return origBatchStatus(session);
+    };
+
+    const resBatch = await fxBatch.runCli(["reap-agents", "--force"]);
+    expect(resBatch.code).toBe(1);
+    expect(resBatch.stdout).toContain(`Failed to inspect ${badBatchA.session} in batch-bad-a: pane unreadable`);
+    expect(resBatch.stdout).toContain(`Exited ${goodBatchB.session} in batch-good-b (48h, done, -)`);
+    expect(await fxBatch.driver.status(goodBatchB.session)).toBeNull();
+  });
+
+  test("bounds pollForExit by wall-clock deadline when driver.status is slow", async () => {
+    const fx = await createFixture({ driverOptions: { ignoreSigint: true } });
+    const slow = await fx.addLane("slow-lane", {
+      observation: {
+        state: "working",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    const origStatus = fx.driver.status.bind(fx.driver);
+    fx.driver.status = async (session) => {
+      await new Promise((r) => setTimeout(r, 80));
+      return origStatus(session);
+    };
+
+    const start = performance.now();
+    let caught;
+    try {
+      await runReapAgents(
+        fx.ctx,
+        { force: true },
+        { pollAttempts: 20, pollIntervalMs: 100, pollDeadlineMs: 250 },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    const elapsed = performance.now() - start;
+    expect(caught).toBeInstanceOf(LaneError);
+    expect(elapsed).toBeLessThan(1200);
+    expect(fx.driver.calls.keys.filter((k) => k.session === slow.session)).toEqual([
+      { session: slow.session, keys: ["C-c"] },
+      { session: slow.session, keys: ["C-d"] },
     ]);
   });
 });

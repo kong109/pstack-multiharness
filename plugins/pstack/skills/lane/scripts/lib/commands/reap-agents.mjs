@@ -13,6 +13,7 @@ import { formatElapsed, laneStatus } from "../status.mjs";
 export const DEFAULT_HOURS = 24;
 export const EXIT_POLL_ATTEMPTS = 20;
 export const EXIT_POLL_INTERVAL_MS = 100;
+export const EXIT_POLL_DEADLINE_MS = 2_000;
 
 /**
  * @param {unknown} raw
@@ -80,15 +81,17 @@ function sleep(ms) {
  * @param {string} session
  * @param {number} attempts
  * @param {number} intervalMs
+ * @param {number} deadlineMs
  * @returns {Promise<boolean>}
  */
-async function pollForExit(driver, session, attempts, intervalMs) {
+async function pollForExit(driver, session, attempts, intervalMs, deadlineMs) {
+  const deadline = performance.now() + deadlineMs;
   for (let i = 0; i < attempts; i++) {
     const seen = await driver.status(session);
     if (seen === null) return true;
-    if (i + 1 < attempts) {
-      await sleep(intervalMs);
-    }
+    const remaining = deadline - performance.now();
+    if (i + 1 >= attempts || remaining <= 0) break;
+    await sleep(Math.min(intervalMs, remaining));
   }
   return false;
 }
@@ -96,16 +99,16 @@ async function pollForExit(driver, session, attempts, intervalMs) {
 /**
  * @param {LaneDriver} driver
  * @param {string} session
- * @param {{ pollAttempts: number, pollIntervalMs: number }} opts
+ * @param {{ pollAttempts: number, pollIntervalMs: number, pollDeadlineMs: number }} opts
  * @returns {Promise<boolean>}
  */
 async function exitAgent(driver, session, opts) {
   await driver.keys(session, ["C-c"]);
-  if (await pollForExit(driver, session, opts.pollAttempts, opts.pollIntervalMs)) {
+  if (await pollForExit(driver, session, opts.pollAttempts, opts.pollIntervalMs, opts.pollDeadlineMs)) {
     return true;
   }
   await driver.keys(session, ["C-d"]);
-  return pollForExit(driver, session, opts.pollAttempts, opts.pollIntervalMs);
+  return pollForExit(driver, session, opts.pollAttempts, opts.pollIntervalMs, opts.pollDeadlineMs);
 }
 
 /**
@@ -113,7 +116,7 @@ async function exitAgent(driver, session, opts) {
  *
  * @param {Context} context
  * @param {Record<string, unknown>} args
- * @param {{ pollAttempts?: number, pollIntervalMs?: number }} [opts]
+ * @param {{ pollAttempts?: number, pollIntervalMs?: number, pollDeadlineMs?: number }} [opts]
  * @returns {Promise<number>}
  */
 export async function runReapAgents(context, args, opts = {}) {
@@ -122,6 +125,11 @@ export async function runReapAgents(context, args, opts = {}) {
   const force = Boolean(args.force ?? flags.force);
   const pollAttempts = opts.pollAttempts ?? EXIT_POLL_ATTEMPTS;
   const pollIntervalMs = opts.pollIntervalMs ?? EXIT_POLL_INTERVAL_MS;
+  const pollDeadlineMs =
+    opts.pollDeadlineMs ??
+    (opts.pollAttempts === undefined && opts.pollIntervalMs === undefined
+      ? EXIT_POLL_DEADLINE_MS
+      : pollAttempts * pollIntervalMs);
   const thresholdSecs = hours * 3600;
 
   const { lanes } = await allLanes(context, {});
@@ -140,21 +148,52 @@ export async function runReapAgents(context, args, opts = {}) {
     group.push(lane);
   }
 
+  let failures = 0;
   /** @type {Map<Lane, { driver: LaneDriver, seen: AgentObservation | null }>} */
   const observations = new Map();
   for (const [mux, muxLanes] of byMux) {
-    const driver = await context.driverFor(mux);
-    if (typeof driver.statusMany === "function") {
-      const sessions = [...new Set(muxLanes.map((l) => /** @type {string} */ (l.session)))];
-      const batch = await driver.statusMany(sessions);
+    /** @type {LaneDriver} */
+    let driver;
+    try {
+      driver = await context.driverFor(mux);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
       for (const lane of muxLanes) {
-        const seen = readBatchObservation(batch, /** @type {string} */ (lane.session));
-        observations.set(lane, { driver, seen });
+        failures++;
+        context.stdout.write(
+          `Failed to inspect ${lane.session} in ${worktreeLabel(lane)}: ${reason}\n`,
+        );
       }
-    } else {
+      continue;
+    }
+
+    let batched = false;
+    if (typeof driver.statusMany === "function") {
+      try {
+        const sessions = [...new Set(muxLanes.map((l) => /** @type {string} */ (l.session)))];
+        const batch = await driver.statusMany(sessions);
+        if (batch && typeof batch === "object" && !Array.isArray(batch)) {
+          for (const lane of muxLanes) {
+            const seen = readBatchObservation(batch, /** @type {string} */ (lane.session));
+            observations.set(lane, { driver, seen });
+          }
+          batched = true;
+        }
+      } catch {}
+    }
+
+    if (!batched) {
       for (const lane of muxLanes) {
-        const seen = await driver.status(/** @type {string} */ (lane.session));
-        observations.set(lane, { driver, seen });
+        try {
+          const seen = await driver.status(/** @type {string} */ (lane.session));
+          observations.set(lane, { driver, seen });
+        } catch (err) {
+          failures++;
+          const reason = err instanceof Error ? err.message : String(err);
+          context.stdout.write(
+            `Failed to inspect ${lane.session} in ${worktreeLabel(lane)}: ${reason}\n`,
+          );
+        }
       }
     }
   }
@@ -186,6 +225,9 @@ export async function runReapAgents(context, args, opts = {}) {
   }
 
   if (selected.length === 0) {
+    if (failures > 0) {
+      throw new LaneError("error", `failed to inspect ${failures} agent(s)`);
+    }
     context.stdout.write(`No agents older than ${formatElapsed(thresholdSecs * 1000, "coarse")}\n`);
     return 0;
   }
@@ -197,13 +239,19 @@ export async function runReapAgents(context, args, opts = {}) {
       );
     }
     context.stdout.write("Run with -f/--force to exit these agents.\n");
+    if (failures > 0) {
+      throw new LaneError("error", `failed to inspect ${failures} agent(s)`);
+    }
     return 0;
   }
 
-  let failures = 0;
   for (const item of selected) {
     try {
-      const exited = await exitAgent(item.driver, item.session, { pollAttempts, pollIntervalMs });
+      const exited = await exitAgent(item.driver, item.session, {
+        pollAttempts,
+        pollIntervalMs,
+        pollDeadlineMs,
+      });
       if (exited) {
         context.stdout.write(
           `Exited ${item.session} in ${item.worktree} (${item.age}, ${item.status}, ${item.title})\n`,

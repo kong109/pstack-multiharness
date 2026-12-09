@@ -1948,7 +1948,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(stripped).toEqual([
       ["cp", "--", "/local/src.txt", ":/C:/work/dest.txt"],
       ["ls", "--json"],
-      ["api", "call", "session.create", "{}"],
+      ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/)],
       ["cp", "-s", "session:temp-put-1", "--", "/local/src.txt", ":/C:/work/dest.txt"],
       ["kill", "session:temp-put-1"],
     ]);
@@ -2059,7 +2059,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(stripped).toEqual([
       ["cp", "--", "/local/src.txt", ":/C:/locked/file.txt"],
       ["ls", "--json"],
-      ["api", "call", "session.create", "{}"],
+      ["api", "call", "session.create", expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/)],
       ["cp", "-s", "session:temp-put-3", "--", "/local/src.txt", ":/C:/locked/file.txt"],
       ["kill", "session:temp-put-3"],
     ]);
@@ -2512,7 +2512,12 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     const res = await driver.exec(null, ["echo", "ok"], {});
     expect(res).toEqual({ code: 0, stdout: "ok", stderr: "" });
     const stripped = calls.map((c) => stripHostPrefix(c.args));
-    expect(stripped).toContainEqual(["api", "call", "session.create", "{}"]);
+    expect(stripped).toContainEqual([
+      "api",
+      "call",
+      "session.create",
+      expect.stringMatching(/^\{"label":"lane-tmp-[0-9a-f]+"\}$/),
+    ]);
     expect(stripped).toContainEqual(["block", "close", "-s", "session:tmp", "block:tmp"]);
     expect(stripped).toContainEqual(["kill", "session:tmp"]);
   });

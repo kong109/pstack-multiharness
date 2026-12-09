@@ -1487,6 +1487,24 @@ export async function closePrefixedHostSessions(
 ) {
   const exclusiveIds = exclusiveSessionIds instanceof Set ? exclusiveSessionIds : new Set();
   if (mux === "rex") {
+    const isLaneTempRexSessionLabel = (label) =>
+      typeof label === "string" && label.startsWith("lane-tmp-");
+
+    const isRunCreatedRexSession = (sId, sLabel) =>
+      isPrefixedRexSessionLabel(sLabel, runPrefix) ||
+      isLaneTempRexSessionLabel(sLabel) ||
+      (Boolean(sId) && exclusiveIds.has(sId));
+
+    const isRexSessionGone = (res) => {
+      if (!res || res.code === 0) return false;
+      const msg = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+      if (/connection refused|timed out|dial |broken pipe|\beof\b/i.test(msg)) return false;
+      return (
+        res.code === 3 ||
+        /not[ _-]?found|session_not_found|no such session|unknown session|does not exist/i.test(msg)
+      );
+    };
+
     const listRexSessions = async (phase) => {
       const listRes = await driver.exec(
         muxHost,
@@ -1509,7 +1527,7 @@ export async function closePrefixedHostSessions(
       return extractRexSessions(parsed);
     };
 
-    const viewRexSession = async (sId, phase) => {
+    const viewRexSession = async (sId, phase, { allowGone = false } = {}) => {
       const viewRes = await driver.exec(
         muxHost,
         [
@@ -1523,6 +1541,9 @@ export async function closePrefixedHostSessions(
         {},
       );
       if (!viewRes || viewRes.code !== 0 || !String(viewRes.stdout ?? "").trim()) {
+        if (allowGone && isRexSessionGone(viewRes)) {
+          return null;
+        }
         throw new Error(
           `rex session.view(${sId}) failed during ${phase} (exit ${viewRes?.code ?? "?"}): ${(viewRes?.stderr || viewRes?.stdout || "").trim()}`,
         );
@@ -1555,7 +1576,7 @@ export async function closePrefixedHostSessions(
           ],
           {},
         );
-        if (!destroyRes || destroyRes.code !== 0) {
+        if ((!destroyRes || destroyRes.code !== 0) && !isRexSessionGone(destroyRes)) {
           failures.push(
             `session.destroy(${sLabel || sId}) failed (exit ${destroyRes?.code ?? "?"}): ${(destroyRes?.stderr || destroyRes?.stdout || "").trim()}`,
           );
@@ -1566,7 +1587,12 @@ export async function closePrefixedHostSessions(
       let windows = Array.isArray(s.windows) ? s.windows : null;
       if (!windows && sId) {
         try {
-          const detail = await viewRexSession(sId, "cleanup");
+          const detail = await viewRexSession(sId, "cleanup", {
+            allowGone: isRunCreatedRexSession(sId, sLabel),
+          });
+          if (detail === null) {
+            continue;
+          }
           windows = Array.isArray(detail?.windows) ? detail.windows : [];
         } catch (err) {
           failures.push(err instanceof Error ? err.message : String(err));
@@ -1607,9 +1633,9 @@ export async function closePrefixedHostSessions(
         let shouldDestroyEmpty = allWindows.length === 0;
         if (!shouldDestroyEmpty) {
           try {
-            const afterView = await viewRexSession(sId, "post-window-close");
+            const afterView = await viewRexSession(sId, "post-window-close", { allowGone: true });
             const remaining = Array.isArray(afterView?.windows) ? afterView.windows : [];
-            shouldDestroyEmpty = remaining.length === 0;
+            shouldDestroyEmpty = afterView !== null && remaining.length === 0;
           } catch {
             shouldDestroyEmpty = false;
           }
@@ -1627,7 +1653,7 @@ export async function closePrefixedHostSessions(
             ],
             {},
           );
-          if (!destroyRes || destroyRes.code !== 0) {
+          if ((!destroyRes || destroyRes.code !== 0) && !isRexSessionGone(destroyRes)) {
             failures.push(
               `session.destroy(${sLabel || sId}) failed (exit ${destroyRes?.code ?? "?"}): ${(destroyRes?.stderr || destroyRes?.stdout || "").trim()}`,
             );
@@ -1654,7 +1680,12 @@ export async function closePrefixedHostSessions(
       let windows = Array.isArray(s.windows) ? s.windows : null;
       if (!windows && sId) {
         try {
-          const detail = await viewRexSession(sId, "verification");
+          const detail = await viewRexSession(sId, "verification", {
+            allowGone: isRunCreatedRexSession(sId, sLabel),
+          });
+          if (detail === null) {
+            continue;
+          }
           windows = Array.isArray(detail?.windows) ? detail.windows : [];
         } catch (err) {
           failures.push(err instanceof Error ? err.message : String(err));

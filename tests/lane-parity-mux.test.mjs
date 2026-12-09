@@ -405,6 +405,7 @@ describe("createDriverSessionAdapter.collectSessions deduplication", () => {
       mux: "tmux",
       driver,
       runPrefix: prefix,
+      muxServerEnv: { TMUX: "/tmp/tmux-test.sock,1234,0" },
     });
 
     const collected = await adapter.collectSessions(
@@ -568,6 +569,68 @@ describe("createDriverSessionAdapter.collectSessions deduplication", () => {
     expect(collected).toEqual([
       { kind: "session", label: `${prefix}-a`, windowCount: 1, blockCount: 1 },
       { kind: "session", label: `${prefix}-b`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+
+  test("tmux: skips tmux list-panes exec when neither muxServerEnv.TMUX nor sourceEnv.TMUX is set", async () => {
+    const prefix = "lp-295";
+    const epoch = "1234-567890";
+    let execCalls = 0;
+    const driver = makeFakeDriver(
+      {
+        [`${prefix}-parent`]: `tmux:session:$4:%12:${epoch}`,
+        [`wr-${prefix}-child`]: `tmux:window:@9:%12:${epoch}`,
+      },
+      {
+        exec: async () => {
+          execCalls += 1;
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    );
+    const adapter = createDriverSessionAdapter({
+      mux: "tmux",
+      driver,
+      runPrefix: prefix,
+      muxServerEnv: {},
+      sourceEnv: {},
+    });
+
+    const collected = await adapter.collectSessions(
+      { ref: `tmux:session:$0:%0:${epoch}`, label: prefix },
+      prefix,
+      [`${prefix}-parent`, `wr-${prefix}-child`],
+    );
+
+    expect(execCalls).toBe(0);
+    expect(collected).toEqual([
+      { kind: "session", label: `${prefix}-parent`, windowCount: 1, blockCount: 1 },
+    ]);
+  });
+
+  test("tmux: keeps distinct session reusing caller label when sessionKey differs and keeps grouped peer sharing caller pane", async () => {
+    const prefix = "lp-295";
+    const epoch = "1234-567890";
+    const driver = makeFakeDriver({
+      [prefix]: `tmux:session:$5:%5:${epoch}`,
+      [`${prefix}-grouped-peer`]: `tmux:session:$6:%0:${epoch}`,
+      [`wr-${prefix}-caller-init`]: `tmux:window:@0:%0:${epoch}`,
+    });
+    const adapter = createDriverSessionAdapter({
+      mux: "tmux",
+      driver,
+      runPrefix: prefix,
+    });
+
+    const collected = await adapter.collectSessions(
+      { ref: `tmux:session:$0:%0:${epoch}`, label: prefix },
+      prefix,
+      [prefix, `${prefix}-grouped-peer`, `wr-${prefix}-caller-init`],
+    );
+
+    expect(collected).toEqual([
+      { kind: "session", label: prefix, windowCount: 1, blockCount: 1 },
+      { kind: "session", label: `${prefix}-grouped-peer`, windowCount: 1, blockCount: 1 },
     ]);
   });
 });

@@ -1,0 +1,1 @@
+Fixed `lane list --json` in `plugins/pstack/skills/lane/scripts/lib/commands/list.mjs` to emit `"mode": "window"` for headless worktrees instead of the persisted `config.layout.mode` (`"session"`), matching Workrex while preserving `"mode": "session"` for worktrees opened in session mode.

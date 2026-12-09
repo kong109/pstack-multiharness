@@ -518,13 +518,102 @@ test("remote rebase refuses non-null homecoming stages (hydrating, conflicted, p
       const res = await runLane(["rebase", `hc-${stage}`], { cwd: localRepo, rootDir: tmp });
       expect(res.code).toBe(1);
       expect(res.stdout).toBe("");
-      if (stage !== "pulled") {
-        expect(res.stderr).toBe(
-          `Error: 'hc-${stage}' is being merged or pulled; \`lane merge hc-${stage}\` or \`lane remote pull hc-${stage}\` finishes that first\n`,
-        );
-      }
+      expect(res.stderr).toBe(
+        `Error: 'hc-${stage}' is being merged or pulled; \`lane merge hc-${stage}\` or \`lane remote pull hc-${stage}\` finishes that first\n`,
+      );
     });
   }
+});
+
+test("remote rebase by handle on conflicted lane with existing local copy refuses with homecoming message (not exit 4)", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, lane } = await setupRemoteFixture(tmp, {
+      handle: "conflicted-copy",
+      branch: "feat/conflicted-copy",
+    });
+
+    const localCopy = await addWorktree(
+      localRepo,
+      join(tmp, "local-repo__worktrees", "conflicted-copy"),
+      "feat/conflicted-copy",
+    );
+
+    const { ctx } = await createContext(localRepo, tmp);
+    await writeLane(ctx.local, {
+      ...lane,
+      homecoming: {
+        stage: "conflicted",
+        head: "deadbeef",
+        local: localCopy,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+
+    const res = await runLane(["rebase", "conflicted-copy"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      "Error: 'conflicted-copy' is being merged or pulled; `lane merge conflicted-copy` or `lane remote pull conflicted-copy` finishes that first\n",
+    );
+  });
+});
+
+test("remote rebase with no arg from inside conflicted lane's local copy refuses with homecoming message", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, lane } = await setupRemoteFixture(tmp, {
+      handle: "conflicted-cwd",
+      branch: "feat/conflicted-cwd",
+    });
+
+    const localCopy = await addWorktree(
+      localRepo,
+      join(tmp, "local-repo__worktrees", "conflicted-cwd"),
+      "feat/conflicted-cwd",
+    );
+
+    const { ctx } = await createContext(localRepo, tmp);
+    await writeLane(ctx.local, {
+      ...lane,
+      homecoming: {
+        stage: "conflicted",
+        head: "deadbeef",
+        local: localCopy,
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+
+    const res = await runLane(["rebase"], { cwd: localCopy, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      "Error: 'conflicted-cwd' is being merged or pulled; `lane merge conflicted-cwd` or `lane remote pull conflicted-cwd` finishes that first\n",
+    );
+  });
+});
+
+test("remote rebase by handle on pulled lane with absent local copy refuses with homecoming message (not notFound)", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo } = await setupRemoteFixture(tmp, {
+      handle: "pulled-absent",
+      branch: "feat/pulled-absent",
+      homecoming: {
+        stage: "pulled",
+        head: "deadbeef",
+        local: join(tmp, "nonexistent-local-copy"),
+        createdBranch: true,
+        createdOnOrigin: false,
+      },
+    });
+
+    const res = await runLane(["rebase", "pulled-absent"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      "Error: 'pulled-absent' is being merged or pulled; `lane merge pulled-absent` or `lane remote pull pulled-absent` finishes that first\n",
+    );
+  });
 });
 
 test("remote rebase refuses when base branch has unpushed local commits (ensurePushed)", async () => {
@@ -590,5 +679,56 @@ test("remote rebase conflict exits 1 with guidance and leaves rebase state in pr
     expect(existsSync(join(wtGitDir, "rebase-merge")) || existsSync(join(wtGitDir, "rebase-apply"))).toBe(
       true,
     );
+  });
+});
+
+test("remote rebase refuses when remote worktree is checked out on a different branch", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, hostWorktree } = await setupRemoteFixture(tmp, {
+      handle: "topic",
+      branch: "topic",
+    });
+
+    const topicSha = await commitFile(hostWorktree, "topic.txt", "topic\n", "topic commit");
+    git(hostWorktree, ["checkout", "-b", "other"]);
+    const otherSha = await commitFile(hostWorktree, "other.txt", "other\n", "other commit");
+
+    await commitFile(localRepo, "upstream.txt", "from main\n", "advance main");
+    git(localRepo, ["push", "origin", "main"]);
+
+    const res = await runLane(["rebase", "topic"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("other");
+    expect(res.stderr).toContain("topic");
+    expect(res.stderr).toBe(
+      `Error: Remote worktree '${hostWorktree}' on 'buildbox' is on branch 'other', expected 'topic'.\n`,
+    );
+    expect(git(hostWorktree, ["rev-parse", "other"])).toBe(otherSha);
+    expect(git(hostWorktree, ["rev-parse", "topic"])).toBe(topicSha);
+  });
+});
+
+test("remote rebase refuses when remote worktree is in detached HEAD state", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, hostWorktree } = await setupRemoteFixture(tmp, {
+      handle: "topic",
+      branch: "topic",
+    });
+
+    const topicSha = await commitFile(hostWorktree, "topic.txt", "topic\n", "topic commit");
+    git(hostWorktree, ["checkout", "--detach", "HEAD"]);
+
+    await commitFile(localRepo, "upstream.txt", "from main\n", "advance main");
+    git(localRepo, ["push", "origin", "main"]);
+
+    const res = await runLane(["rebase", "topic"], { cwd: localRepo, rootDir: tmp });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe(
+      `Error: Remote worktree '${hostWorktree}' on 'buildbox' is in detached HEAD state, expected branch 'topic'.\n`,
+    );
+    expect(git(hostWorktree, ["rev-parse", "HEAD"])).toBe(topicSha);
+    expect(git(hostWorktree, ["rev-parse", "topic"])).toBe(topicSha);
   });
 });

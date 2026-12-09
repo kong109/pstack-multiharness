@@ -1,19 +1,45 @@
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import { LaneError } from "../errors.mjs";
 import {
+  currentBranch,
   defaultBranch,
   ensurePushed,
   fetchRemote,
   localBranchExists,
   mainWorktreeRoot,
+  normalizeGitPath,
   rebaseOnto,
 } from "../git.mjs";
-import { findTarget } from "../lanes.mjs";
+import { allLanes, findLane, findTarget } from "../lanes.mjs";
 
 /**
  * @typedef {import("../types.mjs").Config} Config
  * @typedef {import("../types.mjs").Context} Context
  * @typedef {import("../types.mjs").Target} Target
  */
+
+/**
+ * @param {string} targetPath
+ * @returns {Promise<string>}
+ */
+async function canonicalPath(targetPath) {
+  try {
+    return normalizeGitPath(await realpath(targetPath));
+  } catch {
+    return normalizeGitPath(resolve(targetPath));
+  }
+}
+
+/**
+ * @param {string} a
+ * @param {string} b
+ * @returns {Promise<boolean>}
+ */
+async function samePath(a, b) {
+  if (normalizeGitPath(resolve(a)) === normalizeGitPath(resolve(b))) return true;
+  return (await canonicalPath(a)) === (await canonicalPath(b));
+}
 
 /**
  * @param {string} worktree
@@ -74,14 +100,85 @@ export const command = {
     try {
       target = await findTarget(context, rawName);
     } catch (err) {
-      if (err instanceof LaneError && err.kind === "notFound") {
-        const label = rawName ?? context.cwd;
-        throw new LaneError(
-          "error",
-          `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
-        );
+      if (err instanceof LaneError && err.kind === "ambiguous" && rawName !== null) {
+        let candidate = null;
+        try {
+          const found = await findLane(context, rawName);
+          if (found.host !== "local" && found.homecoming !== null) {
+            candidate = found;
+          }
+        } catch {
+        }
+        if (!candidate) {
+          const { lanes } = await allLanes(context, { pulled: true });
+          const matches = lanes.filter(
+            (l) =>
+              l.host !== "local" &&
+              l.homecoming !== null &&
+              (l.handle === rawName || l.branch === rawName),
+          );
+          if (matches.length === 1) {
+            candidate = matches[0];
+          }
+        }
+        if (candidate) {
+          target = {
+            lane: candidate,
+            worktree: candidate.worktree,
+            branch: candidate.branch,
+            host: candidate.host,
+          };
+        } else {
+          throw err;
+        }
+      } else if (err instanceof LaneError && err.kind === "notFound") {
+        let pulled = null;
+        if (rawName !== null) {
+          const { lanes } = await allLanes(context, { pulled: true });
+          pulled =
+            lanes.find(
+              (l) =>
+                l.host !== "local" &&
+                l.homecoming?.stage === "pulled" &&
+                (l.handle === rawName || l.branch === rawName),
+            ) ?? null;
+        }
+        if (pulled) {
+          target = {
+            lane: pulled,
+            worktree: pulled.worktree,
+            branch: pulled.branch,
+            host: pulled.host,
+          };
+        } else {
+          const label = rawName ?? context.cwd;
+          throw new LaneError(
+            "error",
+            `Worktree '${label}' not found. Use 'lane list' to see available worktrees.`,
+          );
+        }
+      } else {
+        throw err;
       }
-      throw err;
+    }
+
+    if (rawName === null && target.host === "local" && !target.lane) {
+      const { lanes } = await allLanes(context, { pulled: true });
+      for (const l of lanes) {
+        if (
+          l.host !== "local" &&
+          l.homecoming?.local &&
+          (await samePath(l.homecoming.local, target.worktree))
+        ) {
+          target = {
+            lane: l,
+            worktree: l.worktree,
+            branch: l.branch,
+            host: l.host,
+          };
+          break;
+        }
+      }
     }
 
     if (!target.branch) {
@@ -115,8 +212,22 @@ export const command = {
 
       await ensurePushed(context.local, mainRoot, baseBranch);
 
-      context.stdout.write(`Rebasing '${branch}' onto '${baseBranch}' on '${lane.host}'...\n`);
       const hostIo = await context.ioFor(lane.host, lane.mux);
+      const hostBranch = await currentBranch(hostIo, lane.worktree);
+      if (!hostBranch) {
+        throw new LaneError(
+          "error",
+          `Remote worktree '${lane.worktree}' on '${lane.host}' is in detached HEAD state, expected branch '${branch}'.`,
+        );
+      }
+      if (hostBranch !== branch) {
+        throw new LaneError(
+          "error",
+          `Remote worktree '${lane.worktree}' on '${lane.host}' is on branch '${hostBranch}', expected '${branch}'.`,
+        );
+      }
+
+      context.stdout.write(`Rebasing '${branch}' onto '${baseBranch}' on '${lane.host}'...\n`);
       await fetchRemote(hostIo, lane.worktree, "origin", {
         refspec: `refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`,
       });

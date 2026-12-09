@@ -244,6 +244,7 @@ type OpenOpts = {
   mode: "window" | "session";      // a window in the caller's session, or a session of its own
   after?: "current" | "last";      // where a new window goes: `window_placement` after_current or rightmost
   group?: { project: string };     // `session_grouping: source_tab`: lanes started from one tab share a session, which the driver names from that tab's label, or `project` when the tab has the multiplexer's default label
+  parentSession?: string | null;   // applies only with `mode: "window"`. A non-empty string names a session by its name. The driver opens the window in that session and creates the session first when none has that name. Absent or `null` keeps the configured default session, else the caller's session. A per-open value wins over the configured default. With `mode: "session"` and a non-empty `parentSession`, `open` rejects. Drivers pass it as one argument like `name`, never interpolated into a shell command string. The ref `open` returns lets the caller record the session the window landed in (`Lane.parentSession`).
   focus: boolean;                  // false leaves the caller's view where it is
 };
 

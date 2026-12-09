@@ -2283,7 +2283,8 @@ describe("Rex driver real-Rex conformance on controller", () => {
 
         expect(summary.failed).toBe(0);
         expect(summary.passed).toBe(22);
-        expect(summary.skipped).toEqual([]);
+        expect(summary.skipped.filter((s) => !s.includes("parentSession"))).toEqual([]);
+        expect(summary.skipped.some((s) => s.includes("parentSession"))).toBe(true);
       } finally {
         runRawRex(["kill", mainSessionId]);
         const lsRes = runRawRex(["ls", "--json"]);

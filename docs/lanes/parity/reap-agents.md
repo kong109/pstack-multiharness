@@ -15,8 +15,8 @@ Positional arguments: none.
 
 | Code | Condition | Workrex source | Verdict |
 |---|---|---|---|
-| `0` | No agents matched the threshold, dry-run listing completed, or `--force` exited every matching agent. | `src/command/reap_agents.rs:17-23,79-80` | carry |
-| `1` | With `--force`, one or more matching agents failed to exit after `C-c` and `C-d` (or raised a driver error). | `src/command/reap_agents.rs:81-83` | carry |
+| `0` | All local lanes were inspected with no discovery errors, and either no agents matched the threshold, dry-run listing completed, or `--force` exited every matching agent. | `src/command/reap_agents.rs:17-23,79-80` | carry |
+| `1` | One or more local lanes failed status inspection (in dry-run or `--force`), or with `--force` one or more matching agents failed to exit after `C-c` and `C-d` (or raised a driver error). | `src/command/reap_agents.rs:81-83` | carry |
 | `2` | CLI usage error (unknown flag, extra positional argument, missing `--hours` value, or `--hours` < 1 / non-integer). | `src/cli.rs:716-724` | carry |
 
 ## Output
@@ -30,9 +30,12 @@ Elapsed ages use `formatElapsed(ms, "coarse")` (`45s`, `5m`, `2h`, `2h 5m`, `24h
 | No matching agents | stdout | `No agents older than <threshold>` (e.g. `No agents older than 24h`) |
 | Dry run (per matching agent) | stdout | `Would exit <session> in <worktree> (<age>, <status>, <title>)` |
 | Dry run footer | stdout | `Run with -f/--force to exit these agents.` |
+| Inspection failed (dry run or `--force`) | stdout | `Failed to inspect <session> in <worktree>: <reason>` |
 | Force exit succeeded | stdout | `Exited <session> in <worktree> (<age>, <status>, <title>)` |
 | Force exit failed | stdout | `Failed to exit <session> in <worktree>: <reason>` |
-| Summary error after any failure | stderr | `Error: failed to exit <N> agent(s)` |
+| Summary error after inspection failure only | stderr | `Error: failed to inspect <N> agent(s)` |
+| Summary error after exit failure only | stderr | `Error: failed to exit <M> agent(s)` |
+| Summary error after both inspection and exit failures | stderr | `Error: failed to inspect <N> and exit <M> agent(s)` |
 
 Field formatting:
 - `<session>`: the lane's `session` reference (analogous to Workrex's `pane_id`).

@@ -694,7 +694,7 @@ describe("lane reap-agents", () => {
     expect(resSingle.code).toBe(1);
     expect(resSingle.stdout).toContain(`Failed to inspect ${badA.session} in bad-a: status unavailable for bad-a`);
     expect(resSingle.stdout).toContain(`Exited ${goodB.session} in good-b (48h, done, -)`);
-    expect(resSingle.stderr).toContain("Error: failed to exit 1 agent(s)");
+    expect(resSingle.stderr).toContain("Error: failed to inspect 1 agent(s)");
     expect(await fxSingle.driver.status(goodB.session)).toBeNull();
 
     const fxBatch = await createFixture({ driverOptions: { statusMany: true } });
@@ -761,5 +761,76 @@ describe("lane reap-agents", () => {
       { session: slow.session, keys: ["C-c"] },
       { session: slow.session, keys: ["C-d"] },
     ]);
+  });
+
+  test("bounds pollForExit even when an in-flight driver.status call hangs past the deadline", async () => {
+    const fx = await createFixture({ driverOptions: { ignoreSigint: true } });
+    const hung = await fx.addLane("hung-lane", {
+      observation: {
+        state: "working",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    let statusCalls = 0;
+    const origStatus = fx.driver.status.bind(fx.driver);
+    fx.driver.status = async (session) => {
+      statusCalls++;
+      if (statusCalls >= 2) {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      return origStatus(session);
+    };
+
+    const start = performance.now();
+    let caught;
+    try {
+      await runReapAgents(
+        fx.ctx,
+        { force: true },
+        { pollAttempts: 20, pollIntervalMs: 100, pollDeadlineMs: 250 },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    const elapsed = performance.now() - start;
+    expect(caught).toBeInstanceOf(LaneError);
+    expect(elapsed).toBeLessThan(1200);
+    expect(fx.driver.calls.keys.filter((k) => k.session === hung.session)).toEqual([
+      { session: hung.session, keys: ["C-c"] },
+      { session: hung.session, keys: ["C-d"] },
+    ]);
+  });
+
+  test("reports separate inspect and exit failure counts when both occur in --force", async () => {
+    const fx = await createFixture({ driverOptions: { statusMany: false, ignoreSigint: true } });
+    const badInspect = await fx.addLane("bad-inspect", {
+      observation: {
+        state: "done",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    await fx.addLane("stubborn-exit", {
+      observation: {
+        state: "working",
+        activeAt: isoAgo(48 * 3600),
+        changedAt: isoAgo(48 * 3600),
+      },
+    });
+    const origStatus = fx.driver.status.bind(fx.driver);
+    fx.driver.status = async (session) => {
+      if (session === badInspect.session) throw new Error("inspect broke");
+      return origStatus(session);
+    };
+
+    let caught;
+    try {
+      await runReapAgents(fx.ctx, { force: true }, { pollAttempts: 2, pollIntervalMs: 1 });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(LaneError);
+    expect(caught?.message).toBe("failed to inspect 1 and exit 1 agent(s)");
   });
 });

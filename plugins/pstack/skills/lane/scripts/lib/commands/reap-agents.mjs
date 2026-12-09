@@ -77,6 +77,41 @@ function sleep(ms) {
 }
 
 /**
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {number} remainingMs
+ * @returns {Promise<{ timedOut: true } | { timedOut: false, value: T }>}
+ */
+function raceWithDeadline(promise, remainingMs) {
+  if (remainingMs <= 0) {
+    promise.catch(() => {});
+    return Promise.resolve({ timedOut: true });
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ timedOut: true });
+    }, remainingMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ timedOut: false, value });
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
  * @param {LaneDriver} driver
  * @param {string} session
  * @param {number} attempts
@@ -87,11 +122,15 @@ function sleep(ms) {
 async function pollForExit(driver, session, attempts, intervalMs, deadlineMs) {
   const deadline = performance.now() + deadlineMs;
   for (let i = 0; i < attempts; i++) {
-    const seen = await driver.status(session);
-    if (seen === null) return true;
-    const remaining = deadline - performance.now();
-    if (i + 1 >= attempts || remaining <= 0) break;
-    await sleep(Math.min(intervalMs, remaining));
+    const remainingBefore = deadline - performance.now();
+    if (i > 0 && remainingBefore <= 0) break;
+    const budget = Math.max(1, remainingBefore);
+    const res = await raceWithDeadline(driver.status(session), budget);
+    if (res.timedOut) return false;
+    if (res.value === null) return true;
+    const remainingAfter = deadline - performance.now();
+    if (i + 1 >= attempts || remainingAfter <= 0) break;
+    await sleep(Math.min(intervalMs, remainingAfter));
   }
   return false;
 }
@@ -148,7 +187,8 @@ export async function runReapAgents(context, args, opts = {}) {
     group.push(lane);
   }
 
-  let failures = 0;
+  let inspectFailures = 0;
+  let exitFailures = 0;
   /** @type {Map<Lane, { driver: LaneDriver, seen: AgentObservation | null }>} */
   const observations = new Map();
   for (const [mux, muxLanes] of byMux) {
@@ -159,7 +199,7 @@ export async function runReapAgents(context, args, opts = {}) {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       for (const lane of muxLanes) {
-        failures++;
+        inspectFailures++;
         context.stdout.write(
           `Failed to inspect ${lane.session} in ${worktreeLabel(lane)}: ${reason}\n`,
         );
@@ -188,7 +228,7 @@ export async function runReapAgents(context, args, opts = {}) {
           const seen = await driver.status(/** @type {string} */ (lane.session));
           observations.set(lane, { driver, seen });
         } catch (err) {
-          failures++;
+          inspectFailures++;
           const reason = err instanceof Error ? err.message : String(err);
           context.stdout.write(
             `Failed to inspect ${lane.session} in ${worktreeLabel(lane)}: ${reason}\n`,
@@ -225,8 +265,8 @@ export async function runReapAgents(context, args, opts = {}) {
   }
 
   if (selected.length === 0) {
-    if (failures > 0) {
-      throw new LaneError("error", `failed to inspect ${failures} agent(s)`);
+    if (inspectFailures > 0) {
+      throw new LaneError("error", `failed to inspect ${inspectFailures} agent(s)`);
     }
     context.stdout.write(`No agents older than ${formatElapsed(thresholdSecs * 1000, "coarse")}\n`);
     return 0;
@@ -239,8 +279,8 @@ export async function runReapAgents(context, args, opts = {}) {
       );
     }
     context.stdout.write("Run with -f/--force to exit these agents.\n");
-    if (failures > 0) {
-      throw new LaneError("error", `failed to inspect ${failures} agent(s)`);
+    if (inspectFailures > 0) {
+      throw new LaneError("error", `failed to inspect ${inspectFailures} agent(s)`);
     }
     return 0;
   }
@@ -257,20 +297,29 @@ export async function runReapAgents(context, args, opts = {}) {
           `Exited ${item.session} in ${item.worktree} (${item.age}, ${item.status}, ${item.title})\n`,
         );
       } else {
-        failures++;
+        exitFailures++;
         context.stdout.write(
           `Failed to exit ${item.session} in ${item.worktree}: agent did not exit after C-c and C-d\n`,
         );
       }
     } catch (err) {
-      failures++;
+      exitFailures++;
       const reason = err instanceof Error ? err.message : String(err);
       context.stdout.write(`Failed to exit ${item.session} in ${item.worktree}: ${reason}\n`);
     }
   }
 
-  if (failures > 0) {
-    throw new LaneError("error", `failed to exit ${failures} agent(s)`);
+  if (inspectFailures > 0 && exitFailures > 0) {
+    throw new LaneError(
+      "error",
+      `failed to inspect ${inspectFailures} and exit ${exitFailures} agent(s)`,
+    );
+  }
+  if (inspectFailures > 0) {
+    throw new LaneError("error", `failed to inspect ${inspectFailures} agent(s)`);
+  }
+  if (exitFailures > 0) {
+    throw new LaneError("error", `failed to exit ${exitFailures} agent(s)`);
   }
   return 0;
 }

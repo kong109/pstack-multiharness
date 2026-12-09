@@ -156,6 +156,50 @@ const DEFAULT_AUTO_NAME_SYSTEM_PROMPT =
 const FOREACH_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 
+const REMOTE_PREPARE_SCRIPT = [
+  "(()=>{",
+  'const fs=require("node:fs"),{spawnSync}=require("node:child_process");',
+  "const p=JSON.parse(process.argv[1]);",
+  'const env=Object.assign({},process.env,{GIT_TERMINAL_PROMPT:"0"});',
+  "const opts={encoding:\"utf8\",env,maxBuffer:64*1024*1024};",
+  'const git=(a)=>spawnSync("git",["-C",p.repo,...a],opts);',
+  'const gitRo=(a)=>spawnSync("git",["--no-optional-locks","-C",p.repo,...a],opts);',
+  'const write=(o)=>process.stdout.write(JSON.stringify(o));',
+  'const clip=(s)=>String(s||"").trim().slice(-16384);',
+  'const detail=(r)=>(clip(r.stderr)||clip(r.stdout)||("exit "+r.status));',
+  'const fetched=git(["fetch","origin"]);',
+  'if(fetched.error){write({spawnError:fetched.error.message||String(fetched.error)});return;}',
+  'if(fetched.status!==0){write({fetchError:"git fetch origin: "+detail(fetched)});return;}',
+  'let wtState="missing";',
+  "try{const s=fs.lstatSync(p.wtDir);wtState=s.isDirectory()?(fs.readdirSync(p.wtDir).length===0?\"empty\":\"nonempty\"):\"file\";}catch(e){if(!e||e.code!==\"ENOENT\"){write({inspectError:String(e&&e.message||e)});return;}}",
+  'if(wtState!=="missing"){write({wtState});return;}',
+  'const brCheck=gitRo(["show-ref","--verify","--quiet","refs/heads/"+p.branch]);',
+  'if(brCheck.error){write({spawnError:brCheck.error.message||String(brCheck.error)});return;}',
+  "const branchExisted=brCheck.status===0;",
+  "const out={wtState,branchExisted};",
+  "if(p.remoteBranchSpec){",
+  '  const ref="refs/remotes/"+p.remoteBranchSpec.remote+"/"+p.remoteBranchSpec.branch;',
+  '  const refCheck=gitRo(["rev-parse","--verify","--quiet",ref]);',
+  '  if(refCheck.error){write({spawnError:refCheck.error.message||String(refCheck.error)});return;}',
+  "  if(refCheck.status!==0){",
+  '    const rf=git(["fetch",p.remoteBranchSpec.remote,"refs/heads/"+p.remoteBranchSpec.branch+":"+ref]);',
+  '    if(rf.error){write({spawnError:rf.error.message||String(rf.error)});return;}',
+  '    if(rf.status!==0){write({fetchError:"git fetch "+p.remoteBranchSpec.remote+": "+detail(rf)});return;}',
+  "  }",
+  "  if(branchExisted){",
+  '    const ls=gitRo(["rev-parse","--verify","--quiet","refs/heads/"+p.branch]);',
+  '    const rs=gitRo(["rev-parse","--verify","--quiet",ref]);',
+  '    out.localSha=ls.status===0?String(ls.stdout||"").trim():null;',
+  '    out.remoteSha=rs.status===0?String(rs.stdout||"").trim():null;',
+  "  }",
+  "}else if(!branchExisted){",
+  '  out.originBaseExists=gitRo(["rev-parse","--verify","--quiet","refs/remotes/origin/"+p.base]).status===0;',
+  '  out.baseExists=out.originBaseExists?false:gitRo(["rev-parse","--verify","--quiet",p.base]).status===0;',
+  "}",
+  "write(out);",
+  "})();",
+].join("");
+
 /**
  * @param {string} a
  * @param {string} b
@@ -2861,35 +2905,58 @@ async function createRemoteLane(context, params) {
     url: originUrl ?? undefined,
   });
 
-  await fetchRemote(hostIo, remoteRepo, "origin");
-
   const remoteWtDir = worktreePath(remoteRepo, handle, {
     worktreeDir: null,
     projectName: repoDirName,
   });
 
-  const remoteState = await inspectPath(hostIo, remoteWtDir);
-  if (remoteState !== "missing") {
+  const prepRes = await hostIo.exec([
+    "node",
+    "-e",
+    REMOTE_PREPARE_SCRIPT,
+    "--",
+    JSON.stringify({
+      repo: remoteRepo,
+      wtDir: remoteWtDir,
+      branch,
+      base,
+      remoteBranchSpec,
+    }),
+  ]);
+  if (prepRes.code !== 0) {
+    throw new LaneError(
+      "error",
+      `Failed to prepare remote repository '${remoteRepo}' on '${host}': ${prepRes.stderr.trim() || prepRes.stdout.trim() || `exit ${prepRes.code}`}`,
+    );
+  }
+  let prep;
+  try {
+    prep = JSON.parse(prepRes.stdout);
+  } catch {
+    throw new LaneError("error", `Failed to parse remote repository probe for '${remoteRepo}' on '${host}'`);
+  }
+  if (prep.spawnError) {
+    throw new LaneError("error", `failed to run "git": ${prep.spawnError}`);
+  }
+  if (prep.fetchError) {
+    throw new LaneError("error", prep.fetchError);
+  }
+  if (prep.inspectError) {
+    throw new LaneError("error", `inspect '${remoteWtDir}': ${prep.inspectError}`);
+  }
+  if (prep.wtState !== "missing") {
     throw new LaneError(
       "error",
       `Worktree path '${remoteWtDir}' already exists on '${host}'; run \`lane remote gc ${host}\` to clean up leftover trees`,
     );
   }
 
-  const remoteBranchExisted = await localBranchExists(hostIo, remoteRepo, branch);
+  const remoteBranchExisted = Boolean(prep.branchExisted);
   let remoteStartRef = base;
   let trackUpstream = false;
   if (remoteBranchSpec !== null) {
-    const remoteTrackingRef = `refs/remotes/${remoteBranchSpec.remote}/${remoteBranchSpec.branch}`;
-    if (!(await branchExists(hostIo, remoteRepo, remoteTrackingRef))) {
-      await fetchRemote(hostIo, remoteRepo, remoteBranchSpec.remote, {
-        refspec: `refs/heads/${remoteBranchSpec.branch}:${remoteTrackingRef}`,
-      });
-    }
     if (remoteBranchExisted) {
-      const localSha = await revParse(hostIo, remoteRepo, `refs/heads/${branch}`);
-      const remoteSha = await revParse(hostIo, remoteRepo, remoteTrackingRef);
-      if (localSha && remoteSha && localSha !== remoteSha) {
+      if (prep.localSha && prep.remoteSha && prep.localSha !== prep.remoteSha) {
         throw new LaneError(
           "error",
           `Local branch '${branch}' already exists on '${host}' and points to a different commit than '${remoteBranchSpec.remote}/${remoteBranchSpec.branch}'`,
@@ -2900,9 +2967,9 @@ async function createRemoteLane(context, params) {
       trackUpstream = true;
     }
   } else if (!remoteBranchExisted) {
-    if (await branchExists(hostIo, remoteRepo, `refs/remotes/origin/${base}`)) {
+    if (prep.originBaseExists) {
       remoteStartRef = `refs/remotes/origin/${base}`;
-    } else if (await branchExists(hostIo, remoteRepo, base)) {
+    } else if (prep.baseExists) {
       remoteStartRef = base;
     }
   }

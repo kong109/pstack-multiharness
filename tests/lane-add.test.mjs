@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
 import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
+import { createDriver as createRexDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs";
 import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { listPointers, readLane } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
 
@@ -1467,4 +1468,262 @@ describe("lane add", () => {
     expect(await h.run(["add", "-a", "reviewer", "review"])).toBe(0);
     expect(h.driver.calls.open).toHaveLength(1);
   });
+
+  test("lane add --mux rex --remote keeps Rex round trips bounded (regression #337)", async () => {
+    const root = makeTempDir("lane-add-rex-budget-");
+    const { repoDir } = initRepoWithOrigin(root, "budget-proj");
+    const remoteProjectsDir = join(root, "remote-projects");
+    const remoteHome = join(root, "remote-home");
+    mkdirSync(remoteProjectsDir, { recursive: true });
+    mkdirSync(remoteHome, { recursive: true });
+
+    const configDir = join(root, "config");
+    const stateDir = join(root, "state");
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    writeUserConfig(
+      configDir,
+      [
+        "mode: window",
+        "hosts:",
+        "  box:",
+        "    rex: box-rex",
+        "    os: linux",
+        `    projects: "${remoteProjectsDir}"`,
+      ].join("\n"),
+    );
+
+    const runInstrumentedRemoteAdd = async (branchName, { cleanState = false } = {}) => {
+      const runStateDir = cleanState ? makeTempDir("lane-add-rex-state-") : stateDir;
+      /** @type {Array<{ kind: string, args: string[] }>} */
+      const rexCalls = [];
+      /** @type {Map<string, string>} */
+      const blockOutputs = new Map();
+      let blockSeq = 0;
+      let winSeq = 0;
+
+      const transport = {
+        async run(args) {
+          let i = 0;
+          if (args[i] === "--autostart=false") i += 1;
+          if (args[i] === "-S") i += 2;
+          const sub = args.slice(i);
+          const kind =
+            sub[0] === "api" && sub[1] === "call"
+              ? `api call ${sub[sub[2] === "-s" ? 4 : 2]}`
+              : sub[0] === "block" || sub[0] === "session" || sub[0] === "window"
+                ? `${sub[0]} ${sub[1] ?? ""}`.trim()
+                : (sub[0] ?? "unknown");
+          rexCalls.push({ kind, args: [...args] });
+
+          if (sub[0] === "whoami") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ api_revision: 31, instance_id: "inst-budget" }),
+              stderr: "",
+            };
+          }
+          if (sub[0] === "ls") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                sessions: [{ session_id: "session:s1", label: "work" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (sub[0] === "session" && sub[1] === "inspect") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                session_id: sub[2],
+                label: "work",
+                windows: [],
+              }),
+              stderr: "",
+            };
+          }
+          if (sub[0] === "api" && sub[1] === "call") {
+            const methodIdx = sub[2] === "-s" ? 4 : 2;
+            const method = sub[methodIdx];
+            const payload = JSON.parse(sub[methodIdx + 1] ?? "{}");
+            if (method === "session.new_block") {
+              const bid = `block:b${++blockSeq}`;
+              const cmd = payload.options?.command ?? [];
+              const res = spawnSync(cmd[0], cmd.slice(1), {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+                env: { ...process.env, HOME: remoteHome },
+              });
+              blockOutputs.set(bid, res.stdout ?? "");
+              return { code: 0, stdout: JSON.stringify({ block_id: bid }), stderr: "" };
+            }
+            if (method === "session.create") {
+              const sid = `session:sc${++winSeq}`;
+              const wid = `window:w${winSeq}`;
+              const bid = `block:w${winSeq}`;
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  session_id: sid,
+                  initial_windows: [{ window_id: wid, block_ids: [bid, `${bid}-2`] }],
+                }),
+                stderr: "",
+              };
+            }
+            if (method === "session.new_window") {
+              const wid = `window:w${++winSeq}`;
+              const bid = `block:w${winSeq}`;
+              return {
+                code: 0,
+                stdout: JSON.stringify({ window_id: wid, block_ids: [bid, `${bid}-2`] }),
+                stderr: "",
+              };
+            }
+          }
+          if (sub[0] === "wait") {
+            return { code: 0, stdout: JSON.stringify({ exit_code: 0 }), stderr: "" };
+          }
+          if (sub[0] === "capture") {
+            const bIdx = sub.indexOf("-b");
+            const bid = bIdx >= 0 ? sub[bIdx + 1] : "";
+            return { code: 0, stdout: blockOutputs.get(bid) ?? "", stderr: "" };
+          }
+          if (sub[0] === "block" && sub[1] === "close") {
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          if (sub[0] === "cp") {
+            const localPath = sub[sub.length - 2];
+            const remoteSpec = sub[sub.length - 1];
+            const hostPath = remoteSpec.startsWith(":") ? remoteSpec.slice(1) : remoteSpec;
+            const data = readFileSync(localPath);
+            writeFileSync(hostPath, data);
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          throw new Error(`unexpected rex call in budget test: ${args.join(" ")}`);
+        },
+        spawnStream() {
+          throw new Error("spawnStream not expected in add");
+        },
+      };
+
+      const rexDriver = createRexDriver({
+        transport,
+        env: { ...process.env, HOME: remoteHome, REX_BLOCK: "" },
+        execNodeBin: process.execPath,
+      });
+
+      const stdoutChunks = [];
+      const stderrChunks = [];
+      const ctx = defaultContext({
+        cwd: repoDir,
+        home: root,
+        dirs: { config: configDir, state: runStateDir },
+        env: {
+          ...process.env,
+          HOME: root,
+          XDG_CONFIG_HOME: configDir,
+          XDG_STATE_HOME: runStateDir,
+          REX_BLOCK: "",
+        },
+        stdout: { write: (s) => stdoutChunks.push(s) },
+        stderr: { write: (s) => stderrChunks.push(s) },
+        driverFor: async (mux) => {
+          if (mux !== "rex") throw new Error(`unexpected mux ${mux}`);
+          return rexDriver;
+        },
+        stdin: "",
+      });
+
+      const exitCode = await main(
+        ["add", "--mux", "rex", "--remote", "box", "--background", "-C", branchName],
+        ctx,
+      );
+      return {
+        exitCode,
+        stdout: stdoutChunks.join(""),
+        stderr: stderrChunks.join(""),
+        rexCalls,
+      };
+    };
+
+    // 1. Fresh clone + first trust write
+    const fresh = await runInstrumentedRemoteAdd("rem-fresh");
+    expect(fresh.stderr).toBe("");
+    expect(fresh.exitCode).toBe(0);
+    expect(fresh.stdout).toContain("Successfully created remote workspace and rex window for 'rem-fresh' on 'box'");
+    const freshWt = join(remoteProjectsDir, "budget-proj__worktrees", "rem-fresh");
+    expect(existsSync(freshWt)).toBe(true);
+    expect((await readLane(defaultContext().local, freshWt))?.handle).toBe("rem-fresh");
+    expect(
+      spawnSync("git", ["-C", join(remoteProjectsDir, "budget-proj"), "config", "--get", "branch.rem-fresh.remote"], {
+        encoding: "utf8",
+      }).status,
+    ).not.toBe(0);
+    expect(fresh.rexCalls.filter((c) => c.kind === "ls").length).toBeLessThanOrEqual(1);
+    expect(fresh.rexCalls.length).toBeLessThanOrEqual(36);
+
+    // 2. Existing clone + already-trusted store (steady state, clean pointer dir)
+    const steady = await runInstrumentedRemoteAdd("rem-steady", { cleanState: true });
+    expect(steady.stderr).toBe("");
+    expect(steady.exitCode).toBe(0);
+    expect(steady.stdout).toContain("Successfully created remote workspace and rex window for 'rem-steady' on 'box'");
+    const steadyWt = join(remoteProjectsDir, "budget-proj__worktrees", "rem-steady");
+    expect(existsSync(steadyWt)).toBe(true);
+    expect((await readLane(defaultContext().local, steadyWt))?.handle).toBe("rem-steady");
+    expect(steady.rexCalls.filter((c) => c.kind === "ls").length).toBeLessThanOrEqual(1);
+    expect(steady.rexCalls.filter((c) => c.kind === "api call session.new_block").length).toBeLessThanOrEqual(5);
+    expect(steady.rexCalls.length).toBeLessThanOrEqual(28);
+  }, 20_000);
+
+  test("lane add --remote handles >1 MiB git fetch stderr in REMOTE_PREPARE_SCRIPT without ENOBUFS", async () => {
+    const root = makeTempDir("lane-add-remote-big-fetch-");
+    const { repoDir } = initRepoWithOrigin(root, "big-fetch-proj");
+    const remoteProjectsDir = join(root, "remote-projects");
+    mkdirSync(remoteProjectsDir, { recursive: true });
+
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+    const noisyBin = join(root, "noisy-bin");
+    mkdirSync(noisyBin, { recursive: true });
+    writeExecutableScript(
+      join(noisyBin, "git"),
+      [
+        "#!/bin/sh",
+        'case " $* " in *" fetch "*)',
+        `  "${process.execPath}" -e 'process.stderr.write("r".repeat(1200 * 1024) + "\\n")'`,
+        "  ;;",
+        "esac",
+        `exec "${realGit}" "$@"`,
+      ].join("\n"),
+    );
+
+    const h = makeHarness({ root, repoDir, stdin: "" });
+    writeUserConfig(
+      h.configDir,
+      [
+        "hosts:",
+        "  box:",
+        "    rex: box-rex",
+        "    os: linux",
+        `    projects: "${remoteProjectsDir}"`,
+      ].join("\n"),
+    );
+    const origIoFor = h.ctx.ioFor;
+    h.ctx.ioFor = async (host, mux) => {
+      const io = await origIoFor(host, mux);
+      if (host === "local") return io;
+      return {
+        ...io,
+        exec(argv, opts) {
+          return io.exec(argv, {
+            ...opts,
+            env: { ...(opts?.env ?? {}), PATH: `${noisyBin}:${process.env.PATH}` },
+          });
+        },
+      };
+    };
+
+    expect(await h.run(["add", "--remote", "box", "--background", "-C", "big-fetch"])).toBe(0);
+    expect(existsSync(join(remoteProjectsDir, "big-fetch-proj__worktrees", "big-fetch"))).toBe(true);
+  }, 20_000);
 });

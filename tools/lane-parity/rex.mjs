@@ -785,20 +785,21 @@ export async function verifyRexPaneIsolation({
           );
         }
         cmd = [
-          `set "_LP_W=" & set "_LP_L="`,
-          `& (for /f "delims=" %i in ('where workrex 2^>nul') do @if not defined _LP_W set "_LP_W=%i")`,
-          `& (for /f "delims=" %i in ('where lane 2^>nul') do @if not defined _LP_L set "_LP_L=%i")`,
-          `& > "${tmpFile}" echo HOME=%HOME%`,
-          `& >> "${tmpFile}" echo XDG_CONFIG_HOME=%XDG_CONFIG_HOME%`,
-          `& >> "${tmpFile}" echo XDG_STATE_HOME=%XDG_STATE_HOME%`,
-          `& >> "${tmpFile}" echo XDG_CACHE_HOME=%XDG_CACHE_HOME%`,
-          `& >> "${tmpFile}" echo REX_SERVER=%REX_SERVER%`,
-          `& >> "${tmpFile}" echo GIT_CONFIG_GLOBAL=%GIT_CONFIG_GLOBAL%`,
-          `& >> "${tmpFile}" echo GIT_CONFIG_NOSYSTEM=%GIT_CONFIG_NOSYSTEM%`,
-          `& >> "${tmpFile}" echo WORKREX=%_LP_W%`,
-          `& >> "${tmpFile}" echo LANE=%_LP_L%`,
-          `& move /Y "${tmpFile}" "${outFile}"`,
-        ].join(" ");
+          `set "_LP_W="`,
+          `set "_LP_L="`,
+          `for /f "delims=" %i in ('where workrex 2^>nul') do @if not defined _LP_W set "_LP_W=%i"`,
+          `for /f "delims=" %i in ('where lane 2^>nul') do @if not defined _LP_L set "_LP_L=%i"`,
+          `> "${tmpFile}" echo HOME=%HOME%`,
+          `>> "${tmpFile}" echo XDG_CONFIG_HOME=%XDG_CONFIG_HOME%`,
+          `>> "${tmpFile}" echo XDG_STATE_HOME=%XDG_STATE_HOME%`,
+          `>> "${tmpFile}" echo XDG_CACHE_HOME=%XDG_CACHE_HOME%`,
+          `>> "${tmpFile}" echo REX_SERVER=%REX_SERVER%`,
+          `>> "${tmpFile}" echo GIT_CONFIG_GLOBAL=%GIT_CONFIG_GLOBAL%`,
+          `>> "${tmpFile}" echo GIT_CONFIG_NOSYSTEM=%GIT_CONFIG_NOSYSTEM%`,
+          `if defined _LP_W (>> "${tmpFile}" echo WORKREX=%_LP_W%) else (>> "${tmpFile}" echo WORKREX=)`,
+          `if defined _LP_L (>> "${tmpFile}" echo LANE=%_LP_L%) else (>> "${tmpFile}" echo LANE=)`,
+          `move /Y "${tmpFile}" "${outFile}"`,
+        ].join("\r\n");
       } else {
         cmd = [
           `$w = (Get-Command workrex -ErrorAction SilentlyContinue | Select-Object -First 1).Source;`,

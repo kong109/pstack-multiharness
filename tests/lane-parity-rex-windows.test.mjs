@@ -28,6 +28,7 @@ import {
   assertRunOwnedSocket,
   createRexAdapter,
   createShortSocketDir,
+  verifyRexPaneIsolation,
 } from "../tools/lane-parity/rex.mjs";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -653,8 +654,17 @@ describe("lane-parity closed per-OS shell, SystemRoot, PATH, and env refusal tab
     const serverDirs = makeServerDirs(join(root, "srv"));
     const socketDir = makeTempDir("lp-win356-sock-");
 
-    const sourceUpper = readSourceEnv({ SystemRoot: "C:\\WINDOWS" });
+    const sourceUpper = readSourceEnv({ SystemRoot: "C:\\WINDOWS" }, { platform: "win32" });
     expect(sourceUpper.SYSTEMROOT).toBe("C:\\WINDOWS");
+    expect(readSourceEnv({ systemroot: "C:\\Windows", Path: "C:\\Windows\\System32" }, { platform: "win32" })).toMatchObject({
+      SYSTEMROOT: "C:\\Windows",
+      PATH: "C:\\Windows\\System32",
+    });
+    for (const posixPlatform of ["darwin", "linux"]) {
+      const posixSource = readSourceEnv({ Path: "/bin", SystemRoot: "C:\\Windows" }, { platform: posixPlatform });
+      expect(posixSource.PATH).toBeUndefined();
+      expect("SYSTEMROOT" in posixSource).toBe(false);
+    }
 
     const serverEnvDefault = buildRexServerEnv({
       serverDirs,
@@ -735,6 +745,74 @@ describe("lane-parity closed per-OS shell, SystemRoot, PATH, and env refusal tab
     expect(cmdPayloads[0].initial_windows[0].layout.block.options.command).toEqual([cmdWinShell]);
 
     expect(resolveWindowsSystemRoot({ SYSTEMROOT: "C:\\\\" }, { dirExists: (p) => p === "C:\\" })).toBe("C:\\");
+    expect(resolveWindowsSystemRoot({ systemroot: FAKE_WIN_SYSTEM_ROOT }, { dirExists: fakeWinDirExists })).toBe(FAKE_WIN_SYSTEM_ROOT);
     expect(getWindowsSystemPathDirs("C:\\")[1]).toBe("C:\\");
+  });
+
+  test("verifyRexPaneIsolation cmd.exe branch uses newline-delimited commands with no trailing echo spaces and defined checks", async () => {
+    const root = makeTempDir("lp-win356-cmd-probe-");
+    const probeDir = join(root, "probe");
+    const serverEnv = {
+      HOME: join(root, "h"),
+      XDG_CONFIG_HOME: join(root, "c"),
+      XDG_STATE_HOME: join(root, "s"),
+      XDG_CACHE_HOME: join(root, "k"),
+      REX_SERVER: validPipe,
+      GIT_CONFIG_GLOBAL: join(root, "c", "gitconfig"),
+      GIT_CONFIG_NOSYSTEM: "1",
+      SHELL: cmdWinShell,
+    };
+
+    const written = [];
+    const fakeAdapter = {
+      createSession: () => ({ sessionId: "s1" }),
+      createCasePane: () => ({ sessionId: "s1", windowId: "w1", blockId: "b1" }),
+      resetSessions: () => {},
+      blockCall: (_blockId, method, args) => {
+        if (method === "write") {
+          written.push(args.data);
+          writeFileSync(
+            join(probeDir, "pane-isolation.env"),
+            [
+              `HOME=${serverEnv.HOME}`,
+              `XDG_CONFIG_HOME=${serverEnv.XDG_CONFIG_HOME}`,
+              `XDG_STATE_HOME=${serverEnv.XDG_STATE_HOME}`,
+              `XDG_CACHE_HOME=${serverEnv.XDG_CACHE_HOME}`,
+              `REX_SERVER=${serverEnv.REX_SERVER}`,
+              `GIT_CONFIG_GLOBAL=${serverEnv.GIT_CONFIG_GLOBAL}`,
+              `GIT_CONFIG_NOSYSTEM=${serverEnv.GIT_CONFIG_NOSYSTEM}`,
+              "WORKREX=",
+              "LANE=",
+            ].join("\r\n") + "\r\n",
+            "utf8",
+          );
+        }
+        return {};
+      },
+    };
+
+    const report = await verifyRexPaneIsolation({
+      rexAdapter: fakeAdapter,
+      serverEnv,
+      probeDir,
+      prefix: "356",
+      platform: "win32",
+    });
+    expect(report.REX_SERVER).toBe(validPipe);
+    expect(report.WORKREX).toBe("");
+    expect(report.LANE).toBe("");
+
+    expect(written.length).toBe(1);
+    const lines = written[0].split("\r\n").filter(Boolean);
+    expect(lines.some((line) => line.includes("where workrex"))).toBe(true);
+    expect(lines.some((line) => line.includes("where lane"))).toBe(true);
+    expect(lines.some((line) => line.includes("if defined _LP_W"))).toBe(true);
+    expect(lines.some((line) => line.includes("if defined _LP_L"))).toBe(true);
+    for (const line of lines) {
+      if (line.includes("echo ")) {
+        expect(line.endsWith(" ")).toBe(false);
+        expect(line).not.toMatch(/echo [^&]+ &/);
+      }
+    }
   });
 });

@@ -166,8 +166,18 @@ function normalizeWindowsDriveRoot(rawValue) {
   return `${rawValue.slice(0, 3)}${rest}`;
 }
 
+function getCaseInsensitiveKey(obj, targetKey) {
+  if (!obj || typeof obj !== "object") return undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, targetKey)) return obj[targetKey];
+  const lower = targetKey.toLowerCase();
+  for (const [key, val] of Object.entries(obj)) {
+    if (key.toLowerCase() === lower) return val;
+  }
+  return undefined;
+}
+
 export function resolveWindowsSystemRoot(sourceEnv = {}, { dirExists = defaultDirExists } = {}) {
-  const raw = sourceEnv?.SYSTEMROOT ?? sourceEnv?.SystemRoot;
+  const raw = getCaseInsensitiveKey(sourceEnv, "SYSTEMROOT");
   const normalized = normalizeWindowsDriveRoot(raw);
   if (!normalized) {
     throw new ParityRefusalError(
@@ -289,8 +299,9 @@ const NATIVE_MAGICS = [
   PE_MZ_MAGIC,
 ];
 
-export function readSourceEnv(rawEnv = process.env) {
-  return {
+export function readSourceEnv(rawEnv = process.env, { platform = process.platform } = {}) {
+  const isWin = platform === "win32";
+  const env = {
     HOME: rawEnv.HOME,
     USER: rawEnv.USER,
     LOGNAME: rawEnv.LOGNAME,
@@ -298,8 +309,7 @@ export function readSourceEnv(rawEnv = process.env) {
     TERM: rawEnv.TERM,
     LANG: rawEnv.LANG,
     LC_ALL: rawEnv.LC_ALL,
-    PATH: rawEnv.PATH ?? rawEnv.Path,
-    SYSTEMROOT: rawEnv.SYSTEMROOT ?? rawEnv.SystemRoot,
+    PATH: isWin ? (rawEnv.PATH ?? rawEnv.Path) : rawEnv.PATH,
     SSH_AUTH_SOCK: rawEnv.SSH_AUTH_SOCK,
     GH_CONFIG_DIR: rawEnv.GH_CONFIG_DIR,
     GH_TOKEN: rawEnv.GH_TOKEN,
@@ -327,6 +337,10 @@ export function readSourceEnv(rawEnv = process.env) {
     TMUX: rawEnv.TMUX,
     TMUX_PANE: rawEnv.TMUX_PANE,
   };
+  if (isWin) {
+    env.SYSTEMROOT = getCaseInsensitiveKey(rawEnv, "SYSTEMROOT");
+  }
+  return env;
 }
 
 function canonicalPath(filePath) {

@@ -66,7 +66,7 @@ const FALLBACK_WINDOW_SESSION_ALT = "__lane_window_host_2__";
 const FALLBACK_WINDOW_SESSIONS = new Set([FALLBACK_WINDOW_SESSION, FALLBACK_WINDOW_SESSION_ALT]);
 const VALID_REF_KINDS = new Set(["session", "window", "pane"]);
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const POSIX_EXEC_SH_SCRIPT = 'if (exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
+const POSIX_EXEC_SH_SCRIPT = 'if (PATH= exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
 
 /**
  * AgentLaunch.kind values whose state tuios reports via hooks, program rules, or detection.
@@ -1475,11 +1475,13 @@ export function createDriver(deps = {}) {
    */
   function observationFromRecord(record, hostNowMs, meta = {}) {
     const safeHostNowMs = Number.isFinite(hostNowMs) ? hostNowMs : now().getTime();
-    const flooredNowMs = Math.max(safeHostNowMs, record.at, record.changedAt);
+    const atMs = Math.floor(record.at / 1e3);
+    const changedAtMs = Math.floor(record.changedAt / 1e3);
+    const flooredNowMs = Math.max(safeHostNowMs, atMs, changedAtMs);
     return {
       state: record.state,
-      changedAt: truncateToWholeSecond(record.changedAt),
-      activeAt: truncateToWholeSecond(record.at),
+      changedAt: truncateToWholeSecond(changedAtMs),
+      activeAt: truncateToWholeSecond(atMs),
       now:
         truncateToWholeSecond(flooredNowMs) ??
         new Date(Math.floor(now().getTime() / 1000) * 1000).toISOString(),
@@ -1529,8 +1531,18 @@ export function createDriver(deps = {}) {
    */
   function clearSessionAliases(host, name, opts = {}) {
     const prefix = `${hostKey(host)}\0`;
+    const target = resolveSessionName(host, name);
     sessionAliases.delete(`${prefix}${name}`);
-    if (!opts.includeIncoming) return;
+    if (!opts.includeIncoming) {
+      if (target !== name) {
+        for (const [key, value] of sessionAliases.entries()) {
+          if (key.startsWith(prefix) && value === name) {
+            sessionAliases.set(key, target);
+          }
+        }
+      }
+      return;
+    }
     const targets = new Set([name]);
     let changed = true;
     while (changed) {
@@ -1885,7 +1897,25 @@ export function createDriver(deps = {}) {
       isAtShell = true;
     }
 
+    const rawState = typeof stateRes?.state === "string" ? stateRes.state : "none";
+    const stateAtNs = typeof stateRes?.agent_state_at === "number" ? stateRes.agent_state_at : 0;
+    const stateAtUs = stateAtNs > 0 ? Math.floor(stateAtNs / 1e3) : 0;
+    const evidenceAgeMs =
+      typeof stateRes?.evidence_age_ms === "number" && Number.isFinite(stateRes.evidence_age_ms)
+        ? Math.max(0, stateRes.evidence_age_ms)
+        : null;
+
     if (isAtShell) {
+      if (stateAtUs > 0) {
+        const shellHostNowMs =
+          evidenceAgeMs !== null ? Math.floor(stateAtNs / 1e6) + evidenceAgeMs : estimateHostNowMs(ref.host);
+        if (evidenceAgeMs !== null) recordRemoteClockSample(ref.host, shellHostNowMs);
+        const record = writeStateRecord(tKey, { state: null, at: stateAtUs });
+        if (record !== null && record.state !== null) {
+          return observationFromRecord(record, shellHostNowMs);
+        }
+        return null;
+      }
       const current = stateRecords.get(tKey) ?? null;
       if (current !== recordBefore && current !== null && current.state !== null) {
         return observationFromRecord(current, estimateHostNowMs(ref.host));
@@ -1908,13 +1938,6 @@ export function createDriver(deps = {}) {
       (typeof proc?.exe === "string" && proc.exe.length > 0 && exeBasename(proc.exe)) ||
       undefined;
 
-    const rawState = typeof stateRes?.state === "string" ? stateRes.state : "none";
-    const stateAtNs = typeof stateRes?.agent_state_at === "number" ? stateRes.agent_state_at : 0;
-    const evidenceAgeMs =
-      typeof stateRes?.evidence_age_ms === "number" && Number.isFinite(stateRes.evidence_age_ms)
-        ? Math.max(0, stateRes.evidence_age_ms)
-        : null;
-
     let hostNowMs;
     if (stateAtNs > 0 && evidenceAgeMs !== null) {
       hostNowMs = Math.floor(stateAtNs / 1e6) + evidenceAgeMs;
@@ -1928,10 +1951,27 @@ export function createDriver(deps = {}) {
       hostNowMs = probed ?? now().getTime();
     }
 
-    if (rawState === "none" || !(stateAtNs > 0)) {
+    if (rawState === "none" || !(stateAtUs > 0)) {
+      if (rawState === "none" && stateAtUs > 0) {
+        const prevBeforeWrite = stateRecords.get(tKey) ?? null;
+        const record = writeStateRecord(tKey, { state: null, at: stateAtUs });
+        const isOlderRead = Boolean(prevBeforeWrite !== null && stateAtUs < prevBeforeWrite.at);
+        if (record !== null && record.state !== null) {
+          return observationFromRecord(record, hostNowMs);
+        }
+        const flooredNowMs = record ? Math.max(hostNowMs, Math.floor(record.at / 1e3)) : hostNowMs;
+        return {
+          state: "unknown",
+          changedAt: null,
+          activeAt: null,
+          now: truncateToWholeSecond(flooredNowMs) ?? new Date(Math.floor(now().getTime() / 1000) * 1000).toISOString(),
+          ...(!isOlderRead && rawTitle ? { title: rawTitle } : {}),
+          ...(!isOlderRead && rawApp ? { app: rawApp } : {}),
+        };
+      }
       const current = stateRecords.get(tKey) ?? null;
       if (current !== recordBefore && current !== null && current.state !== null) {
-        return observationFromRecord(current, hostNowMs, rawTitle ? { title: rawTitle } : {});
+        return observationFromRecord(current, hostNowMs);
       }
       if (current === recordBefore && current !== null && current.state !== null) {
         writeStateRecord(tKey, { state: null, at: null });
@@ -1947,18 +1987,23 @@ export function createDriver(deps = {}) {
     }
 
     const state = mapTuiosState(rawState);
-    const activeMsRaw = Math.floor(stateAtNs / 1e6);
-    const record = writeStateRecord(tKey, { state, at: activeMsRaw });
+    const prevBeforeWrite = stateRecords.get(tKey) ?? null;
+    const record = writeStateRecord(tKey, { state, at: stateAtUs });
+    const isOlderRead = Boolean(prevBeforeWrite !== null && stateAtUs < prevBeforeWrite.at);
     if (!record || record.state === null) {
-      const flooredNowMs = record ? Math.max(hostNowMs, record.at) : hostNowMs;
+      const flooredNowMs = record ? Math.max(hostNowMs, Math.floor(record.at / 1e3)) : hostNowMs;
       return {
         state: "unknown",
         changedAt: null,
         activeAt: null,
         now: truncateToWholeSecond(flooredNowMs) ?? new Date(Math.floor(now().getTime() / 1000) * 1000).toISOString(),
-        ...(rawTitle ? { title: rawTitle } : {}),
-        ...(rawApp ? { app: rawApp } : {}),
+        ...(!isOlderRead && rawTitle ? { title: rawTitle } : {}),
+        ...(!isOlderRead && rawApp ? { app: rawApp } : {}),
       };
+    }
+
+    if (isOlderRead) {
+      return observationFromRecord(record, hostNowMs);
     }
 
     return observationFromRecord(record, hostNowMs, {
@@ -2139,7 +2184,11 @@ export function createDriver(deps = {}) {
         const dir = parentDirOf(hostPath);
         if (!dir || dir === "." || dir === "/" || /^[A-Za-z]:[\\/]?$/.test(dir)) return;
         if (host === null) {
-          await mkdirParent(dir);
+          try {
+            await mkdirParent(dir);
+          } catch (err) {
+            throw wrapTransportError(err, `failed to create local parent directory "${dir}"`);
+          }
           return;
         }
         const mkRes =
@@ -2385,12 +2434,39 @@ export function createDriver(deps = {}) {
             );
             if (matchedDef?.name) {
               targetSession = matchedDef.name;
-            } else if (sessions.length > 0 && typeof sessions[0].name === "string") {
-              targetSession = sessions[0].name;
             } else {
               const fallbackContainer =
                 opts.name === FALLBACK_WINDOW_SESSION ? FALLBACK_WINDOW_SESSION_ALT : FALLBACK_WINDOW_SESSION;
               const containerName = resolvedDef === opts.name ? fallbackContainer : resolvedDef;
+              const existingContainer = sessions.find((s) => s.name === containerName);
+              if (existingContainer?.name) {
+                targetSession = existingContainer.name;
+              } else {
+                const created = await transport
+                  .call(host, "new-session", {
+                    name: containerName,
+                    window: false,
+                    cwd: opts.cwd,
+                    width: 120,
+                    height: 40,
+                  })
+                  .catch((err) => {
+                    throw wrapTransportError(err, "tuios new-session failed");
+                  });
+                targetSession =
+                  typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
+                clearSessionAliases(host, containerName);
+                clearSessionAliases(host, targetSession);
+                createdNewSession = true;
+              }
+            }
+          } else {
+            const containerName =
+              opts.name === FALLBACK_WINDOW_SESSION ? FALLBACK_WINDOW_SESSION_ALT : FALLBACK_WINDOW_SESSION;
+            const existingContainer = sessions.find((s) => s.name === containerName);
+            if (existingContainer?.name) {
+              targetSession = existingContainer.name;
+            } else {
               const created = await transport
                 .call(host, "new-session", {
                   name: containerName,
@@ -2408,27 +2484,6 @@ export function createDriver(deps = {}) {
               clearSessionAliases(host, targetSession);
               createdNewSession = true;
             }
-          } else if (sessions.length > 0 && typeof sessions[0].name === "string") {
-            targetSession = sessions[0].name;
-          } else {
-            const containerName =
-              opts.name === FALLBACK_WINDOW_SESSION ? FALLBACK_WINDOW_SESSION_ALT : FALLBACK_WINDOW_SESSION;
-            const created = await transport
-              .call(host, "new-session", {
-                name: containerName,
-                window: false,
-                cwd: opts.cwd,
-                width: 120,
-                height: 40,
-              })
-              .catch((err) => {
-                throw wrapTransportError(err, "tuios new-session failed");
-              });
-            targetSession =
-              typeof created?.session === "string" && created.session.length > 0 ? created.session : containerName;
-            clearSessionAliases(host, containerName);
-            clearSessionAliases(host, targetSession);
-            createdNewSession = true;
           }
         }
 
@@ -2576,7 +2631,11 @@ export function createDriver(deps = {}) {
 
         await Promise.all(
           startupTasks.map((task) =>
-            typePaneStartup(host, sessionName, task.windowId, task.run, task.filteredEnv, shellName, hostOs),
+            typePaneStartup(host, sessionName, task.windowId, task.run, task.filteredEnv, shellName, hostOs).catch(
+              (err) => {
+                throw wrapTransportError(err, "tuios pane startup failed");
+              },
+            ),
           ),
         );
       }
@@ -2718,7 +2777,11 @@ export function createDriver(deps = {}) {
             const listRes = await transport.call(ref.host, "list-windows", { session: sessionName });
             shellName = typeof listRes?.shell === "string" ? listRes.shell : null;
           } catch {}
-          await typePaneStartup(ref.host, sessionName, newWindowId, runCmd, filteredEnv, shellName, hostOs);
+          await typePaneStartup(ref.host, sessionName, newWindowId, runCmd, filteredEnv, shellName, hostOs).catch(
+            (err) => {
+              throw wrapTransportError(err, "tuios split pane startup failed");
+            },
+          );
         }
       }
 
@@ -3081,11 +3144,11 @@ export function createDriver(deps = {}) {
                   : typeof ev?.time === "number" && ev.time > 0
                     ? ev.time
                     : 0;
-              const evMs = rawNs > 0 ? Math.floor(rawNs / 1e6) : 0;
+              const evUs = rawNs > 0 ? Math.floor(rawNs / 1e3) : 0;
               if (evRawState === "none") {
-                writeStateRecord(tKey, { state: null, at: evMs > 0 ? evMs : null });
-              } else if (evMs > 0) {
-                writeStateRecord(tKey, { state: mapTuiosState(evRawState), at: evMs });
+                writeStateRecord(tKey, { state: null, at: evUs > 0 ? evUs : null });
+              } else if (evUs > 0) {
+                writeStateRecord(tKey, { state: mapTuiosState(evRawState), at: evUs });
               }
             }
             scheduleRefresh(true);
@@ -3336,7 +3399,16 @@ export function createDriver(deps = {}) {
         return true;
       }
       if (ref.workspace !== null && callerWin.workspace === ref.workspace) {
-        return true;
+        const windowIds = new Set(windows.map((w) => extractWindowId(w)).filter((id) => typeof id === "string"));
+        const refIds =
+          Array.isArray(ref.paneIds) && ref.paneIds.length > 0
+            ? ref.paneIds
+            : ref.windowId !== null
+              ? [ref.windowId]
+              : [];
+        if (refIds.length === 0 || refIds.some((id) => windowIds.has(id))) {
+          return true;
+        }
       }
       return false;
     },
@@ -3349,36 +3421,6 @@ export function createDriver(deps = {}) {
           throw wrapTransportError(err, "tuios find list-sessions failed");
         }),
       );
-
-      for (const s of sessions) {
-        if (typeof s.name === "string" && s.name === name && !FALLBACK_WINDOW_SESSIONS.has(s.name)) {
-          let windowId = null;
-          let workspace = null;
-          try {
-            const listRes = await transport.call(host, "list-windows", { session: s.name });
-            const windows = extractWindows(listRes);
-            const focusedId =
-              typeof listRes?.focused_window_id === "string" && listRes.focused_window_id.length > 0
-                ? listRes.focused_window_id
-                : null;
-            const picked =
-              (focusedId ? windows.find((w) => extractWindowId(w) === focusedId) : null) ?? windows[0] ?? null;
-            windowId = extractWindowId(picked);
-            workspace =
-              typeof picked?.workspace === "number" && picked.workspace >= 1 && picked.workspace <= 9
-                ? picked.workspace
-                : null;
-          } catch {}
-          return encodeRef({
-            v: 1,
-            kind: "session",
-            host,
-            session: s.name,
-            windowId,
-            workspace,
-          });
-        }
-      }
 
       const orderedSessions = orderSessionsForHost(host, sessions);
 
@@ -3447,6 +3489,36 @@ export function createDriver(deps = {}) {
             windowId: wid,
             workspace: ws.workspace,
             paneIds: /** @type {string[]} */ (paneIds),
+          });
+        }
+      }
+
+      for (const s of sessions) {
+        if (typeof s.name === "string" && s.name === name && !FALLBACK_WINDOW_SESSIONS.has(s.name)) {
+          let windowId = null;
+          let workspace = null;
+          try {
+            const listRes = await transport.call(host, "list-windows", { session: s.name });
+            const windows = extractWindows(listRes);
+            const focusedId =
+              typeof listRes?.focused_window_id === "string" && listRes.focused_window_id.length > 0
+                ? listRes.focused_window_id
+                : null;
+            const picked =
+              (focusedId ? windows.find((w) => extractWindowId(w) === focusedId) : null) ?? windows[0] ?? null;
+            windowId = extractWindowId(picked);
+            workspace =
+              typeof picked?.workspace === "number" && picked.workspace >= 1 && picked.workspace <= 9
+                ? picked.workspace
+                : null;
+          } catch {}
+          return encodeRef({
+            v: 1,
+            kind: "session",
+            host,
+            session: s.name,
+            windowId,
+            workspace,
           });
         }
       }

@@ -765,6 +765,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     const driver = createDriver({
       transport,
       env: {},
+      defaultSession: "existing-sess",
       hostOsByHost: { local: "macos", "linux-box": "linux", "win-box": "windows" },
     });
 

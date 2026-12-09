@@ -574,6 +574,14 @@ function validatePane(pane) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function normalizeParentSession(value) {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/**
  * @param {OpenOpts} opts
  */
 function validateOpenOpts(opts) {
@@ -585,6 +593,12 @@ function validateOpenOpts(opts) {
   }
   if (typeof opts.cwd !== "string" || opts.cwd.length === 0) {
     throw new LaneError("error", "open requires a non-empty cwd");
+  }
+  if (opts.parentSession !== undefined && opts.parentSession !== null && typeof opts.parentSession !== "string") {
+    throw new LaneError("error", "open parentSession must be a string or null");
+  }
+  if (opts.mode === "session" && normalizeParentSession(opts.parentSession) !== null) {
+    throw new LaneError("error", "open cannot set parentSession in session mode");
   }
   if (!Array.isArray(opts.windows) || opts.windows.length === 0) {
     throw new LaneError("error", "open requires a non-empty windows array");
@@ -1167,17 +1181,31 @@ export function createDriver(options = {}) {
         /** @type {string | undefined} */
         let firstWindowName;
 
-        if (opts.group) {
+        const requestedParent = normalizeParentSession(opts.parentSession);
+        const namedSession =
+          requestedParent !== null
+            ? sanitizeSessionName(requestedParent)
+            : opts.group
+              ? resolveGroupSessionName(caller, opts.group.project)
+              : null;
+
+        if (namedSession !== null) {
           scope = "window";
-          const groupSession = resolveGroupSessionName(caller, opts.group.project);
-          const hasRes = await runTmux(["has-session", "-t", `=${groupSession}`]);
+          const hasRes = await runTmux(["has-session", "-t", `=${namedSession}`]);
           if (hasRes.code === 0) {
             firstWinKind = "new-window";
-            firstWindowTarget = `=${groupSession}:`;
+            if (opts.after === "last") {
+              const rightmost = await resolveRightmostWindowTarget(`=${namedSession}`);
+              firstAfterCurrent = rightmost.afterCurrent;
+              firstWindowTarget = rightmost.target;
+            } else {
+              firstAfterCurrent = false;
+              firstWindowTarget = `=${namedSession}:`;
+            }
             firstWindowName = opts.name;
           } else {
             firstWinKind = "new-session";
-            firstSessionName = groupSession;
+            firstSessionName = namedSession;
             firstWindowName = opts.name;
           }
         } else if (opts.mode === "session") {

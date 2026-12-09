@@ -32,7 +32,7 @@ Positionals: `[WORKTREES]...` (optional, variadic). Each argument is a lane hand
   - `PROJECT` and `SESSION` are hidden when scoped to a single repository and all rows belong to the same project.
   - When `PROJECT` is shown and every row's `SESSION` equals its `PROJECT`, `SESSION` is hidden.
   - `GIT` is hidden unless `--git` is passed.
-  - `WORKTREE` formats as `<handle>` for local lanes and `<handle>@<host>` for lanes on another host (`remote::agents::label` in `src/remote/agents.rs:235-237`), with ` (<branch>)` appended when `branch !== handle`.
+  - `WORKTREE` formats as `<handle>` for local lanes and `<handle>@<host>` for lanes on another host (`remote::agents::label` in `src/remote/agents.rs:235-237`), with a space and `(<branch>)` appended when `branch !== handle`.
   - `STATUS` comes from `laneStatus(seen, lane.launch, now)` in `lib/status.mjs`: `working`, `waiting`, `done`, `stalled`, or `-` when `laneStatus` returns `null`.
   - `ELAPSED` formats elapsed seconds with `formatElapsed(elapsedSecs * 1000, "coarse")` from `lib/status.mjs`, or `-` when unknown.
   - `GIT` joins active flags (`staged`, `unstaged`, `unmerged`) with `,`, or prints `clean` when none are set, or `-` when git info is absent.

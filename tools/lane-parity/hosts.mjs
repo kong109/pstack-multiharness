@@ -1527,6 +1527,13 @@ export async function closePrefixedHostSessions(
       return extractRexSessions(parsed);
     };
 
+    const isThrownTargetSessionGone = (msg, targetSessionId) => {
+      if (!targetSessionId || !isRexSessionGone({ code: 1, stderr: msg, stdout: "" })) return false;
+      if (!msg.includes(targetSessionId)) return false;
+      const mentioned = msg.match(/\bsession:[A-Za-z0-9_-]+\b/g) ?? [];
+      return mentioned.every((id) => id === targetSessionId);
+    };
+
     const viewRexSession = async (sId, phase, { allowGone = false } = {}) => {
       let viewRes;
       try {
@@ -1544,7 +1551,7 @@ export async function closePrefixedHostSessions(
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (allowGone && isRexSessionGone({ code: 1, stderr: msg, stdout: "" })) {
+        if (allowGone && isThrownTargetSessionGone(msg, sId)) {
           return null;
         }
         throw err;

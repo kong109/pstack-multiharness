@@ -2166,7 +2166,7 @@ export function createDriver(deps = {}) {
         let res = await runRex(host, cpArgs);
         if (res.code === 0) return;
 
-        if (!defaultSession && working?.fromCache && (isNoSessionError(res) || isNotFoundError(res))) {
+        if (!defaultSession && working && !working.temporary && (isNoSessionError(res) || isNotFoundError(res))) {
           workingSessionCache.delete(hostKey(host));
           working = await ensureWorkingSession(host, { bypassCache: true });
           sessionId = working.sessionId;

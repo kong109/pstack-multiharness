@@ -60,6 +60,7 @@ import { LaneError } from "../errors.mjs";
 const REF_PREFIX = "herdr:1:";
 const VALID_REF_KINDS = new Set(["session", "window", "pane"]);
 const VALID_DRIVER_STATES = new Set(["idle", "working", "blocked", "done", "error", "unknown"]);
+const HERDR_CLI_GLOBAL_FLAG_RE = /^--(?:session|remote(?:-keybindings)?)(?:=|$)/;
 
 /**
  * Agent CLI kinds supported by Herdr's 22 built-in screen-detection manifests
@@ -2709,8 +2710,11 @@ export function createDriver(deps = {}) {
       }
 
       if (text.length > 0) {
-        const sendRes = await runHerdr(ref.host, ["pane", "send-text", ref.paneId, text]);
-        if (sendRes.code !== 0) failHerdr(sendRes, "herdr pane send-text");
+        const chunks = HERDR_CLI_GLOBAL_FLAG_RE.test(text) ? ["-", text.slice(1)] : [text];
+        for (const chunk of chunks) {
+          const sendRes = await runHerdr(ref.host, ["pane", "send-text", ref.paneId, chunk]);
+          if (sendRes.code !== 0) failHerdr(sendRes, "herdr pane send-text");
+        }
       }
       if (submit) {
         if (text.includes("\n")) {

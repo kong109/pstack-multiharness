@@ -91,6 +91,11 @@
         "enabledDefault": true
       },
       {
+        "id": "coordinator",
+        "path": "skills/coordinator/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "correct",
         "path": "skills/correct/SKILL.md",
         "enabledDefault": true
@@ -153,6 +158,11 @@
       {
         "id": "ketchup-video",
         "path": "skills/ketchup-video/SKILL.md",
+        "enabledDefault": true
+      },
+      {
+        "id": "lane",
+        "path": "skills/lane/SKILL.md",
         "enabledDefault": true
       },
       {
@@ -368,6 +378,11 @@
       {
         "id": "swarm",
         "path": "skills/swarm/SKILL.md",
+        "enabledDefault": true
+      },
+      {
+        "id": "tackle",
+        "path": "skills/tackle/SKILL.md",
         "enabledDefault": true
       },
       {

@@ -384,14 +384,23 @@ describe("open-pstack CLI", () => {
 
   run("--dry-run prints the steps and writes nothing", () => {
     const s = sandbox();
+    const launcherDest = join(s.home, ".local", "bin", onWindows ? "lane.cmd" : "lane");
     const r = s.open("--yes", "--dry-run");
     expect(r.code).toBe(0);
     expect(r.out).toContain("claude plugin install pstack@pstack-multiharness");
     expect(r.out).toContain(`muse plugins install ${s.staged}`);
+    expect(r.out).toContain(`write the lane launcher: ${launcherDest}`);
     expect(s.calls()).toEqual([]);
     expect(readdirSync(s.home)).toEqual([]);
     expect(readdirSync(s.xdg)).toEqual([]);
     expect(existsSync(s.minimax)).toBe(false);
+    expect(existsSync(launcherDest)).toBe(false);
+
+    const kimiOnly = s.open("--only", "kimi", "--dry-run");
+    expect(kimiOnly.code).toBe(0);
+    expect(kimiOnly.out).toContain(`write the lane launcher: ${launcherDest}`);
+    expect(readdirSync(s.home)).toEqual([]);
+    expect(existsSync(launcherDest)).toBe(false);
   });
 
   run("no terminal and no flags exits 2 with usage", () => {

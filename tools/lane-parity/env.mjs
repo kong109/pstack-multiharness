@@ -635,6 +635,45 @@ export function buildRunGitConfig({ sourceEnv = {}, destPath, cwd } = {}) {
   return output;
 }
 
+const STUB_AGENT_SPECS = Object.freeze([
+  { name: "claude", type: "claude", dirEnvKey: "CLAUDE_CONFIG_DIR", dirVal: ".lane-parity-agent/claude", extraArgs: [] },
+  { name: "codex", type: "codex", dirEnvKey: "CODEX_HOME", dirVal: ".lane-parity-agent/codex", extraArgs: ["--no-daemon"] },
+  { name: "grok", type: "grok", dirEnvKey: "GROK_HOME", dirVal: ".lane-parity-agent/grok", extraArgs: [] },
+  { name: "muse", type: "muse", dirEnvKey: "XDG_CONFIG_HOME", dirVal: ".lane-parity-agent/muse", extraArgs: [] },
+  { name: "stub", type: "claude", dirEnvKey: "CLAUDE_CONFIG_DIR", dirVal: ".lane-parity-agent/stub", extraArgs: [] },
+]);
+
+function buildStubAgents({ nodePath, stubPath, target }) {
+  const agents = {};
+  for (const spec of STUB_AGENT_SPECS) {
+    if (target === "windows") {
+      agents[spec.name] = {
+        type: spec.type,
+        command: nodePath,
+        args: [stubPath, "--agent", spec.name, ...spec.extraArgs, "--"],
+        env: { [spec.dirEnvKey]: spec.dirVal },
+      };
+    } else {
+      agents[spec.name] = {
+        type: spec.type,
+        command: "exec",
+        args: [
+          "env",
+          `${spec.dirEnvKey}=${spec.dirVal}`,
+          nodePath,
+          stubPath,
+          "--agent",
+          spec.name,
+          ...spec.extraArgs,
+          "--",
+        ],
+        env: {},
+      };
+    }
+  }
+  return agents;
+}
+
 export function buildToolConfigs({
   xdgConfigHome,
   stubPath,
@@ -643,59 +682,27 @@ export function buildToolConfigs({
   sourceEnv = {},
   laneHosts = null,
   workrexRemotes = null,
+  laneTarget = "posix",
 }) {
-  const agents = {
-    claude: {
-      type: "claude",
-      command: "exec",
-      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/claude", nodePath, stubPath, "--agent", "claude", "--"],
-      env: {},
-    },
-    codex: {
-      type: "codex",
-      command: "exec",
-      args: [
-        "env",
-        "CODEX_HOME=.lane-parity-agent/codex",
-        nodePath,
-        stubPath,
-        "--agent",
-        "codex",
-        "--no-daemon",
-        "--",
-      ],
-      env: {},
-    },
-    grok: {
-      type: "grok",
-      command: "exec",
-      args: ["env", "GROK_HOME=.lane-parity-agent/grok", nodePath, stubPath, "--agent", "grok", "--"],
-      env: {},
-    },
-    muse: {
-      type: "muse",
-      command: "exec",
-      args: ["env", "XDG_CONFIG_HOME=.lane-parity-agent/muse", nodePath, stubPath, "--agent", "muse", "--"],
-      env: {},
-    },
-    stub: {
-      type: "claude",
-      command: "exec",
-      args: ["env", "CLAUDE_CONFIG_DIR=.lane-parity-agent/stub", nodePath, stubPath, "--agent", "stub", "--"],
-      env: {},
-    },
-  };
+  const workrexAgents = buildStubAgents({ nodePath, stubPath, target: "posix" });
+  validateAgentConfigs(workrexAgents, { stubPath, nodePath, target: "posix" });
 
-  validateAgentConfigs(agents, { stubPath, nodePath });
+  const laneAgents =
+    laneTarget === "windows"
+      ? buildStubAgents({ nodePath, stubPath, target: "windows" })
+      : workrexAgents;
+  if (laneTarget !== "posix") {
+    validateAgentConfigs(laneAgents, { stubPath, nodePath, target: laneTarget });
+  }
 
   const workrexYamlText = serializeYamlConfig({
     worktreeDir,
-    agents,
+    agents: workrexAgents,
     remotes: workrexRemotes,
   });
   const laneYamlText = serializeYamlConfig({
     worktreeDir,
-    agents,
+    agents: laneAgents,
     hosts: laneHosts,
   });
   const workrexDir = join(xdgConfigHome, "workrex");
@@ -710,7 +717,7 @@ export function buildToolConfigs({
   writeFileSync(laneConfig, laneYamlText, "utf8");
   buildRunGitConfig({ sourceEnv, destPath: gitConfig, cwd: xdgConfigHome });
 
-  return { workrexConfig, laneConfig, gitConfig, agents };
+  return { workrexConfig, laneConfig, gitConfig, agents: workrexAgents, laneAgents };
 }
 
 export function buildRexServerEnv({ serverDirs, rexServer, sourceEnv = {} }) {

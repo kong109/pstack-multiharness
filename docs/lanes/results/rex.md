@@ -1,33 +1,31 @@
 # Rex driver verification results (unit 30)
 
-Results from proving `lane --mux rex` across the controller, the Linux host, the macOS host, and the Windows host for unit 30 ([#86](https://github.com/kong109/pstack-multiharness/issues/86)).
+Results from proving `lane --mux rex` across the controller, the Linux host, the macOS host, and the Windows host for unit 30 ([#86](https://github.com/kong109/pstack-multiharness/issues/86)), refreshed in [#338](https://github.com/kong109/pstack-multiharness/issues/338) after [#313](https://github.com/kong109/pstack-multiharness/issues/313), [#316](https://github.com/kong109/pstack-multiharness/issues/316), [#318](https://github.com/kong109/pstack-multiharness/issues/318), [#319](https://github.com/kong109/pstack-multiharness/issues/319), [#324](https://github.com/kong109/pstack-multiharness/issues/324), [#325](https://github.com/kong109/pstack-multiharness/issues/325), [#326](https://github.com/kong109/pstack-multiharness/issues/326), [#336](https://github.com/kong109/pstack-multiharness/issues/336), [#337](https://github.com/kong109/pstack-multiharness/issues/337), [#345](https://github.com/kong109/pstack-multiharness/issues/345), [#356](https://github.com/kong109/pstack-multiharness/issues/356), and [#361](https://github.com/kong109/pstack-multiharness/issues/361) (via [#364](https://github.com/kong109/pstack-multiharness/pull/364)) landed on `main`.
 
 ## Summary
 
 - **Binary under test:** `plugins/pstack/skills/lane/scripts/lane.mjs` from this unit checkout on each host (no installed `lane` on `PATH`).
-- **Parity comparison:** Direct Workrex comparison (`bun tools/lane-parity.mjs --prefix 86 --mux rex`) on the controller, the Linux host, and the macOS host (both local and remote `{host}` runs). Because Workrex has no Windows build, remote `{host}` cases against the Windows host compare against the Linux host Workrex baseline (`--baseline`).
-- **Local parity on POSIX hosts (129 cases):** Identical results on the controller, the Linux host, and the macOS host — 121 `same`, 4 expected Workrex differences (`config-path-stdout`, `config-reference-stdout`, `status json empty repository`, `status unknown target json exits 1`), 1 `lane only` (`reap-agents-force-lane-only`), and 3 `differs` (`list-json`, `list-filter-handle`, `list-filter-branch`, tracked in [#319](https://github.com/kong109/pstack-multiharness/issues/319)).
-- **Local parity on the Windows host (129 cases):** Blocked in `tools/lane-parity/rex.mjs` because the harness builds `unix://C:\\...\\s.sock` for the isolated Rex server endpoint, which Go URL parsing rejects (exit 2); tracked in [#318](https://github.com/kong109/pstack-multiharness/issues/318). Direct `lane` standalone commands and the real-Rex conformance suite were run directly on the Windows host.
-- **Remote `{host}` parity (19 cases):**
-  - **the Linux host & the macOS host:** Identical results on both — 13 `same`, 2 expected Workrex differences (`shell-remote-lane`, `shell-remote-lane-host-flag`), 1 `lane only` (`remote-gc-applied-host`), and 3 `differs` (`add-remote-basic` tracked under [#230](https://github.com/kong109/pstack-multiharness/issues/230), plus `remote-doctor-host` and `remote-gc-dry-run-host` hitting [#295](https://github.com/kong109/pstack-multiharness/issues/295)).
-  - **the Windows host:** 6 `same` (`merge-remote-basic`, `path-remote-refusal`, `rebase-remote-host`, `rename-remote-refusal`, `run-refuses-remote-lane`, `send-remote-headless-no-agent`), 1 `lane only` (`remote-gc-applied-host`), 2 `differs` hitting [#295](https://github.com/kong109/pstack-multiharness/issues/295), and 10 `add`-backed cases timed out at the 30 s parity tool timeout because each `rex` CLI invocation to the Windows host takes ~885 ms (vs ~66 ms to the Linux host). Re-checking `add-remote-basic` after the `workingSessionCache` fix still timed out at 30 s (4 sequential `rex` CLI calls per `exec()` × ~885 ms ≈ 3.5 s each). Verified directly without the 30 s parity cap: `lane add --mux rex --remote <windows-host> --background -C` exited `0` in 85 s, and `lane remove --force` exited `0` cleanly.
-- **Driver fix in `plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs`:** Cache the resolved working Rex session ID per host in `exec()` for non-label discovery paths, invalidating and retrying once only on `isNotFoundError` when no `block_id` was created, to eliminate a redundant `rex ls --json` round-trip on every remote `exec()` call without leaking blocks or bypassing label-based `defaultSession` resolution.
-- **Linked issues outside unit 30 ownership:**
-  - [#230](https://github.com/kong109/pstack-multiharness/issues/230) (`plugins/pstack/skills/lane/scripts/lib/commands/add.mjs`): `add-remote-basic` opens a `wr-`-prefixed session whereas Workrex opens an unprefixed window.
-  - [#295](https://github.com/kong109/pstack-multiharness/issues/295) (`tools/lane-parity/mux.mjs`): `injectMuxFlag` injects `--mux` into `remote doctor` and `remote gc`, causing exit 2.
-  - [#318](https://github.com/kong109/pstack-multiharness/issues/318) (`tools/lane-parity/rex.mjs`): isolated Rex server endpoint `unix://C:\\...\\s.sock` fails Go URL parsing on the Windows host.
-  - [#319](https://github.com/kong109/pstack-multiharness/issues/319) (`plugins/pstack/skills/lane/scripts/lib/commands/list.mjs`): `list --json` reports `mode: "session"` instead of Workrex `mode: "window"` for headless worktrees.
-  - [#326](https://github.com/kong109/pstack-multiharness/issues/326) (`plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs`): 3 real-Rex conformance cases fail on the Windows host under ConPTY (`open` two-window marker capture, `status` OSC 7501 state trigger, `watch` OSC 7501 state trigger).
-- **Cleanup verification:** Verified zero leftover `86-*`, `probe-86-*`, or conformance `probe-279-*` Rex sessions, worktrees, temporary directories, or scratch repository branches on the controller, the Linux host, the macOS host, and the Windows host.
+- **Parity comparison:** Direct Workrex comparison (`bun tools/lane-parity.mjs --prefix 338 --mux rex`) on the controller, the Linux host, and the macOS host (both local and remote `{host}` runs). Because Workrex has no Windows build, local and remote `{host}` cases on the Windows host compare against fresh Linux host Workrex baselines (`--baseline`).
+- **Local parity on POSIX hosts (129 cases):** Identical results on the controller, the Linux host, and the macOS host: 124 `same`, 4 expected Workrex differences (`config-path-stdout`, `config-reference-stdout`, `status json empty repository`, `status unknown target json exits 1`), 1 `lane only` (`reap-agents-force-lane-only`), and 0 `differs`. The [#338](https://github.com/kong109/pstack-multiharness/issues/338) rerun re-verified `list-json`, `list-filter-handle`, and `list-filter-branch` on all three POSIX hosts after [#319](https://github.com/kong109/pstack-multiharness/issues/319); all returned `same`.
+- **Local parity on the Windows host (129 cases):** Unblocked by [#318](https://github.com/kong109/pstack-multiharness/issues/318) and [#356](https://github.com/kong109/pstack-multiharness/issues/356). Full 129-case run against the Linux host Workrex baseline returned 122 `same`, 4 expected Workrex differences (`config-path-stdout`, `config-reference-stdout`, `status json empty repository`, `status unknown target json exits 1`), 1 `lane only` (`reap-agents-force-lane-only`), and 2 documented Windows differences with no open issue (`rename-with-live-session`, `sync-files-all-headless-worktree`).
+- **Remote `{host}` parity (19 cases):** Identical results across the Linux host, the macOS host, and the Windows host: 15 `same`, 3 expected Workrex differences (`add-remote-basic`, `shell-remote-lane`, `shell-remote-lane-host-flag`), 1 `lane only` (`remote-gc-applied-host`), and 0 `differs`. After [#361](https://github.com/kong109/pstack-multiharness/issues/361) landed via [#364](https://github.com/kong109/pstack-multiharness/pull/364), `remote-doctor-host` returned `same` on all three hosts. On the Windows host, `remove-remote-lane` and `remove-remote-keep-branch` exceeded the 90 s default timeout and returned `same` with `--tool-timeout-ms 180000`.
+- **Driver fixes in `plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs`:**
+  1. Cache the resolved working Rex session ID per host in `exec()` for non-label discovery paths, invalidating and retrying once only on `isNotFoundError` when no `block_id` was created, to eliminate a redundant `rex ls --json` round trip on every remote `exec()` call without leaking blocks or bypassing label-based `defaultSession` resolution.
+  2. Handle zero-session Rex servers in `put()`: when `defaultSession` is unset and `rex cp` fails with `has no session` / `no session to hold`, create a temporary session via `ensureWorkingSession(host, { bypassCache: true })`, retry `rex cp` (including missing-parent-directory creation), clear any stale `workingSessionCache` entry pointing to the temporary session, and kill the temporary session in `finally`.
+- **Documented Windows differences (no open issue):**
+  - `rename-with-live-session`: on Windows, `lane rename` refuses up front when a live session or extra window holds the worktree open and names `lane close <name>` (Windows locks a directory that is a live process's working directory).
+  - `sync-files-all-headless-worktree`: Windows symlink representation differs from the POSIX baseline.
+- **Open issues:** None.
+- **Cleanup verification:** Verified zero leftover `338-*`, `probe-338-*`, `wr-338-*`, or conformance Rex sessions, worktrees, temporary directories, or scratch repository branches on the controller, the Linux host, the macOS host, and the Windows host.
 
 ## Conformance suite
 
-Run with `bun test tests/lane-driver-rex.test.mjs` at the post-fix head against each host's local Rex server:
+Run with `bun test tests/lane-driver-rex.test.mjs` against each host's local Rex server (refreshed on the controller and the Windows host at the post-fix head in [#338](https://github.com/kong109/pstack-multiharness/issues/338)):
 
 | Suite | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
-| Unit + fake-transport tests | 56 pass, 0 fail | 56 pass, 0 fail | 56 pass, 0 fail | 56 pass, 0 fail |
-| Real-Rex `conformance()` + `parentSession` tests | 2 pass, 0 fail (23/23 conformance cases) | 2 pass, 0 fail (23/23 conformance cases) | 2 pass, 0 fail (23/23 conformance cases) | 1 pass, 1 fail (20/23 conformance cases: `open` two-window marker capture, `status` OSC 7501 state trigger, `watch` OSC 7501 state trigger under Windows ConPTY; tracked in [#326](https://github.com/kong109/pstack-multiharness/issues/326)) |
+| Unit + fake-transport tests | 64 pass, 0 fail | 56 pass, 0 fail (initial unit 30 run) | 56 pass, 0 fail (initial unit 30 run) | 64 pass, 0 fail |
+| Real-Rex `conformance()` + `parentSession` tests | 2 pass, 0 fail (23/23 conformance cases) | 2 pass, 0 fail (23/23 conformance cases) | 2 pass, 0 fail (23/23 conformance cases) | 2 pass, 0 fail (23/23 conformance cases) |
 
 ## Extra commands (isolated `XDG_CONFIG_HOME` and `XDG_STATE_HOME`)
 
@@ -45,162 +43,162 @@ Run from this unit checkout on each host in a fresh temporary git repository (`w
 
 ## Local parity cases (129 cases)
 
-Run locally on each machine via `bun tools/lane-parity.mjs --prefix 86 --mux rex` (with `--baseline <linux-local-baseline>` on the Windows host):
+Unaffected POSIX rows are carried forward from the initial unit 30 (`--prefix 86`) run. In [#338](https://github.com/kong109/pstack-multiharness/issues/338), `list-json`, `list-filter-handle`, and `list-filter-branch` were freshly rerun on the controller, the Linux host, and the macOS host via `bun tools/lane-parity.mjs --prefix 338 --mux rex`, and all 129 local cases were run on the Windows host via `bun tools/lane-parity.mjs --prefix 338 --mux rex --baseline <linux-local-baseline>`:
 
 | Case | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
-| `add-headless-basic` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-headless-json` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-basic` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-base-name-background-no-hooks-no-file-ops` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-prompt-inline` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-prompt-file-only` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-dry-run` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-count` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-foreach` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-open-if-exists` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-with-changes` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-refuse-fork-empty-store` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-refuse-headless-disallowed-flag` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-refuse-count-with-foreach` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-one-count-with-name` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-local-parent-session` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-refuse-headless-with-agent` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-refuse-count-with-multiple-agents` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `add-refuse-pr-with-base` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `capture-unknown-target` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `capture-lines-short-unknown-target` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `capture-lines-long-unknown-target` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `capture-missing-name` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `close-nonexistent-exit` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `close-main-worktree-refused` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `close-headless-refused` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `close-open-window` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `close-already-closed-refused` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `completions-bash` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `completions-zsh` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `completions-fish` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `completions-powershell` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `completions-elvish` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `config-path-exit` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `config-path-stdout` | differs (expected Workrex difference: stdout: lane stores user config under lane/config.yaml instead of workrex/config.yaml) | differs (expected Workrex difference: stdout: lane stores user config under lane/config.yaml instead of workrex/config.yaml) | differs (expected Workrex difference: stdout: lane stores user config under lane/config.yaml instead of workrex/config.yaml) | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `config-reference-exit` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `config-reference-stdout` | differs (expected Workrex difference: stdout: lane prints the .lane.yaml reference without dropped Workrex keys) | differs (expected Workrex difference: stdout: lane prints the .lane.yaml reference without dropped Workrex keys) | differs (expected Workrex difference: stdout: lane prints the .lane.yaml reference without dropped Workrex keys) | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `init-creates-starter-config` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `init-refuses-existing-config` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-main-only-text` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-main-only-json` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-main-only-ls-alias` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-main-only-no-match` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-main-only-no-match-json` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-basic-text` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-json` | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-ls-alias` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-filter-handle` | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-filter-branch` | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | differs (`json`: `mode` is `session` vs Workrex `window` for headless worktree; see [#319](https://github.com/kong109/pstack-multiharness/issues/319)) | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-filter-no-match` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `list-filter-no-match-json` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `merge-basic` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `merge-keep` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `merge-rebase` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `merge-into-branch` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `merge-conflict` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `merge-nonexistent` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `merge-keep-cleanup-conflict` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `open-missing-name-refused` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `open-mode-session-conflict` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `open-not-found-exits-1` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `open-new-session-mode-refused` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `open-headless-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `path-by-handle` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `path-by-branch-when-handle-differs` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `path-handle-before-branch` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `path-main-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `path-missing-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `path-missing-arg` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `reap-agents-empty-default` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `reap-agents-empty-hours` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `reap-agents-force-lane-only` | lane only | lane only | lane only | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rebase-clean-onto-updated-main` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rebase-self-on-main-refused` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rebase-nonexistent-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rebase-conflict-exits-nonzero` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remote-bare-exit` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remote-list-exit` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remote-list-json` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remote-logs-empty` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-nonexistent-exit` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-all-empty` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-gone-empty` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-conflict-all-gone` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-alias-rm-nonexistent` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-clean-headless` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-keep-branch` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-all-force` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `remove-clean-windowed` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-worktree-keeps-branch` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-with-branch-flag` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-with-short-b-flag` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-same-handle-with-branch-flag` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-with-live-session` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-refuses-same-handle-without-branch` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-refuses-main-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-refuses-not-found` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-refuses-handle-collision` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-refuses-branch-collision` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `rename-refuses-missing-args` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `resurrect-empty-repo` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `resurrect-dry-run-empty-repo` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `resurrect-dry-run-with-headless-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `resurrect-with-headless-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `run-missing-lane` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `run-headless-no-agent` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `send-missing-lane` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `send-headless-no-agent` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `send-until-without-wait` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `send-timeout-without-wait` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `send-text-and-file-conflict` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `shell-missing-name` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `shell-unknown-name` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `shell-host-flag-unknown-name` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `shell-refuses-local-lane` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `status empty repository prints no active agents` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `status json empty repository` | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `status all empty repository` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `status git empty repository` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `status unknown target exits 1` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `status unknown target json exits 1` | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `status all with positional target exits 2` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `sync-files-main-worktree-refused` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `sync-files-all-no-worktrees` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `sync-files-all-headless-worktree` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `wait-unknown-target` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `wait-timeout-local` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `wait-any-timeout-local` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
-| `wait-status-working-timeout-local` | same | same | same | not possible (harness isolated Rex server fails on Windows `unix://` socket URL; see [#318](https://github.com/kong109/pstack-multiharness/issues/318)) |
+| `add-headless-basic` | same | same | same | same |
+| `add-headless-json` | same | same | same | same |
+| `add-local-basic` | same | same | same | same |
+| `add-local-base-name-background-no-hooks-no-file-ops` | same | same | same | same |
+| `add-local-prompt-inline` | same | same | same | same |
+| `add-local-prompt-file-only` | same | same | same | same |
+| `add-local-dry-run` | same | same | same | same |
+| `add-local-count` | same | same | same | same |
+| `add-local-foreach` | same | same | same | same |
+| `add-local-open-if-exists` | same | same | same | same |
+| `add-local-with-changes` | same | same | same | same |
+| `add-refuse-fork-empty-store` | same | same | same | same |
+| `add-refuse-headless-disallowed-flag` | same | same | same | same |
+| `add-refuse-count-with-foreach` | same | same | same | same |
+| `add-local-one-count-with-name` | same | same | same | same |
+| `add-local-parent-session` | same | same | same | same |
+| `add-refuse-headless-with-agent` | same | same | same | same |
+| `add-refuse-count-with-multiple-agents` | same | same | same | same |
+| `add-refuse-pr-with-base` | same | same | same | same |
+| `capture-unknown-target` | same | same | same | same |
+| `capture-lines-short-unknown-target` | same | same | same | same |
+| `capture-lines-long-unknown-target` | same | same | same | same |
+| `capture-missing-name` | same | same | same | same |
+| `close-nonexistent-exit` | same | same | same | same |
+| `close-main-worktree-refused` | same | same | same | same |
+| `close-headless-refused` | same | same | same | same |
+| `close-open-window` | same | same | same | same |
+| `close-already-closed-refused` | same | same | same | same |
+| `completions-bash` | same | same | same | same |
+| `completions-zsh` | same | same | same | same |
+| `completions-fish` | same | same | same | same |
+| `completions-powershell` | same | same | same | same |
+| `completions-elvish` | same | same | same | same |
+| `config-path-exit` | same | same | same | same |
+| `config-path-stdout` | differs (expected Workrex difference: stdout: lane stores user config under lane/config.yaml instead of workrex/config.yaml) | differs (expected Workrex difference: stdout: lane stores user config under lane/config.yaml instead of workrex/config.yaml) | differs (expected Workrex difference: stdout: lane stores user config under lane/config.yaml instead of workrex/config.yaml) | differs (expected Workrex difference: stdout: lane stores user config under lane/config.yaml instead of workrex/config.yaml) |
+| `config-reference-exit` | same | same | same | same |
+| `config-reference-stdout` | differs (expected Workrex difference: stdout: lane prints the .lane.yaml reference without dropped Workrex keys) | differs (expected Workrex difference: stdout: lane prints the .lane.yaml reference without dropped Workrex keys) | differs (expected Workrex difference: stdout: lane prints the .lane.yaml reference without dropped Workrex keys) | differs (expected Workrex difference: stdout: lane prints the .lane.yaml reference without dropped Workrex keys) |
+| `init-creates-starter-config` | same | same | same | same |
+| `init-refuses-existing-config` | same | same | same | same |
+| `list-main-only-text` | same | same | same | same |
+| `list-main-only-json` | same | same | same | same |
+| `list-main-only-ls-alias` | same | same | same | same |
+| `list-main-only-no-match` | same | same | same | same |
+| `list-main-only-no-match-json` | same | same | same | same |
+| `list-basic-text` | same | same | same | same |
+| `list-json` | same | same | same | same |
+| `list-ls-alias` | same | same | same | same |
+| `list-filter-handle` | same | same | same | same |
+| `list-filter-branch` | same | same | same | same |
+| `list-filter-no-match` | same | same | same | same |
+| `list-filter-no-match-json` | same | same | same | same |
+| `merge-basic` | same | same | same | same |
+| `merge-keep` | same | same | same | same |
+| `merge-rebase` | same | same | same | same |
+| `merge-into-branch` | same | same | same | same |
+| `merge-conflict` | same | same | same | same |
+| `merge-nonexistent` | same | same | same | same |
+| `merge-keep-cleanup-conflict` | same | same | same | same |
+| `open-missing-name-refused` | same | same | same | same |
+| `open-mode-session-conflict` | same | same | same | same |
+| `open-not-found-exits-1` | same | same | same | same |
+| `open-new-session-mode-refused` | same | same | same | same |
+| `open-headless-worktree` | same | same | same | same |
+| `path-by-handle` | same | same | same | same |
+| `path-by-branch-when-handle-differs` | same | same | same | same |
+| `path-handle-before-branch` | same | same | same | same |
+| `path-main-worktree` | same | same | same | same |
+| `path-missing-worktree` | same | same | same | same |
+| `path-missing-arg` | same | same | same | same |
+| `reap-agents-empty-default` | same | same | same | same |
+| `reap-agents-empty-hours` | same | same | same | same |
+| `reap-agents-force-lane-only` | lane only | lane only | lane only | lane only |
+| `rebase-clean-onto-updated-main` | same | same | same | same |
+| `rebase-self-on-main-refused` | same | same | same | same |
+| `rebase-nonexistent-worktree` | same | same | same | same |
+| `rebase-conflict-exits-nonzero` | same | same | same | same |
+| `remote-bare-exit` | same | same | same | same |
+| `remote-list-exit` | same | same | same | same |
+| `remote-list-json` | same | same | same | same |
+| `remote-logs-empty` | same | same | same | same |
+| `remove-nonexistent-exit` | same | same | same | same |
+| `remove-all-empty` | same | same | same | same |
+| `remove-gone-empty` | same | same | same | same |
+| `remove-conflict-all-gone` | same | same | same | same |
+| `remove-alias-rm-nonexistent` | same | same | same | same |
+| `remove-clean-headless` | same | same | same | same |
+| `remove-keep-branch` | same | same | same | same |
+| `remove-all-force` | same | same | same | same |
+| `remove-clean-windowed` | same | same | same | same |
+| `rename-worktree-keeps-branch` | same | same | same | same |
+| `rename-with-branch-flag` | same | same | same | same |
+| `rename-with-short-b-flag` | same | same | same | same |
+| `rename-same-handle-with-branch-flag` | same | same | same | same |
+| `rename-with-live-session` | same | same | same | differs (documented Windows difference: `lane rename` refuses up front when a live session or extra window holds the worktree open and names `lane close <name>`, because Windows locks a directory that is a live process's working directory) |
+| `rename-refuses-same-handle-without-branch` | same | same | same | same |
+| `rename-refuses-main-worktree` | same | same | same | same |
+| `rename-refuses-not-found` | same | same | same | same |
+| `rename-refuses-handle-collision` | same | same | same | same |
+| `rename-refuses-branch-collision` | same | same | same | same |
+| `rename-refuses-missing-args` | same | same | same | same |
+| `resurrect-empty-repo` | same | same | same | same |
+| `resurrect-dry-run-empty-repo` | same | same | same | same |
+| `resurrect-dry-run-with-headless-worktree` | same | same | same | same |
+| `resurrect-with-headless-worktree` | same | same | same | same |
+| `run-missing-lane` | same | same | same | same |
+| `run-headless-no-agent` | same | same | same | same |
+| `send-missing-lane` | same | same | same | same |
+| `send-headless-no-agent` | same | same | same | same |
+| `send-until-without-wait` | same | same | same | same |
+| `send-timeout-without-wait` | same | same | same | same |
+| `send-text-and-file-conflict` | same | same | same | same |
+| `shell-missing-name` | same | same | same | same |
+| `shell-unknown-name` | same | same | same | same |
+| `shell-host-flag-unknown-name` | same | same | same | same |
+| `shell-refuses-local-lane` | same | same | same | same |
+| `status empty repository prints no active agents` | same | same | same | same |
+| `status json empty repository` | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) |
+| `status all empty repository` | same | same | same | same |
+| `status git empty repository` | same | same | same | same |
+| `status unknown target exits 1` | same | same | same | same |
+| `status unknown target json exits 1` | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) | differs (expected Workrex difference: json: lane includes unreachable array instead of Workrex hook-file diagnostics) |
+| `status all with positional target exits 2` | same | same | same | same |
+| `sync-files-main-worktree-refused` | same | same | same | same |
+| `sync-files-all-no-worktrees` | same | same | same | same |
+| `sync-files-all-headless-worktree` | same | same | same | differs (documented Windows difference: Windows symlink representation differs from the POSIX baseline) |
+| `wait-unknown-target` | same | same | same | same |
+| `wait-timeout-local` | same | same | same | same |
+| `wait-any-timeout-local` | same | same | same | same |
+| `wait-status-working-timeout-local` | same | same | same | same |
 
 ## Remote `{host}` parity cases (19 cases)
 
-Run from the controller with `bun tools/lane-parity.mjs --prefix 86 --mux rex --host <host>` (using the Linux host Workrex baseline for the Windows host):
+Unaffected POSIX remote rows are carried forward from the initial unit 30 (`--prefix 86`) run. In [#338](https://github.com/kong109/pstack-multiharness/issues/338), `add-remote-basic`, `remote-doctor-host` (re-verified at `origin/main` after [#364](https://github.com/kong109/pstack-multiharness/pull/364)), and `remote-gc-dry-run-host` were freshly rerun on the Linux host and the macOS host via `bun tools/lane-parity.mjs --prefix 338 --mux rex --host <host>`, and the 12 affected Windows remote cases (`remote-doctor-host` after [#364](https://github.com/kong109/pstack-multiharness/pull/364), `remote-gc-dry-run-host`, and the 10 `add`-backed cases, using `--tool-timeout-ms 180000` for `remove-remote-lane` and `remove-remote-keep-branch`) were run against fresh Linux host Workrex baselines (`--baseline`):
 
 | Case | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
-| `add-remote-basic` | not possible (the controller is local) | differs (`session`: `lane` opens session `wr-<PREFIX>-rem` vs Workrex window `<PREFIX>-rem`; see [#230](https://github.com/kong109/pstack-multiharness/issues/230)) | differs (`session`: `lane` opens session `wr-<PREFIX>-rem` vs Workrex window `<PREFIX>-rem`; see [#230](https://github.com/kong109/pstack-multiharness/issues/230)) | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
-| `close-remote-refused` | not possible (the controller is local) | same | same | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
-| `list-remote-host` | not possible (the controller is local) | same | same | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
+| `add-remote-basic` | not possible (the controller is local) | differs (expected Workrex difference: `session`: `lane` runs no node program on the host, so it names the session `wr-<name>` with `kind: "session"` as it does for a local lane, where Workrex uses its node's execution label and puts the name on the window) | differs (expected Workrex difference: `session`: `lane` runs no node program on the host, so it names the session `wr-<name>` with `kind: "session"` as it does for a local lane, where Workrex uses its node's execution label and puts the name on the window) | differs (expected Workrex difference: `session`: `lane` runs no node program on the host, so it names the session `wr-<name>` with `kind: "session"` as it does for a local lane, where Workrex uses its node's execution label and puts the name on the window) |
+| `close-remote-refused` | not possible (the controller is local) | same | same | same |
+| `list-remote-host` | not possible (the controller is local) | same | same | same |
 | `merge-remote-basic` | not possible (the controller is local) | same | same | same |
-| `open-remote-new-refused` | not possible (the controller is local) | same | same | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
+| `open-remote-new-refused` | not possible (the controller is local) | same | same | same |
 | `path-remote-refusal` | not possible (the controller is local) | same | same | same |
 | `rebase-remote-host` | not possible (the controller is local) | same | same | same |
-| `remote-doctor-host` | not possible (the controller is local) | differs (`exit`: expected 0, got 2 — harness injects `--mux`; see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) | differs (`exit`: expected 0, got 2 — harness injects `--mux`; see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) | differs (`exit`: expected 0, got 2 — harness injects `--mux`; see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) |
-| `remote-gc-dry-run-host` | not possible (the controller is local) | differs (`exit`: expected 0, got 2 — harness injects `--mux`; see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) | differs (`exit`: expected 0, got 2 — harness injects `--mux`; see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) | differs (`exit`: expected 0, got 2 — harness injects `--mux`; see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) |
-| `remote-gc-applied-host` | not possible (the controller is local) | lane only (never runs through Workrex; applied `remote gc` is prohibited against real hosts in #86 and `remote gc` rejects `--mux`, see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) | lane only (never runs through Workrex; applied `remote gc` is prohibited against real hosts in #86 and `remote gc` rejects `--mux`, see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) | lane only (never runs through Workrex; applied `remote gc` is prohibited against real hosts in #86 and `remote gc` rejects `--mux`, see [#295](https://github.com/kong109/pstack-multiharness/issues/295)) |
-| `remove-remote-lane` | not possible (the controller is local) | same | same | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
-| `remove-remote-keep-branch` | not possible (the controller is local) | same | same | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
+| `remote-doctor-host` | not possible (the controller is local) | same | same | same |
+| `remote-gc-dry-run-host` | not possible (the controller is local) | same | same | same |
+| `remote-gc-applied-host` | not possible (the controller is local) | lane only (never runs through Workrex; applied `remote gc` is prohibited against real hosts) | lane only (never runs through Workrex; applied `remote gc` is prohibited against real hosts) | lane only (never runs through Workrex; applied `remote gc` is prohibited against real hosts) |
+| `remove-remote-lane` | not possible (the controller is local) | same | same | same (with `--tool-timeout-ms 180000`) |
+| `remove-remote-keep-branch` | not possible (the controller is local) | same | same | same (with `--tool-timeout-ms 180000`) |
 | `rename-remote-refusal` | not possible (the controller is local) | same | same | same |
 | `run-refuses-remote-lane` | not possible (the controller is local) | same | same | same |
 | `send-remote-headless-no-agent` | not possible (the controller is local) | same | same | same |
-| `shell-remote-lane` | not possible (the controller is local) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane opens the remote shell session directly through the multiplexer driver) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane opens the remote shell session directly through the multiplexer driver) | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
-| `shell-remote-lane-host-flag` | not possible (the controller is local) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane accepts --host as a no-op and opens the remote shell session directly through the multiplexer driver) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane accepts --host as a no-op and opens the remote shell session directly through the multiplexer driver) | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
-| `status remote lane on host` | not possible (the controller is local) | same | same | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
-| `wait-remote-timeout` | not possible (the controller is local) | same | same | differs (timed out after 30 s: each `rex` CLI call to the Windows host takes ~885 ms; direct `lane add --mux rex --remote` succeeded in 85 s) |
+| `shell-remote-lane` | not possible (the controller is local) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane opens the remote shell session directly through the multiplexer driver) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane opens the remote shell session directly through the multiplexer driver) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane opens the remote shell session directly through the multiplexer driver) |
+| `shell-remote-lane-host-flag` | not possible (the controller is local) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane accepts --host as a no-op and opens the remote shell session directly through the multiplexer driver) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane accepts --host as a no-op and opens the remote shell session directly through the multiplexer driver) | differs (expected Workrex difference: exit: workrex checks stdin is a tty before opening a remote shell; lane accepts --host as a no-op and opens the remote shell session directly through the multiplexer driver) |
+| `status remote lane on host` | not possible (the controller is local) | same | same | same |
+| `wait-remote-timeout` | not possible (the controller is local) | same | same | same |

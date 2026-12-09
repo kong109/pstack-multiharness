@@ -1912,6 +1912,186 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(calls.length).toBe(0);
   });
 
+  test("put on a zero-session server creates a temporary session, retries rex cp -s, and kills the temp session", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "cp" && sub[1] === "--") {
+        return {
+          code: 3,
+          stderr: "Error: the server has no session to hold the copy's block; create one with rex new",
+        };
+      }
+      if (sub[0] === "ls") {
+        return { code: 0, stdout: JSON.stringify([]) };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        return { code: 0, stdout: JSON.stringify({ session_id: "session:temp-put-1" }) };
+      }
+      if (sub[0] === "cp" && sub[1] === "-s" && sub[2] === "session:temp-put-1") {
+        return { code: 0, stdout: "" };
+      }
+      if (sub[0] === "kill" && sub[1] === "session:temp-put-1") {
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      existsLocal: (p) => p === "/local/src.txt",
+    });
+
+    await driver.put("win-box", "/local/src.txt", "C:\\work\\dest.txt");
+
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped).toEqual([
+      ["cp", "--", "/local/src.txt", ":/C:/work/dest.txt"],
+      ["ls", "--json"],
+      ["api", "call", "session.create", "{}"],
+      ["cp", "-s", "session:temp-put-1", "--", "/local/src.txt", ":/C:/work/dest.txt"],
+      ["kill", "session:temp-put-1"],
+    ]);
+  });
+
+  test("put on a zero-session server with missing parent dir creates parent dir while temp session is alive and kills temp session in finally", async () => {
+    let tempAlive = false;
+    let cpWithTempAttempts = 0;
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "cp" && sub[1] === "--") {
+        return {
+          code: 3,
+          stderr: "Error: the server has no session to hold the copy's block; create one with rex new",
+        };
+      }
+      if (sub[0] === "ls") {
+        return {
+          code: 0,
+          stdout: JSON.stringify(tempAlive ? [{ session_id: "session:temp-put-2", label: "temp" }] : []),
+        };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        tempAlive = true;
+        return { code: 0, stdout: JSON.stringify({ session_id: "session:temp-put-2" }) };
+      }
+      if (sub[0] === "cp" && sub[1] === "-s" && sub[2] === "session:temp-put-2") {
+        cpWithTempAttempts += 1;
+        if (cpWithTempAttempts === 1) {
+          return { code: 1, stderr: "open C:\\missing\\dir\\file.txt: The system cannot find the path specified." };
+        }
+        return { code: 0, stdout: "" };
+      }
+      if (sub[0] === "api" && sub[4] === "session.new_block") {
+        return { code: 0, stdout: JSON.stringify({ block_id: "block:mk-temp" }) };
+      }
+      if (sub[0] === "wait") {
+        return { code: 0, stdout: JSON.stringify({ exit_code: 0 }) };
+      }
+      if (sub[0] === "capture") {
+        return { code: 0, stdout: frameExecOutput({ code: 0 }) };
+      }
+      if (sub[0] === "block" && sub[1] === "close") {
+        return { code: 0, stdout: "" };
+      }
+      if (sub[0] === "kill" && sub[1] === "session:temp-put-2") {
+        tempAlive = false;
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      existsLocal: (p) => p === "/local/src.txt",
+    });
+
+    await driver.put("win-box", "/local/src.txt", "C:\\missing\\dir\\file.txt");
+
+    expect(cpWithTempAttempts).toBe(2);
+    expect(tempAlive).toBe(false);
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    const cpTempIndices = stripped
+      .map((sub, idx) => (sub[0] === "cp" && sub[1] === "-s" && sub[2] === "session:temp-put-2" ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const killIdx = stripped.findIndex((sub) => sub[0] === "kill" && sub[1] === "session:temp-put-2");
+    expect(cpTempIndices.length).toBe(2);
+    expect(killIdx).toBeGreaterThan(cpTempIndices[1]);
+    expect(stripped.filter((sub) => sub[0] === "api" && sub[2] === "session.create").length).toBe(1);
+  });
+
+  test("put still kills the temporary session in finally when retried rex cp fails with an unrecoverable error", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "cp" && sub[1] === "--") {
+        return {
+          code: 3,
+          stderr: "Error: the server has no session to hold the copy's block; create one with rex new",
+        };
+      }
+      if (sub[0] === "ls") {
+        return { code: 0, stdout: JSON.stringify([]) };
+      }
+      if (sub[0] === "api" && sub[2] === "session.create") {
+        return { code: 0, stdout: JSON.stringify({ session_id: "session:temp-put-3" }) };
+      }
+      if (sub[0] === "cp" && sub[1] === "-s" && sub[2] === "session:temp-put-3") {
+        return { code: 1, stderr: "permission denied" };
+      }
+      if (sub[0] === "kill" && sub[1] === "session:temp-put-3") {
+        return { code: 0, stdout: "" };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      existsLocal: (p) => p === "/local/src.txt",
+    });
+
+    await expect(driver.put("win-box", "/local/src.txt", "C:\\locked\\file.txt")).rejects.toThrow(
+      /rex cp failed \(1\): permission denied/,
+    );
+
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped).toEqual([
+      ["cp", "--", "/local/src.txt", ":/C:/locked/file.txt"],
+      ["ls", "--json"],
+      ["api", "call", "session.create", "{}"],
+      ["cp", "-s", "session:temp-put-3", "--", "/local/src.txt", ":/C:/locked/file.txt"],
+      ["kill", "session:temp-put-3"],
+    ]);
+  });
+
+  test("put does not create a temporary session when defaultSession is explicitly configured", async () => {
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "cp") {
+        return {
+          code: 3,
+          stderr: "Error: the server has no session to hold the copy's block; create one with rex new",
+        };
+      }
+      return { code: 1, stderr: `unexpected: ${sub.join(" ")}` };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      defaultSession: "session:explicit-1",
+      existsLocal: (p) => p === "/local/src.txt",
+    });
+
+    await expect(driver.put("win-box", "/local/src.txt", "C:\\work\\dest.txt")).rejects.toThrow(
+      /rex cp failed \(3\)/,
+    );
+
+    const stripped = calls.map((c) => stripHostPrefix(c.args));
+    expect(stripped).toEqual([["cp", "-s", "session:explicit-1", "--", "/local/src.txt", ":/C:/work/dest.txt"]]);
+  });
+
   test("keys passes leading-dash keys after -- terminator", async () => {
     const { transport, calls } = createFakeTransport(() => ({ code: 0, stdout: "" }));
     const driver = createDriver({ transport, env: {} });

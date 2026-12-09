@@ -2707,6 +2707,195 @@ describe("startSession", () => {
       /^--flag=\$&-Read and follow the instructions in \.lane\/brief-[A-Za-z0-9]+-\d+-[a-f0-9]{16}\.md\.-\$\$$/,
     );
   });
+
+  test("forwards non-empty parentSession in window mode, overrides defaultSession, and preserves literal characters", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver({
+      defaultSession: "configured-default",
+      callerSession: "caller-sess",
+    });
+
+    const first = await startSession(driver, io, {
+      host: null,
+      name: "win-override",
+      cwd: dir,
+      worktree: dir,
+      launch: null,
+      parentSession: "team-work",
+      layout: makeLayout({ mode: "window" }),
+    });
+    expect(driver.calls.open[0].opts.parentSession).toBe("team-work");
+    expect(driver.readParentSession(first.session)).toBe("team-work");
+    expect(driver.hasParentSession(null, "team-work")).toBe(true);
+
+    const literalParent = "  team $(echo x) ; echo  ";
+    const second = await startSession(driver, io, {
+      host: null,
+      name: "win-literal",
+      cwd: dir,
+      worktree: dir,
+      launch: null,
+      parentSession: literalParent,
+      layout: makeLayout({ mode: "window" }),
+    });
+    expect(driver.calls.open[1].opts.parentSession).toBe(literalParent);
+    expect(driver.readParentSession(second.session)).toBe(literalParent);
+  });
+
+  test("forwards parentSession when sessionGrouping source_tab promotes session mode to window mode", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver({ defaultSession: "configured-default" });
+
+    const res = await startSession(driver, io, {
+      host: null,
+      name: "grouped-parent",
+      cwd: dir,
+      worktree: dir,
+      project: "acme/web",
+      launch: null,
+      parentSession: "group-parent",
+      layout: makeLayout({
+        mode: "session",
+        sessionGrouping: "source_tab",
+      }),
+    });
+
+    const openOpts = driver.calls.open[0].opts;
+    expect(openOpts.mode).toBe("window");
+    expect(openOpts.parentSession).toBe("group-parent");
+    expect(openOpts.group).toEqual({ project: "acme/web" });
+    expect(driver.readParentSession(res.session)).toBe("group-parent");
+  });
+
+  test("omits openOpts.parentSession when parentSession is omitted, null, or empty in window mode", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+
+    const defaultDriver = createTestDriver({
+      defaultSession: "configured-default",
+      callerSession: "caller-sess",
+    });
+    const callerDriver = createTestDriver({
+      callerSession: "caller-sess",
+    });
+
+    const variants = [
+      { label: "omitted", extra: {} },
+      { label: "null", extra: { parentSession: null } },
+      { label: "empty", extra: { parentSession: "" } },
+    ];
+
+    for (let i = 0; i < variants.length; i++) {
+      const { label, extra } = variants[i];
+
+      const withDefault = await startSession(defaultDriver, io, {
+        host: null,
+        name: `default-${label}`,
+        cwd: dir,
+        worktree: dir,
+        launch: null,
+        layout: makeLayout({ mode: "window" }),
+        ...extra,
+      });
+      expect(Object.hasOwn(defaultDriver.calls.open[i].opts, "parentSession")).toBe(false);
+      expect(defaultDriver.readParentSession(withDefault.session)).toBe("configured-default");
+
+      const withCaller = await startSession(callerDriver, io, {
+        host: null,
+        name: `caller-${label}`,
+        cwd: dir,
+        worktree: dir,
+        launch: null,
+        layout: makeLayout({ mode: "window" }),
+        ...extra,
+      });
+      expect(Object.hasOwn(callerDriver.calls.open[i].opts, "parentSession")).toBe(false);
+      expect(callerDriver.readParentSession(withCaller.session)).toBe("caller-sess");
+    }
+  });
+
+  test("rejects non-empty parentSession in session mode before placing brief or calling driver.open", async () => {
+    const dir = await makeTempDir();
+    const { io, putCalls } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const launch = resolveAgent({}, "claude");
+
+    await expectLaneErrorAsync(
+      startSession(driver, io, {
+        host: null,
+        name: "sess-parent-err",
+        cwd: dir,
+        worktree: dir,
+        launch,
+        brief: "Should not be written",
+        parentSession: "team-work",
+        layout: makeLayout({ mode: "session" }),
+      }),
+      "error",
+      "Cannot set parentSession in 'session' mode.",
+    );
+
+    expect(driver.calls.open).toHaveLength(0);
+    expect(putCalls).toHaveLength(0);
+    expect(existsSync(join(dir, ".lane"))).toBe(false);
+  });
+
+  test("allows omitted, null, or empty parentSession in session mode and leaves openOpts.parentSession unset", async () => {
+    const dir = await makeTempDir();
+    const { io } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver({ defaultSession: "configured-default" });
+
+    const variants = [
+      { label: "omitted", extra: {} },
+      { label: "undefined", extra: { parentSession: undefined } },
+      { label: "null", extra: { parentSession: null } },
+      { label: "empty", extra: { parentSession: "" } },
+    ];
+
+    for (let i = 0; i < variants.length; i++) {
+      const { label, extra } = variants[i];
+      const res = await startSession(driver, io, {
+        host: null,
+        name: `sess-ok-${label}`,
+        cwd: dir,
+        worktree: dir,
+        launch: null,
+        layout: makeLayout({ mode: "session" }),
+        ...extra,
+      });
+      expect(driver.calls.open[i].opts.mode).toBe("session");
+      expect(Object.hasOwn(driver.calls.open[i].opts, "parentSession")).toBe(false);
+      expect(driver.readParentSession(res.session)).toBeNull();
+    }
+  });
+
+  test("rejects non-string parentSession before placing brief or calling driver.open", async () => {
+    const dir = await makeTempDir();
+    const { io, putCalls } = createTrackedIo(dir, { os: "linux" });
+    const driver = createTestDriver();
+    const launch = resolveAgent({}, "claude");
+
+    await expectLaneErrorAsync(
+      startSession(driver, io, {
+        host: null,
+        name: "bad-parent-type",
+        cwd: dir,
+        worktree: dir,
+        launch,
+        brief: "Should not be written",
+        parentSession: /** @type {any} */ (123),
+        layout: makeLayout({ mode: "window" }),
+      }),
+      "error",
+      "parentSession must be a string or null",
+    );
+
+    expect(driver.calls.open).toHaveLength(0);
+    expect(putCalls).toHaveLength(0);
+    expect(existsSync(join(dir, ".lane"))).toBe(false);
+  });
 });
 
 describe("lane session parity", () => {

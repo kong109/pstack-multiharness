@@ -1,0 +1,1 @@
+Fixes `drivers/herdr.mjs` so remote `--machine` invocations omit a redirected `XDG_STATE_HOME` when that directory lacks `herdr/client/endpoints.json` and `$HOME/.local/state/herdr/client/endpoints.json` exists, preventing remote host lookups from failing when lane state is isolated via `XDG_STATE_HOME`.

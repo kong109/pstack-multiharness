@@ -16,6 +16,7 @@ import {
   observationFromRecord,
   ratioFromPercentage,
   REPORTED_AGENT_KINDS,
+  resolveHerdrSpawnEnv,
   translateKey,
   wrapForNonPosixShell,
 } from "../plugins/pstack/skills/lane/scripts/lib/drivers/herdr.mjs";
@@ -205,6 +206,46 @@ describe("Herdr driver pure helpers & contract shape", () => {
 
     expect(() => encodeRef({ v: 1, kind: "bad", host: null, workspaceId: "ws", tabId: null, paneId: null })).toThrow(LaneError);
     expect(() => encodeRef({ v: 1, kind: "pane", host: null, workspaceId: "", tabId: null, paneId: "p1" })).toThrow(LaneError);
+  });
+
+  test("resolveHerdrSpawnEnv omits redirected XDG_STATE_HOME on --machine calls when endpoints live under HOME", () => {
+    const baseEnv = {
+      HOME: "/fake/home",
+      XDG_STATE_HOME: "/tmp/isolated-state",
+      PATH: "/usr/bin",
+    };
+    const defaultEndpoints = join("/fake/home", ".local", "state", "herdr", "client", "endpoints.json");
+    const xdgEndpoints = join("/tmp/isolated-state", "herdr", "client", "endpoints.json");
+
+    const remoteFallback = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      baseEnv,
+      (p) => p === defaultEndpoints,
+    );
+    expect(remoteFallback.XDG_STATE_HOME).toBeUndefined();
+    expect(remoteFallback.HOME).toBe("/fake/home");
+    expect(baseEnv.XDG_STATE_HOME).toBe("/tmp/isolated-state");
+
+    const remoteWithXdgRegistry = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      baseEnv,
+      (p) => p === xdgEndpoints || p === defaultEndpoints,
+    );
+    expect(remoteWithXdgRegistry).toBe(baseEnv);
+
+    const localCall = resolveHerdrSpawnEnv(
+      ["status", "--json"],
+      baseEnv,
+      (p) => p === defaultEndpoints,
+    );
+    expect(localCall).toBe(baseEnv);
+
+    const neitherExists = resolveHerdrSpawnEnv(
+      ["--machine", "remote-box", "api", "snapshot"],
+      baseEnv,
+      () => false,
+    );
+    expect(neitherExists).toBe(baseEnv);
   });
 
   test("every session-accepting method rejects malformed session references with LaneError", async () => {

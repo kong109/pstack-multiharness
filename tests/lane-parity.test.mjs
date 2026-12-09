@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -5745,5 +5745,520 @@ print(json.dumps(results))
         "forbidden-path-entry",
       );
     }
+  });
+});
+
+describe("issue #179 follow-ups: items 1-5", () => {
+  test.skipIf(process.platform === "win32")(
+    "item 1: SIGINT, SIGTERM, and SIGHUP stop the run's Rex server, remove both temp dirs, and re-raise the signal",
+    async () => {
+      for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+        const dir = makeTempDir(`lp-179-sig-${sig.toLowerCase()}-`);
+        const stateFile = join(dir, "state.json");
+        const fakeRexBin = join(dir, "fake-rex");
+        const fakeLane = join(dir, "lane.mjs");
+        const baselineFile = join(dir, "baseline.json");
+        const runnerDriver = join(dir, "drive.mjs");
+
+        writeFileSync(
+          baselineFile,
+          JSON.stringify({ version: 1, cases: { "sig-case": { exit: 0, stdout: "" } } }),
+          "utf8",
+        );
+
+        writeWrapperScript(
+          fakeRexBin,
+          `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+const args = process.argv.slice(2);
+const statePath = ${JSON.stringify(stateFile)};
+const updateState = (patch) => {
+  let prev = {};
+  try {
+    if (existsSync(statePath)) prev = JSON.parse(readFileSync(statePath, "utf8"));
+  } catch {}
+  writeFileSync(statePath, JSON.stringify({ ...prev, ...patch }), "utf8");
+};
+
+if (args[0] === "server" && args[1] === "run") {
+  const listenIdx = args.indexOf("--listen");
+  const addr = args[listenIdx + 1] ?? "";
+  const sockPath = addr.replace(/^unix:\\/\\//, "");
+  const socketDir = dirname(sockPath);
+  writeFileSync(sockPath, "", "utf8");
+  updateState({ serverPid: process.pid, socketDir });
+  process.on("SIGTERM", () => process.exit(0));
+  setInterval(() => {}, 10_000);
+} else if (args.includes("whoami")) {
+  process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
+  process.exit(0);
+} else if (args.includes("api") && args.includes("call")) {
+  const method = args[args.indexOf("call") + 1];
+  if (method === "session.create") {
+    process.stdout.write(JSON.stringify({ session_id: "session:11111111-1111-4111-8111-111111111111" }) + "\\n");
+  } else if (method === "session.new_window") {
+    process.stdout.write(JSON.stringify({ window_id: "window:1", block_id: "block:11111111-1111-4111-8111-111111111111" }) + "\\n");
+  } else if (method === "session.list") {
+    process.stdout.write(JSON.stringify({ sessions: [] }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({}) + "\\n");
+  }
+  process.exit(0);
+} else {
+  process.stdout.write(JSON.stringify({}) + "\\n");
+  process.exit(0);
+}
+`,
+        );
+
+        writeFileSync(
+          fakeLane,
+          `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const statePath = ${JSON.stringify(stateFile)};
+const runRoot = resolve(process.env.TMPDIR, "..", "..");
+let prev = {};
+try {
+  if (existsSync(statePath)) prev = JSON.parse(readFileSync(statePath, "utf8"));
+} catch {}
+writeFileSync(statePath, JSON.stringify({ ...prev, toolPid: process.pid, runRoot, ready: true }), "utf8");
+setInterval(() => {}, 10_000);
+`,
+          "utf8",
+        );
+
+        writeFileSync(
+          runnerDriver,
+          `import { runParity } from ${JSON.stringify(join(REPO_ROOT, "tools", "lane-parity.mjs"))};
+
+await runParity({
+  cases: [{ name: "sig-case", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+  baseline: ${JSON.stringify(baselineFile)},
+  laneEntry: { path: ${JSON.stringify(fakeLane)}, exists: true },
+  nodePath: process.execPath,
+  rexBin: ${JSON.stringify(fakeRexBin)},
+  verifyPaneIsolation: async () => undefined,
+  sourceEnv: { HOME: ${JSON.stringify(dir)}, PATH: "/usr/bin:/bin" },
+});
+`,
+          "utf8",
+        );
+
+        const child = spawn(process.execPath, [runnerDriver], {
+          cwd: REPO_ROOT,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        let observed = null;
+        try {
+          const waitDeadline = Date.now() + 8_000;
+          while (Date.now() < waitDeadline) {
+            if (existsSync(stateFile)) {
+              try {
+                const parsed = JSON.parse(readFileSync(stateFile, "utf8"));
+                if (parsed.ready && parsed.serverPid && parsed.socketDir && parsed.runRoot) {
+                  observed = parsed;
+                  break;
+                }
+              } catch {
+              }
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          expect(observed).not.toBeNull();
+          expect(isPidAlive(observed.serverPid)).toBe(true);
+          expect(existsSync(observed.socketDir)).toBe(true);
+          expect(existsSync(observed.runRoot)).toBe(true);
+
+          child.kill(sig);
+
+          const exitInfo = await new Promise((resolveExit, rejectExit) => {
+            const t = setTimeout(() => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+              }
+              rejectExit(new Error(`child did not exit after ${sig}`));
+            }, 8_000);
+            child.once("exit", (code, signal) => {
+              clearTimeout(t);
+              resolveExit({ code, signal });
+            });
+          });
+
+          expect(exitInfo.signal).toBe(sig);
+          expect(isPidAlive(observed.serverPid)).toBe(false);
+          expect(isPidAlive(observed.toolPid)).toBe(false);
+          expect(existsSync(observed.socketDir)).toBe(false);
+          expect(existsSync(observed.runRoot)).toBe(false);
+        } finally {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+          }
+          if (observed?.serverPid && isPidAlive(observed.serverPid)) {
+            try {
+              process.kill(observed.serverPid, "SIGKILL");
+            } catch {
+            }
+          }
+          if (observed?.toolPid && isPidAlive(observed.toolPid)) {
+            try {
+              process.kill(observed.toolPid, "SIGKILL");
+            } catch {
+            }
+          }
+          if (observed?.socketDir && existsSync(observed.socketDir)) {
+            rmSync(observed.socketDir, { recursive: true, force: true });
+          }
+          if (observed?.runRoot && existsSync(observed.runRoot)) {
+            rmSync(observed.runRoot, { recursive: true, force: true });
+          }
+        }
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "item 1: synchronous exit handler kills the recorded Rex server PID when finally does not run",
+    async () => {
+      const dir = makeTempDir("lp-179-exit-");
+      const stateFile = join(dir, "state.json");
+      const fakeRexBin = join(dir, "fake-rex");
+      const fakeLane = join(dir, "lane.mjs");
+      const baselineFile = join(dir, "baseline.json");
+      const runnerDriver = join(dir, "drive.mjs");
+
+      writeFileSync(
+        baselineFile,
+        JSON.stringify({ version: 1, cases: { "exit-case": { exit: 0 } } }),
+        "utf8",
+      );
+      writeFileSync(fakeLane, "// unused\n", "utf8");
+
+      writeWrapperScript(
+        fakeRexBin,
+        `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+const args = process.argv.slice(2);
+if (args[0] === "server" && args[1] === "run") {
+  const addr = args[args.indexOf("--listen") + 1] ?? "";
+  const sockPath = addr.replace(/^unix:\\/\\//, "");
+  writeFileSync(sockPath, "", "utf8");
+  writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ serverPid: process.pid, socketDir: dirname(sockPath) }), "utf8");
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 10_000);
+} else if (args.includes("whoami")) {
+  process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
+  process.exit(0);
+} else if (args.includes("api") && args.includes("call")) {
+  const method = args[args.indexOf("call") + 1];
+  if (method === "session.create") {
+    process.stdout.write(JSON.stringify({ session_id: "session:22222222-2222-4222-8222-222222222222" }) + "\\n");
+  } else if (method === "session.new_window") {
+    process.stdout.write(JSON.stringify({ window_id: "window:1", block_id: "block:22222222-2222-4222-8222-222222222222" }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ sessions: [] }) + "\\n");
+  }
+  process.exit(0);
+} else {
+  process.stdout.write(JSON.stringify({}) + "\\n");
+  process.exit(0);
+}
+`,
+      );
+
+      writeFileSync(
+        runnerDriver,
+        `import { runParity } from ${JSON.stringify(join(REPO_ROOT, "tools", "lane-parity.mjs"))};
+
+await runParity({
+  cases: [{ name: "exit-case", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+  baseline: ${JSON.stringify(baselineFile)},
+  laneEntry: { path: ${JSON.stringify(fakeLane)}, exists: true },
+  nodePath: process.execPath,
+  rexBin: ${JSON.stringify(fakeRexBin)},
+  verifyPaneIsolation: async () => undefined,
+  execTool: () => {
+    process.exit(42);
+  },
+  sourceEnv: { HOME: ${JSON.stringify(dir)}, PATH: "/usr/bin:/bin" },
+});
+`,
+        "utf8",
+      );
+
+      const res = spawnSync(process.execPath, [runnerDriver], {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+
+      const observed = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : null;
+      try {
+        expect(res.status).toBe(42);
+        expect(observed?.serverPid).toBeGreaterThan(0);
+        // Wait briefly for OS to reap the SIGKILLed server
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline && isPidAlive(observed.serverPid)) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(isPidAlive(observed.serverPid)).toBe(false);
+      } finally {
+        if (observed?.serverPid && isPidAlive(observed.serverPid)) {
+          try {
+            process.kill(observed.serverPid, "SIGKILL");
+          } catch {
+          }
+        }
+        if (observed?.socketDir && existsSync(observed.socketDir)) {
+          rmSync(observed.socketDir, { recursive: true, force: true });
+        }
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "item 2: real isolated Rex server test does not run without LANE_PARITY_REAL_REX=1",
+    () => {
+      const dir = makeTempDir("lp-179-optin-");
+      const fakeBin = join(dir, "bin");
+      const emptyHome = join(dir, "home");
+      mkdirSync(fakeBin, { recursive: true });
+      mkdirSync(emptyHome, { recursive: true });
+      const marker = join(dir, "rex-started.marker");
+      writeWrapperScript(
+        join(fakeBin, "rex"),
+        `#!/bin/sh\necho started > ${JSON.stringify(marker)}\nexit 1\n`,
+      );
+
+      const childEnv = { ...process.env };
+      delete childEnv.LANE_PARITY_REAL_REX;
+      childEnv.HOME = emptyHome;
+      childEnv.PATH = `${fakeBin}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+
+      const res = spawnSync(
+        process.execPath,
+        ["test", "tests/lane-parity.test.mjs", "-t", "real isolated Rex server pane login shell"],
+        {
+          cwd: REPO_ROOT,
+          env: childEnv,
+          encoding: "utf8",
+          timeout: 15_000,
+        },
+      );
+
+      expect(res.status).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+    },
+  );
+
+  test("item 3: unknown case fields are refused with unknown-case-field", async () => {
+    const baseCase = {
+      name: "list-basic",
+      command: "list",
+      setup: [],
+      argv: ["list"],
+      compare: ["exit"],
+    };
+
+    for (const extra of [
+      { env: { FOO: "1" } },
+      { cwd: "sub" },
+      { mode: "lane-only" },
+      { expectedDiference: "typo" },
+      { unexpected: true },
+    ]) {
+      expectRefusal(() => validateCase({ ...baseCase, ...extra }), "unknown-case-field");
+    }
+
+    const dir = makeTempDir("lp-179-unknown-field-");
+    writeFileSync(
+      join(dir, "bad.mjs"),
+      `export const cases = [{ name: "bad-1", command: "list", setup: [], argv: ["list"], compare: ["exit"], expectedDiference: "typo" }];\n`,
+      "utf8",
+    );
+    await expect(loadCases(dir)).rejects.toMatchObject({ code: "unknown-case-field" });
+  });
+
+  test("item 4: validateCase refuses invalid written project configs and pane commands at load time", () => {
+    const makeCfgCase = (content, extraSetup = [], argv = ["add", "{prefix}-a"]) => ({
+      name: "cfg-static-check",
+      command: "add",
+      setup: [["write", ".workrex.yaml", content], ...extraSetup],
+      argv,
+      compare: ["exit"],
+    });
+
+    for (const badPaneCmd of [
+      "exec {stub} --mode exit --exit 0 --",
+      "{stub} --",
+      "exec {stub} --mode agent-exitable --",
+      "zsh",
+    ]) {
+      expectRefusal(
+        () => validateCase(makeCfgCase(`panes:\n  - command: "${badPaneCmd}"\n`)),
+        "disallowed-project-command",
+      );
+    }
+
+    expectRefusal(
+      () => validateCase(makeCfgCase("placement: remote\n")),
+      "disallowed-project-config-value",
+    );
+    expectRefusal(
+      () => validateCase(makeCfgCase("post_create:\n  - echo pwned\n")),
+      "disallowed-project-command",
+    );
+    expectRefusal(
+      () => validateCase(makeCfgCase("invalid: [yaml\n")),
+      "invalid-project-config",
+    );
+
+    // Custom --config written in setup is also validated statically
+    expectRefusal(
+      () =>
+        validateCase({
+          name: "custom-cfg-static",
+          command: "add",
+          setup: [["write", "custom.yaml", 'panes:\n  - command: "{stub} --"\n']],
+          argv: ["add", "--config", "custom.yaml", "{prefix}-a"],
+          compare: ["exit"],
+        }),
+      "disallowed-project-command",
+    );
+
+    // Unknown --layout is caught statically at load time
+    expectRefusal(
+      () =>
+        validateCase(
+          makeCfgCase(
+            'layouts:\n  safe:\n    panes:\n      - command: "exec {stub} --agent stub --"\n',
+            [],
+            ["add", "--layout", "missing", "{prefix}-a"],
+          ),
+        ),
+      "unknown-layout",
+    );
+
+    // Valid project config and pane command still pass validateCase
+    expect(() =>
+      validateCase(
+        makeCfgCase(
+          [
+            "agent: stub",
+            "panes:",
+            '  - command: "exec {stub} --"',
+            "layouts:",
+            "  safe:",
+            "    panes:",
+            '      - command: "exec {stub} --agent stub --"',
+            "post_create:",
+            '  - "{stub} --marker out/hook.txt"',
+            "",
+          ].join("\n"),
+          [],
+          ["add", "--layout", "safe", "{prefix}-a"],
+        ),
+      ),
+    ).not.toThrow();
+  });
+
+  test("item 5: run requires an ending stub mode and tool timeout fails only that case", async () => {
+    for (const badRunArgv of [
+      ["run", "{prefix}-a", "--", "{stub}"],
+      ["run", "{prefix}-a", "--", "{stub}", "--agent", "stub"],
+      ["run", "{prefix}-a", "--", "{stub}", "--mode", "agent"],
+      ["run", "{prefix}-a", "--", "{stub}", "--mode", "agent", "--exit", "0"],
+    ]) {
+      expect(classifyInvocation(badRunArgv)).toMatchObject({
+        kind: "refuse",
+        code: "disallowed-run-command",
+      });
+      expectRefusal(
+        () =>
+          validateCase({
+            name: "run-no-end",
+            command: "run",
+            setup: [],
+            argv: badRunArgv,
+            compare: ["exit"],
+          }),
+        "disallowed-run-command",
+      );
+    }
+
+    for (const okRunArgv of [
+      ["run", "{prefix}-a", "--", "{stub}", "--print", "ok"],
+      ["run", "{prefix}-a", "--", "{stub}", "--exit", "0"],
+      ["run", "{prefix}-a", "--", "{stub}", "--marker", "out/m.txt"],
+      ["run", "{prefix}-a", "--", "{stub}", "--mode", "exit"],
+      ["run", "{prefix}-a", "--", "{stub}", "--mode", "print"],
+      ["run", "{prefix}-a", "--", "{stub}", "--mode", "auto-name", "--name", "b1"],
+    ]) {
+      expect(classifyInvocation(okRunArgv).kind).toBe("both");
+    }
+
+    const dir = makeTempDir("lp-179-timeout-single-");
+    const hangPidFile = join(dir, "hang.pid");
+    const laneScript = join(dir, "lane.mjs");
+    writeFileSync(
+      laneScript,
+      `import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--all")) {
+  process.on("SIGTERM", () => {});
+  writeFileSync(${JSON.stringify(hangPidFile)}, String(process.pid), "utf8");
+  setTimeout(() => {}, 10_000);
+} else {
+  process.stdout.write("ok\\n");
+  process.exit(0);
+}
+`,
+      "utf8",
+    );
+
+    const baselineFile = join(dir, "baseline.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({
+        version: 1,
+        cases: {
+          "hang-case": { exit: 0, stdout: "" },
+          "ok-case": { exit: 0, stdout: "ok\n" },
+        },
+      }),
+      "utf8",
+    );
+
+    const rex = createFakeRex();
+    const res = await runParity({
+      cases: [
+        { name: "hang-case", command: "list", setup: [], argv: ["list", "--all"], compare: ["exit"] },
+        { name: "ok-case", command: "list", setup: [], argv: ["list"], compare: ["exit", "stdout"] },
+      ],
+      baseline: baselineFile,
+      laneEntry: { path: laneScript, exists: true },
+      nodePath: process.execPath,
+      toolTimeoutMs: 250,
+      rex: rex.adapter,
+      sourceEnv: { HOME: dir, PATH: "/usr/bin:/bin" },
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(res.results).toHaveLength(2);
+    expect(res.results[0]).toMatchObject({ name: "hang-case", status: "timeout", tool: "lane" });
+    expect(res.results[1]).toMatchObject({ name: "ok-case", status: "same" });
+    expect(res.lines[0]).toContain("timeout hang-case");
+    expect(res.lines[1]).toBe("same ok-case");
+
+    const hangPid = Number(readFileSync(hangPidFile, "utf8").trim());
+    expect(hangPid).toBeGreaterThan(0);
+    expect(isPidAlive(hangPid)).toBe(false);
   });
 });

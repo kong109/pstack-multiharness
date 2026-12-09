@@ -779,9 +779,9 @@ test("an empty or corrupt state.json elsewhere is skipped by launch and list", a
 });
 
 test("state is saved by replacing state.json, never by writing through it", async () => {
-  const { driver } = makeDriver("herdr", { status: obs("blocked", { at: 1000 }) });
+  const { driver } = makeDriver("herdr", { status: obs("done", { at: 1000 }) });
   const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
-  await launch(options(), deps);
+  await launch(options({ wait: false }), deps);
   const path = join(runDir(), "state.json");
   const outside = join(root, "outside.json");
   const before = readFileSync(path, "utf8");
@@ -1594,4 +1594,147 @@ test("CLI entrypoint runs asynchronously under node and prints JSON", () => {
   });
   expect(r.status).toBe(0);
   expect(JSON.parse(r.stdout)).toEqual([]);
+});
+
+test("close retains the run directory when driver.close/alive or legacy adopt fails with a transport error", async () => {
+  const { driver } = makeDriver("herdr", {
+    status: () => { write("result.md", "ok\n"); return obs("done", { at: 1000 }); },
+    close: () => { throw new Error("connection refused"); },
+    alive: () => { throw new Error("connection refused"); },
+  });
+  const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
+  await launch(options(), deps);
+  const res = await close("arena-a", {}, deps);
+  expect(res).toMatchObject({ closed: false, kept: runDir() });
+  expect(existsSync(runDir())).toBe(true);
+  expect(existsSync(join(runDir(), "result.md"))).toBe(true);
+
+  const legacyDir = runDir("legacy-a");
+  mkdirSync(legacyDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(legacyDir, "state.json"), JSON.stringify({
+    name: "legacy-a", mux: "herdr", harness: "codex", model: "m", effort: null, access: "read",
+    run: legacyDir, cwd: root, worktree: null, parent: null,
+    ids: { server: "wP", tab: "wP:t9", pane: "wP:p9" }, startedAt: new Date().toISOString(),
+  }));
+  const { driver: unreachable } = makeDriver("herdr", {
+    adopt: () => { throw new Error("connection refused"); },
+  });
+  const legacyRes = await close("legacy-a", {}, { driverFor: driverMap({ herdr: unreachable }), env: herdrEnv(), clock: fakeClock() });
+  expect(legacyRes).toMatchObject({ closed: false, kept: legacyDir });
+  expect(existsSync(legacyDir)).toBe(true);
+});
+
+test("send --text refuses to type into a blocked pane, preserves question.md, and does not mark answered", async () => {
+  let isBlocked = false;
+  const { driver, calls } = makeDriver("herdr", {
+    status: () => {
+      if (!existsSync(join(runDir(), "question.md")) && !existsSync(join(runDir(), "result.md"))) {
+        write("question.md", "Which branch?\n");
+        return obs("done", { at: 1000 });
+      }
+      if (isBlocked) return obs("blocked", { at: 2000 });
+      write("result.md", "answered\n");
+      return obs("done", { at: 5000 });
+    },
+    capture: "Allow Bash? [y/n]\n",
+  });
+  const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
+  const asked = await launch(options(), deps);
+  expect(asked.verdict).toBe("question");
+
+  isBlocked = true;
+  const blocked = await send("arena-a", { text: "main", answer: asked.questionId }, deps);
+  expect(blocked).toMatchObject({ verdict: "blocked", screen: "Allow Bash? [y/n]", questionId: asked.questionId });
+  expect(calls.send).toHaveLength(0);
+  expect(existsSync(join(runDir(), "question.md"))).toBe(true);
+  expect(existsSync(join(runDir(), "question.md.prev"))).toBe(false);
+  expect(savedState().answered).toBeUndefined();
+
+  isBlocked = false;
+  const delivered = await send("arena-a", { text: "main", answer: asked.questionId }, deps);
+  expect(delivered).toMatchObject({ verdict: "done", result: "answered\n" });
+  expect(calls.send).toHaveLength(1);
+});
+
+test("hookless tuios keeps waiting past 90s for result.md and returns timeout (never stalled/idle) at deadline", async () => {
+  const clock = fakeClock();
+  const { driver } = makeDriver("tuios", {
+    status: () => {
+      if (clock.now() >= 120_000) write("result.md", "late hookless result\n");
+      return obs("unknown", { changedAt: null, activeAt: null });
+    },
+    capture: "static hookless screen\n",
+  });
+  const deps = { driverFor: driverMap({ tuios: driver }), env: tuiosEnv(), clock };
+  const doneOut = await launch(options({ timeoutMs: 200_000 }), deps);
+  expect(doneOut).toMatchObject({ verdict: "done", result: "late hookless result\n" });
+  expect(clock.now()).toBeGreaterThanOrEqual(120_000);
+
+  await close("arena-a", {}, deps);
+  const timeoutClock = fakeClock();
+  const { driver: neverDone } = makeDriver("tuios", {
+    status: obs("unknown", { changedAt: null, activeAt: null }),
+    capture: "still working\n",
+  });
+  const timeoutOut = await launch(options({ timeoutMs: 120_000 }), { driverFor: driverMap({ tuios: neverDone }), env: tuiosEnv(), clock: timeoutClock });
+  expect(timeoutOut).toMatchObject({ verdict: "timeout", screen: "still working" });
+  expect(timeoutClock.now()).toBeGreaterThanOrEqual(120_000);
+});
+
+test("legacy tmux worker on another server does not claim caller in selfState", async () => {
+  mkdirSync(runDir("other-srv"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("other-srv"), "state.json"), JSON.stringify({
+    name: "other-srv", mux: "tmux", run: runDir("other-srv"),
+    ids: { pane: "%2", window: "@2", server: "/tmp/tmux-501/sockA,1,0" },
+  }));
+  const { driver } = makeDriver("tmux", {
+    adopt: { "%2": "tmux:window:@2:%2:2" },
+    isCurrent: (ref) => ref === "tmux:window:@2:%2:2",
+  });
+  const depsFor = (TMUX) => ({ driverFor: driverMap({ tmux: driver }), env: tmuxEnv({ TMUX, TMUX_PANE: "%2" }), clock: fakeClock() });
+  expect(await selfState(depsFor("/tmp/tmux-501/sockB,2,0"))).toBeNull();
+  expect(await selfState(depsFor("/tmp/tmux-501/sockA,999,0"))).toBeNull();
+  expect((await selfState(depsFor("/tmp/tmux-501/sockA,1,0")))?.name).toBe("other-srv");
+});
+
+test("selfState disambiguates a Rex split child inside a tab-placed parent while still rejecting unrelated duplicates", async () => {
+  const tabRef = "rex:1:parent-tab";
+  const childRef = "rex:1:child-split";
+  mkdirSync(runDir("worker"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("worker"), "state.json"), JSON.stringify({
+    name: "worker", mux: "rex", run: runDir("worker"), ids: { pane: tabRef },
+  }));
+  mkdirSync(runDir("worker-fix"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("worker-fix"), "state.json"), JSON.stringify({
+    name: "worker-fix", mux: "rex", run: runDir("worker-fix"),
+    parent: { mux: "rex", pane: tabRef }, ids: { pane: childRef, split: true },
+  }));
+  const { driver } = makeDriver("rex", {
+    alive: (ref) => ref === tabRef || ref === childRef,
+    isCurrent: (ref) => ref === tabRef || ref === childRef,
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  expect((await selfState(deps))?.name).toBe("worker-fix");
+
+  mkdirSync(runDir("stranger"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("stranger"), "state.json"), JSON.stringify({
+    name: "stranger", mux: "rex", run: runDir("stranger"), ids: { pane: "rex:1:stranger" },
+  }));
+  const { driver: dupDriver } = makeDriver("rex", {
+    alive: () => true,
+    isCurrent: () => true,
+  });
+  await expect(selfState({ driverFor: driverMap({ rex: dupDriver }), env: rexEnv(), clock: fakeClock() }))
+    .rejects.toThrow("More than one live pane agent claims this pane");
+});
+
+test("send --keys normalizes lowercase c-c and c-d to C-c and C-d", async () => {
+  const { driver, calls } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: [obs("idle", { at: 0 }), () => { write("result.md", "ok\n"); return obs("done", { at: 1000 }); }],
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  await launch(options({ wait: false }), deps);
+  await send("arena-a", { keys: "c-c c-d esc" }, deps);
+  expect(calls.keys[0].keys).toEqual(["C-c", "C-d", "Escape"]);
 });

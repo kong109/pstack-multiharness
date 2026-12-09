@@ -37,6 +37,8 @@ const KEY_ALIASES = {
   return: "Enter",
   bspace: "BSpace",
   backspace: "BSpace",
+  "c-c": "C-c",
+  "c-d": "C-d",
 };
 
 export const script = fileURLToPath(import.meta.url);
@@ -368,8 +370,10 @@ async function settle(state, driver, ref, { fresh, timeoutMs, turnAt = state.tur
       return { kind: "rest" };
     }
 
-    const current = obs.state === "unknown" ? await captureScreen(driver, ref) : last;
-    if (obs.state === "unknown") {
+    const hooklessTuios = driver.id === "tuios" && obs.state === "unknown";
+    const screenFallback = obs.state === "unknown" && !hooklessTuios;
+    const current = screenFallback ? await captureScreen(driver, ref) : last;
+    if (screenFallback) {
       if (!hasBaselineScreen) {
         last = current;
         hasBaselineScreen = true;
@@ -381,18 +385,18 @@ async function settle(state, driver, ref, { fresh, timeoutMs, turnAt = state.tur
       }
     }
 
-    if (now >= deadline) return { kind: starting ? "stalled" : "timeout" };
-    if (starting && now >= startBy) return { kind: "stalled" };
+    if (now >= deadline) return { kind: !hooklessTuios && starting ? "stalled" : "timeout" };
+    if (!hooklessTuios && starting && now >= startBy) return { kind: "stalled" };
 
-    if (!starting && obs.state === "unknown" && current !== null && now - changedAt >= SCREEN_POLL_MS && !labels.has(current)) {
+    if (!starting && screenFallback && current !== null && now - changedAt >= SCREEN_POLL_MS && !labels.has(current)) {
       labels.set(current, classifyScreen(current, { runner, env }));
     }
-    const screenLabel = obs.state === "unknown" ? labels.get(current) : undefined;
+    const screenLabel = screenFallback ? labels.get(current) : undefined;
     const kind = screenSettle(screenLabel);
     // A harness can hold its banner for a minute while it loads, then read the prompt from argv, so a banner settles only after the start window.
     const loading = kind === "stalled" && now < startBy;
     if (kind && !loading) return { kind, screenLabel };
-    if (!starting && obs.state === "unknown" && !loading && now - changedAt >= QUIET_MS) {
+    if (!starting && screenFallback && !loading && now - changedAt >= QUIET_MS) {
       return screenLabel ? { kind: "quiet", screenLabel } : { kind: "quiet" };
     }
 
@@ -405,6 +409,7 @@ async function submitText(state, driver, ref, text, timeoutMs, deps) {
   try {
     before = await driver.status(ref);
   } catch {}
+  if (before?.state === "blocked") return { kind: "blocked" };
   try {
     await driver.send(ref, text, { submit: true, paste: true });
   } catch (error) {
@@ -530,22 +535,74 @@ async function openPane(state, driver, argv, deps) {
 }
 
 async function closePane(state, driver, deps) {
-  const ref = await resolveStateRef(driver, state, { forClose: true });
-  if (!ref) return true;
+  const ids = state.ids ?? {};
+  const legacyOuter = !ids.split ? (ids.tab ?? ids.window) : null;
+  const isLegacy = Boolean(legacyOuter || ids.server);
+  if (!ids.pane && !legacyOuter) return true;
+
+  let ref = ids.pane ?? legacyOuter;
+  if (isLegacy) {
+    let adopted = null;
+    try {
+      if (legacyOuter) adopted = await driver.adopt(null, legacyOuter);
+      if (!adopted && ids.pane) adopted = await driver.adopt(null, ids.pane);
+    } catch {
+      return false;
+    }
+    if (!adopted) return true;
+    ref = adopted;
+  }
+
   let closed = false;
   try {
     await driver.close(ref);
     closed = true;
   } catch {
-    closed = !(await driver.alive(ref).catch(() => false));
+    try {
+      closed = !(await driver.alive(ref));
+    } catch {
+      closed = false;
+    }
   }
-  if (closed && state.ids?.split && state.parent?.pane) {
+  if (closed && ids.split && state.parent?.pane) {
     await withLayout(state.parent.pane, deps.env, deps.clock, (halved) => {
       delete halved[ref];
-      if (state.ids.pane !== ref) delete halved[state.ids.pane];
+      if (ids.pane !== ref) delete halved[ids.pane];
     });
   }
   return closed;
+}
+
+function matchesLegacyTmuxServer(server, env) {
+  if (!server) return true;
+  if (typeof env.TMUX !== "string" || !env.TMUX) return false;
+  const a = String(server).split(",");
+  const b = env.TMUX.split(",");
+  if (a[0] !== b[0]) return false;
+  return a.length < 2 || b.length < 2 || a[1] === b[1];
+}
+
+function isAncestorAgent(ancestor, descendant, byName) {
+  if (!descendant.name.startsWith(`${ancestor.name}-`)) return false;
+  let cur = descendant;
+  while (cur) {
+    if (cur.parent?.pane && cur.parent.pane === ancestor.ids?.pane) return true;
+    const parentName = [...byName.keys()]
+      .filter((n) => cur.name.startsWith(`${n}-`))
+      .sort((a, b) => b.length - a.length)[0];
+    if (!parentName) return false;
+    if (parentName === ancestor.name && cur.ids?.split) return true;
+    cur = byName.get(parentName);
+  }
+  return false;
+}
+
+function disambiguateNestedMatches(matches) {
+  const byName = new Map(matches.map((m) => [m.name, m]));
+  const innermost = matches.filter((candidate) =>
+    matches.every((other) => other === candidate || isAncestorAgent(other, candidate, byName)),
+  );
+  return innermost.length === 1 ? innermost[0] : null;
 }
 
 export async function selfState(deps) {
@@ -553,6 +610,7 @@ export async function selfState(deps) {
   const states = readStates(panesRoot(deps.env)).filter((state) => VALID_MUXES.has(state.mux) && !state.closed && state.ids?.pane);
   const matches = [];
   for (const state of states) {
+    if (state.mux === "tmux" && state.ids?.server && !matchesLegacyTmuxServer(state.ids.server, deps.env)) continue;
     try {
       const driver = await getDriver(state.mux, deps);
       const ref = await resolveStateRef(driver, state);
@@ -560,6 +618,8 @@ export async function selfState(deps) {
     } catch {}
   }
   if (matches.length > 1) {
+    const nested = disambiguateNestedMatches(matches);
+    if (nested) return nested;
     const names = matches.map((s) => s.name).sort().join(", ");
     throw new Error(`More than one live pane agent claims this pane (${names}); close the stale one`);
   }
@@ -722,6 +782,12 @@ export async function send(name, { text, keys, answer, timeoutMs = DEFAULT_WAIT_
   }
   const driver = await getDriver(state.mux, deps);
   const ref = await resolveStateRef(driver, state);
+  if (text) {
+    const current = await driver.status(ref).catch(() => null);
+    if (current?.state === "blocked") {
+      return conclude(state, driver, ref, { kind: "blocked" }, { timeoutMs }, deps);
+    }
+  }
   for (const file of ["question.md", "result.md"]) {
     if (existsSync(join(state.run, file))) renameSync(join(state.run, file), join(state.run, `${file}.prev`));
   }
@@ -733,7 +799,7 @@ export async function send(name, { text, keys, answer, timeoutMs = DEFAULT_WAIT_
     ? await withBrief(state, driver, ref, await sendKeys(state, driver, ref, keys.split(/\s+/).filter(Boolean), timeoutMs, deps), timeoutMs, deps)
     : await submitText(state, driver, ref, /^\s*-/.test(text) ? ` ${text}` : text, timeoutMs, deps);
   const answering = answer ?? pending;
-  if (text && answering !== null && settled.kind !== "error") {
+  if (text && answering !== null && settled.kind !== "error" && settled.kind !== "blocked") {
     state.answered = answering;
     saveState(state);
   }
@@ -807,8 +873,10 @@ async function finishedOpen(deps) {
     .sort((a, b) => a.name.localeCompare(b.name));
   const mine = [];
   for (const s of candidates) {
+    const parentMux = s.parent.mux ?? s.mux;
+    if (parentMux === "tmux" && s.parent.server && !matchesLegacyTmuxServer(s.parent.server, deps.env)) continue;
     try {
-      const driver = await getDriver(s.parent.mux ?? s.mux, deps);
+      const driver = await getDriver(parentMux, deps);
       const parentRef = await resolveId(driver, s.parent.pane);
       if (parentRef && (await driver.isCurrent(parentRef))) mine.push(s);
     } catch {}

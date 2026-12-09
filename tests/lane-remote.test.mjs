@@ -1,0 +1,957 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
+import { defaultContext } from "../plugins/pstack/skills/lane/scripts/lib/context.mjs";
+import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
+import {
+  forgetPointer,
+  listPointers,
+  projectOf,
+  readLane,
+  writeLane,
+  writePointer,
+} from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+
+/** @type {string[]} */
+const tempDirs = [];
+
+async function makeTempDir(prefix = "lane-remote-") {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function captureStreams() {
+  let out = "";
+  let err = "";
+  return {
+    stdout: {
+      write(text) {
+        out += String(text);
+      },
+    },
+    stderr: {
+      write(text) {
+        err += String(text);
+      },
+    },
+    out: () => out,
+    err: () => err,
+  };
+}
+
+/**
+ * @param {string} cwd
+ * @param {string[]} args
+ */
+function git(cwd, args) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test User",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test User",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+  }).trim();
+}
+
+/**
+ * @param {string} root
+ */
+async function setupGitTopology(root) {
+  const originDir = join(root, "origin.git");
+  const localRepo = join(root, "local-repo");
+  const hostProjects = join(root, "host-projects");
+  const hostRepo = join(hostProjects, "demo-repo");
+
+  await mkdir(originDir, { recursive: true });
+  await mkdir(hostProjects, { recursive: true });
+
+  git(originDir, ["init", "--bare", "-b", "main"]);
+  git(root, ["clone", originDir, localRepo]);
+  git(localRepo, ["config", "user.name", "Test User"]);
+  git(localRepo, ["config", "user.email", "test@example.com"]);
+  await writeFile(join(localRepo, "README.md"), "hello\n", "utf8");
+  git(localRepo, ["add", "README.md"]);
+  git(localRepo, ["commit", "-m", "initial"]);
+  git(localRepo, ["push", "-u", "origin", "main"]);
+
+  git(root, ["clone", originDir, hostRepo]);
+  git(hostRepo, ["config", "user.name", "Test User"]);
+  git(hostRepo, ["config", "user.email", "test@example.com"]);
+
+  return { originDir, localRepo, hostProjects, hostRepo };
+}
+
+/**
+ * @param {string} home
+ * @param {string} yaml
+ */
+async function writeUserConfig(home, yaml) {
+  const cfgDir = join(home, ".config", "lane");
+  await mkdir(cfgDir, { recursive: true });
+  const cfgPath = join(cfgDir, "config.yaml");
+  await writeFile(cfgPath, yaml, "utf8");
+  return cfgPath;
+}
+
+/**
+ * @param {{
+ *   cwd: string,
+ *   home: string,
+ *   env?: Record<string, string>,
+ *   drivers?: Record<string, ReturnType<typeof createTestDriver>>,
+ *   overrides?: Partial<import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").Context>,
+ * }} opts
+ */
+function makeContext(opts) {
+  const streams = captureStreams();
+  const defaultDriver = createTestDriver({ id: "rex" });
+  const drivers = opts.drivers ?? { rex: defaultDriver };
+  const env = {
+    PATH: process.env.PATH ?? "",
+    REX_BLOCK: "block-1",
+    ...(opts.env ?? {}),
+  };
+  const ctx = defaultContext({
+    cwd: opts.cwd,
+    home: opts.home,
+    env,
+    stdout: streams.stdout,
+    stderr: streams.stderr,
+    driverFor: async (mux) => {
+      if (drivers[mux]) return drivers[mux];
+      return createTestDriver({ id: mux, available: false });
+    },
+    ...(opts.overrides ?? {}),
+  });
+  return { ctx, streams, driver: drivers.rex ?? defaultDriver, drivers };
+}
+
+describe("lane remote (bare)", () => {
+  test("prints helpful message when no hosts are configured", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { ctx, streams } = makeContext({ cwd: root, home });
+
+    const code = await main(["remote"], ctx);
+    expect(code).toBe(0);
+    expect(streams.out()).toBe(
+      `No hosts configured. Add one under \`hosts:\` in your global config (${join(home, ".config", "lane", "config.yaml")}).\n`,
+    );
+    expect(streams.err()).toBe("");
+  });
+
+  test("lists configured hosts with default marker and per-mux reachability even if one driver throws", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(
+      home,
+      [
+        "placement: beta",
+        "hosts:",
+        "  alpha:",
+        "    os: linux",
+        "    projects: /srv/projects",
+        "    rex: alpha.rex",
+        "    tuios: alpha.tuios",
+        "  beta:",
+        "    os: macos",
+        "    projects: /path/to/projects",
+        "    rex: beta.rex",
+        "    herdr: beta.herdr",
+      ].join("\n"),
+    );
+
+    const rexDriver = createTestDriver({
+      id: "rex",
+      available: (host) => host === "beta.rex",
+    });
+    const tuiosDriver = createTestDriver({ id: "tuios" });
+    tuiosDriver.available = async () => {
+      throw new Error("tuios daemon crashed");
+    };
+    const herdrDriver = createTestDriver({ id: "herdr", available: true });
+
+    const { ctx, streams } = makeContext({
+      cwd: root,
+      home,
+      drivers: { rex: rexDriver, tuios: tuiosDriver, herdr: herdrDriver },
+    });
+
+    const code = await main(["remote"], ctx);
+    expect(code).toBe(0);
+    expect(streams.err()).toBe("");
+    const lines = streams.out().trimEnd().split("\n");
+    expect(lines[0]).toMatch(/^NAME\s+HOST\s+STATUS$/);
+    expect(lines[1]).toContain("alpha");
+    expect(lines[1]).toContain("alpha.rex");
+    expect(lines[1]).toContain("unreachable (rex, tuios)");
+    expect(lines[2]).toContain("beta (default)");
+    expect(lines[2]).toContain("beta.rex");
+    expect(lines[2]).toContain("ready (rex, herdr)");
+  });
+});
+
+describe("lane remote list", () => {
+  test("lists default target first, local as '-', and remaining hosts sorted", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(
+      home,
+      [
+        "placement: zeta",
+        "hosts:",
+        "  zeta:",
+        "    os: linux",
+        "    projects: /srv/projects",
+        "    rex: zeta.rex",
+        "  alpha:",
+        "    os: linux",
+        "    projects: /srv/projects",
+        "    tuios: alpha.tuios",
+      ].join("\n"),
+    );
+
+    const { ctx, streams } = makeContext({ cwd: root, home });
+    const code = await main(["remote", "list"], ctx);
+    expect(code).toBe(0);
+    const lines = streams.out().trimEnd().split("\n");
+    expect(lines[0]).toMatch(/^NAME\s+HOST$/);
+    expect(lines[1]).toMatch(/^zeta \(default\)\s+zeta\.rex$/);
+    expect(lines[2]).toMatch(/^local\s+-$/);
+    expect(lines[3]).toMatch(/^alpha\s+alpha\.tuios$/);
+  });
+
+  test("outputs exact JSON schema and marks no default when placement is invalid", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(
+      home,
+      [
+        "placement: missing-host",
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        "    projects: /srv/projects",
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+
+    const { ctx, streams } = makeContext({ cwd: root, home });
+    const code = await main(["remote", "list", "--json"], ctx);
+    expect(code).toBe(0);
+    const parsed = JSON.parse(streams.out());
+    expect(parsed).toEqual([
+      { name: "local", host: null, is_local: true, is_default: false },
+      { name: "box", host: "box.rex", is_local: false, is_default: false },
+    ]);
+  });
+});
+
+describe("lane remote logs", () => {
+  test("works without loading config even when config.yaml is broken", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(home, "hosts: [invalid: yaml: {{{");
+
+    const { ctx, streams } = makeContext({ cwd: root, home });
+    const code = await main(["remote", "logs", "box"], ctx);
+    expect(code).toBe(0);
+    expect(streams.out()).toBe("No remote operation logs for 'box'\n");
+  });
+
+  test("lists sorted .log paths and prints a specific request log", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const logDir = join(home, ".local", "state", "lane", "remotes", "box", "operation-logs");
+    await mkdir(logDir, { recursive: true });
+    await writeFile(join(logDir, "req-2.log"), "second log\n", "utf8");
+    await writeFile(join(logDir, "req-1.log"), "first log\nline 2\n", "utf8");
+    await writeFile(join(logDir, "ignore.txt"), "not a log\n", "utf8");
+
+    const listRun = makeContext({ cwd: root, home });
+    expect(await main(["remote", "logs", "box"], listRun.ctx)).toBe(0);
+    expect(listRun.streams.out()).toBe(
+      `${join(logDir, "req-1.log")}\n${join(logDir, "req-2.log")}\n`,
+    );
+
+    const showRun = makeContext({ cwd: root, home });
+    expect(await main(["remote", "logs", "box", "req-1"], showRun.ctx)).toBe(0);
+    expect(showRun.streams.out()).toBe("first log\nline 2\n");
+  });
+
+  test("rejects path traversal and missing request logs with exit 1", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+
+    for (const argv of [
+      ["remote", "logs", "../escape"],
+      ["remote", "logs", "box", "../secret"],
+      ["remote", "logs", "box", "missing-req"],
+    ]) {
+      const { ctx, streams } = makeContext({ cwd: root, home });
+      const code = await main(argv, ctx);
+      expect(code).toBe(1);
+      expect(streams.err().length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("lane remote doctor", () => {
+  test("reports ready host with checkmarks and exits 0", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const projectsDir = join(root, "projects");
+    await mkdir(projectsDir, { recursive: true });
+    await writeUserConfig(
+      home,
+      [
+        "agent: node",
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        `    projects: ${projectsDir}`,
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+
+    const rexDriver = createTestDriver({ id: "rex", available: true });
+    const { ctx, streams } = makeContext({
+      cwd: root,
+      home,
+      drivers: { rex: rexDriver },
+    });
+
+    const code = await main(["remote", "doctor", "box"], ctx);
+    expect(code).toBe(0);
+    expect(streams.out()).toContain(`Remote box (linux, projects: ${projectsDir})`);
+    expect(streams.out()).toContain("✓ rex");
+    expect(streams.out()).toContain("✓ git");
+    expect(streams.out()).toContain("✓ projects");
+    expect(streams.out()).toContain("- tuios");
+  });
+
+  test("fails with exit 1 when multiplexer is unreachable or projects dir is missing", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const missingDir = join(root, "does-not-exist");
+    await writeUserConfig(
+      home,
+      [
+        "hosts:",
+        "  down:",
+        "    os: linux",
+        `    projects: ${root}`,
+        "    rex: down.rex",
+        "  nodir:",
+        "    os: linux",
+        `    projects: ${missingDir}`,
+        "    rex: nodir.rex",
+      ].join("\n"),
+    );
+
+    const rexDriver = createTestDriver({
+      id: "rex",
+      available: (host) => host === "nodir.rex",
+    });
+
+    const downRun = makeContext({ cwd: root, home, drivers: { rex: rexDriver } });
+    expect(await main(["remote", "doctor", "down"], downRun.ctx)).toBe(1);
+    expect(downRun.streams.out()).toContain("✗ rex");
+    expect(downRun.streams.err()).toContain("remote 'down' is not ready");
+
+    const nodirRun = makeContext({ cwd: root, home, drivers: { rex: rexDriver } });
+    expect(await main(["remote", "doctor", "nodir"], nodirRun.ctx)).toBe(1);
+    expect(nodirRun.streams.out()).toContain("✗ projects");
+    expect(nodirRun.streams.err()).toContain("remote 'nodir' is not ready");
+  });
+
+  test("checks all hosts when name is omitted, prints empty message when none configured, and rejects local/unknown", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+
+    const emptyRun = makeContext({ cwd: root, home });
+    expect(await main(["remote", "doctor"], emptyRun.ctx)).toBe(0);
+    expect(emptyRun.streams.out()).toContain("No hosts configured.");
+
+    const projectsDir = join(root, "projects");
+    await mkdir(projectsDir, { recursive: true });
+    await writeUserConfig(
+      home,
+      [
+        "hosts:",
+        "  a:",
+        "    os: linux",
+        `    projects: ${projectsDir}`,
+        "    rex: a.rex",
+        "  b:",
+        "    os: linux",
+        `    projects: ${projectsDir}`,
+        "    rex: b.rex",
+      ].join("\n"),
+    );
+
+    const allRun = makeContext({ cwd: root, home });
+    expect(await main(["remote", "doctor"], allRun.ctx)).toBe(0);
+    expect(allRun.streams.out()).toContain("Remote a");
+    expect(allRun.streams.out()).toContain("Remote b");
+
+    const localRun = makeContext({ cwd: root, home });
+    expect(await main(["remote", "doctor", "local"], localRun.ctx)).toBe(1);
+    expect(localRun.streams.err()).toContain("not a remote host");
+
+    const unknownRun = makeContext({ cwd: root, home });
+    expect(await main(["remote", "doctor", "nope"], unknownRun.ctx)).toBe(1);
+    expect(unknownRun.streams.err()).toContain("nope");
+  });
+});
+
+describe("lane remote login", () => {
+  test("interactive login forwards extra args, NO_BROWSER=true, output, and exit code", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${root}`, "    rex: box.rex"].join("\n"),
+    );
+
+    /** @type {Array<{ host: string | null, argv: string[], env: Record<string, string> | undefined }>} */
+    const execCalls = [];
+    const rexDriver = createTestDriver({ id: "rex", available: true });
+    rexDriver.exec = async (host, argv, opts) => {
+      execCalls.push({ host, argv, env: opts?.env });
+      return { code: 7, stdout: "login-out\n", stderr: "login-err\n" };
+    };
+
+    const { ctx, streams } = makeContext({ cwd: root, home, drivers: { rex: rexDriver } });
+    const code = await main(["remote", "login", "box", "claude", "--", "--device-code"], ctx);
+    expect(code).toBe(7);
+    expect(streams.out()).toBe("login-out\n");
+    expect(streams.err()).toBe("login-err\n");
+    expect(execCalls).toEqual([
+      {
+        host: "box.rex",
+        argv: ["claude", "auth", "login", "--device-code"],
+        env: { NO_BROWSER: "true" },
+      },
+    ]);
+  });
+
+  test("--setup-token runs claude setup-token and is rejected for non-claude agents", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${root}`, "    rex: box.rex"].join("\n"),
+    );
+
+    /** @type {string[][]} */
+    const argvs = [];
+    const rexDriver = createTestDriver({ id: "rex", available: true });
+    rexDriver.exec = async (_host, argv) => {
+      argvs.push(argv);
+      return { code: 0, stdout: "token-ok\n", stderr: "" };
+    };
+
+    const claudeRun = makeContext({ cwd: root, home, drivers: { rex: rexDriver } });
+    expect(await main(["remote", "login", "box", "claude", "--setup-token"], claudeRun.ctx)).toBe(0);
+    expect(argvs).toEqual([["claude", "setup-token"]]);
+
+    const codexRun = makeContext({ cwd: root, home, drivers: { rex: rexDriver } });
+    expect(await main(["remote", "login", "box", "codex", "--setup-token"], codexRun.ctx)).toBe(1);
+    expect(codexRun.streams.err()).toContain("--setup-token is for claude");
+  });
+
+  test("--import copies local credentials via io.put and rejects omp and missing credentials", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const remoteHome = join(root, "remote-home");
+    const customClaudeDir = join(root, "custom-claude");
+    await mkdir(remoteHome, { recursive: true });
+    await mkdir(customClaudeDir, { recursive: true });
+    await writeFile(join(customClaudeDir, ".credentials.json"), '{"token":"abc"}\n', "utf8");
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${root}`, "    rex: box.rex"].join("\n"),
+    );
+
+    const rexDriver = createTestDriver({
+      id: "rex",
+      available: true,
+    });
+    const origExec = rexDriver.exec;
+    rexDriver.exec = async (host, argv, opts) => {
+      if (argv[0] === "node" && argv[1] === "-e" && argv[2]?.includes("homedir")) {
+        return { code: 0, stdout: remoteHome, stderr: "" };
+      }
+      return origExec(host, argv, opts);
+    };
+
+    const importRun = makeContext({
+      cwd: root,
+      home,
+      env: { CLAUDE_CONFIG_DIR: customClaudeDir },
+      drivers: { rex: rexDriver },
+    });
+    expect(await main(["remote", "login", "box", "claude", "--import"], importRun.ctx)).toBe(0);
+    const destPath = join(remoteHome, ".claude", ".credentials.json");
+    expect(importRun.streams.out()).toBe(`✓ Wrote ${destPath} on 'box'\n`);
+    expect(await readFile(destPath, "utf8")).toBe('{"token":"abc"}\n');
+
+    const ompRun = makeContext({ cwd: root, home, drivers: { rex: rexDriver } });
+    expect(await main(["remote", "login", "box", "omp", "--import"], ompRun.ctx)).toBe(1);
+    expect(ompRun.streams.err()).toContain("agent.db");
+
+    const missingRun = makeContext({ cwd: root, home, drivers: { rex: rexDriver } });
+    expect(await main(["remote", "login", "box", "codex", "--import"], missingRun.ctx)).toBe(1);
+    expect(missingRun.streams.err()).toContain("no codex credentials");
+  });
+
+  test("rejects unknown agent and conflicting flags", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${root}`, "    rex: box.rex"].join("\n"),
+    );
+
+    const unknownRun = makeContext({ cwd: root, home });
+    expect(await main(["remote", "login", "box", "bogus"], unknownRun.ctx)).toBe(1);
+    expect(unknownRun.streams.err()).toContain("unknown agent 'bogus'");
+
+    const conflict1 = makeContext({ cwd: root, home });
+    expect(
+      await main(["remote", "login", "box", "claude", "--import", "--setup-token"], conflict1.ctx),
+    ).toBe(2);
+
+    const conflict2 = makeContext({ cwd: root, home });
+    expect(
+      await main(["remote", "login", "box", "claude", "--import", "--", "--foo"], conflict2.ctx),
+    ).toBe(2);
+  });
+});
+
+describe("lane remote pull", () => {
+  async function createRemoteLane(ctx, hostRepo, hostWorktree, handle, branch, extra = {}) {
+    git(hostRepo, ["worktree", "add", "-b", branch, hostWorktree, "main"]);
+    await writeFile(join(hostWorktree, `${handle}.txt`), `work from ${handle}\n`, "utf8");
+    git(hostWorktree, ["add", `${handle}.txt`]);
+    git(hostWorktree, ["commit", "-m", `commit on ${handle}`]);
+
+    const project = await projectOf(ctx.local, ctx.cwd);
+    const hostIo = await ctx.ioFor("box", "rex");
+    const lane = {
+      handle,
+      project,
+      host: "box",
+      mux: "rex",
+      worktree: hostWorktree,
+      branch,
+      base: "main",
+      agent: "claude",
+      session: null,
+      launch: null,
+      epoch: "remote-epoch-1",
+      extraWindows: [],
+      mode: "session",
+      target: `target-${handle}`,
+      parentSession: "parent-1",
+      headless: false,
+      homecoming: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      ...extra,
+    };
+    await writeLane(hostIo, lane);
+    await writePointer(ctx, lane);
+    return lane;
+  }
+
+  test("pulls remote lane end-to-end, runs post_create hook, writes local lane+pointer, and removes remote lane", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+    const localWorktreeDir = join(root, "local-wt");
+    const hookMarker = join(root, "hook-ran.txt");
+
+    await writeUserConfig(
+      home,
+      [
+        `worktree_dir: ${localWorktreeDir}`,
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        `    projects: ${hostProjects}`,
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(localRepo, ".lane.yaml"),
+      `post_create:\n  - "echo ran > ${hookMarker}"\n`,
+      "utf8",
+    );
+
+    const rexDriver = createTestDriver({ id: "rex", available: true, epoch: "local-epoch-42" });
+    const { ctx, streams } = makeContext({ cwd: localRepo, home, drivers: { rex: rexDriver } });
+
+    const remoteWt = join(root, "remote-wt", "feat-pull");
+    await createRemoteLane(ctx, hostRepo, remoteWt, "feat-pull", "feat-pull");
+
+    const code = await main(["remote", "pull", "feat-pull"], ctx);
+    expect(code).toBe(0);
+
+    const expectedLocalWt = join(localWorktreeDir, "feat-pull");
+    expect(streams.out()).toContain("✓ Brought 'feat-pull' home from 'box'");
+    expect(streams.out()).toContain(`Worktree: ${expectedLocalWt}`);
+    expect(streams.out()).toContain("✓ Removed the remote lane from 'box'");
+
+    expect(existsSync(expectedLocalWt)).toBe(true);
+    expect(existsSync(hookMarker)).toBe(true);
+    expect(existsSync(remoteWt)).toBe(false);
+
+    const localLane = await readLane(ctx.local, expectedLocalWt);
+    expect(localLane).not.toBeNull();
+    expect(localLane?.host).toBe("local");
+    expect(localLane?.mux).toBe("rex");
+    expect(localLane?.epoch).toBe("local-epoch-42");
+    expect(localLane?.session).toBeTruthy();
+    expect(localLane?.mode).toBe("session");
+    expect(localLane?.target).toBe("target-feat-pull");
+    expect(localLane?.parentSession).toBe("parent-1");
+    expect(localLane?.homecoming).toBeNull();
+
+    const pointers = await listPointers(ctx);
+    expect(pointers.some((p) => p.handle === "feat-pull" && p.host === "local")).toBe(true);
+    expect(pointers.some((p) => p.handle === "feat-pull" && p.host === "box")).toBe(false);
+  });
+
+  test("respects --no-hooks and continues with warning when startSession fails", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+    const localWorktreeDir = join(root, "local-wt");
+    const hookMarker = join(root, "hook-should-not-run.txt");
+
+    await writeUserConfig(
+      home,
+      [
+        `worktree_dir: ${localWorktreeDir}`,
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        `    projects: ${hostProjects}`,
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(localRepo, ".lane.yaml"),
+      `post_create:\n  - "echo ran > ${hookMarker}"\n`,
+      "utf8",
+    );
+
+    const rexDriver = createTestDriver({ id: "rex", available: true });
+    rexDriver.open = async () => {
+      throw new Error("mux open boom");
+    };
+    const { ctx, streams } = makeContext({ cwd: localRepo, home, drivers: { rex: rexDriver } });
+
+    const remoteWt = join(root, "remote-wt", "feat-nohooks");
+    await createRemoteLane(ctx, hostRepo, remoteWt, "feat-nohooks", "feat-nohooks");
+
+    const code = await main(["remote", "pull", "--no-hooks", "feat-nohooks"], ctx);
+    expect(code).toBe(0);
+    expect(existsSync(hookMarker)).toBe(false);
+    expect(streams.err()).toContain("could not open a window for 'feat-nohooks': mux open boom");
+
+    const expectedLocalWt = join(localWorktreeDir, "feat-nohooks");
+    const localLane = await readLane(ctx.local, expectedLocalWt);
+    expect(localLane?.session).toBeNull();
+    expect(localLane?.launch).toBeNull();
+    expect(existsSync(remoteWt)).toBe(false);
+  });
+
+  test("resumes pending pulled remote cleanup without duplicating local worktree", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+    const localWorktreeDir = join(root, "local-wt");
+
+    await writeUserConfig(
+      home,
+      [
+        `worktree_dir: ${localWorktreeDir}`,
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        `    projects: ${hostProjects}`,
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+
+    const rexDriver = createTestDriver({ id: "rex", available: true });
+    const { ctx, streams } = makeContext({ cwd: localRepo, home, drivers: { rex: rexDriver } });
+
+    const remoteWt = join(root, "remote-wt", "feat-resume");
+    const localWt = join(localWorktreeDir, "feat-resume");
+    git(localRepo, ["worktree", "add", "-b", "feat-resume", localWt, "main"]);
+
+    const project = await projectOf(ctx.local, localRepo);
+    const localLane = {
+      handle: "feat-resume",
+      project,
+      host: "local",
+      mux: "rex",
+      worktree: localWt,
+      branch: "feat-resume",
+      base: "main",
+      agent: "claude",
+      session: null,
+      launch: null,
+      epoch: "local-epoch",
+      extraWindows: [],
+      mode: "session",
+      target: "feat-resume",
+      parentSession: null,
+      headless: false,
+      homecoming: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    await writeLane(ctx.local, localLane);
+    await writePointer(ctx, localLane);
+
+    await createRemoteLane(ctx, hostRepo, remoteWt, "feat-resume", "feat-resume", {
+      homecoming: {
+        stage: "pulled",
+        head: git(localWt, ["rev-parse", "HEAD"]),
+        local: localWt,
+        createdBranch: false,
+        createdOnOrigin: false,
+      },
+    });
+
+    const code = await main(["remote", "pull", "feat-resume"], ctx);
+    expect(code).toBe(0);
+    expect(streams.out()).toContain("✓ Removed the remote lane from 'box'");
+    expect(existsSync(remoteWt)).toBe(false);
+    expect(existsSync(localWt)).toBe(true);
+  });
+
+  test("refuses merged, active conflicted, local, and missing lanes with right exit codes", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+    const localWorktreeDir = join(root, "local-wt");
+
+    await writeUserConfig(
+      home,
+      [
+        `worktree_dir: ${localWorktreeDir}`,
+        "hosts:",
+        "  box:",
+        "    os: linux",
+        `    projects: ${hostProjects}`,
+        "    rex: box.rex",
+      ].join("\n"),
+    );
+
+    const { ctx } = makeContext({ cwd: localRepo, home });
+
+    const missingRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "pull", "does-not-exist"], missingRun.ctx)).toBe(5);
+
+    const localOnlyWt = join(localWorktreeDir, "local-only");
+    git(localRepo, ["worktree", "add", "-b", "local-only", localOnlyWt, "main"]);
+    const project = await projectOf(ctx.local, localRepo);
+    await writeLane(ctx.local, {
+      handle: "local-only",
+      project,
+      host: "local",
+      mux: "rex",
+      worktree: localOnlyWt,
+      branch: "local-only",
+      base: "main",
+      agent: null,
+      session: null,
+      launch: null,
+      epoch: null,
+      extraWindows: [],
+      mode: "session",
+      target: null,
+      parentSession: null,
+      headless: false,
+      homecoming: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    const localRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "pull", "local-only"], localRun.ctx)).toBe(1);
+    expect(localRun.streams.err()).toContain("already a local lane");
+
+    const mergedWt = join(root, "remote-wt", "merged-lane");
+    await createRemoteLane(ctx, hostRepo, mergedWt, "merged-lane", "merged-lane", {
+      homecoming: {
+        stage: "merged",
+        head: "deadbeef",
+        local: join(localWorktreeDir, "merged-lane"),
+        createdBranch: false,
+        createdOnOrigin: false,
+      },
+    });
+    const mergedRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "pull", "merged-lane"], mergedRun.ctx)).toBe(1);
+    expect(mergedRun.streams.err()).toContain("already merged");
+
+    const conflictedLocal = join(localWorktreeDir, "conflicted-lane");
+    git(localRepo, ["worktree", "add", "-b", "conflicted-lane", conflictedLocal, "main"]);
+    const conflictedWt = join(root, "remote-wt", "conflicted-lane");
+    await createRemoteLane(ctx, hostRepo, conflictedWt, "conflicted-lane", "conflicted-lane", {
+      homecoming: {
+        stage: "conflicted",
+        head: "deadbeef",
+        local: conflictedLocal,
+        createdBranch: false,
+        createdOnOrigin: false,
+      },
+    });
+    const conflictedRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "pull", "conflicted-lane"], conflictedRun.ctx)).toBe(1);
+    expect(conflictedRun.streams.err()).toContain("merge in progress");
+  });
+});
+
+describe("lane remote gc", () => {
+  test("dry-run, applied gc, gc --force, safety boundaries, and flag conflicts", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const { localRepo, hostProjects, hostRepo } = await setupGitTopology(root);
+
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${hostProjects}`, "    rex: box.rex"].join("\n"),
+    );
+
+    const conflictRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "gc", "--dry-run", "--force", "box"], conflictRun.ctx)).toBe(2);
+
+    const { ctx } = makeContext({ cwd: localRepo, home });
+    const hostIo = await ctx.ioFor("box", "rex");
+    const project = await projectOf(ctx.local, localRepo);
+
+    /**
+     * @param {string} handle
+     * @param {string} hostField
+     */
+    async function addHostWorktree(handle, hostField) {
+      const wt = join(root, "remote-wt", handle);
+      git(hostRepo, ["worktree", "add", "-b", handle, wt, "main"]);
+      const lane = {
+        handle,
+        project,
+        host: hostField,
+        mux: "rex",
+        worktree: wt,
+        branch: handle,
+        base: "main",
+        agent: null,
+        session: null,
+        launch: null,
+        epoch: null,
+        extraWindows: [],
+        mode: "session",
+        target: null,
+        parentSession: null,
+        headless: false,
+        homecoming: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      await writeLane(hostIo, lane);
+      return { wt, lane };
+    }
+
+    const active = await addHostWorktree("active-lane", "box");
+    await writePointer(ctx, active.lane);
+
+    const handmadeWt = join(root, "remote-wt", "handmade");
+    git(hostRepo, ["worktree", "add", "-b", "handmade", handmadeWt, "main"]);
+
+    const foreign = await addHostWorktree("foreign-lane", "other-box");
+
+    const cleanOrphan = await addHostWorktree("clean-orphan", "box");
+
+    const dirtyOrphan = await addHostWorktree("dirty-orphan", "box");
+    await writeFile(join(dirtyOrphan.wt, "uncommitted.txt"), "dirty\n", "utf8");
+
+    await forgetPointer(ctx, {
+      handle: "stale-forgotten",
+      project,
+      host: "box",
+      mux: "rex",
+      worktree: join(root, "remote-wt", "gone-tree"),
+    });
+
+    const dryRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "gc", "--dry-run", "box"], dryRun.ctx)).toBe(0);
+    expect(dryRun.streams.out()).toContain("Unused on 'box':");
+    expect(dryRun.streams.out()).toContain("lane 'clean-orphan'");
+    expect(dryRun.streams.out()).toContain("lane 'dirty-orphan'");
+    expect(dryRun.streams.out()).toContain("forgotten pointer 'stale-forgotten'");
+    expect(dryRun.streams.out()).not.toContain("active-lane");
+    expect(dryRun.streams.out()).not.toContain("handmade");
+    expect(dryRun.streams.out()).not.toContain("foreign-lane");
+    expect(existsSync(cleanOrphan.wt)).toBe(true);
+
+    const applyRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "gc", "box"], applyRun.ctx)).toBe(1);
+    expect(applyRun.streams.out()).toContain("✓ Removed 2 item(s) from 'box'");
+    expect(applyRun.streams.err()).toContain("✗ dirty-orphan:");
+    expect(existsSync(cleanOrphan.wt)).toBe(false);
+    expect(existsSync(dirtyOrphan.wt)).toBe(true);
+    expect(existsSync(active.wt)).toBe(true);
+    expect(existsSync(handmadeWt)).toBe(true);
+    expect(existsSync(foreign.wt)).toBe(true);
+    expect((await listPointers(ctx)).some((p) => p.handle === "stale-forgotten")).toBe(false);
+
+    const forceRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "gc", "--force", "box"], forceRun.ctx)).toBe(0);
+    expect(forceRun.streams.out()).toContain("✓ Removed 1 item(s) from 'box'");
+    expect(existsSync(dirtyOrphan.wt)).toBe(false);
+    expect(existsSync(active.wt)).toBe(true);
+    expect(existsSync(handmadeWt)).toBe(true);
+    expect(existsSync(foreign.wt)).toBe(true);
+
+    const cleanRun = makeContext({ cwd: localRepo, home });
+    expect(await main(["remote", "gc", "box"], cleanRun.ctx)).toBe(0);
+    expect(cleanRun.streams.out()).toBe("Nothing to clean up on 'box'.\n");
+  });
+});
+
+describe("dropped remote subcommands", () => {
+  test("setup, attach, and git-ssh exit 2 as unknown subcommands", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+
+    for (const sub of ["setup", "attach", "git-ssh"]) {
+      const { ctx, streams } = makeContext({ cwd: root, home });
+      const code = await main(["remote", sub], ctx);
+      expect(code).toBe(2);
+      expect(streams.err()).toContain(`unknown subcommand "${sub}"`);
+    }
+  });
+});

@@ -2202,6 +2202,71 @@ test("cross-repo reachable remote --keep-branch refuses cleanly when repoRoot is
   });
 }, 15_000);
 
+test("cross-repo reachable remote remove from caller with invalid .lane.yaml succeeds without --force", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, {
+      handle: "rem-cross-badcaller",
+      branch: "rem-cross-badcaller",
+    });
+    const repoB = await initRepo(join(tmp, "repo-b"), {
+      ".lane.yaml": "main_branch: [broken\n",
+    });
+
+    const res = await runLane(["remove", `${remote.project}:rem-cross-badcaller`], {
+      cwd: repoB,
+      rootDir: tmp,
+      driver: remote.driver,
+    });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toBe("✓ Removed remote workspace 'rem-cross-badcaller' from 'box'\n");
+    expect(existsSync(remote.hostWorktree)).toBe(false);
+    expect(branchExistsLocal(remote.hostRepo, "rem-cross-badcaller")).toBe(false);
+  });
+}, 15_000);
+
+test("same-repo and cross-repo reachable remote --force from invalid .lane.yaml contacts host and removes worktree", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, {
+      handle: "rem-same-force",
+      branch: "rem-same-force",
+    });
+    await writeRelFile(remote.localRepo, ".lane.yaml", "main_branch: [broken\n");
+
+    const resSame = await runLane(["remove", "--force", "rem-same-force"], {
+      cwd: remote.localRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+    });
+    expect(resSame.code).toBe(0);
+    expect(resSame.stderr).not.toContain("forgot");
+    expect(resSame.stdout).toBe("✓ Removed remote workspace 'rem-same-force' from 'box'\n");
+    expect(existsSync(remote.hostWorktree)).toBe(false);
+    expect(branchExistsLocal(remote.hostRepo, "rem-same-force")).toBe(false);
+  });
+
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, {
+      handle: "rem-cross-force",
+      branch: "rem-cross-force",
+    });
+    const repoB = await initRepo(join(tmp, "repo-b"), {
+      ".lane.yaml": "main_branch: [broken\n",
+    });
+
+    const resCross = await runLane(["remove", "--force", `${remote.project}:rem-cross-force`], {
+      cwd: repoB,
+      rootDir: tmp,
+      driver: remote.driver,
+    });
+    expect(resCross.code).toBe(0);
+    expect(resCross.stderr).not.toContain("forgot");
+    expect(resCross.stdout).toBe("✓ Removed remote workspace 'rem-cross-force' from 'box'\n");
+    expect(existsSync(remote.hostWorktree)).toBe(false);
+    expect(branchExistsLocal(remote.hostRepo, "rem-cross-force")).toBe(false);
+  });
+}, 15_000);
+
 test("unmerged branch in main worktree refuses exit 1 without prompting; confirmed unmerged runs after safe targets", async () => {
   await withTempDir(async (tmp) => {
     const repo = await initRepo(join(tmp, "main-repo"));

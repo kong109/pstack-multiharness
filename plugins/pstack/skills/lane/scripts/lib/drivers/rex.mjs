@@ -1348,7 +1348,8 @@ export function createDriver(deps = {}) {
       throw new LaneError("error", "exec aborted");
     }
     const key = hostKey(host);
-    if (!opts.bypassCache) {
+    const isLabelDefaultSession = defaultSession !== null && !defaultSession.startsWith("session:");
+    if (!isLabelDefaultSession && !opts.bypassCache) {
       const cached = workingSessionCache.get(key);
       if (cached) {
         return { sessionId: cached, temporary: false, fromCache: true };
@@ -1356,7 +1357,9 @@ export function createDriver(deps = {}) {
     }
     const resolvedDefault = await resolveDefaultSessionId(host, opts);
     if (resolvedDefault) {
-      workingSessionCache.set(key, resolvedDefault);
+      if (!isLabelDefaultSession) {
+        workingSessionCache.set(key, resolvedDefault);
+      }
       return { sessionId: resolvedDefault, temporary: false, fromCache: false };
     }
     if (host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0) {
@@ -1789,7 +1792,9 @@ export function createDriver(deps = {}) {
         ],
         { signal },
       );
-      if (created.code !== 0 && working.fromCache && !isConnectionError(created)) {
+      let createdJson = tryParseJson(created.stdout);
+      blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
+      if (created.code !== 0 && blockId === null && working.fromCache && isNotFoundError(created)) {
         workingSessionCache.delete(hostKey(host));
         working = await ensureWorkingSession(host, { signal, bypassCache: true });
         if (signal?.aborted) {
@@ -1807,9 +1812,9 @@ export function createDriver(deps = {}) {
           ],
           { signal },
         );
+        createdJson = tryParseJson(created.stdout);
+        blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
       }
-      const createdJson = tryParseJson(created.stdout);
-      blockId = createdJson?.block_id ?? createdJson?.block?.block_id ?? createdJson?.id ?? null;
       if (signal?.aborted) {
         throw new LaneError("error", "exec aborted");
       }

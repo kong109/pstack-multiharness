@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import { loadDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/index.mjs";
 import {
+  applyStateObservation,
   buildExecLine,
   createDriver,
   decodeRef,
@@ -20,6 +21,23 @@ import {
   wrapForNonPosixShell,
 } from "../plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
+import { waitFor } from "../plugins/pstack/skills/lane/scripts/lib/status.mjs";
+
+/**
+ * @param {import("../plugins/pstack/skills/lane/scripts/lib/types.mjs").AgentObservation | null} obs
+ */
+function assertObservationInvariants(obs) {
+  if (obs === null) return;
+  if (obs.changedAt !== null && obs.activeAt !== null) {
+    expect(Date.parse(obs.changedAt)).toBeLessThanOrEqual(Date.parse(obs.activeAt));
+  }
+  if (obs.activeAt !== null) {
+    expect(Date.parse(obs.activeAt)).toBeLessThanOrEqual(Date.parse(obs.now));
+  }
+  if (obs.changedAt !== null) {
+    expect(Date.parse(obs.changedAt)).toBeLessThanOrEqual(Date.parse(obs.now));
+  }
+}
 
 /**
  * @param {string} rpcCode
@@ -1544,7 +1562,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
 
   test("round 2 regressions: exec/remote argv with '=', empty-server window container, alias clearing, zoom+focus, isCurrent after rename, watch rename/fast-transition/non-OSC133, and tcsh quoting", async () => {
     const eqLine = buildExecLine("linux", ["/tmp/no-such-dir=1/tool.sh", "echo", "HIJACKED_EXEC"], { FOO: "bar" });
-    expect(eqLine).toBe("env FOO='bar' sh -c 'exec -- \"$@\"' _ '/tmp/no-such-dir=1/tool.sh' 'echo' 'HIJACKED_EXEC'");
+    expect(eqLine).toBe("env FOO='bar' /bin/sh -c 'exec -- \"$@\"' _ '/tmp/no-such-dir=1/tool.sh' 'echo' 'HIJACKED_EXEC'");
     if (process.platform !== "win32") {
       const shRes = spawnSync("/bin/sh", ["-c", eqLine], { encoding: "utf8" });
       expect(shRes.status).not.toBe(0);
@@ -1575,7 +1593,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(eqNewWin?.params.command).toEqual([
       "env",
       "FOO=bar",
-      "sh",
+      "/bin/sh",
       "-c",
       'exec -- "$@"',
       "_",
@@ -1593,7 +1611,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(eqSplit?.params.command).toEqual([
       "env",
       "FOO=baz",
-      "sh",
+      "/bin/sh",
       "-c",
       'exec -- "$@"',
       "_",
@@ -2193,6 +2211,656 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     await multiAliasDriver.close(refA2);
     expect(multiKilled).toEqual(["chain-c", "chain-a"]);
   });
+
+  test("rule 2: concurrent status() reading stale done@T0 after watch() working@T1 returns held working@T1 record", async () => {
+    const T0_NS = 1_760_000_000_000_000_000;
+    const T1_NS = 1_760_000_005_000_000_000;
+    const T2_NS = 1_760_000_010_000_000_000;
+    const T0_ISO = new Date(1_760_000_000_000).toISOString();
+    const T1_ISO = new Date(1_760_000_005_000).toISOString();
+    const T2_ISO = new Date(1_760_000_010_000).toISOString();
+
+    let holdRaceDetect = false;
+    /** @type {(() => void) | null} */
+    let releaseStaleStatus = null;
+    let currentServerState = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    const raceSim = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") return currentServerState;
+        if (verb === "get-window") return { window_id: "w-race", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdRaceDetect && !opts?.signal) {
+            holdRaceDetect = false;
+            await new Promise((resolve) => {
+              releaseStaleStatus = resolve;
+            });
+          }
+          return { process: { comm: "claude" } };
+        }
+        return {};
+      },
+    });
+    const raceDriver = createDriver({
+      transport: raceSim.transport,
+      timings: { watchLivenessPollMs: 0 },
+    });
+    const raceRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "main",
+      windowId: "w-race",
+      workspace: 1,
+    });
+
+    const initialObs = await raceDriver.status(raceRef);
+    assertObservationInvariants(initialObs);
+    expect(initialObs?.state).toBe("done");
+    expect(initialObs?.changedAt).toBe(T0_ISO);
+    expect(initialObs?.activeAt).toBe(T0_ISO);
+
+    const watchSeen = [];
+    const raceAc = new AbortController();
+    const watchP = raceDriver.watch(
+      raceRef,
+      (obs) => {
+        assertObservationInvariants(obs);
+        watchSeen.push(obs);
+      },
+      raceAc.signal,
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    holdRaceDetect = true;
+    const inFlightStatusP = raceDriver.status(raceRef);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(releaseStaleStatus).not.toBeNull();
+
+    currentServerState = { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    raceSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-race",
+      state: "working",
+      time: T1_NS,
+    });
+
+    releaseStaleStatus?.();
+    const staleStatusObs = await inFlightStatusP;
+    assertObservationInvariants(staleStatusObs);
+    expect(staleStatusObs?.state).toBe("working");
+    expect(staleStatusObs?.changedAt).toBe(T1_ISO);
+    expect(staleStatusObs?.activeAt).toBe(T1_ISO);
+
+    currentServerState = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    raceSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-race",
+      state: "done",
+      time: T2_NS,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    raceAc.abort();
+    await watchP;
+    const finalObs = watchSeen.find((o) => o?.state === "done" && o.activeAt === T2_ISO);
+    expect(finalObs).toBeDefined();
+    expect(finalObs?.changedAt).toBe(T2_ISO);
+  });
+
+  test("rule 2: waitFor() rejects stale concurrent status() while working and resolves on done@T2", async () => {
+    const T0_NS = 1_760_000_000_000_000_000;
+    const T1_NS = 1_760_000_005_000_000_000;
+    const T2_NS = 1_760_000_010_000_000_000;
+    const T0_ISO = new Date(1_760_000_000_000).toISOString();
+
+    let holdWaitStatus = false;
+    /** @type {(() => void) | null} */
+    let releaseWaitStatus = null;
+    let waitServerState = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    const waitSim = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") return waitServerState;
+        if (verb === "get-window") return { window_id: "w-wait", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdWaitStatus && !opts?.signal) {
+            holdWaitStatus = false;
+            await new Promise((resolve) => {
+              releaseWaitStatus = resolve;
+            });
+          }
+          return { process: { comm: "claude" } };
+        }
+        return {};
+      },
+    });
+    const waitDriver = createDriver({
+      transport: waitSim.transport,
+      timings: { watchLivenessPollMs: 0 },
+    });
+    const waitRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "main",
+      windowId: "w-wait",
+      workspace: 1,
+    });
+    await waitDriver.status(waitRef);
+    holdWaitStatus = true;
+
+    let waitResolved = false;
+    const waitOutcomeP = waitFor(waitDriver, waitRef, {
+      mode: "wait",
+      until: ["done"],
+      fence: { state: "done", changedAt: T0_ISO, at: T0_ISO },
+      launch: null,
+      now: () => new Date(1_760_000_005_000),
+      timeoutMs: 2_000,
+    }).then((res) => {
+      waitResolved = true;
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(releaseWaitStatus).not.toBeNull();
+    waitServerState = { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
+    waitSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-wait",
+      state: "working",
+      time: T1_NS,
+    });
+    releaseWaitStatus?.();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(waitResolved).toBe(false);
+
+    waitServerState = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    waitSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-wait",
+      state: "done",
+      time: T2_NS,
+    });
+    const waitOutcome = await waitOutcomeP;
+    expect(waitOutcome).toEqual({ outcome: "reached", status: "done" });
+  });
+
+  test("rule 1-2: cross-socket R2(done@T2) before stream E1(working@T1) recovers changedAt=T2 and unblocks waitFor()", async () => {
+    const T0_NS = 1_760_000_000_000_000_000;
+    const T1_NS = 1_760_000_005_000_000_000;
+    const T2_NS = 1_760_000_010_000_000_000;
+    const T0_ISO = new Date(1_760_000_000_000).toISOString();
+    const T2_ISO = new Date(1_760_000_010_000).toISOString();
+
+    let serverState = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    const sim = createFakeTransport({
+      call(_host, verb) {
+        if (verb === "get-agent-state") return serverState;
+        if (verb === "get-window") return { window_id: "w-r2e1", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") return { process: { comm: "claude" } };
+        return {};
+      },
+    });
+    const driver = createDriver({
+      transport: sim.transport,
+      timings: { watchLivenessPollMs: 0 },
+    });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "main",
+      windowId: "w-r2e1",
+      workspace: 1,
+    });
+    const t0Obs = await driver.status(ref);
+    assertObservationInvariants(t0Obs);
+    expect(t0Obs?.changedAt).toBe(T0_ISO);
+
+    serverState = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    const waitOutcomeP = waitFor(driver, ref, {
+      mode: "wait",
+      until: ["done"],
+      fence: { state: "done", changedAt: T0_ISO, at: T0_ISO },
+      launch: null,
+      now: () => new Date(1_760_000_010_000),
+      timeoutMs: 1_000,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    sim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-r2e1",
+      state: "working",
+      time: T1_NS,
+    });
+    sim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-r2e1",
+      state: "done",
+      time: T2_NS,
+    });
+
+    const outcome = await waitOutcomeP;
+    expect(outcome).toEqual({ outcome: "reached", status: "done" });
+    const afterObs = await driver.status(ref);
+    assertObservationInvariants(afterObs);
+    expect(afterObs?.changedAt).toBe(T2_ISO);
+    expect(afterObs?.activeAt).toBe(T2_ISO);
+  });
+
+  test("rule 1-2: timed agent-state none@T1 blocks stale done@T0 resurrection and advances next done@T2 changedAt", async () => {
+    const T0_NS = 1_760_000_000_000_000_000;
+    const T1_NS = 1_760_000_005_000_000_000;
+    const T2_NS = 1_760_000_010_000_000_000;
+    const T2_ISO = new Date(1_760_000_010_000).toISOString();
+
+    let holdDetect = false;
+    /** @type {(() => void) | null} */
+    let releaseDetect = null;
+    let serverState = { state: "done", agent_state_at: T0_NS, evidence_age_ms: 50 };
+    const sim = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") return serverState;
+        if (verb === "get-window") return { window_id: "w-none", title: "agent", at_prompt: false };
+        if (verb === "explain-agent-detect") {
+          if (holdDetect && !opts?.signal) {
+            holdDetect = false;
+            await new Promise((resolve) => {
+              releaseDetect = resolve;
+            });
+          }
+          return { process: { comm: "claude" } };
+        }
+        return {};
+      },
+    });
+    const driver = createDriver({
+      transport: sim.transport,
+      timings: { watchLivenessPollMs: 0 },
+    });
+    const ref = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "main",
+      windowId: "w-none",
+      workspace: 1,
+    });
+    await driver.status(ref);
+    const ac = new AbortController();
+    const watchP = driver.watch(ref, assertObservationInvariants, ac.signal);
+    await new Promise((r) => setTimeout(r, 15));
+
+    holdDetect = true;
+    const staleStatusP = driver.status(ref);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(releaseDetect).not.toBeNull();
+
+    serverState = { state: "none", agent_state_at: 0, evidence_age_ms: 0 };
+    sim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-none",
+      state: "none",
+      time: T1_NS,
+    });
+    releaseDetect?.();
+    const staleObs = await staleStatusP;
+    assertObservationInvariants(staleObs);
+    expect(staleObs?.state).toBe("unknown");
+    expect(staleObs?.changedAt).toBeNull();
+    expect(staleObs?.activeAt).toBeNull();
+
+    serverState = { state: "done", agent_state_at: T2_NS, evidence_age_ms: 50 };
+    sim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-none",
+      state: "done",
+      time: T2_NS,
+    });
+    const nextObs = await driver.status(ref);
+    assertObservationInvariants(nextObs);
+    expect(nextObs?.state).toBe("done");
+    expect(nextObs?.changedAt).toBe(T2_ISO);
+    expect(nextObs?.activeAt).toBe(T2_ISO);
+    ac.abort();
+    await watchP;
+  });
+
+  test("rule 2: stale shell-prompt read finishing after working@T1 keeps held record without shell app", async () => {
+    const T1_NS = 1_760_000_005_000_000_000;
+    const T1_ISO = new Date(1_760_000_005_000).toISOString();
+
+    let holdPromptRead = false;
+    /** @type {(() => void) | null} */
+    let releasePromptRead = null;
+    let promptReadActive = true;
+    const promptSim = createFakeTransport({
+      async call(_host, verb, _params, opts) {
+        if (verb === "get-agent-state") {
+          return promptReadActive
+            ? { state: "none", agent_state_at: 0, evidence_age_ms: 0 }
+            : { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
+        }
+        if (verb === "get-window") {
+          return { window_id: "w-prompt", title: "shell", at_prompt: promptReadActive && !opts?.signal };
+        }
+        if (verb === "explain-agent-detect") {
+          if (holdPromptRead && !opts?.signal) {
+            holdPromptRead = false;
+            await new Promise((resolve) => {
+              releasePromptRead = resolve;
+            });
+            return { process: { comm: "zsh" } };
+          }
+          return { process: { comm: "claude" } };
+        }
+        return {};
+      },
+    });
+    const promptDriver = createDriver({
+      transport: promptSim.transport,
+      timings: { watchLivenessPollMs: 0 },
+    });
+    const promptRef = encodeRef({
+      v: 1,
+      kind: "window",
+      host: null,
+      session: "main",
+      windowId: "w-prompt",
+      workspace: 1,
+    });
+    const promptWatchAc = new AbortController();
+    const promptWatchP = promptDriver.watch(promptRef, assertObservationInvariants, promptWatchAc.signal);
+    await new Promise((r) => setTimeout(r, 15));
+    holdPromptRead = true;
+    const stalePromptStatusP = promptDriver.status(promptRef);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(releasePromptRead).not.toBeNull();
+    promptReadActive = false;
+    promptSim.subs[0].emitEvent({
+      type: "agent-state",
+      session: "main",
+      window: "w-prompt",
+      state: "working",
+      time: T1_NS,
+    });
+    releasePromptRead?.();
+    const promptObs = await stalePromptStatusP;
+    assertObservationInvariants(promptObs);
+    expect(promptObs?.state).toBe("working");
+    expect(promptObs?.changedAt).toBe(T1_ISO);
+    expect(promptObs?.activeAt).toBe(T1_ISO);
+    expect(promptObs?.app).toBeUndefined();
+    promptWatchAc.abort();
+    await promptWatchP;
+  });
+
+  test("open notes & controller load rule: /bin/sh survives stripped PATH and default watch poll >= 2s", async () => {
+    const T1_NS = 1_760_000_005_000_000_000;
+    const strippedPathLine = buildExecLine("linux", ["-a=1", "echo", "HIJACKED"], { PATH: "/nonexistent" });
+    expect(strippedPathLine).toBe("env PATH='/nonexistent' /bin/sh -c 'exec -- \"$@\"' _ '-a=1' 'echo' 'HIJACKED'");
+    if (process.platform !== "win32") {
+      const tmpEqDir = await mkdtemp(join(tmpdir(), "lane-eq=1-"));
+      try {
+        const scriptPath = join(tmpEqDir, "ok.sh");
+        await Bun.write(scriptPath, "#!/bin/sh\necho RAN_OK\n");
+        spawnSync("/bin/chmod", ["+x", scriptPath]);
+        const okLine = buildExecLine("linux", [scriptPath], { PATH: "/nonexistent" });
+        const okRes = spawnSync("/bin/sh", ["-c", okLine], { encoding: "utf8" });
+        expect(okRes.status).toBe(0);
+        expect(okRes.stdout.trim()).toBe("RAN_OK");
+      } finally {
+        await rm(tmpEqDir, { recursive: true, force: true });
+      }
+    }
+
+    const recordedIntervals = [];
+    const origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (fn, ms, ...rest) => {
+      recordedIntervals.push(ms);
+      return origSetInterval(fn, ms, ...rest);
+    };
+    try {
+      const pollSim = createFakeTransport({
+        call(_host, verb) {
+          if (verb === "get-agent-state") return { state: "working", agent_state_at: T1_NS, evidence_age_ms: 50 };
+          if (verb === "get-window") return { window_id: "w-poll", title: "agent", at_prompt: false };
+          if (verb === "explain-agent-detect") return { process: { comm: "claude" } };
+          return {};
+        },
+      });
+      const pollDriver = createDriver({ transport: pollSim.transport });
+      const pollRef = encodeRef({
+        v: 1,
+        kind: "window",
+        host: null,
+        session: "main",
+        windowId: "w-poll",
+        workspace: 1,
+      });
+      const pollAc = new AbortController();
+      const pollWatchP = pollDriver.watch(pollRef, assertObservationInvariants, pollAc.signal);
+      await new Promise((r) => setTimeout(r, 15));
+      pollAc.abort();
+      await pollWatchP;
+    } finally {
+      globalThis.setInterval = origSetInterval;
+    }
+    expect(recordedIntervals.length).toBeGreaterThanOrEqual(1);
+    for (const ms of recordedIntervals) {
+      expect(ms).toBeGreaterThanOrEqual(2_000);
+    }
+  });
+});
+
+describe("applyStateObservation ordering table (Rule 3)", () => {
+  const T0 = 1_760_000_000_000;
+  const T1 = 1_760_000_005_000;
+  const T2 = 1_760_000_010_000;
+  const INITIAL = Object.freeze({ state: "done", at: T0, changedAt: T0 });
+
+  const E1 = Object.freeze({ label: "E1(working@T1)", state: "working", at: T1 });
+  const E2 = Object.freeze({ label: "E2(done@T2)", state: "done", at: T2 });
+  const R0 = Object.freeze({ label: "R0(done@T0)", state: "done", at: T0 });
+  const R1 = Object.freeze({ label: "R1(working@T1)", state: "working", at: T1 });
+  const R2 = Object.freeze({ label: "R2(done@T2)", state: "done", at: T2 });
+
+  const READ_PHASES = [
+    { phase: "before", read: R0 },
+    { phase: "between", read: R1 },
+    { phase: "after", read: R2 },
+  ];
+
+  function expectedRecordForSeen(seenT1, seenT2) {
+    if (seenT2) {
+      return { state: "done", at: T2, changedAt: seenT1 ? T2 : T0 };
+    }
+    if (seenT1) {
+      return { state: "working", at: T1, changedAt: T1 };
+    }
+    return { state: "done", at: T0, changedAt: T0 };
+  }
+
+  function buildAllOneReadRows() {
+    const rows = [];
+    for (const { phase, read } of READ_PHASES) {
+      const sequences = [
+        [read, E1, E2],
+        [E1, read, E2],
+        [E1, E2, read],
+      ];
+      for (const seq of sequences) {
+        rows.push({
+          name: `1-read (${phase}): [${seq.map((s) => s.label).join(", ")}]`,
+          seq,
+          finalState: "done",
+          finalChangedAt: T2,
+        });
+      }
+    }
+    return rows;
+  }
+
+  function buildAllTwoReadRows() {
+    const rows = [];
+    const seenKeys = new Set();
+    for (let i = 0; i < READ_PHASES.length; i += 1) {
+      for (let j = i; j < READ_PHASES.length; j += 1) {
+        const a = READ_PHASES[i];
+        const b = READ_PHASES[j];
+        for (let slotA = 0; slotA < 3; slotA += 1) {
+          for (let slotB = 0; slotB < 3; slotB += 1) {
+            const pairOrders =
+              slotA === slotB && a.read !== b.read
+                ? [
+                    [a.read, b.read],
+                    [b.read, a.read],
+                  ]
+                : [[a.read, b.read]];
+            for (const [firstSame, secondSame] of pairOrders) {
+              const slots = [[], [], []];
+              if (slotA === slotB) {
+                slots[slotA].push(firstSame, secondSame);
+              } else {
+                slots[slotA].push(a.read);
+                slots[slotB].push(b.read);
+              }
+              const seq = [...slots[0], E1, ...slots[1], E2, ...slots[2]];
+              const key = seq.map((s) => s.label).join("|");
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              rows.push({
+                name: `2-reads (${a.phase}, ${b.phase}): [${seq.map((s) => s.label).join(", ")}]`,
+                seq,
+                finalState: "done",
+                finalChangedAt: T2,
+              });
+            }
+          }
+        }
+      }
+    }
+    return rows;
+  }
+
+  const ONE_READ_ROWS = buildAllOneReadRows();
+  const TWO_READ_ROWS = buildAllTwoReadRows();
+
+  const FOUND_PR177_CASES = [
+    {
+      name: "PR #177 Round 1 #8 (fast done->working->done during refresh): [E1, E2, R2]",
+      steps: [
+        { obs: E1, state: "working", changedAt: T1, at: T1 },
+        { obs: E2, state: "done", changedAt: T2, at: T2 },
+        { obs: R2, state: "done", changedAt: T2, at: T2 },
+      ],
+    },
+    {
+      name: "PR #177 Round 2 #2 & Round 3 #1 (in-flight R0 finishes after E1): [E1, R0, E2]",
+      steps: [
+        { obs: E1, state: "working", changedAt: T1, at: T1 },
+        { obs: R0, state: "working", changedAt: T1, at: T1 },
+        { obs: E2, state: "done", changedAt: T2, at: T2 },
+      ],
+    },
+    {
+      name: "Cross-socket R2 before E1: [R2, E1, E2]",
+      steps: [
+        { obs: R2, state: "done", changedAt: T0, at: T2 },
+        { obs: E1, state: "done", changedAt: T2, at: T2 },
+        { obs: E2, state: "done", changedAt: T2, at: T2 },
+      ],
+    },
+  ];
+
+  test("named PR #177 defect cases and cross-socket R2-before-E1 satisfy Rules 1 and 2 step by step", () => {
+    for (const row of FOUND_PR177_CASES) {
+      let rec = INITIAL;
+      for (const step of row.steps) {
+        rec = applyStateObservation(rec, { state: step.obs.state, at: step.obs.at });
+        expect(rec, `${row.name} @ ${step.obs.label}`).toEqual({
+          state: step.state,
+          changedAt: step.changedAt,
+          at: step.at,
+        });
+        expect(rec.changedAt, `${row.name} invariant changedAt <= at`).toBeLessThanOrEqual(rec.at);
+      }
+    }
+  });
+
+  test("all 9 one-read orderings across done -> working -> done satisfy Rules 1 and 2", () => {
+    expect(ONE_READ_ROWS.length).toBe(9);
+    for (const row of ONE_READ_ROWS) {
+      let rec = INITIAL;
+      let seenT1 = false;
+      let seenT2 = false;
+      for (let i = 0; i < row.seq.length; i += 1) {
+        const obs = row.seq[i];
+        if (obs.at === T1) seenT1 = true;
+        if (obs.at === T2) seenT2 = true;
+        rec = applyStateObservation(rec, { state: obs.state, at: obs.at });
+        expect(rec, `${row.name} step ${i} (${obs.label})`).toEqual(expectedRecordForSeen(seenT1, seenT2));
+        expect(rec.changedAt, `${row.name} step ${i} invariant changedAt <= at`).toBeLessThanOrEqual(rec.at);
+      }
+      expect(rec.state, row.name).toBe(row.finalState);
+      expect(rec.changedAt, row.name).toBe(row.finalChangedAt);
+    }
+  });
+
+  test("all 54 two-read orderings across done -> working -> done satisfy Rules 1 and 2", () => {
+    expect(TWO_READ_ROWS.length).toBe(54);
+    for (const row of TWO_READ_ROWS) {
+      let rec = INITIAL;
+      let seenT1 = false;
+      let seenT2 = false;
+      for (let i = 0; i < row.seq.length; i += 1) {
+        const obs = row.seq[i];
+        if (obs.at === T1) seenT1 = true;
+        if (obs.at === T2) seenT2 = true;
+        rec = applyStateObservation(rec, { state: obs.state, at: obs.at });
+        expect(rec, `${row.name} step ${i} (${obs.label})`).toEqual(expectedRecordForSeen(seenT1, seenT2));
+        expect(rec.changedAt, `${row.name} step ${i} invariant changedAt <= at`).toBeLessThanOrEqual(rec.at);
+      }
+      expect(rec.state, row.name).toBe(row.finalState);
+      expect(rec.changedAt, row.name).toBe(row.finalChangedAt);
+    }
+  });
+
+  test("initialization, repeat-state heartbeat, sub-second ordering, and timed vs unconditional clearing", () => {
+    const first = applyStateObservation(null, { state: "done", at: T0 });
+    expect(first).toEqual({ state: "done", at: T0, changedAt: T0 });
+    expect(first.changedAt).toBeLessThanOrEqual(first.at);
+
+    const repeat = applyStateObservation(first, { state: "done", at: T0 + 2_000 });
+    expect(repeat).toEqual({ state: "done", at: T0 + 2_000, changedAt: T0 });
+    expect(repeat.changedAt).toBeLessThanOrEqual(repeat.at);
+
+    const subA = applyStateObservation(null, { state: "done", at: T0 + 100 });
+    const subB = applyStateObservation(subA, { state: "working", at: T0 + 500 });
+    const subStale = applyStateObservation(subB, { state: "done", at: T0 + 100 });
+    expect(subStale).toEqual({ state: "working", at: T0 + 500, changedAt: T0 + 500 });
+    expect(subStale.changedAt).toBeLessThanOrEqual(subStale.at);
+
+    const staleClear = applyStateObservation(subB, { state: null, at: T0 + 100 });
+    expect(staleClear).toEqual(subB);
+    const freshClear = applyStateObservation(subB, { state: null, at: T0 + 900 });
+    expect(freshClear).toEqual({ state: null, at: T0 + 900, changedAt: null });
+    const staleAfterClear = applyStateObservation(freshClear, { state: "done", at: T0 + 100 });
+    expect(staleAfterClear).toEqual(freshClear);
+    const newerAfterClear = applyStateObservation(freshClear, { state: "done", at: T0 + 1_200 });
+    expect(newerAfterClear).toEqual({ state: "done", at: T0 + 1_200, changedAt: T0 + 1_200 });
+    const gapClear = applyStateObservation(repeat, { state: null, at: T0 + 1_000 });
+    expect(gapClear).toEqual({ state: "done", at: T0 + 2_000, changedAt: T0 + 2_000 });
+    const unconditionalClear = applyStateObservation(subB, { state: null, at: null });
+    expect(unconditionalClear).toBeNull();
+  });
 });
 
 function probeLocalTuios() {
@@ -2314,6 +2982,7 @@ describe("tuios driver real-tuios conformance on controller", () => {
 
         const prefixName = (name) => (name.startsWith(prefix) ? name : `${prefix}${name}`);
 
+        let checkedObservations = 0;
         const makeIsolatedDriver = () => {
           const base = createDriver({
             defaultSession: mainSession,
@@ -2329,6 +2998,23 @@ describe("tuios driver real-tuios conformance on controller", () => {
             },
             rename(session, name) {
               return base.rename(session, prefixName(name));
+            },
+            async status(session) {
+              const obs = await base.status(session);
+              if (obs !== null) checkedObservations += 1;
+              assertObservationInvariants(obs);
+              return obs;
+            },
+            watch(session, onChange, signal) {
+              return base.watch(
+                session,
+                (obs) => {
+                  if (obs !== null) checkedObservations += 1;
+                  assertObservationInvariants(obs);
+                  onChange(obs);
+                },
+                signal,
+              );
             },
           };
         };
@@ -2378,6 +3064,7 @@ describe("tuios driver real-tuios conformance on controller", () => {
         expect(summary.failed).toBe(0);
         expect(summary.skipped).toEqual([]);
         expect(summary.passed).toBe(22);
+        expect(checkedObservations).toBeGreaterThan(0);
       } finally {
         await rawTuiosCall(sockPath, "kill-session", { session: mainSession }).catch(() => {});
         const listed = await rawTuiosCall(sockPath, "list-sessions", {}).catch(() => ({ sessions: [] }));

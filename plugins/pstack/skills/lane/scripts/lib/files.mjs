@@ -30,6 +30,7 @@ const MKTEMP_SCRIPT =
 const WORKER_SCRIPT = `"use strict";
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 function cmpStr(a, b) {
@@ -170,7 +171,7 @@ function parsePattern(pattern, op) {
   const isAbsolutePattern =
     process.platform === "win32"
       ? /^(?:[\\\\/]|[A-Za-z]:)/.test(pattern)
-      : /^(?:[\\\\/]|[A-Za-z]:[\\\\/])/.test(pattern);
+      : /^(?:[\\\\/]|[A-Za-z]:\\\\)/.test(pattern);
   if (isAbsolutePattern) {
     throw new Error(
       "Path traversal detected for " + op + " pattern '" + pattern + "': pattern must be relative"
@@ -572,20 +573,12 @@ function handle(req) {
         const sMeta = fs.statSync(srcPath);
         const dMeta = lstatOrNull(destPath);
         if (sMeta.isDirectory()) {
-          if (dMeta && !dMeta.isDirectory()) {
-            let destIsDirThroughLink = false;
-            if (dMeta.isSymbolicLink()) {
-              try {
-                destIsDirThroughLink = fs.statSync(destPath).isDirectory();
-              } catch {
-                destIsDirThroughLink = false;
-              }
-            }
-            if (!destIsDirThroughLink) {
-              throw new Error(
-                "Failed to copy directory '" + srcPath + "' to '" + destPath + "': File exists"
-              );
-            }
+          if (dMeta && dMeta.isSymbolicLink()) {
+            fs.unlinkSync(destPath);
+          } else if (dMeta && !dMeta.isDirectory()) {
+            throw new Error(
+              "Failed to copy directory '" + srcPath + "' to '" + destPath + "': File exists"
+            );
           }
           copyDirRecursive(srcPath, destPath);
           copied++;
@@ -640,13 +633,18 @@ function handle(req) {
     case "planLocal": {
       const { copyMatches, symlinkMatches } = resolveAllPatterns(req.from, req.copy, req.symlink);
       const items = [];
+      function parentIdentity(fullPath) {
+        const dir = fs.realpathSync(path.dirname(fullPath));
+        const st = fs.statSync(dir, { bigint: true });
+        return { parentReal: dir, parentDev: String(st.dev), parentIno: String(st.ino) };
+      }
       for (const m of copyMatches) {
-        items.push({ kind: "copy", relPath: m.relPath, localPath: m.fullPath });
+        items.push({ kind: "copy", relPath: m.relPath, localPath: m.fullPath, ...parentIdentity(m.fullPath) });
       }
       for (const m of symlinkMatches) {
-        items.push({ kind: "symlink", relPath: m.relPath, localPath: m.fullPath });
+        items.push({ kind: "symlink", relPath: m.relPath, localPath: m.fullPath, ...parentIdentity(m.fullPath) });
       }
-      return { items };
+      return { host: os.hostname(), items };
     }
 
     case "collectTrees": {
@@ -661,16 +659,34 @@ function handle(req) {
       });
     }
 
-    case "probeSeeds": {
-      if (!lstatOrNull(req.seedDir)) return { existing: [] };
-      const canonicalSeedDir = fs.realpathSync(req.seedDir);
-      const existing = [];
-      for (const relPath of req.paths) {
-        if (seedExists(req.seedDir, canonicalSeedDir, relPath)) {
-          existing.push(relPath);
+    case "probeHost": {
+      const sameEntries = [];
+      if (req.localHost && os.hostname() === req.localHost && lstatOrNull(req.to)) {
+        for (const c of req.candidates || []) {
+          const parts = validateRelParts(c.relPath);
+          const destParent = path.dirname(path.join(req.to, ...parts));
+          try {
+            const destParentReal = fs.realpathSync(destParent);
+            if (destParentReal !== c.parentReal) continue;
+            const st = fs.statSync(destParentReal, { bigint: true });
+            if (String(st.dev) === c.parentDev && String(st.ino) === c.parentIno) {
+              sameEntries.push(c.relPath);
+            }
+          } catch {}
         }
       }
-      return { existing };
+      const sameSet = new Set(sameEntries);
+      const existingSeeds = [];
+      if (req.symlinkPaths && req.symlinkPaths.length > 0 && lstatOrNull(req.seedDir)) {
+        const canonicalSeedDir = fs.realpathSync(req.seedDir);
+        for (const relPath of req.symlinkPaths) {
+          if (sameSet.has(relPath)) continue;
+          if (seedExists(req.seedDir, canonicalSeedDir, relPath)) {
+            existingSeeds.push(relPath);
+          }
+        }
+      }
+      return { existingSeeds, sameEntries };
     }
 
     case "prepareCopies": {
@@ -1089,22 +1105,43 @@ export async function sendFiles(local, hostIo, opts) {
   }
 
   const plan = await runWorker(local, { action: "planLocal", from, copy, symlink });
-  /** @type {Array<{ kind: "copy" | "symlink", relPath: string, localPath: string }>} */
-  const items = plan?.items ?? [];
-  if (items.length === 0) {
+  /** @type {Array<{ kind: "copy" | "symlink", relPath: string, localPath: string, parentReal: string, parentDev: string, parentIno: string }>} */
+  const rawItems = plan?.items ?? [];
+  if (rawItems.length === 0) {
     return;
   }
 
-  const symlinkRelPaths = [...new Set(items.filter((i) => i.kind === "symlink").map((i) => i.relPath))];
+  const symlinkRelPaths = [...new Set(rawItems.filter((i) => i.kind === "symlink").map((i) => i.relPath))];
+  const uniqueCandidates = [];
   /** @type {Set<string>} */
-  let cachedSeeds = new Set();
-  if (symlinkRelPaths.length > 0) {
-    const probe = await runWorker(hostIo, {
-      action: "probeSeeds",
-      seedDir,
-      paths: symlinkRelPaths,
+  const seenCandidates = new Set();
+  for (const item of rawItems) {
+    if (seenCandidates.has(item.relPath)) continue;
+    seenCandidates.add(item.relPath);
+    uniqueCandidates.push({
+      relPath: item.relPath,
+      parentReal: item.parentReal,
+      parentDev: item.parentDev,
+      parentIno: item.parentIno,
     });
-    cachedSeeds = new Set(probe?.existing ?? []);
+  }
+
+  const probe = await runWorker(hostIo, {
+    action: "probeHost",
+    to,
+    seedDir,
+    symlinkPaths: symlinkRelPaths,
+    localHost: plan?.host ?? "",
+    candidates: uniqueCandidates,
+  });
+  /** @type {Set<string>} */
+  const sameEntries = new Set(probe?.sameEntries ?? []);
+  /** @type {Set<string>} */
+  const cachedSeeds = new Set(probe?.existingSeeds ?? []);
+
+  const items = rawItems.filter((item) => !sameEntries.has(item.relPath));
+  if (items.length === 0) {
+    return;
   }
 
   /** @type {Array<{ kind: "copy" | "symlink", relPath: string, localPath: string }>} */

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { resolveAgent } from "./agents.mjs";
 import { LaneError } from "./errors.mjs";
 import {
@@ -739,6 +739,123 @@ function isPathSameOrInside(candidate, ancestor, isWin) {
 }
 
 /**
+ * Resolve a local worktree path against `cwd` using filesystem semantics for `..`
+ * segments that follow a symlink, while preserving logical non-`..` symlink ancestors
+ * and leaving any trailing symlink un-dereferenced so symlink targets are still refused.
+ *
+ * @param {string} cwd
+ * @param {string} inputPath
+ * @returns {string}
+ */
+export function resolveLocalWorktreePath(cwd, inputPath) {
+  if (typeof inputPath !== "string" || inputPath.length === 0) return inputPath;
+  const raw = inputPath.replace(/\\/g, "/");
+  const baseRaw = (typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd()).replace(/\\/g, "/");
+
+  const splitRoot = (p) => {
+    if (p.startsWith("//")) {
+      const m = p.match(/^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/);
+      if (m) return { root: m[1], rest: m[2] ?? "" };
+      return { root: "//", rest: p.slice(2) };
+    }
+    if (/^[A-Za-z]:\//.test(p)) {
+      return { root: p.slice(0, 3), rest: p.slice(3) };
+    }
+    if (/^[A-Za-z]:$/.test(p)) {
+      return { root: `${p}/`, rest: "" };
+    }
+    if (p.startsWith("/")) {
+      return { root: "/", rest: p.slice(1) };
+    }
+    return { root: "", rest: p };
+  };
+
+  const joinParts = (root, parts) => {
+    if (parts.length === 0) return root || ".";
+    if (!root) return parts.join("/");
+    return root.endsWith("/") ? `${root}${parts.join("/")}` : `${root}/${parts.join("/")}`;
+  };
+
+  let curRoot;
+  /** @type {string[]} */
+  let curParts;
+  /** @type {string[]} */
+  let pending;
+
+  if (isAbsolute(inputPath) || raw.startsWith("/") || /^[A-Za-z]:/.test(raw)) {
+    const parsed = splitRoot(raw);
+    curRoot = parsed.root;
+    curParts = [];
+    pending = parsed.rest.split("/").filter((s) => s.length > 0);
+  } else {
+    const parsedBase = splitRoot(baseRaw);
+    curRoot = parsedBase.root;
+    curParts = [];
+    pending = [
+      ...parsedBase.rest.split("/").filter((s) => s.length > 0),
+      ...raw.split("/").filter((s) => s.length > 0),
+    ];
+  }
+
+  for (const seg of pending) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      const currentPath = joinParts(curRoot, curParts);
+      try {
+        const st = lstatSync(currentPath);
+        if (st.isSymbolicLink()) {
+          let targetSt;
+          try {
+            targetSt = statSync(currentPath);
+          } catch {
+            throw new LaneError(
+              "error",
+              `Refusing to clean up '${inputPath}': path traverses broken symlink '${currentPath}'`,
+            );
+          }
+          if (!targetSt.isDirectory()) {
+            throw new LaneError(
+              "error",
+              `Refusing to clean up '${inputPath}': path traverses non-directory '${currentPath}'`,
+            );
+          }
+          const resolved = realpathSync(currentPath).replace(/\\/g, "/");
+          const parsedReal = splitRoot(resolved);
+          curRoot = parsedReal.root;
+          curParts = parsedReal.rest.split("/").filter((s) => s.length > 0);
+        } else if (!st.isDirectory()) {
+          throw new LaneError(
+            "error",
+            `Refusing to clean up '${inputPath}': path traverses non-directory '${currentPath}'`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof LaneError) throw err;
+      }
+      if (curParts.length > 0) {
+        curParts.pop();
+      }
+      continue;
+    }
+    curParts.push(seg);
+  }
+
+  return normalizeGitPath(joinParts(curRoot, curParts));
+}
+
+/**
+ * @param {string} p
+ * @returns {string | null}
+ */
+function tryRealpathSync(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * @param {Record<string, string> | null | undefined} env
  * @returns {Record<string, string>}
  */
@@ -747,7 +864,7 @@ export function filterTrustAgentEnv(env) {
   /** @type {Record<string, string>} */
   const filtered = {};
   for (const [key, value] of Object.entries(env)) {
-    if (TRUST_DIR_ENV_KEYS.has(key) && typeof value === "string" && value.length > 0) {
+    if (TRUST_DIR_ENV_KEYS.has(key) && typeof value === "string") {
       filtered[key] = value;
     }
   }
@@ -762,15 +879,17 @@ export function filterTrustAgentEnv(env) {
  */
 function pickSafeLocalCwd(context, repo, worktree) {
   const isWin = context.local.os === "windows";
+  const worktreeReal = tryRealpathSync(worktree);
   for (const candidate of [repo, dirname(worktree), context.cwd, tmpdir()]) {
-    if (
-      typeof candidate === "string" &&
-      candidate.length > 0 &&
-      !isPathSameOrInside(candidate, worktree, isWin) &&
-      existsSync(candidate)
-    ) {
-      return candidate;
+    if (typeof candidate !== "string" || candidate.length === 0 || !existsSync(candidate)) {
+      continue;
     }
+    if (isPathSameOrInside(candidate, worktree, isWin)) continue;
+    if (worktreeReal) {
+      const candidateReal = tryRealpathSync(candidate);
+      if (candidateReal && isPathSameOrInside(candidateReal, worktreeReal, isWin)) continue;
+    }
+    return candidate;
   }
   return tmpdir();
 }
@@ -1313,14 +1432,13 @@ async function verifyExpectedIdentity(io, worktree, identity, expected) {
  * @param {{
  *   worktree: string,
  *   identity: WorktreeIdentity,
- *   effectiveRepo: string | null,
  *   effectiveCommonDir: string | null,
  *   expectedAdminDir?: string | null,
  * }} opts
  * @returns {Promise<{ trashPath: string, device: number | null, inode: number | null } | null>}
  */
 async function quarantineWorktree(io, opts) {
-  const { worktree, identity, effectiveRepo, effectiveCommonDir, expectedAdminDir = null } = opts;
+  const { worktree, identity, effectiveCommonDir, expectedAdminDir = null } = opts;
   const isWin = io.os === "windows";
 
   if (!identity.exists) {
@@ -1330,9 +1448,6 @@ async function quarantineWorktree(io, opts) {
       worktree,
       worktreeReal: identity.worktree,
     });
-    if (effectiveRepo) {
-      await pruneWorktrees(io, effectiveRepo);
-    }
     return null;
   }
 
@@ -1363,9 +1478,6 @@ async function quarantineWorktree(io, opts) {
   }
 
   if (renameInfo.status === "missing") {
-    if (effectiveRepo) {
-      await pruneWorktrees(io, effectiveRepo);
-    }
     return null;
   }
   if (renameInfo.status === "identity_changed") {
@@ -1385,10 +1497,6 @@ async function quarantineWorktree(io, opts) {
       "error",
       `Failed to quarantine worktree '${worktree}': ${renameInfo.message || "unknown error"}`,
     );
-  }
-
-  if (effectiveRepo) {
-    await pruneWorktrees(io, effectiveRepo);
   }
 
   return {
@@ -1497,13 +1605,28 @@ export async function removeTreeQuarantined(io, opts) {
   const trash = await quarantineWorktree(io, {
     worktree,
     identity,
-    effectiveRepo,
     effectiveCommonDir,
     expectedAdminDir: expected?.adminDir ?? null,
   });
 
-  if (trash) {
-    await deleteQuarantinedTrash(io, trash, opts);
+  let primaryError = null;
+  try {
+    if (effectiveRepo) {
+      await pruneWorktrees(io, effectiveRepo);
+    }
+  } catch (err) {
+    primaryError = err;
+    throw err;
+  } finally {
+    if (trash) {
+      if (primaryError !== null) {
+        try {
+          await deleteQuarantinedTrash(io, trash, opts);
+        } catch {}
+      } else {
+        await deleteQuarantinedTrash(io, trash, opts);
+      }
+    }
   }
 
   return { repo: effectiveRepo };
@@ -1591,9 +1714,7 @@ export async function closeSession(context, lane, opts) {
 
   if (plan.changed) {
     const laneWorktree =
-      lane.host === "local" && !isAbsolute(lane.worktree)
-        ? resolve(context.cwd, lane.worktree)
-        : lane.worktree;
+      lane.host === "local" ? resolveLocalWorktreePath(context.cwd, lane.worktree) : lane.worktree;
     const rawIo = await context.ioFor(lane.host, lane.mux);
     const io =
       lane.host === "local"
@@ -1661,9 +1782,9 @@ export async function closeSession(context, lane, opts) {
  */
 export async function finishDestructiveTeardown(context, io, plan) {
   const isRemote = plan.host !== "local";
-  const worktree = normalizeGitPath(
-    !isRemote && !isAbsolute(plan.worktree) ? resolve(context.cwd, plan.worktree) : plan.worktree,
-  );
+  const worktree = isRemote
+    ? normalizeGitPath(plan.worktree)
+    : resolveLocalWorktreePath(context.cwd, plan.worktree);
   const expected = plan.expectedIdentity ?? null;
 
   const execIo = isRemote
@@ -1679,6 +1800,14 @@ export async function finishDestructiveTeardown(context, io, plan) {
   await verifyExpectedIdentity(execIo, worktree, identity, expected);
 
   let effectiveRepo = identity.repo ?? plan.repo ?? null;
+  if (!isRemote && !identity.exists && !effectiveRepo) {
+    effectiveRepo = await inferMissingLocalRepo(
+      context,
+      execIo,
+      worktree,
+      plan.pointerKey?.project ?? null,
+    );
+  }
   const effectiveCommonDir = identity.commonDir ?? expected?.commonDir ?? null;
 
   const shouldDeleteBranch = isRemote
@@ -1712,41 +1841,55 @@ export async function finishDestructiveTeardown(context, io, plan) {
 
   /** @type {{ trashPath: string, device: number | null, inode: number | null } | null} */
   let quarantinedTrash = null;
+  let primaryError = null;
 
-  if (plan.checked) {
-    quarantinedTrash = await quarantineWorktree(finalIo, {
-      worktree,
-      identity,
-      effectiveRepo,
-      effectiveCommonDir,
-      expectedAdminDir: expected?.adminDir ?? null,
-    });
-  } else if (!identity.exists) {
-    if (effectiveRepo) {
-      await pruneWorktrees(finalIo, effectiveRepo);
-    }
-  } else {
-    if (!effectiveRepo) {
-      effectiveRepo = await mainWorktreeRoot(finalIo, worktree);
-    }
-    await worktreeRemove(finalIo, effectiveRepo, { path: worktree, force: false });
-  }
-
-  if (shouldDeleteBranch && plan.branch && effectiveRepo) {
-    if (await localBranchExists(finalIo, effectiveRepo, plan.branch)) {
-      await branchDelete(finalIo, effectiveRepo, {
-        branch: plan.branch,
-        force: plan.checked || plan.squashMerged === true,
+  try {
+    if (plan.checked) {
+      quarantinedTrash = await quarantineWorktree(finalIo, {
+        worktree,
+        identity,
+        effectiveCommonDir,
+        expectedAdminDir: expected?.adminDir ?? null,
       });
+      if (effectiveRepo) {
+        await pruneWorktrees(finalIo, effectiveRepo);
+      }
+    } else if (!identity.exists) {
+      if (effectiveRepo) {
+        await pruneWorktrees(finalIo, effectiveRepo);
+      }
+    } else {
+      if (!effectiveRepo) {
+        effectiveRepo = await mainWorktreeRoot(finalIo, worktree);
+      }
+      await worktreeRemove(finalIo, effectiveRepo, { path: worktree, force: false });
     }
-  }
 
-  if (plan.pointerKey) {
-    await removePointer(context, plan.pointerKey);
-  }
+    if (shouldDeleteBranch && plan.branch && effectiveRepo) {
+      if (await localBranchExists(finalIo, effectiveRepo, plan.branch)) {
+        await branchDelete(finalIo, effectiveRepo, {
+          branch: plan.branch,
+          force: plan.checked || plan.squashMerged === true,
+        });
+      }
+    }
 
-  if (quarantinedTrash) {
-    await deleteQuarantinedTrash(finalIo, quarantinedTrash, plan.trashDeleteOpts);
+    if (plan.pointerKey) {
+      await removePointer(context, plan.pointerKey);
+    }
+  } catch (err) {
+    primaryError = err;
+    throw err;
+  } finally {
+    if (quarantinedTrash) {
+      if (primaryError !== null) {
+        try {
+          await deleteQuarantinedTrash(finalIo, quarantinedTrash, plan.trashDeleteOpts);
+        } catch {}
+      } else {
+        await deleteQuarantinedTrash(finalIo, quarantinedTrash, plan.trashDeleteOpts);
+      }
+    }
   }
 }
 
@@ -1778,13 +1921,17 @@ async function matchRepoOwningWorktree(io, candidateRepo, worktree, wtReal) {
 }
 
 /**
+ * Infer the owning repository for an already-missing local worktree without ever
+ * falling back to an unrelated repository or sibling clone.
+ *
  * @param {Context} context
  * @param {Io} io
  * @param {string} worktree
- * @param {Lane | null} lane
+ * @param {string | null} laneProject
  * @returns {Promise<string | null>}
  */
-async function inferMissingLocalRepo(context, io, worktree, lane) {
+async function inferMissingLocalRepo(context, io, worktree, laneProject) {
+  const isWin = io.os === "windows";
   const [wtReal] = await resolveRealPaths(io, [worktree]);
 
   if (existsSync(context.cwd)) {
@@ -1792,28 +1939,35 @@ async function inferMissingLocalRepo(context, io, worktree, lane) {
     if (matchedCwd) return matchedCwd;
   }
 
+  /** @type {string | null} */
+  let siblingRepo = null;
   const parentDir = pathDirName(worktree);
   const parentName = pathBaseName(parentDir);
   if (parentName.endsWith("__worktrees") && parentName.length > "__worktrees".length) {
     const repoName = parentName.slice(0, -"__worktrees".length);
     const grandParent = pathDirName(parentDir);
-    const siblingRepo =
+    siblingRepo =
       grandParent === "/" || /^[A-Za-z]:\/$/.test(grandParent)
         ? `${grandParent}${repoName}`
         : `${grandParent}/${repoName}`;
     const matchedSibling = await matchRepoOwningWorktree(io, siblingRepo, worktree, wtReal);
     if (matchedSibling) return matchedSibling;
+  }
 
-    const sibDir = await probeGitDir(io, siblingRepo);
-    if (sibDir !== null) {
+  if (laneProject && existsSync(context.cwd)) {
+    const cwdGitDir = await probeGitDir(io, context.cwd);
+    if (cwdGitDir !== null) {
       try {
-        const siblingRoot = await mainWorktreeRoot(io, siblingRepo);
-        if (!lane?.project) {
-          return siblingRoot;
-        }
-        const siblingProject = await projectOf(io, siblingRoot);
-        if (siblingProject === lane.project) {
-          return siblingRoot;
+        const cwdRepo = await mainWorktreeRoot(io, context.cwd);
+        const cwdProject = await projectOf(io, cwdRepo);
+        if (cwdProject === laneProject) {
+          if (!siblingRepo) {
+            return cwdRepo;
+          }
+          const [siblingReal, cwdReal] = await resolveRealPaths(io, [siblingRepo, cwdRepo]);
+          if (sameNormalizedPath(siblingReal, cwdReal, isWin)) {
+            return cwdRepo;
+          }
         }
       } catch {}
     }
@@ -1912,11 +2066,9 @@ export async function removeLane(context, target, opts) {
   const lane = target.lane ?? null;
   const host = target.host ?? lane?.host ?? "local";
   const isRemote = host !== "local";
-  const resolvedWorktree =
-    !isRemote && !isAbsolute(target.worktree)
-      ? resolve(context.cwd, target.worktree)
-      : target.worktree;
-  const worktree = normalizeGitPath(resolvedWorktree);
+  const worktree = isRemote
+    ? normalizeGitPath(target.worktree)
+    : resolveLocalWorktreePath(context.cwd, target.worktree);
   const handle = lane?.handle || pathBaseName(worktree) || worktree;
   let branch = target.branch ?? lane?.branch ?? null;
   const config = await context.config();
@@ -2014,7 +2166,7 @@ export async function removeLane(context, target, opts) {
     repo = identity.repo;
   }
   if (!repo && !isRemote && !identity.exists) {
-    repo = await inferMissingLocalRepo(context, io, worktree, lane);
+    repo = await inferMissingLocalRepo(context, io, worktree, lane?.project ?? null);
   }
   if (!isRemote && repo) {
     io = withSafeExecCwd(context.local, pickSafeLocalCwd(context, repo, worktree));
@@ -2106,8 +2258,7 @@ export async function removeLane(context, target, opts) {
       remainingLane.extraWindows.some((ref, idx) => ref !== origExtras[idx]);
 
     if (laneChanged) {
-      const laneWorktree =
-        !isRemote && !isAbsolute(lane.worktree) ? worktree : lane.worktree;
+      const laneWorktree = !isRemote ? resolveLocalWorktreePath(context.cwd, lane.worktree) : lane.worktree;
       const dir = await probeGitDir(io, laneWorktree);
       if (dir !== null) {
         await writeLane(
@@ -2141,9 +2292,8 @@ export async function removeLane(context, target, opts) {
       ? Boolean(opts.keepBranch) && !broughtHome && !isHomecomingCleanupOnly
       : Boolean(opts.keepBranch);
 
-    const deferredWorktree = freshIdentity.worktree || worktree;
     const deferredArgv = buildDeferredTeardownArgv(context.self, {
-      worktree: deferredWorktree,
+      worktree,
       repo: freshIdentity.repo ?? repo,
       handle,
       project: lane.project,
@@ -2166,7 +2316,7 @@ export async function removeLane(context, target, opts) {
     });
 
     await spawnDetached(deferredArgv, {
-      cwd: pickDeferredSpawnCwd(context, isRemote, freshIdentity.repo ?? repo, deferredWorktree),
+      cwd: pickDeferredSpawnCwd(context, isRemote, freshIdentity.repo ?? repo, worktree),
       env: context.env,
     });
     return;
@@ -2276,9 +2426,9 @@ export async function runDeferredTeardown(context, spec) {
     }
   }
 
-  const deferredWorktree = normalizeGitPath(
-    !isRemote && !isAbsolute(spec.worktree) ? resolve(context.cwd, spec.worktree) : spec.worktree,
-  );
+  const deferredWorktree = isRemote
+    ? normalizeGitPath(spec.worktree)
+    : resolveLocalWorktreePath(context.cwd, spec.worktree);
   const io = isRemote
     ? await context.ioFor(host, /** @type {Lane["mux"]} */ (mux))
     : withSafeExecCwd(context.local, pickSafeLocalCwd(context, spec.repo ?? null, deferredWorktree));
@@ -2288,16 +2438,6 @@ export async function runDeferredTeardown(context, spec) {
     try {
       repo = await mainWorktreeRoot(io, spec.commonDir);
     } catch {}
-  }
-  if (!repo && !isRemote) {
-    const wtDir = await probeGitDir(io, deferredWorktree);
-    if (wtDir !== null) {
-      try {
-        repo = await mainWorktreeRoot(io, deferredWorktree);
-      } catch {}
-    } else {
-      repo = await inferMissingLocalRepo(context, io, deferredWorktree, null);
-    }
   }
 
   const handle = spec.handle || pathBaseName(deferredWorktree) || deferredWorktree;

@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -27,6 +28,7 @@ import {
 import {
   clonePath,
   listPointers,
+  projectOf,
   readLane,
   writeLane,
   writePointer,
@@ -42,6 +44,7 @@ import {
   remainingEntries,
   removeLane,
   removeTreeQuarantined,
+  resolveLocalWorktreePath,
   runDeferredTeardown,
 } from "../plugins/pstack/skills/lane/scripts/lib/teardown.mjs";
 import { preapprove } from "../plugins/pstack/skills/lane/scripts/lib/trust.mjs";
@@ -2119,18 +2122,19 @@ describe("round 2 regression coverage", () => {
     await runGit(io, base, ["clone", originDir, cloneY]);
     await runGit(io, cloneY, ["branch", "clone-feat"]);
 
-    const customWtX = join(base, "custom-x", "clone-feat");
-    await mkdir(dirname(customWtX), { recursive: true });
-    await worktreeAdd(io, cloneX, { path: customWtX, branch: "clone-feat", base: "main", createBranch: true });
+    const wtX = join(base, "x", "proj__worktrees", "clone-feat");
+    await mkdir(dirname(wtX), { recursive: true });
+    await worktreeAdd(io, cloneX, { path: wtX, branch: "clone-feat", base: "main", createBranch: true });
     const laneX = makeLaneRecord({
       handle: "clone-feat",
       project: "proj",
-      worktree: customWtX,
+      worktree: wtX,
       branch: "clone-feat",
       session: null,
       headless: true,
     });
-    await rm(customWtX, { recursive: true, force: true });
+    await rm(wtX, { recursive: true, force: true });
+    await runGit(io, cloneX, ["worktree", "prune"]);
 
     const { ctx: ctxFromY } = makeTestContext({ cwd: cloneY, home, driver });
     await writePointer(ctxFromY, laneX);
@@ -2138,7 +2142,7 @@ describe("round 2 regression coverage", () => {
     await expectLaneError(() =>
       removeLane(
         ctxFromY,
-        { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+        { lane: laneX, worktree: wtX, branch: "clone-feat", host: "local" },
         { hooks: false, keepBranch: false, checked: true },
       ),
     );
@@ -2151,7 +2155,7 @@ describe("round 2 regression coverage", () => {
     await expectLaneError(() =>
       removeLane(
         ctxOutside,
-        { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+        { lane: laneX, worktree: wtX, branch: "clone-feat", host: "local" },
         { hooks: false, keepBranch: false, checked: true },
       ),
     );
@@ -2161,7 +2165,7 @@ describe("round 2 regression coverage", () => {
     const { ctx: ctxFromX } = makeTestContext({ cwd: cloneX, home, driver });
     await removeLane(
       ctxFromX,
-      { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+      { lane: laneX, worktree: wtX, branch: "clone-feat", host: "local" },
       { hooks: false, keepBranch: false, checked: true },
     );
     expect(await localBranchExists(io, cloneX, "clone-feat")).toBe(false);
@@ -2170,7 +2174,7 @@ describe("round 2 regression coverage", () => {
 
     await removeLane(
       ctxOutside,
-      { lane: laneX, worktree: customWtX, branch: "clone-feat", host: "local" },
+      { lane: laneX, worktree: wtX, branch: "clone-feat", host: "local" },
       { hooks: false, keepBranch: false, checked: true },
     );
   });
@@ -2354,8 +2358,15 @@ describe("round 2 regression coverage", () => {
     const wt = await createWorktreeFixture(io, repoDir, "feat-swap");
     const originalIdentity = await captureWorktreeIdentity(io, wt, { repo: repoDir });
 
-    await runGit(io, repoDir, ["worktree", "remove", "--force", wt]);
+    const keptOld = join(base, "held-old-wt-inode");
+    await rename(wt, keptOld);
+    await runGit(io, repoDir, ["worktree", "prune"]);
     await worktreeAdd(io, repoDir, { path: wt, branch: "feat-swap-new", base: "main", createBranch: true });
+    const replacementIdentity = await captureWorktreeIdentity(io, wt, { repo: repoDir });
+    expect(
+      replacementIdentity.inode !== originalIdentity.inode ||
+        replacementIdentity.adminDir !== originalIdentity.adminDir,
+    ).toBe(true);
 
     await preapprove(io, { kind: "agy", repo: repoDir, worktree: wt, env: cleanEnv({ HOME: home }) });
     const agyTrustPath = join(home, ".gemini", "antigravity-cli", "settings.json");
@@ -2497,5 +2508,452 @@ describe("round 2 regression coverage", () => {
     );
     expect(err.message).toContain("run from inside the project's local repository");
     expect(existsSync(wt)).toBe(true);
+  });
+});
+
+describe("round 3 regression coverage", () => {
+  test("quarantined trash is cleaned up in finally when branchDelete throws, and retrying converges cleanly", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    await mkdir(home, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+    const wt = await createWorktreeFixture(io, repoDir, "feat-ref-lock");
+    const proj = await projectOf(io, repoDir);
+    const lane = makeLaneRecord({
+      handle: "feat-ref-lock",
+      project: proj,
+      worktree: wt,
+      branch: "feat-ref-lock",
+      session: null,
+      headless: true,
+    });
+    const driver = createTestDriver();
+    const { ctx } = makeTestContext({ cwd: repoDir, home, driver });
+    await writePointer(ctx, lane);
+
+    const refLock = join(repoDir, ".git", "refs", "heads", "feat-ref-lock.lock");
+    await writeFile(refLock, "locked\n", "utf8");
+
+    await expectLaneError(() =>
+      removeLane(
+        ctx,
+        { lane, worktree: wt, branch: "feat-ref-lock", host: "local" },
+        { hooks: false, keepBranch: false, checked: true },
+      ),
+    );
+
+    expect(existsSync(wt)).toBe(false);
+    const parentEntries = await readdir(dirname(wt));
+    expect(parentEntries.filter((e) => e.startsWith(".lane_trash_"))).toEqual([]);
+    expect(await localBranchExists(io, repoDir, "feat-ref-lock")).toBe(true);
+    expect((await listPointers(ctx)).length).toBe(1);
+
+    await rm(refLock, { force: true });
+    await removeLane(
+      ctx,
+      { lane, worktree: wt, branch: "feat-ref-lock", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    expect(await localBranchExists(io, repoDir, "feat-ref-lock")).toBe(false);
+    expect(await listPointers(ctx)).toEqual([]);
+  });
+
+  test("missing repo inference protects unrelated sibling clones, supports custom worktree_dir retries, and preserves broken-admin deferred teardown", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const outsideDir = join(base, "outside");
+    const bareDir = join(base, "origin.git");
+    const cloneX = join(base, "clone-x");
+    const cloneY = join(base, "project");
+    await mkdir(home, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await mkdir(bareDir, { recursive: true });
+
+    const bootstrapIo = defaultContext({ cwd: base, env: cleanEnv() }).local;
+    await runGit(bootstrapIo, bareDir, ["init", "--bare", "-b", "main"]);
+    await runGit(bootstrapIo, base, ["clone", bareDir, cloneX]);
+    await writeFile(join(cloneX, "README.md"), "shared\n", "utf8");
+    await runGit(bootstrapIo, cloneX, ["add", "README.md"]);
+    await runGit(bootstrapIo, cloneX, ["commit", "-m", "init"]);
+    await runGit(bootstrapIo, cloneX, ["push", "-u", "origin", "main"]);
+    await runGit(bootstrapIo, base, ["clone", bareDir, cloneY]);
+    await runGit(bootstrapIo, cloneX, ["remote", "set-url", "origin", "https://github.com/example/shared.git"]);
+    await runGit(bootstrapIo, cloneY, ["remote", "set-url", "origin", "https://github.com/example/shared.git"]);
+
+    // 2a: Clone X owns a missing worktree under project__worktrees/topic while Clone Y sits at project.
+    await runGit(bootstrapIo, cloneY, ["branch", "topic"]);
+    const fakeSiblingWtDir = join(base, "project__worktrees");
+    await mkdir(fakeSiblingWtDir, { recursive: true });
+    const cloneXWt = join(fakeSiblingWtDir, "topic");
+    await worktreeAdd(bootstrapIo, cloneX, { path: cloneXWt, branch: "topic", base: "main", createBranch: true });
+    await rm(cloneXWt, { recursive: true, force: true });
+    await runGit(bootstrapIo, cloneX, ["worktree", "prune"]);
+
+    const sharedProject = await projectOf(bootstrapIo, cloneX);
+    expect(await projectOf(bootstrapIo, cloneY)).toBe(sharedProject);
+
+    const laneX = makeLaneRecord({
+      handle: "topic",
+      project: sharedProject,
+      worktree: cloneXWt,
+      branch: "topic",
+      session: null,
+      headless: true,
+    });
+    const driver = createTestDriver();
+    const { ctx: ctxOutside } = makeTestContext({ cwd: outsideDir, home, driver });
+    await writePointer(ctxOutside, laneX);
+
+    await expectLaneError(() =>
+      removeLane(
+        ctxOutside,
+        { lane: laneX, worktree: cloneXWt, branch: "topic", host: "local" },
+        { hooks: false, keepBranch: false, checked: true },
+      ),
+    );
+    expect(await localBranchExists(bootstrapIo, cloneY, "topic")).toBe(true);
+    expect((await listPointers(ctxOutside)).length).toBe(1);
+
+    // 2b: Custom worktree_dir retries from inside the owning repo (both branch-left and pointer-only).
+    const customParent = join(base, "custom-lanes", "proj");
+    await mkdir(customParent, { recursive: true });
+    const customWt1 = join(customParent, "retry-with-branch");
+    await worktreeAdd(bootstrapIo, cloneX, {
+      path: customWt1,
+      branch: "retry-with-branch",
+      base: "main",
+      createBranch: true,
+    });
+    await rm(customWt1, { recursive: true, force: true });
+    await runGit(bootstrapIo, cloneX, ["worktree", "prune"]);
+
+    const laneRetry1 = makeLaneRecord({
+      handle: "retry-with-branch",
+      project: sharedProject,
+      worktree: customWt1,
+      branch: "retry-with-branch",
+      session: null,
+      headless: true,
+    });
+    const { ctx: ctxCloneX } = makeTestContext({ cwd: cloneX, home, driver });
+    await writePointer(ctxCloneX, laneRetry1);
+
+    await removeLane(
+      ctxCloneX,
+      { lane: laneRetry1, worktree: customWt1, branch: "retry-with-branch", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    expect(await localBranchExists(bootstrapIo, cloneX, "retry-with-branch")).toBe(false);
+    expect((await listPointers(ctxCloneX)).some((p) => p.handle === "retry-with-branch")).toBe(false);
+
+    const customWt2 = join(customParent, "retry-pointer-only");
+    await worktreeAdd(bootstrapIo, cloneX, {
+      path: customWt2,
+      branch: "retry-pointer-only",
+      base: "main",
+      createBranch: true,
+    });
+    await rm(customWt2, { recursive: true, force: true });
+    await runGit(bootstrapIo, cloneX, ["worktree", "prune"]);
+    await runGit(bootstrapIo, cloneX, ["branch", "-D", "retry-pointer-only"]);
+
+    const laneRetry2 = makeLaneRecord({
+      handle: "retry-pointer-only",
+      project: sharedProject,
+      worktree: customWt2,
+      branch: "retry-pointer-only",
+      session: null,
+      headless: true,
+    });
+    await writePointer(ctxCloneX, laneRetry2);
+
+    await removeLane(
+      ctxCloneX,
+      { lane: laneRetry2, worktree: customWt2, branch: "retry-pointer-only", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    expect((await listPointers(ctxCloneX)).some((p) => p.handle === "retry-pointer-only")).toBe(false);
+
+    // 2c: runDeferredTeardown with repo: null on an existing broken-admin worktree under repoB__worktrees.
+    const { repoDir: repoA } = await createRepoWithCommit(base, "repoA");
+    const { repoDir: repoB } = await createRepoWithCommit(base, "repoB");
+    const repoBWts = join(base, "repoB__worktrees");
+    await mkdir(repoBWts, { recursive: true });
+    const brokenDeferredWt = join(repoBWts, "broken-deferred");
+    await worktreeAdd(bootstrapIo, repoA, {
+      path: brokenDeferredWt,
+      branch: "broken-deferred",
+      base: "main",
+      createBranch: true,
+    });
+    const adminDir = await gitDir(bootstrapIo, brokenDeferredWt);
+    await rm(adminDir, { recursive: true, force: true });
+
+    const { ctx: ctxRepoB } = makeTestContext({ cwd: repoB, home, driver });
+    await runDeferredTeardown(ctxRepoB, {
+      worktree: brokenDeferredWt,
+      repo: null,
+      handle: "broken-deferred",
+      project: null,
+      host: "local",
+      mux: null,
+      mode: "window",
+      session: null,
+      defaultSession: null,
+      branch: "broken-deferred",
+      keepBranch: false,
+      checked: true,
+      squashMerged: false,
+      agentEnv: {},
+      device: null,
+      inode: null,
+      adminDir: null,
+      commonDir: null,
+      delayMs: 0,
+      closeTimeoutMs: 1000,
+    });
+    expect(existsSync(brokenDeferredWt)).toBe(false);
+    expect(await localBranchExists(bootstrapIo, repoA, "broken-deferred")).toBe(false);
+  });
+
+  test("deferred teardown preserves logical symlink-parent --worktree and clears both logical and canonical trust entries", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const realBase = join(base, "real-base");
+    const linkBase = join(base, "link-base");
+    await mkdir(home, { recursive: true });
+    await mkdir(realBase, { recursive: true });
+    await symlink(realBase, linkBase, "dir");
+
+    const { repoDir, io } = await createRepoWithCommit(realBase, "app");
+    const realWt = await createWorktreeFixture(io, repoDir, "feat-sym-parent");
+    const logicalWt = join(linkBase, "app__worktrees", "feat-sym-parent");
+    const canonicalWt = realpathSync(realWt);
+    expect(logicalWt).not.toBe(canonicalWt);
+
+    await preapprove(io, { kind: "muse", repo: repoDir, worktree: logicalWt, env: cleanEnv({ HOME: home }) });
+    await preapprove(io, { kind: "agy", repo: repoDir, worktree: logicalWt, env: cleanEnv({ HOME: home }) });
+
+    const museTrustPath = join(home, ".config", "muse", "trust.json");
+    const agyTrustPath = join(home, ".gemini", "antigravity-cli", "settings.json");
+    const museBefore = await readFile(museTrustPath, "utf8");
+    const agyBefore = await readFile(agyTrustPath, "utf8");
+    expect(museBefore).toContain(logicalWt);
+    expect(museBefore).toContain(canonicalWt);
+    expect(agyBefore).toContain(logicalWt);
+    expect(agyBefore).toContain(canonicalWt);
+
+    const recorderScript = join(base, "record-sym-parent.mjs");
+    const recordFile = join(base, "sym-parent-argv.json");
+    await writeFile(
+      recorderScript,
+      'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.RECORD_OUT, JSON.stringify(process.argv.slice(2)), "utf8");\n',
+      "utf8",
+    );
+
+    const driver = createTestDriver();
+    const sessRef = await driver.open(null, {
+      name: "wx-sym",
+      cwd: logicalWt,
+      windows: [{ panes: [{ name: "agent", agent: true }] }],
+      mode: "window",
+      focus: true,
+    });
+    driver.setCurrent(sessRef);
+    const lane = makeLaneRecord({
+      handle: "feat-sym-parent",
+      worktree: logicalWt,
+      branch: "feat-sym-parent",
+      session: sessRef,
+    });
+    await writeLane(io, lane);
+
+    const { ctx } = makeTestContext({
+      cwd: repoDir,
+      home,
+      driver,
+      self: [process.execPath, recorderScript],
+      env: { RECORD_OUT: recordFile },
+    });
+
+    await removeLane(
+      ctx,
+      { lane, worktree: logicalWt, branch: "feat-sym-parent", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    const capturedArgv = JSON.parse(await waitForFile(recordFile));
+    const wtFlag = capturedArgv.find((a) => a.startsWith("--worktree="));
+    expect(wtFlag).toBe(`--worktree=${logicalWt}`);
+
+    const fastArgv = capturedArgv.map((a) => (a.startsWith("--delay-ms=") ? "--delay-ms=0" : a));
+    expect(await main(fastArgv, ctx)).toBe(0);
+
+    expect(existsSync(realWt)).toBe(false);
+    const museAfter = await readFile(museTrustPath, "utf8");
+    const agyAfter = await readFile(agyTrustPath, "utf8");
+    expect(museAfter).not.toContain(logicalWt);
+    expect(museAfter).not.toContain(canonicalWt);
+    expect(agyAfter).not.toContain(logicalWt);
+    expect(agyAfter).not.toContain(canonicalWt);
+  });
+
+  test("relative target.worktree traversing a symlink via '..' removes the OS-resolved worktree and leaves <cwd>/topic intact", async () => {
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const workspace = join(base, "workspace");
+    const realRoot = join(base, "real");
+    const realSub = join(realRoot, "sub");
+    await mkdir(home, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+    await mkdir(realSub, { recursive: true });
+
+    const { repoDir, io } = await createRepoWithCommit(base, "repo");
+    const wrongWt = join(workspace, "topic");
+    const intendedWt = join(realRoot, "topic");
+    await worktreeAdd(io, repoDir, { path: wrongWt, branch: "topic-wrong", base: "main", createBranch: true });
+    await worktreeAdd(io, repoDir, { path: intendedWt, branch: "topic-real", base: "main", createBranch: true });
+
+    const symLink = join(workspace, "link");
+    await symlink(realSub, symLink, "dir");
+    const brokenLink = join(workspace, "dangling");
+    await symlink(join(base, "missing-target"), brokenLink, "dir");
+
+    expect(resolveLocalWorktreePath(workspace, "link/../topic")).toBe(realpathSync(intendedWt));
+    expect(resolveLocalWorktreePath(workspace, "link/child")).toBe(join(workspace, "link", "child"));
+    expect(() => resolveLocalWorktreePath(workspace, "dangling/../topic")).toThrow(LaneError);
+
+    const driver = createTestDriver();
+    const { ctx } = makeTestContext({ cwd: workspace, home, driver });
+    await removeLane(
+      ctx,
+      { lane: null, worktree: "link/../topic", branch: "topic-real", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    expect(existsSync(intendedWt)).toBe(false);
+    expect(await localBranchExists(io, repoDir, "topic-real")).toBe(false);
+    expect(existsSync(wrongWt)).toBe(true);
+    expect(await localBranchExists(io, repoDir, "topic-wrong")).toBe(true);
+  });
+
+  test("filterTrustAgentEnv preserves empty-string XDG_CONFIG_HOME overrides on both sync and deferred teardown", async () => {
+    expect(
+      filterTrustAgentEnv({
+        XDG_CONFIG_HOME: "",
+        ANTHROPIC_API_KEY: "dummy-aaaa",
+      }),
+    ).toEqual({ XDG_CONFIG_HOME: "" });
+
+    const base = await makeTempDir();
+    const home = join(base, "home");
+    const inheritedXdg = join(base, "inherited-xdg");
+    await mkdir(home, { recursive: true });
+    await mkdir(inheritedXdg, { recursive: true });
+    const { repoDir, io } = await createRepoWithCommit(base);
+
+    const cfg = makeBaseConfig({
+      agents: {
+        "empty-xdg-muse": {
+          command: "muse",
+          type: "muse",
+          args: [],
+          env: {
+            XDG_CONFIG_HOME: "",
+            ANTHROPIC_API_KEY: "dummy-aaaa",
+          },
+        },
+      },
+    });
+
+    // Sync path
+    const wtSync = await createWorktreeFixture(io, repoDir, "feat-empty-xdg-sync");
+    await preapprove(io, {
+      kind: "muse",
+      repo: repoDir,
+      worktree: wtSync,
+      env: cleanEnv({ HOME: home, XDG_CONFIG_HOME: "" }),
+    });
+    const defaultMuseTrust = join(home, ".config", "muse", "trust.json");
+    expect(await readFile(defaultMuseTrust, "utf8")).toContain(wtSync);
+
+    const driver = createTestDriver();
+    const laneSync = makeLaneRecord({
+      handle: "feat-empty-xdg-sync",
+      worktree: wtSync,
+      branch: "feat-empty-xdg-sync",
+      agent: "empty-xdg-muse",
+      session: null,
+      headless: true,
+    });
+    const { ctx: syncCtx } = makeTestContext({
+      cwd: repoDir,
+      home,
+      driver,
+      config: cfg,
+      env: { XDG_CONFIG_HOME: inheritedXdg },
+    });
+    await removeLane(
+      syncCtx,
+      { lane: laneSync, worktree: wtSync, branch: "feat-empty-xdg-sync", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+    expect(await readFile(defaultMuseTrust, "utf8")).not.toContain(wtSync);
+
+    // Deferred path
+    const wtDef = await createWorktreeFixture(io, repoDir, "feat-empty-xdg-def");
+    await preapprove(io, {
+      kind: "muse",
+      repo: repoDir,
+      worktree: wtDef,
+      env: cleanEnv({ HOME: home, XDG_CONFIG_HOME: "" }),
+    });
+    expect(await readFile(defaultMuseTrust, "utf8")).toContain(wtDef);
+
+    const recorderScript = join(base, "record-empty-xdg.mjs");
+    const recordFile = join(base, "empty-xdg-argv.json");
+    await writeFile(
+      recorderScript,
+      'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.RECORD_OUT, JSON.stringify(process.argv.slice(2)), "utf8");\n',
+      "utf8",
+    );
+
+    const sessRef = await driver.open(null, {
+      name: "wx-empty-xdg",
+      cwd: wtDef,
+      windows: [{ panes: [{ name: "agent", agent: true }] }],
+      mode: "window",
+      focus: true,
+    });
+    driver.setCurrent(sessRef);
+    const laneDef = makeLaneRecord({
+      handle: "feat-empty-xdg-def",
+      worktree: wtDef,
+      branch: "feat-empty-xdg-def",
+      agent: "empty-xdg-muse",
+      session: sessRef,
+    });
+    await writeLane(io, laneDef);
+
+    const { ctx: defCtx } = makeTestContext({
+      cwd: repoDir,
+      home,
+      driver,
+      config: cfg,
+      self: [process.execPath, recorderScript],
+      env: { XDG_CONFIG_HOME: inheritedXdg, RECORD_OUT: recordFile },
+    });
+    await removeLane(
+      defCtx,
+      { lane: laneDef, worktree: wtDef, branch: "feat-empty-xdg-def", host: "local" },
+      { hooks: false, keepBranch: false, checked: true },
+    );
+
+    const capturedArgv = JSON.parse(await waitForFile(recordFile));
+    expect(capturedArgv.join(" ")).toContain('--agent-env={"XDG_CONFIG_HOME":""}');
+    const fastArgv = capturedArgv.map((a) => (a.startsWith("--delay-ms=") ? "--delay-ms=0" : a));
+    expect(await main(fastArgv, defCtx)).toBe(0);
+    expect(await readFile(defaultMuseTrust, "utf8")).not.toContain(wtDef);
   });
 });

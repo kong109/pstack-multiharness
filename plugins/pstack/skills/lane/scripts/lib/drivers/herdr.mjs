@@ -448,6 +448,134 @@ export function wrapForNonPosixShell(command, shellName) {
 }
 
 /**
+ * @typedef {{
+ *   readonly state: DriverState,
+ *   readonly stateChangeSeq: number,
+ *   readonly revision: number,
+ *   readonly changedAtMs: number,
+ *   readonly changedAt: string,
+ *   readonly activeAtMs: number,
+ *   readonly activeAt: string,
+ *   readonly version: number,
+ *   readonly title?: string,
+ *   readonly app?: string,
+ * }} StatusRecord
+ */
+
+/**
+ * @typedef {
+ *   | { kind: "gone", startedAtVersion?: number }
+ *   | { kind: "unreported", startedAtVersion?: number }
+ *   | {
+ *       kind: "reported",
+ *       state: DriverState,
+ *       stateChangeSeq: number,
+ *       revision: number,
+ *       atMs: number,
+ *       startedAtVersion?: number,
+ *       title?: string,
+ *       app?: string,
+ *     }
+ * } StatusSample
+ */
+
+/**
+ * Pure single-writer reducer for a pane's `changedAt` and `activeAt` status record.
+ * Rejects stale or out-of-order samples and guarantees `changedAtMs <= activeAtMs`.
+ *
+ * @param {StatusRecord | null} prev
+ * @param {StatusSample} sample
+ * @returns {StatusRecord | null}
+ */
+export function advanceStatusRecord(prev, sample) {
+  if (sample.kind === "gone" || sample.kind === "unreported") {
+    if (
+      prev !== null &&
+      typeof sample.startedAtVersion === "number" &&
+      sample.startedAtVersion < prev.version
+    ) {
+      return prev;
+    }
+    return null;
+  }
+
+  const atMs = Math.floor(sample.atMs / 1000) * 1000;
+  if (prev !== null) {
+    if (sample.stateChangeSeq < prev.stateChangeSeq) {
+      return prev;
+    }
+    if (sample.stateChangeSeq === prev.stateChangeSeq && sample.revision < prev.revision) {
+      return prev;
+    }
+    if (
+      sample.stateChangeSeq === prev.stateChangeSeq &&
+      sample.revision === prev.revision &&
+      atMs < prev.activeAtMs
+    ) {
+      return prev;
+    }
+  }
+
+  const stateChanged =
+    prev === null || prev.state !== sample.state || prev.stateChangeSeq !== sample.stateChangeSeq;
+  const changedAtMs = stateChanged ? Math.max(atMs, prev?.changedAtMs ?? 0) : prev.changedAtMs;
+  const activityChanged = stateChanged || sample.revision !== prev.revision;
+  const activeAtMs = activityChanged
+    ? Math.max(atMs, prev?.activeAtMs ?? 0, changedAtMs)
+    : Math.max(prev.activeAtMs, changedAtMs);
+  const title = typeof sample.title === "string" && sample.title.length > 0 ? sample.title : undefined;
+  const app = typeof sample.app === "string" && sample.app.length > 0 ? sample.app : undefined;
+
+  if (
+    prev !== null &&
+    !stateChanged &&
+    !activityChanged &&
+    prev.title === title &&
+    prev.app === app
+  ) {
+    return prev;
+  }
+
+  /** @type {StatusRecord} */
+  const next = {
+    state: sample.state,
+    stateChangeSeq: sample.stateChangeSeq,
+    revision: sample.revision,
+    changedAtMs,
+    changedAt: new Date(changedAtMs).toISOString(),
+    activeAtMs,
+    activeAt: new Date(activeAtMs).toISOString(),
+    version: (prev?.version ?? 0) + 1,
+    ...(title !== undefined ? { title } : {}),
+    ...(app !== undefined ? { app } : {}),
+  };
+  return Object.freeze(next);
+}
+
+/**
+ * Build a complete `AgentObservation` from a single `StatusRecord` and host clock reading.
+ *
+ * @param {StatusRecord | null} record
+ * @param {number} hostNowMs
+ * @returns {AgentObservation | null}
+ */
+export function observationFromRecord(record, hostNowMs) {
+  if (record === null) return null;
+  const flooredNowMs = Math.floor(hostNowMs / 1000) * 1000;
+  const nowMs = Math.max(flooredNowMs, record.activeAtMs, record.changedAtMs);
+  /** @type {AgentObservation} */
+  const obs = {
+    state: record.state,
+    changedAt: record.changedAt,
+    activeAt: record.activeAt,
+    now: new Date(nowMs).toISOString(),
+  };
+  if (record.title !== undefined) obs.title = record.title;
+  if (record.app !== undefined) obs.app = record.app;
+  return obs;
+}
+
+/**
  * Convert a new-pane percentage (1..100) to Herdr's split ratio (fraction kept by target pane).
  *
  * @param {number | undefined} percentage
@@ -1153,18 +1281,24 @@ export function createDriver(deps = {}) {
   let cachedSocketPath = null;
   let rpcSeq = 0;
 
-  /**
-   * @type {Map<string, {
-   *   state: DriverState,
-   *   stateChangeSeq: number,
-   *   revision: number,
-   *   changedAtMs: number,
-   *   changedAt: string,
-   *   activeAtMs: number,
-   *   activeAt: string,
-   * }>}
-   */
+  /** @type {Map<string, StatusRecord>} */
   const statusTracker = new Map();
+
+  /**
+   * @param {string} key
+   * @param {StatusSample} sample
+   * @returns {StatusRecord | null}
+   */
+  function applyStatusSample(key, sample) {
+    const prev = statusTracker.get(key) ?? null;
+    const next = advanceStatusRecord(prev, sample);
+    if (next === null) {
+      statusTracker.delete(key);
+    } else if (next !== prev) {
+      statusTracker.set(key, next);
+    }
+    return next;
+  }
 
   /** @type {Map<string, number>} */
   const remoteClockOffsetCache = new Map();
@@ -1319,10 +1453,12 @@ export function createDriver(deps = {}) {
    */
   async function waitForPaneShell(host, paneId, signal) {
     const deadline = Date.now() + timings.readyTimeoutMs;
+    let consecutiveReady = 0;
     while (!signal?.aborted) {
       const res = await runHerdr(host, ["pane", "process-info", "--pane", paneId], { signal });
       if (res.code !== 0) {
         if (isConnectionError(res)) failHerdr(res, "herdr pane process-info");
+        consecutiveReady = 0;
       } else {
         const parsed = tryParseJson(res.stdout);
         const procInfo = parsed?.result?.process_info;
@@ -1334,9 +1470,32 @@ export function createDriver(deps = {}) {
             typeof procInfo.foreground_process_group_id !== "number" ||
             procInfo.foreground_process_group_id <= 0 ||
             procInfo.foreground_process_group_id === procInfo.shell_pid;
-          if (fgList.length > 0 && hasMatchingPgid && fgList.every((proc) => isInteractiveShellProcess(proc))) {
-            return extractProcessName(fgList[0]);
+          const singleShell = fgList.length === 1 && isInteractiveShellProcess(fgList[0]);
+          const hasMatchingPid =
+            !singleShell ||
+            typeof procInfo.shell_pid !== "number" ||
+            procInfo.shell_pid <= 0 ||
+            typeof fgList[0]?.pid !== "number" ||
+            fgList[0].pid <= 0 ||
+            fgList[0].pid === procInfo.shell_pid;
+          if (singleShell && hasMatchingPgid && hasMatchingPid) {
+            const shellName = extractProcessName(fgList[0]);
+            if (host !== null) {
+              return shellName;
+            }
+            const readRes = await runHerdr(null, ["pane", "read", paneId, "--source", "visible"], { signal });
+            if (readRes.code === 0 && readRes.stdout.trim().length > 0) {
+              return shellName;
+            }
+            consecutiveReady += 1;
+            if (consecutiveReady >= 3) {
+              return shellName;
+            }
+          } else {
+            consecutiveReady = 0;
           }
+        } else {
+          consecutiveReady = 0;
         }
       }
       if (Date.now() >= deadline) break;
@@ -1690,9 +1849,11 @@ export function createDriver(deps = {}) {
   async function readStatus(ref, opts = {}) {
     const tKey = trackerKeyFor(ref);
     if (!ref.paneId) {
-      statusTracker.delete(tKey);
+      applyStatusSample(tKey, { kind: "gone" });
       return null;
     }
+
+    const startedAtVersion = statusTracker.get(tKey)?.version ?? 0;
 
     const [paneRes, procRes, agentRes] = await Promise.all([
       runHerdr(ref.host, ["pane", "get", ref.paneId], opts),
@@ -1710,8 +1871,13 @@ export function createDriver(deps = {}) {
       (paneRes.code !== 0 && isObjectNotFoundError(paneRes)) ||
       (procRes.code !== 0 && isObjectNotFoundError(procRes))
     ) {
-      statusTracker.delete(tKey);
-      return null;
+      const next = applyStatusSample(tKey, { kind: "gone", startedAtVersion });
+      if (next === null) return null;
+      const hostNowMs =
+        ref.host === null
+          ? now().getTime()
+          : now().getTime() + (await measureRemoteClockOffset(ref.host, opts.signal));
+      return observationFromRecord(next, hostNowMs);
     }
 
     if (paneRes.code !== 0) failHerdr(paneRes, "herdr pane get");
@@ -1738,8 +1904,13 @@ export function createDriver(deps = {}) {
     const fgList = Array.isArray(procInfo.foreground_processes) ? procInfo.foreground_processes : [];
     const nonShellProcs = fgList.filter((p) => !isShellProcess(p));
     if (fgList.length === 0 || nonShellProcs.length === 0) {
-      statusTracker.delete(tKey);
-      return null;
+      const next = applyStatusSample(tKey, { kind: "gone", startedAtVersion });
+      if (next === null) return null;
+      const hostNowMs =
+        ref.host === null
+          ? now().getTime()
+          : now().getTime() + (await measureRemoteClockOffset(ref.host, opts.signal));
+      return observationFromRecord(next, hostNowMs);
     }
 
     const primaryProc = nonShellProcs[0];
@@ -1771,7 +1942,10 @@ export function createDriver(deps = {}) {
           : 0;
 
     if (agentInfo === null || (state === "unknown" && stateChangeSeq === 0)) {
-      statusTracker.delete(tKey);
+      const next = applyStatusSample(tKey, { kind: "unreported", startedAtVersion });
+      if (next !== null) {
+        return observationFromRecord(next, hostNowMs);
+      }
       /** @type {AgentObservation} */
       const obs = {
         state: "unknown",
@@ -1784,42 +1958,17 @@ export function createDriver(deps = {}) {
       return obs;
     }
 
-    const prev = statusTracker.get(tKey);
-    const stateChanged = !prev || prev.state !== state || prev.stateChangeSeq !== stateChangeSeq;
-    const changedAtMs = stateChanged ? flooredHostMs : prev.changedAtMs;
-    const changedAt = new Date(changedAtMs).toISOString();
-
-    const activityChanged =
-      !prev ||
-      prev.state !== state ||
-      prev.stateChangeSeq !== stateChangeSeq ||
-      prev.revision !== revision;
-    const activeAtMs = activityChanged
-      ? Math.max(flooredHostMs, prev?.activeAtMs ?? 0, changedAtMs)
-      : prev.activeAtMs;
-    const activeAt = activityChanged ? new Date(activeAtMs).toISOString() : prev.activeAt;
-
-    const nowMs = Math.max(flooredHostMs, activeAtMs, changedAtMs);
-    statusTracker.set(tKey, {
+    const record = applyStatusSample(tKey, {
+      kind: "reported",
       state,
       stateChangeSeq,
       revision,
-      changedAtMs,
-      changedAt,
-      activeAtMs,
-      activeAt,
+      atMs: hostNowMs,
+      startedAtVersion,
+      title,
+      app: app.length > 0 ? app : undefined,
     });
-
-    /** @type {AgentObservation} */
-    const obs = {
-      state,
-      changedAt,
-      activeAt,
-      now: new Date(nowMs).toISOString(),
-    };
-    if (title !== undefined) obs.title = title;
-    if (app.length > 0) obs.app = app;
-    return obs;
+    return observationFromRecord(record, hostNowMs);
   }
 
   /** @type {LaneDriver} */
@@ -2521,7 +2670,7 @@ export function createDriver(deps = {}) {
                   ((evType === "tab.closed" || evType === "tab_closed") && ref.tabId && evTabId === ref.tabId) ||
                   ((evType === "workspace.closed" || evType === "workspace_closed") && evWsId === ref.workspaceId)
                 ) {
-                  statusTracker.delete(trackerKeyFor(ref));
+                  applyStatusSample(trackerKeyFor(ref), { kind: "gone" });
                   emit(null);
                   return;
                 }
@@ -2614,7 +2763,7 @@ export function createDriver(deps = {}) {
 
     async close(session) {
       const ref = decodeRef(session);
-      statusTracker.delete(trackerKeyFor(ref));
+      applyStatusSample(trackerKeyFor(ref), { kind: "gone" });
       /** @type {string[]} */
       let args;
       if (ref.kind === "session") {

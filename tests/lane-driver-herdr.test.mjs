@@ -7,11 +7,13 @@ import { join } from "node:path";
 
 import { assertDriver, conformance } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
 import {
+  advanceStatusRecord,
   createDriver,
   decodeRef,
   encodeRef,
   groupedSessionLabel,
   herdrArgs,
+  observationFromRecord,
   ratioFromPercentage,
   REPORTED_AGENT_KINDS,
   translateKey,
@@ -1901,6 +1903,9 @@ describe("Herdr driver status & watch behavior", () => {
       if (sub[0] === "tab" && sub[1] === "create") {
         return { stdout: JSON.stringify({ result: { tab: { tab_id: "w1:t1" }, root_pane: { pane_id: "w1:p1" } } }) };
       }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        return { code: 0, stdout: poll === 4 ? "" : "prompt % \n" };
+      }
       if (sub[0] === "pane" && sub[1] === "process-info") {
         poll += 1;
         if (poll === 1) {
@@ -1926,6 +1931,23 @@ describe("Herdr driver status & watch behavior", () => {
                   shell_pid: 100,
                   foreground_process_group_id: 201,
                   foreground_processes: [{ pid: 201, name: "zsh" }],
+                },
+              },
+            }),
+          };
+        }
+        if (poll === 3) {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                process_info: {
+                  pane_id: "w1:p1",
+                  shell_pid: 100,
+                  foreground_process_group_id: 100,
+                  foreground_processes: [
+                    { pid: 100, name: "zsh" },
+                    { pid: 101, name: "zsh" },
+                  ],
                 },
               },
             }),
@@ -1961,7 +1983,7 @@ describe("Herdr driver status & watch behavior", () => {
       windows: [{ panes: [{ run: "my_zsh_fn" }] }],
     });
 
-    expect(poll).toBe(3);
+    expect(poll).toBe(5);
     const runCall = calls.map((c) => stripPrefix(c.args)).find((a) => a[0] === "pane" && a[1] === "run");
     expect(runCall).toEqual(["pane", "run", "w1:p1", "my_zsh_fn"]);
   });
@@ -2118,6 +2140,203 @@ describe("Herdr driver status & watch behavior", () => {
     await expect(putDriver.put("linux-box", "/local/big.bin", "/remote/big.bin")).rejects.toThrow(LaneError);
     expect(putExecArgvs.length).toBe(2);
     expect(putExecArgvs[1][2]).toContain("unlinkSync");
+  });
+
+  test("advanceStatusRecord table test covers done -> working -> done event/read orderings, same-state round-trips, stale reads, and changedAt <= activeAt", () => {
+    const T0 = Date.parse("2026-12-09T04:00:00.000Z");
+    const iso = (sec) => new Date(T0 + sec * 1000).toISOString();
+    const rep = (state, stateChangeSeq, revision, sec, extra = {}) => ({
+      kind: "reported",
+      state,
+      stateChangeSeq,
+      revision,
+      atMs: T0 + sec * 1000,
+      ...extra,
+    });
+
+    const baseline = rep("done", 1, 1, 10, { app: "claude", title: "t0" });
+    const evWorking = rep("working", 2, 2, 20, { app: "claude", title: "t1" });
+    const evDone = rep("done", 3, 3, 30, { app: "claude", title: "t2" });
+
+    const cases = [
+      {
+        name: "repeat read with identical state and seq keeps changedAt and activeAt fixed",
+        steps: [baseline, rep("done", 1, 1, 15, { app: "claude", title: "t0" })],
+        expected: { state: "done", changedAt: iso(10), activeAt: iso(10), title: "t0" },
+      },
+      {
+        name: "revision bump without state_change_seq bump holds changedAt and advances activeAt",
+        steps: [baseline, rep("done", 1, 2, 15, { app: "claude", title: "t0" })],
+        expected: { state: "done", changedAt: iso(10), activeAt: iso(15), title: "t0" },
+      },
+      {
+        name: "read before both events, then working event, then done event",
+        steps: [baseline, rep("done", 1, 1, 12), evWorking, evDone],
+        expected: { state: "done", changedAt: iso(30), activeAt: iso(30), title: "t2" },
+      },
+      {
+        name: "read started before evWorking finishes after evWorking (stale seq 1 < 2)",
+        steps: [baseline, evWorking, rep("done", 1, 1, 19, { title: "stale" })],
+        expected: { state: "working", changedAt: iso(20), activeAt: iso(20), title: "t1" },
+      },
+      {
+        name: "read started before evWorking finishes after both evWorking and evDone (stale seq 1 < 3)",
+        steps: [baseline, evWorking, evDone, rep("done", 1, 1, 19, { title: "stale" })],
+        expected: { state: "done", changedAt: iso(30), activeAt: iso(30), title: "t2" },
+      },
+      {
+        name: "read between evWorking and evDone sees working, then evDone advances changedAt",
+        steps: [baseline, evWorking, rep("working", 2, 2, 24), evDone],
+        expected: { state: "done", changedAt: iso(30), activeAt: iso(30), title: "t2" },
+      },
+      {
+        name: "read started between evWorking and evDone finishes after evDone (stale seq 2 < 3)",
+        steps: [baseline, evWorking, evDone, rep("working", 2, 2, 24, { title: "stale-mid" })],
+        expected: { state: "done", changedAt: iso(30), activeAt: iso(30), title: "t2" },
+      },
+      {
+        name: "two overlapping stale reads finish out of order after evWorking and evDone",
+        steps: [
+          baseline,
+          evWorking,
+          evDone,
+          rep("working", 2, 2, 24, { title: "stale-2" }),
+          rep("done", 1, 1, 19, { title: "stale-1" }),
+        ],
+        expected: { state: "done", changedAt: iso(30), activeAt: iso(30), title: "t2" },
+      },
+      {
+        name: "read started after evDone finishes cleanly with same seq 3 and keeps changedAt at 30s",
+        steps: [baseline, evWorking, evDone, rep("done", 3, 3, 35, { app: "claude", title: "t2" })],
+        expected: { state: "done", changedAt: iso(30), activeAt: iso(30), title: "t2" },
+      },
+      {
+        name: "same-state round-trip where evWorking was missed advances changedAt via seq 1 -> 3",
+        steps: [baseline, evDone],
+        expected: { state: "done", changedAt: iso(30), activeAt: iso(30), title: "t2" },
+      },
+      {
+        name: "stale older revision within same seq does not overwrite newer revision or activeAt",
+        steps: [
+          baseline,
+          rep("done", 1, 4, 18, { title: "newer-rev" }),
+          rep("done", 1, 2, 16, { title: "older-rev" }),
+        ],
+        expected: { state: "done", changedAt: iso(10), activeAt: iso(18), title: "newer-rev" },
+      },
+      {
+        name: "stale unreported read started before evWorking does not clobber live record",
+        steps: [baseline, evWorking, { kind: "unreported", startedAtVersion: 1 }],
+        expected: { state: "working", changedAt: iso(20), activeAt: iso(20), title: "t1" },
+      },
+      {
+        name: "stale gone read started before evWorking does not clobber live record",
+        steps: [baseline, evWorking, { kind: "gone", startedAtVersion: 1 }],
+        expected: { state: "working", changedAt: iso(20), activeAt: iso(20), title: "t1" },
+      },
+      {
+        name: "fresh gone after evDone clears record to null",
+        steps: [baseline, evWorking, evDone, { kind: "gone", startedAtVersion: 3 }],
+        expected: null,
+      },
+      {
+        name: "authoritative gone (no startedAtVersion, e.g. close or pane_closed event) always clears record to null",
+        steps: [baseline, evWorking, { kind: "gone" }],
+        expected: null,
+      },
+    ];
+
+    for (const row of cases) {
+      let record = null;
+      for (const sample of row.steps) {
+        record = advanceStatusRecord(record, sample);
+        if (record !== null) {
+          const obs = observationFromRecord(record, T0 + 40_000);
+          expect(obs).not.toBeNull();
+          expect(Date.parse(obs.changedAt)).toBeLessThanOrEqual(Date.parse(obs.activeAt));
+          expect(Date.parse(obs.activeAt)).toBeLessThanOrEqual(Date.parse(obs.now));
+        }
+      }
+      if (row.expected === null) {
+        expect(record).toBeNull();
+      } else {
+        expect(record).not.toBeNull();
+        const finalObs = observationFromRecord(record, T0 + 40_000);
+        expect(finalObs.state).toBe(row.expected.state);
+        expect(finalObs.changedAt).toBe(row.expected.changedAt);
+        expect(finalObs.activeAt).toBe(row.expected.activeAt);
+        if (row.expected.title !== undefined) {
+          expect(finalObs.title).toBe(row.expected.title);
+        }
+        expect(Date.parse(finalObs.changedAt)).toBeLessThanOrEqual(Date.parse(finalObs.activeAt));
+      }
+    }
+  });
+
+  test("overlapping slow status read started before a newer watch refresh returns the newer single record without mixed fields", async () => {
+    let clockMs = Date.parse("2026-12-09T04:10:00.000Z");
+    let releaseSlowRead;
+    let paneGetCalls = 0;
+    let agentGetCalls = 0;
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "pane" && sub[1] === "get") {
+        paneGetCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            result: { pane: { pane_id: "w1:p1", agent_status: paneGetCalls === 1 ? "done" : "working", revision: paneGetCalls, title: paneGetCalls === 1 ? "old-title" : "new-title" } },
+          }),
+        };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return {
+          stdout: JSON.stringify({
+            result: { process_info: { pane_id: "w1:p1", foreground_processes: [{ pid: 9, name: "claude" }] } },
+          }),
+        };
+      }
+      if (sub[0] === "agent" && sub[1] === "get") {
+        agentGetCalls += 1;
+        if (agentGetCalls === 1) {
+          return new Promise((resolve) => {
+            releaseSlowRead = () =>
+              resolve({
+                code: 0,
+                stdout: JSON.stringify({
+                  result: { agent: { pane_id: "w1:p1", agent_status: "done", state_change_seq: 1, revision: 1 } },
+                }),
+              });
+          });
+        }
+        return {
+          stdout: JSON.stringify({
+            result: { agent: { pane_id: "w1:p1", agent_status: "working", state_change_seq: 2, revision: 2 } },
+          }),
+        };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {}, now: () => new Date(clockMs) });
+    const ref = encodeRef({ v: 1, kind: "window", host: null, workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1" });
+
+    const slowReadPromise = driver.status(ref);
+    await new Promise((r) => setTimeout(r, 10));
+
+    clockMs += 5_000;
+    const fastObs = await driver.status(ref);
+    expect(fastObs?.state).toBe("working");
+    expect(fastObs?.changedAt).toBe("2026-12-09T04:10:05.000Z");
+    expect(fastObs?.title).toBe("new-title");
+    expect(Date.parse(fastObs.changedAt)).toBeLessThanOrEqual(Date.parse(fastObs.activeAt));
+
+    releaseSlowRead();
+    const slowObs = await slowReadPromise;
+    expect(slowObs?.state).toBe("working");
+    expect(slowObs?.changedAt).toBe("2026-12-09T04:10:05.000Z");
+    expect(slowObs?.title).toBe("new-title");
+    expect(Date.parse(slowObs.changedAt)).toBeLessThanOrEqual(Date.parse(slowObs.activeAt));
   });
 });
 

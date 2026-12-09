@@ -6750,7 +6750,8 @@ describe("issue #179 follow-ups: items 6-12", () => {
 
   test("item 11: recursive delete refuses a server handle socketDir not created by this run and leaves it untouched", async () => {
     const dir = makeTempDir("lp-179-sock-own-");
-    const foreignDir = makeTempDir("lp-179-foreign-");
+    const foreignShort = createShortSocketDir();
+    const foreignDir = foreignShort.socketDir;
     const preciousFile = join(foreignDir, "keep.txt");
     writeFileSync(preciousFile, "do not delete\n", "utf8");
 
@@ -6764,32 +6765,36 @@ describe("issue #179 follow-ups: items 6-12", () => {
     );
 
     let createdByRun = null;
-    await expect(
-      runParity({
-        cases: [{ name: "list-1", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
-        baseline: baselineFile,
-        laneEntry: { path: laneEntryPath, exists: true },
-        rex: createFakeRex().adapter,
-        startRexServer: async ({ serverDirs, socketInfo }) => {
-          createdByRun = socketInfo.socketDir;
-          const address = `unix://${join(foreignDir, "s.sock")}`;
-          const env = buildRexServerEnv({ serverDirs, rexServer: address });
-          return {
-            address,
-            socketDir: foreignDir,
-            env,
-            isAlive: () => true,
-            async stop() {},
-          };
-        },
-        execTool: () => ({ code: 0, stdout: "", stderr: "" }),
-      }),
-    ).rejects.toMatchObject({ code: "invalid-rex-server" });
+    try {
+      await expect(
+        runParity({
+          cases: [{ name: "list-1", command: "list", setup: [], argv: ["list"], compare: ["exit"] }],
+          baseline: baselineFile,
+          laneEntry: { path: laneEntryPath, exists: true },
+          rex: createFakeRex().adapter,
+          startRexServer: async ({ serverDirs, socketInfo }) => {
+            createdByRun = socketInfo.socketDir;
+            const address = `unix://${join(foreignDir, "s.sock")}`;
+            const env = buildRexServerEnv({ serverDirs, rexServer: address });
+            return {
+              address,
+              socketDir: foreignDir,
+              env,
+              isAlive: () => true,
+              async stop() {},
+            };
+          },
+          execTool: () => ({ code: 0, stdout: "", stderr: "" }),
+        }),
+      ).rejects.toMatchObject({ code: "invalid-rex-server" });
 
-    expect(existsSync(foreignDir)).toBe(true);
-    expect(readFileSync(preciousFile, "utf8")).toBe("do not delete\n");
-    expect(createdByRun).toBeTruthy();
-    expect(existsSync(createdByRun)).toBe(false);
+      expect(existsSync(foreignDir)).toBe(true);
+      expect(readFileSync(preciousFile, "utf8")).toBe("do not delete\n");
+      expect(createdByRun).toBeTruthy();
+      expect(existsSync(createdByRun)).toBe(false);
+    } finally {
+      rmSync(foreignDir, { recursive: true, force: true });
+    }
   });
 
   test("item 12: joinCheckedCasePath uses pre-resolved baseDirReal directly without calling realpathSync per check", () => {

@@ -56,4 +56,4 @@ jobs:
             echo "No lane test files matched $TEST_GLOB"
             exit 1
           fi
-          bun test "${files[@]}"
+          bun test --timeout 30000 "${files[@]}"

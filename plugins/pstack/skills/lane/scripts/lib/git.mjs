@@ -22,6 +22,9 @@ const GIT_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: "0" });
 const PATH_INSPECT_SCRIPT =
   'const fs=require("node:fs");try{const s=fs.lstatSync(process.argv[1]);if(!s.isDirectory()){process.stdout.write("file");process.exit(0);}process.stdout.write(fs.readdirSync(process.argv[1]).length===0?"empty":"nonempty");}catch(e){if(e&&e.code==="ENOENT"){process.stdout.write("missing");process.exit(0);}process.stderr.write(String(e&&e.message||e));process.exit(1);}';
 
+const REALPATH_SCRIPT =
+  'const fs=require("node:fs");try{process.stdout.write(fs.realpathSync(process.argv[1]));}catch{process.exit(1);}';
+
 const CLONE_PROBE_SCRIPT = [
   "(()=>{",
   'const fs=require("node:fs"),path=require("node:path"),{spawnSync}=require("node:child_process");',
@@ -203,6 +206,26 @@ export async function inspectPath(io, targetPath) {
     throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, inspect));
   }
   return /** @type {"missing" | "file" | "empty" | "nonempty"} */ (inspect.stdout.trim());
+}
+
+/**
+ * Canonicalize `targetPath` on `io` by resolving symlinks, falling back to
+ * `normalizeGitPath(targetPath)` when the path does not exist or cannot be resolved.
+ *
+ * @param {Io} io
+ * @param {string} targetPath
+ * @returns {Promise<string>}
+ */
+export async function realpathOnHost(io, targetPath) {
+  const norm = normalizeGitPath(targetPath);
+  if (!norm) return "";
+  try {
+    const res = await io.exec(["node", "-e", REALPATH_SCRIPT, "--", targetPath]);
+    if (res.code === 0 && res.stdout.length > 0) {
+      return normalizeGitPath(res.stdout);
+    }
+  } catch {}
+  return norm;
 }
 
 /**

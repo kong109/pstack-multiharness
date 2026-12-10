@@ -16,6 +16,7 @@ import {
   mainWorktreeRoot,
   normalizeGitPath,
   probeGitDir,
+  realpathOnHost,
   worktreeList,
 } from "../git.mjs";
 import { listPrs } from "../github.mjs";
@@ -281,10 +282,16 @@ async function resolveKeepTarget(context, rawTarget, explicitMux) {
         if (probed === null) continue;
         if ((await projectOf(io, repo)).toLowerCase() !== project.toLowerCase()) continue;
 
+        const canonInput = await realpathOnHost(io, rawTarget);
+        const isWin = io.os === "windows";
+        const targetNorm = isWin ? normInput.toLowerCase() : normInput;
+        const targetCanon = isWin ? canonInput.toLowerCase() : canonInput;
         const worktrees = await worktreeList(io, repo);
         for (const wt of worktrees) {
           if (wt.bare) continue;
-          if (normalizeGitPath(wt.path) === normInput) {
+          const wtNorm = normalizeGitPath(wt.path);
+          const wtKey = isWin ? wtNorm.toLowerCase() : wtNorm;
+          if (wtKey === targetNorm || wtKey === targetCanon) {
             const lane = await readLane(io, wt.path);
             if (lane && lane.host !== host) {
               throw new LaneError(

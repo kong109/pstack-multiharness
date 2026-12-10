@@ -1,0 +1,1 @@
+Fixed `lane worktrees --keep` and `--no-keep` on remote hosts in `plugins/pstack/skills/lane/scripts/lib/commands/worktrees.mjs`: `resolveKeepTarget` now canonicalizes the target path on the remote host via `realpathOnHost` before matching against Git's canonical worktree paths, so symlinked remote paths resolve consistently and still detect multi-host ambiguity.

@@ -2792,9 +2792,50 @@ export function validateSetupStep(step, opts = {}) {
     return { kind: "checkout" };
   }
 
+  if (kind === "push") {
+    for (let i = 1; i < step.length; i += 1) {
+      if (step[i].startsWith("-") || step[i].startsWith("+")) {
+        throw new ParityRefusalError(
+          "disallowed-push-flag",
+          `push setup step refuses flag or force-refspec token "${step[i]}"`,
+        );
+      }
+    }
+    if (step.length !== 3) {
+      throw new ParityRefusalError(
+        "invalid-setup-step",
+        'push setup step must be ["push", "origin", branch]',
+      );
+    }
+    if (step[1] !== "origin") {
+      throw new ParityRefusalError(
+        "disallowed-push-remote",
+        `push setup step only allows remote "origin", got "${step[1]}"`,
+      );
+    }
+    if (step[2].includes(":")) {
+      throw new ParityRefusalError(
+        "disallowed-push-refspec",
+        `push setup step refuses refspec mapping "${step[2]}"`,
+      );
+    }
+    validateSafeName(step[2], "push branch");
+    const requiredPrefix =
+      typeof opts.runPrefix === "string" && opts.runPrefix.length > 0
+        ? opts.runPrefix
+        : "{prefix}";
+    if (!step[2].startsWith(requiredPrefix) || step[2].length <= requiredPrefix.length) {
+      throw new ParityRefusalError(
+        "disallowed-push-branch",
+        `push branch "${step[2]}" must be prefixed with "${requiredPrefix}"`,
+      );
+    }
+    return { kind: "push" };
+  }
+
   throw new ParityRefusalError(
     "disallowed-setup-step",
-    `setup step "${kind}" is not on the closed allow-list ({tool}, write, commit, branch, checkout)`,
+    `setup step "${kind}" is not on the closed allow-list ({tool}, write, commit, branch, checkout, push)`,
   );
 }
 

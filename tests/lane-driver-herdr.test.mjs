@@ -1462,6 +1462,54 @@ describe("Herdr driver fake-transport unit tests (all 19 methods, local & remote
 });
 
 describe("Herdr driver remote exec & remote put via reusable helper pane", () => {
+  test.each(["same driver", "concurrent driver"])("a window opened on an empty server survives helper cleanup (%s)", async (caller) => {
+    const workspaces = new Map();
+    const tabs = new Map();
+    let lastRequest;
+    let nextId = 0;
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      const [object, verb, id] = sub;
+      const result = (value) => ({ stdout: JSON.stringify({ result: value }) });
+      if (verb === "snapshot") {
+        return result({ snapshot: { workspaces: [...workspaces.values()], focused_workspace_id: "ws-1" } });
+      }
+      if (verb === "create") {
+        const sequence = ++nextId;
+        const workspaceId = object === "workspace" ? `ws-${sequence}` : sub[sub.indexOf("--workspace") + 1];
+        if (object === "workspace") {
+          workspaces.set(workspaceId, { workspace_id: workspaceId, label: sub[sub.indexOf("--label") + 1] });
+        }
+        if (sub.includes("--env")) lastRequest = parseCreateHelperReq(sub).meta;
+        const tabId = `tab-${sequence}`;
+        tabs.set(tabId, workspaceId);
+        return result({ workspace: { workspace_id: workspaceId }, tab: { tab_id: tabId }, root_pane: { pane_id: `pane-${sequence}` } });
+      }
+      if (verb === "process-info") return result({ process_info: { foreground_processes: [{ pid: 1, name: "bash" }] } });
+      if (verb === "wait-output") {
+        return result({ read: { text: frameExecOutput(lastRequest.startSentinel, lastRequest.endSentinel, { code: 0 }) } });
+      }
+      if (object === "workspace" && verb === "close") {
+        workspaces.delete(id);
+        for (const [tabId, wsId] of tabs) if (wsId === id) tabs.delete(tabId);
+      }
+      if (object === "tab" && verb === "get" && !tabs.has(id)) {
+        return { code: 1, stdout: JSON.stringify({ error: { code: "tab_not_found", message: "tab not found" } }) };
+      }
+      return result({});
+    });
+
+    const proc = createFakeProc();
+    const driver = createDriver({ transport, proc, env: {} });
+    await driver.exec("host", ["true"]);
+    const opener = caller === "same driver" ? driver : createDriver({ transport, env: {} });
+    const ref = await opener.open("host", { mode: "window", name: "work", cwd: "/repo", windows: [{ panes: [{}] }] });
+    proc.emit("beforeExit");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(workspaces.has("ws-1")).toBe(false);
+    expect(await opener.alive(ref)).toBe(true);
+  });
+
   test("remote exec captures stdout/stderr/code, handles timeout (code 1 not 124) & spawnError, reuses helper tab, and closes tab/workspace on beforeExit", async () => {
     let scenario = "ok";
     let hasWorkspace = true;
@@ -2135,11 +2183,11 @@ describe("Herdr driver remote exec & remote put via reusable helper pane", () =>
         'if (verb === "close") appendFileSync(process.env.LOG, JSON.stringify([op, id]) + "\\n");',
         'console.log(JSON.stringify({ result }));',
       ].join("\n"), { mode: 0o755 });
-      for (const stop of ["group", "creating", "startup", "exit", "SIGINT", "SIGHUP", "natural", "retry-close"]) {
+      for (const stop of ["group", "creating", "startup", "exit", "SIGINT", "SIGHUP", "SIGQUIT", "natural", "retry-close"]) {
         const log = join(dir, stop);
         await writeFile(log, "");
         const action = stop === "exit" ? "process.exit(17)" :
-          ["SIGINT", "SIGHUP"].includes(stop) ? "process.kill(process.pid, process.env.STOP); setInterval(() => {}, 1000)" : "";
+          ["SIGINT", "SIGHUP", "SIGQUIT"].includes(stop) ? "process.kill(process.pid, process.env.STOP); setInterval(() => {}, 1000)" : "";
         const probe = `import {createDriver} from ${JSON.stringify(moduleUrl)};
           await createDriver({herdrBin: process.env.CLI}).exec("host", ["true"]); ${action}`;
         const child = spawn("node", ["--input-type=module", "-e", probe], {
@@ -2152,7 +2200,7 @@ describe("Herdr driver remote exec & remote put via reusable helper pane", () =>
           child.once("error", reject);
           child.once("exit", (code, signal) => resolve(signal ?? code));
         });
-        const expected = { group: "SIGINT", creating: "SIGTERM", startup: "SIGTERM", "retry-close": 0, exit: 17, SIGINT: "SIGINT", SIGHUP: "SIGHUP", natural: 0 };
+        const expected = { group: "SIGINT", creating: "SIGTERM", startup: "SIGTERM", "retry-close": 0, exit: 17, SIGINT: "SIGINT", SIGHUP: "SIGHUP", SIGQUIT: "SIGQUIT", natural: 0 };
         expect(result).toBe(expected[stop]);
         expect((await readFile(log, "utf8")).trim()).toBe('["tab","owned"]');
       }
@@ -2657,6 +2705,107 @@ describe("Herdr driver status & watch behavior", () => {
     expect(seen.map((o) => o?.state ?? null)).toEqual(["idle", "working", null]);
     expect(sleeps.length).toBeGreaterThanOrEqual(2);
     expect(sleeps.every((ms) => ms === 25)).toBe(true);
+  });
+
+  function busyRemoteHost() {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const statusRead = Promise.withResolvers();
+    const remoteSkew = 12_000;
+    let clock = Date.UTC(2026, 11, 10);
+    let request;
+    let clockProbes = 0;
+    const json = (result) => ({ stdout: JSON.stringify({ result }) });
+    const { transport } = createFakeTransport(async (args) => {
+      const sub = stripPrefix(args);
+      switch (sub.slice(0, 2).join(" ")) {
+        case "api snapshot":
+          return json({ snapshot: { workspaces: [{ workspace_id: "ws" }] } });
+        case "tab create":
+          request = parseCreateHelperReq(sub).meta;
+          return json({ tab: { tab_id: "helper" }, root_pane: { pane_id: "worker" } });
+        case "pane get":
+          return json({ pane: { pane_id: "lane" } });
+        case "agent get":
+          statusRead.resolve();
+          return json({ agent: { agent_status: "working", state_change_seq: 1 } });
+        case "pane process-info":
+          return json({ process_info: { foreground_processes: [{ pid: 1, name: sub[3] === "worker" ? "bash" : "editor" }] } });
+        case "pane run":
+          request = parsePaneRunHelperReq(sub[3])?.meta ?? request;
+          return json({});
+        case "pane wait-output": {
+          if (request.argv[0] === "slow") {
+            entered.resolve();
+            await release.promise;
+          } else {
+            clockProbes++;
+          }
+          const text = frameExecOutput(request.startSentinel, request.endSentinel, { code: 0, stdout: String(clock + remoteSkew) });
+          return json({ read: { text } });
+        }
+        default:
+          return json({});
+      }
+    });
+    const proc = createFakeProc();
+    const driver = createDriver({ transport, proc, now: () => new Date(clock) });
+    const ref = encodeRef({ v: 1, kind: "window", host: "host", workspaceId: "ws", tabId: "tab", paneId: "lane" });
+    const slow = driver.exec("host", ["slow"]);
+    return {
+      driver, ref, proc, slow, entered, release, statusRead,
+      advance: () => { clock += 60_000; },
+      remoteNow: () => new Date(clock + remoteSkew).toISOString(),
+      clockProbes: () => clockProbes,
+    };
+  }
+
+  test("queued clock probe excludes the preceding exec from host time", async () => {
+    const fixture = busyRemoteHost();
+    await fixture.entered.promise;
+    const pending = fixture.driver.status(fixture.ref);
+    await fixture.statusRead.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    const sampled = fixture.remoteNow();
+    fixture.advance();
+    fixture.release.resolve();
+    await fixture.slow;
+    try {
+      const first = await pending;
+      const cached = await fixture.driver.status(fixture.ref);
+      expect(cached.now).toBe(fixture.remoteNow());
+      expect(first.now).toBe(fixture.remoteNow());
+      expect(first.changedAt).toBe(sampled);
+      expect(fixture.clockProbes()).toBe(1);
+    } finally {
+      fixture.proc.emit("beforeExit");
+    }
+  });
+
+  test("queued watch abort settles before an unrelated exec releases the helper", async () => {
+    const fixture = busyRemoteHost();
+    await fixture.entered.promise;
+    const controller = new AbortController();
+    const changes = [];
+    let settled = false;
+    const watching = fixture.driver.watch(fixture.ref, obs => changes.push(obs), controller.signal).then(() => { settled = true; });
+    await fixture.statusRead.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort();
+    await new Promise(resolve => setImmediate(resolve));
+    const settledWhileBusy = settled;
+    fixture.release.resolve();
+    await Promise.all([fixture.slow, watching]);
+    try {
+      expect(settledWhileBusy).toBe(true);
+      expect(changes).toEqual([]);
+      expect(fixture.clockProbes()).toBe(0);
+      const status = await fixture.driver.status(fixture.ref);
+      expect(status.now).toBe(fixture.remoteNow());
+      expect(fixture.clockProbes()).toBe(1);
+    } finally {
+      fixture.proc.emit("beforeExit");
+    }
   });
 
   test("remote status caches remote clock offset on success and never caches probe failures", async () => {
@@ -3722,80 +3871,99 @@ describe("Herdr driver status & watch behavior", () => {
     }
   });
 
-  test("remote exec reads chunked spill files in the same disposable pane and cleans up on mid-read failure", async () => {
+  test.each(["success", "timeout", "truncated", "short body"])("remote exec spill file recovery: %s", async (scenario) => {
     const bigStdout = "Z".repeat(160_000) + "\nTAIL_160K";
     const fullB64 = Buffer.from(JSON.stringify({ code: 0, stdout: bigStdout, stderr: "", timedOut: false, spawnError: null }), "utf8").toString("base64");
     const spillPath = "/tmp/lane-herdr-exec-fake.b64";
 
-    const runCase = async (failChunk2) => {
-      let lastSentinels = { start: "", end: "" };
-      let lastChunkReq = null;
-      const chunkReqs = [];
-      const tabCreates = [];
+    let lastSentinels = { start: "", end: "" };
+    let lastChunkReq = null;
+    const chunkReqs = [];
+    let tabCreates = 0;
+    const closedTabs = [];
+    let response = null;
+    let workerDead = false;
+    let spillExists = true;
 
-      const { transport } = createFakeTransport((args) => {
-        const sub = stripPrefix(args);
-        if (sub[0] === "api" && sub[1] === "snapshot") {
-          return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: "ws-r" }], tabs: [], panes: [] } } }) };
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripPrefix(args);
+      if (sub[0] === "api" && sub[1] === "snapshot") {
+        return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: "ws-r" }], tabs: [], panes: [] } } }) };
+      }
+      if (sub[0] === "tab" && sub[1] === "create") {
+        tabCreates++;
+        workerDead = false;
+        lastChunkReq = null;
+        const req = parseCreateHelperReq(sub);
+        if (req.kind === "U" && req.meta.file === spillPath) {
+          spillExists = false;
+          response = { code: 0 };
         }
-        if (sub[0] === "tab" && sub[1] === "create") {
-          tabCreates.push(sub);
-          const req = parseCreateHelperReq(sub);
-          lastSentinels = { start: req.meta.startSentinel, end: req.meta.endSentinel };
-          return { stdout: JSON.stringify({ result: { tab: { tab_id: "tab-chunk" }, root_pane: { pane_id: "pane-chunk" } } }) };
-        }
-        if (sub[0] === "pane" && sub[1] === "process-info") {
-          return { stdout: JSON.stringify({ result: { process_info: { pane_id: "pane-chunk", foreground_processes: [{ pid: 1, name: "bash" }] } } }) };
-        }
-        if (sub[0] === "pane" && sub[1] === "run") {
-          const parsed = parsePaneRunHelperReq(sub[3] ?? "");
-          if (parsed && parsed.kind === "R") {
-            lastChunkReq = parsed.meta;
-            chunkReqs.push(lastChunkReq);
-          } else {
-            lastChunkReq = null;
-          }
-          return { code: 0, stdout: "{}" };
-        }
-        if (sub[0] === "pane" && sub[1] === "wait-output") {
-          if (failChunk2 && chunkReqs.length === 2 && !lastChunkReq?.unlinkOnly) {
-            return { code: 1, stderr: "ssh: connection reset by peer" };
-          }
-          return { code: 0, stdout: "{}" };
-        }
-        if (sub[0] === "pane" && sub[1] === "read") {
-          if (!lastChunkReq) {
-            const ptrB64 = Buffer.from(
-              JSON.stringify({ __laneHerdrFile: spillPath, len: fullB64.length }),
-              "utf8",
-            ).toString("base64");
-            return { stdout: `${lastSentinels.start}${ptrB64}${lastSentinels.end}\n` };
-          }
-          if (lastChunkReq.unlinkOnly) {
-            return { stdout: `${lastChunkReq.start}${lastChunkReq.end}\n` };
-          }
-          const slice = fullB64.slice(lastChunkReq.offset, lastChunkReq.offset + lastChunkReq.len);
-          return { stdout: `${lastChunkReq.start}${slice}${lastChunkReq.end}\n` };
+        lastSentinels = { start: req.meta.startSentinel, end: req.meta.endSentinel };
+        return { stdout: JSON.stringify({ result: { tab: { tab_id: `tab-chunk-${tabCreates}` }, root_pane: { pane_id: "pane-chunk" } } }) };
+      }
+      if (sub[0] === "tab" && sub[1] === "close") {
+        closedTabs.push(sub[2]);
+        return { code: 0 };
+      }
+      if (sub[0] === "pane" && sub[1] === "process-info") {
+        return { stdout: JSON.stringify({ result: { process_info: { pane_id: "pane-chunk", foreground_processes: [{ pid: 1, name: "bash" }] } } }) };
+      }
+      if (sub[0] === "pane" && sub[1] === "run") {
+        const parsed = parsePaneRunHelperReq(sub[3] ?? "");
+        if (parsed && parsed.kind === "R") {
+          lastChunkReq = parsed.meta;
+          chunkReqs.push(lastChunkReq);
+          if (!workerDead && lastChunkReq.unlink) spillExists = false;
+        } else if (parsed?.kind === "E") {
+          response = { stdout: parsed.meta.argv[1] };
+          lastSentinels = { start: parsed.meta.startSentinel, end: parsed.meta.endSentinel };
+          lastChunkReq = null;
         }
         return { code: 0, stdout: "{}" };
-      });
+      }
+      if (sub[0] === "pane" && sub[1] === "wait-output") {
+        if (scenario === "timeout" && tabCreates === 1 && chunkReqs.length === 2) workerDead = true;
+        if (workerDead) {
+          return { code: 1, stderr: JSON.stringify({ error: { code: "timeout", message: "worker exited" } }) };
+        }
+        return { code: 0, stdout: "{}" };
+      }
+      if (sub[0] === "pane" && sub[1] === "read") {
+        if (!lastChunkReq) {
+          if (response) return { stdout: frameExecOutput(lastSentinels.start, lastSentinels.end, response) };
+          const ptrB64 = Buffer.from(
+            JSON.stringify({ __laneHerdrFile: spillPath, len: fullB64.length }),
+            "utf8",
+          ).toString("base64");
+          return { stdout: `${lastSentinels.start}${ptrB64}${lastSentinels.end}\n` };
+        }
+        if (scenario === "truncated" && chunkReqs.length === 2) return { stdout: "missing chunk frame" };
+        const len = scenario === "short body" && chunkReqs.length === 2 ? lastChunkReq.len - 4 : lastChunkReq.len;
+        const slice = fullB64.slice(lastChunkReq.offset, lastChunkReq.offset + len);
+        return { stdout: `${lastChunkReq.start}${slice}${lastChunkReq.end}\n` };
+      }
+      return { code: 0, stdout: "{}" };
+    });
 
-      const driver = createDriver({ transport, env: {} });
-      return { driver, chunkReqs, tabCreates };
-    };
+    const driver = createDriver({ transport, env: {}, proc: createFakeProc() });
+    const first = driver.exec("host", ["cat", "huge"]);
+    if (scenario === "success") {
+      expect((await first).stdout).toBe(bigStdout);
+      expect(tabCreates).toBe(1);
+      expect(chunkReqs.length).toBeGreaterThanOrEqual(5);
+      expect(chunkReqs.at(-1).unlink).toBe(true);
+      expect(chunkReqs.slice(0, -1).every((r) => r.unlink === false)).toBe(true);
+      expect(spillExists).toBe(false);
+      return;
+    }
 
-    const ok = await runCase(false);
-    const res = await ok.driver.exec("linux-box", ["cat", "huge"], {});
-    expect(res.code).toBe(0);
-    expect(res.stdout).toBe(bigStdout);
-    expect(ok.tabCreates.length).toBe(1);
-    expect(ok.chunkReqs.length).toBeGreaterThanOrEqual(5);
-    expect(ok.chunkReqs.at(-1).unlink).toBe(true);
-    expect(ok.chunkReqs.slice(0, -1).every((r) => r.unlink === false)).toBe(true);
-
-    const fail = await runCase(true);
-    await expect(fail.driver.exec("linux-box", ["cat", "huge"], {})).rejects.toThrow(LaneError);
-    expect(fail.chunkReqs.some((r) => r.unlinkOnly === true && r.file === spillPath)).toBe(true);
+    await expect(first).rejects.toThrow(LaneError);
+    expect(spillExists).toBe(false);
+    const next = await driver.exec("host", ["echo", "two"]);
+    expect(next).toEqual({ code: 0, stdout: "two", stderr: "" });
+    expect(tabCreates).toBe(2);
+    expect(closedTabs).toEqual(["tab-chunk-1"]);
   });
 });
 

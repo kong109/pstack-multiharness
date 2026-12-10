@@ -91,7 +91,7 @@ export const cases = [
   {
     name: "merge-remote-basic",
     command: "merge",
-    setup: [["{tool}", "add", "--headless", "--remote", "{host}", "{prefix}-rem"]],
+    setup: [["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-rem"]],
     argv: ["merge", "{prefix}-rem"],
     compare: ["exit", "worktrees", "branches"],
     expectedDifference:

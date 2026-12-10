@@ -569,12 +569,25 @@ function collectBranches(execCommand, repoDir, helperEnv) {
   return rows;
 }
 
+function formatSetupStepSummary(setupFact) {
+  const stepIdx = setupFact?.step ?? "?";
+  const exitCode = setupFact?.exit ?? "?";
+  return `step ${stepIdx} exit ${exitCode}`;
+}
+
 function compareToolResults(parityCase, leftRes, rightRes) {
   const leftSetup = leftRes?.setupFailed ? leftRes.facts.setup : null;
   const rightSetup = rightRes?.setupFailed ? rightRes.facts.setup : null;
+  if (leftSetup && rightSetup) {
+    return {
+      status: "setup-failed",
+      reason: `both sides failed setup (expected: ${formatSetupStepSummary(leftSetup)}; actual: ${formatSetupStepSummary(rightSetup)})`,
+      setup: { expected: leftSetup, actual: rightSetup },
+    };
+  }
   if (leftSetup || rightSetup) {
     return compareFacts(
-      { ...parityCase, compare: ["setup"] },
+      { ...parityCase, expectedDifference: undefined, compare: ["setup"] },
       { setup: leftSetup },
       { setup: rightSetup },
     );
@@ -1365,7 +1378,18 @@ export async function runParity(options = {}) {
             }
             assertNotInterrupted();
             if (tool === "lane" && res.code === 70) {
-              slotResult = { missing: true, reason: "not implemented (exit 70 in setup)" };
+              slotResult = {
+                missing: true,
+                setupFailed: true,
+                reason: "not implemented (exit 70 in setup)",
+                facts: {
+                  setup: {
+                    step: stepIdx,
+                    argv: normalizeValue(stepArgv, normCtx),
+                    exit: res.code,
+                  },
+                },
+              };
               return slotResult;
             }
             if (res.code !== 0) {
@@ -1738,22 +1762,35 @@ export async function runParity(options = {}) {
             continue;
           }
           const laneRes = await runSingleTool("lane", c, i);
-          if (laneRes.missing) {
-            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
-          } else if (baselineData && baselineData.cases[c.name]) {
+          if (baselineData && baselineData.cases[c.name]) {
             const expectedFacts = baselineData.cases[c.name];
             const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
-            emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
+            if (laneRes.missing && !(expectedRes.setupFailed && laneRes.setupFailed)) {
+              emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+            } else {
+              emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
+            }
+          } else if (laneRes.missing) {
+            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
             if (only === "lane" && writeBaseline) {
               baselineCases[c.name] = laneRes.facts;
             }
-            emitResult({
-              name: c.name,
-              status: "lane-only",
-              note: c.laneOnlyReason ?? "lane only",
-              facts: laneRes.facts,
-            });
+            if (laneRes.setupFailed) {
+              emitResult({
+                name: c.name,
+                status: "setup-failed",
+                reason: `lane failed setup (${formatSetupStepSummary(laneRes.facts.setup)})`,
+                facts: laneRes.facts,
+              });
+            } else {
+              emitResult({
+                name: c.name,
+                status: "lane-only",
+                note: c.laneOnlyReason ?? "lane only",
+                facts: laneRes.facts,
+              });
+            }
           }
           continue;
         }
@@ -1812,10 +1849,10 @@ export async function runParity(options = {}) {
             continue;
           }
           const laneRes = await runSingleTool("lane", c, i);
-          if (laneRes.missing) {
+          const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
+          if (laneRes.missing && !(expectedRes.setupFailed && laneRes.setupFailed)) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
-            const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
             emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
           }
           continue;
@@ -1829,7 +1866,7 @@ export async function runParity(options = {}) {
             continue;
           }
           const laneRes = await runSingleTool("lane", c, i);
-          if (laneRes.missing) {
+          if (laneRes.missing && !(wxRes.setupFailed && laneRes.setupFailed)) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
             emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });
@@ -1888,9 +1925,10 @@ export async function runParity(options = {}) {
   if (cleanupError) throw cleanupError;
 
   const hasDiff = results.some((r) => r.status === "differs");
+  const hasSetupFailed = results.some((r) => r.status === "setup-failed");
   const hasTimeout = results.some((r) => r.status === "timeout");
   const hasStrictMissing = strict && results.some((r) => r.status === "missing");
-  const exitCode = hasDiff || hasTimeout || hasStrictMissing ? 1 : 0;
+  const exitCode = hasDiff || hasSetupFailed || hasTimeout || hasStrictMissing ? 1 : 0;
 
   return { exitCode, runPrefix, results, lines };
 }

@@ -170,4 +170,11 @@ export const cases = [
     expectedDifference:
       "`lane` runs no node program on the host, so it names the session `wr-<name>` as it does for a local lane (plan, `sessionName`), where Workrex uses its node's execution label and puts the name on the window.",
   },
+  {
+    name: "add-refuse-headless-remote",
+    command: "add",
+    setup: [],
+    argv: ["add", "--headless", "--remote", "{host}", "{prefix}-hl-rem"],
+    compare: ["exit"],
+  },
 ];

@@ -2715,7 +2715,18 @@ export function validateSetupStep(step, opts = {}) {
   const kind = step[0];
 
   if (kind === "{tool}") {
-    const classification = classifyInvocation(step.slice(1), opts);
+    const toolArgv = step.slice(1);
+    const endOfFlags = toolArgv.indexOf("--");
+    const flagTokens = endOfFlags === -1 ? toolArgv : toolArgv.slice(0, endOfFlags);
+    const hasHeadless = flagTokens.includes("--headless");
+    const hasRemote = flagTokens.some((tok) => tok === "--remote" || tok.startsWith("--remote="));
+    if (hasHeadless && hasRemote) {
+      throw new ParityRefusalError(
+        "invalid-setup-step",
+        'refused setup tool invocation: "--headless" cannot be combined with "--remote" in setup (test the refusal in argv instead)',
+      );
+    }
+    const classification = classifyInvocation(toolArgv, opts);
     if (classification.kind === "refuse") {
       throw new ParityRefusalError(
         classification.code,

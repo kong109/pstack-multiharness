@@ -1378,7 +1378,18 @@ export async function runParity(options = {}) {
             }
             assertNotInterrupted();
             if (tool === "lane" && res.code === 70) {
-              slotResult = { missing: true, reason: "not implemented (exit 70 in setup)" };
+              slotResult = {
+                missing: true,
+                setupFailed: true,
+                reason: "not implemented (exit 70 in setup)",
+                facts: {
+                  setup: {
+                    step: stepIdx,
+                    argv: normalizeValue(stepArgv, normCtx),
+                    exit: res.code,
+                  },
+                },
+              };
               return slotResult;
             }
             if (res.code !== 0) {
@@ -1751,12 +1762,16 @@ export async function runParity(options = {}) {
             continue;
           }
           const laneRes = await runSingleTool("lane", c, i);
-          if (laneRes.missing) {
-            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
-          } else if (baselineData && baselineData.cases[c.name]) {
+          if (baselineData && baselineData.cases[c.name]) {
             const expectedFacts = baselineData.cases[c.name];
             const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
-            emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
+            if (laneRes.missing && !(expectedRes.setupFailed && laneRes.setupFailed)) {
+              emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
+            } else {
+              emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
+            }
+          } else if (laneRes.missing) {
+            emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
             if (only === "lane" && writeBaseline) {
               baselineCases[c.name] = laneRes.facts;
@@ -1834,10 +1849,10 @@ export async function runParity(options = {}) {
             continue;
           }
           const laneRes = await runSingleTool("lane", c, i);
-          if (laneRes.missing) {
+          const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
+          if (laneRes.missing && !(expectedRes.setupFailed && laneRes.setupFailed)) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
-            const expectedRes = { setupFailed: Boolean(expectedFacts?.setup), facts: expectedFacts };
             emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
           }
           continue;
@@ -1851,7 +1866,7 @@ export async function runParity(options = {}) {
             continue;
           }
           const laneRes = await runSingleTool("lane", c, i);
-          if (laneRes.missing) {
+          if (laneRes.missing && !(wxRes.setupFailed && laneRes.setupFailed)) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
             emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });

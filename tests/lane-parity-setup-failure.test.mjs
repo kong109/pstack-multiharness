@@ -137,6 +137,84 @@ describe("lane-parity setup failure and loader guards (#373)", () => {
     expect(replayRes.lines[0]).toMatch(/^setup failed setup-fails-with-expected-diff\b/);
   });
 
+  test("runner reports setup failed (exit 1) when baseline setup failed and lane exits 70 in setup, but keeps missing when baseline setup succeeded", async () => {
+    const dir = makeTempDir("lp-baseline-setup-exit70-");
+    const laneEntryPath = join(dir, "lane.mjs");
+    writeFileSync(laneEntryPath, "// fake lane\n", "utf8");
+
+    const failedBaselinePath = join(dir, "failed-baseline.json");
+    writeFileSync(
+      failedBaselinePath,
+      JSON.stringify({
+        version: 1,
+        cases: {
+          "setup-exit-70-case": {
+            setup: { step: 0, argv: ["add", "--headless", "<PREFIX>-x"], exit: 1 },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const bothFailedRes = await runParity({
+      cases: [
+        {
+          name: "setup-exit-70-case",
+          command: "path",
+          setup: [["{tool}", "add", "--headless", "{prefix}-x"]],
+          argv: ["path", "{prefix}-x"],
+          compare: ["exit"],
+        },
+      ],
+      laneEntry: { path: laneEntryPath, exists: true },
+      baseline: failedBaselinePath,
+      rex: createFakeRex(),
+      sourceEnv: { HOME: dir, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      execTool: () => ({ code: 70, stdout: "", stderr: "not implemented\n" }),
+    });
+
+    expect(bothFailedRes.exitCode).toBe(1);
+    expect(bothFailedRes.results[0].status).toBe("setup-failed");
+    expect(bothFailedRes.lines[0]).toMatch(/^setup failed setup-exit-70-case\b/);
+
+    const okBaselinePath = join(dir, "ok-baseline.json");
+    writeFileSync(
+      okBaselinePath,
+      JSON.stringify({
+        version: 1,
+        cases: {
+          "setup-exit-70-case": {
+            exit: 0,
+            stdout: "",
+            worktrees: [],
+            branches: [],
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const missingRes = await runParity({
+      cases: [
+        {
+          name: "setup-exit-70-case",
+          command: "path",
+          setup: [["{tool}", "add", "--headless", "{prefix}-x"]],
+          argv: ["path", "{prefix}-x"],
+          compare: ["exit"],
+        },
+      ],
+      laneEntry: { path: laneEntryPath, exists: true },
+      baseline: okBaselinePath,
+      rex: createFakeRex(),
+      sourceEnv: { HOME: dir, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      execTool: () => ({ code: 70, stdout: "", stderr: "not implemented\n" }),
+    });
+
+    expect(missingRes.exitCode).toBe(0);
+    expect(missingRes.results[0].status).toBe("missing");
+  });
+
   test("loadCases rejects a case whose setup combines --headless and --remote", async () => {
     const dir = makeTempDir("lp-loader-headless-remote-");
     const badCaseFile = join(dir, "bad.mjs");

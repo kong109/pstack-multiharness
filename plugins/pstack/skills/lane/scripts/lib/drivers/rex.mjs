@@ -394,121 +394,222 @@ export function wrapForNonPosixShell(command, shellName) {
   return `sh -c '${escaped}'`;
 }
 
+const POSIX_CMD_PREFIX_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "time", "!", "{"]);
+const POSIX_REDIR_RE = /^(?:[0-9]+)?(?:<<<|<<-|<<|>>|>&|<&|<>|>\||&>>|&>|>|<)/;
+const POSIX_OP_RE = /^(?:&&|\|\||;;|;&|;\||\|&|[|;&()])/;
+
 /**
- * Return true when a single-line POSIX command contains a top-level `exec`
- * command invocation (outside quotes and comments) that would replace the
- * interactive shell process.
+ * Scan a single-line POSIX command into tokens (`ws`, `op`, `redir`, `word`, `comment`),
+ * keeping quoted strings, backslash escapes, `$(...)`, `` `...` ``, and `${...}` atomic.
  *
  * @param {string} command
- * @returns {boolean}
+ * @returns {Array<{ kind: "ws" | "op" | "redir" | "word" | "comment", start: number, end: number, text: string }>}
  */
-function hasTopLevelExec(command) {
-  if (typeof command !== "string" || command.length === 0 || command.includes("\n") || command.includes("\r")) {
-    return false;
-  }
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  let atCmdStart = true;
-  let foundExec = false;
+function tokenizePosixLine(command) {
+  /** @type {Array<{ kind: "ws" | "op" | "redir" | "word" | "comment", start: number, end: number, text: string }>} */
+  const tokens = [];
   let i = 0;
 
-  while (i < command.length) {
-    const ch = command[i];
-    if (escaped) {
-      escaped = false;
-      i += 1;
-      continue;
-    }
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      i += 1;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === "\\") escaped = true;
-      else if (ch === '"') inDouble = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "\\") {
-      escaped = true;
-      atCmdStart = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      atCmdStart = false;
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      atCmdStart = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "#" && (i === 0 || /\s/.test(command[i - 1]))) {
-      return false;
-    }
-    if (ch === ";" || (ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
-      i += ch === ";" ? 1 : 2;
-      atCmdStart = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-    if (atCmdStart) {
-      let j = i;
-      while (j < command.length && !/[\s;&|<>'"\\]/.test(command[j])) j += 1;
-      const word = command.slice(i, j);
-      if (word === "exec" && j < command.length && /\s/.test(command[j])) {
-        let k = j;
-        while (k < command.length && /\s/.test(command[k])) k += 1;
-        if (k < command.length && command[k] !== ">" && command[k] !== "<" && command[k] !== ";") {
-          foundExec = true;
+  /**
+   * Advance `pos` past a balanced `$(...)` or `${...}` group starting at the opening delimiter.
+   *
+   * @param {number} pos
+   * @param {string} openCh
+   * @param {string} closeCh
+   * @returns {number}
+   */
+  const scanBalanced = (pos, openCh, closeCh) => {
+    let depth = 1;
+    let p = pos + 1;
+    while (p < command.length && depth > 0) {
+      const c = command[p];
+      if (c === "\\") {
+        p += 2;
+      } else if (c === "'") {
+        p += 1;
+        while (p < command.length && command[p] !== "'") p += 1;
+        if (p < command.length) p += 1;
+      } else if (c === '"') {
+        p += 1;
+        while (p < command.length && command[p] !== '"') {
+          if (command[p] === "\\") p += 2;
+          else if (command[p] === "$" && command[p + 1] === "(") p = scanBalanced(p + 1, "(", ")");
+          else if (command[p] === "`") {
+            p += 1;
+            while (p < command.length && command[p] !== "`") {
+              p += command[p] === "\\" ? 2 : 1;
+            }
+            if (p < command.length) p += 1;
+          } else p += 1;
         }
+        if (p < command.length) p += 1;
+      } else if (c === openCh) {
+        depth += 1;
+        p += 1;
+      } else if (c === closeCh) {
+        depth -= 1;
+        p += 1;
+      } else {
+        p += 1;
       }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
-        i = j;
-        while (i < command.length && !/[\s;&|]/.test(command[i])) {
-          if (command[i] === "'") {
+    }
+    return p;
+  };
+
+  while (i < command.length) {
+    const rest = command.slice(i);
+    if (command[i] === " " || command[i] === "\t") {
+      const start = i;
+      while (i < command.length && (command[i] === " " || command[i] === "\t")) i += 1;
+      tokens.push({ kind: "ws", start, end: i, text: command.slice(start, i) });
+      continue;
+    }
+    if (command[i] === "#") {
+      tokens.push({ kind: "comment", start: i, end: command.length, text: rest });
+      break;
+    }
+    const redirMatch = POSIX_REDIR_RE.exec(rest);
+    if (redirMatch) {
+      const start = i;
+      i += redirMatch[0].length;
+      tokens.push({ kind: "redir", start, end: i, text: redirMatch[0] });
+      continue;
+    }
+    const opMatch = POSIX_OP_RE.exec(rest);
+    if (opMatch) {
+      const start = i;
+      i += opMatch[0].length;
+      tokens.push({ kind: "op", start, end: i, text: opMatch[0] });
+      continue;
+    }
+
+    const start = i;
+    while (i < command.length) {
+      const ch = command[i];
+      if (ch === " " || ch === "\t" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
+        break;
+      }
+      if (ch === "\\") {
+        i += 2;
+      } else if (ch === "'") {
+        i += 1;
+        while (i < command.length && command[i] !== "'") i += 1;
+        if (i < command.length) i += 1;
+      } else if (ch === '"') {
+        i += 1;
+        while (i < command.length && command[i] !== '"') {
+          if (command[i] === "\\") i += 2;
+          else if (command[i] === "$" && command[i + 1] === "(") i = scanBalanced(i + 1, "(", ")");
+          else if (command[i] === "`") {
             i += 1;
-            while (i < command.length && command[i] !== "'") i += 1;
-            if (i < command.length) i += 1;
-          } else if (command[i] === '"') {
-            i += 1;
-            while (i < command.length && command[i] !== '"') {
-              if (command[i] === "\\") i += 2;
-              else i += 1;
+            while (i < command.length && command[i] !== "`") {
+              i += command[i] === "\\" ? 2 : 1;
             }
             if (i < command.length) i += 1;
-          } else if (command[i] === "\\") {
-            i += 2;
-          } else {
-            i += 1;
-          }
+          } else i += 1;
         }
-        continue;
+        if (i < command.length) i += 1;
+      } else if (ch === "$" && command[i + 1] === "(") {
+        i = scanBalanced(i + 1, "(", ")");
+      } else if (ch === "$" && command[i + 1] === "{") {
+        i = scanBalanced(i + 1, "{", "}");
+      } else if (ch === "`") {
+        i += 1;
+        while (i < command.length && command[i] !== "`") {
+          i += command[i] === "\\" ? 2 : 1;
+        }
+        if (i < command.length) i += 1;
+      } else {
+        i += 1;
       }
-      atCmdStart = false;
-      i = j > i ? j : i + 1;
-      continue;
     }
-    i += 1;
+    tokens.push({ kind: "word", start, end: i, text: command.slice(start, i) });
   }
-  return foundExec;
+
+  return tokens;
 }
 
 /**
- * Isolate a top-level `exec` command in a subshell when running inside a POSIX
- * login shell spawned by a login wrapper (such as macOS `/usr/bin/login`).
+ * Determine whether a simple-command token slice executes an external command via `exec`
+ * (as opposed to redirection-only `exec >/tmp/log` or a non-`exec` command).
+ *
+ * @param {Array<{ kind: "ws" | "op" | "redir" | "word" | "comment", start: number, end: number, text: string }>} seg
+ * @returns {boolean}
+ */
+function isExecSimpleCommand(seg) {
+  let idx = 0;
+  while (idx < seg.length) {
+    const tok = seg[idx];
+    if (tok.kind === "ws") {
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === "redir") {
+      idx += 1;
+      while (idx < seg.length && seg[idx].kind === "ws") idx += 1;
+      if (idx < seg.length && seg[idx].kind === "word") idx += 1;
+      continue;
+    }
+    if (tok.kind === "word" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.text)) {
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === "word" && tok.text === "exec") {
+      idx += 1;
+      let optionsEnded = false;
+      while (idx < seg.length) {
+        const cur = seg[idx];
+        if (cur.kind === "ws") {
+          idx += 1;
+          continue;
+        }
+        if (cur.kind === "redir") {
+          idx += 1;
+          while (idx < seg.length && seg[idx].kind === "ws") idx += 1;
+          if (idx < seg.length && seg[idx].kind === "word") idx += 1;
+          continue;
+        }
+        if (cur.kind === "word") {
+          if (!optionsEnded && cur.text === "--") {
+            optionsEnded = true;
+            idx += 1;
+            continue;
+          }
+          if (!optionsEnded && (cur.text === "-c" || cur.text === "-l")) {
+            idx += 1;
+            continue;
+          }
+          if (!optionsEnded && cur.text === "-a") {
+            idx += 1;
+            while (idx < seg.length && seg[idx].kind === "ws") idx += 1;
+            if (idx < seg.length && seg[idx].kind === "word") idx += 1;
+            continue;
+          }
+          return true;
+        }
+        idx += 1;
+      }
+      return false;
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Isolate each top-level `exec <cmd>` simple command in a subshell when running
+ * inside a POSIX login shell spawned by a login wrapper (such as macOS `/usr/bin/login`).
  * Without this, `zsh` restores the PTY foreground process group to `login`
  * before `execve`, causing Rex `terminal.process` to report `login` as the
  * foreground process instead of the exec'd agent.
+ *
+ * Rewriting only each top-level (paren depth 0, non-pipeline, non-background)
+ * `exec` simple command in-place as `{ ( <cmd> ); exit $?; }` preserves:
+ * - existing subshells `(true; exec ...)` (no `((...))` collision),
+ * - failed conditional guards (`test -d /dev/null && exec ...` leaves the shell alive),
+ * - pipelines (`exec printf ... | cat` leaves the shell alive),
+ * - control keywords (`if true; then exec ...; fi`), leading redirections (`exec </dev/null ...`),
+ *   and trailing `# comments`.
  *
  * @param {string} command
  * @param {string | null | undefined} shellName
@@ -516,10 +617,75 @@ function hasTopLevelExec(command) {
  * @returns {string}
  */
 export function wrapPosixLoginExec(command, shellName, childName) {
+  if (typeof command !== "string" || command.length === 0 || command.includes("\n") || command.includes("\r")) {
+    return command;
+  }
   if (!LOGIN_WRAPPERS.has(normalizeExeName(childName))) return command;
   if (!POSIX_SHELLS.has(normalizeExeName(shellName))) return command;
-  if (!hasTopLevelExec(command)) return command;
-  return `(${command}); exit $?`;
+
+  const tokens = tokenizePosixLine(command);
+  /** @type {Array<{ start: number, end: number }>} */
+  const spans = [];
+
+  let parenDepth = 0;
+  /** @type {string | null} */
+  let prevOp = null;
+  let i = 0;
+
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.kind === "ws" || tok.kind === "comment") {
+      i += 1;
+      continue;
+    }
+    if (tok.kind === "op") {
+      if (tok.text === "(") parenDepth += 1;
+      else if (tok.text === ")") parenDepth = Math.max(0, parenDepth - 1);
+      prevOp = tok.text;
+      i += 1;
+      continue;
+    }
+    if (parenDepth > 0) {
+      i += 1;
+      continue;
+    }
+    if (tok.kind === "word" && POSIX_CMD_PREFIX_KEYWORDS.has(tok.text)) {
+      prevOp = null;
+      i += 1;
+      continue;
+    }
+
+    const segStartIdx = i;
+    while (i < tokens.length && tokens[i].kind !== "op" && tokens[i].kind !== "comment") {
+      i += 1;
+    }
+    const nextTok = i < tokens.length ? tokens[i] : null;
+    const nextOp = nextTok && nextTok.kind === "op" ? nextTok.text : null;
+
+    const seg = tokens.slice(segStartIdx, i);
+    let lastNonWs = seg.length - 1;
+    while (lastNonWs >= 0 && seg[lastNonWs].kind === "ws") lastNonWs -= 1;
+
+    const inPipeline = prevOp === "|" || prevOp === "|&" || nextOp === "|" || nextOp === "|&";
+    const isBackground = nextOp === "&";
+
+    if (lastNonWs >= 0 && !inPipeline && !isBackground && isExecSimpleCommand(seg.slice(0, lastNonWs + 1))) {
+      spans.push({ start: seg[0].start, end: seg[lastNonWs].end });
+    }
+    prevOp = null;
+  }
+
+  if (spans.length === 0) return command;
+
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += command.slice(cursor, span.start);
+    out += `{ ( ${command.slice(span.start, span.end)} ); exit $?; }`;
+    cursor = span.end;
+  }
+  out += command.slice(cursor);
+  return out;
 }
 
 /**

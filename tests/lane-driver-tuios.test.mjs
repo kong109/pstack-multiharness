@@ -2709,6 +2709,66 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(res.status).toBe(0);
     expect(res.stdout.trim()).toBe("AVAIL=true FOUND=true");
   });
+
+  test("failed multi-pane open aborts sibling waitForShellReady sleep with zero active Timeout handles and no post-reject calls", () => {
+    const tuiosModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs",
+      import.meta.url,
+    ).href;
+    const probeScript = [
+      `import { createDriver } from ${JSON.stringify(tuiosModuleUrl)};`,
+      "let rejected = false;",
+      "const postRejectCalls = [];",
+      "const driver = createDriver({",
+      "  env: {},",
+      "  timings: { readyPollMs: 4000, readyTimeoutMs: 10000, shellSettleMs: 10 },",
+      "  transport: {",
+      "    async call(_host, verb, params) {",
+      "      if (rejected && (verb === 'get-window' || verb === 'send-text' || verb === 'send-keys')) {",
+      "        postRejectCalls.push(`${verb}:${params.window}`);",
+      "      }",
+      "      if (verb === 'list-sessions') return { sessions: [] };",
+      "      if (verb === 'new-session') return { session: 'probe' };",
+      "      if (verb === 'new-window') return { window_id: 'w-1' };",
+      "      if (verb === 'split-window') return { window_id: 'w-2' };",
+      "      if (verb === 'list-windows') return { shell: 'bash', windows: [{ window_id: 'w-1', workspace: 1 }, { window_id: 'w-2', workspace: 1 }] };",
+      "      if (verb === 'get-window') {",
+      "        if (params.window === 'w-1') return { window_id: 'w-1', at_prompt: true, revision: 1 };",
+      "        return { window_id: 'w-2', at_prompt: false, revision: 0 };",
+      "      }",
+      "      if (verb === 'send-text' && params.window === 'w-1') {",
+      "        throw new Error('boom send-text');",
+      "      }",
+      "      return {};",
+      "    },",
+      "    async cli() { return { code: 0, stdout: '', stderr: '', timedOut: false }; },",
+      "    async subscribe() { throw new Error('unused'); },",
+      "  },",
+      "});",
+      "try {",
+      "  await driver.open('linux-box', {",
+      "    name: 'probe',",
+      "    cwd: '/tmp',",
+      "    mode: 'session',",
+      "    windows: [{ panes: [{ run: 'echo fail' }, { split: 'horizontal', run: 'echo sibling' }] }],",
+      "  });",
+      "} catch {",
+      "  rejected = true;",
+      "}",
+      "const activeTimeouts = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;",
+      "await new Promise((resolve) => setImmediate(resolve));",
+      "process.stdout.write(`REJECTED=${rejected} TIMEOUTS=${activeTimeouts} POST=${postRejectCalls.length}\\n`);",
+    ].join("\n");
+
+    const res = spawnSync("node", ["--input-type=module", "-e", probeScript], {
+      encoding: "utf8",
+      timeout: 2_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("REJECTED=true TIMEOUTS=0 POST=0");
+  });
 });
 
 describe("tuios driver Overseer Ruling 2 stateless rules (Rules 1-6)", () => {

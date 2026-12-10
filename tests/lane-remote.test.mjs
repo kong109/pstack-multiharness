@@ -1774,7 +1774,7 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
    * }>} */
   const cases = [
     {
-      name: "1. clean and merged",
+      name: "1. clean and merged locally without origin",
       handle: "row-clean",
       setup: async (f, io) => {
         git(f.hostRepo, ["worktree", "add", "-b", "row-clean", f.wt, "main"]);
@@ -1782,7 +1782,7 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
         await f.recordOrphan(io, "row-clean");
         return { branch: "row-clean" };
       },
-      noForce: { action: "remove", worktreeExists: false, refExists: false },
+      noForce: { action: "keep", worktreeExists: true, refExists: true },
       withForce: { action: "remove", worktreeExists: false, refExists: false },
     },
     {
@@ -1891,6 +1891,7 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
     {
       name: "9. recorded branch missing",
       handle: "row-branch-missing",
+      withOrigin: true,
       setup: async (f, io) => {
         git(f.hostRepo, ["worktree", "add", "--detach", f.wt, "main"]);
         await f.recordOrphan(io, "missing-recorded-branch");
@@ -1923,7 +1924,7 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
     await f.recordOrphan(io, "orphan");
     const plan = await planGc(run.ctx, "box", f.host, io);
     expect(plan.orphans[0]?.action).toBe("keep");
-    failOn = "symbolic-ref";
+    failOn = "ls-remote";
     const afterDiscoveryError = await planGc(run.ctx, "box", f.host, io);
     expect(afterDiscoveryError.orphans[0]?.action).toBe("keep");
     expect(git(f.wt, ["rev-parse", "HEAD"]).trim()).toBe(tip);

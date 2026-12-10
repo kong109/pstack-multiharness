@@ -6,18 +6,17 @@ import { loadConfig } from "../config.mjs";
 import { defaultContext } from "../context.mjs";
 import { LaneError } from "../errors.mjs";
 import {
-  branchExists,
   currentBranch,
   defaultBranch,
   goneBranches,
   isClean,
+  isHostLaneMerged,
   isMerged,
   isPathIgnored,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
   probeGitDir,
-  refreshOriginBase,
 } from "../git.mjs";
 import {
   clonePath,
@@ -1068,7 +1067,8 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
   const effectiveCwd = repoRoot && existsSync(repoRoot) ? repoRoot : await findNonRepoDir(context);
   const effectiveContext = withConfigContext(context, config, effectiveCwd);
 
-  if (!isCleanupOnly && !unreachable && (!force || keepBranch)) {
+  let allowUnmerged = force;
+  if (!unreachable && (!force || keepBranch)) {
     const hostEntry =
       config?.hosts && Object.hasOwn(config.hosts, target.host) ? config.hosts[target.host] : null;
     if (!hostEntry) {
@@ -1097,7 +1097,7 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
       if (!unreachable && hostIo && identity) {
         existed = identity.exists;
 
-        if (!force && identity.exists) {
+        if (!force && !isCleanupOnly && identity.exists) {
           const status = await isClean(hostIo, worktree);
           /** @type {string[]} */
           const dirtyPaths = [];
@@ -1128,37 +1128,24 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
             );
           }
 
-          if (!keepBranch && config.confirm_unmerged_removal && branch) {
-            const hostRepo =
-              identity.repo ?? configuredClone ?? (await mainWorktreeRoot(hostIo, worktree));
-            if (await localBranchExists(hostIo, hostRepo, branch)) {
-              const hostDefault = await resolveMainBranch(hostIo, hostRepo, config);
-              const laneBase =
-                typeof lane?.base === "string" && lane.base.trim().length > 0
-                  ? lane.base.trim()
-                  : null;
-              let base = laneBase ?? hostDefault;
-              let refresh = await refreshOriginBase(hostIo, hostRepo, base);
-              if (base !== hostDefault && !refresh.hasCachedRef && !(await branchExists(hostIo, hostRepo, base))) {
-                base = hostDefault;
-                refresh = await refreshOriginBase(hostIo, hostRepo, base);
-              }
-              const merged =
-                !(refresh.hasCachedRef && !refresh.ok) &&
-                (await isMerged(hostIo, hostRepo, { branch, into: base, preferOrigin: true }));
-              if (!merged) {
-                context.stdout.write(
-                  `The following branches have commits not merged into their base:\n  - ${branch} (base: ${base})\n\nThis will delete the remote worktree on '${target.host}', its agent and branch.\n`,
-                );
-                const confirmed = await confirmPrompt(
-                  context,
-                  "Are you sure you want to continue? [y/N] ",
-                );
-                if (!confirmed) {
-                  context.stdout.write("Aborted.\n");
-                  return;
-                }
-              }
+        }
+
+        if (!allowUnmerged && (branch || identity.exists)) {
+          const hostRepo = identity.repo ?? configuredClone ?? worktree;
+          const comparison = { base: lane?.base, mainBranch: config.main_branch };
+          const checkHead = identity.exists && (!branch || await currentBranch(hostIo, worktree) !== branch);
+          const merged = (!branch || await isHostLaneMerged(hostIo, hostRepo, {
+            ...comparison, tip: `refs/heads/${branch}`,
+          })) && (!checkHead || await isHostLaneMerged(hostIo, worktree, { ...comparison, tip: "HEAD" }));
+          if (!merged) {
+            const base = lane?.base || config.main_branch || "origin default";
+            context.stdout.write(
+              `The following branches have commits not merged into their base:\n  - ${branch || target.handle} (base: ${base})\n\nThis will delete the remote worktree on '${target.host}', its agent and branch.\n`,
+            );
+            allowUnmerged = await confirmPrompt(context, "Are you sure you want to continue? [y/N] ");
+            if (!allowUnmerged) {
+              context.stdout.write("Aborted.\n");
+              return;
             }
           }
         }
@@ -1179,6 +1166,7 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
       keepBranch: isCleanupOnly ? false : keepBranch,
       checked: true,
       forget: force,
+      allowUnmerged,
     },
   );
 

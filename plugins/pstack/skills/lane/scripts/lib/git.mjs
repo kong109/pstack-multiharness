@@ -734,74 +734,29 @@ export async function branchRename(io, repo, oldName, newName) {
   }
 }
 
-const ORIGIN_PREFIX = "refs/remotes/origin/";
-
 /**
- * Resolve the tracking ref and preserve any revision suffix on an explicit origin ref.
- * @param {Io} io
- * @param {string} repo
- * @param {string} base
- */
-async function originBaseRef(io, repo, base) {
-  const name = base.trim();
-  const explicitOrigin = name.startsWith("origin/") || name.startsWith(ORIGIN_PREFIX);
-  const operator = name.search(/[~^:]|@\{/);
-  if (!name || name === "HEAD" || (operator >= 0 && !explicitOrigin)) return null;
-  if (name.startsWith("refs/") && !explicitOrigin && !name.startsWith("refs/heads/")) return null;
-
-  const stem = operator < 0 ? name : name.slice(0, operator);
-  const suffix = name.slice(stem.length);
-  const ref = stem.startsWith(ORIGIN_PREFIX) ? stem : ORIGIN_PREFIX + stem.replace(/^refs\/heads\//, "");
-  const candidates = [ref];
-  // A branch can itself be named origin/topic.
-  if (stem.startsWith("origin/")) candidates.push(ORIGIN_PREFIX + stem.slice("origin/".length));
-
-  const result = await runGit(io, repo, ["for-each-ref", "--format=%(refname)%09%(symref)", ...candidates], {
-    readOnly: true,
-  });
-  if (result.code !== 0) throw new LaneError("error", gitDetail("git for-each-ref", result));
-  const refs = new Map(result.stdout.trimEnd().split(/\r?\n/).map((line) => {
-    const [refname, target] = line.split("\t");
-    return [refname, target || refname];
-  }));
-  for (const candidate of candidates) {
-    const target = refs.get(candidate);
-    if (target) return { ref: candidate, target, suffix, cached: true };
-  }
-  const fallback = candidates[candidates.length - 1];
-  return { ref: fallback, target: fallback, suffix, cached: false };
-}
-
-/**
- * Check whether `opts.branch` is merged into `opts.into` (resolving local ref first, else `origin/<into>`,
- * or `refs/remotes/origin/<into>` first when `opts.preferOrigin` is true).
+ * Check whether `opts.branch` is merged into `opts.into` (resolving local ref first, else `origin/<into>`).
  *
  * @param {Io} io
  * @param {string} repo
- * @param {{ branch: string, into: string, preferOrigin?: boolean }} opts
+ * @param {{ branch: string, into: string }} opts
  * @returns {Promise<boolean>}
  */
 export async function isMerged(io, repo, opts) {
-  const { branch, into, preferOrigin = false } = opts;
+  const { branch, into } = opts;
   const branchRef = (await localBranchExists(io, repo, branch))
     ? `refs/heads/${branch}`
     : branch;
 
   let targetRef = null;
-  if (preferOrigin) {
-    const tracking = await originBaseRef(io, repo, into);
-    if (tracking?.cached) targetRef = tracking.ref + tracking.suffix;
-  }
-  if (targetRef === null) {
-    if (await branchExists(io, repo, `refs/heads/${into}`)) {
-      targetRef = `refs/heads/${into}`;
-    } else if (await branchExists(io, repo, into)) {
-      targetRef = into;
-    } else if (!preferOrigin && await branchExists(io, repo, `refs/remotes/origin/${into}`)) {
-      targetRef = `refs/remotes/origin/${into}`;
-    } else {
-      throw new LaneError("error", `Target ref '${into}' does not exist`);
-    }
+  if (await branchExists(io, repo, `refs/heads/${into}`)) {
+    targetRef = `refs/heads/${into}`;
+  } else if (await branchExists(io, repo, into)) {
+    targetRef = into;
+  } else if (await branchExists(io, repo, `refs/remotes/origin/${into}`)) {
+    targetRef = `refs/remotes/origin/${into}`;
+  } else {
+    throw new LaneError("error", `Target ref '${into}' does not exist`);
   }
 
   const res = await runGit(
@@ -933,50 +888,56 @@ export async function fetchRemote(io, repo, remote = "origin", opts = {}) {
   }
 }
 
-const DEFAULT_ORIGIN_REFRESH_TIMEOUT_MS = 30_000;
-
 /**
- * Force-update `refs/remotes/origin/<base>` from `origin` with a bounded timeout.
- * Reports whether `origin` is configured and whether a cached tracking ref already exists.
+ * A host clone's local branches and cached tracking refs can both be stale.
+ * Only ancestry against a branch fetched during this check counts.
  *
  * @param {Io} io
  * @param {string} repo
- * @param {string} base
- * @param {{ timeoutMs?: number }} [opts]
- * @returns {Promise<{ ok: boolean, hasOrigin: boolean, hasCachedRef: boolean, shortBase: string | null }>}
+ * @param {{ tip: string, base?: string | null, mainBranch?: string | null }} opts
  */
-export async function refreshOriginBase(io, repo, base, opts = {}) {
-  const trimmed = base.trim();
-  if (!trimmed) return { ok: false, hasOrigin: false, hasCachedRef: false, shortBase: null };
+export async function isHostLaneMerged(io, repo, { tip, base, mainBranch }) {
+  const timeoutMs = 30_000;
+  if (!(await remoteUrl(io, repo).catch(() => null))) return false;
 
-  const tracking = await originBaseRef(io, repo, trimmed);
-  if (!tracking) return { ok: true, hasOrigin: false, hasCachedRef: false, shortBase: null };
-
-  const { cached: hasCachedRef, target: destination } = tracking;
-  const shortBase = destination.slice(ORIGIN_PREFIX.length);
-  if (
-    !hasCachedRef &&
-    !(await localBranchExists(io, repo, shortBase)) &&
-    ((await branchExists(io, repo, trimmed)) || !(await isValidBranchName(io, repo, shortBase)))
-  ) {
-    return { ok: true, hasOrigin: false, hasCachedRef: false, shortBase: null };
+  let defaultName = mainBranch?.trim();
+  let recorded = base;
+  if (recorded && (
+    ["origin", "HEAD", "origin/HEAD", "@"].includes(recorded) ||
+    recorded.startsWith("refs/") ||
+    /[~^:]|@\{|\.\./.test(recorded) ||
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(recorded)
+  )) {
+    recorded = null;
   }
 
-  let hasOrigin = false;
-  try {
-    hasOrigin = Boolean(await remoteUrl(io, repo));
-    if (!hasOrigin) return { ok: !hasCachedRef, hasOrigin, hasCachedRef, shortBase };
-    if (!destination.startsWith(ORIGIN_PREFIX) || shortBase === "HEAD") {
-      return { ok: false, hasOrigin, hasCachedRef, shortBase };
+  // origin/topic can name a literal branch on origin, even when the clone has never fetched it.
+  const literalRef = recorded?.startsWith("origin/") ? `refs/heads/${recorded}` : null;
+  if (!defaultName || literalRef) {
+    const query = ["ls-remote", "--symref", "origin", "HEAD"];
+    if (literalRef) query.push(literalRef);
+    const refs = await runGit(io, repo, query, { readOnly: true, timeoutMs }).catch(() => null);
+    const advertisement = refs?.code === 0 ? refs.stdout : "";
+    defaultName ||= /^ref: refs\/heads\/([^\t\r\n]+)\tHEAD\r?$/m.exec(advertisement)?.[1];
+    if (recorded && literalRef) {
+      const literalExists = advertisement.split(/\r?\n/).some(line => line.split("\t")[1] === literalRef);
+      if (!literalExists) recorded = refs?.code === 0 ? recorded.slice("origin/".length) : null;
     }
-    await fetchRemote(io, repo, "origin", {
-      refspec: `+refs/heads/${shortBase}:${destination}`,
-      timeoutMs: opts.timeoutMs ?? DEFAULT_ORIGIN_REFRESH_TIMEOUT_MS,
-    });
-    return { ok: true, hasOrigin: true, hasCachedRef: true, shortBase };
-  } catch {
-    return { ok: false, hasOrigin, hasCachedRef, shortBase };
   }
+
+  let merged = false;
+  for (const name of new Set([defaultName, recorded])) {
+    if (!name || !(await isValidBranchName(io, repo, name).catch(() => false))) continue;
+    const tracking = `refs/remotes/origin/${name}`;
+    try {
+      await fetchRemote(io, repo, "origin", { refspec: `+refs/heads/${name}:${tracking}`, timeoutMs });
+      const result = await runGit(io, repo, ["merge-base", "--is-ancestor", tip, tracking], { readOnly: true });
+      if (result.code === 0) merged = true;
+    } catch {
+      // A failed fetch or host command supplies no evidence for this candidate.
+    }
+  }
+  return merged;
 }
 
 /**

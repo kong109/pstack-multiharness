@@ -11,10 +11,9 @@ import {
   branchDelete,
   bringHome,
   currentBranch,
-  defaultBranch,
   dropRemoteBranch,
   gitCommonDir,
-  isMerged,
+  isHostLaneMerged,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -75,6 +74,9 @@ import { forgetTrust, STORES } from "./trust.mjs";
  * @property {string | null} [session]
  * @property {string | null} [defaultSession]
  * @property {string | null} [branch]
+ * @property {string | null} [base]
+ * @property {string | null} [mainBranch]
+ * @property {boolean} [allowUnmerged]
  * @property {boolean} [keepBranch]
  * @property {boolean} [checked]
  * @property {boolean} [squashMerged]
@@ -1491,6 +1493,8 @@ export function buildDeferredTeardownArgv(self, spec) {
     ["session", spec.session],
     ["default-session", spec.defaultSession],
     ["branch", spec.branch],
+    ["base", spec.base],
+    ["main-branch", spec.mainBranch],
     ["admin-dir", spec.adminDir],
     ["common-dir", spec.commonDir],
   ];
@@ -1501,6 +1505,7 @@ export function buildDeferredTeardownArgv(self, spec) {
     }
   }
 
+  if (spec.allowUnmerged === true) argv.push("--allow-unmerged");
   if (spec.keepBranch === true) argv.push("--keep-branch");
   if (spec.checked === true) argv.push("--checked");
   if (spec.squashMerged === true) argv.push("--squash-merged");
@@ -2299,6 +2304,8 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
  *   host: string,
  *   branch: string | null,
  *   base?: string | null,
+ *   mainBranch?: string | null,
+ *   allowUnmerged?: boolean,
  *   keepBranch: boolean,
  *   checked: boolean,
  *   squashMerged: boolean,
@@ -2376,6 +2383,26 @@ export async function finishDestructiveTeardown(context, io, plan) {
       ? withSafeExecCwd(io, pickSafeLocalCwd(context, effectiveRepo, worktree))
       : execIo;
 
+  let deleteBranch = shouldDeleteBranch;
+  if (isRemote && !plan.allowUnmerged) {
+    const candidates = { base: plan.base, mainBranch: plan.mainBranch };
+    if (deleteBranch && plan.branch && effectiveRepo) {
+      const ref = `refs/heads/${plan.branch}`;
+      const result = await finalIo.exec(["git", "-C", effectiveRepo, "rev-parse", "--verify", "--quiet", ref]);
+      if (result.code === 1) {
+        deleteBranch = false;
+      } else if (result.code !== 0 || !(await isHostLaneMerged(finalIo, effectiveRepo, {
+        ...candidates, tip: result.stdout.trim(),
+      }))) {
+        throw new LaneError("error", `Keeping '${worktree}': branch '${plan.branch}' is not merged into a freshly fetched origin branch`);
+      }
+    }
+    if (identity.exists && (!plan.branch || !deleteBranch || await currentBranch(finalIo, worktree) !== plan.branch) &&
+        !(await isHostLaneMerged(finalIo, worktree, { ...candidates, tip: "HEAD" }))) {
+      throw new LaneError("error", `Keeping '${worktree}': HEAD is not merged into a freshly fetched origin branch`);
+    }
+  }
+
   const agentEnv = filterTrustAgentEnv(plan.agentEnv);
   const trustEnv = isRemote ? { ...agentEnv } : localTrustEnv(context, finalIo, agentEnv);
   await forgetTrust(finalIo, { worktree, env: trustEnv });
@@ -2406,22 +2433,11 @@ export async function finishDestructiveTeardown(context, io, plan) {
       await removeWorktreeUnchecked(finalIo, effectiveRepo, worktree, identity.adminDir);
     }
 
-    if (shouldDeleteBranch && plan.branch && effectiveRepo) {
+    if (deleteBranch && plan.branch && effectiveRepo) {
       if (await localBranchExists(finalIo, effectiveRepo, plan.branch)) {
-        let forceDelete = plan.checked || plan.squashMerged === true;
-        if (!forceDelete && isRemote) {
-          try {
-            const base = plan.base || (await defaultBranch(finalIo, effectiveRepo));
-            forceDelete = await isMerged(finalIo, effectiveRepo, {
-              branch: plan.branch,
-              into: base,
-              preferOrigin: true,
-            });
-          } catch {}
-        }
         await branchDelete(finalIo, effectiveRepo, {
           branch: plan.branch,
-          force: forceDelete,
+          force: isRemote || plan.checked || plan.squashMerged === true,
         });
       }
     }
@@ -2650,6 +2666,7 @@ export async function removeLane(context, target, opts) {
   const explicitMux = optionalMux(opts?.mux) ?? optionalMux(target?.mux);
   /** @type {Lane["mux"] | null} */
   let mux = lane?.mux ?? null;
+  const mainBranch = opts.mainBranch === undefined ? config.main_branch : opts.mainBranch;
   const homecomingStage = lane?.homecoming?.stage ?? null;
   const isHomecomingCleanupOnly =
     isRemote && (homecomingStage === "merged" || homecomingStage === "pulled");
@@ -2938,6 +2955,9 @@ export async function removeLane(context, target, opts) {
       session: currentRef,
       defaultSession: lane.mode === "session" ? config?.layout?.defaultSession ?? null : null,
       branch,
+      base: isRemote ? opts.base ?? lane.base : null,
+      mainBranch: isRemote ? mainBranch : null,
+      allowUnmerged: isRemote && (opts.allowUnmerged ?? opts.checked),
       keepBranch: effectiveKeepBranch,
       checked: Boolean(opts.checked),
       squashMerged: Boolean(opts.squashMerged),
@@ -2981,7 +3001,9 @@ export async function removeLane(context, target, opts) {
     repo,
     host,
     branch,
-    base: opts.base ?? null,
+    base: opts.base ?? lane?.base,
+    mainBranch,
+    allowUnmerged: opts.allowUnmerged ?? opts.checked,
     keepBranch: Boolean(opts.keepBranch),
     checked: Boolean(opts.checked),
     squashMerged: Boolean(opts.squashMerged),
@@ -3085,6 +3107,9 @@ export async function runDeferredTeardown(context, spec) {
     repo,
     host,
     branch: spec.branch ?? null,
+    base: spec.base,
+    mainBranch: spec.mainBranch,
+    allowUnmerged: spec.allowUnmerged,
     keepBranch: Boolean(spec.keepBranch),
     checked: Boolean(spec.checked),
     squashMerged: Boolean(spec.squashMerged),

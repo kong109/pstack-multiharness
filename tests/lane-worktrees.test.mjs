@@ -61,6 +61,7 @@ async function initRepo(dir, { remoteUrl = "https://github.com/demo/app.git" } =
   git(dir, ["config", "user.email", "test@example.com"]);
   if (remoteUrl) {
     git(dir, ["remote", "add", "origin", remoteUrl]);
+    git(dir, ["config", `url.${dir}/missing-origin/.insteadOf`, "https://github.com/"]);
   }
   await writeFile(join(dir, "README.md"), "# demo app\n", "utf8");
   git(dir, ["add", "README.md"]);
@@ -834,6 +835,9 @@ describe("lane worktrees", () => {
     const wtRemote = join(tmp, "wt-remote-clean");
     const remoteHead = await addWorktreeWithCommit(remoteRepo, wtRemote, "feat/remote-clean");
     mergeBranchIntoMain(remoteRepo, "feat/remote-clean");
+    const published = join(tmp, "origin.git");
+    git(tmp, ["clone", "--bare", remoteRepo, published]);
+    git(remoteRepo, ["config", `url.${published}.insteadOf`, git(remoteRepo, ["config", "remote.origin.url"])]);
 
     const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
     const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
@@ -1002,6 +1006,9 @@ describe("lane worktrees", () => {
     const wtRemoteUntracked = join(tmp, "wt-remote-untracked");
     await addWorktreeWithCommit(remoteRepo, wtRemoteUntracked, "feat/remote-untracked");
     mergeBranchIntoMain(remoteRepo, "feat/remote-untracked");
+    const published = join(tmp, "origin.git");
+    git(tmp, ["clone", "--bare", remoteRepo, published]);
+    git(remoteRepo, ["config", `url.${published}.insteadOf`, git(remoteRepo, ["config", "remote.origin.url"])]);
 
     const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
     const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
@@ -1620,12 +1627,12 @@ describe("lane worktrees", () => {
     const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
     const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
 
-    // Listing uses the host's cached state. Pruning must fetch the current base.
+    // Listing and pruning classify the same host tip even when its tracking ref is stale.
     const cachedTip = git(remoteRepo, ["rev-parse", "main"]);
     git(remoteRepo, ["update-ref", "refs/remotes/origin/develop", cachedTip]);
     const listing = await harness.run(["worktrees"]);
     expect(listing.code).toBe(0);
-    expect(git(remoteRepo, ["rev-parse", "origin/develop"])).toBe(cachedTip);
+    expect(git(remoteRepo, ["rev-parse", "origin/develop"])).toBe(git(wtDev, ["rev-parse", "HEAD"]));
 
     const pruneDev = await harness.run(["worktrees", "--prune"]);
     expect(pruneDev.stderr).toBe("");

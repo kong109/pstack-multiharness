@@ -8,6 +8,7 @@ import {
   currentBranch,
   defaultBranch,
   isClean,
+  isHostLaneMerged,
   localBranchExists,
   mainWorktreeRoot,
   mergeInWorktree,
@@ -678,6 +679,16 @@ export const command = {
           }
         }
 
+        if (!(await isHostLaneMerged(hostIo, lane.worktree, {
+          tip: `refs/heads/${branch}`,
+          base: freshLane.base,
+          mainBranch: config.main_branch,
+        }))) {
+          await writeLane(hostIo, { ...freshLane, homecoming: null });
+          context.stdout.write("Remote workspace, agent and branch kept because the lane tip is absent from the fetched origin branches.\n");
+          return 0;
+        }
+
         const preRemoveHooks = config.hooks?.pre_remove ?? [];
         if (!options.noHooks && preRemoveHooks.length > 0 && lane.homecoming?.stage !== "merged") {
           context.stdout.write("Running pre-remove commands...\n");
@@ -686,6 +697,7 @@ export const command = {
           await removeLane(context, target, {
             hooks: !options.noHooks,
             keepBranch: false,
+            allowUnmerged: false,
             checked: true,
           });
         } catch (err) {

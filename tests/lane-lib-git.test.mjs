@@ -25,6 +25,7 @@ import {
   gitDir,
   goneBranches,
   isClean,
+  isHostLaneMerged,
   isMerged,
   isPathIgnored,
   isValidBranchName,
@@ -545,7 +546,7 @@ describe("git.mjs", () => {
     expect(await isMerged(io, localRepo, { branch: "unmerged-br", into: "main" })).toBe(false);
   });
 
-  test("isMerged with preferOrigin compares against refs/remotes/origin/<into> over stale local branch", async () => {
+  test("isHostLaneMerged compares against refs/remotes/origin/<into> over stale local branch", async () => {
     const io = defaultContext().local;
     const tmp = await makeTempDir("lane-git-ismerged-origin-");
     const bare = join(tmp, "origin.git");
@@ -568,7 +569,7 @@ describe("git.mjs", () => {
 
     expect(await isMerged(io, clone, { branch: "from-origin", into: "main" })).toBe(false);
     expect(
-      await isMerged(io, clone, { branch: "from-origin", into: "main", preferOrigin: true }),
+      await isHostLaneMerged(io, clone, { tip: "refs/heads/from-origin", base: "main" }),
     ).toBe(true);
 
     await git(io, up, ["branch", "literal", "main"]);
@@ -583,7 +584,7 @@ describe("git.mjs", () => {
     await git(io, clone, ["branch", "on-literal", "refs/remotes/origin/origin/literal"]);
 
     expect(
-      await isMerged(io, clone, { branch: "on-literal", into: "origin/literal", preferOrigin: true }),
+      await isHostLaneMerged(io, clone, { tip: "refs/heads/on-literal", base: "origin/literal" }),
     ).toBe(true);
   });
 

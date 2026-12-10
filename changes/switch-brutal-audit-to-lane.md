@@ -1,1 +1,1 @@
-Switches `plugins/pstack/skills/brutal-audit/SKILL.md` from `workrex` to `lane`, aligning its `lane remote list`, `lane add`, `lane wait` exit codes, `lane status --git`, `lane capture`, `lane send`, `lane list`, and `lane remove` instructions with `lane` parity behavior.
+Switches `plugins/pstack/skills/brutal-audit/SKILL.md` from `workrex` to `lane`, aligning its `lane remote list`, `lane add`, `lane wait` exit codes, `lane status`, `lane capture`, `lane send`, `lane list`, and `lane remove` instructions with `lane` parity behavior.

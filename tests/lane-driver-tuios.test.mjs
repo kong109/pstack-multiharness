@@ -2531,6 +2531,244 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       expect(ms).toBeGreaterThanOrEqual(2_000);
     }
   });
+
+  test("waitForShellReady sleep keeps Node alive under runLauncher without unsettled exit", () => {
+    const tuiosModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs",
+      import.meta.url,
+    ).href;
+    const laneModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lane.mjs",
+      import.meta.url,
+    ).href;
+    const probeScript = [
+      `import { createDriver } from ${JSON.stringify(tuiosModuleUrl)};`,
+      `import { runLauncher } from ${JSON.stringify(laneModuleUrl)};`,
+      "let getWindowCalls = 0;",
+      "const driver = createDriver({",
+      "  env: {},",
+      "  timings: { readyPollMs: 40, readyTimeoutMs: 2000, shellSettleMs: 10 },",
+      "  transport: {",
+      "    async call(_host, verb) {",
+      "      if (verb === 'list-sessions') return { sessions: [] };",
+      "      if (verb === 'new-session') return { session: 'probe' };",
+      "      if (verb === 'new-window') return { window_id: 'w-1' };",
+      "      if (verb === 'list-windows') return { shell: 'bash', windows: [{ window_id: 'w-1', workspace: 1 }] };",
+      "      if (verb === 'get-window') {",
+      "        getWindowCalls += 1;",
+      "        if (getWindowCalls === 1) return { window_id: 'w-1', at_prompt: false, revision: 0 };",
+      "        return { window_id: 'w-1', at_prompt: true, revision: 1 };",
+      "      }",
+      "      return {};",
+      "    },",
+      "    async cli() { return { code: 0, stdout: '', stderr: '', timedOut: false }; },",
+      "    async subscribe() { throw new Error('unused'); },",
+      "  },",
+      "});",
+      "await runLauncher(['open'], {}, {",
+      "  run: async () => {",
+      "    const ref = await driver.open('linux-box', {",
+      "      name: 'probe',",
+      "      cwd: '/tmp',",
+      "      mode: 'session',",
+      "      windows: [{ panes: [{ run: 'echo ok' }] }],",
+      "    });",
+      "    process.stdout.write(`POLLS=${getWindowCalls} HAS_REF=${ref.length > 0}\\n`);",
+      "    return 0;",
+      "  },",
+      "});",
+    ].join("\n");
+
+    const res = spawnSync("node", ["--input-type=module", "-e", probeScript], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("POLLS=2 HAS_REF=true");
+  });
+
+  test("watch livenessTimer keeps Node alive until window closes and clears without leaking", () => {
+    const tuiosModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs",
+      import.meta.url,
+    ).href;
+    const laneModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lane.mjs",
+      import.meta.url,
+    ).href;
+    const probeScript = [
+      `import { createDriver, encodeRef } from ${JSON.stringify(tuiosModuleUrl)};`,
+      `import { runLauncher } from ${JSON.stringify(laneModuleUrl)};`,
+      "let statePolls = 0;",
+      "const events = [];",
+      "const driver = createDriver({",
+      "  env: {},",
+      "  timings: { watchLivenessPollMs: 40 },",
+      "  transport: {",
+      "    async call(_host, verb) {",
+      "      if (verb === 'list-windows') return { windows: [{ window_id: 'w-watch', workspace: 1 }] };",
+      "      if (verb === 'get-agent-state') {",
+      "        statePolls += 1;",
+      "        if (statePolls === 1) {",
+      "          return { state: 'working', agent_state_at: 1_760_000_005_000_000_000, evidence_age_ms: 50 };",
+      "        }",
+      "        const err = new Error('not_found: window not found');",
+      "        err.rpcCode = 'not_found';",
+      "        throw err;",
+      "      }",
+      "      if (verb === 'get-window') return { window_id: 'w-watch', title: 'agent', at_prompt: false };",
+      "      if (verb === 'explain-agent-detect') return { process: { comm: 'claude' } };",
+      "      return {};",
+      "    },",
+      "    async cli() { return { code: 0, stdout: '', stderr: '', timedOut: false }; },",
+      "    async subscribe() {",
+      "      return { ack: { boot_id: 'b1', seq: 1 }, onEvent() {}, onClose() {}, close() {} };",
+      "    },",
+      "  },",
+      "});",
+      "const ref = encodeRef({ v: 1, kind: 'window', host: null, session: 'main', windowId: 'w-watch', workspace: 1 });",
+      "await runLauncher(['watch'], {}, {",
+      "  run: async () => {",
+      "    await driver.watch(ref, (obs) => {",
+      "      events.push(obs === null ? 'null' : obs.state);",
+      "    });",
+      "    process.stdout.write(`POLLS=${statePolls} EVENTS=${events.join(',')}\\n`);",
+      "    return 0;",
+      "  },",
+      "});",
+    ].join("\n");
+
+    const res = spawnSync("node", ["--input-type=module", "-e", probeScript], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("POLLS=2 EVENTS=working,null");
+  });
+
+  test("default transport socket and cli timeout timers clear cleanly without holding Node open", () => {
+    const tuiosModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs",
+      import.meta.url,
+    ).href;
+    const laneModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lane.mjs",
+      import.meta.url,
+    ).href;
+    const probeScript = [
+      "import net from 'node:net';",
+      "import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';",
+      "import { tmpdir } from 'node:os';",
+      "import { join } from 'node:path';",
+      `import { createDriver } from ${JSON.stringify(tuiosModuleUrl)};`,
+      `import { runLauncher } from ${JSON.stringify(laneModuleUrl)};`,
+      "const dir = mkdtempSync(join(tmpdir(), 'tuios-timer-'));",
+      "const sockPath = join(dir, 's.sock');",
+      "const fakeBin = join(dir, 'fake-tuios');",
+      "writeFileSync(fakeBin, `#!/bin/sh\\nprintf '%s\\n' '${JSON.stringify({ daemon: { socket: sockPath } })}'\\n`);",
+      "chmodSync(fakeBin, 0o755);",
+      "const server = net.createServer((sock) => {",
+      "  let buf = '';",
+      "  sock.setEncoding('utf8');",
+      "  sock.on('data', (chunk) => {",
+      "    buf += chunk;",
+      "    if (buf.includes('\\n')) {",
+      "      sock.end(JSON.stringify({ result: { os: 'linux', sessions: [{ name: 'main' }] } }) + '\\n');",
+      "    }",
+      "  });",
+      "});",
+      "await new Promise((resolve) => server.listen(sockPath, resolve));",
+      "try {",
+      "  const driver = createDriver({",
+      "    tuiosBin: fakeBin,",
+      "    env: {},",
+      "    timings: { commandTimeoutMs: 30_000 },",
+      "  });",
+      "  await runLauncher(['find'], {}, {",
+      "    run: async () => {",
+      "      const avail = await driver.available(null);",
+      "      const found = await driver.find(null, 'main');",
+      "      process.stdout.write(`AVAIL=${avail} FOUND=${found !== null}\\n`);",
+      "      return 0;",
+      "    },",
+      "  });",
+      "} finally {",
+      "  await new Promise((resolve) => server.close(resolve));",
+      "  rmSync(dir, { recursive: true, force: true });",
+      "}",
+    ].join("\n");
+
+    const res = spawnSync("node", ["--input-type=module", "-e", probeScript], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("AVAIL=true FOUND=true");
+  });
+
+  test("failed multi-pane open aborts sibling waitForShellReady sleep with zero active Timeout handles and no post-reject calls", () => {
+    const tuiosModuleUrl = new URL(
+      "../plugins/pstack/skills/lane/scripts/lib/drivers/tuios.mjs",
+      import.meta.url,
+    ).href;
+    const probeScript = [
+      `import { createDriver } from ${JSON.stringify(tuiosModuleUrl)};`,
+      "let rejected = false;",
+      "const postRejectCalls = [];",
+      "const driver = createDriver({",
+      "  env: {},",
+      "  timings: { readyPollMs: 4000, readyTimeoutMs: 10000, shellSettleMs: 10 },",
+      "  transport: {",
+      "    async call(_host, verb, params) {",
+      "      if (rejected && (verb === 'get-window' || verb === 'send-text' || verb === 'send-keys')) {",
+      "        postRejectCalls.push(`${verb}:${params.window}`);",
+      "      }",
+      "      if (verb === 'list-sessions') return { sessions: [] };",
+      "      if (verb === 'new-session') return { session: 'probe' };",
+      "      if (verb === 'new-window') return { window_id: 'w-1' };",
+      "      if (verb === 'split-window') return { window_id: 'w-2' };",
+      "      if (verb === 'list-windows') return { shell: 'bash', windows: [{ window_id: 'w-1', workspace: 1 }, { window_id: 'w-2', workspace: 1 }] };",
+      "      if (verb === 'get-window') {",
+      "        if (params.window === 'w-1') return { window_id: 'w-1', at_prompt: true, revision: 1 };",
+      "        return { window_id: 'w-2', at_prompt: false, revision: 0 };",
+      "      }",
+      "      if (verb === 'send-text' && params.window === 'w-1') {",
+      "        throw new Error('boom send-text');",
+      "      }",
+      "      return {};",
+      "    },",
+      "    async cli() { return { code: 0, stdout: '', stderr: '', timedOut: false }; },",
+      "    async subscribe() { throw new Error('unused'); },",
+      "  },",
+      "});",
+      "try {",
+      "  await driver.open('linux-box', {",
+      "    name: 'probe',",
+      "    cwd: '/tmp',",
+      "    mode: 'session',",
+      "    windows: [{ panes: [{ run: 'echo fail' }, { split: 'horizontal', run: 'echo sibling' }] }],",
+      "  });",
+      "} catch {",
+      "  rejected = true;",
+      "}",
+      "const activeTimeouts = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;",
+      "await new Promise((resolve) => setImmediate(resolve));",
+      "process.stdout.write(`REJECTED=${rejected} TIMEOUTS=${activeTimeouts} POST=${postRejectCalls.length}\\n`);",
+    ].join("\n");
+
+    const res = spawnSync("node", ["--input-type=module", "-e", probeScript], {
+      encoding: "utf8",
+      timeout: 2_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("REJECTED=true TIMEOUTS=0 POST=0");
+  });
 });
 
 describe("tuios driver Overseer Ruling 2 stateless rules (Rules 1-6)", () => {

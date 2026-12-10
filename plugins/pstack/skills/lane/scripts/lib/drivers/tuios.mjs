@@ -1072,7 +1072,6 @@ function createSocketLineReader(socket) {
               }),
             );
           }, timeoutMs);
-          timer.unref?.();
         }
         signal?.addEventListener("abort", onAbort, { once: true });
         waiters.push(entry);
@@ -1142,7 +1141,6 @@ function connectUnixSocket(sockPath, timeoutMs, signal) {
           }),
         );
       }, timeoutMs);
-      timer.unref?.();
     }
 
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -1227,7 +1225,6 @@ function createDefaultTransport({ tuiosBin = "tuios", env = process.env, command
             timedOut: true,
           });
         }, timeoutMs);
-        timer.unref?.();
       }
 
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -1584,12 +1581,21 @@ function toPowerShellPathExpr(remotePath) {
 
 /**
  * @param {number} ms
+ * @param {AbortSignal} [signal]
  * @returns {Promise<void>}
  */
-function sleep(ms) {
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -1975,20 +1981,22 @@ export function createDriver(deps = {}) {
    * @param {string | null} host
    * @param {string} session
    * @param {string} windowId
+   * @param {AbortSignal} [signal]
    * @returns {Promise<void>}
    */
-  async function waitForShellReady(host, session, windowId) {
+  async function waitForShellReady(host, session, windowId, signal) {
     const deadline = Date.now() + timings.readyTimeoutMs;
     /** @type {number | null} */
     let firstOutputAt = null;
 
-    while (true) {
+    while (!signal?.aborted) {
       let win;
       try {
-        win = await transport.call(host, "get-window", { session, window: windowId });
+        win = await transport.call(host, "get-window", { session, window: windowId }, signal ? { signal } : {});
       } catch {
         return;
       }
+      if (signal?.aborted) return;
       if (win?.at_prompt === true) return;
       if (typeof win?.revision !== "number") return;
       if (win.revision > 0) {
@@ -1997,7 +2005,7 @@ export function createDriver(deps = {}) {
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) return;
-      await sleep(Math.min(timings.readyPollMs, remaining));
+      await sleep(Math.min(timings.readyPollMs, remaining), signal);
     }
   }
 
@@ -2009,14 +2017,17 @@ export function createDriver(deps = {}) {
    * @param {Record<string, string>} filteredEnv
    * @param {string | null | undefined} shellName
    * @param {"macos" | "linux" | "windows"} hostOs
+   * @param {AbortSignal} [signal]
    */
-  async function typePaneStartup(host, session, windowId, runCommand, filteredEnv, shellName, hostOs) {
+  async function typePaneStartup(host, session, windowId, runCommand, filteredEnv, shellName, hostOs, signal) {
+    if (signal?.aborted) return;
     const isRemote = host !== null;
     const hasRemoteEnv = isRemote && Object.keys(filteredEnv).length > 0;
     const hasRun = typeof runCommand === "string" && runCommand.length > 0;
     if (!hasRun && !hasRemoteEnv) return;
 
-    await waitForShellReady(host, session, windowId);
+    await waitForShellReady(host, session, windowId, signal);
+    if (signal?.aborted) return;
 
     let textToType = "";
     if (hasRun) {
@@ -2035,18 +2046,30 @@ export function createDriver(deps = {}) {
     }
 
     if (textToType.length > 0) {
-      await transport.call(host, "send-text", {
-        session,
-        window: windowId,
-        text: textToType,
-        paste: false,
-        submit: false,
-      });
-      await transport.call(host, "send-keys", {
-        session,
-        window: windowId,
-        keys: "Enter",
-      });
+      if (signal?.aborted) return;
+      await transport.call(
+        host,
+        "send-text",
+        {
+          session,
+          window: windowId,
+          text: textToType,
+          paste: false,
+          submit: false,
+        },
+        signal ? { signal } : {},
+      );
+      if (signal?.aborted) return;
+      await transport.call(
+        host,
+        "send-keys",
+        {
+          session,
+          window: windowId,
+          keys: "Enter",
+        },
+        signal ? { signal } : {},
+      );
     }
   }
 
@@ -2967,15 +2990,28 @@ export function createDriver(deps = {}) {
             shellName = typeof listRes?.shell === "string" ? listRes.shell : null;
           } catch {}
 
-          await Promise.all(
-            startupTasks.map((task) =>
-              typePaneStartup(host, sessionName, task.windowId, task.run, task.filteredEnv, shellName, hostOs).catch(
-                (err) => {
+          const startupAc = new AbortController();
+          try {
+            await Promise.all(
+              startupTasks.map((task) =>
+                typePaneStartup(
+                  host,
+                  sessionName,
+                  task.windowId,
+                  task.run,
+                  task.filteredEnv,
+                  shellName,
+                  hostOs,
+                  startupAc.signal,
+                ).catch((err) => {
+                  startupAc.abort();
                   throw wrapTransportError(err, "tuios pane startup failed");
-                },
+                }),
               ),
-            ),
-          );
+            );
+          } finally {
+            startupAc.abort();
+          }
         }
 
         /** @type {string | null} */
@@ -3471,7 +3507,6 @@ export function createDriver(deps = {}) {
               scheduleRefresh(false);
             }
           }, timings.watchLivenessPollMs);
-          livenessTimer.unref?.();
         }
 
         scheduleRefresh(false);

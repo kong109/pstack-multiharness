@@ -416,8 +416,10 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     }
   }
 
+  let originRefreshFailed = false;
   if (host !== "local" && defaultBranchName !== null) {
-    await refreshOriginBase(io, repo, defaultBranchName);
+    const refreshResult = await refreshOriginBase(io, repo, defaultBranchName);
+    originRefreshFailed = refreshResult.hasOrigin && !refreshResult.ok;
   }
 
   /** @type {WorktreeFact[]} */
@@ -463,17 +465,19 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     let mergeState = "unmerged";
     if (wt.branch && defaultBranchName !== null) {
       let mergedInGit = false;
-      try {
-        mergedInGit = await isMerged(io, repo, {
-          branch: wt.branch,
-          into: defaultBranchName,
-          preferOrigin: host !== "local",
-        });
-      } catch (err) {
-        if (isLocalGitFailure(err)) {
-          corrupt = true;
-        } else {
-          throw err;
+      if (!originRefreshFailed) {
+        try {
+          mergedInGit = await isMerged(io, repo, {
+            branch: wt.branch,
+            into: defaultBranchName,
+            preferOrigin: host !== "local",
+          });
+        } catch (err) {
+          if (isLocalGitFailure(err)) {
+            corrupt = true;
+          } else {
+            throw err;
+          }
         }
       }
       if (mergedInGit) {
@@ -527,6 +531,7 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
       repo,
       worktree: wt.path,
       branch: wt.branch,
+      base: defaultBranchName,
       head: wt.head,
       isMain: wt.isMain,
       isDefaultBranch,
@@ -833,6 +838,7 @@ export const command = {
             hooks: true,
             keepBranch: false,
             checked: false,
+            base: entry.base,
             ...(classification.squashMerged ? { squashMerged: true } : {}),
           },
         );

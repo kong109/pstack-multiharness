@@ -783,11 +783,15 @@ async function safeExec(io, argv) {
  * @param {string} cloneDir
  * @param {string} worktree
  * @param {string | null} recordedBranch
+ * @param {{ originRefreshFailed?: boolean }} [opts]
  * @returns {Promise<{ action: "remove" | "keep", reasons: string[], targetBranch: string | null }>}
  */
-export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranch) {
+export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranch, opts = {}) {
   /** @type {string[]} */
   const reasons = [];
+  if (opts.originRefreshFailed) {
+    reasons.push("origin base could not be refreshed");
+  }
 
   const statusRes = await safeExec(io, [
     "git",
@@ -1056,6 +1060,7 @@ export async function planGc(context, name, host, io, opts = {}) {
   for (const cloneDir of cloneDirs) {
     const entries = await listLanes(io, cloneDir, { host: name });
     let refreshedOrigin = false;
+    let originRefreshFailed = false;
     for (const entry of entries) {
       if (!entry.lane || entry.foreign) continue;
       const normWt = normalizeGitPath(entry.worktree);
@@ -1098,10 +1103,17 @@ export async function planGc(context, name, host, io, opts = {}) {
           refreshedOrigin = true;
           try {
             const base = await defaultBranch(io, cloneDir);
-            await refreshOriginBase(io, cloneDir, base);
+            const refreshResult = await refreshOriginBase(io, cloneDir, base);
+            originRefreshFailed = refreshResult.hasOrigin && !refreshResult.ok;
           } catch {}
         }
-        const safety = await evaluateOrphanSafety(io, cloneDir, entry.worktree, entry.lane.branch);
+        const safety = await evaluateOrphanSafety(
+          io,
+          cloneDir,
+          entry.worktree,
+          entry.lane.branch,
+          { originRefreshFailed },
+        );
         action = safety.action;
         reasons = safety.reasons;
         targetBranch = safety.targetBranch;

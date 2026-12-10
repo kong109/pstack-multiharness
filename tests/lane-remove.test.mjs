@@ -2449,7 +2449,7 @@ test("remote remove fails safe on force-pushed base rewind and unreachable origi
     const remote = await setupRemoteFixtures(tmp, {
       handle: "rem-origin-prefix",
       branch: "rem-origin-prefix",
-      base: "origin/release",
+      base: "main",
     });
 
     git(remote.localRepo, ["checkout", "-b", "release"]);
@@ -2459,6 +2459,8 @@ test("remote remove fails safe on force-pushed base rewind and unreachable origi
 
     git(remote.hostRepo, ["fetch", "origin", "refs/heads/release:refs/remotes/origin/release"]);
     git(remote.hostWorktree, ["reset", "--hard", "refs/remotes/origin/release"]);
+    const env = await makeContext({ cwd: remote.localRepo, rootDir: tmp, driver: remote.driver });
+    await writeLane(env.ctx.local, { ...remote.lane, base: "origin/release" });
 
     const resOriginPrefix = await runLane(["remove", "rem-origin-prefix"], {
       cwd: remote.localRepo,

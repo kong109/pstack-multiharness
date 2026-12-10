@@ -2298,6 +2298,7 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
  *   repo: string | null,
  *   host: string,
  *   branch: string | null,
+ *   base?: string | null,
  *   keepBranch: boolean,
  *   checked: boolean,
  *   squashMerged: boolean,
@@ -2410,7 +2411,7 @@ export async function finishDestructiveTeardown(context, io, plan) {
         let forceDelete = plan.checked || plan.squashMerged === true;
         if (!forceDelete && isRemote) {
           try {
-            const base = await defaultBranch(finalIo, effectiveRepo);
+            const base = plan.base || (await defaultBranch(finalIo, effectiveRepo));
             forceDelete = await isMerged(finalIo, effectiveRepo, {
               branch: plan.branch,
               into: base,
@@ -2980,6 +2981,7 @@ export async function removeLane(context, target, opts) {
     repo,
     host,
     branch,
+    base: opts.base ?? null,
     keepBranch: Boolean(opts.keepBranch),
     checked: Boolean(opts.checked),
     squashMerged: Boolean(opts.squashMerged),

@@ -263,7 +263,7 @@ const rules = [
   {
     source: "lane worktree and tab teardown",
     file: "poteto-mode/SKILL.md",
-    phrase: "Remove finished lane worktrees and lanes with `lane remove <handle>` from the controller machine",
+    phrase: "Remove finished lane worktrees and lanes that the controller created with `lane remove <handle>` from the controller machine",
   },
   {
     source: "lane worktree and tab teardown",
@@ -273,7 +273,7 @@ const rules = [
   {
     source: "lane worktree and tab teardown",
     file: "poteto-mode/playbooks/worktree-cleanup.md",
-    phrase: "Never run raw `git worktree remove` on a lane worktree or `lane remove` over SSH inside a remote host repository.",
+    phrase: "Never run raw `git worktree remove` on a lane worktree, and never run `lane remove` over SSH inside a remote host repository for a controller-created remote lane.",
   },
   {
     source: "lane worktree and tab teardown",

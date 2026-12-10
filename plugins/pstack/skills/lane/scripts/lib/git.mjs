@@ -28,7 +28,7 @@ const REALPATH_MANY_SCRIPT =
 const CLONE_PROBE_SCRIPT = [
   "(()=>{",
   'const fs=require("node:fs"),path=require("node:path"),{spawnSync}=require("node:child_process");',
-  'const req=JSON.parse(process.argv[1]);',
+  'const req=JSON.parse(Buffer.from(process.argv[1],"base64").toString("utf8"));',
   'const p=req.path,directUrl=req.directUrl||"",ghSlug=req.githubSlug||"";',
   'const write=(o)=>process.stdout.write(JSON.stringify(o));',
   'const clip=(s)=>String(s||"").slice(-16384);',
@@ -1395,17 +1395,15 @@ export async function cloneIfMissing(io, opts) {
       : null;
   const githubSlug = githubTarget ? `${githubTarget.owner}/${githubTarget.name}` : "";
   const directCloneUrl = githubSlug ? "" : url || "";
-  const probeRes = await io.exec([
-    "node",
-    "-e",
-    CLONE_PROBE_SCRIPT,
-    "--",
+  const probePayload = Buffer.from(
     JSON.stringify({
       path: targetPath,
       directUrl: directCloneUrl,
       githubSlug,
     }),
-  ]);
+    "utf8",
+  ).toString("base64");
+  const probeRes = await io.exec(["node", "-e", CLONE_PROBE_SCRIPT, "--", probePayload]);
   if (probeRes.code !== 0) {
     throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, probeRes));
   }

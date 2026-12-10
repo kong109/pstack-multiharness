@@ -2728,13 +2728,16 @@ describe("lanes.mjs", () => {
       },
     };
     await cloneIfMissing(argvCheckIo, {
-      path: join(tmp, "clone-no-empty-argv"),
+      path: join(tmp, "lane work", "clone no empty argv"),
       project: "example-org/demo-repo",
       url: "git@github.com:example-org/demo-repo.git",
     });
     expect(recordedArgvs.length).toBeGreaterThan(0);
     for (const argv of recordedArgvs) {
       expect(argv.every((arg) => arg !== "")).toBe(true);
+      const payloadArg = argv[argv.length - 1];
+      expect(payloadArg).toMatch(/^[A-Za-z0-9+/]+=*$/);
+      expect(/[\s"']/.test(payloadArg)).toBe(false);
     }
 
     const gitPlusSshHost = await makeHostIo({ ghOutput: "https" });

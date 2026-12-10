@@ -114,6 +114,12 @@ export function normalizeString(text, ctx = {}) {
   return out;
 }
 
+export function normalizeSymlinkTarget(target, ctx = {}) {
+  if (typeof target !== "string") return target;
+  const stripped = /^\\\\\?\\[A-Za-z]:\\/.test(target) ? target.slice(4) : target;
+  return normalizeString(stripped, ctx).replace(/\\/g, "/");
+}
+
 export function normalizeValue(val, ctx = {}, parentKey = null) {
   if (
     typeof val === "number" &&
@@ -124,7 +130,12 @@ export function normalizeValue(val, ctx = {}, parentKey = null) {
   ) {
     return "<TIMESTAMP>";
   }
-  if (typeof val === "string") return normalizeString(val, ctx);
+  if (typeof val === "string") {
+    if (parentKey === "symlink" && ctx.normalizeSymlinkTargets !== false) {
+      return normalizeSymlinkTarget(val, ctx);
+    }
+    return normalizeString(val, ctx);
+  }
   if (Array.isArray(val)) return val.map((item) => normalizeValue(item, ctx));
   if (val && typeof val === "object") {
     const out = {};

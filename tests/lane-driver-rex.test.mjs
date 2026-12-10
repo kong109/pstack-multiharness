@@ -18,6 +18,7 @@ import {
   selectProgramStatus,
   translateKey,
   wrapForNonPosixShell,
+  wrapPosixLoginExec,
 } from "../plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs";
 import { LaneError } from "../plugins/pstack/skills/lane/scripts/lib/errors.mjs";
 
@@ -3348,6 +3349,217 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
         expect(Date.parse(obs.activeAt)).toBeLessThanOrEqual(Date.parse(obs.now));
       }
     }
+  });
+
+  test("status() keeps /usr/bin/login foreground as null (startup, idle non-job-control shells, nested login) while detecting exec-launched agent in its own PGID", async () => {
+    const loginProc = { pid: 47720, user_id: 0, user: "root", name: "login", path: "/usr/bin/login" };
+    let mode = "login-startup-or-xonsh";
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method.endsWith("process")) {
+          if (mode === "login-startup-or-xonsh") {
+            return {
+              stdout: JSON.stringify({
+                last_exit: null,
+                child: loginProc,
+                foreground: loginProc,
+              }),
+            };
+          }
+          if (mode === "nested-login") {
+            return {
+              stdout: JSON.stringify({
+                last_exit: null,
+                child: loginProc,
+                foreground: { pid: 47800, name: "login", path: "/usr/bin/login" },
+                ancestors: [{ pid: 47725, name: "zsh", path: "/bin/zsh" }, loginProc],
+              }),
+            };
+          }
+          if (mode === "idle-shell") {
+            return {
+              stdout: JSON.stringify({
+                last_exit: null,
+                child: loginProc,
+                foreground: { pid: 47725, name: "zsh", path: "/bin/zsh", argv0: "-zsh" },
+                ancestors: [loginProc],
+              }),
+            };
+          }
+          return {
+            stdout: JSON.stringify({
+              last_exit: null,
+              child: loginProc,
+              foreground: { pid: 47900, name: "node", path: "/usr/local/bin/node" },
+              ancestors: [{ pid: 47725, name: "zsh", path: "/bin/zsh" }, loginProc],
+            }),
+          };
+        }
+        if (method.endsWith("program_status")) {
+          if (mode === "agent-working") {
+            return {
+              stdout: JSON.stringify({
+                records: [
+                  {
+                    state: "working",
+                    app: "stub",
+                    updated_at: "2026-06-01T12:00:05.900Z",
+                    owner: { pid: 47900, name: "node" },
+                  },
+                ],
+                server_time: "2026-06-01T12:00:08.200Z",
+              }),
+            };
+          }
+          return { stdout: JSON.stringify({ records: [], server_time: "2026-06-01T12:00:08.200Z" }) };
+        }
+        if (method.endsWith("title")) {
+          return { stdout: JSON.stringify({ title: "" }) };
+        }
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "session",
+      host: "macos-box",
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    expect(await driver.status(ref)).toBeNull();
+
+    mode = "nested-login";
+    expect(await driver.status(ref)).toBeNull();
+
+    mode = "idle-shell";
+    expect(await driver.status(ref)).toBeNull();
+
+    mode = "agent-unknown";
+    expect(await driver.status(ref)).toEqual({
+      state: "unknown",
+      changedAt: null,
+      activeAt: null,
+      now: "2026-06-01T12:00:08.000Z",
+      app: "node",
+    });
+
+    mode = "agent-working";
+    expect(await driver.status(ref)).toEqual({
+      state: "working",
+      changedAt: "2026-06-01T12:00:05.000Z",
+      activeAt: "2026-06-01T12:00:05.000Z",
+      now: "2026-06-01T12:00:08.000Z",
+      app: "node",
+    });
+  });
+
+  test("wrapPosixLoginExec and typePaneRun isolate top-level exec under macOS /usr/bin/login without altering non-exec or non-login panes", async () => {
+    const execCmd = "exec env CLAUDE_CONFIG_DIR=.stub /usr/local/bin/node /tmp/stub.mjs --agent stub --";
+    expect(wrapPosixLoginExec(execCmd, "zsh", "login")).toBe(`{ ( ${execCmd} ); exit $?; }`);
+    expect(wrapPosixLoginExec("FOO=1 exec claude", "/bin/bash", "/usr/bin/login")).toBe(
+      "{ ( FOO=1 exec claude ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("export A=1; exec claude", "-zsh", "login")).toBe(
+      "export A=1; { ( exec claude ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("cd /work && exec claude", "sh", "login")).toBe(
+      "cd /work && { ( exec claude ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("test -d /dev/null && exec node -e '1'", "zsh", "login")).toBe(
+      "test -d /dev/null && { ( exec node -e '1' ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("if true; then exec node -e '1'; fi", "zsh", "login")).toBe(
+      "if true; then { ( exec node -e '1' ); exit $?; }; fi",
+    );
+    expect(wrapPosixLoginExec("exec </dev/null node -e '1'", "zsh", "login")).toBe(
+      "{ ( exec </dev/null node -e '1' ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("exec node -e '1' # lane job", "zsh", "login")).toBe(
+      "{ ( exec node -e '1' ); exit $?; } # lane job",
+    );
+    expect(wrapPosixLoginExec("exec -a custom node -e '1'", "zsh", "login")).toBe(
+      "{ ( exec -a custom node -e '1' ); exit $?; }",
+    );
+
+    expect(wrapPosixLoginExec(execCmd, "zsh", "zsh")).toBe(execCmd);
+    expect(wrapPosixLoginExec(execCmd, "zsh", null)).toBe(execCmd);
+    expect(wrapPosixLoginExec(execCmd, "fish", "login")).toBe(execCmd);
+    expect(wrapPosixLoginExec("echo ready", "zsh", "login")).toBe("echo ready");
+    expect(wrapPosixLoginExec('echo "exec foo"', "zsh", "login")).toBe('echo "exec foo"');
+    expect(wrapPosixLoginExec("executable --flag", "zsh", "login")).toBe("executable --flag");
+    expect(wrapPosixLoginExec("exec >/tmp/log", "zsh", "login")).toBe("exec >/tmp/log");
+    expect(wrapPosixLoginExec("exec 2>&1", "zsh", "login")).toBe("exec 2>&1");
+    expect(wrapPosixLoginExec('(true; exec /usr/bin/printf "1234567\\n")', "zsh", "login")).toBe(
+      '(true; exec /usr/bin/printf "1234567\\n")',
+    );
+    expect(wrapPosixLoginExec('exec /usr/bin/printf "1234567\\n" | /bin/cat', "zsh", "login")).toBe(
+      'exec /usr/bin/printf "1234567\\n" | /bin/cat',
+    );
+    expect(wrapPosixLoginExec("echo hi | exec /bin/cat", "zsh", "login")).toBe("echo hi | exec /bin/cat");
+    expect(wrapPosixLoginExec("exec sleep 5 &", "zsh", "login")).toBe("exec sleep 5 &");
+
+    let childProc = { pid: 1, name: "login", path: "/usr/bin/login" };
+    const { transport, calls } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "whoami") return { stdout: JSON.stringify({ api_revision: 37 }) };
+      if (sub[0] === "api" && sub[4] === "session.new_window") {
+        return { stdout: JSON.stringify({ window_id: "window:w1", block_ids: ["block:b1"] }) };
+      }
+      if (sub[0] === "block" && sub[1] === "call" && sub[6] === "com.superlogical.terminal.process") {
+        return { stdout: JSON.stringify({ child: childProc, foreground: { pid: 2, name: "zsh" } }) };
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({
+      transport,
+      env: {},
+      defaultSession: "session:s1",
+      sleep: async () => {},
+    });
+
+    await driver.open("macos-box", {
+      name: "login-exec",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ run: execCmd }] }],
+    });
+    expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+      "send",
+      "-s",
+      "session:s1",
+      "-b",
+      "block:b1",
+      "--",
+      `{ ( ${execCmd} ); exit $?; }`,
+    ]);
+
+    calls.length = 0;
+    childProc = { pid: 2, name: "zsh", path: "/bin/zsh" };
+    await driver.open("linux-box", {
+      name: "linux-exec",
+      cwd: "/work",
+      mode: "window",
+      focus: false,
+      windows: [{ panes: [{ run: execCmd }] }],
+    });
+    expect(calls.map((c) => stripHostPrefix(c.args))).toContainEqual([
+      "send",
+      "-s",
+      "session:s1",
+      "-b",
+      "block:b1",
+      "--",
+      execCmd,
+    ]);
   });
 
   test("watch treats events strictly as wake-ups (ignores wrong event states/times) and coalesces bursts to one in-flight and one pending read", async () => {

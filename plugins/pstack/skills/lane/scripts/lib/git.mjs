@@ -22,8 +22,8 @@ const GIT_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: "0" });
 const PATH_INSPECT_SCRIPT =
   'const fs=require("node:fs");try{const s=fs.lstatSync(process.argv[1]);if(!s.isDirectory()){process.stdout.write("file");process.exit(0);}process.stdout.write(fs.readdirSync(process.argv[1]).length===0?"empty":"nonempty");}catch(e){if(e&&e.code==="ENOENT"){process.stdout.write("missing");process.exit(0);}process.stderr.write(String(e&&e.message||e));process.exit(1);}';
 
-const REALPATH_SCRIPT =
-  'const fs=require("node:fs");try{process.stdout.write(fs.realpathSync(process.argv[1]));}catch{process.exit(1);}';
+const REALPATH_MANY_SCRIPT =
+  'const fs=require("node:fs");const paths=JSON.parse(process.argv[1]);process.stdout.write(JSON.stringify(paths.map((p)=>{if(typeof p!=="string"||!p)return null;try{return fs.realpathSync.native(p);}catch{return null;}})));';
 
 const CLONE_PROBE_SCRIPT = [
   "(()=>{",
@@ -115,7 +115,7 @@ export function normalizeGitPath(p) {
  * @param {string} p
  * @returns {boolean}
  */
-function isAbsolutePathAnyOs(p) {
+export function isAbsolutePathAnyOs(p) {
   return p.startsWith("/") || /^[A-Za-z]:\//.test(p);
 }
 
@@ -209,23 +209,29 @@ export async function inspectPath(io, targetPath) {
 }
 
 /**
- * Canonicalize `targetPath` on `io` by resolving symlinks, falling back to
- * `normalizeGitPath(targetPath)` when the path does not exist or cannot be resolved.
+ * Canonicalize a batch of paths on `io` using physical symlink resolution
+ * (`fs.realpathSync.native`), falling back to `normalizeGitPath(p)` per entry
+ * when a path does not exist or cannot be resolved.
  *
  * @param {Io} io
- * @param {string} targetPath
- * @returns {Promise<string>}
+ * @param {string[]} targetPaths
+ * @returns {Promise<string[]>}
  */
-export async function realpathOnHost(io, targetPath) {
-  const norm = normalizeGitPath(targetPath);
-  if (!norm) return "";
+export async function realpathManyOnHost(io, targetPaths) {
+  const fallback = targetPaths.map((p) => normalizeGitPath(p));
+  if (targetPaths.length === 0) return [];
   try {
-    const res = await io.exec(["node", "-e", REALPATH_SCRIPT, "--", targetPath]);
+    const res = await io.exec(["node", "-e", REALPATH_MANY_SCRIPT, "--", JSON.stringify(targetPaths)]);
     if (res.code === 0 && res.stdout.length > 0) {
-      return normalizeGitPath(res.stdout);
+      const parsed = JSON.parse(res.stdout);
+      if (Array.isArray(parsed) && parsed.length === targetPaths.length) {
+        return parsed.map((val, i) =>
+          typeof val === "string" && val.length > 0 ? normalizeGitPath(val) : fallback[i],
+        );
+      }
     }
   } catch {}
-  return norm;
+  return fallback;
 }
 
 /**

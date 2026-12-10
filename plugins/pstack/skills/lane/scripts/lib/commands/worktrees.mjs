@@ -10,13 +10,14 @@ import {
   defaultBranch,
   gitDir,
   inspectPath,
+  isAbsolutePathAnyOs,
   isClean,
   isMerged,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
   probeGitDir,
-  realpathOnHost,
+  realpathManyOnHost,
   worktreeList,
 } from "../git.mjs";
 import { listPrs } from "../github.mjs";
@@ -262,10 +263,10 @@ async function resolveKeepTarget(context, rawTarget, explicitMux) {
     }
   }
 
-  if (mainRoot !== null) {
+  const normInput = normalizeGitPath(rawTarget);
+  if (mainRoot !== null && isAbsolutePathAnyOs(normInput)) {
     const project = await projectOf(context.local, mainRoot);
     const config = await context.config();
-    const normInput = normalizeGitPath(rawTarget);
     const remoteHosts = Object.keys(config.hosts ?? {})
       .filter((host) => host !== "local")
       .sort();
@@ -282,16 +283,25 @@ async function resolveKeepTarget(context, rawTarget, explicitMux) {
         if (probed === null) continue;
         if ((await projectOf(io, repo)).toLowerCase() !== project.toLowerCase()) continue;
 
-        const canonInput = await realpathOnHost(io, rawTarget);
+        const nonBareWorktrees = (await worktreeList(io, repo)).filter((wt) => !wt.bare);
+        const [canonInput, ...canonWtPaths] = await realpathManyOnHost(io, [
+          rawTarget,
+          ...nonBareWorktrees.map((wt) => wt.path),
+        ]);
         const isWin = io.os === "windows";
-        const targetNorm = isWin ? normInput.toLowerCase() : normInput;
-        const targetCanon = isWin ? canonInput.toLowerCase() : canonInput;
-        const worktrees = await worktreeList(io, repo);
-        for (const wt of worktrees) {
-          if (wt.bare) continue;
-          const wtNorm = normalizeGitPath(wt.path);
-          const wtKey = isWin ? wtNorm.toLowerCase() : wtNorm;
-          if (wtKey === targetNorm || wtKey === targetCanon) {
+        const toKey = (/** @type {string} */ p) => (isWin ? p.toLowerCase() : p);
+        const targetNorm = toKey(normInput);
+        const targetCanon = toKey(canonInput);
+        for (let i = 0; i < nonBareWorktrees.length; i++) {
+          const wt = nonBareWorktrees[i];
+          const wtNorm = toKey(normalizeGitPath(wt.path));
+          const wtCanon = toKey(canonWtPaths[i]);
+          if (
+            wtNorm === targetNorm ||
+            wtNorm === targetCanon ||
+            wtCanon === targetNorm ||
+            wtCanon === targetCanon
+          ) {
             const lane = await readLane(io, wt.path);
             if (lane && lane.host !== host) {
               throw new LaneError(

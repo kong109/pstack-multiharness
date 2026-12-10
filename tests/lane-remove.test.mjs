@@ -2596,6 +2596,90 @@ test("remote remove respects a fully qualified origin release base", async () =>
     await commitFile(remote.localRepo, "main.txt", "main only\n", "main change");
     git(remote.localRepo, ["push", "origin", "main"]);
     git(remote.hostRepo, ["fetch", "origin"]);
+    expect(result.stdout).toContain("Removed remote workspace");
+    expect(existsSync(remote.hostWorktree)).toBe(false);
+    expect(branchExistsLocal(remote.hostRepo, remote.lane.branch)).toBe(false);
+  });
+});
+
+test("remote remove base spelling and origin state matrix", async () => {
+  const mismatches = [];
+  for (const state of ["behind", "rewound", "fetch fails", "no origin"]) {
+    await withTempDir(async (tmp) => {
+      const remote = await setupRemoteFixtures(tmp);
+      const { localRepo, hostRepo, originReal, driver } = remote;
+      const root = git(hostRepo, ["rev-parse", "main"]);
+      const tips = {};
+      for (const name of ["main", "release", "origin/topic", "topic"]) {
+        git(localRepo, ["checkout", "-B", name, root]);
+        git(localRepo, ["commit", "--allow-empty", "-m", name]);
+        tips[name] = git(localRepo, ["rev-parse", "HEAD"]);
+        git(localRepo, ["push", "origin", `HEAD:refs/heads/${name}`]);
+      }
+      git(hostRepo, ["fetch", "origin"]);
+      git(hostRepo, ["branch", "release", root]);
+      if (state === "rewound") {
+        for (const name of Object.keys(tips)) git(originReal, ["update-ref", `refs/heads/${name}`, root]);
+      } else if (state === "fetch fails") {
+        git(hostRepo, ["remote", "set-url", "origin", join(tmp, "missing.git")]);
+      } else if (state === "no origin") {
+        git(hostRepo, ["config", "--remove-section", "remote.origin"]);
+      }
+
+      // The default records main. A SHA from release contributes no branch candidate.
+      // topic and origin/topic diverge so stripping the literal prefix would lose the match.
+      const rows = [
+        ["default", "main", "main", true],
+        ["branch", "release", "release", true],
+        ["qualified", "origin/release", "release", true],
+        ["origin", "origin", "main", true],
+        ["HEAD", "HEAD", "main", true],
+        ["origin/HEAD", "origin/HEAD", "main", true],
+        ["revision", "main~0", "main", true],
+        ["upstream", "main@{upstream}", "main", true],
+        ["commit", tips.release, "release", false],
+        ["literal", "origin/topic", "origin/topic", true],
+      ];
+      for (const [label, base, source, contained] of rows) {
+        for (const unpublished of [false, true]) {
+          // Each invocation starts with the same tracking refs, even after a previous fetch.
+          for (const [name, tip] of Object.entries(tips)) {
+            git(hostRepo, ["update-ref", `refs/remotes/origin/${name}`, tip]);
+          }
+          const handle = `matrix-${rows.findIndex(row => row[0] === label)}-${Number(unpublished)}`;
+          const worktree = await addWorktree(hostRepo, join(dirname(remote.hostWorktree), handle), handle, tips[source]);
+          if (unpublished) git(worktree, ["commit", "--allow-empty", "-m", "lane work"]);
+          const lane = { ...remote.lane, handle, branch: handle, base, worktree, session: null, headless: true };
+          const env = await makeContext({ cwd: localRepo, rootDir: tmp, driver, stdin: async () => "" });
+          await writeLane(await env.ctx.ioFor(lane.host, "rex"), lane);
+          await writePointer(env.ctx, lane);
+          const code = await main(["remove", handle], env.ctx);
+          const remove = state === "behind" && contained && !unpublished;
+          const stdout = env.getStdout();
+          if (code !== 0 || stdout.includes("Are you sure") !== !remove ||
+              stdout.includes("Aborted.") !== !remove || existsSync(worktree) !== !remove ||
+              branchExistsLocal(hostRepo, handle) !== !remove) {
+            mismatches.push({ state, base: label, unpublished, expected: remove ? "remove" : "prompt", code, stdout, stderr: env.getStderr() });
+          }
+        }
+      }
+    });
+  }
+  expect(mismatches).toEqual([]);
+}, 180_000);
+
+test("remote remove prompts before deleting an unpublished detached worktree tip", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp);
+    git(remote.hostWorktree, ["checkout", "--detach"]);
+    git(remote.hostWorktree, ["commit", "--allow-empty", "-m", "unpublished detached work"]);
+    const tip = git(remote.hostWorktree, ["rev-parse", "HEAD"]);
+
+    const result = await runLane(["remove", remote.lane.handle], {
+      cwd: remote.localRepo, rootDir: tmp, driver: remote.driver, stdin: async () => "",
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Are you sure");
     git(remote.hostWorktree, ["reset", "--hard", "origin/main"]);
     const tip = git(remote.hostWorktree, ["rev-parse", "HEAD"]);
     const env = await makeContext({ cwd: remote.localRepo, rootDir: tmp, driver: remote.driver });

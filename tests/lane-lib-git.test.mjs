@@ -2716,5 +2716,87 @@ describe("lanes.mjs", () => {
       "error",
       /https:\/\/github\.com\/example-org\/demo-repo\.git.*(?:no gh|gh not found|unavailable|unset)/i,
     );
+
+    /** @type {string[][]} */
+    const recordedArgvs = [];
+    const argvCheckHost = await makeHostIo({ ghOutput: "https" });
+    const argvCheckIo = {
+      ...argvCheckHost.io,
+      exec(argv, execOpts) {
+        recordedArgvs.push([...argv]);
+        return argvCheckHost.io.exec(argv, execOpts);
+      },
+    };
+    await cloneIfMissing(argvCheckIo, {
+      path: join(tmp, "clone-no-empty-argv"),
+      project: "example-org/demo-repo",
+      url: "git@github.com:example-org/demo-repo.git",
+    });
+    expect(recordedArgvs.length).toBeGreaterThan(0);
+    for (const argv of recordedArgvs) {
+      expect(argv.every((arg) => arg !== "")).toBe(true);
+    }
+
+    const gitPlusSshHost = await makeHostIo({ ghOutput: "https" });
+    await cloneIfMissing(gitPlusSshHost.io, {
+      path: join(tmp, "clone-git-plus-ssh"),
+      project: "example-org/demo-repo",
+      url: "git+ssh://git@github.com/example-org/demo-repo.git",
+    });
+    await cloneIfMissing(gitPlusSshHost.io, {
+      path: join(tmp, "clone-ssh-plus-git"),
+      project: "example-org/demo-repo",
+      url: "ssh+git://git@github.com/example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(gitPlusSshHost.logFile)).toEqual([
+      "https://github.com/example-org/demo-repo.git",
+      "https://github.com/example-org/demo-repo.git",
+    ]);
+
+    const upperSshHost = await makeHostIo({ ghOutput: "SSH" });
+    await cloneIfMissing(upperSshHost.io, {
+      path: join(tmp, "clone-upper-ssh"),
+      project: "example-org/demo-repo",
+      url: "git@github.com:example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(upperSshHost.logFile)).toEqual([
+      "https://github.com/example-org/demo-repo.git",
+    ]);
+
+    const missingGitBin = join(tmp, "missing-git-with-gh");
+    await mkdir(missingGitBin, { recursive: true });
+    await symlink(realNode, join(missingGitBin, "node"));
+    await writeFile(
+      join(missingGitBin, "gh"),
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "config" ] && [ "$2" = "get" ] && [ "$3" = "git_protocol" ] && [ "$4" = "-h" ] && [ "$5" = "github.com" ]; then',
+        '  printf "https\\n"',
+        "  exit 0",
+        "fi",
+        "exit 1",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const missingGitIo = {
+      ...local,
+      exec(argv, execOpts = {}) {
+        const resolved = argv[0] === "node" ? realNode : argv[0];
+        return local.exec([resolved, ...argv.slice(1)], {
+          ...execOpts,
+          env: { ...(execOpts.env ?? {}), PATH: missingGitBin },
+        });
+      },
+    };
+    await expectLaneError(
+      () =>
+        cloneIfMissing(missingGitIo, {
+          path: join(tmp, "clone-missing-git-github"),
+          project: "example-org/demo-repo",
+          url: "git@github.com:example-org/demo-repo.git",
+        }),
+      "error",
+      /failed to run "git":.*https:\/\/github\.com\/example-org\/demo-repo\.git.*host git_protocol: https/i,
+    );
   });
 });

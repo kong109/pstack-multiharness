@@ -28,7 +28,8 @@ const REALPATH_MANY_SCRIPT =
 const CLONE_PROBE_SCRIPT = [
   "(()=>{",
   'const fs=require("node:fs"),path=require("node:path"),{spawnSync}=require("node:child_process");',
-  'const p=process.argv[1],directUrl=process.argv[2]||"",ghSlug=process.argv[3]||"";',
+  'const req=JSON.parse(process.argv[1]);',
+  'const p=req.path,directUrl=req.directUrl||"",ghSlug=req.githubSlug||"";',
   'const write=(o)=>process.stdout.write(JSON.stringify(o));',
   'const clip=(s)=>String(s||"").slice(-16384);',
   'let state="missing";',
@@ -43,11 +44,11 @@ const CLONE_PROBE_SCRIPT = [
   '    const g=spawnSync("gh",["config","get","git_protocol","-h","github.com"],opts);',
   '    if(g.error||g.status===127||g.status===9009){ghMissing=true;}',
   '    else if(g.status===0){const v=String(g.stdout||"").trim();if(v)reportedProtocol=v;}',
-  '    cloneUrl=(reportedProtocol&&reportedProtocol.toLowerCase()==="ssh")?("git@github.com:"+ghSlug+".git"):("https://github.com/"+ghSlug+".git");',
+  '    cloneUrl=(reportedProtocol==="ssh")?("git@github.com:"+ghSlug+".git"):("https://github.com/"+ghSlug+".git");',
   "  }",
   "  if(cloneUrl){",
   '    const c=spawnSync("git",["clone",cloneUrl,p],opts);',
-  '    if(c.error){write({state,spawnError:c.error.message||String(c.error)});return;}',
+  '    if(c.error){write({state,cloned:false,cloneUrl,reportedProtocol,ghMissing,spawnError:c.error.message||String(c.error)});return;}',
   '    if(c.status===0){write({state,cloned:true,cloneUrl,reportedProtocol,ghMissing});return;}',
   '    write({state,cloned:false,cloneUrl,reportedProtocol,ghMissing,cloneCode:c.status,cloneStdout:clip(c.stdout),cloneStderr:clip(c.stderr)});return;',
   "  }",
@@ -978,7 +979,7 @@ export function parseRemoteProject(url) {
   if (!trimmed || trimmed.startsWith("file://")) return null;
 
   let repoPath = null;
-  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+  if (/^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
       repoPath = parsed.pathname;
@@ -1334,10 +1335,10 @@ function parseGitHubProject(url) {
   if (!trimmed || trimmed.startsWith("file://")) return null;
 
   let repoPath = null;
-  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+  if (/^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
-      if (!GITHUB_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+      if (!GITHUB_HOSTS.has(parsed.hostname.toLowerCase().replace(/\.$/, ""))) return null;
       repoPath = parsed.pathname;
     } catch {
       return null;
@@ -1353,7 +1354,7 @@ function parseGitHubProject(url) {
     }
     const scp = /^(?:[^@/\s]+@)?([A-Za-z0-9._-]+):(.+)$/.exec(trimmed);
     if (!scp) return null;
-    if (!GITHUB_HOSTS.has(scp[1].toLowerCase())) return null;
+    if (!GITHUB_HOSTS.has(scp[1].toLowerCase().replace(/\.$/, ""))) return null;
     repoPath = scp[2];
   }
 
@@ -1399,9 +1400,11 @@ export async function cloneIfMissing(io, opts) {
     "-e",
     CLONE_PROBE_SCRIPT,
     "--",
-    targetPath,
-    directCloneUrl,
-    githubSlug,
+    JSON.stringify({
+      path: targetPath,
+      directUrl: directCloneUrl,
+      githubSlug,
+    }),
   ]);
   if (probeRes.code !== 0) {
     throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, probeRes));
@@ -1414,8 +1417,15 @@ export async function cloneIfMissing(io, opts) {
     throw new LaneError("error", `inspect '${targetPath}' returned invalid JSON`);
   }
 
+  const protocolNote = githubSlug
+    ? ` (host git_protocol: ${probe.reportedProtocol ?? (probe.ghMissing ? "unavailable (gh not found)" : "unset")})`
+    : "";
+
   if (probe.spawnError) {
-    throw new LaneError("error", `failed to run "git": ${probe.spawnError}`);
+    const cloneContext = probe.cloneUrl
+      ? ` (git clone '${probe.cloneUrl}' into '${targetPath}'${protocolNote})`
+      : "";
+    throw new LaneError("error", `failed to run "git": ${probe.spawnError}${cloneContext}`);
   }
 
   if (probe.state === "file") {
@@ -1478,9 +1488,6 @@ export async function cloneIfMissing(io, opts) {
   }
   if (!probe.cloned) {
     const triedUrl = probe.cloneUrl || directCloneUrl;
-    const protocolNote = githubSlug
-      ? ` (host git_protocol: ${probe.reportedProtocol ?? (probe.ghMissing ? "unavailable (gh not found)" : "unset")})`
-      : "";
     throw new LaneError(
       "error",
       gitDetail(`git clone '${triedUrl}' into '${targetPath}'${protocolNote}`, {

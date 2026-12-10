@@ -246,6 +246,12 @@ const worktreeSummary = (repo, path, branch) => ({
   branch: branchTip(repo, branch) ? branch : null,
 });
 
+function deleteUnchangedBranch(repo, branch, base) {
+  if (base && branchTip(repo, branch) === base) {
+    sh("git", ["-C", repo, "branch", "-D", branch]);
+  }
+}
+
 async function releaseLane(tree, state, driver, { keep = false, discard = false } = {}, deps) {
   const { repo, path, branch, base, lane: handle } = tree;
   const actualPath = await resolveActualWorktreePath(tree, deps);
@@ -294,7 +300,7 @@ async function releaseLane(tree, state, driver, { keep = false, discard = false 
     const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
     const afterPath = await resolveActualWorktreePath(tree, deps);
     if (r.status === 0 && !afterPath) {
-      sh("git", ["-C", repo, "update-ref", "-d", `refs/heads/${branch}`, base]);
+      deleteUnchangedBranch(repo, branch, base);
       return { closed: true, worktree: { path: actualPath, removed: true, branch: branchTip(repo, branch) ? branch : null } };
     }
     return {
@@ -313,7 +319,7 @@ async function releaseLane(tree, state, driver, { keep = false, discard = false 
       worktree: { path: afterPath ?? reportPath, removed: !afterPath, branch: branchTip(repo, branch) ? branch : null },
     };
   }
-  sh("git", ["-C", repo, "update-ref", "-d", `refs/heads/${branch}`, base]);
+  deleteUnchangedBranch(repo, branch, base);
   return { closed: true, worktree: { path: reportPath, removed: true, branch: branchTip(repo, branch) ? branch : null } };
 }
 
@@ -1126,7 +1132,9 @@ export async function closeFinished(deps) {
   const failed = [];
   for (const s of open) {
     try {
-      closed.push(await close(s.name, {}, deps));
+      const res = await close(s.name, {}, deps);
+      if (res.error) failed.push(res);
+      else closed.push(res);
     } catch (error) {
       failed.push({ name: s.name, error: error?.message ?? String(error) });
     }

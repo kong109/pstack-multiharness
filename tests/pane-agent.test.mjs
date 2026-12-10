@@ -2258,3 +2258,78 @@ test("ordinary close preserves pstack/<name> when a pre_remove hook commits to i
   expect(branches(dir)).toContain("pstack/hook-commit");
   expect(gitIn(dir, "log", "-1", "--pretty=%s", "pstack/hook-commit")).toBe("pre-remove checkpoint");
 });
+
+test("ordinary close does not delete pstack/<name> when it is checked out in another worktree", async () => {
+  const dir = repo();
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n", "checked-out-a"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ name: "checked-out-a", access: "write", cwd: dir }), deps);
+  const tree = out.worktree;
+  gitIn(tree, "switch", "-q", "--detach");
+  const other = join(realpathSync(root), "other-wt");
+  gitIn(dir, "worktree", "add", "-q", other, "pstack/checked-out-a");
+  const otherHead = gitIn(other, "rev-parse", "HEAD");
+
+  const closed = await close("checked-out-a", {}, deps);
+  expect(closed).toMatchObject({
+    closed: true,
+    kept: null,
+    worktree: { path: tree, removed: true, branch: "pstack/checked-out-a" },
+  });
+  expect(existsSync(tree)).toBe(false);
+  expect(branches(dir)).toContain("pstack/checked-out-a");
+  expect(gitIn(other, "symbolic-ref", "--short", "HEAD")).toBe("pstack/checked-out-a");
+  expect(gitIn(other, "rev-parse", "HEAD")).toBe(otherHead);
+});
+
+test("close --finished lists pre_remove hook failures under failed and exits 1", async () => {
+  const dir = repo();
+  writeFileSync(join(dir, ".lane.yaml"), 'pre_remove:\n  - "exit 7"\n');
+  gitIn(dir, "add", ".lane.yaml");
+  gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "fin-hook-fail");
+
+  const parentRef = "rex:1:parent";
+  let openCount = 0;
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: parentRef },
+    open: () => `rex:1:fin-open-${++openCount}`,
+    split: () => `rex:1:fin-split-${++openCount}`,
+    isCurrent: (ref) => ref === parentRef,
+    status: (ref) => {
+      const name = ref.includes("open") ? "fin-hook-fail" : "fin-ok";
+      write("result.md", "done\n", name);
+      return obs("done", { at: 1000 });
+    },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const hookOut = await launch(options({ name: "fin-hook-fail", access: "write", cwd: dir }), deps);
+  await launch(options({ name: "fin-ok", access: "read", cwd: dir }), deps);
+
+  const printed = [];
+  const origLog = console.log;
+  console.log = (...args) => printed.push(args.join(" "));
+  let exitCode;
+  try {
+    exitCode = await main(["close", "--finished"], deps);
+  } finally {
+    console.log = origLog;
+  }
+
+  expect(exitCode).toBe(1);
+  const parsed = JSON.parse(printed.join("\n"));
+  expect(parsed.closed.map((c) => c.name)).toEqual(["fin-ok"]);
+  expect(parsed.failed).toHaveLength(1);
+  expect(parsed.failed[0]).toMatchObject({
+    name: "fin-hook-fail",
+    closed: true,
+    kept: runDir("fin-hook-fail"),
+    worktree: { path: hookOut.worktree, removed: false, branch: "pstack/fin-hook-fail" },
+  });
+  expect(parsed.failed[0].error).toMatch(/pre_remove|exit|7/i);
+  expect(existsSync(hookOut.worktree)).toBe(true);
+  expect(existsSync(runDir("fin-hook-fail"))).toBe(true);
+  expect(existsSync(runDir("fin-ok"))).toBe(false);
+});

@@ -5,7 +5,13 @@ import { UsageError } from "../cli.mjs";
 import { hostFor, resolvePlacement } from "../config.mjs";
 import { selectDriver } from "../drivers/select.mjs";
 import { LaneError } from "../errors.mjs";
-import { mainWorktreeRoot, normalizeGitPath, worktreeList } from "../git.mjs";
+import {
+  defaultBranch,
+  mainWorktreeRoot,
+  normalizeGitPath,
+  refreshOriginBase,
+  worktreeList,
+} from "../git.mjs";
 import { comeHome } from "../homecoming.mjs";
 import {
   allLanes,
@@ -777,11 +783,15 @@ async function safeExec(io, argv) {
  * @param {string} cloneDir
  * @param {string} worktree
  * @param {string | null} recordedBranch
+ * @param {{ originRefreshFailed?: boolean }} [opts]
  * @returns {Promise<{ action: "remove" | "keep", reasons: string[], targetBranch: string | null }>}
  */
-export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranch) {
+export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranch, opts = {}) {
   /** @type {string[]} */
   const reasons = [];
+  if (opts.originRefreshFailed) {
+    reasons.push("origin base could not be refreshed");
+  }
 
   const statusRes = await safeExec(io, [
     "git",
@@ -803,21 +813,42 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
     reasons.push("worktree HEAD could not be resolved");
   }
 
-  const cloneHeadRes = await safeExec(io, [
-    "git",
-    "-C",
-    cloneDir,
-    "rev-parse",
-    "--verify",
-    "--quiet",
-    "HEAD",
-  ]);
-  const cloneHead = cloneHeadRes.code === 0 ? cloneHeadRes.stdout.trim() : "";
-  if (cloneHead.length === 0) {
+  let mergeTargetLabel = "clone HEAD";
+  let mergeTargetSha = "";
+  try {
+    const base = await defaultBranch(io, cloneDir);
+    const originBaseRes = await safeExec(io, [
+      "git",
+      "-C",
+      cloneDir,
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `refs/remotes/origin/${base}`,
+    ]);
+    if (originBaseRes.code === 0 && originBaseRes.stdout.trim().length > 0) {
+      mergeTargetSha = originBaseRes.stdout.trim();
+      mergeTargetLabel = `origin/${base}`;
+    }
+  } catch {}
+
+  if (mergeTargetSha.length === 0) {
+    const cloneHeadRes = await safeExec(io, [
+      "git",
+      "-C",
+      cloneDir,
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "HEAD",
+    ]);
+    mergeTargetSha = cloneHeadRes.code === 0 ? cloneHeadRes.stdout.trim() : "";
+  }
+  if (mergeTargetSha.length === 0) {
     reasons.push("clone HEAD could not be resolved");
   }
 
-  if (worktreeHead.length > 0 && cloneHead.length > 0) {
+  if (worktreeHead.length > 0 && mergeTargetSha.length > 0) {
     const ancRes = await safeExec(io, [
       "git",
       "-C",
@@ -825,10 +856,10 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
       "merge-base",
       "--is-ancestor",
       worktreeHead,
-      cloneHead,
+      mergeTargetSha,
     ]);
     if (ancRes.code !== 0) {
-      reasons.push("worktree HEAD is not merged into clone HEAD");
+      reasons.push(`worktree HEAD is not merged into ${mergeTargetLabel}`);
     }
   }
 
@@ -891,7 +922,7 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
       continue;
     }
 
-    if (cloneHead.length > 0) {
+    if (mergeTargetSha.length > 0) {
       const tipAncRes = await safeExec(io, [
         "git",
         "-C",
@@ -899,10 +930,10 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
         "merge-base",
         "--is-ancestor",
         tip,
-        cloneHead,
+        mergeTargetSha,
       ]);
       if (tipAncRes.code !== 0) {
-        reasons.push(`branch '${branch}' is not merged into clone HEAD`);
+        reasons.push(`branch '${branch}' is not merged into ${mergeTargetLabel}`);
       }
     }
 
@@ -1028,6 +1059,8 @@ export async function planGc(context, name, host, io, opts = {}) {
 
   for (const cloneDir of cloneDirs) {
     const entries = await listLanes(io, cloneDir, { host: name });
+    let refreshedOrigin = false;
+    let originRefreshFailed = false;
     for (const entry of entries) {
       if (!entry.lane || entry.foreign) continue;
       const normWt = normalizeGitPath(entry.worktree);
@@ -1066,7 +1099,22 @@ export async function planGc(context, name, host, io, opts = {}) {
         reasons = [];
         targetBranch = entry.branch ?? entry.lane.branch ?? null;
       } else {
-        const safety = await evaluateOrphanSafety(io, cloneDir, entry.worktree, entry.lane.branch);
+        if (!refreshedOrigin) {
+          refreshedOrigin = true;
+          try {
+            const base = await defaultBranch(io, cloneDir);
+            const refreshResult = await refreshOriginBase(io, cloneDir, base);
+            originRefreshFailed =
+              refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
+          } catch {}
+        }
+        const safety = await evaluateOrphanSafety(
+          io,
+          cloneDir,
+          entry.worktree,
+          entry.lane.branch,
+          { originRefreshFailed },
+        );
         action = safety.action;
         reasons = safety.reasons;
         targetBranch = safety.targetBranch;

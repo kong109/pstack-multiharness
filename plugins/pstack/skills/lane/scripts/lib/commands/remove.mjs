@@ -17,6 +17,7 @@ import {
   mainWorktreeRoot,
   normalizeGitPath,
   probeGitDir,
+  refreshOriginBase,
 } from "../git.mjs";
 import {
   clonePath,
@@ -456,11 +457,19 @@ async function resolveComparisonBase(io, repo, laneBase, fallbackBase, opts = {}
     if (await localBranchExists(io, repo, candidate)) {
       return candidate;
     }
-    if (
-      opts.allowOriginRemote &&
-      (await branchExists(io, repo, `refs/remotes/origin/${candidate}`))
-    ) {
-      return candidate;
+    if (opts.allowOriginRemote) {
+      if (await branchExists(io, repo, `refs/remotes/origin/${candidate}`)) {
+        return candidate;
+      }
+      if (candidate.startsWith("origin/")) {
+        const stripped = candidate.slice("origin/".length);
+        if (
+          stripped.length > 0 &&
+          (await branchExists(io, repo, `refs/remotes/origin/${stripped}`))
+        ) {
+          return stripped;
+        }
+      }
     }
   }
   return fallbackBase;
@@ -1139,16 +1148,30 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
               identity.repo ?? configuredClone ?? (await mainWorktreeRoot(hostIo, worktree));
             if (await localBranchExists(hostIo, hostRepo, branch)) {
               const hostDefault = await resolveMainBranch(hostIo, hostRepo, config);
+              const laneBase =
+                typeof lane?.base === "string" && lane.base.trim().length > 0
+                  ? lane.base.trim()
+                  : null;
+              let laneRefresh = null;
+              if (laneBase) {
+                laneRefresh = await refreshOriginBase(hostIo, hostRepo, laneBase);
+              }
               const base = await resolveComparisonBase(
                 hostIo,
                 hostRepo,
-                lane?.base ?? null,
+                laneBase,
                 hostDefault,
                 { allowOriginRemote: true },
               );
+              const refreshResult =
+                laneRefresh && (base === laneBase || base === laneRefresh.shortBase)
+                  ? laneRefresh
+                  : await refreshOriginBase(hostIo, hostRepo, base);
+              const refreshFailed =
+                refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
               const merged =
-                branch === base ||
-                (await isMerged(hostIo, hostRepo, { branch, into: base }));
+                !refreshFailed &&
+                (await isMerged(hostIo, hostRepo, { branch, into: base, preferOrigin: true }));
               if (!merged) {
                 context.stdout.write(
                   `The following branches have commits not merged into their base:\n  - ${branch} (base: ${base})\n\nThis will delete the remote worktree on '${target.host}', its agent and branch.\n`,

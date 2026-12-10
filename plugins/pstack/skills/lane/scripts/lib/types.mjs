@@ -42,6 +42,7 @@
  * @property {boolean} keepBranch
  * @property {boolean} checked
  * @property {boolean} [squashMerged]
+ * @property {string | null} [base]
  * @property {boolean} [forget]
  */
 

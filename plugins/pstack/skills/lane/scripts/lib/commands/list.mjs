@@ -673,6 +673,7 @@ async function populateRemoteGitStatus(context, rows, laneForRow) {
           row.unmerged = !(await isMerged(hostIo, lane.worktree, {
             branch: "HEAD",
             into: lane.base,
+            preferOrigin: true,
           }));
         }
       } catch {

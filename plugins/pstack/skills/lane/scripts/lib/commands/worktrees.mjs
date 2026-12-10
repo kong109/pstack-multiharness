@@ -18,6 +18,7 @@ import {
   normalizeGitPath,
   probeGitDir,
   realpathManyOnHost,
+  refreshOriginBase,
   worktreeList,
 } from "../git.mjs";
 import { listPrs } from "../github.mjs";
@@ -415,6 +416,13 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     }
   }
 
+  let originRefreshFailed = false;
+  if (host !== "local" && defaultBranchName !== null) {
+    const refreshResult = await refreshOriginBase(io, repo, defaultBranchName);
+    originRefreshFailed =
+      refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
+  }
+
   /** @type {WorktreeFact[]} */
   const entries = [];
   /** @type {Lane[]} */
@@ -458,13 +466,19 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     let mergeState = "unmerged";
     if (wt.branch && defaultBranchName !== null) {
       let mergedInGit = false;
-      try {
-        mergedInGit = await isMerged(io, repo, { branch: wt.branch, into: defaultBranchName });
-      } catch (err) {
-        if (isLocalGitFailure(err)) {
-          corrupt = true;
-        } else {
-          throw err;
+      if (!originRefreshFailed) {
+        try {
+          mergedInGit = await isMerged(io, repo, {
+            branch: wt.branch,
+            into: defaultBranchName,
+            preferOrigin: host !== "local",
+          });
+        } catch (err) {
+          if (isLocalGitFailure(err)) {
+            corrupt = true;
+          } else {
+            throw err;
+          }
         }
       }
       if (mergedInGit) {
@@ -518,6 +532,7 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
       repo,
       worktree: wt.path,
       branch: wt.branch,
+      base: defaultBranchName,
       head: wt.head,
       isMain: wt.isMain,
       isDefaultBranch,
@@ -824,6 +839,7 @@ export const command = {
             hooks: true,
             keepBranch: false,
             checked: false,
+            base: entry.base,
             ...(classification.squashMerged ? { squashMerged: true } : {}),
           },
         );

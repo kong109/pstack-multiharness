@@ -734,29 +734,60 @@ export async function branchRename(io, repo, oldName, newName) {
   }
 }
 
+async function resolveOriginTrackingRef(io, repo, into) {
+  const trimmed = into.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("refs/remotes/origin/")) {
+    return (await branchExists(io, repo, trimmed)) ? trimmed : null;
+  }
+  const normalized = trimmed.startsWith("refs/heads/")
+    ? trimmed.slice("refs/heads/".length)
+    : trimmed;
+  const exactRef = `refs/remotes/origin/${normalized}`;
+  if (await branchExists(io, repo, exactRef)) {
+    return exactRef;
+  }
+  if (normalized.startsWith("origin/")) {
+    const stripped = normalized.slice("origin/".length);
+    if (stripped.length > 0) {
+      const strippedRef = `refs/remotes/origin/${stripped}`;
+      if (await branchExists(io, repo, strippedRef)) {
+        return strippedRef;
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Check whether `opts.branch` is merged into `opts.into` (resolving local ref first, else `origin/<into>`).
+ * Check whether `opts.branch` is merged into `opts.into` (resolving local ref first, else `origin/<into>`,
+ * or `refs/remotes/origin/<into>` first when `opts.preferOrigin` is true).
  *
  * @param {Io} io
  * @param {string} repo
- * @param {{ branch: string, into: string }} opts
+ * @param {{ branch: string, into: string, preferOrigin?: boolean }} opts
  * @returns {Promise<boolean>}
  */
 export async function isMerged(io, repo, opts) {
-  const { branch, into } = opts;
+  const { branch, into, preferOrigin = false } = opts;
   const branchRef = (await localBranchExists(io, repo, branch))
     ? `refs/heads/${branch}`
     : branch;
 
   let targetRef = null;
-  if (await branchExists(io, repo, `refs/heads/${into}`)) {
-    targetRef = `refs/heads/${into}`;
-  } else if (await branchExists(io, repo, into)) {
-    targetRef = into;
-  } else if (await branchExists(io, repo, `refs/remotes/origin/${into}`)) {
-    targetRef = `refs/remotes/origin/${into}`;
-  } else {
-    throw new LaneError("error", `Target ref '${into}' does not exist`);
+  if (preferOrigin) {
+    targetRef = await resolveOriginTrackingRef(io, repo, into);
+  }
+  if (targetRef === null) {
+    if (await branchExists(io, repo, `refs/heads/${into}`)) {
+      targetRef = `refs/heads/${into}`;
+    } else if (await branchExists(io, repo, into)) {
+      targetRef = into;
+    } else if (await branchExists(io, repo, `refs/remotes/origin/${into}`)) {
+      targetRef = `refs/remotes/origin/${into}`;
+    } else {
+      throw new LaneError("error", `Target ref '${into}' does not exist`);
+    }
   }
 
   const res = await runGit(
@@ -863,12 +894,12 @@ export async function listRemotes(io, repo) {
 }
 
 /**
- * Fetch from a remote, with optional `--prune` and explicit `refspec`.
+ * Fetch from a remote, with optional `--prune`, explicit `refspec`, and `timeoutMs`.
  *
  * @param {Io} io
  * @param {string} repo
  * @param {string} [remote]
- * @param {{ prune?: boolean, refspec?: string }} [opts]
+ * @param {{ prune?: boolean, refspec?: string, timeoutMs?: number }} [opts]
  * @returns {Promise<void>}
  */
 export async function fetchRemote(io, repo, remote = "origin", opts = {}) {
@@ -877,9 +908,63 @@ export async function fetchRemote(io, repo, remote = "origin", opts = {}) {
   if (opts?.prune) args.push("--prune");
   args.push(remote);
   if (opts?.refspec) args.push(opts.refspec);
-  const res = await runGit(io, repo, args);
+  const res = await runGit(
+    io,
+    repo,
+    args,
+    opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {},
+  );
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git fetch ${remote}`, res));
+  }
+}
+
+const DEFAULT_ORIGIN_REFRESH_TIMEOUT_MS = 30_000;
+
+/**
+ * Force-update `refs/remotes/origin/<base>` from `origin` with a bounded timeout.
+ * Reports whether `origin` is configured and whether a cached tracking ref already exists.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} base
+ * @param {{ timeoutMs?: number }} [opts]
+ * @returns {Promise<{ ok: boolean, hasOrigin: boolean, hasCachedRef: boolean, shortBase: string | null }>}
+ */
+export async function refreshOriginBase(io, repo, base, opts = {}) {
+  const trimmed = base.trim();
+  if (!trimmed) return { ok: false, hasOrigin: false, hasCachedRef: false, shortBase: null };
+
+  const remoteCheck = await runGit(io, repo, ["config", "--get", "remote.origin.url"], {
+    readOnly: true,
+  });
+  if (remoteCheck.code !== 0 || remoteCheck.stdout.trim().length === 0) {
+    return { ok: true, hasOrigin: false, hasCachedRef: false, shortBase: null };
+  }
+
+  let shortBase = trimmed;
+  if (shortBase.startsWith("refs/remotes/origin/")) {
+    shortBase = shortBase.slice("refs/remotes/origin/".length);
+  } else if (shortBase.startsWith("refs/heads/")) {
+    shortBase = shortBase.slice("refs/heads/".length);
+  } else if (
+    shortBase.startsWith("origin/") &&
+    !(await branchExists(io, repo, `refs/remotes/origin/${shortBase}`))
+  ) {
+    shortBase = shortBase.slice("origin/".length);
+  }
+  if (!shortBase) return { ok: false, hasOrigin: true, hasCachedRef: false, shortBase: null };
+
+  const originRef = `refs/remotes/origin/${shortBase}`;
+  const hasCachedRef = await branchExists(io, repo, originRef);
+  try {
+    await fetchRemote(io, repo, "origin", {
+      refspec: `+refs/heads/${shortBase}:${originRef}`,
+      timeoutMs: opts.timeoutMs ?? DEFAULT_ORIGIN_REFRESH_TIMEOUT_MS,
+    });
+    return { ok: true, hasOrigin: true, hasCachedRef: true, shortBase };
+  } catch {
+    return { ok: false, hasOrigin: true, hasCachedRef, shortBase };
   }
 }
 

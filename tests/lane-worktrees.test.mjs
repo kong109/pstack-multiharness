@@ -1511,4 +1511,149 @@ describe("lane worktrees", () => {
     expect(unkeepRes.code).toBe(0);
     expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
   });
+
+  test("remote worktrees --prune compares against refs/remotes/origin/<base> after fetch, not stale local base", async () => {
+    const tmp = await makeTempDir("lane-worktrees-remote-origin-base-");
+    const bareOrigin = join(tmp, "origin.git");
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await mkdir(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+    await initRepo(repoDir);
+    git(repoDir, ["remote", "set-url", "origin", bareOrigin]);
+    git(repoDir, ["push", "-u", "origin", "main"]);
+
+    await mkdir(remoteProjects, { recursive: true });
+    git(remoteProjects, ["clone", bareOrigin, "app"]);
+
+    await writeFile(join(repoDir, "upstream.txt"), "advance origin\n", "utf8");
+    git(repoDir, ["add", "upstream.txt"]);
+    git(repoDir, ["commit", "-m", "advance origin main"], {
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    });
+    git(repoDir, ["push", "origin", "main"]);
+
+    git(remoteRepo, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+
+    const wtClean = join(remoteProjects, "app__worktrees", "from-origin-clean");
+    git(remoteRepo, ["worktree", "add", "-q", "--no-track", "-b", "feat/from-origin-clean", wtClean, "refs/remotes/origin/main"]);
+
+    const wtAhead = join(remoteProjects, "app__worktrees", "from-origin-ahead");
+    git(remoteRepo, ["worktree", "add", "-q", "--no-track", "-b", "feat/from-origin-ahead", wtAhead, "refs/remotes/origin/main"]);
+    await writeFile(join(wtAhead, "ahead.txt"), "unmerged\n", "utf8");
+    git(wtAhead, ["add", "ahead.txt"]);
+    git(wtAhead, ["commit", "-m", "unmerged commit"], {
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    });
+
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const pruneRes = await harness.run(["worktrees", "--prune"]);
+    expect(pruneRes.stderr).toBe("");
+    expect(pruneRes.code).toBe(0);
+    expect(existsSync(wtClean)).toBe(false);
+    expect(existsSync(wtAhead)).toBe(true);
+  });
+
+  test("remote worktrees --prune honors custom main_branch on teardown and fails safe on rewound or unreachable origin", async () => {
+    const tmp = await makeTempDir("lane-worktrees-remote-r2-");
+    const bareOrigin = join(tmp, "origin.git");
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await mkdir(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+    await initRepo(repoDir);
+    git(repoDir, ["remote", "set-url", "origin", bareOrigin]);
+    git(repoDir, ["push", "-u", "origin", "main"]);
+
+    git(repoDir, ["checkout", "-b", "develop"]);
+    await writeFile(join(repoDir, "dev.txt"), "develop\n", "utf8");
+    git(repoDir, ["add", "dev.txt"]);
+    git(repoDir, ["commit", "-m", "develop commit"], {
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    });
+    git(repoDir, ["push", "-u", "origin", "develop"]);
+    git(repoDir, ["checkout", "main"]);
+
+    await mkdir(remoteProjects, { recursive: true });
+    git(remoteProjects, ["clone", bareOrigin, "app"]);
+    git(remoteRepo, ["fetch", "origin", "+refs/heads/develop:refs/remotes/origin/develop"]);
+
+    const wtDev = join(remoteProjects, "app__worktrees", "from-develop");
+    git(remoteRepo, [
+      "worktree",
+      "add",
+      "-q",
+      "--no-track",
+      "-b",
+      "feat/from-develop",
+      wtDev,
+      "refs/remotes/origin/develop",
+    ]);
+
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `main_branch: develop\nhosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const pruneDev = await harness.run(["worktrees", "--prune"]);
+    expect(pruneDev.stderr).toBe("");
+    expect(pruneDev.code).toBe(0);
+    expect(existsSync(wtDev)).toBe(false);
+    expect(await branchList(harness.context.local, remoteRepo)).not.toContain("feat/from-develop");
+
+    const wtRewind = join(remoteProjects, "app__worktrees", "rewound-dev");
+    git(remoteRepo, [
+      "worktree",
+      "add",
+      "-q",
+      "--no-track",
+      "-b",
+      "feat/rewound-dev",
+      wtRewind,
+      "refs/remotes/origin/develop",
+    ]);
+    git(repoDir, ["checkout", "develop"]);
+    git(repoDir, ["reset", "--hard", "HEAD~1"]);
+    git(repoDir, ["push", "--force", "origin", "develop"]);
+    git(repoDir, ["checkout", "main"]);
+
+    const pruneRewound = await harness.run(["worktrees", "--prune"]);
+    expect(pruneRewound.code).toBe(0);
+    expect(existsSync(wtRewind)).toBe(true);
+
+    git(remoteRepo, ["remote", "set-url", "origin", join(tmp, "missing-origin.git")]);
+    git(remoteRepo, [
+      "update-ref",
+      "refs/remotes/origin/develop",
+      git(wtRewind, ["rev-parse", "HEAD"]),
+    ]);
+    const pruneOffline = await harness.run(["worktrees", "--prune"]);
+    expect(pruneOffline.code).toBe(0);
+    expect(existsSync(wtRewind)).toBe(true);
+  });
 });

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -991,7 +992,6 @@ function defaultSleep(ms, signal) {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -1239,6 +1239,73 @@ export function createDriver(deps = {}) {
   const remoteClockOffsetCache = new Map();
   /** @type {Map<string, string>} */
   const workingSessionCache = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const temporarySessionsByHost = new Map();
+  const TEMP_SESSION_PREFIX = "lane-tmp-";
+  const TEMP_SESSION_RE = /^lane-tmp-[0-9a-f]{8}$/;
+
+  /**
+   * @param {string | null} host
+   * @param {string} sessionId
+   */
+  function trackTemporarySession(host, sessionId) {
+    const key = hostKey(host);
+    let set = temporarySessionsByHost.get(key);
+    if (!set) {
+      set = new Set();
+      temporarySessionsByHost.set(key, set);
+    }
+    set.add(sessionId);
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {string} sessionId
+   */
+  function untrackTemporarySession(host, sessionId) {
+    const key = hostKey(host);
+    const set = temporarySessionsByHost.get(key);
+    if (!set) return;
+    set.delete(sessionId);
+    if (set.size === 0) {
+      temporarySessionsByHost.delete(key);
+    }
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {Record<string, any>} session
+   * @returns {boolean}
+   */
+  function isTemporarySession(host, session) {
+    const id = session?.session_id ?? session?.id;
+    const label = session?.label ?? session?.name ?? "";
+    if (typeof label === "string" && TEMP_SESSION_RE.test(label)) {
+      return true;
+    }
+    const set = temporarySessionsByHost.get(hostKey(host));
+    return typeof id === "string" && Boolean(set?.has(id));
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {{ sessionId: string, temporary: boolean } | null | undefined} working
+   * @returns {Promise<void>}
+   */
+  async function releaseTemporarySession(host, working) {
+    if (!working?.temporary) return;
+    const key = hostKey(host);
+    if (workingSessionCache.get(key) === working.sessionId) {
+      workingSessionCache.delete(key);
+    }
+    try {
+      const res = await runRex(host, ["kill", working.sessionId]);
+      if (res.code !== 0 && !isNotFoundError(res)) {
+        await runRex(host, ["kill", working.sessionId]);
+      }
+    } catch {}
+    untrackTemporarySession(host, working.sessionId);
+  }
 
   /**
    * @param {string | null} host
@@ -1317,7 +1384,12 @@ export function createDriver(deps = {}) {
     const hasLocalBlock =
       host === null && typeof env.REX_BLOCK === "string" && env.REX_BLOCK.trim().length > 0;
     if (defaultSession === null && !hasLocalBlock) {
-      const first = list.find((s) => typeof (s?.session_id ?? s?.id) === "string" && (s?.session_id ?? s?.id).length > 0);
+      const first = list.find(
+        (s) =>
+          !isTemporarySession(host, s) &&
+          typeof (s?.session_id ?? s?.id) === "string" &&
+          (s?.session_id ?? s?.id).length > 0,
+      );
       const firstId = first ? (first.session_id ?? first.id) : null;
       if (firstId) {
         workingSessionCache.set(key, firstId);
@@ -1396,13 +1468,19 @@ export function createDriver(deps = {}) {
       throw new LaneError("error", "exec aborted");
     }
     for (const s of sessions) {
+      if (isTemporarySession(host, s)) continue;
       const id = s?.session_id ?? s?.id;
       if (typeof id === "string" && id.length > 0) {
         workingSessionCache.set(key, id);
         return { sessionId: id, temporary: false, fromCache: false };
       }
     }
-    const created = await runRex(host, ["api", "call", "session.create", "{}"], opts);
+    const tempLabel = `${TEMP_SESSION_PREFIX}${randomBytes(4).toString("hex")}`;
+    const created = await runRex(
+      host,
+      ["api", "call", "session.create", JSON.stringify({ label: tempLabel })],
+      opts,
+    );
     const createdJson = tryParseJson(created.stdout);
     const createdId = createdJson?.session_id ?? createdJson?.id ?? null;
     if (created.code !== 0 || typeof createdId !== "string" || createdId.length === 0) {
@@ -1411,6 +1489,7 @@ export function createDriver(deps = {}) {
         `failed to create temporary Rex session (${created.code}): ${created.stderr.trim() || created.stdout.trim()}`,
       );
     }
+    trackTemporarySession(host, createdId);
     return { sessionId: createdId, temporary: true, fromCache: false };
   }
 
@@ -1784,13 +1863,12 @@ export function createDriver(deps = {}) {
       throw new LaneError("error", "exec aborted");
     }
 
-    let working = await ensureWorkingSession(host, { signal });
+    let working =
+      typeof opts?.sessionId === "string" && opts.sessionId.length > 0
+        ? { sessionId: opts.sessionId, temporary: false, fromCache: false }
+        : await ensureWorkingSession(host, { signal });
     if (signal?.aborted) {
-      if (working.temporary) {
-        try {
-          await runRex(host, ["kill", working.sessionId]);
-        } catch {}
-      }
+      await releaseTemporarySession(host, working);
       throw new LaneError("error", "exec aborted");
     }
 
@@ -1907,6 +1985,9 @@ export function createDriver(deps = {}) {
         throw new LaneError("error", "exec aborted");
       }
       if (capRes.code !== 0) {
+        if (isNotFoundError(capRes) && workingSessionCache.get(hostKey(host)) === working.sessionId) {
+          workingSessionCache.delete(hostKey(host));
+        }
         throw new LaneError(
           "error",
           `rex capture failed (${capRes.code}): ${capRes.stderr.trim() || capRes.stdout.trim()}`,
@@ -1965,11 +2046,7 @@ export function createDriver(deps = {}) {
           await runRex(host, ["block", "close", "-s", working.sessionId, blockId]);
         } catch {}
       }
-      if (working.temporary) {
-        try {
-          await runRex(host, ["kill", working.sessionId]);
-        } catch {}
-      }
+      await releaseTemporarySession(host, working);
     }
   }
 
@@ -2078,23 +2155,29 @@ export function createDriver(deps = {}) {
           ? ["cp", "-s", sessionId, "--", localPath, remoteTarget]
           : ["cp", "--", localPath, remoteTarget];
 
-      let cpArgs = cpArgsFor(defaultSession);
-      let res = await runRex(host, cpArgs);
-      if (res.code === 0) return;
-
       let working = null;
       try {
-        if (!defaultSession && isNoSessionError(res)) {
+        let sessionId = defaultSession;
+        if (!sessionId) {
+          working = await ensureWorkingSession(host);
+          sessionId = working.sessionId;
+        }
+        let cpArgs = cpArgsFor(sessionId);
+        let res = await runRex(host, cpArgs);
+        if (res.code === 0) return;
+
+        if (!defaultSession && working && !working.temporary && (isNoSessionError(res) || isNotFoundError(res))) {
           workingSessionCache.delete(hostKey(host));
           working = await ensureWorkingSession(host, { bypassCache: true });
-          cpArgs = cpArgsFor(working.sessionId);
+          sessionId = working.sessionId;
+          cpArgs = cpArgsFor(sessionId);
           res = await runRex(host, cpArgs);
           if (res.code === 0) return;
         }
 
         if (isMissingParentDirError(res)) {
           const jsBin = jsBinFor(host);
-          const mkRes = await driver.exec(
+          const mkRes = await execInternal(
             host,
             [
               jsBin,
@@ -2103,7 +2186,7 @@ export function createDriver(deps = {}) {
               "--",
               hostPath,
             ],
-            {},
+            sessionId ? { sessionId } : {},
           );
           if (mkRes.code !== 0) {
             throw new LaneError(
@@ -2120,14 +2203,7 @@ export function createDriver(deps = {}) {
           `rex cp failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
         );
       } finally {
-        if (working?.temporary) {
-          if (workingSessionCache.get(hostKey(host)) === working.sessionId) {
-            workingSessionCache.delete(hostKey(host));
-          }
-          try {
-            await runRex(host, ["kill", working.sessionId]);
-          } catch {}
-        }
+        await releaseTemporarySession(host, working);
       }
     },
 
@@ -2314,7 +2390,9 @@ export function createDriver(deps = {}) {
             target = { kind: "existing", sessionId: cached, fromCache: true };
           } else {
             const sessions = await listSessions(host);
-            const first = sessions.find((s) => typeof (s?.session_id ?? s?.id) === "string");
+            const first = sessions.find(
+              (s) => !isTemporarySession(host, s) && typeof (s?.session_id ?? s?.id) === "string",
+            );
             const firstId = first ? (first.session_id ?? first.id) : null;
             target = firstId ? { kind: "existing", sessionId: firstId } : { kind: "create", label: null };
           }
@@ -2350,7 +2428,9 @@ export function createDriver(deps = {}) {
             ) {
               workingSessionCache.delete(hostKey(host));
               const sessions = await listSessions(host);
-              const first = sessions.find((s) => typeof (s?.session_id ?? s?.id) === "string");
+              const first = sessions.find(
+                (s) => !isTemporarySession(host, s) && typeof (s?.session_id ?? s?.id) === "string",
+              );
               const firstId = first ? (first.session_id ?? first.id) : null;
               if (!firstId) {
                 sessionId = await createSessionWithWindows(null, true);

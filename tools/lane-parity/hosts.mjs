@@ -1487,6 +1487,24 @@ export async function closePrefixedHostSessions(
 ) {
   const exclusiveIds = exclusiveSessionIds instanceof Set ? exclusiveSessionIds : new Set();
   if (mux === "rex") {
+    const isLaneTempRexSessionLabel = (label) =>
+      typeof label === "string" && /^lane-tmp-[0-9a-f]{8}$/.test(label);
+
+    const isRunCreatedRexSession = (sId, sLabel) =>
+      isPrefixedRexSessionLabel(sLabel, runPrefix) ||
+      isLaneTempRexSessionLabel(sLabel) ||
+      (Boolean(sId) && exclusiveIds.has(sId));
+
+    const isRexSessionGone = (res) => {
+      if (!res || res.code === 0) return false;
+      const msg = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+      if (/connection refused|timed out|dial |broken pipe|\beof\b/i.test(msg)) return false;
+      return (
+        res.code === 3 ||
+        /not[ _-]?found|session_not_found|no such session|unknown session|does not exist/i.test(msg)
+      );
+    };
+
     const listRexSessions = async (phase) => {
       const listRes = await driver.exec(
         muxHost,
@@ -1509,20 +1527,39 @@ export async function closePrefixedHostSessions(
       return extractRexSessions(parsed);
     };
 
-    const viewRexSession = async (sId, phase) => {
-      const viewRes = await driver.exec(
-        muxHost,
-        [
-          "rex",
-          "--autostart=false",
-          "api",
-          "call",
-          "session.view",
-          JSON.stringify({ session_id: sId }),
-        ],
-        {},
-      );
+    const isThrownTargetSessionGone = (msg, targetSessionId) => {
+      if (!targetSessionId || !isRexSessionGone({ code: 1, stderr: msg, stdout: "" })) return false;
+      if (!msg.includes(targetSessionId)) return false;
+      const mentioned = msg.match(/\bsession:[A-Za-z0-9_-]+\b/g) ?? [];
+      return mentioned.every((id) => id === targetSessionId);
+    };
+
+    const viewRexSession = async (sId, phase, { allowGone = false } = {}) => {
+      let viewRes;
+      try {
+        viewRes = await driver.exec(
+          muxHost,
+          [
+            "rex",
+            "--autostart=false",
+            "api",
+            "call",
+            "session.view",
+            JSON.stringify({ session_id: sId }),
+          ],
+          {},
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (allowGone && isThrownTargetSessionGone(msg, sId)) {
+          return null;
+        }
+        throw err;
+      }
       if (!viewRes || viewRes.code !== 0 || !String(viewRes.stdout ?? "").trim()) {
+        if (allowGone && isRexSessionGone(viewRes)) {
+          return null;
+        }
         throw new Error(
           `rex session.view(${sId}) failed during ${phase} (exit ${viewRes?.code ?? "?"}): ${(viewRes?.stderr || viewRes?.stdout || "").trim()}`,
         );
@@ -1536,13 +1573,8 @@ export async function closePrefixedHostSessions(
       }
     };
 
-    const failures = [];
-    const sessions = await listRexSessions("cleanup");
-
-    for (const s of sessions) {
-      const sId = s.id ?? s.session_id ?? s.sessionId;
-      const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
-      if (sId && isPrefixedRexSessionLabel(sLabel, runPrefix)) {
+    const destroyRexSession = async (sId, sLabel) => {
+      try {
         const destroyRes = await driver.exec(
           muxHost,
           [
@@ -1555,18 +1587,39 @@ export async function closePrefixedHostSessions(
           ],
           {},
         );
-        if (!destroyRes || destroyRes.code !== 0) {
+        if ((!destroyRes || destroyRes.code !== 0) && !isRexSessionGone(destroyRes)) {
           failures.push(
             `session.destroy(${sLabel || sId}) failed (exit ${destroyRes?.code ?? "?"}): ${(destroyRes?.stderr || destroyRes?.stdout || "").trim()}`,
           );
         }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!isRexSessionGone({ code: 1, stderr: msg, stdout: "" })) {
+          failures.push(`session.destroy(${sLabel || sId}) failed: ${msg}`);
+        }
+      }
+    };
+
+    const failures = [];
+    const sessions = await listRexSessions("cleanup");
+
+    for (const s of sessions) {
+      const sId = s.id ?? s.session_id ?? s.sessionId;
+      const sLabel = typeof s.label === "string" ? s.label : s.name ?? "";
+      if (sId && isPrefixedRexSessionLabel(sLabel, runPrefix)) {
+        await destroyRexSession(sId, sLabel);
         continue;
       }
 
       let windows = Array.isArray(s.windows) ? s.windows : null;
       if (!windows && sId) {
         try {
-          const detail = await viewRexSession(sId, "cleanup");
+          const detail = await viewRexSession(sId, "cleanup", {
+            allowGone: isRunCreatedRexSession(sId, sLabel),
+          });
+          if (detail === null) {
+            continue;
+          }
           windows = Array.isArray(detail?.windows) ? detail.windows : [];
         } catch (err) {
           failures.push(err instanceof Error ? err.message : String(err));
@@ -1581,19 +1634,30 @@ export async function closePrefixedHostSessions(
       });
       const nonMatchingCount = allWindows.length - matching.length;
 
+      const ownedSession =
+        isRunCreatedRexSession(sId, sLabel) ||
+        (isWorkrexHashedSessionLabel(sLabel) && nonMatchingCount === 0 && matching.length > 0);
+
       for (const w of matching) {
         const wId = w.id ?? w.window_id ?? w.windowId;
         const wLabel = typeof w.label === "string" ? w.label : w.name ?? "";
         if (wId && sId) {
-          const closeRes = await driver.exec(
-            muxHost,
-            ["rex", "--autostart=false", "window", "close", "-s", sId, wId],
-            {},
-          );
-          if (!closeRes || closeRes.code !== 0) {
-            failures.push(
-              `window close(${wLabel || wId}) failed (exit ${closeRes?.code ?? "?"}): ${(closeRes?.stderr || closeRes?.stdout || "").trim()}`,
+          try {
+            const closeRes = await driver.exec(
+              muxHost,
+              ["rex", "--autostart=false", "window", "close", "-s", sId, wId],
+              {},
             );
+            if ((!closeRes || closeRes.code !== 0) && !(ownedSession && isRexSessionGone(closeRes))) {
+              failures.push(
+                `window close(${wLabel || wId}) failed (exit ${closeRes?.code ?? "?"}): ${(closeRes?.stderr || closeRes?.stdout || "").trim()}`,
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!(ownedSession && isRexSessionGone({ code: 1, stderr: msg, stdout: "" }))) {
+              failures.push(`window close(${wLabel || wId}) failed: ${msg}`);
+            }
           }
         }
       }
@@ -1607,31 +1671,15 @@ export async function closePrefixedHostSessions(
         let shouldDestroyEmpty = allWindows.length === 0;
         if (!shouldDestroyEmpty) {
           try {
-            const afterView = await viewRexSession(sId, "post-window-close");
+            const afterView = await viewRexSession(sId, "post-window-close", { allowGone: true });
             const remaining = Array.isArray(afterView?.windows) ? afterView.windows : [];
-            shouldDestroyEmpty = remaining.length === 0;
+            shouldDestroyEmpty = afterView !== null && remaining.length === 0;
           } catch {
             shouldDestroyEmpty = false;
           }
         }
         if (shouldDestroyEmpty) {
-          const destroyRes = await driver.exec(
-            muxHost,
-            [
-              "rex",
-              "--autostart=false",
-              "api",
-              "call",
-              "session.destroy",
-              JSON.stringify({ session_id: sId }),
-            ],
-            {},
-          );
-          if (!destroyRes || destroyRes.code !== 0) {
-            failures.push(
-              `session.destroy(${sLabel || sId}) failed (exit ${destroyRes?.code ?? "?"}): ${(destroyRes?.stderr || destroyRes?.stdout || "").trim()}`,
-            );
-          }
+          await destroyRexSession(sId, sLabel);
         }
       }
     }
@@ -1651,10 +1699,30 @@ export async function closePrefixedHostSessions(
         survivors.push(`session:${sLabel || sId}`);
         continue;
       }
+      if (isLaneTempRexSessionLabel(sLabel)) {
+        if (!sId) {
+          survivors.push(`session:${sLabel}`);
+          continue;
+        }
+        try {
+          const detail = await viewRexSession(sId, "verification", { allowGone: true });
+          if (detail !== null) {
+            survivors.push(`session:${sLabel || sId}`);
+          }
+        } catch (err) {
+          failures.push(err instanceof Error ? err.message : String(err));
+        }
+        continue;
+      }
       let windows = Array.isArray(s.windows) ? s.windows : null;
       if (!windows && sId) {
         try {
-          const detail = await viewRexSession(sId, "verification");
+          const detail = await viewRexSession(sId, "verification", {
+            allowGone: isRunCreatedRexSession(sId, sLabel),
+          });
+          if (detail === null) {
+            continue;
+          }
           windows = Array.isArray(detail?.windows) ? detail.windows : [];
         } catch (err) {
           failures.push(err instanceof Error ? err.message : String(err));

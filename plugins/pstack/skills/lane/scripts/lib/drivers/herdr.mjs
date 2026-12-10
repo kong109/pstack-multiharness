@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { fork, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
@@ -33,6 +33,7 @@ import { LaneError } from "../errors.mjs";
  *   stderr: string,
  *   timedOut?: boolean,
  *   spawnError?: string,
+ *   createGuard?: { release: () => void, abandon: () => void },
  * }} TransportResult
  */
 
@@ -53,7 +54,7 @@ import { LaneError } from "../errors.mjs";
 
 /**
  * @typedef {{
- *   run: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal, newProcessGroup?: boolean }) => Promise<TransportResult>,
+ *   run: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal }) => Promise<TransportResult>,
  *   connectSocket: (socketPath: string, requestObj: Record<string, unknown>, handlers?: SocketHandlers) => SocketHandle,
  * }} HerdrTransport
  */
@@ -157,6 +158,7 @@ const DEFAULT_TIMINGS = Object.freeze({
   commandTimeoutMs: 30_000,
   execWaitMs: 120_000,
   execWaitGraceMs: 15_000,
+  helperLeaseMs: 60_000,
   readyTimeoutMs: 4_000,
   readyPollMs: 50,
   pasteSettleMs: 100,
@@ -184,11 +186,22 @@ const ARGV_BOOTSTRAP_EXPR =
   "Function(String.fromCharCode(114,101,113,117,105,114,101),Buffer.from(process.env.LANE_HERDR_ARGV_S,process.env.LANE_HERDR_E).toString())(require)";
 
 const REMOTE_EXEC_SCRIPT = [
-  'const { spawnSync } = require("node:child_process");',
+  'const { execFile } = require("node:child_process");',
   'const fs = require("node:fs");',
   'const os = require("node:os");',
   'const path = require("node:path");',
+  "const spills = new Set();",
+  "let child;",
+  "function expire() {",
+  '  if (child) child.kill("SIGKILL");',
+  "  process.exit(0);",
+  "}",
+  "const lease = setTimeout(expire, Number(process.env.LANE_HERDR_LEASE));",
+  'process.on("SIGHUP", expire);',
+  'process.on("SIGTERM", expire);',
+  'process.on("exit", () => { for (const f of spills) { try { fs.unlinkSync(f); } catch {} } });',
   "const cleanBaseEnv = Object.assign({}, process.env);",
+  "delete cleanBaseEnv.LANE_HERDR_LEASE;",
   "delete cleanBaseEnv.LANE_HERDR_S; delete cleanBaseEnv.LANE_HERDR_R; delete cleanBaseEnv.LANE_HERDR_P; delete cleanBaseEnv.LANE_HERDR_D; delete cleanBaseEnv.LANE_HERDR_E;",
   "function writeFramed(start, end, obj, token, maxInline) {",
   '  const b64 = Buffer.from(JSON.stringify(obj), "utf8").toString("base64");',
@@ -197,33 +210,43 @@ const REMOTE_EXEC_SCRIPT = [
   '    process.stdout.write(start + b64 + end + "\\n");',
   "  } else {",
   '    const file = path.join(os.tmpdir(), "lane-herdr-exec-" + token + ".b64");',
-  '    fs.writeFileSync(file, b64, { encoding: "utf8", mode: 0o600 });',
+  "    spills.add(file);",
+  "    try {",
+  '      fs.writeFileSync(file, b64, { encoding: "utf8", mode: 0o600 });',
+  "    } catch (err) {",
+  "      writeFramed(start, end, { workerError: String(err) });",
+  "      return;",
+  "    }",
   '    const ptr = Buffer.from(JSON.stringify({ __laneHerdrFile: file, len: b64.length }), "utf8").toString("base64");',
   '    process.stdout.write(start + ptr + end + "\\n");',
   "  }",
   "}",
   "function handleExec(p) {",
   "  const env = p.env ? Object.assign({}, cleanBaseEnv, p.env) : cleanBaseEnv;",
-  "  const opts = { cwd: p.cwd, env, shell: false, maxBuffer: 64 * 1024 * 1024 };",
-  '  if (typeof p.timeoutMs === "number" && p.timeoutMs > 0) opts.timeout = p.timeoutMs;',
-  "  const r = spawnSync(p.argv[0], p.argv.slice(1), opts);",
-  '  const timedOut = Boolean(r.error && r.error.code === "ETIMEDOUT");',
-  '  const spawnError = r.error && !timedOut ? (r.error.message || String(r.error)) : null;',
-  "  writeFramed(p.startSentinel, p.endSentinel, {",
-  '    code: typeof r.status === "number" ? r.status : null,',
-  "    signal: r.signal || null,",
-  '    stdout: r.stdout ? Buffer.from(r.stdout).toString("utf8") : "",',
-  '    stderr: r.stderr ? Buffer.from(r.stderr).toString("utf8") : "",',
-  "    timedOut,",
-  "    spawnError,",
-  "  }, p.token, p.maxInlineB64);",
+  '  const opts = { cwd: p.cwd, env, shell: false, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 };',
+  "  let timedOut = false;",
+  "  let deadline;",
+  "  child = execFile(p.argv[0], p.argv.slice(1), opts, (err, stdout, stderr) => {",
+  "    clearTimeout(deadline);",
+  "    child = null;",
+  "    writeFramed(p.startSentinel, p.endSentinel, {",
+  '      code: err ? (typeof err.code === "number" ? err.code : null) : 0,',
+  "      signal: err?.signal || null,",
+  '      stdout: stdout.toString("utf8"), stderr: stderr.toString("utf8"), timedOut,',
+  '      spawnError: typeof err?.code === "string" && !timedOut ? err.message : null,',
+  "    }, p.token, p.maxInlineB64);",
+  "  });",
+  "  child.stdin?.end();",
+  "  if (p.timeoutMs > 0) {",
+  '    deadline = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, p.timeoutMs);',
+  "  }",
   "}",
   "function handleReadChunk(req) {",
   '  const fd = fs.openSync(req.file, "r");',
   "  const buf = Buffer.alloc(req.len);",
   "  let n = 0;",
   "  try { n = fs.readSync(fd, buf, 0, req.len, req.offset); } finally { fs.closeSync(fd); }",
-  "  if (req.unlink) { try { fs.unlinkSync(req.file); } catch {} }",
+  "  if (req.unlink) { try { fs.unlinkSync(req.file); spills.delete(req.file); } catch {} }",
   '  process.stdout.write(req.start + buf.subarray(0, n).toString("utf8") + req.end + "\\n");',
   "}",
   "function handlePut(meta, dataB64) {",
@@ -271,7 +294,9 @@ const REMOTE_EXEC_SCRIPT = [
   "process.stdin.resume();",
   'process.stdin.setEncoding("utf8");',
   'process.stdin.on("data", (chunk) => {',
-  "  buf += chunk;",
+  "  lease.refresh();",
+  // A heartbeat can arrive between fragments; neither base64 alphabet contains a period.
+  '  buf += chunk.replaceAll(".", "");',
   "  const parts = buf.split(/[\\r\\n]+/);",
   '  buf = parts.pop() || "";',
   "  for (const line of parts) {",
@@ -288,7 +313,7 @@ const REMOTE_EXEC_SCRIPT = [
   '    } catch (err) { process.stderr.write(String(err)); process.exit(1); }',
   "  }",
   "});",
-  'process.stdin.on("end", () => process.exit(0));',
+  'process.stdin.on("end", expire);',
 ].join("\n");
 
 const ARGV_LAUNCHER_SCRIPT = [
@@ -854,33 +879,18 @@ function quoteCmdBin(bin) {
 /**
  * @param {string} nodeBin
  * @param {string | null} shellName
+ * @param {string} bootstrap
  * @returns {string}
  */
-function formatArgvLaunchCommand(nodeBin, shellName) {
+function formatNodeLaunchCommand(nodeBin, shellName, bootstrap) {
   const normalized = normalizeExeName(shellName);
   if (normalized === "pwsh" || normalized === "powershell") {
-    return `& ${quotePwshBin(nodeBin)} -e "${ARGV_BOOTSTRAP_EXPR}"; exit $LASTEXITCODE`;
+    return `& ${quotePwshBin(nodeBin)} -e "${bootstrap}"; exit $LASTEXITCODE`;
   }
   if (normalized === "cmd") {
-    return `${quoteCmdBin(nodeBin)} -e "${ARGV_BOOTSTRAP_EXPR}" & exit`;
+    return `${quoteCmdBin(nodeBin)} -e "${bootstrap}" & exit`;
   }
-  return `exec ${quotePosixBin(nodeBin)} -e "${ARGV_BOOTSTRAP_EXPR}"`;
-}
-
-/**
- * @param {string} nodeBin
- * @param {string | null} shellName
- * @returns {string}
- */
-function formatRemoteExecCommand(nodeBin, shellName) {
-  const normalized = normalizeExeName(shellName);
-  if (normalized === "pwsh" || normalized === "powershell") {
-    return `& ${quotePwshBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
-  }
-  if (normalized === "cmd") {
-    return `${quoteCmdBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
-  }
-  return `${quotePosixBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
+  return `exec ${quotePosixBin(nodeBin)} -e "${bootstrap}"`;
 }
 
 /**
@@ -1253,7 +1263,7 @@ export function resolveHerdrSpawnEnv(args, env, pathExists = existsSync) {
 function createDefaultTransport({ herdrBin, env, commandTimeoutMs }) {
   /**
    * @param {string[]} args
-   * @param {{ timeoutMs?: number, signal?: AbortSignal, newProcessGroup?: boolean }} [runOpts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [runOpts]
    * @returns {Promise<TransportResult>}
    */
   function run(args, runOpts = {}) {
@@ -1268,7 +1278,6 @@ function createDefaultTransport({ herdrBin, env, commandTimeoutMs }) {
       let child;
       try {
         child = spawn(herdrBin, args, {
-          detached: process.platform !== "win32" && Boolean(runOpts.newProcessGroup),
           env: spawnEnv,
           shell: false,
           stdio: ["ignore", "pipe", "pipe"],
@@ -1535,6 +1544,8 @@ export function createDriver(deps = {}) {
    *   tabId: string | null,
    *   workspaceId: string | null,
    *   paneId: string,
+   *   createGuard?: TransportResult["createGuard"],
+   *   heartbeat?: NodeJS.Timeout,
    * }} ExecHelper
    */
 
@@ -1585,10 +1596,14 @@ export function createDriver(deps = {}) {
   }
 
   async function closeExecHelper(helper) {
+    clearInterval(helper.heartbeat);
     if (execHelpers.get(hostKey(helper.host)) === helper) execHelpers.delete(hostKey(helper.host));
     try {
       const res = await runHerdr(helper.host, closeArgs(helper));
-      if (res.code === 0 || isObjectNotFoundError(res)) ownedHelpers.delete(helper);
+      if (res.code === 0 || isObjectNotFoundError(res)) {
+        helper.createGuard?.release();
+        ownedHelpers.delete(helper);
+      }
     } finally {
       if (!ownedHelpers.size && !pendingOpens) detachCleanupHooks();
     }
@@ -1602,8 +1617,13 @@ export function createDriver(deps = {}) {
   function onExit() {
     detachCleanupHooks();
     execHelpers.clear();
+    for (const helper of ownedHelpers) clearInterval(helper.heartbeat);
     if (!usesDefaultTransport) return;
     for (const helper of ownedHelpers) {
+      if (helper.createGuard) {
+        helper.createGuard.abandon();
+        continue;
+      }
       const args = herdrArgs(helper.host, closeArgs(helper), sessionName);
       spawnSync(herdrBin, args, {
         env: resolveHerdrSpawnEnv(args, env),
@@ -1675,7 +1695,7 @@ export function createDriver(deps = {}) {
   /**
    * @param {string | null} host
    * @param {string[]} args
-   * @param {{ timeoutMs?: number, signal?: AbortSignal, newProcessGroup?: boolean }} [opts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
    * @returns {Promise<TransportResult>}
    */
   function runHerdr(host, args, opts = {}) {
@@ -2003,6 +2023,37 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string} host
+   * @param {string[]} args
+   * @returns {Promise<TransportResult>}
+   */
+  async function createHelperResource(host, args) {
+    if (!usesDefaultTransport) return runHerdr(host, args);
+    const prefix = herdrArgs(host, [], sessionName);
+    const child = fork(new URL("./herdr-create.mjs", import.meta.url), [], {
+      env: resolveHerdrSpawnEnv([...prefix, ...args], env),
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      execArgv: [],
+      detached: process.platform !== "win32",
+      serialization: "json",
+    });
+    return new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code, signal) => reject(new LaneError("error", `herdr create guard exited (${signal ?? code})`)));
+      child.once("message", (reply) => {
+        child.unref();
+        child.channel?.unref?.();
+        const abandon = () => { if (child.connected) child.disconnect(); };
+        const release = () => { if (child.connected) child.send("release", () => {}); };
+        resolve({ ...reply, createGuard: { release, abandon } });
+      });
+      child.send({ bin: herdrBin, prefix, args, timeout: timings.commandTimeoutMs }, (err) => {
+        if (err) reject(err);
+      });
+    });
+  }
+
+  /**
+   * @param {string} host
    * @param {string} initKind
    * @param {string} initMetaB64
    * @param {string} initDataB64
@@ -2014,6 +2065,7 @@ export function createDriver(deps = {}) {
     /** @type {Record<string, string>} */
     const helperEnv = {
       LANE_HERDR_S: REMOTE_EXEC_SCRIPT_B64,
+      LANE_HERDR_LEASE: String(timings.helperLeaseMs),
       LANE_HERDR_P: `${initKind}:${initMetaB64}`,
       LANE_HERDR_E: "base64",
     };
@@ -2037,6 +2089,7 @@ export function createDriver(deps = {}) {
     let paneId = null;
 
     let helper;
+    let createGuard;
     let opening = true;
     pendingOpens++;
     attachCleanupHooks();
@@ -2053,7 +2106,7 @@ export function createDriver(deps = {}) {
         const createArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${labelToken}`];
         appendEnvArgs(createArgs, helperEnv);
         createArgs.push("--no-focus");
-        let created = await runHerdr(host, createArgs, { newProcessGroup: true });
+        let created = await createHelperResource(host, createArgs);
         if (created.code !== 0 && cachedWsId && isObjectNotFoundError(created)) {
           execWorkspaceCache.delete(hKey);
           const snapshot = await readSnapshot(host, { signal });
@@ -2062,7 +2115,7 @@ export function createDriver(deps = {}) {
             const retryArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${labelToken}`];
             appendEnvArgs(retryArgs, helperEnv);
             retryArgs.push("--no-focus");
-            created = await runHerdr(host, retryArgs, { newProcessGroup: true });
+            created = await createHelperResource(host, retryArgs);
           } else {
             created = null;
           }
@@ -2070,6 +2123,7 @@ export function createDriver(deps = {}) {
         if (created !== null) {
           if (created.code !== 0) failHerdr(created, "herdr tab create (exec)");
           const r = tryParseJson(created.stdout)?.result ?? {};
+          createGuard = created.createGuard;
           disposableTabId = r.tab?.tab_id ?? null;
           paneId = r.root_pane?.pane_id ?? null;
         }
@@ -2078,15 +2132,16 @@ export function createDriver(deps = {}) {
         const createArgs = ["workspace", "create", "--label", `lane-exec-${labelToken}`];
         appendEnvArgs(createArgs, helperEnv);
         createArgs.push("--no-focus");
-        const created = await runHerdr(host, createArgs, { newProcessGroup: true });
+        const created = await createHelperResource(host, createArgs);
         if (created.code !== 0) failHerdr(created, "herdr workspace create (exec)");
         const r = tryParseJson(created.stdout)?.result ?? {};
+        createGuard = created.createGuard;
         disposableWsId = r.workspace?.workspace_id ?? null;
         paneId = r.root_pane?.pane_id ?? null;
       }
 
       if (disposableTabId || disposableWsId) {
-        helper = { host, tabId: disposableTabId, workspaceId: disposableWsId, paneId };
+        helper = { host, tabId: disposableTabId, workspaceId: disposableWsId, paneId, createGuard };
         ownedHelpers.add(helper);
       }
       const interrupted = Boolean(pendingSignal) || signal?.aborted;
@@ -2097,9 +2152,22 @@ export function createDriver(deps = {}) {
       }
       execHelpers.set(hKey, helper);
       const shellName = await waitForPaneShell(host, paneId, signal);
-      const execCmd = formatRemoteExecCommand(jsBinFor(host), shellName);
+      const execCmd = formatNodeLaunchCommand(jsBinFor(host), shellName, EXEC_BOOTSTRAP_EXPR);
       const runRes = await runHerdr(host, ["pane", "run", paneId, execCmd], { signal });
       if (runRes.code !== 0) failHerdr(runRes, "herdr pane run (exec)");
+      let renewing = false;
+      helper.heartbeat = setInterval(async () => {
+        if (renewing) return;
+        renewing = true;
+        try {
+          await runHerdr(host, ["pane", "send-text", paneId, "."]);
+        } catch {
+          // If the transport stays down, the worker's own lease expires.
+        } finally {
+          renewing = false;
+        }
+      }, Math.max(1, Math.floor(timings.helperLeaseMs / 3)));
+      helper.heartbeat.unref();
       return helper;
     } catch (err) {
       if (opening) finishOpen();
@@ -2118,6 +2186,7 @@ export function createDriver(deps = {}) {
         if (isObjectNotFoundError(res)) return false;
         failHerdr(res, "herdr pane input (exec)");
       }
+      helper.heartbeat?.refresh();
     }
     return true;
   }
@@ -2231,6 +2300,8 @@ export function createDriver(deps = {}) {
       await closeExecHelper(helper);
       throw new LaneError("error", `herdr remote worker failed: ${envelope.workerError}`);
     }
+    helper.createGuard?.release();
+    delete helper.createGuard;
     return { helper, timedOut: false, envelope };
   }
 
@@ -2569,7 +2640,7 @@ export function createDriver(deps = {}) {
 
     const shellName = await waitForPaneShell(host, paneId);
     const command = hasArgv
-      ? formatArgvLaunchCommand(jsBinFor(host), shellName)
+      ? formatNodeLaunchCommand(jsBinFor(host), shellName, ARGV_BOOTSTRAP_EXPR)
       : wrapForNonPosixShell(/** @type {string} */ (pane.run), shellName);
 
     const res = await runHerdr(host, ["pane", "run", paneId, command]);

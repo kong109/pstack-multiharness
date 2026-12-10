@@ -2162,34 +2162,45 @@ describe("Herdr driver remote exec & remote put via reusable helper pane", () =>
         'const { appendFileSync, existsSync, writeFileSync } = require("node:fs");',
         'const [op, verb, id] = process.argv.slice(4);',
         'let result = {};',
-        'if (op === "api") result.snapshot = { workspaces: [{ workspace_id: "existing" }] };',
-        'if (op === "tab" && verb === "create") {',
-        '  if (process.env.STOP === "creating") process.kill(process.ppid, "SIGTERM");',
-        '  if (process.env.STOP === "group") {',
-        '    process.kill(-process.ppid, "SIGINT");',
+        'const owner = Number(process.env.CALLER_PID);',
+        'if (op === "api") result.snapshot = { workspaces: process.env.STOP === "create-exit" ? [] : [{ workspace_id: "existing" }] };',
+        'if (verb === "create") {',
+        '  if (process.env.STOP === "creating") process.kill(owner, "SIGTERM");',
+        '  if (process.env.STOP === "create-kill" || process.env.STOP === "create-exit") {',
+        '    process.kill(owner, process.env.STOP === "create-kill" ? "SIGKILL" : "SIGUSR2");',
+        '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);',
         '  }',
-        '  result = { tab: { tab_id: "owned" }, root_pane: { pane_id: "p" } };',
+        '  if (process.env.STOP === "group") {',
+        '    process.kill(-owner, "SIGINT");',
+        '  }',
+        '  result = { [op]: { [op + "_id"]: "owned" }, root_pane: { pane_id: "p" } };',
         '}',
         'if (verb === "process-info") {',
-        '  if (process.env.STOP === "startup") process.kill(process.ppid, "SIGTERM");',
+        '  if (process.env.STOP === "startup") process.kill(owner, "SIGTERM");',
+        '  if (process.env.STOP === "startup-kill") process.kill(owner, "SIGKILL");',
         '  result.process_info = { foreground_processes: [{ pid: 1, name: "bash" }] };',
         '}',
+        'if (verb === "run" && process.env.STOP === "startup-close-fail") process.exit(1);',
         'if (verb === "wait-output") {',
         '  const end = process.argv[process.argv.indexOf("--match") + 1];',
         '  const data = Buffer.from(JSON.stringify({code: 0})).toString("base64");',
         '  result.read = { text: end.replace("_E_", "_S_") + data + end, truncated: false };',
         '}',
-        'if (verb === "close" && process.env.STOP === "retry-close" && !existsSync(process.env.LOG + ".failed")) { writeFileSync(process.env.LOG + ".failed", ""); process.exit(1); }',
+        'if (verb === "close" && ["retry-close", "startup-close-fail", "create-kill"].includes(process.env.STOP) && !existsSync(process.env.LOG + ".failed")) { writeFileSync(process.env.LOG + ".failed", ""); process.exit(1); }',
         'if (verb === "close") appendFileSync(process.env.LOG, JSON.stringify([op, id]) + "\\n");',
         'console.log(JSON.stringify({ result }));',
       ].join("\n"), { mode: 0o755 });
-      for (const stop of ["group", "creating", "startup", "exit", "SIGINT", "SIGHUP", "SIGQUIT", "natural", "retry-close"]) {
+      for (const stop of ["startup-close-fail", "create-kill", "create-exit", "startup-kill", "group", "creating", "startup", "exit", "SIGINT", "SIGHUP", "SIGQUIT", "natural", "retry-close"]) {
         const log = join(dir, stop);
         await writeFile(log, "");
         const action = stop === "exit" ? "process.exit(17)" :
           ["SIGINT", "SIGHUP", "SIGQUIT"].includes(stop) ? "process.kill(process.pid, process.env.STOP); setInterval(() => {}, 1000)" : "";
         const probe = `import {createDriver} from ${JSON.stringify(moduleUrl)};
-          await createDriver({herdrBin: process.env.CLI}).exec("host", ["true"]); ${action}`;
+          process.env.CALLER_PID = String(process.pid);
+          process.once("SIGUSR2", () => process.exit(17));
+          try { await createDriver({herdrBin: process.env.CLI}).exec("host", ["true"]); }
+          catch (err) { if (process.env.STOP !== "startup-close-fail") throw err; process.exitCode = 19; }
+          ${action}`;
         const child = spawn("node", ["--input-type=module", "-e", probe], {
           env: { ...process.env, STOP: stop, LOG: log, CLI: cli },
           detached: true,
@@ -2200,9 +2211,15 @@ describe("Herdr driver remote exec & remote put via reusable helper pane", () =>
           child.once("error", reject);
           child.once("exit", (code, signal) => resolve(signal ?? code));
         });
-        const expected = { group: "SIGINT", creating: "SIGTERM", startup: "SIGTERM", "retry-close": 0, exit: 17, SIGINT: "SIGINT", SIGHUP: "SIGHUP", SIGQUIT: "SIGQUIT", natural: 0 };
+        const expected = { "startup-close-fail": 19, "create-kill": "SIGKILL", "create-exit": 17, "startup-kill": "SIGKILL", group: "SIGINT", creating: "SIGTERM", startup: "SIGTERM", "retry-close": 0, exit: 17, SIGINT: "SIGINT", SIGHUP: "SIGHUP", SIGQUIT: "SIGQUIT", natural: 0 };
         expect(result).toBe(expected[stop]);
-        expect((await readFile(log, "utf8")).trim()).toBe('["tab","owned"]');
+        const deadline = Date.now() + 2000;
+        let closed = (await readFile(log, "utf8")).trim();
+        while (!closed && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          closed = (await readFile(log, "utf8")).trim();
+        }
+        expect(closed).toBe(JSON.stringify([stop === "create-exit" ? "workspace" : "tab", "owned"]));
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -2322,6 +2339,17 @@ describe("Herdr driver remote exec & remote put via reusable helper pane", () =>
         { cwd: tmp, env: { K2: "ok" } },
       );
       expect(r2).toEqual({ code: 3, stdout: "second-ok", stderr: "e2" });
+
+      const eof = await driver.exec("remote-e2e", [
+        process.execPath, "-e", 'process.stdin.on("end", () => process.stdout.write("eof")); process.stdin.resume()',
+      ], { timeoutMs: 2_000 });
+      expect(eof).toEqual({ code: 0, stdout: "eof", stderr: "" });
+      const timed = await driver.exec("remote-e2e", [process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+        timeoutMs: 100,
+      });
+      expect(timed.code).toBe(1);
+      expect(timed.stderr).toContain("timed out");
+      await expect(driver.exec("remote-e2e", [join(tmp, "missing-executable")])).rejects.toThrow(LaneError);
 
       const bigStr = "A".repeat(45_000) + "TAIL";
       const rBig = await driver.exec(

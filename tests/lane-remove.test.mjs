@@ -2401,3 +2401,77 @@ test("remote remove compares against refs/remotes/origin/<base> after fetch, not
     expect(branchExistsLocal(remote.hostRepo, "rem-origin-ahead")).toBe(false);
   });
 }, 15_000);
+
+test("remote remove fails safe on force-pushed base rewind and unreachable origin, and resolves origin/<branch> base", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, {
+      handle: "rem-rewind",
+      branch: "rem-rewind",
+    });
+
+    await commitFile(remote.localRepo, "rewound.txt", "will be rewound\n", "commit to rewind");
+    git(remote.localRepo, ["push", "origin", "main"]);
+    git(remote.hostRepo, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+    git(remote.hostWorktree, ["reset", "--hard", "refs/remotes/origin/main"]);
+
+    git(remote.localRepo, ["reset", "--hard", "HEAD~1"]);
+    git(remote.localRepo, ["push", "--force", "origin", "main"]);
+
+    const resRewound = await runLane(["remove", "rem-rewind"], {
+      cwd: remote.localRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+      stdin: async () => "",
+    });
+    expect(resRewound.code).toBe(0);
+    expect(resRewound.stdout).toContain("Are you sure you want to continue?");
+    expect(resRewound.stdout).toContain("Aborted.");
+    expect(existsSync(remote.hostWorktree)).toBe(true);
+    expect(branchExistsLocal(remote.hostRepo, "rem-rewind")).toBe(true);
+
+    git(remote.hostRepo, ["remote", "set-url", "origin", join(tmp, "missing-origin.git")]);
+    git(remote.hostRepo, ["update-ref", "refs/remotes/origin/main", git(remote.hostWorktree, ["rev-parse", "HEAD"])]);
+
+    const resOffline = await runLane(["remove", "rem-rewind"], {
+      cwd: remote.localRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+      stdin: async () => "",
+    });
+    expect(resOffline.code).toBe(0);
+    expect(resOffline.stdout).toContain("Are you sure you want to continue?");
+    expect(resOffline.stdout).toContain("Aborted.");
+    expect(existsSync(remote.hostWorktree)).toBe(true);
+    expect(branchExistsLocal(remote.hostRepo, "rem-rewind")).toBe(true);
+  });
+
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, {
+      handle: "rem-origin-prefix",
+      branch: "rem-origin-prefix",
+      base: "origin/release",
+    });
+
+    git(remote.localRepo, ["checkout", "-b", "release"]);
+    await commitFile(remote.localRepo, "rel.txt", "release commit\n", "release commit");
+    git(remote.localRepo, ["push", "-u", "origin", "release"]);
+    git(remote.localRepo, ["checkout", "main"]);
+
+    git(remote.hostRepo, ["fetch", "origin", "refs/heads/release:refs/remotes/origin/release"]);
+    git(remote.hostWorktree, ["reset", "--hard", "refs/remotes/origin/release"]);
+
+    const resOriginPrefix = await runLane(["remove", "rem-origin-prefix"], {
+      cwd: remote.localRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+      stdin: async () => "",
+    });
+    expect(resOriginPrefix.code).toBe(0);
+    expect(resOriginPrefix.stdout).not.toContain("Are you sure you want to continue?");
+    expect(resOriginPrefix.stdout).toContain(
+      "✓ Removed remote workspace 'rem-origin-prefix' from 'box'\n",
+    );
+    expect(existsSync(remote.hostWorktree)).toBe(false);
+    expect(branchExistsLocal(remote.hostRepo, "rem-origin-prefix")).toBe(false);
+  });
+}, 15_000);

@@ -570,6 +570,21 @@ describe("git.mjs", () => {
     expect(
       await isMerged(io, clone, { branch: "from-origin", into: "main", preferOrigin: true }),
     ).toBe(true);
+
+    await git(io, up, ["branch", "literal", "main"]);
+    await git(io, up, ["push", "origin", "literal"]);
+    await git(io, up, ["checkout", "-b", "origin/literal"]);
+    await writeFile(join(up, "lit.txt"), "literal\n", "utf8");
+    await git(io, up, ["add", "lit.txt"]);
+    await git(io, up, ["commit", "-m", "literal origin/ branch"]);
+    await git(io, up, ["push", "origin", "origin/literal"]);
+    await git(io, clone, ["fetch", "origin", "+refs/heads/literal:refs/remotes/origin/literal"]);
+    await git(io, clone, ["fetch", "origin", "+refs/heads/origin/literal:refs/remotes/origin/origin/literal"]);
+    await git(io, clone, ["branch", "on-literal", "refs/remotes/origin/origin/literal"]);
+
+    expect(
+      await isMerged(io, clone, { branch: "on-literal", into: "origin/literal", preferOrigin: true }),
+    ).toBe(true);
   });
 
   test("isClean detects clean, staged, unstaged, untracked, mixed, and skips rename source starting with '?? '", async () => {

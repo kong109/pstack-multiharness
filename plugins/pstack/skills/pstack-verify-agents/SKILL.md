@@ -32,7 +32,7 @@ A new harness is an entry in [`harnesses.json`](../poteto-mode/scripts/harnesses
 4. `promptFirst` and `prompt`. Set them from how the TUI takes its first message.
 5. `access`. `read` and `write` give the flags that stop the TUI from asking for approval. Use the harness's documented auto-approve flag. If it has no such flag, the seat will show as `blocked` in step 4. Report that as a gap instead of working around it.
 6. `runDir`. Use the flag that grants access to an extra directory, or `[]` if there is none.
-7. `lane` has no `setup` or `docs` commands and reads agent state from the multiplexer driver instead of status hooks. Verify that the multiplexer driver reports the harness's status, and add a profile in [`plugins/pstack/skills/lane/scripts/lib/agents.mjs`](../lane/scripts/lib/agents.mjs) if the harness needs prompt, resume, or fork handling.
+7. `lane` has no `setup` or `docs` commands and reads agent state from the multiplexer driver instead of status hooks. Verify that the multiplexer driver reports the harness's status for `lane status` to report it as done, and add a profile in [`plugins/pstack/skills/lane/scripts/lib/agents.mjs`](../lane/scripts/lib/agents.mjs) if the harness needs prompt, resume, or fork handling.
 
 Add a test case to `tests/resolve-models.test.mjs` for the new provider mapping. Then run `bun test tests/resolve-models.test.mjs tests/pane-agent.test.mjs`.
 
@@ -57,9 +57,9 @@ Launch a Claude Code coordinator in its own `lane` worktree and Rex session from
 cd <sandbox> && lane add verify-<time> --name verify-coordinator --session --background --local --agent "env PSTACK_PANES_DIR=<run>/panes claude" --prompt-file <run>/brief.md
 ```
 
-If a `verify-coordinator` worktree is left from an aborted run, remove it first with `lane remove verify-coordinator --keep-branch`, and run one verification at a time. `--name verify-coordinator` keeps the worktree at the same path on every run, so Claude Code asks whether to trust the folder only the first time. A new path per run brings the trust prompt back each time, and the coordinator waits on it with "No, exit" selected. `--session` gives the coordinator a Rex session of its own, so a rename by its session hook leaves the user's session alone. `PSTACK_PANES_DIR` makes its pane agents write state where the recorder reads it. Then wait for it in the background with `cd <sandbox> && lane wait verify-coordinator --status done --timeout 3600`. `lane wait` looks only in the repository of its working directory, so run it from the sandbox.
+If a `verify-coordinator` worktree is left from an aborted run, remove it first with `lane remove verify-coordinator --keep-branch`, and run one verification at a time. `--name verify-coordinator` keeps the worktree at the same path on every run, so Claude Code asks whether to trust the folder only the first time. A new path per run brings the trust prompt back each time, and the coordinator waits on it with "No, exit" selected. `--session` gives the coordinator a Rex session of its own, so a rename by its session hook leaves the user's session alone. `PSTACK_PANES_DIR` makes its pane agents write state where the recorder reads it. Then wait for it in the background with `cd <sandbox> && lane wait verify-coordinator --status done --timeout 3600`.
 
-While it runs, do not answer for it. Check in only when the recorder log shows a `waiting` status or a tab icon that stays on waiting for more than a minute. Then read that seat's screen with `PSTACK_PANES_DIR=<run>/panes node <poteto-mode>/scripts/pane-agent.mjs peek --name <seat>`. A dialog a pstack instruction should have handled is a finding. Answer it the way the instructions say, and record that you did.
+While it runs, do not answer for it. Check in only when the recorder log shows a `waiting` status that lasts for more than a minute. Then read that seat's screen with `PSTACK_PANES_DIR=<run>/panes node <poteto-mode>/scripts/pane-agent.mjs peek --name <seat>`. A dialog a pstack instruction should have handled is a finding. Answer it the way the instructions say, and record that you did.
 
 For each seat, read its screen once while it works and note the model and effort line the harness shows. The judge cannot see the screen, and a seat's claim about its own model does not count.
 
@@ -76,7 +76,7 @@ node verify-agents.mjs judge --log <run>/log.jsonl <entries>
 - `launched`. The seat ran as a pane agent. A native Claude seat counts too, because in Rex with `lane` a write seat runs on the pane route.
 - `effort`. The seat ran at the planned effort.
 - `lane`. A write seat's worktree came from `lane`, not from plain git.
-- `tabShown`, `tabDone`, and `tabStayedDone`. The seat's tab appeared, its label reached the done icon, and nothing changed it after that.
+- `tabShown`. The seat's tab appeared in Rex.
 - `statusDone`. `lane` recorded the seat as done.
 - `result`. The seat wrote its report.
 

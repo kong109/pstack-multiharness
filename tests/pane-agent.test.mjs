@@ -1775,3 +1775,293 @@ test("selfState rejects duplicate split siblings and cross-mux prefix collisions
   await expect(selfState({ driverFor: driverMap({ rex, tmux }), env: { ...rexEnv(), ...tmuxEnv() }, clock: fakeClock() }))
     .rejects.toThrow("More than one live pane agent claims this pane (seat, seat-fix)");
 });
+
+test("write launch via lane succeeds when process stdin is piped with text", () => {
+  const dir = repo();
+  const runnerScript = join(root, "piped-launch.mjs");
+  const testDriverUrl = new URL("../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs", import.meta.url).href;
+  const paneAgentUrl = new URL("../plugins/pstack/skills/poteto-mode/scripts/pane-agent.mjs", import.meta.url).href;
+  writeFileSync(runnerScript, `
+    import { createTestDriver } from ${JSON.stringify(testDriverUrl)};
+    import { launch, close } from ${JSON.stringify(paneAgentUrl)};
+    const base = createTestDriver({ id: "rex", available: true });
+    const live = new Set();
+    const driver = {
+      ...base,
+      async open() { const ref = "rex:ref:piped-1"; live.add(ref); return ref; },
+      async alive(ref) { return live.has(ref); },
+      async close(ref) { live.delete(ref); },
+    };
+    const deps = {
+      driverFor: async () => driver,
+      env: {
+        HOME: ${JSON.stringify(join(root, "home"))},
+        XDG_CONFIG_HOME: ${JSON.stringify(join(root, "xdg-config"))},
+        XDG_STATE_HOME: ${JSON.stringify(join(root, "xdg-state"))},
+        PSTACK_PANES_DIR: ${JSON.stringify(panesDir())},
+        REX_SESSION: "session:s1",
+        REX_BLOCK: ${JSON.stringify(rexSelf)},
+        REX_SERVER: "unix:///rex.sock",
+        PATH: process.env.PATH,
+      },
+      clock: { now: () => 0, sleep: async () => {} },
+    };
+    const out = await launch({
+      name: "piped-a", harness: "codex", model: "gpt-6.1-sol", effort: "xhigh",
+      access: "write", brief: ${JSON.stringify(brief)}, cwd: ${JSON.stringify(dir)}, wait: false,
+    }, deps);
+    const closed = await close("piped-a", {}, deps);
+    console.log(JSON.stringify({ out, closed }));
+  `);
+  const res = spawnSync("node", [runnerScript], {
+    input: "some piped text\n",
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  expect(res.stderr).not.toContain("Cannot use --agent when stdin is piped");
+  expect(res.status).toBe(0);
+  const parsed = JSON.parse(res.stdout);
+  expect(parsed.out).toMatchObject({ name: "piped-a", launched: true });
+  expect(parsed.closed).toMatchObject({ closed: true, worktree: { removed: true, branch: null } });
+});
+
+test("ordinary close preserves an existing branch the worker switched to while removing pstack/<name> and worktree", async () => {
+  const dir = repo();
+  gitIn(dir, "branch", "keepme");
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ access: "write", cwd: dir }), deps);
+  const tree = out.worktree;
+  gitIn(tree, "checkout", "-q", "keepme");
+
+  const closed = await close("arena-a", {}, deps);
+  expect(closed).toMatchObject({ closed: true, kept: null, worktree: { path: tree, removed: true, branch: null } });
+  expect(existsSync(tree)).toBe(false);
+  expect(branches(dir)).toEqual(["keepme", "main"]);
+});
+
+test("ordinary close closes the pane before checking cleanliness so edits flushed on shutdown are preserved", async () => {
+  const dir = repo();
+  let tree = null;
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n"); return obs("done", { at: 1000 }); },
+    close: () => {
+      if (tree && existsSync(tree)) writeFileSync(join(tree, "flushed.txt"), "saved on exit\n");
+    },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ access: "write", cwd: dir }), deps);
+  tree = out.worktree;
+
+  const closed = await close("arena-a", {}, deps);
+  expect(closed).toMatchObject({ closed: true, kept: null, worktree: { path: tree, removed: false, branch: "pstack/arena-a" } });
+  expect(existsSync(join(tree, "flushed.txt"))).toBe(true);
+  expect(readFileSync(join(tree, "flushed.txt"), "utf8")).toBe("saved on exit\n");
+});
+
+test("ordinary close still closes the pane via driver when worktree dir was already deleted, and retains state if driver.close fails", async () => {
+  const dir = repo();
+  let closeThrows = false;
+  let aliveVal = true;
+  const { driver, calls } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n"); return obs("done", { at: 1000 }); },
+    alive: () => aliveVal,
+    close: () => {
+      if (closeThrows) throw new Error("rex unreachable");
+      aliveVal = false;
+    },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ access: "write", cwd: dir }), deps);
+  const tree = out.worktree;
+  gitIn(dir, "worktree", "remove", "--force", tree);
+  expect(existsSync(tree)).toBe(false);
+
+  closeThrows = true;
+  const failed = await close("arena-a", {}, deps);
+  expect(failed).toMatchObject({ closed: false, kept: runDir(), worktree: { path: tree, removed: true } });
+  expect(existsSync(runDir())).toBe(true);
+
+  closeThrows = false;
+  const closed = await close("arena-a", {}, deps);
+  expect(closed).toMatchObject({ closed: true, kept: null, worktree: { path: tree, removed: true, branch: null } });
+  expect(calls.close.length).toBeGreaterThanOrEqual(2);
+  expect(aliveVal).toBe(false);
+  expect(existsSync(runDir())).toBe(false);
+  expect(branches(dir)).toEqual(["main"]);
+});
+
+test("ordinary close removes an unused worktree launched from an unmerged feature branch", async () => {
+  const dir = repo();
+  gitIn(dir, "checkout", "-q", "-b", "feature/wip");
+  writeFileSync(join(dir, "feat.txt"), "wip\n");
+  gitIn(dir, "add", "feat.txt");
+  gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "wip");
+
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ access: "write", cwd: dir }), deps);
+  const tree = out.worktree;
+
+  const closed = await close("arena-a", {}, deps);
+  expect(closed).toMatchObject({ closed: true, kept: null, worktree: { path: tree, removed: true, branch: null } });
+  expect(existsSync(tree)).toBe(false);
+  expect(branches(dir)).toEqual(["feature/wip", "main"]);
+});
+
+test("close and close --discard surface pre_remove hook failures, retain state.run, and succeed on retry after fixing the hook", async () => {
+  const dir = repo();
+  for (const discard of [false, true]) {
+    const name = discard ? "hook-discard" : "hook-plain";
+    const flagFile = join(root, `allow-remove-${name}`);
+    writeFileSync(join(dir, ".lane.yaml"), `pre_remove:\n  - "test -f '${flagFile}' || exit 7"\n`);
+    gitIn(dir, "add", ".lane.yaml");
+    gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", `hook-${name}`);
+
+    const { driver } = makeDriver("rex", {
+      adopt: { [rexSelf]: "rex:1:parent" },
+      status: () => { write("result.md", "done\n", name); return obs("done", { at: 1000 }); },
+    });
+    const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+    const out = await launch(options({ name, access: "write", cwd: dir }), deps);
+    const tree = out.worktree;
+    if (discard) writeFileSync(join(tree, "dirty.txt"), "dirty\n");
+
+    const first = await close(name, { discard }, deps);
+    expect(first).toMatchObject({ closed: true, kept: runDir(name), worktree: { path: tree, removed: false } });
+    expect(first.error).toMatch(/pre_remove|exit|7/i);
+    expect(existsSync(runDir(name))).toBe(true);
+    expect(existsSync(tree)).toBe(true);
+
+    writeFileSync(flagFile, "ok\n");
+    const retry = await close(name, { discard }, deps);
+    expect(retry).toMatchObject({ closed: true, kept: null, worktree: { path: tree, removed: true, branch: null } });
+    expect(retry.error).toBeUndefined();
+    expect(existsSync(runDir(name))).toBe(false);
+    expect(existsSync(tree)).toBe(false);
+  }
+});
+
+test("legacy plain-git worktree state.json is rejected on all operations without deleting state or worktree", async () => {
+  const dir = repo();
+  const tree = `${dir}__worktrees/pstack-legacy-git`;
+  gitIn(dir, "worktree", "add", "-q", "-b", "pstack/legacy-git", tree, "HEAD");
+  const run = runDir("legacy-git");
+  mkdirSync(run, { recursive: true, mode: 0o700 });
+  const stateFile = join(run, "state.json");
+  writeFileSync(stateFile, JSON.stringify({
+    name: "legacy-git",
+    mux: "rex",
+    harness: "codex",
+    model: "gpt-6.1-sol",
+    effort: "xhigh",
+    access: "write",
+    run,
+    cwd: tree,
+    worktree: { repo: dir, path: tree, branch: "pstack/legacy-git", base: gitIn(dir, "rev-parse", "HEAD"), cwd: tree },
+    parent: { mux: "rex", pane: "rex:1:parent" },
+    ids: { pane: "rex:1:legacy-git-pane" },
+    startedAt: new Date().toISOString(),
+  }));
+  const { driver } = makeDriver("rex");
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+
+  for (const call of [
+    () => close("legacy-git", {}, deps),
+    () => close("legacy-git", { discard: true }, deps),
+    () => waitFor("legacy-git", {}, deps),
+    () => send("legacy-git", { text: "hi" }, deps),
+    () => peek("legacy-git", deps),
+  ]) {
+    await expect(call()).rejects.toThrow(/legacy plain-git worktree.*git -C .* worktree remove/);
+  }
+  expect(existsSync(stateFile)).toBe(true);
+  expect(existsSync(tree)).toBe(true);
+});
+
+test("selfState rejects live legacy workrex and plain-git worktree records before nested launch opens a child pane", async () => {
+  const dir = repo();
+  for (const [name, worktree, pattern] of [
+    ["legacy-wx-self", { repo: dir, path: `${dir}__worktrees/pstack-legacy-wx-self`, branch: "pstack/legacy-wx-self", base: "HEAD", workrex: "pstack-legacy-wx-self" }, /legacy Workrex/],
+    ["legacy-git-self", { repo: dir, path: `${dir}__worktrees/pstack-legacy-git-self`, branch: "pstack/legacy-git-self", base: "HEAD", cwd: `${dir}__worktrees/pstack-legacy-git-self` }, /legacy plain-git worktree/],
+  ]) {
+    rmSync(panesDir(), { recursive: true, force: true });
+    mkdirSync(runDir(name), { recursive: true, mode: 0o700 });
+    const paneRef = `rex:1:${name}`;
+    writeFileSync(join(runDir(name), "state.json"), JSON.stringify({
+      name, mux: "rex", harness: "codex", model: "gpt-6.1-sol", effort: "xhigh", access: "write",
+      run: runDir(name), cwd: dir, worktree, ids: { pane: paneRef }, startedAt: new Date().toISOString(),
+    }));
+    const { driver, calls } = makeDriver("rex", {
+      alive: (ref) => ref === paneRef,
+      isCurrent: (ref) => ref === paneRef,
+    });
+    const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+    await expect(launch(options({ name: "child", cwd: dir }), deps)).rejects.toThrow(pattern);
+    expect(calls.open).toEqual([]);
+    expect(calls.split).toEqual([]);
+  }
+});
+
+test("write launch fails cleanly before creating worktree or pane when .lane.yaml has no <agent> pane or hardcodes another harness", async () => {
+  const dir = repo();
+  for (const [label, yaml] of [
+    ["no-agent", "panes:\n  - command: vim\n  - split: horizontal\n    command: htop\n"],
+    ["other-harness", "panes:\n  - command: claude\n"],
+  ]) {
+    writeFileSync(join(dir, ".lane.yaml"), yaml);
+    gitIn(dir, "add", ".lane.yaml");
+    gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", label);
+
+    const { driver, calls } = makeDriver("rex", { adopt: { [rexSelf]: "rex:1:parent" } });
+    const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+    const name = `bad-${label}`;
+    await expect(launch(options({ name, harness: "codex", model: "gpt-6.1-sol", access: "write", cwd: dir }), deps))
+      .rejects.toThrow(/has no pane that runs the requested agent \(codex\)/);
+    expect(calls.open).toEqual([]);
+    expect(calls.split).toEqual([]);
+    expect(existsSync(`${dir}__worktrees/pstack-${name}`)).toBe(false);
+    expect(branches(dir)).toEqual(["main"]);
+    expect(existsSync(runDir(name))).toBe(false);
+  }
+});
+
+test("closeFinished closes remaining valid finished agents when another finished agent has a legacy record", async () => {
+  const dir = repo();
+  const parentRef = "rex:1:parent";
+  const validRef = "rex:1:valid-fin";
+  mkdirSync(runDir("a-legacy-fin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("a-legacy-fin"), "state.json"), JSON.stringify({
+    name: "a-legacy-fin", mux: "rex", harness: "codex", model: "gpt-6.1-sol", effort: "xhigh", access: "write",
+    run: runDir("a-legacy-fin"), cwd: dir, delivered: new Date().toISOString(),
+    worktree: { repo: dir, path: `${dir}__worktrees/pstack-a-legacy-fin`, branch: "pstack/a-legacy-fin", base: "HEAD", workrex: "pstack-a-legacy-fin" },
+    parent: { mux: "rex", pane: parentRef }, ids: { pane: "rex:1:legacy-fin" }, startedAt: new Date().toISOString(),
+  }));
+  mkdirSync(runDir("b-valid-fin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir("b-valid-fin"), "state.json"), JSON.stringify({
+    name: "b-valid-fin", mux: "rex", harness: "codex", model: "gpt-6.1-sol", effort: "xhigh", access: "read",
+    run: runDir("b-valid-fin"), cwd: dir, delivered: new Date().toISOString(),
+    worktree: null, parent: { mux: "rex", pane: parentRef }, ids: { pane: validRef }, startedAt: new Date().toISOString(),
+  }));
+  const { driver, calls } = makeDriver("rex", {
+    alive: (ref) => ref === parentRef || ref === validRef,
+    isCurrent: (ref) => ref === parentRef,
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const res = await closeFinished(deps);
+  expect(res.closed.map((c) => c.name)).toEqual(["b-valid-fin"]);
+  expect(res.failed).toEqual([
+    { name: "a-legacy-fin", error: expect.stringMatching(/legacy Workrex/) },
+  ]);
+  expect(calls.close.map((c) => c.session)).toEqual([validRef]);
+  expect(existsSync(runDir("b-valid-fin"))).toBe(false);
+  expect(existsSync(runDir("a-legacy-fin"))).toBe(true);
+});

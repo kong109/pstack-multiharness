@@ -7,11 +7,13 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
+import { resolveAgent } from "../../lane/scripts/lib/agents.mjs";
 import { main as laneMain } from "../../lane/scripts/lib/cli.mjs";
 import { defaultContext as laneDefaultContext } from "../../lane/scripts/lib/context.mjs";
 import { loadDriver } from "../../lane/scripts/lib/drivers/index.mjs";
 import { detectMux as selectDetectMux, selectDriver } from "../../lane/scripts/lib/drivers/select.mjs";
 import { findLane } from "../../lane/scripts/lib/lanes.mjs";
+import { classifyPaneCommand, resolvePaneConfiguration } from "../../lane/scripts/lib/session.mjs";
 import { NAME, fill, checkForeignRequest, protocolPointer, withWorkerKickoff } from "./foreign-launch.mjs";
 import { harnesses } from "./resolve-models.mjs";
 import { classifierEnabled, classifyScreen, screenSettle } from "./screen-classifier.mjs";
@@ -123,8 +125,18 @@ function statePath(name, env) {
 function assertCurrentState(state, name) {
   if (state.worktree?.workrex) {
     const handle = String(state.worktree.workrex);
+    const repo = state.worktree.repo ?? "<repo>";
     throw new Error(
-      `Pane agent ${name} uses a legacy Workrex state record (${handle}); run \`lane migrate\` or \`lane remove ${handle}\`, then remove ${state.run}`,
+      `Pane agent ${name} uses a legacy Workrex state record (${handle} in ${repo}); run \`lane migrate\` or \`cd ${repo} && lane remove ${handle}\`, verify the worktree is gone, and then remove ${state.run}`,
+    );
+  }
+  if (state.worktree && !state.worktree.lane) {
+    const repo = state.worktree.repo ?? "<repo>";
+    const path = state.worktree.path ?? "<worktree>";
+    const branch = state.worktree.branch;
+    const branchNote = branch ? ` (and \`git -C ${repo} branch -D ${branch}\` if unused)` : "";
+    throw new Error(
+      `Pane agent ${name} uses a legacy plain-git worktree state record (${path} in ${repo}); run \`git -C ${repo} worktree remove ${path}\`${branchNote}, verify the worktree is gone, and then remove ${state.run}`,
     );
   }
 }
@@ -196,6 +208,7 @@ function laneContext(cwd, deps) {
     stdout: { write(chunk) { stdout += String(chunk); return true; } },
     stderr: { write(chunk) { stderr += String(chunk); return true; } },
   });
+  ctx.stdin = "";
   return { ctx, output: () => ({ stdout, stderr }) };
 }
 
@@ -205,46 +218,66 @@ async function runLane(args, cwd, deps) {
   return { status, ...output() };
 }
 
-async function isPaneClosed(driver, state) {
-  const ref = await resolveStateRef(driver, state, { forClose: true });
-  if (!ref) return true;
-  try {
-    return !(await driver.alive(ref));
-  } catch {
-    return false;
-  }
-}
+const worktreeSummary = (repo, path, branch) => ({
+  path,
+  removed: !existsSync(path),
+  branch: branchTip(repo, branch) ? branch : null,
+});
 
 async function releaseLane(tree, state, driver, { keep = false, discard = false } = {}, deps) {
   const { repo, path, branch, base, lane: handle } = tree;
-  let closed = false;
+  await runLane(["close", handle], repo, deps);
+  const ref = await resolveStateRef(driver, state, { forClose: true });
+  if (ref) {
+    let alive;
+    try {
+      alive = await driver.alive(ref);
+    } catch {
+      return { closed: false, worktree: worktreeSummary(repo, path, branch) };
+    }
+    if (alive) {
+      const closed = await closePane(state, driver, deps);
+      if (!closed) return { closed: false, worktree: worktreeSummary(repo, path, branch) };
+    }
+  }
+  if (keep) {
+    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+  }
   if (discard) {
     const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
     if (r.status === 0 && !existsSync(path)) {
       sh("git", ["-C", repo, "branch", "-D", branch]);
-      closed = true;
-    } else {
-      closed = await isPaneClosed(driver, state);
+      return { closed: true, worktree: worktreeSummary(repo, path, branch) };
     }
-  } else if (!keep && branchTip(repo, branch) === base) {
-    const r = await runLane(["remove", handle], repo, deps);
-    if (r.status === 0 && !existsSync(path)) {
-      closed = true;
-    } else {
-      const closeRes = await runLane(["close", handle], repo, deps);
-      closed = closeRes.status === 0 || await isPaneClosed(driver, state);
+    return {
+      closed: true,
+      removeError: failure(r) || "lane remove failed",
+      worktree: worktreeSummary(repo, path, branch),
+    };
+  }
+  if (!existsSync(path)) {
+    await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
+    if (branchTip(repo, branch) === base) {
+      sh("git", ["-C", repo, "branch", "-D", branch]);
     }
-  } else {
-    const closeRes = await runLane(["close", handle], repo, deps);
-    closed = closeRes.status === 0 || await isPaneClosed(driver, state);
+    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+  }
+  if (branchTip(repo, branch) !== base) {
+    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+  }
+  const statusRes = sh("git", ["-C", path, "status", "--porcelain"]);
+  if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0) {
+    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+  }
+  const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
+  if (r.status === 0 && !existsSync(path)) {
+    sh("git", ["-C", repo, "branch", "-D", branch]);
+    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
   }
   return {
-    closed,
-    worktree: {
-      path,
-      removed: !existsSync(path),
-      branch: branchTip(repo, branch) ? branch : null,
-    },
+    closed: true,
+    removeError: failure(r) || "lane remove failed",
+    worktree: worktreeSummary(repo, path, branch),
   };
 }
 
@@ -561,9 +594,26 @@ async function openLane(state, driver, argv, deps) {
   const scriptFile = join(state.run, "agent.sh");
   const sub = relative(state.worktree.path, state.worktree.cwd) || ".";
   writeFileSync(scriptFile, `cd ${shellWord(sub)} && exec ${argv.map(shellWord).join(" ")}\n`);
+  const agentCmd = `sh ${shellWord(scriptFile)}`;
   const { ctx, output } = laneContext(repo, deps);
+  const cfg = await ctx.config({ agent: agentCmd });
+  const launchSpec = resolveAgent(cfg.agents, cfg.agent, { env: ctx.env });
+  const rawWindows = Array.isArray(cfg.layout.windows) && cfg.layout.windows.length > 0
+    ? cfg.layout.windows
+    : [{ name: null, panes: [] }];
+  const runsRequestedAgent = rawWindows.some((win) =>
+    resolvePaneConfiguration(win.panes ?? [], launchSpec).some((pane) => {
+      const classified = classifyPaneCommand(pane.command, launchSpec, cfg.agents, { env: ctx.env });
+      return classified.kind === "agent" && Array.isArray(classified.launch?.argv) && classified.launch.argv.includes(scriptFile);
+    }),
+  );
+  if (!runsRequestedAgent) {
+    throw new Error(
+      `lane layout in ${repo} has no pane that runs the requested agent (${state.harness}); ensure .lane.yaml includes a pane with command: <agent>`,
+    );
+  }
   const status = await laneMain(
-    ["add", branch, "--name", handle, "--base", base, "--background", "--local", "--mux", driver.id, "--agent", `sh ${shellWord(scriptFile)}`],
+    ["add", branch, "--name", handle, "--base", base, "--background", "--local", "--mux", driver.id, "--agent", agentCmd],
     ctx,
   );
   if (status !== 0) throw new Error(`lane add failed: ${failure(output())}`);
@@ -673,13 +723,19 @@ export async function selfState(deps) {
       if (ref && (await driver.isCurrent(ref)) && (await driver.alive(ref))) matches.push(state);
     } catch {}
   }
+  let matched = null;
   if (matches.length > 1) {
     const nested = disambiguateNestedMatches(matches);
-    if (nested) return nested;
-    const names = matches.map((s) => s.name).sort().join(", ");
-    throw new Error(`More than one live pane agent claims this pane (${names}); close the stale one`);
+    if (!nested) {
+      const names = matches.map((s) => s.name).sort().join(", ");
+      throw new Error(`More than one live pane agent claims this pane (${names}); close the stale one`);
+    }
+    matched = nested;
+  } else {
+    matched = matches[0] ?? null;
   }
-  return matches[0] ?? null;
+  if (matched) assertCurrentState(matched, matched.name);
+  return matched;
 }
 
 const readIfPresent = (path) => (existsSync(path) ? readFileSync(path, "utf8") : null);
@@ -944,21 +1000,30 @@ export async function close(name, { keep = false, discard = false } = {}, deps) 
   const tree = state.worktree;
   let closed;
   let worktree = null;
+  let removeError = null;
   if (tree?.lane) {
     const released = await releaseLane(tree, state, driver, { keep, discard }, deps);
     closed = released.closed;
     worktree = released.worktree;
+    removeError = released.removeError ?? null;
   } else {
     closed = await closePane(state, driver, deps);
   }
-  // A discard that left the worktree or branch keeps the run directory, so close --discard can run again.
-  const retain = keep || (discard && worktree && (!worktree.removed || worktree.branch));
+  // A discard that left the worktree or branch, or a lane remove error, keeps the run directory so close can run again.
+  const retain = keep || Boolean(removeError) || (discard && worktree && (!worktree.removed || worktree.branch));
   if (closed && !retain) rmSync(state.run, { recursive: true, force: true });
   if (closed && retain) {
     state.closed = true;
     saveState(state);
   }
-  return { name, mux: state.mux, closed, kept: closed ? (retain ? state.run : null) : state.run, ...(worktree && { worktree }) };
+  return {
+    name,
+    mux: state.mux,
+    closed,
+    kept: closed ? (retain ? state.run : null) : state.run,
+    ...(worktree && { worktree }),
+    ...(removeError && { error: removeError }),
+  };
 }
 
 // The agents this pane launched whose done verdict it has already read and that are still open.
@@ -990,8 +1055,15 @@ export async function closeFinished(deps) {
   deps = resolveDeps(deps);
   const open = await finishedOpen(deps);
   const closed = [];
-  for (const s of open) closed.push(await close(s.name, {}, deps));
-  return { closed };
+  const failed = [];
+  for (const s of open) {
+    try {
+      closed.push(await close(s.name, {}, deps));
+    } catch (error) {
+      failed.push({ name: s.name, error: error?.message ?? String(error) });
+    }
+  }
+  return { closed, ...(failed.length && { failed }) };
 }
 
 export async function list(deps = {}) {

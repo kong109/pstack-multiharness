@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeRef } from "../plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs";
+import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { brief, defaultEntries, judge, planSeat, readLog, resolveUserSession, sandbox, splitEntries, watch } from "../plugins/pstack/skills/pstack-verify-agents/scripts/verify-agents.mjs";
 
 const directories = [];
@@ -69,28 +70,31 @@ const planned = [
 const good = [
   { kind: "session", session: "s-user", label: "mine" },
   seat("arena-codex", "codex", "gpt-6.1-sol"), seat("arena-claude", "claude", "opus"),
-  tab("arena-codex", "🤖 arena-codex"), tab("arena-claude", "🤖 arena-claude"),
-  status("arena-codex", "done"), tab("arena-codex", "✅ arena-codex"),
-  status("arena-claude", "done"), tab("arena-claude", "✅ arena-claude"),
+  tab("arena-codex", "arena-codex"), tab("arena-claude", "arena-claude"),
+  status("arena-codex", "done"),
+  status("arena-claude", "done"),
 ];
 
-test("a run where every seat used lane and held its done icon passes", () => {
+test("a run where every seat used lane, showed a tab, and reached statusDone passes without icon prefixes", () => {
   const verdict = judge(good, planned, { userSession: "s-user" });
   expect(verdict.ok).toBe(true);
   expect(verdict.seats.map((s) => s.name)).toEqual(["arena-codex", "arena-claude"]);
+  for (const row of verdict.seats) {
+    expect(row.checks).toEqual({ launched: true, effort: true, lane: true, tabShown: true, statusDone: true, result: true });
+  }
   expect(verdict.unreachableHosts).toEqual([]);
 });
 
-test("a done icon replaced afterwards, a git worktree, a missing seat, and a renamed session each fail", () => {
-  const flipped = judge([...good, tab("arena-codex", "💬 arena-codex")], planned, { userSession: "s-user" });
-  expect(flipped.seats[0].checks).toMatchObject({ tabDone: true, tabStayedDone: false });
+test("a missing tab, a plain git worktree, a missing seat, and a renamed session each fail", () => {
+  const noTab = judge(good.filter((e) => !(e.kind === "tab" && e.window === "w-arena-codex")), planned, { userSession: "s-user" });
+  expect(noTab.seats[0].checks).toMatchObject({ tabShown: false, statusDone: true });
   const git = judge([...good, seat("arena-claude", "claude", "opus", { worktree: { path: "/s__worktrees/pstack-arena-claude" } })], planned, { userSession: "s-user" });
   expect(git.seats[1].checks.lane).toBe(false);
   const native = judge(good.filter((e) => !String(e.name ?? e.window ?? e.pane).includes("claude")), planned, { userSession: "s-user" });
   expect(native.seats[1]).toEqual({ entry: "claude", ok: false, checks: { launched: false } });
   const renamed = judge([...good, { kind: "session", session: "s-user", label: "arena-codex" }], planned, { userSession: "s-user" });
   expect(renamed).toMatchObject({ ok: false, run: { userSessionKept: false } });
-  for (const verdict of [flipped, git, native]) expect(verdict.ok).toBe(false);
+  for (const verdict of [noTab, git, native]) expect(verdict.ok).toBe(false);
 });
 
 test("an Agent-tool worktree in the sandbox and an unplanned seat fail the run", () => {
@@ -160,17 +164,17 @@ test("judge decodes opaque Rex pane and window refs against native events, handl
     { kind: "session", session: "s-user", label: "mine" },
     seat("pane-seat", "codex", "gpt-6.1-sol", { ids: { pane: paneRef } }),
     seat("win-seat", "claude", "opus", { ids: { pane: windowRef } }),
-    { kind: "tab", window: "w-pane-1", panes: ["b-pane-1", "b-pane-other"], label: "🤖 pane-seat" },
+    { kind: "tab", window: "w-pane-1", panes: ["b-pane-1", "b-pane-other"], label: "pane-seat" },
     { kind: "status", pane: paneRef, status: "done" },
-    { kind: "tab", window: "w-pane-1", panes: ["b-pane-1", "b-pane-other"], label: "✅ pane-seat" },
-    { kind: "tab", window: "w-win-1", panes: ["b-win-1", "b-win-focused"], label: "🤖 win-seat" },
+    { kind: "tab", window: "w-win-1", panes: ["b-win-1", "b-win-focused"], label: "win-seat" },
     { kind: "status", pane: encodeRef({ v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: null, blockId: "b-win-1" }), status: "done" },
-    { kind: "tab", window: "w-win-1", panes: ["b-win-focused", "b-win-1"], label: "✅ win-seat" },
   ];
   const verdict = judge(events, seats, { userSession: "s-user" });
   expect(verdict.ok).toBe(true);
   for (const row of verdict.seats) {
-    expect(row.checks).toMatchObject({ tabShown: true, tabDone: true, tabStayedDone: true, statusDone: true });
+    expect(row.checks).toMatchObject({ tabShown: true, statusDone: true });
+    expect(row.checks.tabDone).toBeUndefined();
+    expect(row.checks.tabStayedDone).toBeUndefined();
   }
 
   const nonRex = judge(
@@ -192,79 +196,202 @@ test("judge decodes opaque Rex pane and window refs against native events, handl
   expect(undecodable.ok).toBe(false);
 });
 
-test("watch records member pane ids on tab events, mux on seat events, opaque lane pane_id, and unreachable hosts", () => {
+function makeLocalLaneFixture(dir, { handle = "pstack-arena-codex", paneRef }) {
+  const home = join(dir, "home");
+  const xdgConfig = join(dir, "xdg-config");
+  const xdgState = join(dir, "xdg-state");
+  const repoDir = join(realpathSync(dir), "repo");
+  mkdirSync(repoDir, { recursive: true });
+  gitIn(repoDir, "init", "-q", "-b", "main");
+  writeFileSync(join(repoDir, "README.md"), "hello\n");
+  gitIn(repoDir, "add", "README.md");
+  gitIn(repoDir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init");
+
+  const wtDir = `${repoDir}__worktrees/${handle}`;
+  gitIn(repoDir, "worktree", "add", "-q", "-b", `pstack/${handle}`, wtDir, "HEAD");
+  const wtGitDir = gitIn(wtDir, "rev-parse", "--path-format=absolute", "--git-dir");
+  const project = "repo";
+  writeFileSync(join(wtGitDir, "lane.json"), JSON.stringify({
+    handle,
+    project,
+    host: "local",
+    mux: "rex",
+    session: paneRef,
+    worktree: wtDir,
+    branch: `pstack/${handle}`,
+    agent: "codex",
+    createdAt: new Date().toISOString(),
+  }, null, 2));
+
+  const pointersDir = join(xdgState, "lane", "pointers");
+  mkdirSync(pointersDir, { recursive: true });
+  writeFileSync(join(pointersDir, `${handle}.json`), JSON.stringify({
+    handle,
+    project,
+    host: "local",
+    mux: "rex",
+    worktree: wtDir,
+  }, null, 2));
+
+  const env = {
+    PATH: process.env.PATH,
+    HOME: home,
+    XDG_CONFIG_HOME: xdgConfig,
+    XDG_STATE_HOME: xdgState,
+  };
+  return { home, xdgConfig, xdgState, pointersDir, repoDir, wtDir, env };
+}
+
+test("watch runs real lane status --all --json for a Rex seat with opaque pane_id and judge passes without a done icon", async () => {
   const dir = scratch();
   const log = join(dir, "log.jsonl");
   const stop = join(dir, "stop");
   const panes = join(dir, "panes");
+  const paneRef = encodeRef({ v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: "w-1", blockId: "b-1" });
+  const { home, repoDir, wtDir, env } = makeLocalLaneFixture(dir, { handle: "pstack-arena-codex", paneRef });
+
   const seatDir = join(panes, "arena-codex");
   mkdirSync(seatDir, { recursive: true });
-  const paneRef = encodeRef({ v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: null, blockId: "b-1" });
   writeFileSync(join(seatDir, "state.json"), JSON.stringify({
     name: "arena-codex", mux: "rex", harness: "codex", model: "gpt-6.1-sol", effort: "low", access: "write",
-    worktree: { path: "/s__worktrees/pstack-arena-codex", lane: "pstack-arena-codex" }, ids: { pane: paneRef },
+    worktree: { path: wtDir, lane: "pstack-arena-codex" }, ids: { pane: paneRef },
   }));
   writeFileSync(join(seatDir, "result.md"), "done\n");
+
+  const nowIso = new Date().toISOString();
+  const baseDriver = createTestDriver({ id: "rex", available: true });
+  const rexDriver = {
+    ...baseDriver,
+    async alive(ref) { return ref === paneRef; },
+    async status(ref) {
+      if (ref !== paneRef) return null;
+      return { state: "done", changedAt: nowIso, activeAt: nowIso, now: nowIso };
+    },
+    async statusMany(refs) {
+      const out = new Map();
+      for (const ref of refs) out.set(ref, await this.status(ref));
+      return out;
+    },
+  };
+
+  let polls = 0;
   const rex = (args) => {
-    if (args[0] === "session" && args[1] === "list") return { sessions: [{ session_id: "s-run", label: "run" }] };
-    if (args[0] === "window" && args[1] === "ls") return { windows: [{ window_id: "w-1", label: "✅ arena-codex" }] };
+    if (args[0] === "session" && args[1] === "list") {
+      polls += 1;
+      if (polls >= 1) writeFileSync(stop, "");
+      return { sessions: [{ session_id: "s-run", label: "run" }] };
+    }
+    if (args[0] === "window" && args[1] === "ls") return { windows: [{ window_id: "w-1", label: "arena-codex" }] };
     if (args[0] === "session" && args[1] === "inspect") return { windows: [{ window_id: "w-1", layers: [{ blocks: [{ block_id: "b-1" }, { block_id: "b-2" }] }] }] };
     return {};
   };
-  let polls = 0;
-  const lane = () => {
-    polls += 1;
-    if (polls === 1) return { agents: [{ pane_id: paneRef, status: "done" }], unreachable: ["box-b", "box-a"] };
-    writeFileSync(stop, "");
-    return { agents: [{ pane_id: paneRef, status: "done" }], unreachable: [] };
-  };
-  watch({ log, stop, panes, intervalMs: 1, rex, lane });
+
+  await watch({
+    log,
+    stop,
+    panes,
+    intervalMs: 1,
+    rex,
+    cwd: repoDir,
+    env,
+    home,
+    driverFor: async () => rexDriver,
+  });
+
   const events = readLog(log);
-  expect(events.find((e) => e.kind === "tab")).toMatchObject({ window: "w-1", panes: ["b-1", "b-2"], label: "✅ arena-codex" });
+  expect(events.find((e) => e.kind === "tab")).toMatchObject({ window: "w-1", panes: ["b-1", "b-2"], label: "arena-codex" });
   expect(events.find((e) => e.kind === "seat")).toMatchObject({ name: "arena-codex", mux: "rex", ids: { pane: paneRef } });
-  expect(events.filter((e) => e.kind === "unreachable").map((e) => e.hosts)).toEqual([["box-a", "box-b"], []]);
+  expect(events.find((e) => e.kind === "status")).toMatchObject({ kind: "status", pane: paneRef, status: "done" });
+
   const verdict = judge(events, [{ entry: "codex", harness: "codex", model: "gpt-6.1-sol", effort: "low" }], { userSession: "s-user" });
   expect(verdict.ok).toBe(true);
-  expect(verdict.unreachableHosts).toEqual(["box-a", "box-b"]);
+  expect(verdict.seats[0].checks).toEqual({
+    launched: true, effort: true, lane: true, tabShown: true, statusDone: true, result: true,
+  });
 });
 
-test("watch invokes real lane.mjs status --all --json and records unreachable hosts from isolated XDG state", () => {
+test("watch runs real lane status --all --json to record unreachable remote hosts and subsequent recovery", async () => {
   const dir = scratch();
   const log = join(dir, "log.jsonl");
   const stop = join(dir, "stop");
   const panes = join(dir, "panes");
+  const home = join(dir, "home");
   const xdgConfig = join(dir, "xdg-config");
   const xdgState = join(dir, "xdg-state");
+  const pointersDir = join(xdgState, "lane", "pointers");
+  mkdirSync(pointersDir, { recursive: true });
+  const offlinePointer = join(pointersDir, "offline.json");
+  writeFileSync(offlinePointer, JSON.stringify({
+    handle: "pstack-offline", project: "demo/repo", host: "box-offline", mux: "rex", worktree: "/remote/wt",
+  }));
+
+  let polls = 0;
+  const rex = (args) => {
+    if (args[0] === "session" && args[1] === "list") {
+      polls += 1;
+      if (polls === 2) {
+        rmSync(offlinePointer, { force: true });
+        writeFileSync(stop, "");
+      }
+    }
+    return {};
+  };
+
+  await watch({
+    log,
+    stop,
+    panes,
+    intervalMs: 1,
+    rex,
+    cwd: dir,
+    home,
+    env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: xdgConfig, XDG_STATE_HOME: xdgState },
+  });
+
+  const events = readLog(log);
+  expect(events.filter((e) => e.kind === "unreachable").map((e) => e.hosts)).toEqual([["box-offline"], []]);
+  expect(judge(events, [], { userSession: "s-user" }).unreachableHosts).toEqual(["box-offline"]);
+});
+
+test("watch emits status_error and does not emit a false unreachable recovery when lane status fails mid-run", async () => {
+  const dir = scratch();
+  const log = join(dir, "log.jsonl");
+  const stop = join(dir, "stop");
+  const panes = join(dir, "panes");
   const home = join(dir, "home");
+  const xdgConfig = join(dir, "xdg-config");
+  const xdgState = join(dir, "xdg-state");
   const pointersDir = join(xdgState, "lane", "pointers");
   mkdirSync(pointersDir, { recursive: true });
   writeFileSync(join(pointersDir, "offline.json"), JSON.stringify({
-    handle: "pstack-offline", project: "demo/repo", host: "offline-box", mux: "rex", worktree: "/remote/wt",
+    handle: "pstack-offline", project: "demo/repo", host: "box-offline", mux: "rex", worktree: "/remote/wt",
   }));
-  const prev = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
-  process.env.HOME = home;
-  process.env.XDG_CONFIG_HOME = xdgConfig;
-  process.env.XDG_STATE_HOME = xdgState;
-  try {
-    watch({
-      log,
-      stop,
-      panes,
-      intervalMs: 1,
-      rex: () => {
+
+  let polls = 0;
+  const rex = (args) => {
+    if (args[0] === "session" && args[1] === "list") {
+      polls += 1;
+      if (polls === 2) {
+        rmSync(pointersDir, { recursive: true, force: true });
+        writeFileSync(pointersDir, "corrupted-pointers-dir\n");
         writeFileSync(stop, "");
-        return {};
-      },
-    });
-  } finally {
-    for (const [key, val] of Object.entries(prev)) {
-      if (val === undefined) delete process.env[key];
-      else process.env[key] = val;
+      }
     }
-  }
+    return {};
+  };
+
+  await watch({
+    log,
+    stop,
+    panes,
+    intervalMs: 1,
+    rex,
+    cwd: dir,
+    home,
+    env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: xdgConfig, XDG_STATE_HOME: xdgState },
+  });
+
   const events = readLog(log);
-  expect(events.filter((e) => e.kind === "unreachable")).toEqual([
-    expect.objectContaining({ kind: "unreachable", hosts: ["offline-box"] }),
-  ]);
-  expect(judge(events, [], { userSession: "s-user" }).unreachableHosts).toEqual(["offline-box"]);
+  expect(events.filter((e) => e.kind === "unreachable").map((e) => e.hosts)).toEqual([["box-offline"]]);
+  expect(events.filter((e) => e.kind === "status_error")).toHaveLength(1);
 });

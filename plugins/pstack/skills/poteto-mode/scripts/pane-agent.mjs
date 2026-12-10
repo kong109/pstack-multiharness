@@ -12,7 +12,7 @@ import { main as laneMain } from "../../lane/scripts/lib/cli.mjs";
 import { defaultContext as laneDefaultContext } from "../../lane/scripts/lib/context.mjs";
 import { loadDriver } from "../../lane/scripts/lib/drivers/index.mjs";
 import { detectMux as selectDetectMux, selectDriver } from "../../lane/scripts/lib/drivers/select.mjs";
-import { findLane } from "../../lane/scripts/lib/lanes.mjs";
+import { findLane, findTarget } from "../../lane/scripts/lib/lanes.mjs";
 import { classifyPaneCommand, resolvePaneConfiguration } from "../../lane/scripts/lib/session.mjs";
 import { NAME, fill, checkForeignRequest, protocolPointer, withWorkerKickoff } from "./foreign-launch.mjs";
 import { harnesses } from "./resolve-models.mjs";
@@ -193,7 +193,7 @@ function planWorktree(name, from) {
   return { ...tree, cwd: resolve(tree.path, sub) };
 }
 
-function laneContext(cwd, deps) {
+function laneContext(cwd, deps, { driverFor } = {}) {
   let stdout = "";
   let stderr = "";
   const laneEnv = {
@@ -204,7 +204,7 @@ function laneContext(cwd, deps) {
     cwd,
     env: laneEnv,
     ...(laneEnv.HOME ? { home: laneEnv.HOME } : {}),
-    driverFor: (id) => getDriver(id, deps),
+    driverFor: driverFor ?? ((id) => getDriver(id, deps)),
     stdout: { write(chunk) { stdout += String(chunk); return true; } },
     stderr: { write(chunk) { stderr += String(chunk); return true; } },
   });
@@ -218,6 +218,28 @@ async function runLane(args, cwd, deps) {
   return { status, ...output() };
 }
 
+async function resolveActualWorktreePath(tree, deps) {
+  const { ctx } = laneContext(tree.repo, deps);
+  const target = await findTarget(ctx, tree.lane).catch(() => null);
+  if (target?.worktree && existsSync(target.worktree)) return target.worktree;
+  if (target?.lane?.worktree && existsSync(target.lane.worktree)) return target.lane.worktree;
+  if (existsSync(tree.path)) return tree.path;
+  return null;
+}
+
+function hasDetachedUnreachableCommit(repo, worktreePath, base) {
+  const sym = sh("git", ["-C", worktreePath, "symbolic-ref", "-q", "HEAD"]);
+  if (sym.status === 0) return false;
+  const headRes = sh("git", ["-C", worktreePath, "rev-parse", "--verify", "HEAD"]);
+  if (headRes.status !== 0) return true;
+  const headSha = headRes.stdout.trim();
+  if (!headSha || headSha === base) return false;
+  if (sh("git", ["-C", repo, "merge-base", "--is-ancestor", headSha, base]).status === 0) return false;
+  const refs = sh("git", ["-C", repo, "for-each-ref", "--contains", headSha]);
+  if (refs.status !== 0) return true;
+  return refs.stdout.trim().length === 0;
+}
+
 const worktreeSummary = (repo, path, branch) => ({
   path,
   removed: !existsSync(path),
@@ -226,6 +248,8 @@ const worktreeSummary = (repo, path, branch) => ({
 
 async function releaseLane(tree, state, driver, { keep = false, discard = false } = {}, deps) {
   const { repo, path, branch, base, lane: handle } = tree;
+  const actualPath = await resolveActualWorktreePath(tree, deps);
+  const reportPath = actualPath ?? path;
   await runLane(["close", handle], repo, deps);
   const ref = await resolveStateRef(driver, state, { forClose: true });
   if (ref) {
@@ -233,52 +257,64 @@ async function releaseLane(tree, state, driver, { keep = false, discard = false 
     try {
       alive = await driver.alive(ref);
     } catch {
-      return { closed: false, worktree: worktreeSummary(repo, path, branch) };
+      return { closed: false, worktree: worktreeSummary(repo, reportPath, branch) };
     }
     if (alive) {
       const closed = await closePane(state, driver, deps);
-      if (!closed) return { closed: false, worktree: worktreeSummary(repo, path, branch) };
+      if (!closed) return { closed: false, worktree: worktreeSummary(repo, reportPath, branch) };
     }
   }
   if (keep) {
-    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+    return { closed: true, worktree: worktreeSummary(repo, reportPath, branch) };
   }
   if (discard) {
     const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
-    if (r.status === 0 && !existsSync(path)) {
+    const afterPath = await resolveActualWorktreePath(tree, deps);
+    if (r.status === 0 && !afterPath) {
       sh("git", ["-C", repo, "branch", "-D", branch]);
-      return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+      return { closed: true, worktree: { path: reportPath, removed: true, branch: branchTip(repo, branch) ? branch : null } };
     }
     return {
       closed: true,
       removeError: failure(r) || "lane remove failed",
-      worktree: worktreeSummary(repo, path, branch),
+      worktree: { path: afterPath ?? reportPath, removed: false, branch: branchTip(repo, branch) ? branch : null },
     };
   }
-  if (!existsSync(path)) {
-    await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
-    if (branchTip(repo, branch) === base) {
-      sh("git", ["-C", repo, "branch", "-D", branch]);
+  if (actualPath) {
+    if (branchTip(repo, branch) !== base) {
+      return { closed: true, worktree: worktreeSummary(repo, actualPath, branch) };
     }
-    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
-  }
-  if (branchTip(repo, branch) !== base) {
-    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
-  }
-  const statusRes = sh("git", ["-C", path, "status", "--porcelain"]);
-  if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0) {
-    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+    if (hasDetachedUnreachableCommit(repo, actualPath, base)) {
+      return { closed: true, worktree: worktreeSummary(repo, actualPath, branch) };
+    }
+    const statusRes = sh("git", ["-C", actualPath, "status", "--porcelain", "-uall"]);
+    if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0) {
+      return { closed: true, worktree: worktreeSummary(repo, actualPath, branch) };
+    }
+    const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
+    const afterPath = await resolveActualWorktreePath(tree, deps);
+    if (r.status === 0 && !afterPath) {
+      sh("git", ["-C", repo, "update-ref", "-d", `refs/heads/${branch}`, base]);
+      return { closed: true, worktree: { path: actualPath, removed: true, branch: branchTip(repo, branch) ? branch : null } };
+    }
+    return {
+      closed: true,
+      removeError: failure(r) || "lane remove failed",
+      worktree: { path: afterPath ?? actualPath, removed: false, branch: branchTip(repo, branch) ? branch : null },
+    };
   }
   const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
-  if (r.status === 0 && !existsSync(path)) {
-    sh("git", ["-C", repo, "branch", "-D", branch]);
-    return { closed: true, worktree: worktreeSummary(repo, path, branch) };
+  const afterPath = await resolveActualWorktreePath(tree, deps);
+  const alreadyGone = !afterPath && /not found/i.test(failure(r));
+  if ((r.status !== 0 && !alreadyGone) || afterPath) {
+    return {
+      closed: true,
+      removeError: failure(r) || "lane remove failed",
+      worktree: { path: afterPath ?? reportPath, removed: !afterPath, branch: branchTip(repo, branch) ? branch : null },
+    };
   }
-  return {
-    closed: true,
-    removeError: failure(r) || "lane remove failed",
-    worktree: worktreeSummary(repo, path, branch),
-  };
+  sh("git", ["-C", repo, "update-ref", "-d", `refs/heads/${branch}`, base]);
+  return { closed: true, worktree: { path: reportPath, removed: true, branch: branchTip(repo, branch) ? branch : null } };
 }
 
 const harnessArgv = ({ command, args, promptArgs, promptFirst }) =>
@@ -595,21 +631,53 @@ async function openLane(state, driver, argv, deps) {
   const sub = relative(state.worktree.path, state.worktree.cwd) || ".";
   writeFileSync(scriptFile, `cd ${shellWord(sub)} && exec ${argv.map(shellWord).join(" ")}\n`);
   const agentCmd = `sh ${shellWord(scriptFile)}`;
-  const { ctx, output } = laneContext(repo, deps);
+  const wrapOpenDriver = (baseDriver) => {
+    const wrapped = Object.create(baseDriver);
+    wrapped.open = async (host, openOpts) => {
+      const windows = Array.isArray(openOpts?.windows)
+        ? openOpts.windows.map((win) => ({
+            ...win,
+            panes: Array.isArray(win.panes)
+              ? win.panes.map((pane) => {
+                  const isRequested = (typeof pane.run === "string" && pane.run.includes(scriptFile))
+                    || (Array.isArray(pane.argv) && pane.argv.includes(scriptFile));
+                  const next = { ...pane };
+                  if (isRequested) next.agent = true;
+                  else delete next.agent;
+                  return next;
+                })
+              : win.panes,
+          }))
+        : openOpts?.windows;
+      return baseDriver.open(host, { ...openOpts, windows });
+    };
+    return wrapped;
+  };
+  const { ctx, output } = laneContext(repo, deps, {
+    driverFor: async (id) => wrapOpenDriver(await getDriver(id, deps)),
+  });
   const cfg = await ctx.config({ agent: agentCmd });
   const launchSpec = resolveAgent(cfg.agents, cfg.agent, { env: ctx.env });
   const rawWindows = Array.isArray(cfg.layout.windows) && cfg.layout.windows.length > 0
     ? cfg.layout.windows
     : [{ name: null, panes: [] }];
-  const runsRequestedAgent = rawWindows.some((win) =>
-    resolvePaneConfiguration(win.panes ?? [], launchSpec).some((pane) => {
+  let requestedAgentPanes = 0;
+  for (const win of rawWindows) {
+    for (const pane of resolvePaneConfiguration(win.panes ?? [], launchSpec)) {
       const classified = classifyPaneCommand(pane.command, launchSpec, cfg.agents, { env: ctx.env });
-      return classified.kind === "agent" && Array.isArray(classified.launch?.argv) && classified.launch.argv.includes(scriptFile);
-    }),
-  );
-  if (!runsRequestedAgent) {
+      if (classified.kind === "agent" && Array.isArray(classified.launch?.argv) && classified.launch.argv.includes(scriptFile)) {
+        requestedAgentPanes += 1;
+      }
+    }
+  }
+  if (requestedAgentPanes === 0) {
     throw new Error(
       `lane layout in ${repo} has no pane that runs the requested agent (${state.harness}); ensure .lane.yaml includes a pane with command: <agent>`,
+    );
+  }
+  if (requestedAgentPanes > 1) {
+    throw new Error(
+      `lane layout in ${repo} has multiple panes running the requested agent (${state.harness}); pane-agent requires a single <agent> pane`,
     );
   }
   const status = await laneMain(
@@ -1109,6 +1177,7 @@ export async function main(argv, deps = {}) {
     throw new Error("Usage: pane-agent.mjs launch|wait|send|ask-parent|peek|close|list [--name NAME] ...");
   }
   console.log(JSON.stringify(out, null, 2));
+  if (command === "close" && (out.error || out.failed?.length)) return 1;
   return out.verdict ? (exitCodes[out.verdict] ?? 2) : 0;
 }
 

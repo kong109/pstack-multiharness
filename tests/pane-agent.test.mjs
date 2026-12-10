@@ -2065,3 +2065,196 @@ test("closeFinished closes remaining valid finished agents when another finished
   expect(existsSync(runDir("b-valid-fin"))).toBe(false);
   expect(existsSync(runDir("a-legacy-fin"))).toBe(true);
 });
+
+test("ordinary close keeps a dirty worktree after git worktree move and reports the relocated path", async () => {
+  const dir = repo();
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n", "moved-dirty"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ name: "moved-dirty", access: "write", cwd: dir }), deps);
+  const moved = join(realpathSync(root), "relocated-dirty");
+  gitIn(dir, "worktree", "move", out.worktree, moved);
+  writeFileSync(join(moved, "a.txt"), "relocated edit\n");
+
+  const closed = await close("moved-dirty", {}, deps);
+  expect(closed).toMatchObject({
+    closed: true,
+    kept: null,
+    worktree: { path: moved, removed: false, branch: "pstack/moved-dirty" },
+  });
+  expect(existsSync(moved)).toBe(true);
+  expect(readFileSync(join(moved, "a.txt"), "utf8")).toBe("relocated edit\n");
+});
+
+test("ordinary close surfaces pre_remove failure on a relocated clean worktree and CLI exits 1", async () => {
+  const dir = repo();
+  writeFileSync(join(dir, ".lane.yaml"), 'pre_remove:\n  - "exit 7"\n');
+  gitIn(dir, "add", ".lane.yaml");
+  gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "failing-pre-remove");
+
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n", "moved-hook"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ name: "moved-hook", access: "write", cwd: dir }), deps);
+  const moved = join(realpathSync(root), "relocated-clean");
+  gitIn(dir, "worktree", "move", out.worktree, moved);
+
+  const first = await close("moved-hook", {}, deps);
+  expect(first).toMatchObject({
+    closed: true,
+    kept: runDir("moved-hook"),
+    worktree: { path: moved, removed: false, branch: "pstack/moved-hook" },
+  });
+  expect(first.error).toMatch(/pre_remove|exit|7/i);
+  expect(existsSync(join(runDir("moved-hook"), "state.json"))).toBe(true);
+  expect(existsSync(moved)).toBe(true);
+
+  const printed = [];
+  const origLog = console.log;
+  console.log = (...args) => printed.push(args.join(" "));
+  let exitCode;
+  try {
+    exitCode = await main(["close", "--name", "moved-hook"], deps);
+  } finally {
+    console.log = origLog;
+  }
+  expect(exitCode).toBe(1);
+  const parsed = JSON.parse(printed.join("\n"));
+  expect(parsed).toMatchObject({
+    closed: true,
+    kept: runDir("moved-hook"),
+    worktree: { path: moved, removed: false, branch: "pstack/moved-hook" },
+  });
+  expect(parsed.error).toMatch(/pre_remove|exit|7/i);
+  expect(existsSync(moved)).toBe(true);
+});
+
+test("ordinary close keeps a worktree with an untracked file even when status.showUntrackedFiles=no", async () => {
+  const dir = repo();
+  gitIn(dir, "config", "status.showUntrackedFiles", "no");
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n", "untracked-a"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ name: "untracked-a", access: "write", cwd: dir }), deps);
+  const untrackedFile = join(out.worktree, "notes.txt");
+  writeFileSync(untrackedFile, "keep me\n");
+
+  const closed = await close("untracked-a", {}, deps);
+  expect(closed).toMatchObject({
+    closed: true,
+    kept: null,
+    worktree: { path: out.worktree, removed: false, branch: "pstack/untracked-a" },
+  });
+  expect(existsSync(untrackedFile)).toBe(true);
+  expect(readFileSync(untrackedFile, "utf8")).toBe("keep me\n");
+});
+
+test("mixed .lane.yaml layout targets only the <agent> pane and rejects multiple <agent> panes", async () => {
+  const dir = repo();
+  writeFileSync(join(dir, ".lane.yaml"), "panes:\n  - command: claude\n  - split: horizontal\n    command: <agent>\n");
+  gitIn(dir, "add", ".lane.yaml");
+  gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "mixed-layout");
+
+  const screens = new Map();
+  const { driver, calls } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    open: (_host, opts) => {
+      const panes = opts.windows[0].panes;
+      const refs = panes.map((pane, idx) => {
+        const ref = `rex:ref:pane-${idx}`;
+        screens.set(ref, `pane-${idx}: ${pane.run ?? pane.argv?.join(" ") ?? ""}`);
+        return { pane, ref };
+      });
+      const agentEntry = refs.find((entry) => entry.pane.agent) ?? refs[0];
+      return agentEntry.ref;
+    },
+    capture: (ref) => screens.get(ref) ?? "(missing)",
+    status: () => { write("result.md", "done\n", "mixed-a"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ name: "mixed-a", harness: "codex", model: "gpt-6.1-sol", access: "write", cwd: dir }), deps);
+  expect(out.verdict).toBe("done");
+  expect(calls.open).toHaveLength(1);
+  const openedPanes = calls.open[0].opts.windows[0].panes;
+  expect(openedPanes).toHaveLength(2);
+  expect(openedPanes[0].agent).toBeUndefined();
+  expect(openedPanes[0].run).toContain("claude");
+  expect(openedPanes[1].agent).toBe(true);
+  expect(openedPanes[1].run).toContain("agent.sh");
+
+  const peeked = await peek("mixed-a", deps);
+  expect(peeked.screen).toContain("pane-1:");
+  expect(peeked.screen).toContain("agent.sh");
+  expect(peeked.screen).not.toContain("pane-0:");
+  await close("mixed-a", {}, deps);
+
+  writeFileSync(join(dir, ".lane.yaml"), "panes:\n  - command: <agent>\n  - split: horizontal\n    command: <agent>\n");
+  gitIn(dir, "add", ".lane.yaml");
+  gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "double-agent");
+  const second = makeDriver("rex", { adopt: { [rexSelf]: "rex:1:parent" } });
+  const deps2 = { driverFor: driverMap({ rex: second.driver }), env: rexEnv(), clock: fakeClock() };
+  await expect(launch(options({ name: "double-a", harness: "codex", model: "gpt-6.1-sol", access: "write", cwd: dir }), deps2))
+    .rejects.toThrow(/multiple panes running the requested agent \(codex\)/);
+  expect(second.calls.open).toEqual([]);
+  expect(existsSync(`${dir}__worktrees/pstack-double-a`)).toBe(false);
+  expect(branches(dir)).toEqual(["main"]);
+});
+
+test("ordinary close keeps a worktree with an unreachable detached-HEAD commit", async () => {
+  const dir = repo();
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n", "detached-a"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ name: "detached-a", access: "write", cwd: dir }), deps);
+  const tree = out.worktree;
+  gitIn(tree, "switch", "-q", "--detach");
+  writeFileSync(join(tree, "detached.txt"), "detached work\n");
+  gitIn(tree, "add", "detached.txt");
+  gitIn(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "detached commit");
+  const detachedSha = gitIn(tree, "rev-parse", "HEAD");
+
+  const closed = await close("detached-a", {}, deps);
+  expect(closed).toMatchObject({
+    closed: true,
+    kept: null,
+    worktree: { path: tree, removed: false, branch: "pstack/detached-a" },
+  });
+  expect(existsSync(tree)).toBe(true);
+  expect(gitIn(tree, "rev-parse", "HEAD")).toBe(detachedSha);
+});
+
+test("ordinary close preserves pstack/<name> when a pre_remove hook commits to it", async () => {
+  const dir = repo();
+  writeFileSync(
+    join(dir, ".lane.yaml"),
+    'pre_remove:\n  - "printf \'checkpoint\\n\' > checkpoint.txt && git add checkpoint.txt && git -c user.name=t -c user.email=t@t commit -q -m \'pre-remove checkpoint\'"\n',
+  );
+  gitIn(dir, "add", ".lane.yaml");
+  gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "hook-commit");
+
+  const { driver } = makeDriver("rex", {
+    adopt: { [rexSelf]: "rex:1:parent" },
+    status: () => { write("result.md", "done\n", "hook-commit"); return obs("done", { at: 1000 }); },
+  });
+  const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
+  const out = await launch(options({ name: "hook-commit", access: "write", cwd: dir }), deps);
+  const tree = out.worktree;
+
+  const closed = await close("hook-commit", {}, deps);
+  expect(closed).toMatchObject({
+    closed: true,
+    kept: null,
+    worktree: { path: tree, removed: true, branch: "pstack/hook-commit" },
+  });
+  expect(existsSync(tree)).toBe(false);
+  expect(branches(dir)).toContain("pstack/hook-commit");
+  expect(gitIn(dir, "log", "-1", "--pretty=%s", "pstack/hook-commit")).toBe("pre-remove checkpoint");
+});

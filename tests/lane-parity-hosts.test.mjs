@@ -1300,7 +1300,12 @@ describe("remote facts collection, normalization, and leakage detection", () => 
     const wxBaseline = join(dir, "wx-base.json");
     writeFileSync(
       wxBaseline,
-      JSON.stringify({ version: 1, cases: { "setup-mux-case": { exit: 0, stdout: "ok\n" } } }),
+      JSON.stringify({
+        version: 1,
+        tool: "workrex",
+        mux: "rex",
+        cases: { "setup-mux-case": { exit: 0, stdout: "ok\n" } },
+      }),
       "utf8",
     );
 
@@ -1810,6 +1815,8 @@ describe("remote facts collection, normalization, and leakage detection", () => 
       baselinePath,
       JSON.stringify({
         version: 1,
+        tool: "lane",
+        mux: "rex",
         cases: {
           "baseline-check": { exit: 0, stdout: "expected\n", worktrees: [], branches: [] },
         },

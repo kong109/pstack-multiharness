@@ -3462,10 +3462,31 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
 
   test("wrapPosixLoginExec and typePaneRun isolate top-level exec under macOS /usr/bin/login without altering non-exec or non-login panes", async () => {
     const execCmd = "exec env CLAUDE_CONFIG_DIR=.stub /usr/local/bin/node /tmp/stub.mjs --agent stub --";
-    expect(wrapPosixLoginExec(execCmd, "zsh", "login")).toBe(`(${execCmd}); exit $?`);
-    expect(wrapPosixLoginExec("FOO=1 exec claude", "/bin/bash", "/usr/bin/login")).toBe("(FOO=1 exec claude); exit $?");
-    expect(wrapPosixLoginExec("export A=1; exec claude", "-zsh", "login")).toBe("(export A=1; exec claude); exit $?");
-    expect(wrapPosixLoginExec("cd /work && exec claude", "sh", "login")).toBe("(cd /work && exec claude); exit $?");
+    expect(wrapPosixLoginExec(execCmd, "zsh", "login")).toBe(`{ ( ${execCmd} ); exit $?; }`);
+    expect(wrapPosixLoginExec("FOO=1 exec claude", "/bin/bash", "/usr/bin/login")).toBe(
+      "{ ( FOO=1 exec claude ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("export A=1; exec claude", "-zsh", "login")).toBe(
+      "export A=1; { ( exec claude ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("cd /work && exec claude", "sh", "login")).toBe(
+      "cd /work && { ( exec claude ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("test -d /dev/null && exec node -e '1'", "zsh", "login")).toBe(
+      "test -d /dev/null && { ( exec node -e '1' ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("if true; then exec node -e '1'; fi", "zsh", "login")).toBe(
+      "if true; then { ( exec node -e '1' ); exit $?; }; fi",
+    );
+    expect(wrapPosixLoginExec("exec </dev/null node -e '1'", "zsh", "login")).toBe(
+      "{ ( exec </dev/null node -e '1' ); exit $?; }",
+    );
+    expect(wrapPosixLoginExec("exec node -e '1' # lane job", "zsh", "login")).toBe(
+      "{ ( exec node -e '1' ); exit $?; } # lane job",
+    );
+    expect(wrapPosixLoginExec("exec -a custom node -e '1'", "zsh", "login")).toBe(
+      "{ ( exec -a custom node -e '1' ); exit $?; }",
+    );
 
     expect(wrapPosixLoginExec(execCmd, "zsh", "zsh")).toBe(execCmd);
     expect(wrapPosixLoginExec(execCmd, "zsh", null)).toBe(execCmd);
@@ -3474,7 +3495,15 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     expect(wrapPosixLoginExec('echo "exec foo"', "zsh", "login")).toBe('echo "exec foo"');
     expect(wrapPosixLoginExec("executable --flag", "zsh", "login")).toBe("executable --flag");
     expect(wrapPosixLoginExec("exec >/tmp/log", "zsh", "login")).toBe("exec >/tmp/log");
-    expect(wrapPosixLoginExec("exec claude # comment", "zsh", "login")).toBe("exec claude # comment");
+    expect(wrapPosixLoginExec("exec 2>&1", "zsh", "login")).toBe("exec 2>&1");
+    expect(wrapPosixLoginExec('(true; exec /usr/bin/printf "1234567\\n")', "zsh", "login")).toBe(
+      '(true; exec /usr/bin/printf "1234567\\n")',
+    );
+    expect(wrapPosixLoginExec('exec /usr/bin/printf "1234567\\n" | /bin/cat', "zsh", "login")).toBe(
+      'exec /usr/bin/printf "1234567\\n" | /bin/cat',
+    );
+    expect(wrapPosixLoginExec("echo hi | exec /bin/cat", "zsh", "login")).toBe("echo hi | exec /bin/cat");
+    expect(wrapPosixLoginExec("exec sleep 5 &", "zsh", "login")).toBe("exec sleep 5 &");
 
     let childProc = { pid: 1, name: "login", path: "/usr/bin/login" };
     const { transport, calls } = createFakeTransport((args) => {
@@ -3510,7 +3539,7 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
       "-b",
       "block:b1",
       "--",
-      `(${execCmd}); exit $?`,
+      `{ ( ${execCmd} ); exit $?; }`,
     ]);
 
     calls.length = 0;

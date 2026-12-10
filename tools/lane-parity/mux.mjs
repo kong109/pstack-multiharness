@@ -2,7 +2,18 @@ import { isAbsolute, join } from "node:path";
 import { COMMAND_SCHEMAS } from "./policy.mjs";
 
 export const VALID_MUXES = Object.freeze(["rex", "tuios", "herdr", "tmux"]);
+export const MUX_DISPLAY_NAMES = Object.freeze({
+  rex: "Rex",
+  tuios: "tuios",
+  herdr: "herdr",
+  tmux: "tmux",
+});
 export const MUX_TOP_COMMANDS = new Set(["add", "open", "worktrees"]);
+
+export function muxDisplayName(mux) {
+  if (typeof mux !== "string" || !Object.hasOwn(MUX_DISPLAY_NAMES, mux)) return null;
+  return MUX_DISPLAY_NAMES[mux];
+}
 
 export const MUX_ENV_ALLOWLIST = Object.freeze({
   rex: Object.freeze(["REX_SERVER", "REX_SESSION", "REX_BLOCK"]),

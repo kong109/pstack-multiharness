@@ -2935,14 +2935,29 @@ export function validateCase(parityCase, opts = {}) {
     );
   }
   if (parityCase.expectedDifference !== undefined) {
-    if (
-      typeof parityCase.expectedDifference !== "string" ||
-      parityCase.expectedDifference.length === 0 ||
-      /^ +$/.test(parityCase.expectedDifference)
-    ) {
+    const exp = parityCase.expectedDifference;
+    const isNonEmptyText = (v) => typeof v === "string" && v.length > 0 && !/^\s+$/.test(v);
+    if (typeof exp === "string") {
+      if (!isNonEmptyText(exp)) {
+        throw new ParityRefusalError(
+          "invalid-case",
+          `case "${parityCase.name}" expectedDifference must be a non-empty string when set`,
+        );
+      }
+    } else if (exp && typeof exp === "object" && !Array.isArray(exp)) {
+      const validOs = new Set(["win32", "linux", "darwin"]);
+      const keys = Object.keys(exp);
+      const unknownKeys = keys.filter((k) => k !== "os" && k !== "reason");
+      if (unknownKeys.length > 0 || !validOs.has(exp.os) || !isNonEmptyText(exp.reason)) {
+        throw new ParityRefusalError(
+          "invalid-case",
+          `case "${parityCase.name}" OS-scoped expectedDifference must be { os: "win32" | "linux" | "darwin", reason: "<non-empty string>" }`,
+        );
+      }
+    } else {
       throw new ParityRefusalError(
         "invalid-case",
-        `case "${parityCase.name}" expectedDifference must be a non-empty string when set`,
+        `case "${parityCase.name}" expectedDifference must be a non-empty string or { os, reason } object when set`,
       );
     }
   }

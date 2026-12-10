@@ -637,7 +637,7 @@ function formatSetupStepSummary(setupFact) {
   return `step ${stepIdx} exit ${exitCode}`;
 }
 
-function compareToolResults(parityCase, leftRes, rightRes) {
+function compareToolResults(parityCase, leftRes, rightRes, compareContext = {}) {
   const leftSetup = leftRes?.setupFailed ? leftRes.facts.setup : null;
   const rightSetup = rightRes?.setupFailed ? rightRes.facts.setup : null;
   if (leftSetup && rightSetup) {
@@ -652,9 +652,10 @@ function compareToolResults(parityCase, leftRes, rightRes) {
       { ...parityCase, expectedDifference: undefined, compare: ["setup"] },
       { setup: leftSetup },
       { setup: rightSetup },
+      compareContext,
     );
   }
-  return compareFacts(parityCase, leftRes.facts, rightRes.facts);
+  return compareFacts(parityCase, leftRes.facts, rightRes.facts, compareContext);
 }
 function readBaselineFile(filePath) {
   const raw = readFileSync(resolve(filePath), "utf8");
@@ -663,6 +664,18 @@ function readBaselineFile(filePath) {
     throw new ParityRefusalError(
       "invalid-baseline",
       `baseline file must be JSON with { version: 1, cases: { ... } }: ${filePath}`,
+    );
+  }
+  if (parsed.tool !== undefined && parsed.tool !== "lane" && parsed.tool !== "workrex") {
+    throw new ParityRefusalError(
+      "invalid-baseline",
+      `baseline file has unsupported tool "${parsed.tool}" (expected "lane" or "workrex"): ${filePath}`,
+    );
+  }
+  if (parsed.mux !== undefined && !VALID_MUXES.includes(parsed.mux)) {
+    throw new ParityRefusalError(
+      "invalid-baseline",
+      `baseline file has unsupported mux "${parsed.mux}" (expected one of ${VALID_MUXES.join(", ")}): ${filePath}`,
     );
   }
   return parsed;
@@ -766,6 +779,12 @@ export async function runParity(options = {}) {
     : allCases;
 
   const baselineData = baselinePath ? readBaselineFile(baselinePath) : null;
+  if (baselineData && mux !== "rex" && (!baselineData.mux || !baselineData.tool)) {
+    throw new ParityRefusalError(
+      "missing-baseline-driver",
+      `baseline file "${baselinePath}" has no recorded driver (tool/mux), which is required for a cross-driver (--mux ${mux}) run. Write a new baseline with: tools/lane-parity.mjs --only lane --mux rex --write-baseline <file>`,
+    );
+  }
   const laneInfo = options.laneEntry ?? resolveLaneEntry(repoRoot);
 
   const isCaseSelected = (c) => (host ? Boolean(c.hasHost) : !c.hasHost);
@@ -1800,6 +1819,24 @@ export async function runParity(options = {}) {
       }
     };
 
+    const targetPlatform = hostSession?.hostPlatform ?? options.platform ?? process.platform;
+    const baselineCompareContext = baselineData
+      ? {
+          leftTool: baselineData.tool ?? null,
+          leftMux: baselineData.mux ?? null,
+          rightTool: "lane",
+          rightMux: mux,
+          platform: targetPlatform,
+        }
+      : null;
+    const liveCompareContext = {
+      leftTool: "workrex",
+      leftMux: "rex",
+      rightTool: "lane",
+      rightMux: mux,
+      platform: targetPlatform,
+    };
+
     for (let i = 0; i < cases.length; i += 1) {
       if (interruptedSignal) break;
       const c = cases[i];
@@ -1854,7 +1891,10 @@ export async function runParity(options = {}) {
             if (laneRes.missing && !(expectedRes.setupFailed && laneRes.setupFailed)) {
               emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
             } else {
-              emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
+              emitResult({
+                name: c.name,
+                ...compareToolResults(c, expectedRes, laneRes, baselineCompareContext),
+              });
             }
           } else if (laneRes.missing) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
@@ -1939,7 +1979,10 @@ export async function runParity(options = {}) {
           if (laneRes.missing && !(expectedRes.setupFailed && laneRes.setupFailed)) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
-            emitResult({ name: c.name, ...compareToolResults(c, expectedRes, laneRes) });
+            emitResult({
+              name: c.name,
+              ...compareToolResults(c, expectedRes, laneRes, baselineCompareContext),
+            });
           }
           continue;
         }
@@ -1955,7 +1998,10 @@ export async function runParity(options = {}) {
           if (laneRes.missing && !(wxRes.setupFailed && laneRes.setupFailed)) {
             emitResult({ name: c.name, status: "missing", reason: laneRes.reason });
           } else {
-            emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });
+            emitResult({
+              name: c.name,
+              ...compareToolResults(c, wxRes, laneRes, liveCompareContext),
+            });
           }
           continue;
         }
@@ -1971,7 +2017,10 @@ export async function runParity(options = {}) {
           continue;
         }
         const wxRes = await runSingleTool("workrex", c, i);
-        emitResult({ name: c.name, ...compareToolResults(c, wxRes, laneRes) });
+        emitResult({
+          name: c.name,
+          ...compareToolResults(c, wxRes, laneRes, liveCompareContext),
+        });
       } catch (err) {
         if (err instanceof ParityTimeoutError) {
           emitResult({
@@ -1989,8 +2038,14 @@ export async function runParity(options = {}) {
 
     if (writeBaseline && !interruptedSignal) {
       const outPath = resolve(writeBaseline);
+      const baselineTool = only === "lane" ? "lane" : "workrex";
+      const baselineMux = baselineTool === "lane" ? mux : "rex";
       mkdirSync(dirname(outPath), { recursive: true });
-      writeFileSync(outPath, `${JSON.stringify({ version: 1, cases: baselineCases }, null, 2)}\n`, "utf8");
+      writeFileSync(
+        outPath,
+        `${JSON.stringify({ version: 1, tool: baselineTool, mux: baselineMux, cases: baselineCases }, null, 2)}\n`,
+        "utf8",
+      );
     }
   } catch (err) {
     primaryError = err;

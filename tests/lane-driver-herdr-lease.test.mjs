@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,10 +9,16 @@ import { setTimeout as delay } from "node:timers/promises";
 const driverUrl = new URL("../plugins/pstack/skills/lane/scripts/lib/drivers/herdr.mjs", import.meta.url).href;
 const leaseMs = 600;
 
-test.skipIf(process.platform === "win32").each(["idle", "running", "spill"])(
+test.skipIf(process.platform === "win32").each(["idle", "running", "spill", "put"])(
   "herdr closes its %s helper after its owner is killed",
   async (scenario) => {
     const dir = await mkdtemp(join(tmpdir(), "lane-helper-lease-"));
+    const source = join(dir, "source");
+    const destination = join(dir, "destination");
+    if (scenario === "put") {
+      await writeFile(source, Buffer.alloc(9000, 97));
+      await writeFile(destination, "original");
+    }
     const owner = spawn("node", ["--input-type=module", "-e", `
       import { createDriver } from ${JSON.stringify(driverUrl)};
       import { setTimeout as delay } from "node:timers/promises";
@@ -31,14 +37,19 @@ test.skipIf(process.platform === "win32").each(["idle", "running", "spill"])(
           });
         }
       }});
-      const cmd = (script) => driver.exec("host", [process.execPath, "-e", script]);
-      await cmd("console.log('first')");
-      await delay(${leaseMs * 2});
-      const second = await cmd("setTimeout(() => console.log('second'), ${leaseMs * 2})");
-      if (second.stdout !== "second\\n") throw Error("second exec failed: " + JSON.stringify(second));
-      process.send({ready: true});
-      if (${JSON.stringify(scenario)} === "running") await cmd("setTimeout(() => {}, 60000)");
-      if (${JSON.stringify(scenario)} === "spill") await cmd("process.stdout.write('x'.repeat(45000))");
+      if (${JSON.stringify(scenario)} === "put") {
+        process.send({ready: true});
+        await driver.put("host", ${JSON.stringify(source)}, ${JSON.stringify(destination)});
+      } else {
+        const cmd = (script) => driver.exec("host", [process.execPath, "-e", script]);
+        await cmd("console.log('first')");
+        await delay(${leaseMs * 2});
+        const second = await cmd("setTimeout(() => console.log('second'), ${leaseMs * 2})");
+        if (second.stdout !== "second\\n") throw Error("second exec failed: " + JSON.stringify(second));
+        process.send({ready: true});
+        if (${JSON.stringify(scenario)} === "running") await cmd("setTimeout(() => {}, 60000)");
+        if (${JSON.stringify(scenario)} === "spill") await cmd("process.stdout.write('x'.repeat(45000))");
+      }
     `], { stdio: ["ignore", "ignore", "inherit", "ipc"], serialization: "json" });
     let pane;
     let output = "";
@@ -74,7 +85,7 @@ test.skipIf(process.platform === "win32").each(["idle", "running", "spill"])(
       if (verb === "wait-output") {
         const end = args[args.indexOf("--match") + 1];
         while (owner.connected && !output.includes(end)) await delay(10);
-        if (ready && scenario === "spill") {
+        if (ready && (scenario === "spill" || scenario === "put")) {
           while (owner.connected) await delay(10);
         }
         return { read: { text: output, truncated: false } };
@@ -95,12 +106,20 @@ test.skipIf(process.platform === "win32").each(["idle", "running", "spill"])(
       expect(await waitUntil(() => ready, 5000)).toBe(true);
       if (scenario === "running") expect(await waitUntil(() => busy, 1000)).toBe(true);
       if (scenario === "spill") expect(await waitUntil(async () => (await readdir(dir)).some(f => f.endsWith(".b64")), 1000)).toBe(true);
+      if (scenario === "put") {
+        expect(await waitUntil(async () => (await readdir(dir)).some(f => f.startsWith(".lane-put-")), 2000)).toBe(true);
+      }
       expect(creates).toBe(1);
       const dead = once(owner, "exit");
       owner.kill("SIGKILL");
       await dead;
       expect(await waitUntil(() => pane.exitCode !== null || pane.signalCode !== null, leaseMs * 3)).toBe(true);
-      expect(await readdir(dir)).toEqual([]);
+      if (scenario === "put") {
+        expect(await readFile(destination, "utf8")).toBe("original");
+        expect((await readdir(dir)).sort()).toEqual(["destination", "source"]);
+      } else {
+        expect(await readdir(dir)).toEqual([]);
+      }
     } finally {
       owner.kill("SIGKILL");
       pane?.stdin.destroy();

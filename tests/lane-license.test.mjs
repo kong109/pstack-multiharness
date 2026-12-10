@@ -16,7 +16,7 @@ describe("lane component license and notice", () => {
     expect(text).toContain("MIT License");
     expect(text).toContain("Permission is hereby granted, free of charge, to any person obtaining a copy");
     expect(text).toContain('THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND');
-    expect(text).toContain("Copyright (c) 2025 Raine Virta and workmux contributors");
+    expect(text).toContain("Copyright (c) 2025 workmux contributors");
     expect(text).toContain("Copyright (c) 2026 Workrex contributors");
     expect(text).toContain("Copyright (c) 2026 pstack-multiharness contributors");
   });

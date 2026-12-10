@@ -263,7 +263,7 @@ const rules = [
   {
     source: "lane worktree and tab teardown",
     file: "poteto-mode/SKILL.md",
-    phrase: "Remove finished lane worktrees and lanes that the controller created with `lane remove <handle>` from the controller machine",
+    phrase: "Remove finished controller-created lanes with `lane remove <handle>` from the controller machine",
   },
   {
     source: "lane worktree and tab teardown",

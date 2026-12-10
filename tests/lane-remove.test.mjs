@@ -2381,7 +2381,10 @@ test("remote remove compares against refs/remotes/origin/<base> after fetch, not
     expect(existsSync(aheadWorktree)).toBe(true);
     expect(branchExistsLocal(remote.hostRepo, "rem-origin-ahead")).toBe(true);
 
-    git(aheadWorktree, ["push", "origin", "rem-origin-ahead:refs/heads/main"]);
+    const aheadSha = git(aheadWorktree, ["rev-parse", "HEAD"]);
+    git(remote.localRepo, ["fetch", remote.hostRepo, "rem-origin-ahead"]);
+    git(remote.localRepo, ["merge", "--ff-only", aheadSha]);
+    git(remote.localRepo, ["push", "origin", "main"]);
 
     const resMergedAfterFetch = await runLane(["remove", "rem-origin-ahead"], {
       cwd: remote.localRepo,

@@ -734,29 +734,45 @@ export async function branchRename(io, repo, oldName, newName) {
   }
 }
 
+function shortBranchRefName(ref) {
+  if (ref.startsWith("refs/remotes/origin/")) return ref.slice("refs/remotes/origin/".length);
+  if (ref.startsWith("refs/heads/")) return ref.slice("refs/heads/".length);
+  if (ref.startsWith("origin/")) return ref.slice("origin/".length);
+  return ref;
+}
+
 /**
- * Check whether `opts.branch` is merged into `opts.into` (resolving local ref first, else `origin/<into>`).
+ * Check whether `opts.branch` is merged into `opts.into` (resolving local ref first, else `origin/<into>`,
+ * or `refs/remotes/origin/<into>` first when `opts.preferOrigin` is true).
  *
  * @param {Io} io
  * @param {string} repo
- * @param {{ branch: string, into: string }} opts
+ * @param {{ branch: string, into: string, preferOrigin?: boolean }} opts
  * @returns {Promise<boolean>}
  */
 export async function isMerged(io, repo, opts) {
-  const { branch, into } = opts;
+  const { branch, into, preferOrigin = false } = opts;
   const branchRef = (await localBranchExists(io, repo, branch))
     ? `refs/heads/${branch}`
     : branch;
 
   let targetRef = null;
-  if (await branchExists(io, repo, `refs/heads/${into}`)) {
-    targetRef = `refs/heads/${into}`;
-  } else if (await branchExists(io, repo, into)) {
-    targetRef = into;
-  } else if (await branchExists(io, repo, `refs/remotes/origin/${into}`)) {
-    targetRef = `refs/remotes/origin/${into}`;
-  } else {
-    throw new LaneError("error", `Target ref '${into}' does not exist`);
+  if (preferOrigin) {
+    const originRef = `refs/remotes/origin/${shortBranchRefName(into)}`;
+    if (await branchExists(io, repo, originRef)) {
+      targetRef = originRef;
+    }
+  }
+  if (targetRef === null) {
+    if (await branchExists(io, repo, `refs/heads/${into}`)) {
+      targetRef = `refs/heads/${into}`;
+    } else if (await branchExists(io, repo, into)) {
+      targetRef = into;
+    } else if (await branchExists(io, repo, `refs/remotes/origin/${into}`)) {
+      targetRef = `refs/remotes/origin/${into}`;
+    } else {
+      throw new LaneError("error", `Target ref '${into}' does not exist`);
+    }
   }
 
   const res = await runGit(
@@ -880,6 +896,27 @@ export async function fetchRemote(io, repo, remote = "origin", opts = {}) {
   const res = await runGit(io, repo, args);
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git fetch ${remote}`, res));
+  }
+}
+
+/**
+ * Best-effort fetch of `refs/heads/<base>` into `refs/remotes/origin/<base>`.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} base
+ * @returns {Promise<boolean>}
+ */
+export async function refreshOriginBase(io, repo, base) {
+  const shortBase = shortBranchRefName(base.trim());
+  if (!shortBase) return false;
+  try {
+    await fetchRemote(io, repo, "origin", {
+      refspec: `refs/heads/${shortBase}:refs/remotes/origin/${shortBase}`,
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 

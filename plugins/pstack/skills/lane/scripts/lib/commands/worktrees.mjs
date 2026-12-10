@@ -18,6 +18,7 @@ import {
   normalizeGitPath,
   probeGitDir,
   realpathManyOnHost,
+  refreshOriginBase,
   worktreeList,
 } from "../git.mjs";
 import { listPrs } from "../github.mjs";
@@ -415,6 +416,10 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     }
   }
 
+  if (host !== "local" && defaultBranchName !== null) {
+    await refreshOriginBase(io, repo, defaultBranchName);
+  }
+
   /** @type {WorktreeFact[]} */
   const entries = [];
   /** @type {Lane[]} */
@@ -459,7 +464,11 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     if (wt.branch && defaultBranchName !== null) {
       let mergedInGit = false;
       try {
-        mergedInGit = await isMerged(io, repo, { branch: wt.branch, into: defaultBranchName });
+        mergedInGit = await isMerged(io, repo, {
+          branch: wt.branch,
+          into: defaultBranchName,
+          preferOrigin: host !== "local",
+        });
       } catch (err) {
         if (isLocalGitFailure(err)) {
           corrupt = true;

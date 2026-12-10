@@ -11,8 +11,10 @@ import {
   branchDelete,
   bringHome,
   currentBranch,
+  defaultBranch,
   dropRemoteBranch,
   gitCommonDir,
+  isMerged,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -2405,9 +2407,20 @@ export async function finishDestructiveTeardown(context, io, plan) {
 
     if (shouldDeleteBranch && plan.branch && effectiveRepo) {
       if (await localBranchExists(finalIo, effectiveRepo, plan.branch)) {
+        let forceDelete = plan.checked || plan.squashMerged === true;
+        if (!forceDelete && isRemote) {
+          try {
+            const base = await defaultBranch(finalIo, effectiveRepo);
+            forceDelete = await isMerged(finalIo, effectiveRepo, {
+              branch: plan.branch,
+              into: base,
+              preferOrigin: true,
+            });
+          } catch {}
+        }
         await branchDelete(finalIo, effectiveRepo, {
           branch: plan.branch,
-          force: plan.checked || plan.squashMerged === true,
+          force: forceDelete,
         });
       }
     }

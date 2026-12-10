@@ -1541,10 +1541,10 @@ describe("lane worktrees", () => {
     git(remoteRepo, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
 
     const wtClean = join(remoteProjects, "app__worktrees", "from-origin-clean");
-    git(remoteRepo, ["worktree", "add", "-q", "-b", "feat/from-origin-clean", wtClean, "refs/remotes/origin/main"]);
+    git(remoteRepo, ["worktree", "add", "-q", "--no-track", "-b", "feat/from-origin-clean", wtClean, "refs/remotes/origin/main"]);
 
     const wtAhead = join(remoteProjects, "app__worktrees", "from-origin-ahead");
-    git(remoteRepo, ["worktree", "add", "-q", "-b", "feat/from-origin-ahead", wtAhead, "refs/remotes/origin/main"]);
+    git(remoteRepo, ["worktree", "add", "-q", "--no-track", "-b", "feat/from-origin-ahead", wtAhead, "refs/remotes/origin/main"]);
     await writeFile(join(wtAhead, "ahead.txt"), "unmerged\n", "utf8");
     git(wtAhead, ["add", "ahead.txt"]);
     git(wtAhead, ["commit", "-m", "unmerged commit"], {
@@ -1563,6 +1563,7 @@ describe("lane worktrees", () => {
     const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
 
     const pruneRes = await harness.run(["worktrees", "--prune"]);
+    expect(pruneRes.stderr).toBe("");
     expect(pruneRes.code).toBe(0);
     expect(existsSync(wtClean)).toBe(false);
     expect(existsSync(wtAhead)).toBe(true);

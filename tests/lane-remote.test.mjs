@@ -2224,7 +2224,10 @@ describe("round 3 targeted fixes", () => {
     expect(cleanEntry?.reasons).toEqual([]);
     expect(aheadEntry?.action).toBe("keep");
 
-    git(aheadWt, ["push", "origin", "orphan-origin-ahead:refs/heads/main"]);
+    const aheadSha = git(aheadWt, ["rev-parse", "HEAD"]).trim();
+    git(localRepo, ["fetch", hostRepo, "orphan-origin-ahead"]);
+    git(localRepo, ["merge", "--ff-only", aheadSha]);
+    git(localRepo, ["push", "origin", "main"]);
     const plan2 = await planGc(run.ctx, "box", host, io);
     const aheadAfterMerge = plan2.orphans.find((o) => o.lane.handle === "orphan-origin-ahead");
     expect(aheadAfterMerge?.action).toBe("remove");

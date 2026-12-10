@@ -36,10 +36,13 @@ export const cases = [
     compare: ["exit"],
   },
   {
-    name: "send-remote-headless-no-agent",
+    name: "send-remote-live-agent",
     command: "send",
-    setup: [["{tool}", "add", "--remote", "{host}", "--headless", "{prefix}-rhl"]],
-    argv: ["send", "{prefix}-rhl", "hello"],
+    setup: [
+      ["{tool}", "add", "--remote", "{host}", "--background", "--agent", "stub", "{prefix}-rsend"],
+      ["{tool}", "status", "{prefix}-rsend"],
+    ],
+    argv: ["send", "{prefix}-rsend", "hello"],
     compare: ["exit"],
   },
 ];

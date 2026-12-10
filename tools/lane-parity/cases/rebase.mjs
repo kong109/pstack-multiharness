@@ -49,7 +49,7 @@ export const cases = [
     name: "rebase-remote-host",
     command: "rebase",
     setup: [
-      ["{tool}", "add", "--headless", "--remote", "{host}", "{prefix}-remote"],
+      ["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-remote"],
       ["write", "upstream.txt", "remote base update\n"],
       ["commit", "advance main for remote"],
     ],

@@ -50,7 +50,7 @@ export const cases = [
   {
     name: "path-remote-refusal",
     command: "path",
-    setup: [["{tool}", "add", "--headless", "--remote", "{host}", "{prefix}-rem-path"]],
+    setup: [["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-rem-path"]],
     argv: ["path", "{prefix}-rem-path"],
     compare: ["exit"],
   },

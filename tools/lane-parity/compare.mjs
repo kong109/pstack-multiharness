@@ -373,6 +373,10 @@ export function formatCaseLine(result) {
       return result.reason
         ? `not possible ${result.name} (${result.reason})`
         : `not possible ${result.name}`;
+    case "setup-failed":
+      return result.reason
+        ? `setup failed ${result.name} (${result.reason})`
+        : `setup failed ${result.name}`;
     case "lane":
       if (result.setupFailed) {
         return `lane ${result.name} (setup exit ${result.facts?.setup?.exit ?? "?"})`;

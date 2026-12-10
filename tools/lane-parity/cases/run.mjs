@@ -16,7 +16,7 @@ export const cases = [
   {
     name: "run-refuses-remote-lane",
     command: "run",
-    setup: [["{tool}", "add", "--remote", "{host}", "--headless", "{prefix}-remote"]],
+    setup: [["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-remote"]],
     argv: ["run", "{prefix}-remote", "--", "{stub}", "--mode", "print", "--text", "ok"],
     compare: ["exit"],
   },

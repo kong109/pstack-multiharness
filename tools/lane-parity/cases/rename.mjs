@@ -88,7 +88,7 @@ export const cases = [
   {
     name: "rename-remote-refusal",
     command: "rename",
-    setup: [["{tool}", "add", "--headless", "--remote", "{host}", "{prefix}-rem-ren"]],
+    setup: [["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-rem-ren"]],
     argv: ["rename", "{prefix}-rem-ren", "{prefix}-rem-new"],
     compare: ["exit"],
   },

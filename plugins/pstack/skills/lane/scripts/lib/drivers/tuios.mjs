@@ -1072,7 +1072,6 @@ function createSocketLineReader(socket) {
               }),
             );
           }, timeoutMs);
-          timer.unref?.();
         }
         signal?.addEventListener("abort", onAbort, { once: true });
         waiters.push(entry);
@@ -1142,7 +1141,6 @@ function connectUnixSocket(sockPath, timeoutMs, signal) {
           }),
         );
       }, timeoutMs);
-      timer.unref?.();
     }
 
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -1227,7 +1225,6 @@ function createDefaultTransport({ tuiosBin = "tuios", env = process.env, command
             timedOut: true,
           });
         }, timeoutMs);
-        timer.unref?.();
       }
 
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -1588,8 +1585,7 @@ function toPowerShellPathExpr(remotePath) {
  */
 function sleep(ms) {
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
@@ -3471,7 +3467,6 @@ export function createDriver(deps = {}) {
               scheduleRefresh(false);
             }
           }, timings.watchLivenessPollMs);
-          livenessTimer.unref?.();
         }
 
         scheduleRefresh(false);

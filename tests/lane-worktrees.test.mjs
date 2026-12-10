@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
@@ -33,7 +33,7 @@ afterEach(async () => {
 });
 
 async function makeTempDir(prefix = "lane-worktrees-") {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -1324,5 +1324,63 @@ describe("lane worktrees", () => {
     const badBaseReport = await harness.run(["worktrees"]);
     expect(badBaseReport.code).toBe(0);
     expect(badBaseReport.stderr).toContain("nonexistent-default-branch");
+  });
+
+  test("--keep and --no-keep resolve symlinked remote worktree paths on single and ambiguous hosts", async () => {
+    const tmp = await makeTempDir("lane-worktrees-symlink-");
+    const repoDir = join(tmp, "app");
+    const realRoot = join(tmp, "real-root");
+    const linkRoot = join(tmp, "link-root");
+    const remoteProjects = join(realRoot, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await symlink(realRoot, linkRoot, process.platform === "win32" ? "junction" : "dir");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtReal = join(realRoot, "wt-symlinked");
+    const wtViaLink = join(linkRoot, "wt-symlinked");
+    await addWorktreeWithCommit(remoteRepo, wtReal, "feat/symlinked");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const keepRes = await harness.run(["worktrees", "--keep", wtViaLink]);
+    expect(keepRes.code).toBe(0);
+    const wtDir = await gitDir(harness.context.local, wtReal);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(true);
+
+    const unkeepRes = await harness.run(["worktrees", "--no-keep", wtViaLink]);
+    expect(unkeepRes.code).toBe(0);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
+
+    await writeFile(
+      join(configDir, "config.yaml"),
+      [
+        "hosts:",
+        "  remote-a:",
+        "    os: linux",
+        `    projects: ${remoteProjects}`,
+        "    rex: remote-a-rex",
+        "  remote-b:",
+        "    os: linux",
+        `    projects: ${remoteProjects}`,
+        "    rex: remote-b-rex",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const ambigRes = await harness.run(["worktrees", "--keep", wtViaLink]);
+    expect(ambigRes.code).toBe(4);
+    expect(ambigRes.stderr).toContain("ambiguous_target");
   });
 });

@@ -241,14 +241,14 @@ const rules = [
     phrase: "unless the report cites a documentation page or source file that refutes the rule",
   },
   {
-    source: "workrex wait reactive wake-up trigger in poteto-mode",
+    source: "lane wait reactive wake-up trigger in poteto-mode",
     file: "poteto-mode/SKILL.md",
-    phrase: "Before ending a turn with active external Workrex lanes (`workrex add -b` or `workrex send`), arm a background `workrex wait --any`",
+    phrase: "Before ending a turn with active external lanes (`lane add -b` or `lane send`), arm a background `lane wait --any`",
   },
   {
-    source: "workrex wait and watchdog pairing in autonomous-run",
+    source: "lane wait and watchdog pairing in autonomous-run",
     file: "poteto-mode/playbooks/autonomous-run.md",
-    phrase: "arm a background `workrex wait --any` before ending each turn and pair it with a 15 to 20 minute recurring watchdog",
+    phrase: "arm a background `lane wait --any` before ending each turn and pair it with a 15 to 20 minute recurring watchdog",
   },
   {
     source: "disarm recurring watchdog on exit in autonomous-run",
@@ -256,29 +256,29 @@ const rules = [
     phrase: "Stop when the predicate is met, and disarm the recurring watchdog.",
   },
   {
-    source: "workrex wait and watchdog pairing in autopilot-full",
+    source: "lane wait and watchdog pairing in autopilot-full",
     file: "poteto-mode/playbooks/autopilot-full.md",
-    phrase: "When owners or verifiers run as external Workrex lanes (`workrex add -b` or `workrex send`), arm a background `workrex wait --any`",
+    phrase: "When owners or verifiers run as external lanes (`lane add -b` or `lane send`), arm a background `lane wait --any`",
   },
   {
-    source: "Workrex worktree and tab teardown",
+    source: "lane worktree and tab teardown",
     file: "poteto-mode/SKILL.md",
-    phrase: "Remove finished Workrex worktrees and lanes with `workrex remove <handle>` from the controller machine",
+    phrase: "Remove finished lane worktrees and lanes with `lane remove <handle>` from the controller machine",
   },
   {
-    source: "Workrex worktree and tab teardown",
+    source: "lane worktree and tab teardown",
     file: "poteto-mode/playbooks/worktree-cleanup.md",
-    phrase: "run `workrex remove --force --keep-branch <handle>` from the controller machine",
+    phrase: "run `lane remove --force --keep-branch <handle>` from the controller machine",
   },
   {
-    source: "Workrex worktree and tab teardown",
+    source: "lane worktree and tab teardown",
     file: "poteto-mode/playbooks/worktree-cleanup.md",
-    phrase: "Never run raw `git worktree remove` on a Workrex worktree or `workrex remove` over SSH inside a remote node repository.",
+    phrase: "Never run raw `git worktree remove` on a lane worktree or `lane remove` over SSH inside a remote host repository.",
   },
   {
-    source: "Workrex worktree and tab teardown",
+    source: "lane worktree and tab teardown",
     file: "poteto-mode/playbooks/autopilot-full.md",
-    phrase: "Remove finished Workrex lanes and child worktrees with `workrex remove` from the controller machine",
+    phrase: "Remove finished lanes and child worktrees with `lane remove` from the controller machine",
   },
   {
     source: "#567 item 6 a parked external gate becomes a unit",

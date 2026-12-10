@@ -51,7 +51,7 @@ export function agyModelNamesSection(models) {
     "- An entry with a `harness` cannot run through `invoke_subagent`. That includes `harness: \"agy\"`, whose specific " +
     "model the tool cannot select. Launch it through [foreign-harness](foreign-harness.md), which starts that harness " +
     "with the entry's model and effort in its own pane. Never run it on another model.\n" +
-    `- An entry with no \`harness\` runs here (except as foreign-harness's first route says for Rex Workrex \`write\` workers). ` +
+    `- An entry with no \`harness\` runs here (except as foreign-harness's first route says for Rex lane \`write\` workers). ` +
     `When no saved tier override is present for a role-model skill (${roleSkills(models).map(code).join(", ")}), ` +
     "omit `Model` (equivalent to `inherit`) so subagents run on the parent session's active model. Do not run " +
     "`setup-pstack` just because no sheet is injected, and do not pass `pro`, `flash`, or `flash_lite` unless a " +

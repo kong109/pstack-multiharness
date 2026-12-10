@@ -1511,4 +1511,60 @@ describe("lane worktrees", () => {
     expect(unkeepRes.code).toBe(0);
     expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
   });
+
+  test("remote worktrees --prune compares against refs/remotes/origin/<base> after fetch, not stale local base", async () => {
+    const tmp = await makeTempDir("lane-worktrees-remote-origin-base-");
+    const bareOrigin = join(tmp, "origin.git");
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await mkdir(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+    await initRepo(repoDir);
+    git(repoDir, ["remote", "set-url", "origin", bareOrigin]);
+    git(repoDir, ["push", "-u", "origin", "main"]);
+
+    await mkdir(remoteProjects, { recursive: true });
+    git(remoteProjects, ["clone", bareOrigin, "app"]);
+
+    await writeFile(join(repoDir, "upstream.txt"), "advance origin\n", "utf8");
+    git(repoDir, ["add", "upstream.txt"]);
+    git(repoDir, ["commit", "-m", "advance origin main"], {
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    });
+    git(repoDir, ["push", "origin", "main"]);
+
+    git(remoteRepo, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+
+    const wtClean = join(remoteProjects, "app__worktrees", "from-origin-clean");
+    git(remoteRepo, ["worktree", "add", "-q", "-b", "feat/from-origin-clean", wtClean, "refs/remotes/origin/main"]);
+
+    const wtAhead = join(remoteProjects, "app__worktrees", "from-origin-ahead");
+    git(remoteRepo, ["worktree", "add", "-q", "-b", "feat/from-origin-ahead", wtAhead, "refs/remotes/origin/main"]);
+    await writeFile(join(wtAhead, "ahead.txt"), "unmerged\n", "utf8");
+    git(wtAhead, ["add", "ahead.txt"]);
+    git(wtAhead, ["commit", "-m", "unmerged commit"], {
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    });
+
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const pruneRes = await harness.run(["worktrees", "--prune"]);
+    expect(pruneRes.code).toBe(0);
+    expect(existsSync(wtClean)).toBe(false);
+    expect(existsSync(wtAhead)).toBe(true);
+  });
 });

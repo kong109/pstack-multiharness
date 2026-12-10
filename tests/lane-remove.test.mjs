@@ -2314,3 +2314,87 @@ test("unmerged branch in main worktree refuses exit 1 without prompting; confirm
     expect(branchExistsLocal(repo, "unmerged-x")).toBe(true);
   });
 }, 15_000);
+
+test("remote remove compares against refs/remotes/origin/<base> after fetch, not stale local base", async () => {
+  await withTempDir(async (tmp) => {
+    const remote = await setupRemoteFixtures(tmp, {
+      handle: "rem-origin-clean",
+      branch: "rem-origin-clean",
+    });
+
+    await commitFile(remote.localRepo, "upstream.txt", "ahead of host clone\n", "advance origin main");
+    git(remote.localRepo, ["push", "origin", "main"]);
+
+    git(remote.hostRepo, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+    git(remote.hostWorktree, ["reset", "--hard", "refs/remotes/origin/main"]);
+
+    const resClean = await runLane(["remove", "rem-origin-clean"], {
+      cwd: remote.localRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+      stdin: async () => "",
+    });
+    expect(resClean.code).toBe(0);
+    expect(resClean.stdout).not.toContain("Are you sure you want to continue?");
+    expect(resClean.stdout).toContain("✓ Removed remote workspace 'rem-origin-clean' from 'box'\n");
+    expect(existsSync(remote.hostWorktree)).toBe(false);
+    expect(branchExistsLocal(remote.hostRepo, "rem-origin-clean")).toBe(false);
+
+    const aheadWorktree = await addWorktree(
+      remote.hostRepo,
+      join(tmp, "host-projects", "proj-local__worktrees", "rem-origin-ahead"),
+      "rem-origin-ahead",
+      "refs/remotes/origin/main",
+    );
+    await commitFile(aheadWorktree, "local-work.txt", "unmerged work\n", "lane commit");
+    const aheadSession = await remote.driver.open("box-rex", {
+      name: "lane-rem-origin-ahead",
+      cwd: aheadWorktree,
+      windows: [{ panes: [{ run: "echo ahead" }] }],
+      mode: "window",
+      focus: false,
+    });
+    const env = await makeContext({ cwd: remote.localRepo, rootDir: tmp, driver: remote.driver });
+    const aheadLane = makeLaneRecord({
+      handle: "rem-origin-ahead",
+      project: remote.project,
+      host: "box",
+      mux: "rex",
+      worktree: aheadWorktree,
+      branch: "rem-origin-ahead",
+      base: "main",
+      session: aheadSession,
+      mode: "window",
+    });
+    await writeLane(env.ctx.local, aheadLane);
+    await writePointer(env.ctx, aheadLane);
+
+    const resAhead = await runLane(["remove", "rem-origin-ahead"], {
+      cwd: remote.localRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+      stdin: async () => "",
+    });
+    expect(resAhead.code).toBe(0);
+    expect(resAhead.stdout).toContain("Are you sure you want to continue?");
+    expect(resAhead.stdout).toContain("Aborted.");
+    expect(existsSync(aheadWorktree)).toBe(true);
+    expect(branchExistsLocal(remote.hostRepo, "rem-origin-ahead")).toBe(true);
+
+    git(aheadWorktree, ["push", "origin", "rem-origin-ahead:refs/heads/main"]);
+
+    const resMergedAfterFetch = await runLane(["remove", "rem-origin-ahead"], {
+      cwd: remote.localRepo,
+      rootDir: tmp,
+      driver: remote.driver,
+      stdin: async () => "",
+    });
+    expect(resMergedAfterFetch.code).toBe(0);
+    expect(resMergedAfterFetch.stdout).not.toContain("Are you sure you want to continue?");
+    expect(resMergedAfterFetch.stdout).toContain(
+      "✓ Removed remote workspace 'rem-origin-ahead' from 'box'\n",
+    );
+    expect(existsSync(aheadWorktree)).toBe(false);
+    expect(branchExistsLocal(remote.hostRepo, "rem-origin-ahead")).toBe(false);
+  });
+}, 15_000);

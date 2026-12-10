@@ -545,6 +545,33 @@ describe("git.mjs", () => {
     expect(await isMerged(io, localRepo, { branch: "unmerged-br", into: "main" })).toBe(false);
   });
 
+  test("isMerged with preferOrigin compares against refs/remotes/origin/<into> over stale local branch", async () => {
+    const io = defaultContext().local;
+    const tmp = await makeTempDir("lane-git-ismerged-origin-");
+    const bare = join(tmp, "origin.git");
+    const up = join(tmp, "up");
+    const clone = join(tmp, "clone");
+    await mkdir(bare, { recursive: true });
+    await git(io, bare, ["init", "--bare", "-b", "main"]);
+    await initRepo(io, up);
+    await git(io, up, ["remote", "add", "origin", bare]);
+    await git(io, up, ["push", "-u", "origin", "main"]);
+
+    await git(io, tmp, ["clone", bare, "clone"]);
+    await writeFile(join(up, "ahead.txt"), "ahead\n", "utf8");
+    await git(io, up, ["add", "ahead.txt"]);
+    await git(io, up, ["commit", "-m", "advance origin main"]);
+    await git(io, up, ["push", "origin", "main"]);
+
+    await git(io, clone, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+    await git(io, clone, ["branch", "from-origin", "refs/remotes/origin/main"]);
+
+    expect(await isMerged(io, clone, { branch: "from-origin", into: "main" })).toBe(false);
+    expect(
+      await isMerged(io, clone, { branch: "from-origin", into: "main", preferOrigin: true }),
+    ).toBe(true);
+  });
+
   test("isClean detects clean, staged, unstaged, untracked, mixed, and skips rename source starting with '?? '", async () => {
     const tmp = await makeTempDir();
     const io = defaultContext({ cwd: tmp }).local;

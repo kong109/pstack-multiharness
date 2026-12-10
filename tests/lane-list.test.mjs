@@ -1458,4 +1458,75 @@ describe("lane list command", () => {
     expect(closedEntry.mode).toBe("session");
     expect(closedEntry.is_open).toBe(false);
   });
+
+  test("remote list unmerged mark compares against refs/remotes/origin/<base>, not stale local base", async () => {
+    const root = await makeTempDir("lane-list-rem-origin-base-");
+    const bareOrigin = join(root, "origin.git");
+    await mkdir(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+
+    const repoDir = await createRepo(root, "rem-origin-repo");
+    git(repoDir, ["remote", "add", "origin", bareOrigin]);
+    git(repoDir, ["push", "-u", "origin", "main"]);
+
+    const remoteRepoDir = join(root, "remote-host-repo");
+    git(root, ["clone", bareOrigin, "remote-host-repo"]);
+
+    await writeFile(join(repoDir, "upstream.txt"), "advance origin\n", "utf8");
+    git(repoDir, ["add", "upstream.txt"]);
+    git(repoDir, ["commit", "-m", "advance origin main"]);
+    git(repoDir, ["push", "origin", "main"]);
+
+    git(remoteRepoDir, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+
+    const cleanWt = join(root, "remote-host-repo__worktrees", "rem-origin-clean");
+    git(remoteRepoDir, ["worktree", "add", "-q", "-b", "feat/rem-origin-clean", cleanWt, "refs/remotes/origin/main"]);
+
+    const aheadWt = join(root, "remote-host-repo__worktrees", "rem-origin-ahead");
+    git(remoteRepoDir, ["worktree", "add", "-q", "-b", "feat/rem-origin-ahead", aheadWt, "refs/remotes/origin/main"]);
+    await writeFile(join(aheadWt, "ahead.txt"), "ahead\n", "utf8");
+    git(aheadWt, ["add", "ahead.txt"]);
+    git(aheadWt, ["commit", "-m", "lane work"]);
+
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const baseCtx = defaultContext({ cwd: repoDir, dirs: { config: configDir, state: stateDir } });
+
+    const cleanLane = makeLane({
+      handle: "rem-origin-clean",
+      project: "rem-origin-repo",
+      host: "box1",
+      worktree: cleanWt,
+      branch: "feat/rem-origin-clean",
+      base: "main",
+      mode: "session",
+    });
+    const aheadLane = makeLane({
+      handle: "rem-origin-ahead",
+      project: "rem-origin-repo",
+      host: "box1",
+      worktree: aheadWt,
+      branch: "feat/rem-origin-ahead",
+      base: "main",
+      mode: "session",
+    });
+    await writeLane(baseCtx.local, cleanLane);
+    await writeLane(baseCtx.local, aheadLane);
+    await writePointer(baseCtx, cleanLane);
+    await writePointer(baseCtx, aheadLane);
+
+    const tText = createTestContext({
+      cwd: repoDir,
+      stateDir,
+      configDir,
+      remoteIos: { box1: baseCtx.local },
+    });
+    expect(await main(["list"], tText.ctx)).toBe(0);
+    const cleanLine = tText.stdout.split("\n").find((l) => l.includes("feat/rem-origin-clean"));
+    const aheadLine = tText.stdout.split("\n").find((l) => l.includes("feat/rem-origin-ahead"));
+    expect(cleanLine).toBeDefined();
+    expect(cleanLine).not.toContain("●");
+    expect(aheadLine).toBeDefined();
+    expect(aheadLine).toContain("●");
+  });
 });

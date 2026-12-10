@@ -75,7 +75,7 @@ export function deriveRepoName(parityRepo) {
   return name || "repo";
 }
 
-function buildRemoteGitEnv(sourceEnv, gitConfigPath, nodeRoots = []) {
+export function buildRemoteGitEnv(sourceEnv, gitConfigPath, nodeRoots = []) {
   const cleanPath =
     scrubPath(sourceEnv.PATH ?? "", { nodeRoots, excludeInstalledTools: true }) ||
     SYSTEM_PATH_DIRS.filter((d) => existsSync(d)).join(PATH_DELIMITER);
@@ -958,15 +958,48 @@ const worktrees = allWorktrees
   })
   .sort((a, b) => a.path.localeCompare(b.path));
 
+function normalizeBranchTree(tree) {
+  if (!tree || !runPrefix) return tree;
+  const g = spawnSync("git", ["-C", hostRepo, "grep", "-l", "-F", "-z", "--", runPrefix, tree], { env: gitEnv, encoding: "utf8" });
+  if (g.error || g.status !== 0 || !g.stdout) return tree;
+  const matched = new Set(
+    g.stdout.split("\\0").filter(Boolean).map((e) => (e.startsWith(tree + ":") ? e.slice(tree.length + 1) : e)),
+  );
+  if (matched.size === 0) return tree;
+  const lsOut = git(["ls-tree", "-r", "-z", tree]);
+  const hasher = createHash("sha256");
+  for (const rawEntry of lsOut.split("\\0")) {
+    if (!rawEntry) continue;
+    const tabIdx = rawEntry.indexOf("\\t");
+    if (tabIdx === -1) continue;
+    const header = rawEntry.slice(0, tabIdx);
+    const filePath = rawEntry.slice(tabIdx + 1);
+    const normPath = filePath.split(runPrefix).join("<PREFIX>");
+    const parts = header.split(" ");
+    const mode = parts[0] || "";
+    const type = parts[1] || "";
+    const objSha = parts[2] || "";
+    if (type === "blob" && matched.has(filePath)) {
+      const blobContent = git(["cat-file", "blob", objSha]);
+      const normBlob = blobContent.split(runPrefix).join("<PREFIX>");
+      const blobHash = createHash("sha256").update(normBlob, "utf8").digest("hex");
+      hasher.update(mode + " " + type + " norm:" + blobHash + "\\t" + normPath + "\\0", "utf8");
+    } else {
+      hasher.update(mode + " " + type + " " + objSha + "\\t" + normPath + "\\0", "utf8");
+    }
+  }
+  return "norm:" + hasher.digest("hex");
+}
+
 const refsOut = git(["for-each-ref", "--format=%(refname:short)\\t%(tree)", "refs/heads"]);
 const branches = [];
 for (const rawLine of refsOut.split(/\\r?\\n/)) {
   const line = rawLine.trim();
   if (!line) continue;
-  const [name, tree = ""] = line.split("\\t");
+  const [name, rawTree = ""] = line.split("\\t");
   if (!name || !name.startsWith(runPrefix)) continue;
   const countStr = git(["rev-list", "--count", "refs/heads/" + name]).trim();
-  branches.push({ name, commits: Number(countStr || "0"), tree });
+  branches.push({ name, commits: Number(countStr || "0"), tree: normalizeBranchTree(rawTree) });
 }
 branches.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -2416,6 +2449,62 @@ export async function cleanupHostSlot({
   }
 }
 
+export function deletePrefixedRemoteBranches({
+  templateRepoDir,
+  runPrefix,
+  gitConfigPath,
+  sourceEnv = {},
+  nodeRoots = [],
+  execCommand,
+}) {
+  if (!templateRepoDir || !existsSync(templateRepoDir)) return [];
+  const gitEnv = buildRemoteGitEnv(sourceEnv, gitConfigPath, nodeRoots);
+  const listRemoteBranches = () => {
+    const res = execCommand("git", ["-C", templateRepoDir, "ls-remote", "--heads", "origin"], {
+      env: gitEnv,
+      timeoutMs: 30_000,
+    });
+    if (!res || res.code !== 0) {
+      throw new Error(
+        `git ls-remote failed (exit ${res?.code ?? "?"}): ${(res?.stderr || res?.stdout || "").trim()}`,
+      );
+    }
+    const matched = [];
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parts = line.split(/\s+/);
+      const ref = parts[1] ?? "";
+      if (!ref.startsWith("refs/heads/")) continue;
+      const shortName = ref.slice("refs/heads/".length);
+      if (shortName.startsWith(runPrefix)) {
+        matched.push(shortName);
+      }
+    }
+    return matched;
+  };
+
+  const toDelete = listRemoteBranches();
+  if (toDelete.length > 0) {
+    const delRes = execCommand(
+      "git",
+      ["-C", templateRepoDir, "push", "origin", "--delete", ...toDelete],
+      { env: gitEnv, timeoutMs: 30_000 },
+    );
+    if (!delRes || delRes.code !== 0) {
+      throw new Error(
+        `failed to delete remote branches [${toDelete.join(", ")}] (exit ${delRes?.code ?? "?"}): ${(delRes?.stderr || delRes?.stdout || "").trim()}`,
+      );
+    }
+  }
+
+  const surviving = listRemoteBranches();
+  if (surviving.length > 0) {
+    throw new Error(`prefixed remote branches survived cleanup: ${surviving.join(", ")}`);
+  }
+  return toDelete;
+}
+
 export async function cleanupHostRun({
   driver,
   muxHost,
@@ -2532,50 +2621,14 @@ export async function cleanupHostRun({
   step("delete-remote-branches");
   if (templateRepoDir && existsSync(templateRepoDir)) {
     try {
-      const gitEnv = buildRemoteGitEnv(sourceEnv, gitConfigPath, nodeRoots);
-      const listRemoteBranches = () => {
-        const res = execCommand("git", ["-C", templateRepoDir, "ls-remote", "--heads", "origin"], {
-          env: gitEnv,
-          timeoutMs: 30_000,
-        });
-        if (!res || res.code !== 0) {
-          throw new Error(
-            `git ls-remote failed (exit ${res?.code ?? "?"}): ${(res?.stderr || res?.stdout || "").trim()}`,
-          );
-        }
-        const matched = [];
-        for (const rawLine of res.stdout.split(/\r?\n/)) {
-          const line = rawLine.trim();
-          if (!line) continue;
-          const parts = line.split(/\s+/);
-          const ref = parts[1] ?? "";
-          if (!ref.startsWith("refs/heads/")) continue;
-          const shortName = ref.slice("refs/heads/".length);
-          if (shortName.startsWith(runPrefix)) {
-            matched.push(shortName);
-          }
-        }
-        return matched;
-      };
-
-      const toDelete = listRemoteBranches();
-      if (toDelete.length > 0) {
-        const delRes = execCommand(
-          "git",
-          ["-C", templateRepoDir, "push", "origin", "--delete", ...toDelete],
-          { env: gitEnv, timeoutMs: 30_000 },
-        );
-        if (!delRes || delRes.code !== 0) {
-          throw new Error(
-            `failed to delete remote branches [${toDelete.join(", ")}] (exit ${delRes?.code ?? "?"}): ${(delRes?.stderr || delRes?.stdout || "").trim()}`,
-          );
-        }
-      }
-
-      const surviving = listRemoteBranches();
-      if (surviving.length > 0) {
-        throw new Error(`prefixed remote branches survived cleanup: ${surviving.join(", ")}`);
-      }
+      deletePrefixedRemoteBranches({
+        templateRepoDir,
+        runPrefix,
+        gitConfigPath,
+        sourceEnv,
+        nodeRoots,
+        execCommand,
+      });
     } catch (err) {
       errors.push(err instanceof Error ? err : new Error(String(err)));
     }

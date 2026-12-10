@@ -7109,4 +7109,139 @@ process.exit(0);
 
     expect(toolCalls).toBe(1);
   });
+
+  test("guarded push setup step allow-list and rebase-remote-pushed case validation", async () => {
+    expect(validateSetupStep(["push", "origin", "{prefix}-base"])).toEqual({ kind: "push" });
+    expect(
+      validateSetupStep(["push", "origin", "lp-test-base"], { runPrefix: "lp-test-" }),
+    ).toEqual({ kind: "push" });
+
+    expectRefusal(() => validateSetupStep(["push", "origin", "main"]), "disallowed-push-branch");
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "other-base"], { runPrefix: "lp-test-" }),
+      "disallowed-push-branch",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "{prefix}"]),
+      "disallowed-push-branch",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "lp-test-"], { runPrefix: "lp-test-" }),
+      "disallowed-push-branch",
+    );
+
+    expectRefusal(
+      () => validateSetupStep(["push", "upstream", "{prefix}-base"]),
+      "disallowed-push-remote",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "https://example.com/repo.git", "{prefix}-base"]),
+      "disallowed-push-remote",
+    );
+
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "{prefix}-base", "--force"]),
+      "disallowed-push-flag",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "--force", "origin", "{prefix}-base"]),
+      "disallowed-push-flag",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "-f", "origin", "{prefix}-base"]),
+      "disallowed-push-flag",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "{prefix}-base", "--force-with-lease"]),
+      "disallowed-push-flag",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "+{prefix}-base"]),
+      "disallowed-push-flag",
+    );
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "{prefix}-base:{prefix}-base"]),
+      "disallowed-push-refspec",
+    );
+
+    expectRefusal(() => validateSetupStep(["push"]), "invalid-setup-step");
+    expectRefusal(() => validateSetupStep(["push", "origin"]), "invalid-setup-step");
+    expectRefusal(
+      () => validateSetupStep(["push", "origin", "{prefix}-base", "extra"]),
+      "invalid-setup-step",
+    );
+
+    const rebaseCasesPath = join(REPO_ROOT, "tools", "lane-parity", "cases", "rebase.mjs");
+    const allCases = await loadCases(rebaseCasesPath);
+    const pushedCase = allCases.find((c) => c.name === "rebase-remote-pushed");
+    expect(pushedCase).toBeDefined();
+    expect(pushedCase.command).toBe("rebase");
+    expect(pushedCase.argv).toEqual(["rebase", "{prefix}-remote"]);
+    expect(pushedCase.compare).toEqual(["exit", "branches"]);
+    expect(pushedCase.expectedDifference).toBeUndefined();
+    const { cases: rawRebaseCases } = await import("../tools/lane-parity/cases/rebase.mjs");
+    const rawPushedCase = rawRebaseCases.find((c) => c.name === "rebase-remote-pushed");
+    expect(() => validateCase(rawPushedCase)).not.toThrow();
+  });
+
+  test("branch tree hashes normalize {prefix} in committed files across different --prefix baselines", async () => {
+    const dir = makeTempDir("lp-tree-norm-");
+    const baselinePath = join(dir, "baseline.json");
+    const fakeBin = writeFakeNativeBinary(join(dir, "workrex-fake"));
+    const lanePath = join(dir, "lane.mjs");
+    writeFileSync(lanePath, "#!/usr/bin/env node\nprocess.exit(0);\n", "utf8");
+    chmodSync(lanePath, 0o755);
+
+    const makeCase = (extraSetup = []) => ({
+      name: "tree-norm-case",
+      command: "rebase",
+      setup: [
+        ["branch", "{prefix}-base"],
+        ["checkout", "{prefix}-base"],
+        ["write", ".workrex.yaml", "main_branch: {prefix}-base\nbase_branch: {prefix}-base\n"],
+        ["commit", "write config"],
+        ...extraSetup,
+      ],
+      argv: ["rebase", "{prefix}-base"],
+      compare: ["exit", "branches"],
+    });
+
+    const baseRes = await runParity({
+      prefix: "lp-tree-a-",
+      cases: [makeCase([["write", "upstream.txt", "hello\n"], ["commit", "advance"]])],
+      only: "lane",
+      writeBaseline: baselinePath,
+      workrexPath: fakeBin,
+      laneEntry: { path: lanePath, exists: true },
+      rex: createFakeRex().adapter,
+      execTool: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    expect(baseRes.exitCode).toBe(0);
+
+    const sameRes = await runParity({
+      prefix: "lp-tree-b-",
+      cases: [makeCase([["write", "upstream.txt", "hello\n"], ["commit", "advance"]])],
+      only: "lane",
+      baseline: baselinePath,
+      workrexPath: fakeBin,
+      laneEntry: { path: lanePath, exists: true },
+      rex: createFakeRex().adapter,
+      execTool: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    expect(sameRes.exitCode).toBe(0);
+    expect(sameRes.results[0].status).toBe("same");
+
+    const diffRes = await runParity({
+      prefix: "lp-tree-c-",
+      cases: [makeCase([["write", "upstream.txt", "different\n"], ["commit", "advance"]])],
+      only: "lane",
+      baseline: baselinePath,
+      workrexPath: fakeBin,
+      laneEntry: { path: lanePath, exists: true },
+      rex: createFakeRex().adapter,
+      execTool: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    expect(diffRes.exitCode).toBe(1);
+    expect(diffRes.results[0].status).toBe("differs");
+  });
 });

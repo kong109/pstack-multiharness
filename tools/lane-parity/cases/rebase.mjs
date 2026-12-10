@@ -58,4 +58,21 @@ export const cases = [
     expectedDifference:
       "Decision 0002: lane requires base pushed to origin and fetches on host instead of Workrex SSH push and node REBASE RPC.",
   },
+  {
+    name: "rebase-remote-pushed",
+    command: "rebase",
+    setup: [
+      ["branch", "{prefix}-base"],
+      ["checkout", "{prefix}-base"],
+      ["write", ".workrex.yaml", "main_branch: {prefix}-base\nbase_branch: {prefix}-base\n"],
+      ["commit", "configure run base branch"],
+      ["push", "origin", "{prefix}-base"],
+      ["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-remote"],
+      ["write", "upstream.txt", "remote base update\n"],
+      ["commit", "advance run base for remote"],
+      ["push", "origin", "{prefix}-base"],
+    ],
+    argv: ["rebase", "{prefix}-remote"],
+    compare: ["exit", "branches"],
+  },
 ];

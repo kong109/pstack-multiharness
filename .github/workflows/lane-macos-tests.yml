@@ -22,9 +22,17 @@ concurrency:
 
 jobs:
   lane-macos:
-    name: Lane tests on macOS
+    name: Lane tests on macOS (${{ matrix.group }})
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: a-l
+            pattern: "tests/lane-[a-l]*.test.mjs"
+          - group: m-z
+            pattern: "tests/lane-[!a-l]*.test.mjs"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,4 +46,14 @@ jobs:
         run: bun install --frozen-lockfile
         working-directory: plugins
       - name: Run lane tests on macOS
-        run: bun test tests/lane-*.test.mjs
+        env:
+          TEST_GLOB: ${{ matrix.pattern }}
+        run: |
+          shopt -s nullglob
+          # shellcheck disable=SC2206 # TEST_GLOB is an intentional glob pattern
+          files=($TEST_GLOB)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No lane test files matched $TEST_GLOB"
+            exit 1
+          fi
+          bun test "${files[@]}"

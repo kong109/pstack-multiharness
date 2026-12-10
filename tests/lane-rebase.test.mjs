@@ -511,8 +511,9 @@ test("remote rebase refuses homecoming.stage === 'merged' with exact message", a
   });
 });
 
-test("remote rebase refuses non-null homecoming stages (hydrating, conflicted, pulled)", async () => {
-  for (const stage of ["hydrating", "conflicted", "pulled"]) {
+test.each(["hydrating", "conflicted", "pulled"])(
+  "remote rebase refuses non-null homecoming stage %s",
+  async (stage) => {
     await withTempDir(async (tmp) => {
       const { localRepo } = await setupRemoteFixture(tmp, {
         handle: `hc-${stage}`,
@@ -533,8 +534,8 @@ test("remote rebase refuses non-null homecoming stages (hydrating, conflicted, p
         `Error: 'hc-${stage}' is being merged or pulled; \`lane merge hc-${stage}\` or \`lane remote pull hc-${stage}\` finishes that first\n`,
       );
     });
-  }
-});
+  },
+);
 
 test("remote rebase by handle on conflicted lane with existing local copy refuses with homecoming message (not exit 4)", async () => {
   await withTempDir(async (tmp) => {

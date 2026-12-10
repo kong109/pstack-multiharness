@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../plugins/pstack/skills/lane/scripts/lib/cli.mjs";
@@ -33,7 +33,7 @@ afterEach(async () => {
 });
 
 async function makeTempDir(prefix = "lane-worktrees-") {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -1324,5 +1324,191 @@ describe("lane worktrees", () => {
     const badBaseReport = await harness.run(["worktrees"]);
     expect(badBaseReport.code).toBe(0);
     expect(badBaseReport.stderr).toContain("nonexistent-default-branch");
+  });
+
+  test("--keep and --no-keep resolve symlinked remote worktree paths on single and ambiguous hosts", async () => {
+    const tmp = await makeTempDir("lane-worktrees-symlink-");
+    const repoDir = join(tmp, "app");
+    const realRoot = join(tmp, "real-root");
+    const linkRoot = join(tmp, "link-root");
+    const remoteProjects = join(realRoot, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await symlink(realRoot, linkRoot, process.platform === "win32" ? "junction" : "dir");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtReal = join(realRoot, "wt-symlinked");
+    const wtViaLink = join(linkRoot, "wt-symlinked");
+    await addWorktreeWithCommit(remoteRepo, wtReal, "feat/symlinked");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const keepRes = await harness.run(["worktrees", "--keep", wtViaLink]);
+    expect(keepRes.code).toBe(0);
+    const wtDir = await gitDir(harness.context.local, wtReal);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(true);
+
+    const unkeepRes = await harness.run(["worktrees", "--no-keep", wtViaLink]);
+    expect(unkeepRes.code).toBe(0);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
+
+    await writeFile(
+      join(configDir, "config.yaml"),
+      [
+        "hosts:",
+        "  remote-a:",
+        "    os: linux",
+        `    projects: ${remoteProjects}`,
+        "    rex: remote-a-rex",
+        "  remote-b:",
+        "    os: linux",
+        `    projects: ${remoteProjects}`,
+        "    rex: remote-b-rex",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const ambigRes = await harness.run(["worktrees", "--keep", wtViaLink]);
+    expect(ambigRes.code).toBe(4);
+    expect(ambigRes.stderr).toContain("ambiguous_target");
+  });
+
+  test("--keep rejects bare names and relative paths on remote hosts instead of resolving against remote cwd", async () => {
+    const tmp = await makeTempDir("lane-worktrees-rel-");
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const hostHome = join(tmp, "host-home");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await mkdir(hostHome, { recursive: true });
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const remoteScratch = join(hostHome, "scratch");
+    await addWorktreeWithCommit(remoteRepo, remoteScratch, "feat/scratch");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+    const baseIoFor = harness.context.ioFor;
+    harness.context.ioFor = async (host, mux) => {
+      const io = await baseIoFor(host, mux);
+      if (host !== "remote-a") return io;
+      return {
+        ...io,
+        exec(argv, opts) {
+          return io.exec(argv, { ...opts, cwd: opts?.cwd ?? hostHome });
+        },
+      };
+    };
+
+    const bareRes = await harness.run(["worktrees", "--keep", "scratch"]);
+    expect(bareRes.code).toBe(5);
+    const relRes = await harness.run(["worktrees", "--keep", "./scratch"]);
+    expect(relRes.code).toBe(5);
+    const wtDir = await gitDir(harness.context.local, remoteScratch);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
+  });
+
+  test("--keep and --no-keep resolve link/../wt physically on remote hosts without mutating sibling worktree", async () => {
+    const tmp = await makeTempDir("lane-worktrees-dotdot-");
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const realChild = join(tmp, "real", "child");
+    const linkToChild = join(tmp, "link");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await mkdir(realChild, { recursive: true });
+    await symlink(realChild, linkToChild, process.platform === "win32" ? "junction" : "dir");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtReal = join(tmp, "real", "wt-target");
+    const wtWrong = join(tmp, "wt-target");
+    await addWorktreeWithCommit(remoteRepo, wtReal, "feat/real-target");
+    await addWorktreeWithCommit(remoteRepo, wtWrong, "feat/wrong-target");
+
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const wtWrongDir = await gitDir(harness.context.local, wtWrong);
+    const wtRealDir = await gitDir(harness.context.local, wtReal);
+    await writeFile(join(wtWrongDir, "lane-keep"), "keep\n", "utf8");
+
+    const dotdotPath = `${tmp}/link/../wt-target`;
+    const keepRes = await harness.run(["worktrees", "--keep", dotdotPath]);
+    expect(keepRes.code).toBe(0);
+    expect(existsSync(join(wtRealDir, "lane-keep"))).toBe(true);
+    expect(existsSync(join(wtWrongDir, "lane-keep"))).toBe(true);
+
+    const unkeepRes = await harness.run(["worktrees", "--no-keep", dotdotPath]);
+    expect(unkeepRes.code).toBe(0);
+    expect(existsSync(join(wtRealDir, "lane-keep"))).toBe(false);
+    expect(existsSync(join(wtWrongDir, "lane-keep"))).toBe(true);
+  });
+
+  test("--keep and --no-keep match canonical CLI path against symlinked remote wt.path", async () => {
+    const tmp = await makeTempDir("lane-worktrees-moved-parent-");
+    const repoDir = join(tmp, "app");
+    const remoteProjects = join(tmp, "remote-projects");
+    const remoteRepo = join(remoteProjects, "app");
+    const oldParent = join(tmp, "old-parent");
+    const newParent = join(tmp, "new-parent");
+    const configDir = join(tmp, "config");
+    const stateDir = join(tmp, "state");
+
+    await initRepo(repoDir);
+    await initRepo(remoteRepo);
+    await mkdir(oldParent, { recursive: true });
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "config.yaml"),
+      `hosts:\n  remote-a:\n    os: linux\n    projects: ${remoteProjects}\n    rex: remote-a-rex\n`,
+      "utf8",
+    );
+
+    const wtOld = join(oldParent, "wt-moved-parent");
+    await addWorktreeWithCommit(remoteRepo, wtOld, "feat/moved-parent");
+    await rename(oldParent, newParent);
+    await symlink(newParent, oldParent, process.platform === "win32" ? "junction" : "dir");
+
+    const wtNew = join(newParent, "wt-moved-parent");
+    const driver = createTestDriver({ id: "rex", now: () => FIXED_NOW });
+    const harness = await makeHarness({ cwd: repoDir, configDir, stateDir, driver });
+
+    const keepRes = await harness.run(["worktrees", "--keep", wtNew]);
+    expect(keepRes.code).toBe(0);
+    const wtDir = await gitDir(harness.context.local, wtNew);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(true);
+
+    const unkeepRes = await harness.run(["worktrees", "--no-keep", wtNew]);
+    expect(unkeepRes.code).toBe(0);
+    expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
   });
 });

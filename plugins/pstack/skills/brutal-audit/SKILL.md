@@ -77,16 +77,17 @@ Wait for both auditors to finish using one background wait (avoid polling loops)
 lane wait "$HANDLE_NEON" "$HANDLE_OPUS" --status done --timeout 3600
 ```
 
-- Handle non-zero `lane wait` exits. For `1` (timeout, unknown or ambiguous lane, unreachable host at lookup, or invalid `--status`), check `lane list`, `lane status`, and `lane capture`, then extend `lane wait`, report, or relaunch. For `2` (CLI usage error), fix the command arguments. For `3` (exited), check whether the report was written, inspect `lane list` and `lane status`, and relaunch if incomplete (do not call `lane capture` or `lane send`, which exit `5` `agent_not_found`). For `4` (stalled), inspect with `lane status "$HANDLE_NEON" "$HANDLE_OPUS"` and `lane capture <handle> -n 120`, answer a waiting dialog directly in the multiplexer (`lane send` exits `3` `agent_waiting` on dialogs) or nudge an unreported agent with `lane send`, then resume `lane wait`.
+- Handle non-zero `lane wait` exits. For `1` (timeout, unknown or ambiguous lane, unreachable host at lookup, or invalid `--status`), check `lane list`, `lane status`, and `lane capture`, answer any waiting dialog directly in the multiplexer (`lane send` exits `3` `agent_waiting` on dialogs), then extend `lane wait`, report, or relaunch. For `2` (CLI usage error), fix the command arguments. For `3` (exited), check whether the report was written, inspect `lane list` and `lane status`, and relaunch if incomplete (do not call `lane capture` or `lane send`, which exit `5` `agent_not_found`). For `4` (stalled), inspect with `lane status "$HANDLE_NEON" "$HANDLE_OPUS"` and `lane capture <handle> -n 120`, answer a waiting dialog directly in the multiplexer or nudge an unreported agent with `lane send`, then resume `lane wait`.
 - Once both reach `done`, collect both reports locally:
   ```sh
   scp "$REMOTE_HOST:$REPORT_DIR/auditor-neon.md" "$RUN_DIR/auditor-neon.md"
   scp "$REMOTE_HOST:$REPORT_DIR/auditor-opus.md" "$RUN_DIR/auditor-opus.md"
   ```
 - Verify both local files exist and are non-empty. If an auditor printed its report in the pane instead of writing the file, send one `lane send --wait <handle>` telling it to write the full report verbatim to `<REPORT_PATH>`, then `scp` again.
-- Confirm neither auditor left repo edits by removing both remote worktrees without `--force` first (`lane remove` exits `1` before prompting if modified or untracked files exist; `printf 'y\ny\n'` answers any unmerged-branch confirmation when `BASE_SHA` is not on `main`). If it refuses, report the listed paths and clean up with `lane remove --force "$HANDLE_NEON" "$HANDLE_OPUS"`, then delete the remote staging directory:
+- Confirm neither auditor left repo edits by removing each remote worktree separately without `--force` first (`lane remove` exits `1` before prompting if modified or untracked files exist; `printf 'y\n'` answers any unmerged-branch confirmation when `BASE_SHA` is not on `main`). If a handle refuses because of uncommitted changes, report the listed paths and clean up only that handle with `lane remove --force <handle>`. If removal fails because the host is unreachable or a connection error occurred, do not pass `--force`; keep the handle and report the outstanding cleanup. Then delete the remote staging directory:
   ```sh
-  printf 'y\ny\n' | lane remove "$HANDLE_NEON" "$HANDLE_OPUS"
+  printf 'y\n' | lane remove "$HANDLE_NEON"
+  printf 'y\n' | lane remove "$HANDLE_OPUS"
   ssh "$REMOTE_HOST" "rm -rf /tmp/$RUN_ID"
   ```
 
@@ -145,7 +146,7 @@ lane wait "$HANDLE_REC" --status done --timeout 3600
 
 - Handle stalled, dialog, or exited states as in Step 2.
 - Verify `$RUN_DIR/reconciled.md` exists, is non-empty, and contains all eight sections above.
-- Confirm the reconciler left the checkout clean by removing the temporary local worktree without `--force` first (`lane remove` exits `1` before prompting if modified or untracked files exist; `printf 'y\n'` answers any unmerged-branch confirmation when `BASE_SHA` is not on `main`). If it refuses, report the listed paths and remove with `lane remove --force "$HANDLE_REC"`:
+- Confirm the reconciler left the checkout clean by removing the temporary local worktree without `--force` first (`lane remove` exits `1` before prompting if modified or untracked files exist; `printf 'y\n'` answers any unmerged-branch confirmation when `BASE_SHA` is not on `main`). If it refuses because of uncommitted changes, inspect `git -C "$(lane path "$HANDLE_REC")" status --short` to report the changed paths, then remove with `lane remove --force "$HANDLE_REC"`:
   ```sh
   printf 'y\n' | lane remove "$HANDLE_REC"
   ```

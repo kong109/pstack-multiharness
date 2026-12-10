@@ -1,5 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
+import { muxDisplayName } from "./mux.mjs";
 import { WORKREX_NODE_SESSION_TOKEN } from "./normalize.mjs";
 
 export class ParityLeakError extends Error {
@@ -331,22 +332,64 @@ function summarizeDiff(fact, expected, actual) {
   return `expected ${preview(expected)}, got ${preview(actual)}`;
 }
 
-export function compareFacts(parityCase, leftFacts, rightFacts) {
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function maskDriverDisplayName(text, mux) {
+  if (typeof text !== "string") return text;
+  const displayName = muxDisplayName(mux);
+  if (!displayName) return text;
+  const re = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(displayName)}(?![A-Za-z0-9_-])`, "g");
+  return text.replace(re, "<MUX>");
+}
+
+export function resolveExpectedDifference(expectedDifference, platform = process.platform) {
+  if (typeof expectedDifference === "string" && expectedDifference.length > 0) {
+    return expectedDifference;
+  }
+  if (expectedDifference && typeof expectedDifference === "object") {
+    if (expectedDifference.os === platform && typeof expectedDifference.reason === "string") {
+      return expectedDifference.reason;
+    }
+    return null;
+  }
+  return null;
+}
+
+export function compareFacts(parityCase, leftFacts, rightFacts, compareContext = {}) {
+  const shouldMaskDriverNames =
+    compareContext.leftTool === "lane" &&
+    compareContext.rightTool === "lane" &&
+    typeof compareContext.leftMux === "string" &&
+    typeof compareContext.rightMux === "string" &&
+    compareContext.leftMux !== compareContext.rightMux;
+  const platform = compareContext.platform ?? process.platform;
+  const expectedDiffReason = resolveExpectedDifference(parityCase.expectedDifference, platform);
+
   for (const fact of parityCase.compare) {
     const expected = leftFacts?.[fact];
     const actual = rightFacts?.[fact];
-    if (!deepEqual(expected, actual)) {
+    const leftVal =
+      shouldMaskDriverNames && fact === "stdout"
+        ? maskDriverDisplayName(expected, compareContext.leftMux)
+        : expected;
+    const rightVal =
+      shouldMaskDriverNames && fact === "stdout"
+        ? maskDriverDisplayName(actual, compareContext.rightMux)
+        : actual;
+    if (!deepEqual(leftVal, rightVal)) {
       const firstDiff = {
         fact,
         expected,
         actual,
         summary: summarizeDiff(fact, expected, actual),
       };
-      if (parityCase.expectedDifference) {
+      if (expectedDiffReason) {
         return {
           status: "expected-difference",
           firstDiff,
-          reason: parityCase.expectedDifference,
+          reason: expectedDiffReason,
         };
       }
       return { status: "differs", firstDiff };

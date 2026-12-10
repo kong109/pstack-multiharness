@@ -36,6 +36,11 @@ export const cases = [
     setup: [["{tool}", "add", "--background", "{prefix}-live"]],
     argv: ["rename", "{prefix}-live", "{prefix}-live-renamed"],
     compare: ["exit", "stdout", "worktrees", "branches", "session"],
+    expectedDifference: {
+      os: "win32",
+      reason:
+        "On a Windows host, `lane rename` refuses with exit code 1 before changing anything when the lane's session or any of its extra windows is alive",
+    },
   },
   {
     name: "rename-refuses-same-handle-without-branch",

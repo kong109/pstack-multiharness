@@ -176,27 +176,28 @@ Run locally on each of the four machines via `bun tools/lane-parity.mjs --mux he
 | `wait-any-timeout-local` | same | same | same | same |
 | `wait-status-working-timeout-local` | same | same | same | same |
 
-## Remote `{host}` parity cases (19 cases)
+## Remote `{host}` parity cases (20 cases)
 
-Run from the controller via `bun tools/lane-parity.mjs --host <host> --mux herdr --baseline <rex-baseline>` (the controller has no remote `{host}` column of its own):
+Run from the controller via `bun tools/lane-parity.mjs --host <host> --mux herdr --baseline <rex-baseline>` (the controller has no remote `{host}` column of its own). In [#373](https://github.com/kong109/pstack-multiharness/issues/373), the six fixed remote cases (`merge-remote-basic`, `path-remote-refusal`, `rebase-remote-host`, `rename-remote-refusal`, `run-refuses-remote-lane`, `send-remote-live-agent`) and `add-refuse-headless-remote` were freshly rerun against a fresh Linux Rex `lane` baseline on the Linux host and the macOS host (`7/7` `same` on both; `merge-remote-basic` used `--tool-timeout-ms 300000`), and `add-refuse-headless-remote` returned `same` on the Windows host:
 
 | Case | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
 | `add-remote-basic` | not possible (controller is the local host) | expected-difference (`session`: lane-to-lane comparison against the Rex baseline; `herdr` session collector omits `firstWindowLabel` present in the Rex session collector, matching the case's `expectedDifference` on `session`) | expected-difference (`session`: in this lane-to-lane comparison against the Rex baseline, the `herdr` session collector omits `firstWindowLabel` present in the Rex session collector; `compareFacts` emits `expected-difference` because the case marks `session` as an expected difference for Workrex vs `lane` naming) | expected-difference (`session`: lane-to-lane comparison against the Rex baseline; `herdr` session collector omits `firstWindowLabel` present in the Rex session collector, matching the case's `expectedDifference` on `session`) |
+| `add-refuse-headless-remote` | not possible (controller is the local host) | same | same | same |
 | `close-remote-refused` | not possible (controller is the local host) | same | same | same |
 | `list-remote-host` | not possible (controller is the local host) | same | same | same |
-| `merge-remote-basic` | not possible (controller is the local host) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) |
+| `merge-remote-basic` | not possible (controller is the local host) | same (with `--tool-timeout-ms 300000`) | same | not rerun after [#373](https://github.com/kong109/pstack-multiharness/issues/373) |
 | `open-remote-new-refused` | not possible (controller is the local host) | same | same | same |
-| `path-remote-refusal` | not possible (controller is the local host) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) |
-| `rebase-remote-host` | not possible (controller is the local host) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) |
+| `path-remote-refusal` | not possible (controller is the local host) | same | same | not rerun after [#373](https://github.com/kong109/pstack-multiharness/issues/373) |
+| `rebase-remote-host` | not possible (controller is the local host) | same | same | not rerun after [#373](https://github.com/kong109/pstack-multiharness/issues/373) |
 | `remote-doctor-host` | not possible (controller is the local host) | same | same | same |
 | `remote-gc-dry-run-host` | not possible (controller is the local host) | same | same | same |
 | `remote-gc-applied-host` | not possible (controller is the local host) | not possible (applied remote gc is forbidden by parity safety rules; dry-run only) | same (ran only through `lane` against the Rex `lane` baseline, never `workrex`, per parity safety rules) | not possible (applied remote gc is forbidden by parity safety rules; dry-run only) |
 | `remove-remote-lane` | not possible (controller is the local host) | same | same | same |
 | `remove-remote-keep-branch` | not possible (controller is the local host) | same | same | same |
-| `rename-remote-refusal` | not possible (controller is the local host) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) |
-| `run-refuses-remote-lane` | not possible (controller is the local host) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) |
-| `send-remote-headless-no-agent` | not possible (controller is the local host) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) | same (setup refused `--headless --remote` on both drivers) |
+| `rename-remote-refusal` | not possible (controller is the local host) | same | same | not rerun after [#373](https://github.com/kong109/pstack-multiharness/issues/373) |
+| `run-refuses-remote-lane` | not possible (controller is the local host) | same | same | not rerun after [#373](https://github.com/kong109/pstack-multiharness/issues/373) |
+| `send-remote-live-agent` | not possible (controller is the local host) | same | same | not rerun after [#373](https://github.com/kong109/pstack-multiharness/issues/373) |
 | `shell-remote-lane` | not possible (controller is the local host) | same | same | same |
 | `shell-remote-lane-host-flag` | not possible (controller is the local host) | same | same | same |
 | `status remote lane on host` | not possible (controller is the local host) | same | same | same |

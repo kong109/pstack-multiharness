@@ -15,11 +15,11 @@ Verification results for unit 40 ([#89](https://github.com/kong109/pstack-multih
 
 ## Summary
 
-- **Total parity cases:** 148 (129 local, 19 remote `{host}`)
+- **Total parity cases:** 149 (129 local, 20 remote `{host}`)
 - **`same`:** 123 (all local cases except the 3 state-dependent `wait` cases, the 2 expected multiplexer display-name differences, and 1 `lane only` case; includes `add-local-parent-session` and `shell-refuses-local-lane`, both verified directly through `tools/lane-parity.mjs`)
 - **`lane only`:** 1
 - **`differs`:** 2 (both expected multiplexer display-name stdout differences: `open-headless-worktree` and `rename-with-live-session`)
-- **`not possible`:** 22 (3 state-dependent `wait` cases marked `not possible` when `!driver.reportsState()`; 19 remote `{host}` cases: 10 refused by `selectDriver` as local-only tmux, 6 refused in `add.mjs` for `--headless` with `--remote`, and 3 `remote` subcommands that exclude `tmux` and refuse at `loadHostTarget` preflight because remote hosts have no `tmux` mapping)
+- **`not possible`:** 23 (3 state-dependent `wait` cases marked `not possible` when `!driver.reportsState()`; 20 remote `{host}` cases: 16 refused by `selectDriver` as local-only tmux, 1 `add-refuse-headless-remote` refused in `add.mjs` for `--headless` with `--remote` before `selectDriver` and at `loadHostTarget` preflight under `--host`, and 3 `remote` subcommands that exclude `tmux` and refuse at `loadHostTarget` preflight because remote hosts have no `tmux` mapping)
 - **Defects in `drivers/tmux.mjs`:** 1 found and fixed in unit 40 (`capture()` passes `-e` to `tmux capture-pane` in both full and bounded modes so ANSI escape sequences are preserved per `docs/lanes/drivers/tmux.md` and audit A24); 0 new defects in the [#315](https://github.com/kong109/pstack-multiharness/issues/315) rerun.
 
 ## Open issues outside unit 40 ownership
@@ -50,6 +50,7 @@ None. Previously linked issues [#294](https://github.com/kong109/pstack-multihar
 | `add` | `add-refuse-count-with-multiple-agents` | same |  |
 | `add` | `add-refuse-pr-with-base` | same |  |
 | `add` | `add-remote-basic` | not possible | Expected refusal: tmux hosts local lanes only (`Error: tmux hosts local lanes only and cannot open a lane on "<host>"`, exit 1). |
+| `add` | `add-refuse-headless-remote` | not possible | Refused in `add.mjs` with `Error: --headless cannot be used with remote placement` (exit 1) before `selectDriver`; `tools/lane-parity.mjs --only lane --mux tmux --host <host>` exits `2` at `loadHostTarget` preflight (`host "<host>" has no "tmux" mapping configured in user lane config`). |
 | `capture` | `capture-unknown-target` | same |  |
 | `capture` | `capture-lines-short-unknown-target` | same |  |
 | `capture` | `capture-lines-long-unknown-target` | same |  |
@@ -91,7 +92,7 @@ None. Previously linked issues [#294](https://github.com/kong109/pstack-multihar
 | `merge` | `merge-conflict` | same |  |
 | `merge` | `merge-nonexistent` | same |  |
 | `merge` | `merge-keep-cleanup-conflict` | same |  |
-| `merge` | `merge-remote-basic` | not possible | Setup runs `add --headless --remote {host}`, refused in `add.mjs` with `Error: --headless cannot be used with remote placement` (exit 1) before driver selection (`selectDriver`) is reached. |
+| `merge` | `merge-remote-basic` | not possible | Expected refusal: tmux hosts local lanes only (`Error: tmux hosts local lanes only and cannot open a lane on "<host>"`, exit 1). |
 | `open` | `open-missing-name-refused` | same |  |
 | `open` | `open-mode-session-conflict` | same |  |
 | `open` | `open-not-found-exits-1` | same |  |
@@ -104,7 +105,7 @@ None. Previously linked issues [#294](https://github.com/kong109/pstack-multihar
 | `path` | `path-main-worktree` | same |  |
 | `path` | `path-missing-worktree` | same |  |
 | `path` | `path-missing-arg` | same |  |
-| `path` | `path-remote-refusal` | not possible | Setup runs `add --headless --remote {host}`, refused in `add.mjs` with `Error: --headless cannot be used with remote placement` (exit 1) before driver selection (`selectDriver`) is reached. |
+| `path` | `path-remote-refusal` | not possible | Expected refusal: tmux hosts local lanes only (`Error: tmux hosts local lanes only and cannot open a lane on "<host>"`, exit 1). |
 | `reap-agents` | `reap-agents-empty-default` | same |  |
 | `reap-agents` | `reap-agents-empty-hours` | same |  |
 | `reap-agents` | `reap-agents-force-lane-only` | lane only | Matched Rex `lane` baseline (`reap-agents --force` never runs through Workrex). |
@@ -112,7 +113,7 @@ None. Previously linked issues [#294](https://github.com/kong109/pstack-multihar
 | `rebase` | `rebase-self-on-main-refused` | same |  |
 | `rebase` | `rebase-nonexistent-worktree` | same |  |
 | `rebase` | `rebase-conflict-exits-nonzero` | same |  |
-| `rebase` | `rebase-remote-host` | not possible | Setup runs `add --headless --remote {host}`, refused in `add.mjs` with `Error: --headless cannot be used with remote placement` (exit 1) before driver selection (`selectDriver`) is reached. |
+| `rebase` | `rebase-remote-host` | not possible | Expected refusal: tmux hosts local lanes only (`Error: tmux hosts local lanes only and cannot open a lane on "<host>"`, exit 1). |
 | `remote` | `remote-bare-exit` | same |  |
 | `remote` | `remote-list-exit` | same |  |
 | `remote` | `remote-list-json` | same |  |
@@ -142,20 +143,20 @@ None. Previously linked issues [#294](https://github.com/kong109/pstack-multihar
 | `rename` | `rename-refuses-handle-collision` | same |  |
 | `rename` | `rename-refuses-branch-collision` | same |  |
 | `rename` | `rename-refuses-missing-args` | same |  |
-| `rename` | `rename-remote-refusal` | not possible | Setup runs `add --headless --remote {host}`, refused in `add.mjs` with `Error: --headless cannot be used with remote placement` (exit 1) before driver selection (`selectDriver`) is reached. |
+| `rename` | `rename-remote-refusal` | not possible | Expected refusal: tmux hosts local lanes only (`Error: tmux hosts local lanes only and cannot open a lane on "<host>"`, exit 1). |
 | `resurrect` | `resurrect-empty-repo` | same |  |
 | `resurrect` | `resurrect-dry-run-empty-repo` | same |  |
 | `resurrect` | `resurrect-dry-run-with-headless-worktree` | same |  |
 | `resurrect` | `resurrect-with-headless-worktree` | same |  |
 | `run` | `run-missing-lane` | same |  |
 | `run` | `run-headless-no-agent` | same |  |
-| `run` | `run-refuses-remote-lane` | not possible | Setup runs `add --remote {host} --headless`, refused in `add.mjs` with `Error: --headless cannot be used with remote placement` (exit 1) before driver selection (`selectDriver`) is reached. |
+| `run` | `run-refuses-remote-lane` | not possible | Expected refusal: tmux hosts local lanes only (`Error: tmux hosts local lanes only and cannot open a lane on "<host>"`, exit 1). |
 | `send` | `send-missing-lane` | same |  |
 | `send` | `send-headless-no-agent` | same |  |
 | `send` | `send-until-without-wait` | same |  |
 | `send` | `send-timeout-without-wait` | same |  |
 | `send` | `send-text-and-file-conflict` | same |  |
-| `send` | `send-remote-headless-no-agent` | not possible | Setup runs `add --remote {host} --headless`, refused in `add.mjs` with `Error: --headless cannot be used with remote placement` (exit 1) before driver selection (`selectDriver`) is reached. |
+| `send` | `send-remote-live-agent` | not possible | Expected refusal: tmux hosts local lanes only (`Error: tmux hosts local lanes only and cannot open a lane on "<host>"`, exit 1). |
 | `shell` | `shell-missing-name` | same |  |
 | `shell` | `shell-unknown-name` | same |  |
 | `shell` | `shell-host-flag-unknown-name` | same |  |

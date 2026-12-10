@@ -9,7 +9,7 @@ Results from proving `lane --mux tuios` across the controller, the Linux host, t
   1. Append standard user bin directories (`$HOME/.local/bin`, `$HOME/.local/share/mise/shims`, `$HOME/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) as a fallback `PATH` on remote POSIX `exec` calls when `opts.env.PATH` is not explicitly set, so non-interactive SSH daemons find `node`, `gh`, `git`, and `bun`.
   2. Retry remote `tuios cp` once without `XDG_CONFIG_HOME` when an isolated XDG config directory hides the running daemon host table (`names the host ...`).
   3. Stage Windows PowerShell `exec` scripts whose encoded command line exceeds 6000 characters via `tuios cp` and run a short self-cleaning `-EncodedCommand` wrapper, avoiding `cmd.exe` 8191-character truncation (`The command line is too long.`).
-- **Open issues:** None.
+- **Open issues:** [#379](https://github.com/kong109/pstack-multiharness/issues/379) (`drivers/tuios.mjs` still calls `.unref?.()` on sleep/poll timers, causing `lane --mux tuios add --remote <host>` to exit `1` with `Error: lane command did not settle before process exit` under Node after [#370](https://github.com/kong109/pstack-multiharness/issues/370) / PR [#374](https://github.com/kong109/pstack-multiharness/pull/374)).
 - **Documented Windows differences (no open issue):**
   - `rename-with-live-session`: on Windows, `lane rename` refuses up front when a live session or extra window holds the worktree open and names `lane close <name>` (landed in #330).
   - `sync-files-all-headless-worktree`: Windows symlink representation differs from the POSIX baseline.
@@ -176,27 +176,28 @@ Run locally on each of the four machines via `bun tools/lane-parity.mjs --mux tu
 | `wait-any-timeout-local` | same | same | same | same |
 | `wait-status-working-timeout-local` | same | same | same | same |
 
-## Remote `{host}` parity cases (19 cases)
+## Remote `{host}` parity cases (20 cases)
 
-Run from the controller with `bun tools/lane-parity.mjs --mux tuios --host <host> --baseline <host-rex-baseline>` (`not possible` on the controller because `{host}` cases target another machine):
+Run from the controller with `bun tools/lane-parity.mjs --mux tuios --host <host> --baseline <host-rex-baseline>` (`not possible` on the controller because `{host}` cases target another machine). In [#373](https://github.com/kong109/pstack-multiharness/issues/373), `add-refuse-headless-remote` returned `same` on all three remote hosts; the six fixed remote cases (`merge-remote-basic`, `path-remote-refusal`, `rebase-remote-host`, `rename-remote-refusal`, `run-refuses-remote-lane`, `send-remote-live-agent`) failed at setup step 0 (`add --remote`) due to [#379](https://github.com/kong109/pstack-multiharness/issues/379):
 
 | Case | the controller | the Linux host | the macOS host | the Windows host |
 | --- | --- | --- | --- | --- |
 | `add-remote-basic` | not possible (controller is local) | same | expected-difference (`session`: in this lane-to-lane comparison against the Rex baseline, the `tuios` session collector omits `firstWindowLabel` present in the Rex session collector; `compareFacts` emits `expected-difference` because the case marks `session` as an expected difference for Workrex vs `lane` naming) | same |
+| `add-refuse-headless-remote` | not possible (controller is local) | same | same | same |
 | `close-remote-refused` | not possible (controller is local) | same | same | same |
 | `list-remote-host` | not possible (controller is local) | same | same | same |
-| `merge-remote-basic` | not possible (controller is local) | same | same | same |
+| `merge-remote-basic` | not possible (controller is local) | differs (setup step 0 exit 1; tracked in [#379](https://github.com/kong109/pstack-multiharness/issues/379)) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) |
 | `open-remote-new-refused` | not possible (controller is local) | same | same | same |
-| `path-remote-refusal` | not possible (controller is local) | same | same | same |
-| `rebase-remote-host` | not possible (controller is local) | same | same | same |
+| `path-remote-refusal` | not possible (controller is local) | differs (setup step 0 exit 1; tracked in [#379](https://github.com/kong109/pstack-multiharness/issues/379)) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) |
+| `rebase-remote-host` | not possible (controller is local) | differs (setup step 0 exit 1; tracked in [#379](https://github.com/kong109/pstack-multiharness/issues/379)) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) |
 | `remote-doctor-host` | not possible (controller is local) | same | same | same |
 | `remote-gc-dry-run-host` | not possible (controller is local) | same | same | same |
 | `remote-gc-applied-host` | not possible (controller is local) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) | same (ran only through `lane` against the Rex `lane` baseline, never `workrex`, per parity safety rules) | lane only (ran only through `lane`, never `workrex`, per parity safety rules) |
 | `remove-remote-lane` | not possible (controller is local) | same | same | same |
 | `remove-remote-keep-branch` | not possible (controller is local) | same | same | same |
-| `rename-remote-refusal` | not possible (controller is local) | same | same | same |
-| `run-refuses-remote-lane` | not possible (controller is local) | same | same | same |
-| `send-remote-headless-no-agent` | not possible (controller is local) | same | same | same |
+| `rename-remote-refusal` | not possible (controller is local) | differs (setup step 0 exit 1; tracked in [#379](https://github.com/kong109/pstack-multiharness/issues/379)) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) |
+| `run-refuses-remote-lane` | not possible (controller is local) | differs (setup step 0 exit 1; tracked in [#379](https://github.com/kong109/pstack-multiharness/issues/379)) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) |
+| `send-remote-live-agent` | not possible (controller is local) | differs (setup step 0 exit 1; tracked in [#379](https://github.com/kong109/pstack-multiharness/issues/379)) | differs (setup step 0 exit 1; tracked in [#379](https://github.com/kong109/pstack-multiharness/issues/379)) | blocked by [#379](https://github.com/kong109/pstack-multiharness/issues/379) (setup step 0 `add --remote` exits 1 under Node) |
 | `shell-remote-lane` | not possible (controller is local) | same | same | same |
 | `shell-remote-lane-host-flag` | not possible (controller is local) | same | same | same |
 | `status remote lane on host` | not possible (controller is local) | same | same | same |

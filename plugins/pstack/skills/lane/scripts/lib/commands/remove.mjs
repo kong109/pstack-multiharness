@@ -1170,9 +1170,8 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
               const refreshFailed =
                 refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
               const merged =
-                branch === base ||
-                (!refreshFailed &&
-                  (await isMerged(hostIo, hostRepo, { branch, into: base, preferOrigin: true })));
+                !refreshFailed &&
+                (await isMerged(hostIo, hostRepo, { branch, into: base, preferOrigin: true }));
               if (!merged) {
                 context.stdout.write(
                   `The following branches have commits not merged into their base:\n  - ${branch} (base: ${base})\n\nThis will delete the remote worktree on '${target.host}', its agent and branch.\n`,

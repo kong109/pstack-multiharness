@@ -243,12 +243,12 @@ const rules = [
   {
     source: "lane wait reactive wake-up trigger in poteto-mode",
     file: "poteto-mode/SKILL.md",
-    phrase: "Before ending a turn with active external lanes (`lane add -b` or `lane send`), arm a background `lane wait --any`",
+    phrase: "Before ending a turn with active external lanes (`lane add -b` or `lane send`), arm a background `lane wait <handles...> --any`",
   },
   {
     source: "lane wait and watchdog pairing in autonomous-run",
     file: "poteto-mode/playbooks/autonomous-run.md",
-    phrase: "arm a background `lane wait --any` before ending each turn and pair it with a 15 to 20 minute recurring watchdog",
+    phrase: "arm a background `lane wait <handles...> --any` before ending each turn and pair it with a 15 to 20 minute recurring watchdog",
   },
   {
     source: "disarm recurring watchdog on exit in autonomous-run",
@@ -258,7 +258,7 @@ const rules = [
   {
     source: "lane wait and watchdog pairing in autopilot-full",
     file: "poteto-mode/playbooks/autopilot-full.md",
-    phrase: "When owners or verifiers run as external lanes (`lane add -b` or `lane send`), arm a background `lane wait --any`",
+    phrase: "When owners or verifiers run as external lanes (`lane add -b` or `lane send`), arm a background `lane wait <handles...> --any`",
   },
   {
     source: "lane worktree and tab teardown",
@@ -278,7 +278,7 @@ const rules = [
   {
     source: "lane worktree and tab teardown",
     file: "poteto-mode/playbooks/autopilot-full.md",
-    phrase: "Remove finished lanes and child worktrees with `lane remove` from the controller machine",
+    phrase: "Remove finished lanes that the controller created with `lane remove` from the controller machine (and have each lane remove any child lanes it created locally with `lane remove`)",
   },
   {
     source: "#567 item 6 a parked external gate becomes a unit",

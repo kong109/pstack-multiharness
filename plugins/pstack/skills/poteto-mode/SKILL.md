@@ -33,7 +33,7 @@ The remaining triggers live only here:
 - Bot review comments → judge each on its merits, per [`bugbot-triage.md`](references/bugbot-triage.md).
 - Deploying to a managed platform (Railway, Fly, Vercel, Heroku, and the like) → load that platform's skill, project-local or installed, before running its CLI, the same way Shipping step 1 resolves the forge before the first PR operation.
 - A defect found mid-task → severity decides its artifact, not where it turned up. A correctness or data gap gets a tracked issue even when it surfaces while writing a closure doc; a cosmetic margin can stay in the doc.
-- Long or unattended work → **show-me-your-work**. Arm/disarm the [watchdog](references/watchdog.md) for unattended agents. Before ending a turn with active external lanes (`lane add -b` or `lane send`), arm a background `lane wait --any`. Remove finished lane worktrees and lanes with `lane remove <handle>` from the controller machine per [watchdog](references/watchdog.md#closing-finished-lanes-and-worktrees), and end a run with `lane worktrees --prune --lanes`.
+- Long or unattended work → **show-me-your-work**. Arm/disarm the [watchdog](references/watchdog.md) for unattended agents. Before ending a turn with active external lanes (`lane add -b` or `lane send`), arm a background `lane wait <handles...> --any`. Remove finished lane worktrees and lanes with `lane remove <handle>` from the controller machine per [watchdog](references/watchdog.md#closing-finished-lanes-and-worktrees), and end a run with `lane worktrees --prune --lanes`.
 
 ## Principles
 

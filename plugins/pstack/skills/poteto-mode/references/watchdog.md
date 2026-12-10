@@ -26,17 +26,17 @@ lane wait <handle-1> <handle-2> --any --timeout 600
 
 Adjust `--timeout` to fit the task. On Claude Code, pass `run_in_background: true`. On Antigravity, call `run_command` with `WaitMsBeforeAsync: 500` and set `NotificationTimeoutSeconds` slightly above `--timeout`, such as `630` for `--timeout 600`.
 
-After `lane send <handle> ...`, `lane wait` tracks only the turn that `send` started. Re-arming `lane wait` right after `lane send` does not return a stale `done` from the prior turn.
+After `lane send <handle> ...`, `lane wait` reads the `sent.json` turn fence that `send` wrote, so re-arming `lane wait` right after `lane send` does not return a stale `done` from the prior turn. That fence lapses 120 seconds after the send (shorter than `--timeout 600`), and sending to an agent already in `working` admits the in-flight turn's `done`.
 
 Handle every `lane wait` exit code explicitly:
 
 | exit | meaning | you do |
 | --- | --- | --- |
-| `0` | target status (`done`) reached or worktree removed | Inspect `lane capture <handle>`, git state, and PR state. Act on the completed lane, then re-arm `lane wait` over the remaining active handles before ending the turn. |
-| `1` | timeout, unknown or ambiguous handle, or invalid `--status` | Run `lane status --all` and `lane capture <handle>` to reconcile active handles and separate active work from a silent stall. Check GitHub CI or merge-queue progress, act on anything ready, and re-arm `lane wait` for the live handles. |
+| `0` | target status (`done`) reached or worktree removed | When the lane reached the target status, inspect `lane capture <handle>`, git state, and PR state. When the worktree was merged or removed (`lane capture` exits `5`), inspect branch and PR state only. Act on the completed lane, then re-arm `lane wait` over the remaining active handles before ending the turn. |
+| `1` | timeout, unknown or ambiguous handle, or invalid `--status` | Run `lane status --all` and `lane capture <handle>` to reconcile active handles and separate active work from a silent stall or an open dialog. If `lane send` refuses an open dialog with exit `3` (`agent_waiting`), on Rex send the keystroke with `rex send-key` on the block ID, or ask the user when the prompt requests ungranted authority. Check GitHub CI or merge-queue progress, act on anything ready, and re-arm `lane wait` for the live handles. |
 | `2` | CLI usage error | Fix the flags or missing `<worktrees...>` argument, then re-arm `lane wait`. |
-| `3` | agent exited | Run `lane capture <handle>` and inspect git and PR state before deciding to advance, fix, or relaunch. |
-| `4` | stalled (no status 30 s after a prompted launch) | Run `lane capture <handle>`. Answer a safe prompt or intervene with `lane send <handle> ...`, then re-arm `lane wait`. If `lane send` refuses an open dialog with exit `3` (`agent_waiting`), send the keystroke with `rex send-key` on the block ID, or ask the user when the prompt requests ungranted authority. |
+| `3` | agent exited | `lane capture` exits `5` when no live agent runs, so inspect git and PR state (and reopen with `lane open <handle> --continue` or inspect the multiplexer pane directly) before deciding to advance, fix, or relaunch. |
+| `4` | stalled (no status 30 s after a prompted launch) | Run `lane capture <handle>` first to inspect the screen, then answer a safe prompt or intervene with `lane send <handle> ...` and re-arm `lane wait`. |
 
 ### Closing finished lanes and worktrees
 
@@ -44,11 +44,11 @@ Remove every finished lane or lane worktree with `lane remove <handle>`. `lane` 
 
 Never delete a lane worktree with raw `git worktree remove`. Git removes the directory and leaves the tab or session and its agent running against a deleted folder. `lane close <handle>` keeps a local worktree and refuses lanes on another host. Use `lane remove` to delete the worktree.
 
-For lanes created with `--remote=<host>`, run `lane remove <handle>` on the controller machine that manages the host. Never run `lane remove` over SSH inside a host's repository. That runs local removal on the host and leaves the controller's pointer behind while a foreign lane record is not managed from that host.
+For lanes the controller created with `--remote=<host>`, run `lane remove <handle>` on the controller machine that manages the host. Never run `lane remove` over SSH inside the host's repository. For an intact remote lane record (`host` is not `"local"`), the host treats the record as foreign, so `lane remove` over SSH reports not found and removes nothing.
 
-A lane is managed from the machine that created it; another host treats its record as foreign. Report finished child handles to the controller so the controller removes them with `lane remove <handle>`. Never fall back to raw `git worktree remove` inside the lane.
+A lane is managed from the machine that created it; another host treats its record as foreign. Whichever host or lane created a child lane removes it with `lane remove <child>` before finishing, because a child created locally on another host has `host: "local"` there and no pointer on the controller. Never fall back to raw `git worktree remove` inside a lane.
 
-Check `lane list` and `lane worktrees` for stale worktrees, and end a run with `lane worktrees --prune --lanes` to prune finished lane worktrees that pass every safety check. On a remote host, check the tabs with `rex -S <remote-server> window ls`. If an out-of-band deletion or unreachable `--force` left orphan lane worktrees or forgotten pointers on a host, run `lane remote gc <host>`.
+Check `lane list` and `lane worktrees` for stale worktrees, and end a run with `lane worktrees --prune --lanes` to prune finished lane worktrees that pass every safety check. On Rex, check remote host tabs with `rex -S <remote-server> window ls`. If an out-of-band deletion or unreachable `--force` left orphan lane worktrees or forgotten pointers on a host, run `lane remote gc <host>`.
 
 ## Arm it
 

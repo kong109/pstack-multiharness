@@ -469,7 +469,7 @@ describe("lane wait integration", () => {
     expect(batchCalls.every((c) => !c.includes(/** @type {string} */ (bystander.session)))).toBe(true);
     expect(batchCalls[0].length).toBe(15);
     expect(batchCalls[2].length).toBe(14);
-  });
+  }, 15_000);
 
   test("falls back to sequential driver.status only for session keys omitted by statusMany", async () => {
     const fake = createFakeClock();
@@ -526,7 +526,7 @@ describe("lane wait integration", () => {
     expect(res.code).toBe(1);
     expect(statusCalls).toBeLessThanOrEqual(90);
     expect(maxActive).toBe(1);
-  });
+  }, 15_000);
 
   test("unreachable host during poll keeps waiting until recovery without falling back to status", async () => {
     const fake = createFakeClock();

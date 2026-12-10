@@ -1167,7 +1167,8 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
                 laneRefresh && (base === laneBase || base === laneRefresh.shortBase)
                   ? laneRefresh
                   : await refreshOriginBase(hostIo, hostRepo, base);
-              const refreshFailed = refreshResult.hasOrigin && !refreshResult.ok;
+              const refreshFailed =
+                refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
               const merged =
                 branch === base ||
                 (!refreshFailed &&

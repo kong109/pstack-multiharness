@@ -419,7 +419,8 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
   let originRefreshFailed = false;
   if (host !== "local" && defaultBranchName !== null) {
     const refreshResult = await refreshOriginBase(io, repo, defaultBranchName);
-    originRefreshFailed = refreshResult.hasOrigin && !refreshResult.ok;
+    originRefreshFailed =
+      refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
   }
 
   /** @type {WorktreeFact[]} */

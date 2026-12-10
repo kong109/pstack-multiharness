@@ -1104,7 +1104,8 @@ export async function planGc(context, name, host, io, opts = {}) {
           try {
             const base = await defaultBranch(io, cloneDir);
             const refreshResult = await refreshOriginBase(io, cloneDir, base);
-            originRefreshFailed = refreshResult.hasOrigin && !refreshResult.ok;
+            originRefreshFailed =
+              refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
           } catch {}
         }
         const safety = await evaluateOrphanSafety(

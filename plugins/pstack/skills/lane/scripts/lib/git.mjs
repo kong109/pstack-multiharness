@@ -923,23 +923,23 @@ const DEFAULT_ORIGIN_REFRESH_TIMEOUT_MS = 30_000;
 
 /**
  * Force-update `refs/remotes/origin/<base>` from `origin` with a bounded timeout.
- * Distinguishes clones without an `origin` remote (`hasOrigin: false`) from fetch failures (`ok: false`).
+ * Reports whether `origin` is configured and whether a cached tracking ref already exists.
  *
  * @param {Io} io
  * @param {string} repo
  * @param {string} base
  * @param {{ timeoutMs?: number }} [opts]
- * @returns {Promise<{ ok: boolean, hasOrigin: boolean, shortBase: string | null }>}
+ * @returns {Promise<{ ok: boolean, hasOrigin: boolean, hasCachedRef: boolean, shortBase: string | null }>}
  */
 export async function refreshOriginBase(io, repo, base, opts = {}) {
   const trimmed = base.trim();
-  if (!trimmed) return { ok: false, hasOrigin: false, shortBase: null };
+  if (!trimmed) return { ok: false, hasOrigin: false, hasCachedRef: false, shortBase: null };
 
   const remoteCheck = await runGit(io, repo, ["config", "--get", "remote.origin.url"], {
     readOnly: true,
   });
   if (remoteCheck.code !== 0 || remoteCheck.stdout.trim().length === 0) {
-    return { ok: true, hasOrigin: false, shortBase: null };
+    return { ok: true, hasOrigin: false, hasCachedRef: false, shortBase: null };
   }
 
   let shortBase = trimmed;
@@ -953,16 +953,18 @@ export async function refreshOriginBase(io, repo, base, opts = {}) {
   ) {
     shortBase = shortBase.slice("origin/".length);
   }
-  if (!shortBase) return { ok: false, hasOrigin: true, shortBase: null };
+  if (!shortBase) return { ok: false, hasOrigin: true, hasCachedRef: false, shortBase: null };
 
+  const originRef = `refs/remotes/origin/${shortBase}`;
+  const hasCachedRef = await branchExists(io, repo, originRef);
   try {
     await fetchRemote(io, repo, "origin", {
-      refspec: `+refs/heads/${shortBase}:refs/remotes/origin/${shortBase}`,
+      refspec: `+refs/heads/${shortBase}:${originRef}`,
       timeoutMs: opts.timeoutMs ?? DEFAULT_ORIGIN_REFRESH_TIMEOUT_MS,
     });
-    return { ok: true, hasOrigin: true, shortBase };
+    return { ok: true, hasOrigin: true, hasCachedRef: true, shortBase };
   } catch {
-    return { ok: false, hasOrigin: true, shortBase };
+    return { ok: false, hasOrigin: true, hasCachedRef, shortBase };
   }
 }
 

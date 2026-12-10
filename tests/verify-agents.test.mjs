@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +50,7 @@ test("the brief names a task and the seats, not the skill or the scripts", () =>
   const text = brief([{ entry: "codex" }, { entry: "muse->pi@max" }]);
   expect(text).toContain("codex, muse->pi@max");
   expect(text).toContain("runs as written, not as a lower-effort variant");
-  expect(text).not.toMatch(/arena skill|pane-agent|workrex|\/pstack/i);
+  expect(text).not.toMatch(/arena skill|pane-agent|lane|\/pstack/i);
 });
 
 const rexRef = (name, overrides = {}) => encodeRef({
@@ -58,10 +58,10 @@ const rexRef = (name, overrides = {}) => encodeRef({
 });
 const seat = (name, harness, model, extra = {}) => ({
   kind: "seat", name, mux: "rex", harness, model, effort: "low", access: "write",
-  worktree: { path: `/s__worktrees/pstack-${name}`, workrex: `pstack-${name}` }, ids: { pane: rexRef(name) }, result: true, ...extra,
+  worktree: { path: `/s__worktrees/pstack-${name}`, lane: `pstack-${name}` }, ids: { pane: rexRef(name) }, result: true, ...extra,
 });
 const tab = (name, label, extra = {}) => ({ kind: "tab", window: `w-${name}`, panes: [`b-${name}`], label, ...extra });
-const status = (name, value) => ({ kind: "status", pane: `b-${name}`, status: value });
+const status = (name, value) => ({ kind: "status", pane: rexRef(name), status: value });
 const planned = [
   { entry: "codex", harness: "codex", model: "gpt-6.1-sol", effort: "low" },
   { entry: "claude", harness: "claude", model: "opus", effort: "low" },
@@ -74,17 +74,18 @@ const good = [
   status("arena-claude", "done"), tab("arena-claude", "✅ arena-claude"),
 ];
 
-test("a run where every seat used Workrex and held its done icon passes", () => {
+test("a run where every seat used lane and held its done icon passes", () => {
   const verdict = judge(good, planned, { userSession: "s-user" });
   expect(verdict.ok).toBe(true);
   expect(verdict.seats.map((s) => s.name)).toEqual(["arena-codex", "arena-claude"]);
+  expect(verdict.unreachableHosts).toEqual([]);
 });
 
 test("a done icon replaced afterwards, a git worktree, a missing seat, and a renamed session each fail", () => {
   const flipped = judge([...good, tab("arena-codex", "💬 arena-codex")], planned, { userSession: "s-user" });
   expect(flipped.seats[0].checks).toMatchObject({ tabDone: true, tabStayedDone: false });
   const git = judge([...good, seat("arena-claude", "claude", "opus", { worktree: { path: "/s__worktrees/pstack-arena-claude" } })], planned, { userSession: "s-user" });
-  expect(git.seats[1].checks.workrex).toBe(false);
+  expect(git.seats[1].checks.lane).toBe(false);
   const native = judge(good.filter((e) => !String(e.name ?? e.window ?? e.pane).includes("claude")), planned, { userSession: "s-user" });
   expect(native.seats[1]).toEqual({ entry: "claude", ok: false, checks: { launched: false } });
   const renamed = judge([...good, { kind: "session", session: "s-user", label: "arena-codex" }], planned, { userSession: "s-user" });
@@ -107,6 +108,7 @@ test("the sandbox is made once, refuses uncommitted changes, and drops only old 
   const env = { PSTACK_VERIFY_SANDBOX: join(scratch(), "sandbox") };
   const { dir } = sandbox({ env });
   expect(gitIn(dir, "log", "--format=%s")).toBe("sandbox");
+  expect(readFileSync(join(dir, ".gitignore"), "utf8")).toBe(".pstack/\n.lane/\n");
   for (const b of ["old", "fresh"]) gitIn(dir, "branch", b);
   const later = Date.now() + 23 * 3600 * 1000;
   expect(sandbox({ env, now: later }).pruned).toEqual([]);
@@ -156,13 +158,13 @@ test("judge decodes opaque Rex pane and window refs against native events, handl
   ];
   const events = [
     { kind: "session", session: "s-user", label: "mine" },
-    seat("pane-seat", "codex", "gpt-6.1-sol", { ids: { pane: paneRef, shell: true } }),
+    seat("pane-seat", "codex", "gpt-6.1-sol", { ids: { pane: paneRef } }),
     seat("win-seat", "claude", "opus", { ids: { pane: windowRef } }),
     { kind: "tab", window: "w-pane-1", panes: ["b-pane-1", "b-pane-other"], label: "🤖 pane-seat" },
-    { kind: "status", pane: "b-pane-1", status: "done" },
+    { kind: "status", pane: paneRef, status: "done" },
     { kind: "tab", window: "w-pane-1", panes: ["b-pane-1", "b-pane-other"], label: "✅ pane-seat" },
     { kind: "tab", window: "w-win-1", panes: ["b-win-1", "b-win-focused"], label: "🤖 win-seat" },
-    { kind: "status", pane: "b-win-1", status: "done" },
+    { kind: "status", pane: encodeRef({ v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: null, blockId: "b-win-1" }), status: "done" },
     { kind: "tab", window: "w-win-1", panes: ["b-win-focused", "b-win-1"], label: "✅ win-seat" },
   ];
   const verdict = judge(events, seats, { userSession: "s-user" });
@@ -190,7 +192,7 @@ test("judge decodes opaque Rex pane and window refs against native events, handl
   expect(undecodable.ok).toBe(false);
 });
 
-test("watch records member pane ids on tab events and mux on seat events so judge matches windowless pane refs", () => {
+test("watch records member pane ids on tab events, mux on seat events, opaque lane pane_id, and unreachable hosts", () => {
   const dir = scratch();
   const log = join(dir, "log.jsonl");
   const stop = join(dir, "stop");
@@ -200,7 +202,7 @@ test("watch records member pane ids on tab events and mux on seat events so judg
   const paneRef = encodeRef({ v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: null, blockId: "b-1" });
   writeFileSync(join(seatDir, "state.json"), JSON.stringify({
     name: "arena-codex", mux: "rex", harness: "codex", model: "gpt-6.1-sol", effort: "low", access: "write",
-    worktree: { path: "/s__worktrees/pstack-arena-codex", workrex: "pstack-arena-codex" }, ids: { pane: paneRef, shell: true },
+    worktree: { path: "/s__worktrees/pstack-arena-codex", lane: "pstack-arena-codex" }, ids: { pane: paneRef },
   }));
   writeFileSync(join(seatDir, "result.md"), "done\n");
   const rex = (args) => {
@@ -209,14 +211,60 @@ test("watch records member pane ids on tab events and mux on seat events so judg
     if (args[0] === "session" && args[1] === "inspect") return { windows: [{ window_id: "w-1", layers: [{ blocks: [{ block_id: "b-1" }, { block_id: "b-2" }] }] }] };
     return {};
   };
-  const workrex = () => {
+  let polls = 0;
+  const lane = () => {
+    polls += 1;
+    if (polls === 1) return { agents: [{ pane_id: paneRef, status: "done" }], unreachable: ["box-b", "box-a"] };
     writeFileSync(stop, "");
-    return { agents: [{ pane_id: "b-1", status: "done" }] };
+    return { agents: [{ pane_id: paneRef, status: "done" }], unreachable: [] };
   };
-  watch({ log, stop, panes, intervalMs: 1, rex, workrex });
+  watch({ log, stop, panes, intervalMs: 1, rex, lane });
   const events = readLog(log);
   expect(events.find((e) => e.kind === "tab")).toMatchObject({ window: "w-1", panes: ["b-1", "b-2"], label: "✅ arena-codex" });
-  expect(events.find((e) => e.kind === "seat")).toMatchObject({ name: "arena-codex", mux: "rex", ids: { pane: paneRef, shell: true } });
+  expect(events.find((e) => e.kind === "seat")).toMatchObject({ name: "arena-codex", mux: "rex", ids: { pane: paneRef } });
+  expect(events.filter((e) => e.kind === "unreachable").map((e) => e.hosts)).toEqual([["box-a", "box-b"], []]);
   const verdict = judge(events, [{ entry: "codex", harness: "codex", model: "gpt-6.1-sol", effort: "low" }], { userSession: "s-user" });
   expect(verdict.ok).toBe(true);
+  expect(verdict.unreachableHosts).toEqual(["box-a", "box-b"]);
+});
+
+test("watch invokes real lane.mjs status --all --json and records unreachable hosts from isolated XDG state", () => {
+  const dir = scratch();
+  const log = join(dir, "log.jsonl");
+  const stop = join(dir, "stop");
+  const panes = join(dir, "panes");
+  const xdgConfig = join(dir, "xdg-config");
+  const xdgState = join(dir, "xdg-state");
+  const home = join(dir, "home");
+  const pointersDir = join(xdgState, "lane", "pointers");
+  mkdirSync(pointersDir, { recursive: true });
+  writeFileSync(join(pointersDir, "offline.json"), JSON.stringify({
+    handle: "pstack-offline", project: "demo/repo", host: "offline-box", mux: "rex", worktree: "/remote/wt",
+  }));
+  const prev = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = xdgConfig;
+  process.env.XDG_STATE_HOME = xdgState;
+  try {
+    watch({
+      log,
+      stop,
+      panes,
+      intervalMs: 1,
+      rex: () => {
+        writeFileSync(stop, "");
+        return {};
+      },
+    });
+  } finally {
+    for (const [key, val] of Object.entries(prev)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  }
+  const events = readLog(log);
+  expect(events.filter((e) => e.kind === "unreachable")).toEqual([
+    expect.objectContaining({ kind: "unreachable", hosts: ["offline-box"] }),
+  ]);
+  expect(judge(events, [], { userSession: "s-user" }).unreachableHosts).toEqual(["offline-box"]);
 });

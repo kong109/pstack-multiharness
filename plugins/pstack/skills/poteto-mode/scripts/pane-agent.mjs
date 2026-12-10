@@ -7,8 +7,11 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
+import { main as laneMain } from "../../lane/scripts/lib/cli.mjs";
+import { defaultContext as laneDefaultContext } from "../../lane/scripts/lib/context.mjs";
 import { loadDriver } from "../../lane/scripts/lib/drivers/index.mjs";
 import { detectMux as selectDetectMux, selectDriver } from "../../lane/scripts/lib/drivers/select.mjs";
+import { findLane } from "../../lane/scripts/lib/lanes.mjs";
 import { NAME, fill, checkForeignRequest, protocolPointer, withWorkerKickoff } from "./foreign-launch.mjs";
 import { harnesses } from "./resolve-models.mjs";
 import { classifierEnabled, classifyScreen, screenSettle } from "./screen-classifier.mjs";
@@ -117,11 +120,21 @@ function statePath(name, env) {
   return join(panesRoot(env), name);
 }
 
+function assertCurrentState(state, name) {
+  if (state.worktree?.workrex) {
+    const handle = String(state.worktree.workrex);
+    throw new Error(
+      `Pane agent ${name} uses a legacy Workrex state record (${handle}); run \`lane migrate\` or \`lane remove ${handle}\`, then remove ${state.run}`,
+    );
+  }
+}
+
 function loadState(name, env) {
   const path = join(statePath(name, env), "state.json");
   if (!existsSync(path)) throw new Error(`No pane agent named ${name}`);
   const state = JSON.parse(readFileSync(path, "utf8"));
   if (state.run !== statePath(name, env)) throw new Error(`state.json for ${name} names a different run directory; refusing to use it`);
+  assertCurrentState(state, name);
   return state;
 }
 
@@ -152,37 +165,87 @@ function planWorktree(name, from) {
   const common = git(from, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (basename(common) !== ".git") throw new Error(`${from} is not in a repository with a .git directory, so it cannot get a worktree; pass --in-place`);
   const repo = dirname(common);
-  const tree = { repo, path: `${repo}__worktrees/pstack-${name}`, branch: `pstack/${name}`, base: git(from, ["rev-parse", "HEAD"]) };
+  const handle = `pstack-${name}`;
+  const tree = {
+    repo,
+    path: `${repo}__worktrees/${handle}`,
+    branch: `pstack/${name}`,
+    base: git(from, ["rev-parse", "HEAD"]),
+    lane: handle,
+    opened: false,
+  };
   if (branchTip(repo, tree.branch) || existsSync(tree.path)) {
     throw new Error(`${tree.branch} or ${tree.path} is left from an earlier ${name}; merge the branch, then remove the worktree and delete the branch, or launch under another --name`);
   }
-  return { ...tree, cwd: resolve(tree.path, git(from, ["rev-parse", "--show-prefix"])) };
+  const sub = git(from, ["rev-parse", "--show-prefix"]);
+  return { ...tree, cwd: resolve(tree.path, sub) };
 }
 
-function addWorktree(tree) {
-  git(tree.repo, ["worktree", "add", "-b", tree.branch, tree.path, tree.base]);
-  return tree;
+function laneContext(cwd, deps) {
+  let stdout = "";
+  let stderr = "";
+  const laneEnv = {
+    ...deps.env,
+    ...(deps.env.PATH === undefined && process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+  };
+  const ctx = laneDefaultContext({
+    cwd,
+    env: laneEnv,
+    ...(laneEnv.HOME ? { home: laneEnv.HOME } : {}),
+    driverFor: (id) => getDriver(id, deps),
+    stdout: { write(chunk) { stdout += String(chunk); return true; } },
+    stderr: { write(chunk) { stderr += String(chunk); return true; } },
+  });
+  return { ctx, output: () => ({ stdout, stderr }) };
 }
 
-function removeWorktree({ repo, path, branch, base }, discard) {
-  const removed = !existsSync(path) || sh("git", ["-C", repo, "worktree", "remove", ...(discard ? ["--force"] : []), path]).status === 0;
-  const tip = branchTip(repo, branch);
-  const unused = removed && (discard || tip === base) && sh("git", ["-C", repo, "branch", "-D", branch]).status === 0;
-  return { path, removed, branch: tip && !unused ? branch : null };
+async function runLane(args, cwd, deps) {
+  const { ctx, output } = laneContext(cwd, deps);
+  const status = await laneMain(args, ctx);
+  return { status, ...output() };
 }
 
-// workrex remove asks before it drops a branch with commits, and exits 0 when stdin answers no, so without --force it runs only on an unused branch and the outcome is read from disk.
-// With --force it deletes whatever branch the worktree has checked out, which an agent may have switched, so a discard keeps that and deletes only its own branch.
-function releaseWorkrex({ repo, path, branch, base, workrex: handle }, { keep = false, discard = false } = {}, runner) {
-  let removeResult = null;
-  if (discard) {
-    removeResult = runner("workrex", ["remove", "--force", "--keep-branch", handle], { cwd: repo, input: "" });
-    if (removeResult.status === 0 && !existsSync(path)) sh("git", ["-C", repo, "branch", "-D", branch]);
-  } else if (!keep && branchTip(repo, branch) === base) {
-    removeResult = runner("workrex", ["remove", handle], { cwd: repo, input: "" });
+async function isPaneClosed(driver, state) {
+  const ref = await resolveStateRef(driver, state, { forClose: true });
+  if (!ref) return true;
+  try {
+    return !(await driver.alive(ref));
+  } catch {
+    return false;
   }
-  if (existsSync(path) || removeResult?.status !== 0) runner("workrex", ["close", handle], { cwd: repo, input: "" });
-  return { path, removed: removeResult?.status === 0 && !existsSync(path), branch: branchTip(repo, branch) ? branch : null };
+}
+
+async function releaseLane(tree, state, driver, { keep = false, discard = false } = {}, deps) {
+  const { repo, path, branch, base, lane: handle } = tree;
+  let closed = false;
+  if (discard) {
+    const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
+    if (r.status === 0 && !existsSync(path)) {
+      sh("git", ["-C", repo, "branch", "-D", branch]);
+      closed = true;
+    } else {
+      closed = await isPaneClosed(driver, state);
+    }
+  } else if (!keep && branchTip(repo, branch) === base) {
+    const r = await runLane(["remove", handle], repo, deps);
+    if (r.status === 0 && !existsSync(path)) {
+      closed = true;
+    } else {
+      const closeRes = await runLane(["close", handle], repo, deps);
+      closed = closeRes.status === 0 || await isPaneClosed(driver, state);
+    }
+  } else {
+    const closeRes = await runLane(["close", handle], repo, deps);
+    closed = closeRes.status === 0 || await isPaneClosed(driver, state);
+  }
+  return {
+    closed,
+    worktree: {
+      path,
+      removed: !existsSync(path),
+      branch: branchTip(repo, branch) ? branch : null,
+    },
+  };
 }
 
 const harnessArgv = ({ command, args, promptArgs, promptFirst }) =>
@@ -493,36 +556,28 @@ async function openRexSplit(state, driver, parentRef, argv, deps) {
   });
 }
 
-async function openWorkrex(state, driver, cwd, argv, deps) {
-  const { repo, branch, base, workrex: handle } = state.worktree;
-  const marker = join(state.run, "block");
+async function openLane(state, driver, argv, deps) {
+  const { repo, branch, base, lane: handle } = state.worktree;
   const scriptFile = join(state.run, "agent.sh");
-  // Workrex types --agent into the tab's shell, and a long line typed ahead of the shell gets cut, so the argv waits in a script.
-  // The script reports the block it runs in, which Workrex does not print, and the worktree it starts in, which worktree_dir can move, then becomes the harness.
-  const sub = relative(state.worktree.path, cwd) || ".";
-  writeFileSync(
-    scriptFile,
-    `printf '%s\\n%s\\n%s\\n' "$REX_SESSION" "$REX_BLOCK" "$(pwd -P)" > ${shellWord(marker)}\ncd ${shellWord(sub)} && exec ${argv.map(shellWord).join(" ")}\n`,
+  const sub = relative(state.worktree.path, state.worktree.cwd) || ".";
+  writeFileSync(scriptFile, `cd ${shellWord(sub)} && exec ${argv.map(shellWord).join(" ")}\n`);
+  const { ctx, output } = laneContext(repo, deps);
+  const status = await laneMain(
+    ["add", branch, "--name", handle, "--base", base, "--background", "--local", "--mux", driver.id, "--agent", `sh ${shellWord(scriptFile)}`],
+    ctx,
   );
-  rmSync(marker, { force: true });
-  const r = deps.runner("workrex", ["add", branch, "--name", handle, "--base", base, "--background", "--local", "--agent", `sh ${shellWord(scriptFile)}`], { cwd: repo, input: "" });
-  if (r.status !== 0) throw new Error(`workrex add failed: ${failure(r)}`);
+  if (status !== 0) throw new Error(`lane add failed: ${failure(output())}`);
   state.worktree.opened = true;
-  const reportedMarker = () => (existsSync(marker) ? readFileSync(marker, "utf8").split("\n") : []);
-  for (let i = 0; i < 120 && reportedMarker().length < 4; i++) await deps.clock.sleep(250);
-  const [, blockId, root] = reportedMarker();
-  if (!root || !blockId) {
-    throw new Error(`workrex add opened ${handle}, but no pane started the agent; the Workrex panes need one with command: <agent>, and Workrex's sandbox is not supported`);
-  }
-  Object.assign(state.worktree, { path: root, cwd: resolve(root, sub) });
+  const lane = await findLane(ctx, handle);
+  if (!lane?.session) throw new Error(`lane add opened ${handle}, but no session was recorded for it`);
+  state.worktree.path = lane.worktree;
+  state.worktree.cwd = resolve(lane.worktree, sub);
   state.cwd = state.worktree.cwd;
-  const pane = await driver.adopt(null, blockId);
-  if (!pane) throw new Error(`workrex add opened ${handle}, but the Rex driver could not adopt block ${blockId}`);
-  return { pane, shell: true };
+  return { pane: lane.session };
 }
 
 async function openPane(state, driver, argv, deps) {
-  if (state.worktree?.workrex) return openWorkrex(state, driver, state.cwd, argv, deps);
+  if (state.worktree?.lane) return openLane(state, driver, argv, deps);
   if (driver.id === "rex" && !state.worktree && deps.env.PSTACK_REX_PLACEMENT !== "tab" && state.parent?.pane) {
     return openRexSplit(state, driver, state.parent.pane, argv, deps);
   }
@@ -641,7 +696,7 @@ function pendingQuestion(run) {
 async function conclude(state, driver, ref, settled, { timeoutMs }, deps) {
   const base = {
     name: state.name, mux: driver.id, harness: state.harness, model: state.model,
-    ...(state.worktree && { worktree: state.worktree.path, route: state.worktree.workrex ? "workrex" : "git" }),
+    ...(state.worktree && { worktree: state.worktree.path, route: "lane" }),
     ...(settled.screenLabel && { screenLabel: settled.screenLabel }),
   };
   const questionFile = join(state.run, "question.md");
@@ -718,9 +773,7 @@ export async function launch(options, deps) {
 
   ownedPrivateDir(panesRoot(env));
   // A nested agent cannot create a worktree from inside a Codex sandbox, and its child needs its uncommitted edits, so it runs in place.
-  const tree = access === "write" && !inPlace && !self ? planWorktree(name, resolve(cwd)) : null;
-  const useLocalWorkrex = Boolean(tree) && muxId === "rex" && !env.WORKREX_NODE_ROOT && !env.WORKREX_NODE_WORKSPACE && deps.runner("workrex", ["--version"]).status === 0;
-  const worktree = tree && (useLocalWorkrex ? { ...tree, workrex: basename(tree.path) } : addWorktree(tree));
+  const worktree = access === "write" && !inPlace && !self ? planWorktree(name, resolve(cwd)) : null;
   let state = null;
   try {
     mkdirSync(run, { recursive: true });
@@ -742,15 +795,22 @@ export async function launch(options, deps) {
     state.turnAt = deps.clock.now();
     state.turnBaseline = null;
     saveState(state);
-    if (!wait) return withFinished({ name, mux: muxId, run, launched: true, ...(worktree && { worktree: worktree.path }) }, deps, name);
+    if (!wait) return withFinished({ name, mux: muxId, run, launched: true, ...(worktree && { worktree: state.worktree.path }) }, deps, name);
     const ref = state.ids.pane;
     const settled = await settle(state, driver, ref, { fresh: true, timeoutMs, turnAt: state.turnAt }, deps);
     return withFinished(await conclude(state, driver, ref, await withBrief(state, driver, ref, settled, timeoutMs, deps), { timeoutMs }, deps), deps, name);
   } catch (error) {
-    try { if (state?.ids?.pane) await closePane(state, driver, deps); } finally {
+    try {
+      if (state?.worktree?.lane) {
+        if (state.worktree.opened) {
+          const left = await releaseLane(state.worktree, state, driver, { keep: false, discard: false }, deps);
+          if (left?.worktree && !left.worktree.removed) error.message += `; the worktree ${left.worktree.path} has changes and was kept`;
+        }
+      } else if (state?.ids?.pane) {
+        await closePane(state, driver, deps);
+      }
+    } finally {
       rmSync(run, { recursive: true, force: true });
-      const left = worktree && (worktree.workrex ? worktree.opened && releaseWorkrex(worktree, { keep: false, discard: false }, deps.runner) : removeWorktree(worktree));
-      if (left && !left.removed) error.message += `; the worktree ${left.path} has changes and was kept`;
     }
     throw error;
   }
@@ -769,7 +829,7 @@ export async function waitFor(name, options = {}, deps) {
 async function blockedVerdict(state, driver, ref) {
   const base = {
     name: state.name, mux: driver.id, harness: state.harness, model: state.model,
-    ...(state.worktree && { worktree: state.worktree.path, route: state.worktree.workrex ? "workrex" : "git" }),
+    ...(state.worktree && { worktree: state.worktree.path, route: "lane" }),
   };
   const questionFile = join(state.run, "question.md");
   const questionId = pendingQuestion(state.run);
@@ -842,6 +902,7 @@ export async function askParent(run, deps) {
   const state = JSON.parse(readFileSync(path, "utf8"));
   if (state.run !== dir) throw new Error(`state.json in ${dir} names a different run directory; refusing to use it`);
   if (!NAME.test(state.name ?? "")) throw new Error(`state.json in ${dir} names an invalid agent; refusing to use it`);
+  assertCurrentState(state, state.name);
   const questionId = pendingQuestion(dir);
   if (questionId === null) throw new Error(`No pending question; write it to ${join(dir, "question.md")} first`);
   if (!state.parent) throw new Error(`${state.name} has no parent pane to ask; end your turn and your parent reads question.md`);
@@ -881,9 +942,15 @@ export async function close(name, { keep = false, discard = false } = {}, deps) 
   const state = loadState(name, deps.env);
   const driver = await getDriver(state.mux, deps);
   const tree = state.worktree;
-  // The tab closes first, because workrex remove deletes the worktree by force after its checks and a running agent could write in between.
-  const closed = await closePane(state, driver, deps);
-  const worktree = closed && tree && (tree.workrex ? releaseWorkrex(tree, { keep, discard }, deps.runner) : !keep && removeWorktree(tree, discard));
+  let closed;
+  let worktree = null;
+  if (tree?.lane) {
+    const released = await releaseLane(tree, state, driver, { keep, discard }, deps);
+    closed = released.closed;
+    worktree = released.worktree;
+  } else {
+    closed = await closePane(state, driver, deps);
+  }
   // A discard that left the worktree or branch keeps the run directory, so close --discard can run again.
   const retain = keep || (discard && worktree && (!worktree.removed || worktree.branch));
   if (closed && !retain) rmSync(state.run, { recursive: true, force: true });

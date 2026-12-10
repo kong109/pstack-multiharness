@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { harnesses, native, parseEntry, providers, resolveEntry } from "../../poteto-mode/scripts/resolve-models.mjs";
 import { checkForeignTarget } from "../../poteto-mode/scripts/foreign-launch.mjs";
@@ -11,6 +11,7 @@ import { decodeRef } from "../../lane/scripts/lib/drivers/rex.mjs";
 
 const run = (command, args, opts = {}) => spawnSync(command, args, { encoding: "utf8", ...opts });
 const json = (r) => { try { return JSON.parse(r.stdout); } catch { return null; } };
+const laneScript = fileURLToPath(new URL("../../lane/scripts/lane.mjs", import.meta.url));
 
 export const splitEntries = (args) => args.join(" ").split(/,|\s+(?=[^@\s])/).map((e) => e.trim().replace(/\s+@/, "@")).filter(Boolean);
 
@@ -67,7 +68,7 @@ export function sandbox({ env = process.env, now = Date.now() } = {}) {
     mkdirSync(dir, { recursive: true });
     git(dir, "init", "-q", "-b", "main");
     writeFileSync(join(dir, "README.md"), "# pstack-verify sandbox\n\nScratch repository for /pstack-verify-agents runs.\n");
-    writeFileSync(join(dir, ".gitignore"), ".pstack/\n.workrex/\n");
+    writeFileSync(join(dir, ".gitignore"), ".pstack/\n.lane/\n");
     git(dir, "add", "-A");
     git(dir, "-c", "user.name=pstack-verify", "-c", "user.email=pstack-verify@localhost", "commit", "-q", "-m", "sandbox");
   }
@@ -132,7 +133,7 @@ function decodeRexRef(raw) {
   }
 }
 
-export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 1000, rex = rexJson, workrex = () => json(run("workrex", ["status", "--all", "--json"])) }) {
+export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 1000, rex = rexJson, lane = () => json(run(process.execPath, [laneScript, "status", "--all", "--json"])) }) {
   const seen = new Map();
   const emit = (key, value, event) => {
     const text = JSON.stringify(value);
@@ -159,8 +160,13 @@ export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 
         emit(`window ${w.window_id}`, { label: w.label, panes: paneIds }, { kind: "tab", session, window: w.window_id, panes: paneIds, label: w.label });
       }
     }
-    for (const a of workrex()?.agents ?? []) {
+    const report = lane();
+    for (const a of report?.agents ?? []) {
       emit(`agent ${a.pane_id}`, a.status, { kind: "status", pane: a.pane_id, worktree: a.worktree, workdir: a.workdir, status: a.status });
+    }
+    const unreachable = Array.isArray(report?.unreachable) ? [...report.unreachable].sort() : [];
+    if (unreachable.length > 0 || seen.has("unreachable")) {
+      emit("unreachable", unreachable, { kind: "unreachable", hosts: unreachable });
     }
     for (const s of readStates(panes)) {
       const { name, mux, harness, model, effort, access, worktree, ids, result } = s;
@@ -183,7 +189,11 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
       ref.windowId ? e.window === ref.windowId : Boolean(ref.blockId) && Array.isArray(e.panes) && e.panes.includes(ref.blockId)
     ))
     .map((e) => e.label);
-  const statuses = (pane) => events.filter((e) => e.kind === "status" && e.pane === pane).map((e) => e.status);
+  const statuses = (rawPane, blockId) => events
+    .filter((e) => e.kind === "status" && (
+      e.pane === rawPane || (Boolean(blockId) && (e.pane === blockId || decodeRexRef(e.pane)?.blockId === blockId))
+    ))
+    .map((e) => e.status);
   const unclaimed = new Set(launched.map((s) => s.name));
   const rows = seats.map((seat) => {
     const match = launched.find((s) => unclaimed.has(s.name) && s.harness === seat.harness && s.model === seat.model);
@@ -202,11 +212,11 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
     const checks = {
       launched: true,
       effort: (match.effort ?? null) === (seat.effort ?? null),
-      workrex: match.access !== "write" || Boolean(match.worktree?.workrex),
+      lane: match.access !== "write" || Boolean(match.worktree?.lane),
       tabShown: labels.length > 0,
       tabDone: firstDone >= 0,
       tabStayedDone: firstDone >= 0 && labels.slice(firstDone).every((l) => l.startsWith(icons.done)),
-      statusDone: Boolean(decoded.blockId) && statuses(decoded.blockId).includes("done"),
+      statusDone: statuses(match.ids?.pane, decoded.blockId).includes("done"),
       result: Boolean(match.result),
     };
     return { entry: seat.entry, name: match.name, ok: Object.values(checks).every(Boolean), checks, labels };
@@ -216,12 +226,15 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
     ...(sandboxDir && existsSync(join(sandboxDir, ".claude", "worktrees")) ? readdirSync(join(sandboxDir, ".claude", "worktrees")) : []),
     ...worktrees.filter((path) => /[\\/]\.claude[\\/]worktrees[\\/]/.test(path)).map((path) => basename(path)),
   ])];
+  const unreachableHosts = [...new Set(
+    events.filter((e) => e.kind === "unreachable").flatMap((e) => (Array.isArray(e.hosts) ? e.hosts : [])),
+  )].sort();
   const run = {
     userSessionKept: new Set(sessionNames).size <= 1,
     noPlainWorktrees: plainWorktrees.length === 0,
     noStraySeats: unclaimed.size === 0,
   };
-  return { ok: rows.every((r) => r.ok === true) && Object.values(run).every(Boolean), seats: rows, run, strays: [...unclaimed], plainWorktrees };
+  return { ok: rows.every((r) => r.ok === true) && Object.values(run).every(Boolean), seats: rows, run, strays: [...unclaimed], plainWorktrees, unreachableHosts };
 }
 
 export const readLog = (log) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));

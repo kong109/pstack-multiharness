@@ -1778,6 +1778,7 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
       handle: "row-clean",
       setup: async (f, io) => {
         git(f.hostRepo, ["worktree", "add", "-b", "row-clean", f.wt, "main"]);
+        git(f.hostRepo, ["branch", "-m", "trunk"]);
         await f.recordOrphan(io, "row-clean");
         return { branch: "row-clean" };
       },
@@ -1899,6 +1900,34 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
       withForce: { action: "remove", worktreeExists: false, refExists: false },
     },
   ];
+
+  test("remote gc keeps an orphan when the origin URL lookup throws", async () => {
+    const root = await makeTempDir("lane-gc-lookup-");
+    const f = await initGcFixture(root, "orphan", { withOrigin: true });
+    git(f.hostRepo, ["worktree", "add", "-b", "orphan", f.wt, "main"]);
+    git(f.wt, ["commit", "--allow-empty", "-m", "orphan work"]);
+    const tip = git(f.wt, ["rev-parse", "HEAD"]).trim();
+    git(f.hostRepo, ["update-ref", "refs/remotes/origin/main", tip]);
+    const driver = createTestDriver({ id: "rex" });
+    const exec = driver.exec.bind(driver);
+    let failOn = "remote.origin.url";
+    driver.exec = async (host, argv, opts) => {
+      if (argv.includes(failOn)) {
+        failOn = "";
+        throw new Error("transport failed");
+      }
+      return exec(host, argv, opts);
+    };
+    const run = makeContext({ cwd: root, home: f.home, drivers: { rex: driver } });
+    const io = await run.ctx.ioFor("box", "rex");
+    await f.recordOrphan(io, "orphan");
+    const plan = await planGc(run.ctx, "box", f.host, io);
+    expect(plan.orphans[0]?.action).toBe("keep");
+    failOn = "symbolic-ref";
+    const afterDiscoveryError = await planGc(run.ctx, "box", f.host, io);
+    expect(afterDiscoveryError.orphans[0]?.action).toBe("keep");
+    expect(git(f.wt, ["rev-parse", "HEAD"]).trim()).toBe(tip);
+  });
 
   for (const row of cases) {
     test(row.name, async () => {

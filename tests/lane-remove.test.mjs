@@ -2477,3 +2477,38 @@ test("remote remove fails safe on force-pushed base rewind and unreachable origi
     expect(branchExistsLocal(remote.hostRepo, "rem-origin-prefix")).toBe(false);
   });
 }, 15_000);
+
+for (const refresh of ["online", "offline"]) {
+  test(`remote remove preserves a same-name lane with ${refresh} origin`, async () => {
+    await withTempDir(async (tmp) => {
+      const remote = await setupRemoteFixtures(tmp, { branch: "release" });
+      git(remote.localRepo, ["push", "origin", "HEAD:refs/heads/release"]);
+      git(remote.hostRepo, ["fetch", "origin"]);
+      git(remote.hostWorktree, ["branch", "--set-upstream-to=origin/release"]);
+      const env = await makeContext({ cwd: remote.localRepo, rootDir: tmp, driver: remote.driver });
+      await writeLane(env.ctx.local, { ...remote.lane, base: "origin/release" });
+
+      await commitFile(remote.hostWorktree, "work.txt", "unpublished\n", "lane work");
+      const tip = git(remote.hostWorktree, ["rev-parse", "HEAD"]);
+      if (refresh === "offline") {
+        // A stale tracking ref would allow removal if the failed fetch were ignored.
+        git(remote.hostRepo, ["update-ref", "refs/remotes/origin/release", tip]);
+        git(remote.hostRepo, ["remote", "set-url", "origin", join(tmp, "missing-origin.git")]);
+      }
+
+      const result = await runLane(["remove", remote.lane.handle], {
+        cwd: remote.localRepo,
+        rootDir: tmp,
+        driver: remote.driver,
+        stdin: async () => "",
+      });
+
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("Are you sure you want to continue?");
+      expect(result.stdout).toContain("Aborted.");
+      expect(existsSync(remote.hostWorktree)).toBe(true);
+      expect(git(remote.hostRepo, ["rev-parse", "refs/heads/release"])).toBe(tip);
+      expect(git(remote.hostWorktree, ["rev-parse", "HEAD"])).toBe(tip);
+    });
+  });
+}

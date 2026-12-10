@@ -395,6 +395,134 @@ export function wrapForNonPosixShell(command, shellName) {
 }
 
 /**
+ * Return true when a single-line POSIX command contains a top-level `exec`
+ * command invocation (outside quotes and comments) that would replace the
+ * interactive shell process.
+ *
+ * @param {string} command
+ * @returns {boolean}
+ */
+function hasTopLevelExec(command) {
+  if (typeof command !== "string" || command.length === 0 || command.includes("\n") || command.includes("\r")) {
+    return false;
+  }
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let atCmdStart = true;
+  let foundExec = false;
+  let i = 0;
+
+  while (i < command.length) {
+    const ch = command[i];
+    if (escaped) {
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      atCmdStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      atCmdStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      atCmdStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(command[i - 1]))) {
+      return false;
+    }
+    if (ch === ";" || (ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+      i += ch === ";" ? 1 : 2;
+      atCmdStart = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (atCmdStart) {
+      let j = i;
+      while (j < command.length && !/[\s;&|<>'"\\]/.test(command[j])) j += 1;
+      const word = command.slice(i, j);
+      if (word === "exec" && j < command.length && /\s/.test(command[j])) {
+        let k = j;
+        while (k < command.length && /\s/.test(command[k])) k += 1;
+        if (k < command.length && command[k] !== ">" && command[k] !== "<" && command[k] !== ";") {
+          foundExec = true;
+        }
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+        i = j;
+        while (i < command.length && !/[\s;&|]/.test(command[i])) {
+          if (command[i] === "'") {
+            i += 1;
+            while (i < command.length && command[i] !== "'") i += 1;
+            if (i < command.length) i += 1;
+          } else if (command[i] === '"') {
+            i += 1;
+            while (i < command.length && command[i] !== '"') {
+              if (command[i] === "\\") i += 2;
+              else i += 1;
+            }
+            if (i < command.length) i += 1;
+          } else if (command[i] === "\\") {
+            i += 2;
+          } else {
+            i += 1;
+          }
+        }
+        continue;
+      }
+      atCmdStart = false;
+      i = j > i ? j : i + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return foundExec;
+}
+
+/**
+ * Isolate a top-level `exec` command in a subshell when running inside a POSIX
+ * login shell spawned by a login wrapper (such as macOS `/usr/bin/login`).
+ * Without this, `zsh` restores the PTY foreground process group to `login`
+ * before `execve`, causing Rex `terminal.process` to report `login` as the
+ * foreground process instead of the exec'd agent.
+ *
+ * @param {string} command
+ * @param {string | null | undefined} shellName
+ * @param {string | null | undefined} childName
+ * @returns {string}
+ */
+export function wrapPosixLoginExec(command, shellName, childName) {
+  if (!LOGIN_WRAPPERS.has(normalizeExeName(childName))) return command;
+  if (!POSIX_SHELLS.has(normalizeExeName(shellName))) return command;
+  if (!hasTopLevelExec(command)) return command;
+  return `(${command}); exit $?`;
+}
+
+/**
  * @param {string} ownerName
  * @param {Record<string, any>} foreground
  * @returns {boolean}
@@ -783,7 +911,7 @@ function isShellForeground(proc) {
       "",
   );
   if (!fgName) return false;
-  return SHELL_NAMES.has(fgName);
+  return SHELL_NAMES.has(fgName) || LOGIN_WRAPPERS.has(fgName);
 }
 
 /**
@@ -1536,6 +1664,8 @@ export function createDriver(deps = {}) {
     const deadline = Date.now() + timings.readyTimeoutMs;
     /** @type {string | null} */
     let shellName = null;
+    /** @type {string | null} */
+    let childNameSeen = null;
 
     while (true) {
       const procRes = await callBlockMethod(host, sessionId, blockId, "com.superlogical.terminal.process");
@@ -1552,6 +1682,9 @@ export function createDriver(deps = {}) {
             (typeof child.argv0 === "string" && child.argv0) ||
             null
           : null;
+        if (childName) {
+          childNameSeen = childName;
+        }
         const fgNorm = normalizeExeName(fgName);
         const childNorm = normalizeExeName(childName);
 
@@ -1580,7 +1713,8 @@ export function createDriver(deps = {}) {
     if (apiRevision !== null && apiRevision < 31 && Object.keys(mergedEnv).length > 0) {
       commandText = prefixPosixEnvExports(mergedEnv, commandText);
     }
-    const finalText = wrapForNonPosixShell(commandText, shellName);
+    const wrappedForLoginExec = wrapPosixLoginExec(commandText, shellName, childNameSeen);
+    const finalText = wrapForNonPosixShell(wrappedForLoginExec, shellName);
 
     const sendRes = await runRex(host, ["send", "-s", sessionId, "-b", blockId, "--", finalText]);
     if (sendRes.code !== 0) {

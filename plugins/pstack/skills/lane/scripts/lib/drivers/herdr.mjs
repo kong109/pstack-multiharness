@@ -54,7 +54,7 @@ import { LaneError } from "../errors.mjs";
 
 /**
  * @typedef {{
- *   run: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal }) => Promise<TransportResult>,
+ *   run: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal, background?: boolean }) => Promise<TransportResult>,
  *   connectSocket: (socketPath: string, requestObj: Record<string, unknown>, handlers?: SocketHandlers) => SocketHandle,
  * }} HerdrTransport
  */
@@ -190,7 +190,7 @@ const REMOTE_EXEC_SCRIPT = [
   'const fs = require("node:fs");',
   'const os = require("node:os");',
   'const path = require("node:path");',
-  "const spills = new Set();",
+  "const tempFiles = new Set();",
   "let child;",
   "function expire() {",
   '  if (child) child.kill("SIGKILL");',
@@ -199,7 +199,11 @@ const REMOTE_EXEC_SCRIPT = [
   "const lease = setTimeout(expire, Number(process.env.LANE_HERDR_LEASE));",
   'process.on("SIGHUP", expire);',
   'process.on("SIGTERM", expire);',
-  'process.on("exit", () => { for (const f of spills) { try { fs.unlinkSync(f); } catch {} } });',
+  "function removeTemp(file) {",
+  '  try { fs.unlinkSync(file); } catch (e) { if (e.code !== "ENOENT") return; }',
+  "  tempFiles.delete(file);",
+  "}",
+  'process.on("exit", () => { for (const file of tempFiles) removeTemp(file); });',
   "const cleanBaseEnv = Object.assign({}, process.env);",
   "delete cleanBaseEnv.LANE_HERDR_LEASE;",
   "delete cleanBaseEnv.LANE_HERDR_S; delete cleanBaseEnv.LANE_HERDR_R; delete cleanBaseEnv.LANE_HERDR_P; delete cleanBaseEnv.LANE_HERDR_D; delete cleanBaseEnv.LANE_HERDR_E;",
@@ -210,7 +214,7 @@ const REMOTE_EXEC_SCRIPT = [
   '    process.stdout.write(start + b64 + end + "\\n");',
   "  } else {",
   '    const file = path.join(os.tmpdir(), "lane-herdr-exec-" + token + ".b64");',
-  "    spills.add(file);",
+  "    tempFiles.add(file);",
   "    try {",
   '      fs.writeFileSync(file, b64, { encoding: "utf8", mode: 0o600 });',
   "    } catch (err) {",
@@ -246,7 +250,7 @@ const REMOTE_EXEC_SCRIPT = [
   "  const buf = Buffer.alloc(req.len);",
   "  let n = 0;",
   "  try { n = fs.readSync(fd, buf, 0, req.len, req.offset); } finally { fs.closeSync(fd); }",
-  "  if (req.unlink) { try { fs.unlinkSync(req.file); spills.delete(req.file); } catch {} }",
+  "  if (req.unlink) removeTemp(req.file);",
   '  process.stdout.write(req.start + buf.subarray(0, n).toString("utf8") + req.end + "\\n");',
   "}",
   "function handlePut(meta, dataB64) {",
@@ -254,20 +258,27 @@ const REMOTE_EXEC_SCRIPT = [
   "  try {",
   '    if (dataB64.length !== meta.length) throw new Error("incomplete put chunk");',
   '    const buf = Buffer.from(dataB64, "base64");',
-  "    if (meta.isFirst) { fs.mkdirSync(path.dirname(meta.dst), { recursive: true }); fs.writeFileSync(tmp, buf); }",
-  "    else { fs.appendFileSync(tmp, buf); }",
+  "    if (meta.isFirst) {",
+  "      fs.mkdirSync(path.dirname(meta.dst), { recursive: true });",
+  "      tempFiles.add(tmp);",
+  "      fs.writeFileSync(tmp, buf);",
+  "    } else {",
+  '      if (!tempFiles.has(tmp)) throw new Error("put worker lost before transfer completed");',
+  "      fs.appendFileSync(tmp, buf);",
+  "    }",
   "    if (meta.isLast) {",
   '      if (typeof meta.mode === "number" && process.platform !== "win32") { try { fs.chmodSync(tmp, meta.mode); } catch {} }',
   "      fs.renameSync(tmp, meta.dst);",
+  "      tempFiles.delete(tmp);",
   "    }",
   '    writeFramed(meta.startSentinel, meta.endSentinel, { code: 0, stdout: "", stderr: "" });',
   "  } catch (e) {",
-  '    if (meta.isFirst && meta.isLast) { try { fs.unlinkSync(tmp); } catch {} }',
+  '    if (tempFiles.has(tmp)) removeTemp(tmp);',
   '    writeFramed(meta.startSentinel, meta.endSentinel, { code: 1, stdout: "", stderr: (e && e.message) ? e.message : String(e) });',
   "  }",
   "}",
   "function handleUnlink(meta) {",
-  "  try { fs.unlinkSync(meta.file ?? path.join(path.dirname(meta.dst), meta.tmp)); } catch {}",
+  "  removeTemp(meta.file ?? path.join(path.dirname(meta.dst), meta.tmp));",
   '  writeFramed(meta.startSentinel, meta.endSentinel, { code: 0, stdout: "", stderr: "" });',
   "}",
   "function dispatch(kind, metaB64, dataB64) {",
@@ -890,7 +901,14 @@ function formatNodeLaunchCommand(nodeBin, shellName, bootstrap) {
   if (normalized === "cmd") {
     return `${quoteCmdBin(nodeBin)} -e "${bootstrap}" & exit`;
   }
-  return `exec ${quotePosixBin(nodeBin)} -e "${bootstrap}"`;
+  const command = `${quotePosixBin(nodeBin)} -e "${bootstrap}"`;
+  if (bootstrap === EXEC_BOOTSTRAP_EXPR) {
+    if (POSIX_SHELLS.has(normalized)) return `${command}; exit`;
+    // cmd.exe treats single quotes as ordinary characters and runs the enclosed exit.
+    // Other shells pass the quoted argument to Node, then execute the trailing exit.
+    if (!shellName) return `${command} '& exit &' ; exit`;
+  }
+  return `exec ${command}`;
 }
 
 /**
@@ -1263,7 +1281,7 @@ export function resolveHerdrSpawnEnv(args, env, pathExists = existsSync) {
 function createDefaultTransport({ herdrBin, env, commandTimeoutMs }) {
   /**
    * @param {string[]} args
-   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [runOpts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal, background?: boolean }} [runOpts]
    * @returns {Promise<TransportResult>}
    */
   function run(args, runOpts = {}) {
@@ -1280,8 +1298,9 @@ function createDefaultTransport({ herdrBin, env, commandTimeoutMs }) {
         child = spawn(herdrBin, args, {
           env: spawnEnv,
           shell: false,
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: runOpts.background ? "ignore" : ["ignore", "pipe", "pipe"],
         });
+        if (runOpts.background) child.unref();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         resolveRun({ code: 127, stdout: "", stderr: message, timedOut: false, spawnError: message });
@@ -1546,6 +1565,7 @@ export function createDriver(deps = {}) {
    *   paneId: string,
    *   createGuard?: TransportResult["createGuard"],
    *   heartbeat?: NodeJS.Timeout,
+   *   renewal?: AbortController,
    * }} ExecHelper
    */
 
@@ -1597,6 +1617,7 @@ export function createDriver(deps = {}) {
 
   async function closeExecHelper(helper) {
     clearInterval(helper.heartbeat);
+    helper.renewal?.abort();
     if (execHelpers.get(hostKey(helper.host)) === helper) execHelpers.delete(hostKey(helper.host));
     try {
       const res = await runHerdr(helper.host, closeArgs(helper));
@@ -1617,7 +1638,10 @@ export function createDriver(deps = {}) {
   function onExit() {
     detachCleanupHooks();
     execHelpers.clear();
-    for (const helper of ownedHelpers) clearInterval(helper.heartbeat);
+    for (const helper of ownedHelpers) {
+      clearInterval(helper.heartbeat);
+      helper.renewal?.abort();
+    }
     if (!usesDefaultTransport) return;
     for (const helper of ownedHelpers) {
       if (helper.createGuard) {
@@ -1695,7 +1719,7 @@ export function createDriver(deps = {}) {
   /**
    * @param {string | null} host
    * @param {string[]} args
-   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal, background?: boolean }} [opts]
    * @returns {Promise<TransportResult>}
    */
   function runHerdr(host, args, opts = {}) {
@@ -2155,16 +2179,15 @@ export function createDriver(deps = {}) {
       const execCmd = formatNodeLaunchCommand(jsBinFor(host), shellName, EXEC_BOOTSTRAP_EXPR);
       const runRes = await runHerdr(host, ["pane", "run", paneId, execCmd], { signal });
       if (runRes.code !== 0) failHerdr(runRes, "herdr pane run (exec)");
-      let renewing = false;
       helper.heartbeat = setInterval(async () => {
-        if (renewing) return;
-        renewing = true;
+        if (helper.renewal) return;
+        helper.renewal = new AbortController();
         try {
-          await runHerdr(host, ["pane", "send-text", paneId, "."]);
+          await runHerdr(host, ["pane", "send-text", paneId, "."], { background: true, signal: helper.renewal.signal });
         } catch {
           // If the transport stays down, the worker's own lease expires.
         } finally {
-          renewing = false;
+          delete helper.renewal;
         }
       }, Math.max(1, Math.floor(timings.helperLeaseMs / 3)));
       helper.heartbeat.unref();

@@ -2546,4 +2546,175 @@ describe("lanes.mjs", () => {
       /failed to run "git":.*(ENOENT|not found)/i,
     );
   });
+
+  test("cloneIfMissing picks GitHub clone URL form from host gh git_protocol, keeps other forges and existing clones, and reports protocol on failure", async () => {
+    const local = defaultContext().local;
+    const { bare, root: tmp } = await setupBareAndTwoClones(local);
+    const realGit = (await local.exec(["which", "git"])).stdout.trim();
+    const realNode = process.execPath;
+
+    /**
+     * @param {{ ghOutput?: string | null, failClone?: boolean }} opts
+     */
+    async function makeHostIo(opts) {
+      const binDir = join(tmp, `bin-${Math.random().toString(36).slice(2, 10)}`);
+      const logFile = join(binDir, "clone-urls.log");
+      await mkdir(binDir, { recursive: true });
+      await symlink(realNode, join(binDir, "node"));
+
+      const gitShim = join(binDir, "git");
+      await writeFile(
+        gitShim,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "clone" ]; then',
+          `  printf '%s\\n' "$2" >> "${logFile}"`,
+          opts.failClone
+            ? '  printf "remote: simulated clone failure\\n" >&2; exit 128'
+            : `  shift 2; exec "${realGit}" clone "${bare}" "$@"`,
+          "fi",
+          `exec "${realGit}" "$@"`,
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      if (opts.ghOutput !== null && opts.ghOutput !== undefined) {
+        const ghShim = join(binDir, "gh");
+        await writeFile(
+          ghShim,
+          [
+            "#!/bin/sh",
+            'if [ "$1" = "config" ] && [ "$2" = "get" ] && [ "$3" = "git_protocol" ] && [ "$4" = "-h" ] && [ "$5" = "github.com" ]; then',
+            `  printf '%s\\n' "${opts.ghOutput}"`,
+            "  exit 0",
+            "fi",
+            "exit 1",
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+      }
+
+      const driver = createTestDriver({ id: "rex" });
+      const baseIo = ioFromTestDriver(driver, "remote-host");
+      const envPath = `${binDir}:/usr/bin:/bin`;
+      const isolatedPath = opts.ghOutput === null ? binDir : envPath;
+      return {
+        logFile,
+        io: {
+          ...baseIo,
+          exec(argv, execOpts = {}) {
+            const resolved = argv[0] === "node" ? realNode : argv[0];
+            return baseIo.exec([resolved, ...argv.slice(1)], {
+              ...execOpts,
+              env: { ...(execOpts.env ?? {}), PATH: isolatedPath },
+            });
+          },
+        },
+      };
+    }
+
+    const readLoggedUrls = async (logFile) => {
+      if (!existsSync(logFile)) return [];
+      const text = await Bun.file(logFile).text();
+      return text.trim().split("\n").filter(Boolean);
+    };
+
+    const httpsHost = await makeHostIo({ ghOutput: "https" });
+    await cloneIfMissing(httpsHost.io, {
+      path: join(tmp, "clone-ssh-to-https"),
+      project: "example-org/demo-repo",
+      url: "git@github.com:example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(httpsHost.logFile)).toEqual([
+      "https://github.com/example-org/demo-repo.git",
+    ]);
+
+    const sshHost = await makeHostIo({ ghOutput: "ssh" });
+    await cloneIfMissing(sshHost.io, {
+      path: join(tmp, "clone-https-to-ssh"),
+      project: "example-org/demo-repo",
+      url: "https://github.com/example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(sshHost.logFile)).toEqual([
+      "git@github.com:example-org/demo-repo.git",
+    ]);
+
+    const noGhHost = await makeHostIo({ ghOutput: null });
+    await cloneIfMissing(noGhHost.io, {
+      path: join(tmp, "clone-no-gh"),
+      project: "example-org/demo-repo",
+      url: "git@github.com:example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(noGhHost.logFile)).toEqual([
+      "https://github.com/example-org/demo-repo.git",
+    ]);
+
+    const otherForgeHost = await makeHostIo({ ghOutput: "https" });
+    await cloneIfMissing(otherForgeHost.io, {
+      path: join(tmp, "clone-gitlab"),
+      project: "example-org/demo-repo",
+      url: "git@gitlab.com:example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(otherForgeHost.logFile)).toEqual([
+      "git@gitlab.com:example-org/demo-repo.git",
+    ]);
+
+    const existingHttps = await initRepo(local, join(tmp, "existing-https"));
+    await git(local, existingHttps, ["remote", "add", "origin", "https://github.com/example-org/demo-repo.git"]);
+    const reuseOnSshHost = await makeHostIo({ ghOutput: "ssh" });
+    await cloneIfMissing(reuseOnSshHost.io, {
+      path: existingHttps,
+      project: "example-org/demo-repo",
+      url: "git@github.com:example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(reuseOnSshHost.logFile)).toEqual([]);
+    expect(await remoteUrl(local, existingHttps, "origin")).toBe("https://github.com/example-org/demo-repo.git");
+
+    const existingSsh = await initRepo(local, join(tmp, "existing-ssh"));
+    await git(local, existingSsh, ["remote", "add", "origin", "git@github.com:example-org/demo-repo.git"]);
+    const reuseOnHttpsHost = await makeHostIo({ ghOutput: "https" });
+    await cloneIfMissing(reuseOnHttpsHost.io, {
+      path: existingSsh,
+      project: "example-org/demo-repo",
+      url: "https://github.com/example-org/demo-repo.git",
+    });
+    expect(await readLoggedUrls(reuseOnHttpsHost.logFile)).toEqual([]);
+    expect(await remoteUrl(local, existingSsh, "origin")).toBe("git@github.com:example-org/demo-repo.git");
+
+    const failingHttpsHost = await makeHostIo({ ghOutput: "https", failClone: true });
+    await expectLaneError(
+      () =>
+        cloneIfMissing(failingHttpsHost.io, {
+          path: join(tmp, "fail-https"),
+          project: "example-org/demo-repo",
+          url: "git@github.com:example-org/demo-repo.git",
+        }),
+      "error",
+      /https:\/\/github\.com\/example-org\/demo-repo\.git.*https/i,
+    );
+
+    const failingSshHost = await makeHostIo({ ghOutput: "ssh", failClone: true });
+    await expectLaneError(
+      () =>
+        cloneIfMissing(failingSshHost.io, {
+          path: join(tmp, "fail-ssh"),
+          project: "example-org/demo-repo",
+          url: "https://github.com/example-org/demo-repo.git",
+        }),
+      "error",
+      /git@github\.com:example-org\/demo-repo\.git.*ssh/i,
+    );
+
+    const failingNoGhHost = await makeHostIo({ ghOutput: null, failClone: true });
+    await expectLaneError(
+      () =>
+        cloneIfMissing(failingNoGhHost.io, {
+          path: join(tmp, "fail-no-gh"),
+          project: "example-org/demo-repo",
+          url: "git@github.com:example-org/demo-repo.git",
+        }),
+      "error",
+      /https:\/\/github\.com\/example-org\/demo-repo\.git.*(?:no gh|gh not found|unavailable|unset)/i,
+    );
+  });
 });

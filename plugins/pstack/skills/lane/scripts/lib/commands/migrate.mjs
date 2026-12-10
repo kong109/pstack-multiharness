@@ -414,6 +414,94 @@ function serializeYaml(value) {
 }
 
 /**
+ * Append serialized new top-level keys to existing YAML text without rewriting
+ * untouched lines, comments, or scalar quoting. Falls back to full serialization
+ * only when the existing document cannot accept appended block entries (e.g. a
+ * root flow mapping).
+ *
+ * @param {string} existingText
+ * @param {Record<string, unknown>} addedObj
+ * @param {Record<string, unknown>} mergedObj
+ * @returns {string}
+ */
+function mergeYamlText(existingText, addedObj, mergedObj) {
+  const rawAdded = serializeYaml(addedObj);
+  if (existingText.length === 0) {
+    return rawAdded;
+  }
+
+  const eol = existingText.includes("\r\n") ? "\r\n" : "\n";
+  const lines = existingText.split(/\r?\n/);
+
+  let rootIndent = "";
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.startsWith("#") ||
+      trimmed.startsWith("%") ||
+      trimmed === "---" ||
+      trimmed === "..."
+    ) {
+      continue;
+    }
+    if (!trimmed.startsWith("{")) {
+      const match = /^([ ]*)/.exec(line);
+      if (match) rootIndent = match[1];
+    }
+    break;
+  }
+
+  const indentedAdded =
+    rootIndent.length === 0
+      ? rawAdded
+      : rawAdded
+          .split("\n")
+          .map((line) => (line.length === 0 ? "" : `${rootIndent}${line}`))
+          .join("\n");
+  const addedBlock = eol === "\n" ? indentedAdded : indentedAdded.replaceAll("\n", eol);
+
+  let docEndIndex = -1;
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\.\.\.(?:[ \t]+(?:#.*)?|[ \t]*)$/.test(line)) {
+      docEndIndex = offset;
+      break;
+    }
+    offset += line.length;
+    if (existingText.startsWith("\r\n", offset)) {
+      offset += 2;
+    } else if (existingText.startsWith("\n", offset)) {
+      offset += 1;
+    }
+  }
+
+  let candidate;
+  if (docEndIndex !== -1) {
+    const before = existingText.slice(0, docEndIndex);
+    const after = existingText.slice(docEndIndex);
+    const sep = before.length === 0 || before.endsWith("\n") ? "" : eol;
+    candidate = `${before}${sep}${addedBlock}${after}`;
+  } else {
+    const sep = existingText.endsWith("\n") ? "" : eol;
+    candidate = `${existingText}${sep}${addedBlock}`;
+  }
+
+  try {
+    const reparsed = parseYaml(candidate);
+    if (
+      isPlainObject(reparsed) &&
+      Object.keys(mergedObj).every((key) => Object.hasOwn(reparsed, key))
+    ) {
+      return candidate;
+    }
+  } catch {}
+
+  return serializeYaml(mergedObj);
+}
+
+/**
  * @param {unknown} value
  * @param {unknown} textValue
  * @returns {unknown}
@@ -1299,6 +1387,8 @@ async function buildMigrationPlan(context) {
       for (const [key, value] of Object.entries(existingObj)) {
         defineOwn(merged, key, value);
       }
+      /** @type {Record<string, unknown>} */
+      const addedObj = {};
       /** @type {string[]} */
       const addedKeys = [];
       for (const [key, value] of Object.entries(converted.converted)) {
@@ -1306,6 +1396,7 @@ async function buildMigrationPlan(context) {
         if (key === "panes" && Object.hasOwn(existingObj, "windows")) continue;
         if (key === "windows" && Object.hasOwn(existingObj, "panes")) continue;
         defineOwn(merged, key, value);
+        defineOwn(addedObj, key, value);
         addedKeys.push(key);
       }
       effectiveUserConfig = merged;
@@ -1333,7 +1424,7 @@ async function buildMigrationPlan(context) {
           kind: "merge",
           sourcePath: workrexUser.path,
           targetPath: existingLaneUser.path,
-          yamlText: serializeYaml(merged),
+          yamlText: mergeYamlText(existingLaneUser.text, addedObj, merged),
           addedKeys,
           droppedKeys: converted.droppedKeys,
           replacedKeys: converted.replacedKeys,

@@ -2141,4 +2141,176 @@ describe("lane migrate", () => {
     expect(await readLane(context.local, wtRaceNull)).toBeNull();
     expect(await listPointers(context)).toEqual([]);
   });
+
+  test("preserves header, between-key, and inline comments and untouched quoting when merging user config", async () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const repo = initRepo(root);
+    const workrexConfigDir = join(home, ".config", "workrex");
+    const laneConfigDir = join(home, ".config", "lane");
+    mkdirSync(workrexConfigDir, { recursive: true });
+    mkdirSync(laneConfigDir, { recursive: true });
+
+    writeFileSync(
+      join(workrexConfigDir, "config.yaml"),
+      [
+        "agent: claude",
+        "worktree_dir: ~/wt/{project}",
+        "post_create:",
+        '  - echo "$WORKREX_HANDLE"',
+        "agents:",
+        "  fast:",
+        "    command: claude",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const existingLaneConfig = [
+      "# Lane user config",
+      "# Managed by hand — keep these notes",
+      "agent: 'custom-edited' # inline comment on quoted scalar",
+      "",
+      "# Host definitions for remote execution",
+      "hosts:",
+      "  box-a:",
+      '    os: "linux" # keep double quotes',
+      "    projects: /srv/projects",
+      "    rex: box-a",
+      "",
+    ].join("\n");
+    const laneCfgPath = join(laneConfigDir, "config.yaml");
+    writeFileSync(laneCfgPath, existingLaneConfig, "utf8");
+
+    const dry = makeTestContext({ cwd: repo, home });
+    expect(await main(["migrate", "--dry-run"], dry.context)).toBe(0);
+    expect(dry.err()).toBe("");
+    expect(dry.out()).toContain("Dry run: no files will be written.");
+    expect(dry.out()).toContain("User config: would merge");
+    expect(dry.out()).toContain("Added keys: worktree_dir, post_create, agents");
+    expect(dry.out()).toContain("Renamed hook variables: WORKREX_HANDLE -> LANE_HANDLE");
+    expect(readFileSync(laneCfgPath, "utf8")).toBe(existingLaneConfig);
+
+    const run1 = makeTestContext({ cwd: repo, home });
+    expect(await main(["migrate"], run1.context)).toBe(0);
+    expect(run1.err()).toBe("");
+    expect(run1.out()).toContain("User config: merged");
+    expect(run1.out()).toContain("Added keys: worktree_dir, post_create, agents");
+
+    const rawMerged = readFileSync(laneCfgPath, "utf8");
+    expect(rawMerged.startsWith(existingLaneConfig)).toBe(true);
+    expect(rawMerged).toContain("# Lane user config\n# Managed by hand — keep these notes\n");
+    expect(rawMerged).toContain("agent: 'custom-edited' # inline comment on quoted scalar\n");
+    expect(rawMerged).toContain("# Host definitions for remote execution\n");
+    expect(rawMerged).toContain('    os: "linux" # keep double quotes\n');
+
+    const parsed = /** @type {Record<string, unknown>} */ (parseYaml(rawMerged));
+    expect(parsed.agent).toBe("custom-edited");
+    expect(parsed.hosts).toEqual({
+      "box-a": { os: "linux", projects: "/srv/projects", rex: "box-a" },
+    });
+    expect(parsed.worktree_dir).toBe("~/wt/{project}");
+    expect(parsed.post_create).toEqual(['echo "$LANE_HANDLE"']);
+    expect(parsed.agents).toEqual({ fast: { command: "claude" } });
+
+    const loaded = await loadConfig(run1.context.local, { configDir: laneConfigDir, cwd: repo });
+    expect(loaded.agent).toBe("custom-edited");
+    expect(loaded.hosts["box-a"].os).toBe("linux");
+    expect(loaded.hooks.post_create).toEqual(['echo "$LANE_HANDLE"']);
+    expect(loaded.agents.fast.command).toBe("claude");
+
+    const past = new Date("2025-04-04T00:00:00.000Z");
+    utimesSync(laneCfgPath, past, past);
+    const run2 = makeTestContext({ cwd: repo, home });
+    expect(await main(["migrate"], run2.context)).toBe(0);
+    expect(run2.out()).toContain("kept existing");
+    expect(readFileSync(laneCfgPath, "utf8")).toBe(rawMerged);
+    expect(statSync(laneCfgPath).mtimeMs).toBe(past.getTime());
+  });
+
+  test("preserves comments across missing trailing newline, document-end marker, comment-only config, and flow mapping fallback", async () => {
+    // 1. Missing trailing newline with inline comment
+    {
+      const root = makeTempDir();
+      const home = join(root, "home");
+      const repo = initRepo(root);
+      mkdirSync(join(home, ".config", "workrex"), { recursive: true });
+      mkdirSync(join(home, ".config", "lane"), { recursive: true });
+      writeFileSync(join(home, ".config", "workrex", "config.yaml"), "worktree_dir: ~/wt/{project}\n", "utf8");
+      writeFileSync(
+        join(home, ".config", "lane", "config.yaml"),
+        "# header\nagent: 'custom' # no trailing newline",
+        "utf8",
+      );
+
+      const { context, err } = makeTestContext({ cwd: repo, home });
+      expect(await main(["migrate"], context)).toBe(0);
+      expect(err()).toBe("");
+      const raw = readFileSync(join(home, ".config", "lane", "config.yaml"), "utf8");
+      expect(raw).toContain("# header\nagent: 'custom' # no trailing newline\n");
+      const parsed = /** @type {Record<string, unknown>} */ (parseYaml(raw));
+      expect(parsed).toEqual({ agent: "custom", worktree_dir: "~/wt/{project}" });
+    }
+
+    // 2. Document-end marker `...`
+    {
+      const root = makeTempDir();
+      const home = join(root, "home");
+      const repo = initRepo(root);
+      mkdirSync(join(home, ".config", "workrex"), { recursive: true });
+      mkdirSync(join(home, ".config", "lane"), { recursive: true });
+      writeFileSync(join(home, ".config", "workrex", "config.yaml"), "worktree_dir: ~/wt/{project}\n", "utf8");
+      writeFileSync(
+        join(home, ".config", "lane", "config.yaml"),
+        "---\n# top comment\nagent: 'custom'\n...\n# footer comment\n",
+        "utf8",
+      );
+
+      const { context, err } = makeTestContext({ cwd: repo, home });
+      expect(await main(["migrate"], context)).toBe(0);
+      expect(err()).toBe("");
+      const raw = readFileSync(join(home, ".config", "lane", "config.yaml"), "utf8");
+      expect(raw).toContain("# top comment\nagent: 'custom'\n");
+      expect(raw).toContain("...\n# footer comment\n");
+      const parsed = /** @type {Record<string, unknown>} */ (parseYaml(raw));
+      expect(parsed).toEqual({ agent: "custom", worktree_dir: "~/wt/{project}" });
+    }
+
+    // 3. Comment-only existing config
+    {
+      const root = makeTempDir();
+      const home = join(root, "home");
+      const repo = initRepo(root);
+      mkdirSync(join(home, ".config", "workrex"), { recursive: true });
+      mkdirSync(join(home, ".config", "lane"), { recursive: true });
+      writeFileSync(join(home, ".config", "workrex", "config.yaml"), "agent: claude\n", "utf8");
+      writeFileSync(join(home, ".config", "lane", "config.yaml"), "# placeholder config\n", "utf8");
+
+      const { context, err } = makeTestContext({ cwd: repo, home });
+      expect(await main(["migrate"], context)).toBe(0);
+      expect(err()).toBe("");
+      const raw = readFileSync(join(home, ".config", "lane", "config.yaml"), "utf8");
+      expect(raw).toStartWith("# placeholder config\n");
+      const parsed = /** @type {Record<string, unknown>} */ (parseYaml(raw));
+      expect(parsed).toEqual({ agent: "claude" });
+    }
+
+    // 4. Flow-style root mapping falls back cleanly to valid YAML
+    {
+      const root = makeTempDir();
+      const home = join(root, "home");
+      const repo = initRepo(root);
+      mkdirSync(join(home, ".config", "workrex"), { recursive: true });
+      mkdirSync(join(home, ".config", "lane"), { recursive: true });
+      writeFileSync(join(home, ".config", "workrex", "config.yaml"), "worktree_dir: ~/wt/{project}\n", "utf8");
+      writeFileSync(join(home, ".config", "lane", "config.yaml"), "{ agent: 'custom' }\n", "utf8");
+
+      const { context, err } = makeTestContext({ cwd: repo, home });
+      expect(await main(["migrate"], context)).toBe(0);
+      expect(err()).toBe("");
+      const raw = readFileSync(join(home, ".config", "lane", "config.yaml"), "utf8");
+      const parsed = /** @type {Record<string, unknown>} */ (parseYaml(raw));
+      expect(parsed).toEqual({ agent: "custom", worktree_dir: "~/wt/{project}" });
+    }
+  });
 });

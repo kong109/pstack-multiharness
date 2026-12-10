@@ -3350,6 +3350,103 @@ describe("Rex driver fake-transport unit tests (all 19 methods, local & remote)"
     }
   });
 
+  test("status() detects live exec-launched agent when macOS Rex reports /usr/bin/login as foreground, while idle login shell and exited login still return null", async () => {
+    const loginProc = { pid: 47720, user_id: 0, user: "root", name: "login", path: "/usr/bin/login" };
+    let mode = "exec-no-status";
+
+    const { transport } = createFakeTransport((args) => {
+      const sub = stripHostPrefix(args);
+      if (sub[0] === "block" && sub[1] === "call") {
+        const method = sub[6];
+        if (method.endsWith("process")) {
+          if (mode === "idle-shell") {
+            return {
+              stdout: JSON.stringify({
+                last_exit: null,
+                child: loginProc,
+                foreground: { pid: 47725, name: "zsh", path: "/bin/zsh", argv0: "-zsh" },
+                ancestors: [loginProc],
+              }),
+            };
+          }
+          if (mode === "exited") {
+            return {
+              stdout: JSON.stringify({
+                last_exit: { exit_code: 0 },
+                child: loginProc,
+                foreground: loginProc,
+              }),
+            };
+          }
+          return {
+            stdout: JSON.stringify({
+              last_exit: null,
+              child: loginProc,
+              foreground: loginProc,
+            }),
+          };
+        }
+        if (method.endsWith("program_status")) {
+          if (mode === "exec-working") {
+            return {
+              stdout: JSON.stringify({
+                records: [
+                  {
+                    state: "working",
+                    app: "stub",
+                    updated_at: "2026-06-01T12:00:05.900Z",
+                    owner: { pid: 47720, name: "login" },
+                  },
+                ],
+                server_time: "2026-06-01T12:00:08.200Z",
+              }),
+            };
+          }
+          return { stdout: JSON.stringify({ records: [], server_time: "2026-06-01T12:00:08.200Z" }) };
+        }
+        if (method.endsWith("title")) {
+          return { stdout: JSON.stringify({ title: "" }) };
+        }
+      }
+      return { code: 0, stdout: "{}" };
+    });
+
+    const driver = createDriver({ transport, env: {} });
+    const ref = encodeRef({
+      v: 1,
+      kind: "session",
+      host: "macos-box",
+      sessionId: "session:s1",
+      windowId: "window:w1",
+      blockId: "block:b1",
+    });
+
+    const beforeOsc = await driver.status(ref);
+    expect(beforeOsc).toEqual({
+      state: "unknown",
+      changedAt: null,
+      activeAt: null,
+      now: "2026-06-01T12:00:08.000Z",
+      app: "login",
+    });
+
+    mode = "exec-working";
+    const afterOsc = await driver.status(ref);
+    expect(afterOsc).toEqual({
+      state: "working",
+      changedAt: "2026-06-01T12:00:05.000Z",
+      activeAt: "2026-06-01T12:00:05.000Z",
+      now: "2026-06-01T12:00:08.000Z",
+      app: "login",
+    });
+
+    mode = "idle-shell";
+    expect(await driver.status(ref)).toBeNull();
+
+    mode = "exited";
+    expect(await driver.status(ref)).toBeNull();
+  });
+
   test("watch treats events strictly as wake-ups (ignores wrong event states/times) and coalesces bursts to one in-flight and one pending read", async () => {
     const ref = encodeRef({
       v: 1,

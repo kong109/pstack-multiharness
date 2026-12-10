@@ -783,7 +783,7 @@ function isShellForeground(proc) {
       "",
   );
   if (!fgName) return false;
-  return SHELL_NAMES.has(fgName) || LOGIN_WRAPPERS.has(fgName);
+  return SHELL_NAMES.has(fgName);
 }
 
 /**

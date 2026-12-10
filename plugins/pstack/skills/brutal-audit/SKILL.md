@@ -1,18 +1,18 @@
 ---
 name: brutal-audit
-description: "Orchestrate a dual-model blind architecture audit using two remote Workrex worktrees (Antigravity Gemini 4 Neon XHigh and Claude Opus Max) running architecture-auditor with decision records treated as testable hypotheses, reconcile every finding against the code in a third local worktree (Claude Fable High), and render a comprehensive standalone HTML presentation of the final report. Run ONLY when requested by name (/brutal-audit, brutal-audit) or when explicitly asked for a dual-auditor reconciled architecture audit with an HTML presentation. Use architecture-auditor or brooks-audit for a single-pass audit. Do not trigger on general architecture, review, or refactoring discussion."
+description: "Orchestrate a dual-model blind architecture audit using two remote lane worktrees (Antigravity Gemini 4 Neon XHigh and Claude Opus Max) running architecture-auditor with decision records treated as testable hypotheses, reconcile every finding against the code in a third local worktree (Claude Fable High), and render a comprehensive standalone HTML presentation of the final report. Run ONLY when requested by name (/brutal-audit, brutal-audit) or when explicitly asked for a dual-auditor reconciled architecture audit with an HTML presentation. Use architecture-auditor or brooks-audit for a single-pass audit. Do not trigger on general architecture, review, or refactoring discussion."
 ---
 
 # Brutal Audit
 
-Run two blind, independent architecture audits at one pinned commit on a remote Workrex host, reconcile every finding against the real code in a third local worktree, and deliver a comprehensive standalone HTML presentation of the reconciled report.
+Run two blind, independent architecture audits at one pinned commit on a remote lane host, reconcile every finding against the real code in a third local worktree, and deliver a comprehensive standalone HTML presentation of the reconciled report.
 
 Every audit worktree is strictly read-only on the repository. Never edit repository files, write ADRs, or leave temporary worktrees behind.
 
 ## Requirements
 
-- `workrex` on `PATH` and a Git repository at the current working directory.
-- Configured Workrex remote (checked via `workrex remote list`, preferring the highest-resource remote such as `winbox` / WinRex). If the user names a host, use it; if no remote is configured or reachable, confirm before falling back to `--local`.
+- `lane` on `PATH` and a Git repository at the current working directory.
+- Configured remote host (checked via `lane remote list`, preferring the highest-resource remote). If the user names a host, use it; if no remote is configured or reachable, confirm before falling back to `--local`.
 - Both `agy` (with Gemini 4 Neon XHigh) and `claude` (with Opus at max effort) installed and authenticated on the remote host, plus `claude` (with Fable at high effort) locally.
 - The **architecture-auditor** skill installed on the target hosts.
 
@@ -29,7 +29,7 @@ Establish one shared baseline before launching any agent.
    ```
    Worktrees branch from committed `BASE_SHA`. If the working tree has uncommitted changes, tell the user that the audit covers committed `SHORT_SHA` only.
 2. Select the remote target:
-   Run `workrex remote list` to read configured remote names and SSH hosts (for example, `winbox` mapped to `winbox-wsl-ssh` for WinRex). Resolve any informal host name the user passed against that list. Record `REMOTE` (Workrex remote name) and `REMOTE_HOST` (SSH host from `workrex remote list`).
+   Run `lane remote list` to read configured host names and targets (or `lane remote` to check live multiplexer availability). Resolve any informal host name the user passed against that list. Record `REMOTE` (the host name from `lane remote list`) and `REMOTE_HOST` (the SSH host for `REMOTE`).
 3. Locate the project's decision log:
    Check whether `docs/decisions/` exists. Use `docs/decisions/` when present; if decisions live elsewhere (such as `docs/adr/`), use that path. If the repository has no decision log directory, tell both auditors to treat major architectural choices recorded in repository docs and history as hypotheses to test.
 4. Create run directories outside the repository:
@@ -48,7 +48,7 @@ Establish one shared baseline before launching any agent.
 
 ## Step 2: Run Two Independent Remote Audits
 
-Each auditor runs in its own isolated Workrex worktree at `BASE_SHA`. Keep them blind to each other: neither prompt mentions the other auditor, model, worktree, or report path.
+Each auditor runs in its own isolated lane worktree at `BASE_SHA` (which must be pushed to `origin` before starting remote lanes). Keep them blind to each other: neither prompt mentions the other auditor, model, worktree, or report path.
 
 Write two prompt files in `$RUN_DIR` (`prompt-neon.md` and `prompt-opus.md`), identical except for the output path (`$REPORT_DIR/auditor-neon.md` vs `$REPORT_DIR/auditor-opus.md`):
 
@@ -62,11 +62,11 @@ Launch both remote worktrees in the background:
 HANDLE_NEON="${RUN_ID}-neon"
 HANDLE_OPUS="${RUN_ID}-opus"
 
-workrex add "$HANDLE_NEON" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_NEON" -b \
+lane add "$HANDLE_NEON" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_NEON" -b \
   -a "agy --model gemini-4-neon --effort xhigh --dangerously-skip-permissions --add-dir $REPORT_DIR" \
   -P "$RUN_DIR/prompt-neon.md"
 
-workrex add "$HANDLE_OPUS" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_OPUS" -b \
+lane add "$HANDLE_OPUS" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_OPUS" -b \
   -a "claude --model opus --effort max --permission-mode auto --add-dir $REPORT_DIR" \
   -P "$RUN_DIR/prompt-opus.md"
 ```
@@ -74,19 +74,19 @@ workrex add "$HANDLE_OPUS" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE
 Wait for both auditors to finish using one background wait (avoid polling loops):
 
 ```sh
-workrex wait "$HANDLE_NEON" "$HANDLE_OPUS" --status done --timeout 3600
+lane wait "$HANDLE_NEON" "$HANDLE_OPUS" --status done --timeout 3600
 ```
 
-- Handle non-zero `workrex wait` exits: for `1` (timeout), inspect progress with `workrex status` / `workrex capture` and extend `workrex wait` or report; for `2` (unknown worktree), check `workrex list` and report or relaunch; for `4` (stalled or dialog) or `3` (exited), inspect with `workrex status "$HANDLE_NEON" "$HANDLE_OPUS"` and `workrex capture <handle> -n 120`, clear a routine folder-trust prompt or nudge a missing report with `workrex send`, then resume `workrex wait`.
+- Handle non-zero `lane wait` exits. For `1` (timeout, unknown or ambiguous lane, unreachable host at lookup, or invalid `--status`), check `lane list`, `lane status`, and `lane capture`, then extend `lane wait`, report, or relaunch. For `2` (CLI usage error), fix the command arguments. For `4` (stalled) or `3` (exited), inspect with `lane status "$HANDLE_NEON" "$HANDLE_OPUS"` and `lane capture <handle> -n 120`, clear a routine folder-trust prompt or nudge a missing report with `lane send`, then resume `lane wait`.
 - Once both reach `done`, collect both reports locally:
   ```sh
   scp "$REMOTE_HOST:$REPORT_DIR/auditor-neon.md" "$RUN_DIR/auditor-neon.md"
   scp "$REMOTE_HOST:$REPORT_DIR/auditor-opus.md" "$RUN_DIR/auditor-opus.md"
   ```
-- Verify both local files exist and are non-empty. If an auditor printed its report in the pane instead of writing the file, send one `workrex send --wait <handle>` telling it to write the full report verbatim to `<REPORT_PATH>`, then `scp` again.
-- Confirm neither auditor left repo edits (`workrex status --git "$HANDLE_NEON" "$HANDLE_OPUS"`), then clean up both remote worktrees and the remote staging directory:
+- Verify both local files exist and are non-empty. If an auditor printed its report in the pane instead of writing the file, send one `lane send --wait <handle>` telling it to write the full report verbatim to `<REPORT_PATH>`, then `scp` again.
+- Confirm neither auditor left repo edits (`lane status --git "$HANDLE_NEON" "$HANDLE_OPUS"`, noting that remote lanes omit git details and print `-`), then clean up both remote worktrees and the remote staging directory:
   ```sh
-  workrex remove --force "$HANDLE_NEON" "$HANDLE_OPUS"
+  lane remove --force "$HANDLE_NEON" "$HANDLE_OPUS"
   ssh "$REMOTE_HOST" "rm -rf /tmp/$RUN_ID"
   ```
 
@@ -136,18 +136,18 @@ Launch the local reconciler and wait for it to finish:
 ```sh
 HANDLE_REC="${RUN_ID}-reconcile"
 
-workrex add "$HANDLE_REC" --local --base "$BASE_SHA" --name "$HANDLE_REC" -b \
+lane add "$HANDLE_REC" --local --base "$BASE_SHA" --name "$HANDLE_REC" -b \
   -a "claude --model fable --effort high --permission-mode auto --add-dir $RUN_DIR" \
   -P "$RUN_DIR/prompt-reconcile.md"
 
-workrex wait "$HANDLE_REC" --status done --timeout 3600
+lane wait "$HANDLE_REC" --status done --timeout 3600
 ```
 
-- Handle stalled/dialog states with `workrex status` / `workrex capture` / `workrex send` as in Step 2.
+- Handle stalled or dialog states with `lane status`, `lane capture`, and `lane send` as in Step 2.
 - Verify `$RUN_DIR/reconciled.md` exists, is non-empty, and contains all eight sections above.
-- Confirm the reconciler left the checkout clean (`workrex status --git "$HANDLE_REC"`), then remove the temporary local worktree:
+- Confirm the reconciler left the checkout clean (`lane status --git "$HANDLE_REC"`), then remove the temporary local worktree:
   ```sh
-  workrex remove --force "$HANDLE_REC"
+  lane remove --force "$HANDLE_REC"
   ```
 
 **Done when:** `$RUN_DIR/reconciled.md` is complete and verified on disk and `$HANDLE_REC` is removed.
@@ -162,7 +162,7 @@ Every finding, contradiction, decision comparison, and audit meta-observation in
 
 ## Step 5: Report and Hand-Off
 
-1. Confirm `workrex list` and `git worktree list` show zero leftover `brutal-audit` worktrees.
+1. Confirm `lane list` and `git worktree list` show zero leftover `brutal-audit` worktrees.
 2. Reply with:
    - The pinned commit (`SHORT_SHA`) and target remote used.
    - The reconciler's final verdict and the top three consequential confirmed findings.

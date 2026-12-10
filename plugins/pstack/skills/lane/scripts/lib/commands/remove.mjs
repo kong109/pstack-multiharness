@@ -448,28 +448,13 @@ async function resolveMainBranch(io, repo, config) {
  * @param {string} repo
  * @param {string | null | undefined} laneBase
  * @param {string} fallbackBase
- * @param {{ allowOriginRemote?: boolean }} [opts]
  * @returns {Promise<string>}
  */
-async function resolveComparisonBase(io, repo, laneBase, fallbackBase, opts = {}) {
+async function resolveComparisonBase(io, repo, laneBase, fallbackBase) {
   if (typeof laneBase === "string" && laneBase.trim().length > 0) {
     const candidate = laneBase.trim();
     if (await localBranchExists(io, repo, candidate)) {
       return candidate;
-    }
-    if (opts.allowOriginRemote) {
-      if (await branchExists(io, repo, `refs/remotes/origin/${candidate}`)) {
-        return candidate;
-      }
-      if (candidate.startsWith("origin/")) {
-        const stripped = candidate.slice("origin/".length);
-        if (
-          stripped.length > 0 &&
-          (await branchExists(io, repo, `refs/remotes/origin/${stripped}`))
-        ) {
-          return stripped;
-        }
-      }
     }
   }
   return fallbackBase;
@@ -1152,25 +1137,14 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
                 typeof lane?.base === "string" && lane.base.trim().length > 0
                   ? lane.base.trim()
                   : null;
-              let laneRefresh = null;
-              if (laneBase) {
-                laneRefresh = await refreshOriginBase(hostIo, hostRepo, laneBase);
+              let base = laneBase ?? hostDefault;
+              let refresh = await refreshOriginBase(hostIo, hostRepo, base);
+              if (base !== hostDefault && !refresh.hasCachedRef && !(await branchExists(hostIo, hostRepo, base))) {
+                base = hostDefault;
+                refresh = await refreshOriginBase(hostIo, hostRepo, base);
               }
-              const base = await resolveComparisonBase(
-                hostIo,
-                hostRepo,
-                laneBase,
-                hostDefault,
-                { allowOriginRemote: true },
-              );
-              const refreshResult =
-                laneRefresh && (base === laneBase || base === laneRefresh.shortBase)
-                  ? laneRefresh
-                  : await refreshOriginBase(hostIo, hostRepo, base);
-              const refreshFailed =
-                refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
               const merged =
-                !refreshFailed &&
+                !(refresh.hasCachedRef && !refresh.ok) &&
                 (await isMerged(hostIo, hostRepo, { branch, into: base, preferOrigin: true }));
               if (!merged) {
                 context.stdout.write(

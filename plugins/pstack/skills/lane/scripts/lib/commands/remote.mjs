@@ -1103,10 +1103,15 @@ export async function planGc(context, name, host, io, opts = {}) {
           refreshedOrigin = true;
           try {
             const base = await defaultBranch(io, cloneDir);
-            const refreshResult = await refreshOriginBase(io, cloneDir, base);
-            originRefreshFailed =
-              refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
-          } catch {}
+            const refresh = await refreshOriginBase(io, cloneDir, base);
+            originRefreshFailed = refresh.hasCachedRef && !refresh.ok;
+          } catch {
+            // Offline clones may have only a local branch, with no discoverable default.
+            const cached = await safeExec(io, [
+              "git", "-C", cloneDir, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin/",
+            ]);
+            originRefreshFailed = cached.code !== 0 || cached.stdout.trim().length > 0;
+          }
         }
         const safety = await evaluateOrphanSafety(
           io,

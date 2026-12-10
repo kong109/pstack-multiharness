@@ -384,10 +384,11 @@ export function classifyWorktree(entry, { minAgeSecs, lanesOnly }) {
  *   config: Config,
  *   prs: Pr[],
  *   pointerMap: Map<string, Pointer>,
+ *   prune?: boolean,
  * }} params
  * @returns {Promise<WorktreeFact[]>}
  */
-async function inspectHost(context, { host, io, repo, config, prs, pointerMap }) {
+async function inspectHost(context, { host, io, repo, config, prs, pointerMap, prune = false }) {
   const [worktrees, laneRows] = await Promise.all([
     worktreeList(io, repo),
     listLanes(io, repo, { host }),
@@ -417,10 +418,9 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
   }
 
   let originRefreshFailed = false;
-  if (host !== "local" && defaultBranchName !== null) {
+  if (prune && defaultBranchName !== null) {
     const refreshResult = await refreshOriginBase(io, repo, defaultBranchName);
-    originRefreshFailed =
-      refreshResult.hasOrigin && refreshResult.hasCachedRef && !refreshResult.ok;
+    originRefreshFailed = refreshResult.hasCachedRef && !refreshResult.ok;
   }
 
   /** @type {WorktreeFact[]} */
@@ -798,6 +798,7 @@ export const command = {
           config,
           prs,
           pointerMap,
+          prune,
         });
         allEntries.push(...hostEntries);
       } catch (err) {

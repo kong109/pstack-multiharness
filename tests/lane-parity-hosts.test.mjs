@@ -4490,4 +4490,129 @@ describe("issue #361: remote-doctor-host isolated projects dir and active-mux fi
       ),
     ).rejects.toThrow(/session:carrier/);
   });
+
+  test("fails the run if a run-owned branch is left on origin after cleanup", async () => {
+    const fx = setupHostFixture({ shimMode: "present" });
+    const runPrefix = "probe-395-leftover-";
+    const wrappedExecCommand = (cmd, args, opts) => {
+      if (cmd === "git" && args.includes("push") && args.includes("--delete")) {
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return fx.baseExecCommand(cmd, args, opts);
+    };
+
+    await expect(
+      runParity({
+        host: "linux-host",
+        prefix: runPrefix,
+        cases: [
+          {
+            name: "leftover-origin-branch",
+            command: "rebase",
+            setup: [
+              ["branch", "{prefix}-base"],
+              ["checkout", "{prefix}-base"],
+              ["write", "base.txt", "base\n"],
+              ["commit", "base commit"],
+              ["push", "origin", "{prefix}-base"],
+              ["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-remote"],
+            ],
+            argv: ["rebase", "{prefix}-remote"],
+            compare: ["exit"],
+          },
+        ],
+        workrexPath: fx.workrexBin,
+        laneEntry: { path: fx.laneEntryPath, exists: true },
+        rex: createFakeRex(),
+        driver: fx.driver,
+        operatorConfigDir: fx.opConfigDir,
+        operatorWorkrexConfigPath: fx.opWxConfigPath,
+        execCommand: wrappedExecCommand,
+        execTool: async () => ({ code: 0, stdout: "ok\n", stderr: "" }),
+      }),
+    ).rejects.toThrow(/prefixed remote branches survived cleanup/);
+  });
+
+  test("push setup step pushes non-force to origin and cleans run-owned branches between slots", async () => {
+    const fx = setupHostFixture({ shimMode: "present" });
+    const runPrefix = "probe-395-push-";
+    let actualBaseBranch = null;
+    const pushCalls = [];
+    const seenRemoteHeadsByTool = new Map();
+
+    const wrappedExecCommand = (cmd, args, opts) => {
+      if (cmd === "git" && args.includes("push")) {
+        pushCalls.push(args);
+      }
+      return fx.baseExecCommand(cmd, args, opts);
+    };
+
+    const res = await runParity({
+      host: "linux-host",
+      prefix: runPrefix,
+      cases: [
+        {
+          name: "push-slot-isolation",
+          command: "rebase",
+          setup: [
+            ["branch", "{prefix}-base"],
+            ["checkout", "{prefix}-base"],
+            ["write", ".workrex.yaml", "main_branch: {prefix}-base\nbase_branch: {prefix}-base\n"],
+            ["commit", "configure run base branch"],
+            ["push", "origin", "{prefix}-base"],
+            ["{tool}", "add", "--remote", "{host}", "--background", "{prefix}-remote"],
+            ["write", "upstream.txt", "remote base update\n"],
+            ["commit", "advance run base for remote"],
+            ["push", "origin", "{prefix}-base"],
+          ],
+          argv: ["rebase", "{prefix}-remote"],
+          compare: ["exit"],
+        },
+      ],
+      workrexPath: fx.workrexBin,
+      laneEntry: { path: fx.laneEntryPath, exists: true },
+      rex: createFakeRex(),
+      driver: fx.driver,
+      operatorConfigDir: fx.opConfigDir,
+      operatorWorkrexConfigPath: fx.opWxConfigPath,
+      execCommand: wrappedExecCommand,
+      execTool: async ({ tool, argv }) => {
+        if (argv[0] === "rebase") {
+          const baseBranch = argv[1].replace(/-remote$/, "-base");
+          actualBaseBranch = baseBranch;
+          const sha = runGit(["rev-parse", `refs/heads/${baseBranch}`], fx.bareRepo).trim();
+          seenRemoteHeadsByTool.set(tool, sha);
+        }
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(actualBaseBranch).toBeTruthy();
+    expect(seenRemoteHeadsByTool.has("workrex")).toBe(true);
+    expect(seenRemoteHeadsByTool.has("lane")).toBe(true);
+
+    const setupPushes = pushCalls.filter((args) => !args.includes("--delete"));
+    expect(setupPushes.length).toBe(4);
+    for (const args of setupPushes) {
+      expect(args).not.toContain("-f");
+      expect(args).not.toContain("--force");
+      expect(args).not.toContain("--force-with-lease");
+      expect(args.some((a) => a.startsWith("+"))).toBe(false);
+      expect(args).toContain("origin");
+      expect(args).toContain(`refs/heads/${actualBaseBranch}:refs/heads/${actualBaseBranch}`);
+    }
+
+    const deletePushes = pushCalls.filter((args) => args.includes("--delete"));
+    expect(deletePushes.length).toBeGreaterThanOrEqual(2);
+
+    const remainingHeads = runGit(
+      ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+      fx.bareRepo,
+    )
+      .trim()
+      .split("\n")
+      .sort();
+    expect(remainingHeads).toEqual(["main", "other-branch"]);
+  });
 });

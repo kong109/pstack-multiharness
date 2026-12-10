@@ -35,10 +35,12 @@ import {
 } from "./env.mjs";
 import {
   buildHostLaneTable,
+  buildRemoteGitEnv,
   cleanupHostRun,
   cleanupHostSlot,
   cloneScratchRepo,
   collectHostFacts,
+  deletePrefixedRemoteBranches,
   loadHostTarget,
   prepareHostProjectsSlot,
   prepareHostRun,
@@ -175,7 +177,7 @@ function assertRunCreatedSocketDir(candidateDir, { ownedSocketDir, runRoot }) {
   return realCandidate;
 }
 
-const SAFE_GIT_FLAGS = Object.freeze([
+const SAFE_REMOTE_GIT_FLAGS = Object.freeze([
   "-c",
   "core.hooksPath=/dev/null",
   "-c",
@@ -194,6 +196,10 @@ const SAFE_GIT_FLAGS = Object.freeze([
   "gpg.program=false",
   "-c",
   "diff.external=",
+]);
+
+const SAFE_GIT_FLAGS = Object.freeze([
+  ...SAFE_REMOTE_GIT_FLAGS,
   "-c",
   "core.sshCommand=false",
   "-c",
@@ -352,6 +358,13 @@ function runSafeGit(execCommand, repoDir, args, helperEnv) {
   return runHelperCommand(execCommand, "git", [...SAFE_GIT_FLAGS, ...args], {
     cwd: repoDir,
     env: helperEnv,
+  });
+}
+
+function runSafeRemoteGit(execCommand, repoDir, args, pushEnv) {
+  return runHelperCommand(execCommand, "git", [...SAFE_REMOTE_GIT_FLAGS, ...args], {
+    cwd: repoDir,
+    env: pushEnv,
   });
 }
 
@@ -544,7 +557,55 @@ function collectFilesSnapshot(repoDir, worktreeDir, worktrees) {
   return out;
 }
 
-function collectBranches(execCommand, repoDir, helperEnv) {
+function normalizeBranchTree(execCommand, repoDir, tree, runPrefix, helperEnv) {
+  if (!tree || typeof runPrefix !== "string" || runPrefix.length === 0) return tree;
+  const grepRes = execCommand(
+    "git",
+    [...SAFE_GIT_FLAGS, "-C", repoDir, "grep", "-l", "-F", "-z", "--", runPrefix, tree],
+    { cwd: repoDir, env: helperEnv },
+  );
+  if (!grepRes || grepRes.code !== 0 || !grepRes.stdout) return tree;
+  const matched = new Set(
+    grepRes.stdout
+      .split("\0")
+      .filter(Boolean)
+      .map((entry) => (entry.startsWith(`${tree}:`) ? entry.slice(tree.length + 1) : entry)),
+  );
+  if (matched.size === 0) return tree;
+
+  const lsOut = runSafeGit(
+    execCommand,
+    repoDir,
+    ["-C", repoDir, "ls-tree", "-r", "-z", tree],
+    helperEnv,
+  );
+  const hasher = createHash("sha256");
+  for (const rawEntry of lsOut.split("\0")) {
+    if (!rawEntry) continue;
+    const tabIdx = rawEntry.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const header = rawEntry.slice(0, tabIdx);
+    const filePath = rawEntry.slice(tabIdx + 1);
+    const normPath = filePath.split(runPrefix).join("<PREFIX>");
+    const [mode = "", type = "", objSha = ""] = header.split(" ");
+    if (type === "blob" && matched.has(filePath)) {
+      const blobContent = runSafeGit(
+        execCommand,
+        repoDir,
+        ["-C", repoDir, "cat-file", "blob", objSha],
+        helperEnv,
+      );
+      const normBlob = blobContent.split(runPrefix).join("<PREFIX>");
+      const blobHash = createHash("sha256").update(normBlob, "utf8").digest("hex");
+      hasher.update(`${mode} ${type} norm:${blobHash}\t${normPath}\0`, "utf8");
+    } else {
+      hasher.update(`${mode} ${type} ${objSha}\t${normPath}\0`, "utf8");
+    }
+  }
+  return `norm:${hasher.digest("hex")}`;
+}
+
+function collectBranches(execCommand, repoDir, helperEnv, runPrefix = "") {
   const refsOut = runSafeGit(
     execCommand,
     repoDir,
@@ -556,13 +617,14 @@ function collectBranches(execCommand, repoDir, helperEnv) {
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const [name, tree = ""] = line.split("\t");
+      const [name, rawTree = ""] = line.split("\t");
       const countOut = runSafeGit(
         execCommand,
         repoDir,
         ["-C", repoDir, "rev-list", "--count", `refs/heads/${name}`],
         helperEnv,
       );
+      const tree = normalizeBranchTree(execCommand, repoDir, rawTree, runPrefix, helperEnv);
       return { name, commits: Number(countOut.trim()), tree };
     });
   rows.sort((a, b) => a.name.localeCompare(b.name));
@@ -1414,7 +1476,7 @@ export async function runParity(options = {}) {
               });
             }
           } else {
-            validateSetupStep(step, { nodePath: agentNodePath, stubPath: agentStubPath });
+            validateSetupStep(step, { nodePath: agentNodePath, stubPath: agentStubPath, runPrefix });
             if (step[0] === "write") {
               writeSetupFile(repoDir, step[1], step[2]);
             } else if (step[0] === "commit") {
@@ -1426,6 +1488,16 @@ export async function runParity(options = {}) {
               runSafeGit(execCommand, repoDir, args, helperEnv);
             } else if (step[0] === "checkout") {
               runSafeGit(execCommand, repoDir, ["switch", "--", step[1]], helperEnv);
+            } else if (step[0] === "push") {
+              const pushEnv = hostGitConfigPath
+                ? buildRemoteGitEnv(srcEnv, hostGitConfigPath, nodeRoots)
+                : helperEnv;
+              runSafeRemoteGit(
+                execCommand,
+                repoDir,
+                ["push", "--", "origin", `refs/heads/${step[2]}:refs/heads/${step[2]}`],
+                pushEnv,
+              );
             }
           }
         }
@@ -1483,7 +1555,7 @@ export async function runParity(options = {}) {
           helperEnv,
         );
         let worktrees = parseWorktreePorcelain(worktreeStdout);
-        let branches = collectBranches(execCommand, repoDir, helperEnv);
+        let branches = collectBranches(execCommand, repoDir, helperEnv, runPrefix);
         slotLocalWorktrees = worktrees;
         slotLocalBranches = branches;
 
@@ -1644,7 +1716,7 @@ export async function runParity(options = {}) {
           }
           if (finalLocalBranches.length === 0) {
             try {
-              finalLocalBranches = collectBranches(execCommand, repoDir, helperEnv);
+              finalLocalBranches = collectBranches(execCommand, repoDir, helperEnv, runPrefix);
             } catch {
             }
           }
@@ -1698,6 +1770,20 @@ export async function runParity(options = {}) {
               });
             } catch (err) {
               if (!slotCleanupError) slotCleanupError = err;
+            }
+            if (templateRepoDir) {
+              try {
+                deletePrefixedRemoteBranches({
+                  templateRepoDir,
+                  runPrefix,
+                  gitConfigPath: hostGitConfigPath,
+                  sourceEnv: srcEnv,
+                  nodeRoots,
+                  execCommand,
+                });
+              } catch (err) {
+                if (!slotCleanupError) slotCleanupError = err;
+              }
             }
           }
         }

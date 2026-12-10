@@ -25,7 +25,7 @@ Options:
   --strict                  Exit non-zero if any case reports missing
   --cases <path>            Directory or .mjs file of parity cases
   --filter <pattern>        Run only cases whose name or command contains pattern
-  --tool-timeout-ms <ms>    Per-tool timeout in ms (default: 30000 local, 90000 --host, 120000 --host --mux herdr; max 600000)
+  --tool-timeout-ms <ms>    Per-tool timeout in ms (default: 30000 local, 90000 --host; max 600000)
   -h, --help                Show this help
 `;
 

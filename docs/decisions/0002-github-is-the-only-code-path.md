@@ -8,7 +8,7 @@ Workrex pushed the base branch straight from the controlling machine to a privat
 
 ## Decision
 
-A host keeps an ordinary clone of each project. To start a lane, the host fetches the base from `origin` and cuts the worktree from it. If the project is not cloned on the host yet, the tool clones it from GitHub. Work returns as pull requests.
+A host keeps an ordinary clone of each project. To start a lane, the host fetches the base from `origin` and cuts the worktree from it. If the project is not cloned on the host yet, the tool clones it from GitHub. For a `github.com` repository, the host clones with the SSH form when `gh config get git_protocol -h github.com` prints `ssh` on that host and with HTTPS otherwise; origins on other hosts are cloned as given. Work returns as pull requests.
 
 A base that is not on the remote is refused. The message names the ref to push.
 

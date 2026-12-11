@@ -2721,3 +2721,85 @@ for (const checkout of ["published", "gone", "unpublished"]) {
     });
   });
 }
+
+for (const lookup of ["exit 1", "exit 124", "timeout", "empty", "prefix only", "teardown exit 1"]) {
+  test(`remote remove host branch lookup: ${lookup}`, async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+      git(hostWorktree, ["checkout", "--detach"]);
+      const ref = `refs/heads/${lane.branch}`;
+      const missing = lookup === "empty" || lookup === "prefix only";
+      if (missing) {
+        git(hostRepo, ["branch", "-d", lane.branch]);
+        if (lookup === "prefix only") git(hostRepo, ["branch", `${lane.branch}/child`]);
+      }
+      const exec = driver.exec.bind(driver);
+      let reads = 0;
+      driver.exec = async (host, argv, opts) => {
+        if (argv.includes(ref) && (argv.includes("for-each-ref") || argv.includes("rev-parse"))) {
+          reads++;
+          if (lookup === "empty") return { code: 0, stdout: "", stderr: "" };
+          if (lookup === "timeout") throw new Error("host command timed out");
+          if (lookup === "exit 1" || lookup === "exit 124" || (lookup === "teardown exit 1" && reads > 1)) {
+            return { code: lookup === "exit 124" ? 124 : 1, stdout: "", stderr: "" };
+          }
+        }
+        return exec(host, argv, opts);
+      };
+
+      const result = await runLane(["remove", lane.handle], {
+        cwd: localRepo, rootDir: tmp, driver, stdin: async () => "",
+      });
+      if (lookup === "teardown exit 1") {
+        expect(result.stderr).toContain("Keeping");
+      } else {
+        expect(result.code).toBe(0);
+        expect(result.stdout.includes("Are you sure")).toBe(!missing);
+        expect(result.stdout).toContain(missing ? "Removed remote workspace" : "Aborted.");
+      }
+      expect(existsSync(hostWorktree)).toBe(!missing);
+      expect(await driver.alive(session)).toBe(!missing);
+      expect(await listPointers(result.ctx)).toHaveLength(missing ? 0 : 1);
+      expect(branchExistsLocal(hostRepo, lane.branch)).toBe(!missing);
+      if (lookup === "prefix only") expect(branchExistsLocal(hostRepo, `${lane.branch}/child`)).toBe(true);
+    });
+  });
+}
+
+test("deferred host teardown keeps every session when the branch lookup fails", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+    const extra = await driver.open("box-rex", {
+      name: "extra", cwd: hostWorktree, windows: [{ panes: [{ run: "echo extra" }] }], mode: "window",
+    });
+    driver.setCurrent(extra);
+    const record = join(tmp, "deferred.json");
+    const opts = { cwd: localRepo, rootDir: tmp, driver, stdin: async () => "" };
+    const { ctx } = await makeContext(opts);
+    await writeLane(await ctx.ioFor(lane.host, lane.mux), { ...lane, extraWindows: [extra] });
+    const scheduled = await runLane(["remove", lane.handle], {
+      ...opts,
+      self: [process.execPath, "-e", `require("node:fs").writeFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(1)))`],
+    });
+    expect(scheduled.code).toBe(0);
+    for (let i = 0; i < 80 && !existsSync(record); i++) await new Promise(resolve => setTimeout(resolve, 25));
+    const argv = JSON.parse(await readFile(record, "utf8"));
+    const exec = driver.exec.bind(driver);
+    driver.exec = (host, args, options) => args.includes(`refs/heads/${lane.branch}`) &&
+      (args.includes("for-each-ref") || args.includes("rev-parse"))
+      ? Promise.resolve({ code: 1, stdout: "", stderr: "" }) : exec(host, args, options);
+
+    const refused = await runLane(argv, opts);
+    expect(refused.stderr).toContain("Keeping");
+    expect(await driver.alive(session)).toBe(true);
+    expect(await driver.alive(extra)).toBe(true);
+    expect(existsSync(hostWorktree)).toBe(true);
+    expect(branchExistsLocal(hostRepo, lane.branch)).toBe(true);
+    expect(await listPointers(refused.ctx)).toHaveLength(1);
+
+    driver.exec = exec;
+    expect((await runLane(argv, opts)).code).toBe(0);
+    expect(await driver.alive(session)).toBe(false);
+    expect(await driver.alive(extra)).toBe(false);
+  });
+});

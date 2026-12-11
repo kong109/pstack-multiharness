@@ -1930,6 +1930,32 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
     expect(git(f.wt, ["rev-parse", "HEAD"]).trim()).toBe(tip);
   });
 
+  for (const phase of ["planning", "collection"]) {
+    test(`remote gc keeps the orphan when branch lookup fails during ${phase}`, async () => {
+      const root = await makeTempDir("lane-gc-lookup-");
+      const f = await initGcFixture(root, "orphan", { withOrigin: true });
+      git(f.hostRepo, ["worktree", "add", "--detach", f.wt, "main"]);
+      const driver = createTestDriver({ id: "rex" });
+      const run = makeContext({ cwd: root, home: f.home, drivers: { rex: driver } });
+      await f.recordOrphan(await run.ctx.ioFor("box", "rex"), "missing");
+      const exec = driver.exec.bind(driver);
+      let lookups = 0;
+      driver.exec = (host, argv, opts) => {
+        if (argv.includes("refs/heads/missing") && (argv.includes("show-ref") || argv.includes("for-each-ref"))) {
+          if (++lookups === (phase === "planning" ? 1 : 2)) {
+            return Promise.resolve({ code: 1, stdout: "", stderr: "" });
+          }
+        }
+        return exec(host, argv, opts);
+      };
+
+      run.ctx.stdin = fakeTtyStdin("y\n");
+      expect(await main(["remote", "gc", "box"], run.ctx)).toBe(0);
+      expect(existsSync(f.wt)).toBe(true);
+      expect(run.streams.out()).toContain("failed to check branch 'missing'");
+    });
+  }
+
   for (const row of cases) {
     test(row.name, async () => {
       for (const force of [false, true]) {

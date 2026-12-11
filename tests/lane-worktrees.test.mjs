@@ -1519,6 +1519,139 @@ describe("lane worktrees", () => {
     expect(existsSync(join(wtDir, "lane-keep"))).toBe(false);
   });
 
+  describe("prune with squash-merged pull requests", () => {
+    async function setup({ ghShouldFail = false } = {}) {
+      const tmp = await makeTempDir();
+      const repoDir = join(tmp, "app");
+      const remoteProjects = join(tmp, "remote-projects");
+      const remoteRepo = join(remoteProjects, "app");
+      const configDir = join(tmp, "config");
+      const origin = join(tmp, "origin.git");
+
+      await initRepo(repoDir);
+      await initRepo(remoteRepo);
+      git(tmp, ["clone", "--bare", "-q", repoDir, origin]);
+      git(remoteRepo, ["config", `url.${origin}.insteadOf`, git(remoteRepo, ["config", "remote.origin.url"])]);
+      await mkdir(configDir);
+      await writeFile(join(configDir, "config.yaml"),
+        `hosts:\n  linux-host:\n    os: linux\n    projects: ${remoteProjects}\n    rex: test-linux-host\n`,
+        "utf8",
+      );
+
+      const prs = [];
+      const harnessOpts = { cwd: repoDir, configDir, stateDir: join(tmp, "state"), prs };
+      const harness = await makeHarness({ ...harnessOpts, ghShouldFail });
+
+      async function addLane(handle, host = "linux-host") {
+        const repo = host === "local" ? repoDir : remoteRepo;
+        const branch = `feat/${handle}`;
+        const worktree = join(tmp, handle);
+        const base = "deleted-base";
+        const head = await addWorktreeWithCommit(repo, worktree, branch);
+        const lane = makeLane({ handle, worktree, branch, host, base });
+        await writeLane(harness.context.local, lane);
+        prs.push(makePr({ number: prs.length + 1, state: "merged", branch, head, base }));
+        return { lane, repo, head };
+      }
+
+      return { harness, harnessOpts, addLane, prs };
+    }
+
+    test("prunes a host worktree at its own merged PR head", async () => {
+      const { harness, addLane } = await setup();
+      const { lane, repo, head } = await addLane("squashed");
+
+      const result = await harness.run(["worktrees", "--prune"]);
+
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(existsSync(lane.worktree)).toBe(false);
+      expect(await branchList(harness.context.local, repo)).not.toContain(lane.branch);
+      expect(await listPointers(harness.context)).toHaveLength(0);
+      expect(result.stdout).toContain(`branch=${lane.branch} commit=${head}`);
+      expect(result.ghCallCount).toBe(1);
+    });
+
+    test("keeps a host worktree one commit beyond its merged PR head", async () => {
+      const { harness, addLane, prs } = await setup();
+      const { lane, repo } = await addLane("ahead");
+      const { lane: matched } = await addLane("matched");
+      git(lane.worktree, ["commit", "-q", "--allow-empty", "-m", "commit after merge"], {
+        GIT_AUTHOR_DATE: OLD_COMMIT_DATE,
+        GIT_COMMITTER_DATE: OLD_COMMIT_DATE,
+      });
+      const head = git(lane.worktree, ["rev-parse", "HEAD"]);
+      prs.push(
+        makePr({ number: 3, state: "open", branch: lane.branch, head }),
+        makePr({ number: 4, state: "merged", branch: "feat/other", head }),
+      );
+
+      const result = await harness.run(["worktrees", "--prune", "--lanes"]);
+
+      expect(result.code).toBe(0);
+      expect(existsSync(lane.worktree)).toBe(true);
+      expect(git(repo, ["rev-parse", `refs/heads/${lane.branch}`])).toBe(head);
+      expect((await listPointers(harness.context)).map((pointer) => pointer.handle)).toContain(lane.handle);
+      expect(existsSync(matched.worktree)).toBe(false);
+    });
+
+    test("keeps a host worktree when the PR list fails and prunes it on a successful retry", async () => {
+      const { harness, harnessOpts, addLane } = await setup({ ghShouldFail: true });
+      const { lane, repo, head } = await addLane("retry");
+      const argv = ["worktrees", "--prune"];
+
+      const failedLookup = await harness.run(argv);
+
+      expect(failedLookup.code).toBe(0);
+      expect(failedLookup.ghCallCount).toBe(1);
+      expect(existsSync(lane.worktree)).toBe(true);
+      expect(git(repo, ["rev-parse", `refs/heads/${lane.branch}`])).toBe(head);
+      expect(await listPointers(harness.context)).toHaveLength(1);
+
+      const retry = await makeHarness(harnessOpts);
+      expect((await retry.run(argv)).code).toBe(0);
+      expect(existsSync(lane.worktree)).toBe(false);
+    });
+
+    test("keeps a host worktree whose PR head moves during session close", async () => {
+      const { harness, addLane } = await setup();
+      const { lane, repo, head } = await addLane("moving");
+      const { driver } = harness;
+      const window = await driver.open("test-linux-host", {
+        name: "shell", cwd: lane.worktree, windows: [{ panes: [{ run: "echo shell" }] }], mode: "window",
+      });
+      await writeLane(harness.context.local, { ...lane, headless: false, extraWindows: [window] });
+      const close = driver.close.bind(driver);
+      driver.close = async (ref) => {
+        if (ref === window) git(lane.worktree, ["commit", "-q", "--allow-empty", "-m", "commit during close"]);
+        await close(ref);
+      };
+
+      const result = await harness.run(["worktrees", "--prune", "--lanes"]);
+
+      expect(existsSync(lane.worktree)).toBe(true);
+      expect(await driver.alive(window)).toBe(false);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("moved during the check");
+      expect(await listPointers(harness.context)).toHaveLength(1);
+      expect(git(repo, ["rev-parse", `refs/heads/${lane.branch}^`])).toBe(head);
+    });
+
+    test("preserves local squash-merge pruning in a run with a matching host lane", async () => {
+      const { harness, addLane } = await setup();
+      const { lane: local, repo } = await addLane("local-squashed", "local");
+      const { lane: remote } = await addLane("host-squashed");
+
+      const result = await harness.run(["worktrees", "--prune", "--lanes"]);
+
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(existsSync(local.worktree)).toBe(false);
+      expect(await branchList(harness.context.local, repo)).not.toContain(local.branch);
+      expect(existsSync(remote.worktree)).toBe(false);
+    });
+  });
+
   test("remote worktrees --prune compares against refs/remotes/origin/<base> after fetch, not stale local base", async () => {
     const tmp = await makeTempDir("lane-worktrees-remote-origin-base-");
     const bareOrigin = join(tmp, "origin.git");

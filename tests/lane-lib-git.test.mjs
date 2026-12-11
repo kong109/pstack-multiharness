@@ -25,6 +25,7 @@ import {
   gitDir,
   goneBranches,
   isClean,
+  isHostLaneMerged,
   isMerged,
   isPathIgnored,
   isValidBranchName,
@@ -543,6 +544,48 @@ describe("git.mjs", () => {
     expect(await localBranchExists(io, localRepo, "main")).toBe(false);
     expect(await isMerged(io, localRepo, { branch: "merged-br", into: "main" })).toBe(true);
     expect(await isMerged(io, localRepo, { branch: "unmerged-br", into: "main" })).toBe(false);
+  });
+
+  test("isHostLaneMerged compares against refs/remotes/origin/<into> over stale local branch", async () => {
+    const io = defaultContext().local;
+    const tmp = await makeTempDir("lane-git-ismerged-origin-");
+    const bare = join(tmp, "origin.git");
+    const up = join(tmp, "up");
+    const clone = join(tmp, "clone");
+    await mkdir(bare, { recursive: true });
+    await git(io, bare, ["init", "--bare", "-b", "main"]);
+    await initRepo(io, up);
+    await git(io, up, ["remote", "add", "origin", bare]);
+    await git(io, up, ["push", "-u", "origin", "main"]);
+
+    await git(io, tmp, ["clone", bare, "clone"]);
+    await writeFile(join(up, "ahead.txt"), "ahead\n", "utf8");
+    await git(io, up, ["add", "ahead.txt"]);
+    await git(io, up, ["commit", "-m", "advance origin main"]);
+    await git(io, up, ["push", "origin", "main"]);
+
+    await git(io, clone, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+    await git(io, clone, ["branch", "from-origin", "refs/remotes/origin/main"]);
+
+    expect(await isMerged(io, clone, { branch: "from-origin", into: "main" })).toBe(false);
+    expect(
+      await isHostLaneMerged(io, clone, { tip: "refs/heads/from-origin", base: "main" }),
+    ).toBe(true);
+
+    await git(io, up, ["branch", "literal", "main"]);
+    await git(io, up, ["push", "origin", "literal"]);
+    await git(io, up, ["checkout", "-b", "origin/literal"]);
+    await writeFile(join(up, "lit.txt"), "literal\n", "utf8");
+    await git(io, up, ["add", "lit.txt"]);
+    await git(io, up, ["commit", "-m", "literal origin/ branch"]);
+    await git(io, up, ["push", "origin", "origin/literal"]);
+    await git(io, clone, ["fetch", "origin", "+refs/heads/literal:refs/remotes/origin/literal"]);
+    await git(io, clone, ["fetch", "origin", "+refs/heads/origin/literal:refs/remotes/origin/origin/literal"]);
+    await git(io, clone, ["branch", "on-literal", "refs/remotes/origin/origin/literal"]);
+
+    expect(
+      await isHostLaneMerged(io, clone, { tip: "refs/heads/on-literal", base: "origin/literal" }),
+    ).toBe(true);
   });
 
   test("isClean detects clean, staged, unstaged, untracked, mixed, and skips rename source starting with '?? '", async () => {

@@ -247,7 +247,7 @@ describe("lane-parity toolTimeoutMs defaults and CLI validation", () => {
     expect(seenTimeouts).toEqual([90_000, 90_000]);
   }, 15_000);
 
-  test("--host --mux herdr raises default timeout to 120_000 ms", async () => {
+  test("--host --mux herdr uses the common 90_000 ms remote host default timeout", async () => {
     const fx = setupHostFixture("herdr");
     const seenTimeouts = [];
 
@@ -277,7 +277,7 @@ describe("lane-parity toolTimeoutMs defaults and CLI validation", () => {
     });
 
     expect(res.exitCode).toBe(0);
-    expect(seenTimeouts).toEqual([120_000, 120_000]);
+    expect(seenTimeouts).toEqual([90_000, 90_000]);
   }, 15_000);
 
   test("explicit toolTimeoutMs overrides both local and --host --mux herdr defaults", async () => {

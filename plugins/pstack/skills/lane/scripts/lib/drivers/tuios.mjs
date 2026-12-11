@@ -64,6 +64,17 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const POSIX_EXEC_SH_SCRIPT = 'if (PATH=/dev/null exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
 const POSIX_REMOTE_FALLBACK_PATH =
   'PATH="${PATH:+$PATH:}${HOME:+$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.bun/bin:}/opt/homebrew/bin:/usr/local/bin"; export PATH; ';
+// PowerShell would resolve aliases and re-quote native arguments. Keep the
+// executable and its argv separate when a multi-pane open delays their launch.
+const WINDOWS_ARGV_STARTUP = `
+const [marker, env, program, ...args] = process.argv.slice(1);
+process.stdout.write(marker + "\\n");
+if (!require("node:fs").readSync(0, Buffer.alloc(4096), 0, 4096, null)) process.exit(1);
+Object.assign(process.env, JSON.parse(env));
+const child = require("node:child_process").spawnSync(program, args, { stdio: "inherit" });
+if (child.error) console.error(child.error.message);
+process.exit(child.status ?? 1);
+`.trim();
 const WINDOWS_EXEC_MAX_INLINE_LEN = 6000;
 
 /**
@@ -1501,6 +1512,9 @@ function buildStartupProgram(shell, text, marker) {
     return [shell, "-i", "-e", `${gate}\nif $env.LAST_EXIT_CODE != 0 { exit 1 }\n${text}`];
   }
 
+  const posixStartup = `${gate} || exit 1\n${text}`;
+  if (name === "dash") return [shell, "-isc", posixStartup];
+
   if (POSIX_SHELLS.has(name)) {
     // The startup file is an inherited descriptor. It disappears with the pane,
     // even if a profile blocks and open rolls back.
@@ -1529,8 +1543,13 @@ function buildStartupProgram(shell, text, marker) {
       '     else shell=$(command -v "$0") || shell=$(PATH=/usr/bin:/bin command -v "$0") || exit 127; fi ;;',
       'esac',
     ].join("\n");
-    const wrapper = `${resolveShell}\nexec 3<<'${delimiter}'\nexec 3<&-\n${startupFile}\n${gate} || exit 1\n${text}\n${delimiter}\n${start}`;
-    return ["/bin/sh", "-c", wrapper, shell];
+    // dash reads stdin after its -c command when -s is also set. Other sh
+    // implementations can exit there. Probe without starting an interactive profile.
+    const tryCommandAndStdin = name === "sh"
+      ? 'if [ "$(printf \'%s\\n\' \'echo yes\' | ENV= BASH_ENV= "$shell" -sc :)" = yes ]; then exec "$shell" -isc "$1"; fi\n'
+      : "";
+    const wrapper = `${resolveShell}\n${tryCommandAndStdin}exec 3<<${delimiter}\n$2\n$1\n${delimiter}\n${start}`;
+    return ["/bin/sh", "-c", wrapper, shell, posixStartup, `exec 3<&-\n${startupFile}`];
   }
 
   // Shells without an interactive initialization option still leave a terminal
@@ -2077,40 +2096,46 @@ export function createDriver(deps = {}) {
   /**
    * @param {string | null} host
    * @param {string} session
-   * @param {string} windowId
-   * @param {PaneStartup} startup
-   * @param {AbortSignal} [signal]
+   * @param {Array<{ windowId: string, startup: PaneStartup }>} tasks
    */
-  async function startPane(host, session, windowId, startup, signal) {
-    const target = { session, window: windowId };
-    if ("marker" in startup) {
-      await transport.call(host, "wait-for", {
-        ...target,
-        condition: "window-output",
-        pattern: startup.marker,
-        timeout: timings.readyTimeoutMs,
-      }, { signal, timeoutMs: timings.readyTimeoutMs });
-    } else {
-      await waitForShellReady(host, session, windowId, signal);
-      if (signal?.aborted) return;
-      await transport.call(host, "send-text", {
-        ...target,
-        text: startup.text,
-        paste: false,
-        submit: false,
-      }, { signal });
+  async function startPanes(host, session, tasks) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    try {
+      await Promise.all(tasks.map(async ({ windowId, startup }) => {
+        if ("marker" in startup) {
+          // tuios searches rendered rows; a soft wrap can split any pair of marker characters.
+          const pattern = [...startup.marker].join("\\n?");
+          await transport.call(host, "wait-for", {
+            session, window: windowId, condition: "window-output", pattern, timeout: timings.readyTimeoutMs,
+          }, { signal, timeoutMs: timings.readyTimeoutMs }).catch((err) => {
+            throw wrapTransportError(err, `tuios window ${windowId} waiting for its startup marker (deadline ${timings.readyTimeoutMs}ms)`);
+          });
+        } else {
+          await waitForShellReady(host, session, windowId, signal);
+        }
+      }));
+      await Promise.all(tasks.map(({ windowId, startup }) => {
+        if ("text" in startup) return transport.call(host, "send-text", {
+          session, window: windowId, text: startup.text, paste: false, submit: false,
+        }, { signal });
+      }));
+      await Promise.all(tasks.map(({ windowId }) =>
+        transport.call(host, "send-keys", { session, window: windowId, keys: "Enter" }, { signal })
+      ));
+    } finally {
+      controller.abort();
     }
-    if (!signal?.aborted) await transport.call(host, "send-keys", { ...target, keys: "Enter" }, { signal });
   }
 
   /**
    * @param {string | null} host
    * @param {string} session
    * @param {Pane} pane
-   * @param {{ cwd: string, env?: Record<string, string>, hostOs: "macos" | "linux" | "windows" }} ctx
+   * @param {{ cwd: string, env?: Record<string, string>, hostOs: "macos" | "linux" | "windows", deferArgv?: boolean }} ctx
    * @returns {Promise<{ verbFields: Record<string, unknown>, startup: PaneStartup | null }>}
    */
-  async function buildPaneVerbFields(host, session, pane, { cwd, env: baseEnv, hostOs }) {
+  async function buildPaneVerbFields(host, session, pane, { cwd, env: baseEnv, hostOs, deferArgv = false }) {
     const filteredEnv = mergeAndFilterEnv(baseEnv, pane.env);
     const hasEnv = Object.keys(filteredEnv).length > 0;
     /** @type {Record<string, unknown>} */
@@ -2119,12 +2144,17 @@ export function createDriver(deps = {}) {
     if (Array.isArray(pane.argv) && pane.argv.length > 0) {
       const envEntries = validateArgvAndEnv(pane.argv, filteredEnv);
       verbFields.close_on_exit = true;
-      if (host === null) {
-        verbFields.command = [...pane.argv];
-        if (hasEnv) verbFields.env = filteredEnv;
-      } else if (hasEnv) {
+      if (host === null && hasEnv) verbFields.env = filteredEnv;
+      if (deferArgv && hostOs === "windows") {
+        const marker = `lane${randomBytes(12).toString("hex")}`;
+        const env = host === null ? {} : Object.fromEntries(envEntries);
+        verbFields.command = ["node", "-e", WINDOWS_ARGV_STARTUP, "--", marker, JSON.stringify(env), ...pane.argv];
+        return { verbFields, startup: { marker } };
+      }
+      let command = [...pane.argv];
+      if (host !== null && hasEnv) {
         if (hostOs === "windows") {
-          verbFields.command = [
+          command = [
             "powershell",
             "-NoProfile",
             "-NonInteractive",
@@ -2132,7 +2162,7 @@ export function createDriver(deps = {}) {
             encodePowerShellExec(pane.argv, envEntries),
           ];
         } else if (pane.argv[0].includes("=") || pane.argv[0].startsWith("-")) {
-          verbFields.command = [
+          command = [
             "env",
             ...envEntries.map(([k, v]) => `${k}=${v}`),
             "/bin/sh",
@@ -2142,11 +2172,16 @@ export function createDriver(deps = {}) {
             ...pane.argv,
           ];
         } else {
-          verbFields.command = ["env", ...envEntries.map(([k, v]) => `${k}=${v}`), ...pane.argv];
+          command = ["env", ...envEntries.map(([k, v]) => `${k}=${v}`), ...pane.argv];
         }
-      } else {
-        verbFields.command = [...pane.argv];
       }
+      if (deferArgv) {
+        const marker = `lane${randomBytes(12).toString("hex")}`;
+        const waitAndExec = `printf '%s\\n' "$0"; IFS= read -r release || exit 1; ${POSIX_EXEC_SH_SCRIPT}`;
+        verbFields.command = ["/bin/sh", "-c", waitAndExec, marker, ...command];
+        return { verbFields, startup: { marker } };
+      }
+      verbFields.command = command;
     } else {
       if (host === null && hasEnv) verbFields.env = filteredEnv;
       const remoteEnv = host !== null && hasEnv;
@@ -2731,6 +2766,8 @@ export function createDriver(deps = {}) {
       /** @type {string} */
       let sessionName = "";
       let createdNewSession = false;
+      /** @type {string | null} */
+      let createdParentId = null;
       /** @type {Record<string, any> | null} */
       let wsListRes = null;
       /** @type {Set<number>} */
@@ -2743,6 +2780,9 @@ export function createDriver(deps = {}) {
       const allPaneIds = [];
       /** @type {Array<{ windowId: string, startup: PaneStartup }>} */
       const startupTasks = [];
+      const deferArgv = opts.windows.length > 1 || opts.windows[0].panes.slice(1).some(
+        (pane) => pane.split === "horizontal" || pane.split === "vertical",
+      );
 
       /**
        * @param {number} wIdx
@@ -2762,6 +2802,7 @@ export function createDriver(deps = {}) {
           cwd: opts.cwd,
           env: opts.env,
           hostOs,
+          deferArgv,
         });
         /** @type {Record<string, unknown>} */
         const newWinParams = {
@@ -2805,6 +2846,13 @@ export function createDriver(deps = {}) {
             }
           } catch {}
         }
+        if (createdParentId) {
+          const listing = await transport.call(host, "list-sessions", {}).catch(() => null);
+          const parent = extractSessions(listing).find((s) => s.name === sessionName);
+          if (parent?.id === createdParentId && parent.window_count === 0 && parent.attached === false) {
+            await transport.call(host, "kill-session", { session: sessionName }).catch(() => {});
+          }
+        }
       };
 
       /** @type {{ workspace: number, dedicated: boolean, createdId: string } | null} */
@@ -2828,6 +2876,7 @@ export function createDriver(deps = {}) {
         for (let attempt = 0; attempt < MAX_WINDOW_SESSION_ATTEMPTS; attempt += 1) {
           sessionName = "";
           createdNewSession = false;
+          createdParentId = null;
           wsListRes = null;
           reservedWorkspaces.clear();
           namedDedicatedWorkspaces.clear();
@@ -2855,6 +2904,7 @@ export function createDriver(deps = {}) {
                   ? created.session
                   : target.sessionName;
               createdNewSession = true;
+              createdParentId = typeof created?.session_id === "string" ? created.session_id : null;
             } catch (err) {
               if (!isSessionExistsRpcError(err)) {
                 throw wrapTransportError(err, target.errorLabel);
@@ -2988,6 +3038,7 @@ export function createDriver(deps = {}) {
               cwd: opts.cwd,
               env: opts.env,
               hostOs,
+              deferArgv,
             });
 
             const targetIdx =
@@ -3026,22 +3077,6 @@ export function createDriver(deps = {}) {
           }
 
           createdWindows.push({ wIdx, workspace, dedicated, paneToWindowId });
-        }
-
-        if (startupTasks.length > 0) {
-          const startupAc = new AbortController();
-          try {
-            await Promise.all(
-              startupTasks.map((task) =>
-                startPane(host, sessionName, task.windowId, task.startup, startupAc.signal).catch((err) => {
-                  startupAc.abort();
-                  throw wrapTransportError(err, "tuios pane startup failed");
-                }),
-              ),
-            );
-          } finally {
-            startupAc.abort();
-          }
         }
 
         /** @type {string | null} */
@@ -3104,6 +3139,11 @@ export function createDriver(deps = {}) {
               .call(host, "zoom-window", { session: sessionName, window: zoomWindowId, zoom: true })
               .catch(() => {});
           }
+        }
+        if (startupTasks.length > 0) {
+          await startPanes(host, sessionName, startupTasks).catch((err) => {
+            throw wrapTransportError(err, "tuios pane startup failed");
+          });
         }
       } catch (err) {
         await rollbackOpen();
@@ -3181,7 +3221,7 @@ export function createDriver(deps = {}) {
 
       if (startup) {
         try {
-          await startPane(ref.host, sessionName, newWindowId, startup);
+          await startPanes(ref.host, sessionName, [{ windowId: newWindowId, startup }]);
         } catch (err) {
           await transport.call(ref.host, "close-window", { session: sessionName, window: newWindowId }).catch(() => {});
           throw wrapTransportError(err, "tuios split pane startup failed");

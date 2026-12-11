@@ -2688,6 +2688,25 @@ test("remote remove prompts before deleting an unpublished detached worktree tip
   });
 });
 
+test("--force closes a remote lane session before a failing pre_remove hook", async () => {
+  await withTempDir(async (tmp) => {
+    const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+    await writeRelFile(localRepo, ".lane.yaml", "pre_remove:\n  - exit 42\n");
+    expect(await driver.alive(session)).toBe(true);
+
+    const result = await runLane(["remove", "--force", lane.handle], {
+      cwd: localRepo, rootDir: tmp, driver,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("exit code 42");
+    expect(existsSync(hostWorktree)).toBe(true);
+    expect(branchExistsLocal(hostRepo, lane.branch)).toBe(true);
+    expect(await listPointers(result.ctx)).toHaveLength(1);
+    expect(await driver.alive(session)).toBe(false);
+  });
+});
+
 for (const checkout of ["published", "gone", "unpublished"]) {
   test(`remote remove after branch deletion with ${checkout} worktree`, async () => {
     await withTempDir(async (tmp) => {

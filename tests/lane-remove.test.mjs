@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
@@ -21,6 +21,7 @@ import {
   writeLane,
   writePointer,
 } from "../plugins/pstack/skills/lane/scripts/lib/lanes.mjs";
+import { buildDeferredTeardownArgv } from "../plugins/pstack/skills/lane/scripts/lib/teardown.mjs";
 
 const GIT_ENV = {
   ...process.env,
@@ -2801,5 +2802,137 @@ test("deferred host teardown keeps every session when the branch lookup fails", 
     expect((await runLane(argv, opts)).code).toBe(0);
     expect(await driver.alive(session)).toBe(false);
     expect(await driver.alive(extra)).toBe(false);
+  });
+});
+
+describe("remote teardown commit IDs", () => {
+  test.each(["branch", "detached HEAD"])("keeps the lane when %s moves during session close", async (refName) => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+      const detached = refName === "detached HEAD";
+      if (detached) git(hostWorktree, ["checkout", "--detach"]);
+      const originalTip = git(hostWorktree, ["rev-parse", "HEAD"]);
+      let landedTip = originalTip;
+      const close = driver.close.bind(driver);
+      driver.close = async (ref) => {
+        if (ref === session && await driver.alive(ref)) {
+          git(hostWorktree, ["commit", "--allow-empty", "-m", "commit during session close"]);
+          landedTip = git(hostWorktree, ["rev-parse", "HEAD"]);
+        }
+        return close(ref);
+      };
+
+      const argv = detached
+        ? buildDeferredTeardownArgv(["lane"], { ...lane, repo: hostRepo, checked: true }).slice(1)
+        : ["remove", lane.handle];
+      const result = await runLane(argv, { cwd: localRepo, rootDir: tmp, driver, stdin: async () => "" });
+
+      expect(result.code).toBe(1);
+      expect(result.stdout).not.toContain("Are you sure");
+      expect(result.stderr).toMatch(/moved during the check.*sessions are already closed/);
+      expect(await driver.alive(session)).toBe(false);
+      expect(existsSync(hostWorktree)).toBe(true);
+      expect(landedTip).not.toBe(originalTip);
+      expect(git(hostWorktree, ["rev-parse", "HEAD"])).toBe(landedTip);
+      expect(git(hostRepo, ["rev-parse", `refs/heads/${lane.branch}`])).toBe(detached ? originalTip : landedTip);
+      expect(await listPointers(result.ctx)).toHaveLength(1);
+    });
+  });
+
+  test("keeps the branch and pointer when the tip moves just before deletion", async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+      const ref = `refs/heads/${lane.branch}`;
+      const judgedTip = git(hostRepo, ["rev-parse", ref]);
+      const lateTip = git(hostRepo, ["commit-tree", `${judgedTip}^{tree}`, "-p", judgedTip, "-m", "late branch commit"]);
+      const exec = driver.exec.bind(driver);
+      let expectedOldTip;
+      let deleteCode;
+      driver.exec = async (host, args, opts) => {
+        const update = args.indexOf("update-ref");
+        const guardedDelete = update !== -1 && args[update + 1] === "-d" && args[update + 2] === ref;
+        const legacyDelete = args.at(-3) === "branch" && args.at(-2) === "-D" && args.at(-1) === lane.branch;
+        if (!guardedDelete && !legacyDelete) return exec(host, args, opts);
+
+        expectedOldTip = guardedDelete ? args[update + 3] : undefined;
+        git(hostRepo, ["update-ref", ref, lateTip, judgedTip]);
+        const result = await exec(host, args, opts);
+        deleteCode = result.code;
+        return result;
+      };
+
+      const result = await runLane(["remove", lane.handle], {
+        cwd: localRepo, rootDir: tmp, driver, stdin: async () => "",
+      });
+
+      expect(result.code).toBe(1);
+      expect(result.stdout).not.toContain("Are you sure");
+      expect(expectedOldTip).toBe(judgedTip);
+      expect(deleteCode).not.toBe(0);
+      expect(await driver.alive(session)).toBe(false);
+      expect(existsSync(hostWorktree)).toBe(false);
+      expect(git(hostRepo, ["rev-parse", ref])).toBe(lateTip);
+      expect(await listPointers(result.ctx)).toHaveLength(1);
+    });
+  });
+
+  test("accepts an exact branch lookup with trace output on stderr", async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+      const ref = `refs/heads/${lane.branch}`;
+      const exec = driver.exec.bind(driver);
+      let lookup;
+      driver.exec = async (host, args, opts) => {
+        if (!args.includes("for-each-ref") || !args.includes(ref)) return exec(host, args, opts);
+        lookup = await exec(host, args, { ...opts, env: { ...opts?.env, GIT_TRACE: "1" } });
+        return lookup;
+      };
+
+      const result = await runLane(["remove", lane.handle], {
+        cwd: localRepo, rootDir: tmp, driver, stdin: async () => "",
+      });
+
+      expect(lookup?.code).toBe(0);
+      expect(lookup?.stdout).toContain(`${ref}\t`);
+      expect(lookup?.stderr).toContain("trace:");
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain("Are you sure");
+      expect(result.stdout).toContain("Removed remote workspace");
+      expect(existsSync(hostWorktree)).toBe(false);
+      expect(branchExistsLocal(hostRepo, lane.branch)).toBe(false);
+      expect(await driver.alive(session)).toBe(false);
+      expect(await listPointers(result.ctx)).toHaveLength(0);
+    });
+  });
+
+  test("removes a quiet merged lane by the judged commit ID without prompting", async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+      const ref = `refs/heads/${lane.branch}`;
+      const tip = git(hostRepo, ["rev-parse", ref]);
+      const configKey = `branch.${lane.branch}.description`;
+      git(hostRepo, ["config", "--local", configKey, "lane description"]);
+      const exec = driver.exec.bind(driver);
+      const deletes = [];
+      driver.exec = (host, args, opts) => {
+        const update = args.indexOf("update-ref");
+        if (update !== -1 && args[update + 1] === "-d") deletes.push(args.slice(update));
+        return exec(host, args, opts);
+      };
+
+      const result = await runLane(["remove", lane.handle], {
+        cwd: localRepo, rootDir: tmp, driver, stdin: async () => "",
+      });
+
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain("Are you sure");
+      expect(result.stdout).toContain("Removed remote workspace");
+      expect(existsSync(hostWorktree)).toBe(false);
+      expect(branchExistsLocal(hostRepo, lane.branch)).toBe(false);
+      expect(git(hostRepo, ["config", "--local", "--list"])).not.toContain(`${configKey}=`);
+      expect(await driver.alive(session)).toBe(false);
+      expect(await listPointers(result.ctx)).toHaveLength(0);
+      expect(deletes).toEqual([["update-ref", "-d", ref, tip]]);
+    });
   });
 });

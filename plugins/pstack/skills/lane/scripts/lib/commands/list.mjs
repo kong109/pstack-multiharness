@@ -3,8 +3,10 @@ import { stat } from "node:fs/promises";
 import { basename, relative } from "node:path";
 import { LaneError } from "../errors.mjs";
 import {
+  currentBranch,
   defaultBranch,
   isClean,
+  isHostLaneMerged,
   isMerged,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -615,7 +617,7 @@ async function populateMuxAndStatuses(context, rows, laneForRow) {
 
 /**
  * Populate `has_uncommitted_changes` and `unmerged` for reachable remote rows
- * that are not in homecoming.
+ * and report dirty files outside homecoming.
  *
  * @param {Context} context
  * @param {ListRow[]} rows
@@ -646,38 +648,31 @@ async function populateRemoteGitStatus(context, rows, laneForRow) {
 
   for (const row of rows) {
     const lane = laneForRow.get(row) ?? null;
-    if (row.remote === undefined || !row.connected || !lane || lane.homecoming !== null) {
+    if (row.remote === undefined || !row.connected || !lane) {
       continue;
     }
 
     const hostIo = await getHostIo(lane.host, lane.mux);
+    row.unmerged = true;
     if (!hostIo) continue;
 
+    const projectConfig = await context.config({ cwd: row.project_path || context.dirs.config });
+    const candidates = { base: lane.base, mainBranch: projectConfig.main_branch };
+    const headMerged = await isHostLaneMerged(hostIo, lane.worktree, { ...candidates, tip: "HEAD" });
+    if (headMerged) {
+      const checkedOutBranch = await currentBranch(hostIo, lane.worktree).catch(() => null);
+      row.unmerged = checkedOutBranch !== lane.branch && !(await isHostLaneMerged(hostIo, lane.worktree, {
+        ...candidates, tip: `refs/heads/${lane.branch}`,
+      }));
+    }
+
+    if (lane.homecoming) continue;
     try {
       const clean = await isClean(hostIo, lane.worktree);
       row.has_uncommitted_changes =
         clean.staged.length > 0 || clean.unstaged.length > 0 || clean.untracked.length > 0;
     } catch {
       row.has_uncommitted_changes = false;
-    }
-
-    if (lane.base) {
-      try {
-        const headRes = await hostIo.exec(["git", "rev-parse", "--abbrev-ref", "HEAD"], {
-          cwd: lane.worktree,
-        });
-        const headRef = headRes.code === 0 ? headRes.stdout.trim() : null;
-        if (headRef === "HEAD" || headRef === lane.base) {
-          row.unmerged = false;
-        } else {
-          row.unmerged = !(await isMerged(hostIo, lane.worktree, {
-            branch: "HEAD",
-            into: lane.base,
-          }));
-        }
-      } catch {
-        row.unmerged = false;
-      }
     }
   }
 }
@@ -760,6 +755,11 @@ export const command = {
         }
       }
     } catch {}
+    for (const pointer of await listPointers(context)) {
+      if (pointer.controllerRoot && !projectIdToMainRoot.has(pointer.project)) {
+        projectIdToMainRoot.set(pointer.project, pointer.controllerRoot);
+      }
+    }
     for (const lane of allRes.lanes) {
       if (lane.host !== "local") continue;
       try {
@@ -900,7 +900,7 @@ async function finishList(
         agent_statuses: [],
         created_at: null,
         remote: pointer.host,
-        unmerged: false,
+        unmerged: true,
         homecoming: null,
         connected: false,
         pr: null,

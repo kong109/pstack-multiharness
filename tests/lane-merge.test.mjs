@@ -669,6 +669,7 @@ test(
         "rem-ok",
       );
       await commitFile(remoteWt, "remote.txt", "from-box\n", "remote work");
+      git(remoteWt, ["push", "origin", "HEAD:main"]);
 
       const res = await runLane(["merge", "rem-ok"], { cwd: localRepo, rootDir: tmp, driver });
       expect(res.code).toBe(0);
@@ -718,7 +719,7 @@ test(
       expect(second.code).toBe(0);
       expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved-version\n");
       expect(existsSync(copyPath)).toBe(false);
-      expect(existsSync(remoteWt)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(true);
     });
   },
   30_000,
@@ -767,8 +768,9 @@ test(
         driver,
       });
       expect(secondMerge.code).toBe(0);
+      expect(secondMerge.stdout).toContain("Remote workspace, agent and branch kept");
       expect(await readFile(join(localRepo, "kept-2.txt"), "utf8")).toBe("second-wave\n");
-      expect(existsSync(remoteWt)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(true);
     });
   },
   30_000,
@@ -975,7 +977,7 @@ test(
       expect(second.code).toBe(0);
       expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved-noarg\n");
       expect(existsSync(copyPath)).toBe(false);
-      expect(existsSync(remoteWt)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(true);
     });
   },
   30_000,
@@ -1014,7 +1016,7 @@ test(
       expect(res.code).toBe(0);
       expect(await readFile(join(localRepo, "hyd.txt"), "utf8")).toBe("hydrated\n");
       expect(existsSync(staleCopy)).toBe(false);
-      expect(existsSync(remoteWt)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(true);
     });
   },
   30_000,
@@ -1070,8 +1072,8 @@ test(
       });
       expect(res.code).toBe(0);
       expect(await readFile(join(localRepo, "prebranch.txt"), "utf8")).toBe("ok\n");
-      expect(existsSync(remoteWt)).toBe(false);
-      expect(branchesOf(remoteRepo)).not.toContain("rem-prebranch");
+      expect(existsSync(remoteWt)).toBe(true);
+      expect(branchesOf(remoteRepo)).toContain("rem-prebranch");
       expect(branchesOf(localRepo)).toContain("rem-prebranch");
     });
   },
@@ -1164,7 +1166,7 @@ test(
       expect(retry.code).toBe(0);
       expect(await readFile(join(localRepo, "shared.txt"), "utf8")).toBe("resolved-slash\n");
       expect(existsSync(copyPath)).toBe(false);
-      expect(existsSync(remoteWt)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(true);
     });
   },
   30_000,
@@ -1218,7 +1220,7 @@ test(
       expect(res.code).toBe(0);
       expect(await readFile(join(localRepo, "remote-only.txt"), "utf8")).toBe("ok\n");
       expect(await readFile(markerFile, "utf8")).toBe("present");
-      expect(existsSync(remoteWt)).toBe(false);
+      expect(existsSync(remoteWt)).toBe(true);
     });
   },
   30_000,

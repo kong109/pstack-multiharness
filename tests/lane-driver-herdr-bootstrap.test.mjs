@@ -9,11 +9,12 @@ import { createDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/
 
 const runFile = promisify(execFile);
 const node = Bun.which("node");
+const shells = process.platform === "win32"
+  ? { cmd: process.env.ComSpec ?? "cmd.exe", pwsh: "pwsh.exe" }
+  : { bash: Bun.which("bash") };
 
 for (const [shell, ready] of [["bash", true], ["pwsh", true], ["pwsh", false], ["cmd", true], ["cmd", false]]) {
-  const bin = process.platform === "win32"
-    ? { cmd: process.env.ComSpec ?? "cmd.exe", pwsh: "pwsh.exe" }[shell]
-    : Bun.which(shell);
+  const bin = shells[shell];
   test.skipIf(!bin)(`herdr starts and retires a worker in ${shell} (${ready ? "shell ready" : "startup child"})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "herdr-bootstrap-"));
     const env = { ...process.env };

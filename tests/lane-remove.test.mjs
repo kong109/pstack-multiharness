@@ -2686,3 +2686,38 @@ test("remote remove prompts before deleting an unpublished detached worktree tip
     expect(branchExistsLocal(remote.hostRepo, remote.lane.branch)).toBe(true);
   });
 });
+
+for (const checkout of ["published", "gone", "unpublished"]) {
+  test(`remote remove after branch deletion with ${checkout} worktree`, async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);
+      git(hostWorktree, ["checkout", "--detach"]);
+      git(hostRepo, ["branch", "-d", lane.branch]);
+      if (checkout === "gone") {
+        git(hostRepo, ["worktree", "remove", hostWorktree]);
+      } else {
+        git(hostWorktree, ["commit", "--allow-empty", "-m", "detached work"]);
+        if (checkout === "published") {
+          git(hostWorktree, ["push", "origin", "HEAD:main"]);
+          git(hostRepo, ["update-ref", "refs/remotes/origin/main", "main"]);
+        }
+      }
+
+      const result = await runLane(["remove", lane.handle], {
+        cwd: localRepo, rootDir: tmp, driver, stdin: async () => "",
+      });
+      expect(result.code).toBe(0);
+      if (checkout === "unpublished") {
+        expect(result.stdout).toContain("Are you sure");
+        expect(result.stdout).toContain("Aborted.");
+        expect(existsSync(hostWorktree)).toBe(true);
+        expect(await driver.alive(session)).toBe(true);
+      } else {
+        expect(result.stdout).not.toContain("Are you sure");
+        expect(result.stdout).toContain("Removed remote workspace");
+        expect(existsSync(hostWorktree)).toBe(false);
+        expect(await listPointers(result.ctx)).toHaveLength(0);
+      }
+    });
+  });
+}

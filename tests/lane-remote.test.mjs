@@ -1774,14 +1774,15 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
    * }>} */
   const cases = [
     {
-      name: "1. clean and merged",
+      name: "1. clean and merged locally without origin",
       handle: "row-clean",
       setup: async (f, io) => {
         git(f.hostRepo, ["worktree", "add", "-b", "row-clean", f.wt, "main"]);
+        git(f.hostRepo, ["branch", "-m", "trunk"]);
         await f.recordOrphan(io, "row-clean");
         return { branch: "row-clean" };
       },
-      noForce: { action: "remove", worktreeExists: false, refExists: false },
+      noForce: { action: "keep", worktreeExists: true, refExists: true },
       withForce: { action: "remove", worktreeExists: false, refExists: false },
     },
     {
@@ -1890,6 +1891,7 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
     {
       name: "9. recorded branch missing",
       handle: "row-branch-missing",
+      withOrigin: true,
       setup: async (f, io) => {
         git(f.hostRepo, ["worktree", "add", "--detach", f.wt, "main"]);
         await f.recordOrphan(io, "missing-recorded-branch");
@@ -1899,6 +1901,60 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
       withForce: { action: "remove", worktreeExists: false, refExists: false },
     },
   ];
+
+  test("remote gc keeps an orphan when the origin URL lookup throws", async () => {
+    const root = await makeTempDir("lane-gc-lookup-");
+    const f = await initGcFixture(root, "orphan", { withOrigin: true });
+    git(f.hostRepo, ["worktree", "add", "-b", "orphan", f.wt, "main"]);
+    git(f.wt, ["commit", "--allow-empty", "-m", "orphan work"]);
+    const tip = git(f.wt, ["rev-parse", "HEAD"]).trim();
+    git(f.hostRepo, ["update-ref", "refs/remotes/origin/main", tip]);
+    const driver = createTestDriver({ id: "rex" });
+    const exec = driver.exec.bind(driver);
+    let failOn = "remote.origin.url";
+    driver.exec = async (host, argv, opts) => {
+      if (argv.includes(failOn)) {
+        failOn = "";
+        throw new Error("transport failed");
+      }
+      return exec(host, argv, opts);
+    };
+    const run = makeContext({ cwd: root, home: f.home, drivers: { rex: driver } });
+    const io = await run.ctx.ioFor("box", "rex");
+    await f.recordOrphan(io, "orphan");
+    const plan = await planGc(run.ctx, "box", f.host, io);
+    expect(plan.orphans[0]?.action).toBe("keep");
+    failOn = "ls-remote";
+    const afterDiscoveryError = await planGc(run.ctx, "box", f.host, io);
+    expect(afterDiscoveryError.orphans[0]?.action).toBe("keep");
+    expect(git(f.wt, ["rev-parse", "HEAD"]).trim()).toBe(tip);
+  });
+
+  for (const phase of ["planning", "collection"]) {
+    test(`remote gc keeps the orphan when branch lookup fails during ${phase}`, async () => {
+      const root = await makeTempDir("lane-gc-lookup-");
+      const f = await initGcFixture(root, "orphan", { withOrigin: true });
+      git(f.hostRepo, ["worktree", "add", "--detach", f.wt, "main"]);
+      const driver = createTestDriver({ id: "rex" });
+      const run = makeContext({ cwd: root, home: f.home, drivers: { rex: driver } });
+      await f.recordOrphan(await run.ctx.ioFor("box", "rex"), "missing");
+      const exec = driver.exec.bind(driver);
+      let lookups = 0;
+      driver.exec = (host, argv, opts) => {
+        if (argv.includes("refs/heads/missing") && (argv.includes("show-ref") || argv.includes("for-each-ref"))) {
+          if (++lookups === (phase === "planning" ? 1 : 2)) {
+            return Promise.resolve({ code: 1, stdout: "", stderr: "" });
+          }
+        }
+        return exec(host, argv, opts);
+      };
+
+      run.ctx.stdin = fakeTtyStdin("y\n");
+      expect(await main(["remote", "gc", "box"], run.ctx)).toBe(0);
+      expect(existsSync(f.wt)).toBe(true);
+      expect(run.streams.out()).toContain("failed to check branch 'missing'");
+    });
+  }
 
   for (const row of cases) {
     test(row.name, async () => {
@@ -2129,5 +2185,124 @@ describe("round 3 targeted fixes", () => {
     const lst = await lstat(settingsPath);
     expect(lst.isSymbolicLink()).toBe(true);
     expect(existsSync(missingTarget)).toBe(false);
+  });
+
+  test("remote gc evaluates orphan safety against refs/remotes/origin/<base> after fetch, not stale local clone HEAD", async () => {
+    const root = await makeTempDir("lane-remote-gc-origin-base-");
+    const home = join(root, "home");
+    const projects = join(root, "projects");
+    const bareOrigin = join(root, "origin.git");
+    const localRepo = join(root, "local-app");
+    const hostRepo = join(projects, "app");
+
+    await mkdir(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+    await mkdir(localRepo, { recursive: true });
+    git(localRepo, ["init", "-b", "main"]);
+    git(localRepo, ["config", "user.email", "test@example.com"]);
+    git(localRepo, ["config", "user.name", "Test"]);
+    await writeFile(join(localRepo, "init.txt"), "init\n", "utf8");
+    git(localRepo, ["add", "init.txt"]);
+    git(localRepo, ["commit", "-m", "initial"]);
+    git(localRepo, ["remote", "add", "origin", bareOrigin]);
+    git(localRepo, ["push", "-u", "origin", "main"]);
+
+    await mkdir(projects, { recursive: true });
+    git(projects, ["clone", bareOrigin, "app"]);
+    git(hostRepo, ["config", "user.email", "test@example.com"]);
+    git(hostRepo, ["config", "user.name", "Test"]);
+
+    await writeFile(join(localRepo, "upstream.txt"), "advance origin\n", "utf8");
+    git(localRepo, ["add", "upstream.txt"]);
+    git(localRepo, ["commit", "-m", "advance origin main"]);
+    git(localRepo, ["push", "origin", "main"]);
+
+    git(hostRepo, ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]);
+
+    const cleanWt = join(projects, "app__worktrees", "orphan-origin-clean");
+    git(hostRepo, ["worktree", "add", "-q", "-b", "orphan-origin-clean", cleanWt, "refs/remotes/origin/main"]);
+
+    const aheadWt = join(projects, "app__worktrees", "orphan-origin-ahead");
+    git(hostRepo, ["worktree", "add", "-q", "-b", "orphan-origin-ahead", aheadWt, "refs/remotes/origin/main"]);
+    await writeFile(join(aheadWt, "ahead.txt"), "ahead\n", "utf8");
+    git(aheadWt, ["add", "ahead.txt"]);
+    git(aheadWt, ["commit", "-m", "orphan unmerged"]);
+
+    await writeUserConfig(
+      home,
+      ["hosts:", "  box:", "    os: linux", `    projects: ${projects}`, "    rex: box.rex"].join("\n"),
+    );
+
+    const driver = createTestDriver({ id: "rex" });
+    const run = makeContext({ cwd: localRepo, home, env: { REX_BLOCK: "" }, drivers: { rex: driver } });
+    const io = await run.ctx.ioFor("box", "rex");
+
+    await writeLane(io, {
+      version: 1,
+      handle: "orphan-origin-clean",
+      project: "app",
+      host: "box",
+      mux: "rex",
+      worktree: cleanWt,
+      branch: "orphan-origin-clean",
+      base: "main",
+      session: null,
+      parentSession: null,
+      mode: "session",
+      createdAt: "2026-04-01T00:00:00Z",
+      agent: null,
+      launch: null,
+      homecoming: null,
+    });
+    await writeLane(io, {
+      version: 1,
+      handle: "orphan-origin-ahead",
+      project: "app",
+      host: "box",
+      mux: "rex",
+      worktree: aheadWt,
+      branch: "orphan-origin-ahead",
+      base: "main",
+      session: null,
+      parentSession: null,
+      mode: "session",
+      createdAt: "2026-04-01T00:00:00Z",
+      agent: null,
+      launch: null,
+      homecoming: null,
+    });
+
+    const host = { os: "linux", projects, rex: "box.rex" };
+    const plan1 = await planGc(run.ctx, "box", host, io);
+    const cleanEntry = plan1.orphans.find((o) => o.lane.handle === "orphan-origin-clean");
+    const aheadEntry = plan1.orphans.find((o) => o.lane.handle === "orphan-origin-ahead");
+    expect(cleanEntry?.action).toBe("remove");
+    expect(cleanEntry?.reasons).toEqual([]);
+    expect(aheadEntry?.action).toBe("keep");
+
+    const aheadSha = git(aheadWt, ["rev-parse", "HEAD"]).trim();
+    git(localRepo, ["fetch", hostRepo, "orphan-origin-ahead"]);
+    git(localRepo, ["merge", "--ff-only", aheadSha]);
+    git(localRepo, ["push", "origin", "main"]);
+    const plan2 = await planGc(run.ctx, "box", host, io);
+    const aheadAfterMerge = plan2.orphans.find((o) => o.lane.handle === "orphan-origin-ahead");
+    expect(aheadAfterMerge?.action).toBe("remove");
+    expect(aheadAfterMerge?.reasons).toEqual([]);
+
+    git(localRepo, ["reset", "--hard", "HEAD~1"]);
+    git(localRepo, ["push", "--force", "origin", "main"]);
+    const planRewound = await planGc(run.ctx, "box", host, io);
+    const rewoundEntry = planRewound.orphans.find((o) => o.lane.handle === "orphan-origin-ahead");
+    expect(rewoundEntry?.action).toBe("keep");
+
+    git(hostRepo, ["remote", "set-url", "origin", join(root, "missing-origin.git")]);
+    git(hostRepo, [
+      "update-ref",
+      "refs/remotes/origin/main",
+      git(aheadWt, ["rev-parse", "HEAD"]).trim(),
+    ]);
+    const planOffline = await planGc(run.ctx, "box", host, io);
+    const offlineEntry = planOffline.orphans.find((o) => o.lane.handle === "orphan-origin-ahead");
+    expect(offlineEntry?.action).toBe("keep");
   });
 });

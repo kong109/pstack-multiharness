@@ -2,10 +2,17 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveAgent } from "../agents.mjs";
 import { UsageError } from "../cli.mjs";
-import { hostFor, resolvePlacement } from "../config.mjs";
+import { hostFor, loadConfig, resolvePlacement } from "../config.mjs";
 import { selectDriver } from "../drivers/select.mjs";
 import { LaneError } from "../errors.mjs";
-import { mainWorktreeRoot, normalizeGitPath, worktreeList } from "../git.mjs";
+import {
+  currentBranch,
+  hostBranchTip,
+  isHostLaneMerged,
+  mainWorktreeRoot,
+  normalizeGitPath,
+  worktreeList,
+} from "../git.mjs";
 import { comeHome } from "../homecoming.mjs";
 import {
   allLanes,
@@ -59,6 +66,7 @@ import { preapprove } from "../trust.mjs";
  *   worktree: string,
  *   branch: string | null,
  *   targetBranch: string | null,
+ *   mainBranch: string | null,
  *   forgottenPointer: Pointer | null,
  *   unrelatedForgottenPointer: Pointer | null,
  *   action: "remove" | "keep",
@@ -777,9 +785,10 @@ async function safeExec(io, argv) {
  * @param {string} cloneDir
  * @param {string} worktree
  * @param {string | null} recordedBranch
+ * @param {{ base?: string | null, mainBranch?: string | null }} [opts]
  * @returns {Promise<{ action: "remove" | "keep", reasons: string[], targetBranch: string | null }>}
  */
-export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranch) {
+export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranch, opts = {}) {
   /** @type {string[]} */
   const reasons = [];
 
@@ -803,46 +812,15 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
     reasons.push("worktree HEAD could not be resolved");
   }
 
-  const cloneHeadRes = await safeExec(io, [
-    "git",
-    "-C",
-    cloneDir,
-    "rev-parse",
-    "--verify",
-    "--quiet",
-    "HEAD",
-  ]);
-  const cloneHead = cloneHeadRes.code === 0 ? cloneHeadRes.stdout.trim() : "";
-  if (cloneHead.length === 0) {
-    reasons.push("clone HEAD could not be resolved");
-  }
-
-  if (worktreeHead.length > 0 && cloneHead.length > 0) {
-    const ancRes = await safeExec(io, [
-      "git",
-      "-C",
-      cloneDir,
-      "merge-base",
-      "--is-ancestor",
-      worktreeHead,
-      cloneHead,
-    ]);
-    if (ancRes.code !== 0) {
-      reasons.push("worktree HEAD is not merged into clone HEAD");
-    }
+  if (worktreeHead && !(await isHostLaneMerged(io, cloneDir, { ...opts, tip: worktreeHead }))) {
+    reasons.push("worktree HEAD is not merged into a freshly fetched origin branch");
   }
 
   /** @type {string | null} */
   let checkedOutBranch = null;
-  const symRes = await safeExec(io, ["git", "-C", worktree, "symbolic-ref", "-q", "HEAD"]);
-  if (symRes.code === 0) {
-    const sym = symRes.stdout.trim();
-    if (sym.startsWith("refs/heads/")) {
-      checkedOutBranch = sym.slice("refs/heads/".length);
-    } else {
-      reasons.push("unexpected symbolic HEAD");
-    }
-  } else if (symRes.code !== 1) {
+  try {
+    checkedOutBranch = await currentBranch(io, worktree);
+  } catch {
     reasons.push("failed to inspect worktree HEAD");
   }
 
@@ -859,51 +837,16 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
   const normWt = normalizeGitPath(worktree);
 
   for (const branch of branchesToCheck) {
-    const refRes = await safeExec(io, [
-      "git",
-      "-C",
-      cloneDir,
-      "show-ref",
-      "--verify",
-      "--quiet",
-      `refs/heads/${branch}`,
-    ]);
-    if (refRes.code === 1) {
-      continue;
-    }
-    if (refRes.code !== 0) {
+    const ref = await hostBranchTip(io, cloneDir, branch);
+    if (ref.state === "missing") continue;
+    if (ref.state === "unknown") {
       reasons.push(`failed to check branch '${branch}'`);
       continue;
     }
 
-    const tipRes = await safeExec(io, [
-      "git",
-      "-C",
-      cloneDir,
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `refs/heads/${branch}`,
-    ]);
-    const tip = tipRes.code === 0 ? tipRes.stdout.trim() : "";
-    if (tip.length === 0) {
-      reasons.push(`branch '${branch}' tip could not be resolved`);
-      continue;
-    }
-
-    if (cloneHead.length > 0) {
-      const tipAncRes = await safeExec(io, [
-        "git",
-        "-C",
-        cloneDir,
-        "merge-base",
-        "--is-ancestor",
-        tip,
-        cloneHead,
-      ]);
-      if (tipAncRes.code !== 0) {
-        reasons.push(`branch '${branch}' is not merged into clone HEAD`);
-      }
+    const tip = ref.tip;
+    if (tip !== worktreeHead && !(await isHostLaneMerged(io, cloneDir, { ...opts, tip }))) {
+      reasons.push(`branch '${branch}' is not merged into a freshly fetched origin branch`);
     }
 
     const remoteCfgRes = await safeExec(io, [
@@ -984,10 +927,12 @@ async function hostPathExists(io, targetPath) {
  */
 export async function planGc(context, name, host, io, opts = {}) {
   const force = Boolean(opts.force);
+  const config = await context.config();
+  const configProject = !force && config.location ? await projectOf(context.local, context.cwd) : null;
   const pointers = (await listPointers(context)).filter((p) => p.host === name);
   /** @type {Map<string, Pointer>} */
   const activeByKey = new Map();
-  /** @type {Pointer[]} */
+  /** @type {typeof pointers} */
   const forgottenPointers = [];
 
   for (const ptr of pointers) {
@@ -1061,12 +1006,29 @@ export async function planGc(context, name, host, io, opts = {}) {
       let reasons;
       /** @type {string | null} */
       let targetBranch;
+      let mainBranch = config.main_branch;
       if (force) {
         action = "remove";
         reasons = [];
         targetBranch = entry.branch ?? entry.lane.branch ?? null;
       } else {
-        const safety = await evaluateOrphanSafety(io, cloneDir, entry.worktree, entry.lane.branch);
+        if (entry.lane.project !== configProject) {
+          const controllerRoot = forgottenPointer?.controllerRoot;
+          if (controllerRoot || configProject) {
+            const projectConfig = await loadConfig(context.local, {
+              configDir: context.dirs.config,
+              cwd: controllerRoot ?? context.dirs.config,
+            });
+            mainBranch = projectConfig.main_branch;
+          }
+        }
+        const safety = await evaluateOrphanSafety(
+          io,
+          cloneDir,
+          entry.worktree,
+          entry.lane.branch,
+          { base: entry.lane.base, mainBranch },
+        );
         action = safety.action;
         reasons = safety.reasons;
         targetBranch = safety.targetBranch;
@@ -1079,6 +1041,7 @@ export async function planGc(context, name, host, io, opts = {}) {
         worktree: entry.worktree,
         branch: entry.branch,
         targetBranch,
+        mainBranch,
         forgottenPointer,
         unrelatedForgottenPointer,
         action,
@@ -1766,7 +1729,10 @@ const gcSubcommand = {
       }
       let branchToRemove = item.targetBranch;
       if (!force) {
-        const fresh = await evaluateOrphanSafety(io, item.cloneDir, item.worktree, item.lane.branch);
+        const fresh = await evaluateOrphanSafety(io, item.cloneDir, item.worktree, item.lane.branch, {
+          base: item.lane.base,
+          mainBranch: item.mainBranch,
+        });
         if (fresh.action === "keep") {
           context.stdout.write(
             `  lane '${item.lane.handle}' (${item.worktree}) (kept without --force: ${fresh.reasons.join("; ")})\n`,
@@ -1790,7 +1756,7 @@ const gcSubcommand = {
             branch: branchToRemove,
             host: name,
           },
-          { hooks: false, keepBranch: false, checked: force },
+          { hooks: false, keepBranch: false, checked: force, base: item.lane.base, mainBranch: item.mainBranch },
         );
         if (item.unrelatedForgottenPointer) {
           await forgetPointer(context, item.unrelatedForgottenPointer);

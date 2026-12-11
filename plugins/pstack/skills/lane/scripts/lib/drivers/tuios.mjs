@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, join } from "node:path";
 import { LaneError } from "../errors.mjs";
 
@@ -26,7 +27,7 @@ import { LaneError } from "../errors.mjs";
  * }} TuiosRef
  */
 
-/** @typedef {{ marker: string, bootstrap?: string }} PaneStartup */
+/** @typedef {{ marker: string, prompt?: { script: string, source: boolean } }} PaneStartup */
 
 /**
  * @typedef {{
@@ -177,6 +178,7 @@ const SHELL_NAMES = new Set([
 const DEFAULT_TIMINGS = Object.freeze({
   commandTimeoutMs: 30_000,
   readyTimeoutMs: 30_000,
+  readyPollMs: 50,
   clockProbeTimeoutMs: 2_000,
   watchLivenessPollMs: 2_000,
 });
@@ -1513,14 +1515,6 @@ function buildStartupProgram(shell, text, marker) {
     '     else shell=$(command -v "$0") || shell=$(PATH=/usr/bin:/bin command -v "$0") || exit 127; fi ;;',
     'esac',
   ].join("\n");
-  if (name === "zsh") {
-    // Keep the command off the terminal input queue while zsh loads its profile
-    // and runs prompt hooks. The short source command enters the interactive shell.
-    const input = `_lane_release_${right}`;
-    const script = `exec 3<&-\nbuiltin printf '%s${right}\\n' ${left} && builtin read -r ${input} && unset ${input} || return 1\n${text}`;
-    const launcher = `${resolveShell}\nexec 3<<LANE_${right}\n$1\nLANE_${right}\nexec "$shell" -i`;
-    return ["/bin/sh", "-c", launcher, shell, script];
-  }
   if (name === "fish") return [shell, "-i", "-C", `${gate}; or exit 1\n${text}`];
   if (name === "nu" || name === "nushell") {
     return [shell, "-i", "-e", `${gate}\nif $env.LAST_EXIT_CODE != 0 { exit 1 }\n${text}`];
@@ -2020,6 +2014,43 @@ export function createDriver(deps = {}) {
   }
 
   /**
+   * Keep the terminal line short regardless of command size or the controller's
+   * temp path. A private directory also protects a partially transferred file.
+   * @param {string | null} host
+   * @param {string} script
+   */
+  async function stagePromptScript(host, script) {
+    const localDir = await mkdtemp(join(host === null ? "/tmp" : tmpdir(), "lane-tuios-"));
+    const id = randomBytes(12).toString("hex");
+    const localPath = join(localDir, `run-${id}`);
+    const removeLocal = () => rm(localDir, { recursive: true, force: true });
+    try {
+      await writeFile(localPath, script, { mode: 0o600 });
+      if (host === null) return { path: localPath, remove: removeLocal };
+
+      const remoteDir = `/tmp/lane-tuios-${id}`;
+      const path = `${remoteDir}/run`;
+      const created = await execInternal(host, ["mkdir", "-m", "700", remoteDir]);
+      if (created.code !== 0) throw new LaneError("error", `tuios startup staging failed: ${created.stderr.trim()}`);
+      const remove = async () => {
+        const result = await execInternal(host, ["rm", "-rf", remoteDir]);
+        if (result.code !== 0) throw new LaneError("error", `tuios startup cleanup failed: ${result.stderr.trim()}`);
+      };
+      try {
+        await driver.put(host, localPath, path);
+        await removeLocal();
+        return { path, remove };
+      } catch (err) {
+        await remove();
+        throw err;
+      }
+    } catch (err) {
+      await removeLocal();
+      throw err;
+    }
+  }
+
+  /**
    * @param {string} host
    * @param {AbortSignal} [signal]
    * @returns {Promise<number | null>}
@@ -2054,32 +2085,67 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string | null} host
+   * @param {{ session: string, window: string }} target
+   * @param {number} deadline
+   * @param {AbortSignal} signal
+   */
+  async function waitForPrompt(host, target, deadline, signal) {
+    while (Date.now() < deadline) {
+      signal.throwIfAborted();
+      const win = await transport.call(host, "get-window", target, {
+        signal, timeoutMs: Math.max(1, deadline - Date.now()),
+      });
+      if (win?.at_prompt === true) return;
+      await delay(Math.min(timings.readyPollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
+    }
+    throw new LaneError("error", `tuios window ${target.window} did not report a shell prompt within ${timings.readyTimeoutMs}ms (OSC 133 shell integration required)`);
+  }
+
+  /**
+   * @param {string | null} host
    * @param {string} session
    * @param {Array<{ windowId: string, startup: PaneStartup }>} tasks
    */
   async function startPanes(host, session, tasks) {
     const controller = new AbortController();
     const { signal } = controller;
-    try {
-      await Promise.all(tasks.map(async ({ windowId, startup }) => {
-        if (startup.bootstrap) {
+    const deadline = Date.now() + timings.readyTimeoutMs;
+    const preparing = tasks.map(async ({ windowId, startup }) => {
+      const target = { session, window: windowId };
+      let staged;
+      try {
+        if (startup.prompt) {
+          await waitForPrompt(host, target, deadline, signal);
+          signal.throwIfAborted();
+          staged = await stagePromptScript(host, startup.prompt.script);
+          signal.throwIfAborted();
+          const command = startup.prompt.source ? "." : "/bin/sh";
           await transport.call(host, "send-text", {
-            session, window: windowId, text: startup.bootstrap, paste: false, submit: true,
+            ...target, text: `${command} ${quotePosixSingle(staged.path)}`, paste: false, submit: true,
           }, { signal });
         }
         // tuios searches rendered rows; a soft wrap can split any pair of marker characters.
         const pattern = [...startup.marker].join("\\n?");
+        const remaining = Math.max(1, deadline - Date.now());
         await transport.call(host, "wait-for", {
-          session, window: windowId, condition: "window-output", pattern, timeout: timings.readyTimeoutMs,
-        }, { signal, timeoutMs: timings.readyTimeoutMs }).catch((err) => {
+          ...target, condition: "window-output", pattern, timeout: remaining,
+        }, { signal, timeoutMs: remaining }).catch((err) => {
           throw wrapTransportError(err, `tuios window ${windowId} waiting for its startup marker (deadline ${timings.readyTimeoutMs}ms)`);
         });
-      }));
+      } finally {
+        // The shell has the script open. Remove its name before release so the
+        // short command cannot replay it from history.
+        if (staged) await staged.remove();
+      }
+    });
+    try {
+      await Promise.all(preparing);
       await Promise.all(tasks.map(({ windowId }) =>
         transport.call(host, "send-keys", { session, window: windowId, keys: "Enter" }, { signal })
       ));
     } finally {
       controller.abort();
+      await Promise.allSettled(preparing);
     }
   }
 
@@ -2152,11 +2218,26 @@ export function createDriver(deps = {}) {
         if (pane.run && hostOs !== "windows") text = wrapForNonPosixShell(text, shell);
         const hasStartupProgram = POSIX_SHELLS.has(name) || WINDOWS_SHELLS.has(name) ||
           ["fish", "nu", "nushell", "csh", "tcsh"].includes(name);
-        if (!shell || !hasStartupProgram) {
-          throw new LaneError("error", `tuios cannot start a command in ${shell || "an unidentified shell"}: no startup program is available`);
-        }
-
         const marker = `lane${randomBytes(12).toString("hex")}`;
+        if (!shell || name === "zsh" || (name === "bash" && hostOs === "linux") || !hasStartupProgram) {
+          if (hostOs === "windows") {
+            throw new LaneError("error", `tuios cannot start a command in ${shell || "an unidentified shell"}: no startup program is available`);
+          }
+          const nativeShell = name === "zsh" || name === "bash";
+          const exportInShell = !nativeShell && !pane.run;
+          const source = nativeShell || exportInShell;
+          const builtin = nativeShell ? "builtin " : "";
+          const right = marker.slice(12);
+          const input = `_lane_release_${right}`;
+          const gate = `${builtin}printf '%s${right}\\n' ${marker.slice(0, 12)} && ${builtin}read -r ${input} && unset ${input}`;
+          // An env-only open must export in the pane's own shell. A child
+          // cannot change its parent, so acknowledge only after export succeeds.
+          const script = exportInShell
+            ? `${text} || return 1\n${gate}\n`
+            : `${gate} || ${source ? "return" : "exit"} 1\n${text}\n`;
+          verbFields.shell_integration = "auto";
+          return { verbFields, startup: { marker, prompt: { script, source } } };
+        }
         const command = buildStartupProgram(shell, text, marker);
         if (remoteEnv && name === "cmd") {
           const entries = validateArgvAndEnv(command, filteredEnv);
@@ -2164,8 +2245,7 @@ export function createDriver(deps = {}) {
         } else {
           verbFields.command = command;
         }
-        const startup = name === "zsh" ? { marker, bootstrap: "builtin source /dev/fd/3" } : { marker };
-        return { verbFields, startup };
+        return { verbFields, startup: { marker } };
       }
     }
     return { verbFields, startup: null };

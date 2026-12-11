@@ -956,13 +956,16 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
   });
 
   for (const shell of ["zsh", "bash"]) {
-    test(`open carries the ${shell} start command outside terminal input`, async () => {
+    test(`open keeps daemon-owned ${shell} startup and waits for the prompt before sending input`, async () => {
       const run = "echo " + "x".repeat(1500);
+      let polls = 0;
+      const promptSeenAtInput = [];
       const { transport, calls } = createFakeTransport({
         call(_host, verb) {
           if (verb === "list-windows") return { shell };
           if (verb === "new-window") return { window_id: "hook-pane" };
-          if (verb === "get-window") return { at_prompt: true };
+          if (verb === "get-window") return { at_prompt: ++polls >= 2 };
+          if (verb === "send-text" || verb === "send-keys") promptSeenAtInput.push(polls >= 2);
           return {};
         },
       });
@@ -970,28 +973,35 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       await driver.open(null, {
         name: "451-hook", cwd: "/work", mode: "session", windows: [{ panes: [{ run }] }],
       });
+      const opened = calls.find(({ verb }) => verb === "new-window");
+      expect(opened.params.command).toBeUndefined();
       const typed = calls.filter(({ verb }) => verb === "send-text").map(({ params }) => params.text);
-      expect(typed).toEqual(shell === "zsh" ? ["builtin source /dev/fd/3"] : []);
-      expect(calls.find(({ verb }) => verb === "new-window").params.command.join("\n")).toContain(run);
-      expect(calls.filter(({ verb }) => verb === "send-keys").map(({ params }) => params.keys)).toEqual(["Enter"]);
+      expect(typed).toHaveLength(1);
+      expect(Buffer.byteLength(typed[0])).toBeLessThan(1024);
+      expect(typed[0]).not.toContain(run);
+      expect(promptSeenAtInput.every(Boolean)).toBe(true);
     });
   }
 
   for (const shell of [null, "unrecognized-shell"]) {
-    test(`open rolls back when it cannot start a command in ${shell ?? "an unspecified shell"}`, async () => {
+    test(`open respects the prompt mark in ${shell ?? "an unspecified shell"}`, async () => {
       const { transport, calls } = createFakeTransport({
         call(_host, verb) {
           if (verb === "list-windows") return { shell };
+          if (verb === "new-window") return { window_id: "unrecognized" };
           if (verb === "get-window") return { at_prompt: true };
           return {};
         },
       });
-      const driver = createDriver({ transport, env: {} });
-      await expect(driver.open(null, {
-        name: "451-unsupported", cwd: "/work", mode: "session", windows: [{ panes: [{ run: "echo started" }] }],
-      })).rejects.toThrow(/shell/i);
-      expect(calls.some(({ verb }) => verb === "send-text" || verb === "send-keys")).toBe(false);
-      expect(calls.filter(({ verb }) => verb === "kill-session").map(({ params }) => params.session)).toEqual(["451-unsupported"]);
+      const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "linux" } });
+      await driver.open(null, {
+        name: "451-unrecognized", cwd: "/work", mode: "session", windows: [{ panes: [{ run: "echo started" }] }],
+      });
+      expect(calls.find(({ verb }) => verb === "new-window").params.command).toBeUndefined();
+      expect(calls.findIndex(({ verb }) => verb === "get-window")).toBeGreaterThan(-1);
+      expect(calls.findIndex(({ verb }) => verb === "send-text")).toBeGreaterThan(
+        calls.findIndex(({ verb }) => verb === "get-window"),
+      );
     });
   }
 
@@ -1887,6 +1897,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       call(_host, verb) {
         if (verb === "split-window") return { window_id: "child" };
         if (verb === "list-windows") return { shell: "zsh" };
+        if (verb === "get-window") return { at_prompt: true };
         if (verb === "wait-for") throw rpcError("timeout", "timed out waiting for output");
         return {};
       },
@@ -2257,12 +2268,21 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
 
   test("open handles all-9-workspaces-occupied fallback, env.TUIOS_SESSION priority, and remote default-shell env export", async () => {
     let wSeq = 0;
+    let uploadedScript = "";
+    let uploadPath = "";
     const occupiedWorkspaces = Array.from({ length: 9 }, (_, i) => ({
       workspace: i + 1,
       window_count: 1,
       name: `ws-${i + 1}`,
     }));
     const { transport, calls } = createFakeTransport({
+      cli(args) {
+        if (args[0] === "cp") {
+          uploadPath = args[4];
+          uploadedScript = readFileSync(uploadPath, "utf8");
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
       call(h, verb, params) {
         if (verb === "list-sessions") {
           return { sessions: [{ name: "env-sess" }, { name: "def-sess" }] };
@@ -2317,7 +2337,9 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     });
     const remote = calls.find((c) => c.host === "linux-box" && c.verb === "new-window");
     expect(remote.params.session).toBe("def-sess");
-    expect(remote.params.command.join("\n")).toContain("export FOO='bar baz'");
+    expect(remote.params.command).toBeUndefined();
+    expect(uploadedScript).toContain("export FOO='bar baz'");
+    expect(await Bun.file(uploadPath).exists()).toBe(false);
   });
 
   test("remote status probes remote clock once when agent_state_at is zero and caches offset", async () => {
@@ -2835,7 +2857,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       async call(_host, verb, params, opts) {
         if (verb === "new-window") return { window_id: "first" };
         if (verb === "split-window") return { window_id: "second" };
-        if (verb === "list-windows") return { shell: "bash" };
+        if (verb === "list-windows") return { shell: "dash" };
         if (verb === "wait-for" && params.window === "first") throw rpcError("timeout", "not ready");
         if (verb === "wait-for" && params.window === "second") {
           await new Promise((resolve) => opts.signal.addEventListener("abort", resolve, { once: true }));
@@ -4394,7 +4416,7 @@ test.skipIf(!localTuios.available || process.platform === "win32")(
           { argv: ["/bin/sh", "-c", "echo started > ran; sleep 20"] },
           { split: "horizontal", run: "echo sibling" },
         ] }],
-      })).rejects.toThrow(/startup marker/i);
+      })).rejects.toThrow(/prompt/i);
       expect(await Bun.file(join(dir, "ran")).exists()).toBe(false);
     } finally {
       const { sessions } = await rawTuiosCall(socket, "list-sessions");
@@ -4558,6 +4580,22 @@ test.skipIf(!localTuios.available || !Bun.which("dash")).each(["dash", "sh"])(
   25_000,
 );
 
+/** Use the daemon's native zsh startup whenever it is configured as the default. */
+function liveZshTransport(socket, shell) {
+  let useDefaultShell = false;
+  return createFakeTransport({
+    async call(_host, verb, params) {
+      if (verb === "new-window" && !params.command && !useDefaultShell) {
+        params = { ...params, command: [shell, "-i"] };
+      }
+      const reply = await rawTuiosCall(socket, verb, params);
+      if (verb !== "list-windows") return reply;
+      useDefaultShell = typeof reply.shell === "string" && basename(reply.shell) === "zsh";
+      return { ...reply, shell };
+    },
+  }).transport;
+}
+
 test.skipIf(!localTuios.available || !Bun.which("zsh"))(
   "live tuios runs a 1500-byte zsh command once with an appended precmd hook",
   async () => {
@@ -4565,13 +4603,7 @@ test.skipIf(!localTuios.available || !Bun.which("zsh"))(
     const shell = /** @type {string} */ (Bun.which("zsh"));
     const dir = await mkdtemp(join(tmpdir(), "451-precmd-"));
     const name = `451-precmd-${randomBytes(5).toString("hex")}`;
-    const { transport } = createFakeTransport({
-      async call(_host, verb, params) {
-        if (verb === "new-window" && !params.command) params = { ...params, command: [shell, "-i"] };
-        const reply = await rawTuiosCall(socket, verb, params);
-        return verb === "list-windows" ? { ...reply, shell } : reply;
-      },
-    });
+    const transport = liveZshTransport(socket, shell);
     const driver = createDriver({ transport, env: {} });
     try {
       await writeFile(join(dir, ".zshrc"), [
@@ -4610,4 +4642,38 @@ test.skipIf(!localTuios.available || !Bun.which("zsh"))(
     }
   },
   15_000,
+);
+
+test.skipIf(!localTuios.available || !Bun.which("zsh"))(
+  "live tuios waits for a terminal-reading zsh profile before startup input",
+  async () => {
+    const socket = /** @type {string} */ (localTuios.socket);
+    const shell = /** @type {string} */ (Bun.which("zsh"));
+    const dir = await mkdtemp(join(tmpdir(), "451-profile-read-"));
+    const name = `451-profile-read-${randomBytes(5).toString("hex")}`;
+    const transport = liveZshTransport(socket, shell);
+    const driver = createDriver({ transport, env: {}, timings: { readyTimeoutMs: 2500 } });
+    try {
+      await writeFile(join(dir, ".zshrc"), [
+        "IFS= read -r -t 0.25 consumed",
+        'print -r -- "$consumed" >> profile-input',
+        "announce_prompt() { printf '\\033]133;A\\007'; }",
+        "precmd_functions+=(announce_prompt)",
+      ].join("\n"));
+      await driver.open(null, {
+        name, cwd: dir, mode: "session", focus: false, env: { ZDOTDIR: dir, HOME: dir },
+        windows: [{ panes: [{ run: "echo ran >> starts" }] }],
+      });
+      const starts = Bun.file(join(dir, "starts"));
+      const deadline = Date.now() + 3000;
+      while (!(await starts.exists()) && Date.now() < deadline) await Bun.sleep(20);
+      expect(readFileSync(join(dir, "profile-input"), "utf8")).toBe("\n");
+      expect(readFileSync(join(dir, "starts"), "utf8")).toBe("ran\n");
+    } finally {
+      const { sessions } = await rawTuiosCall(socket, "list-sessions");
+      if (sessions.some((s) => s.name === name)) await rawTuiosCall(socket, "kill-session", { session: name });
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  10_000,
 );

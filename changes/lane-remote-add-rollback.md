@@ -1,1 +1,0 @@
-When a remote `lane add` fails before saving the lane record, rollback now groups Git operations on the host. This reduces round trips while removing the failed worktree, its trust entries, and any branch created by the add.

@@ -1,1 +1,0 @@
-- Cut `herdr` remote `exec()` SSH round trips by 2 per call after warmup (skipping `api snapshot` and `pane read` while keeping `waitForPaneShell` readiness checks) by caching the host's exec workspace ID per driver instance with stale-workspace retry and reusing non-truncated `pane wait-output` read text with fallback to `pane read` on truncated or corrupt payloads.

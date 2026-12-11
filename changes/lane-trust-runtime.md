@@ -1,1 +1,0 @@
-Lane keeps trust store writes locked when the node shim on PATH fails or disappears and the host can run lane's JavaScript runtime. Windows PowerShell 5.1 reports publisher errors without progress XML.

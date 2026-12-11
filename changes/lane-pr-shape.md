@@ -1,1 +1,0 @@
-The lane tool's shared `Pr` type now also carries a pull request's target branch (`base`), draft flag (`draft`), head repository owner (`headOwner`), `title`, and `author`. These are the values that `add --pr` and `list` read from GitHub in the Workrex commands they carry over. The existing fields are unchanged.

@@ -1,1 +1,0 @@
-Switch `README.md`, `docs/reference.md`, and `CONTEXT.md` from Workrex to `lane` and link to `plugins/pstack/skills/lane/SKILL.md`. Replace the private machine name example in `docs/reference.md` with a generic remote host role.

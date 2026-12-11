@@ -1,1 +1,0 @@
-- Keep the child shell identity in `drivers/rex.mjs` `typePaneRun()` when a startup helper runs in the foreground (preventing PowerShell commands from being wrapped in `sh -c`) and export `formatNodeRun` from `drivers/contract.mjs` so the real-Rex conformance test quotes `stayAliveRun` for PowerShell on Windows.

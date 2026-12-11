@@ -23,7 +23,6 @@ const pollScript = join(scriptsDir, "poll.sh");
 const remoteRexScript = join(scriptsDir, "remote-rex.sh");
 const waitLatenessScript = join(scriptsDir, "wait-lateness.py");
 const skillDocPath = join(skillRoot, "SKILL.md");
-const changeFragmentPath = join(repoRoot, "changes/add-remote-lanes-skill.md");
 
 const LEGACY_TOOL_PATTERN = new RegExp(`\\b${["work", "rex"].join("")}\\b`, "gi");
 
@@ -1102,9 +1101,9 @@ describe("privacy and packaging checks", () => {
     }
   });
 
-  test("all bundled remote-lanes files and change fragment pass privacy and LF checks", () => {
-    const files = [...walkFiles(skillRoot), changeFragmentPath];
-    expect(files.length).toBeGreaterThanOrEqual(10);
+  test("all bundled remote-lanes files pass privacy and LF checks", () => {
+    const files = walkFiles(skillRoot);
+    expect(files.length).toBeGreaterThanOrEqual(9);
 
     for (const file of files) {
       const text = readFileSync(file, "utf8");

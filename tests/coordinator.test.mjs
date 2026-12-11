@@ -14,7 +14,6 @@ import {
   slashCommands,
   strayModelSlugs,
 } from "../tools/generate.mjs";
-import { parseFragment } from "../tools/release.mjs";
 import { validateProsePaths, validateSkillsTree } from "../tools/validate-skills.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -23,8 +22,6 @@ const SKILL_REL_PATH = "plugins/pstack/skills/coordinator/SKILL.md";
 const SKILL_PATH = join(REPO_ROOT, SKILL_REL_PATH);
 const REFERENCE_PATH = join(REPO_ROOT, "docs/reference.md");
 const MUSE_MANIFEST_PATH = join(REPO_ROOT, "plugins/pstack/.muse-plugin/plugin.json");
-const FRAGMENT_NAME = "add-coordinator-skill.md";
-const FRAGMENT_PATH = join(REPO_ROOT, "changes", FRAGMENT_NAME);
 
 const skillText = readFileSync(SKILL_PATH, "utf8");
 
@@ -212,13 +209,6 @@ describe("coordinator skill packaging and generator invariants", () => {
       enabledDefault: true,
     });
   });
-
-  test("changelog fragment passes parseFragment", () => {
-    const fragmentText = readFileSync(FRAGMENT_PATH, "utf8");
-    const parsed = parseFragment(FRAGMENT_NAME, fragmentText);
-    expect(parsed.name).toBe(FRAGMENT_NAME);
-    expect(parsed.body).toContain("coordinator");
-  });
 });
 
 const GENERIC_REMOTE_HOSTS = new Set(["linux-host", "macos-host", "windows-host", "<host>", "local"]);
@@ -249,7 +239,6 @@ function assertPrivateInfoAbsent(text, label) {
 describe("coordinator skill privacy and migration hygiene", () => {
   test("contains no workrex references, private accounts, local or ~user paths, non-generic hosts, or past-run dates", () => {
     assertPrivateInfoAbsent(skillText, "coordinator/SKILL.md");
-    assertPrivateInfoAbsent(readFileSync(FRAGMENT_PATH, "utf8"), `changes/${FRAGMENT_NAME}`);
   });
 });
 

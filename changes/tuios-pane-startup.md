@@ -1,0 +1,1 @@
+The tuios lane driver now waits for the shell to finish starting before it submits a pane command. Shells that print early or take several seconds to load can run the command once. If the shell never signals readiness, the driver reports a timeout and removes the panes it opened.

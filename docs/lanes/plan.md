@@ -809,6 +809,8 @@ Rerun `git grep -il workrex` when filing them, and check each file for a test th
 
 The switch lands on `main` only after gate 2 passes, so callers switch only after both gates. Then `lane migrate` runs on each host, copies of the lane skills outside the repo are removed, a search of each host for the old name comes back empty, the migrate command is deleted, and the owner gets one message with the evidence from both gates.
 
+The one-time `lane migrate` command was deleted after the migration ran on every host.
+
 ## Rules for every unit
 
 - Edit only the files your unit owns. Units 1 to 45 edit no file that upstream owns. Upstream is the repository `tools/upstream.json` names, whose files `tools/sync.mjs` rewrites. A switch unit edits only the lines that name Workrex.

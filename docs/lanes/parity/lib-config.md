@@ -61,7 +61,7 @@ This reference documents the `lane` configuration library against Workrex at tag
 |---|---|---|
 | User config | `<configDir>/config.yaml`, falling back to `<configDir>/config.yml` when `config.yaml` is absent. | `carry` |
 | Project config | Nearest `.lane.yaml` or `.lane.yml` walking from `cwd` to worktree root, then main worktree root for a linked worktree with none (Workrex uses `.workrex.yaml` and `.workrex.yml`). | `carry` |
-| Legacy `~/.config/workrex/` fallback | Handled by `lane migrate` (unit 29), not `loadConfig`. | `drop` |
+| Legacy `~/.config/workrex/` fallback | The one-time migration handled this fallback in unit 29. | `drop` |
 
 ### Workrex config keys
 
@@ -104,7 +104,7 @@ Every field of `Config` in Workrex `src/config.rs` (lines 899 to 1075), its defa
 | `prompt_file_only` | `false` | `src/command/add.rs`, `src/workflow/open.rs` | `project ?? user ?? false` | `carry` |
 | `agents` | `{}` | `src/config.rs:3056`, `src/multiplexer/agent.rs` | User config only (ignored in project file); string shorthand normalized to `{ command, type: null, args: [], env: {} }` | `carry` |
 | `sandbox` | n/a | `src/sandbox/` | n/a | `drop` (container and Lima sandbox are not rebuilt) |
-| `remotes` | `{}` | `src/remote/mod.rs` | n/a | `drop` (replaced by `hosts` in `lane`; `lane migrate` reports unmapped remotes) |
+| `remotes` | `{}` | `src/remote/mod.rs` | n/a | `drop` (replaced by `hosts` in `lane`) |
 | `placement` | `null` | `src/remote/mod.rs:226` | `project ?? user`, trimmed (`""` becomes `null`) | `carry` |
 
 ### Lane-only config keys

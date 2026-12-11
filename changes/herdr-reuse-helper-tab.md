@@ -1,0 +1,1 @@
+Remote `lane` commands using herdr now reuse one helper tab per host for repeated commands and file transfers. Larger file transfers also use fewer round trips. Remote parity checks use the common 90-second timeout again.

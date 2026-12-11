@@ -9,9 +9,11 @@ import { LaneError } from "../errors.mjs";
 import {
   defaultBranch,
   gitDir,
+  hostBranchTip,
   inspectPath,
   isAbsolutePathAnyOs,
   isClean,
+  isHostLaneMerged,
   isMerged,
   localBranchExists,
   mainWorktreeRoot,
@@ -54,6 +56,7 @@ import { removeLane } from "../teardown.mjs";
  * @property {string} repo
  * @property {string} worktree
  * @property {string | null} branch
+ * @property {string | null} base
  * @property {string | null} head
  * @property {boolean} isMain
  * @property {boolean} isDefaultBranch
@@ -407,7 +410,7 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
     try {
       defaultBranchName = await defaultBranch(io, repo);
     } catch (err) {
-      if (err instanceof LaneError && err.message.includes("no commits yet")) {
+      if (err instanceof LaneError && (host !== "local" || err.message.includes("no commits yet"))) {
         defaultBranchName = null;
       } else {
         throw err;
@@ -447,16 +450,23 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
 
     const defaultShortBranch =
       defaultBranchName !== null ? shortBranchName(defaultBranchName) : null;
+    const unknownRemoteDefault = host !== "local" && !lane && defaultBranchName === null;
     const isDefaultBranch = Boolean(
-      wt.branch &&
-        defaultBranchName !== null &&
-        (wt.branch === defaultBranchName || wt.branch === defaultShortBranch),
+      wt.branch && (unknownRemoteDefault || wt.branch === defaultBranchName || wt.branch === defaultShortBranch),
     );
     let corrupt = false;
 
     /** @type {MergeState} */
     let mergeState = "unmerged";
-    if (wt.branch && defaultBranchName !== null) {
+    if (host !== "local") {
+      if (wt.branch && wt.head && await isHostLaneMerged(io, repo, {
+        tip: wt.head,
+        base: lane?.base,
+        mainBranch: config.main_branch,
+      })) {
+        mergeState = "merged";
+      }
+    } else if (wt.branch && defaultBranchName !== null) {
       let mergedInGit = false;
       try {
         mergedInGit = await isMerged(io, repo, { branch: wt.branch, into: defaultBranchName });
@@ -518,6 +528,7 @@ async function inspectHost(context, { host, io, repo, config, prs, pointerMap })
       repo,
       worktree: wt.path,
       branch: wt.branch,
+      base: host === "local" ? defaultBranchName : lane?.base ?? null,
       head: wt.head,
       isMain: wt.isMain,
       isDefaultBranch,
@@ -632,17 +643,17 @@ function formatReport(entries, lanesOnly) {
  * @param {string} repo
  * @param {string} worktree
  * @param {string | null} branch
+ * @param {string} host
  * @returns {Promise<boolean>}
  */
-async function isRemovalAlreadyComplete(io, repo, worktree, branch) {
+async function isRemovalAlreadyComplete(io, repo, worktree, branch, host) {
   try {
     const state = await inspectPath(io, worktree);
     const treeGone = state === "missing" || (await probeGitDir(io, worktree)) === null;
     if (!treeGone) return false;
-    if (branch !== null && (await localBranchExists(io, repo, branch))) {
-      return false;
-    }
-    return true;
+    if (branch === null) return true;
+    if (host === "local") return !(await localBranchExists(io, repo, branch));
+    return (await hostBranchTip(io, repo, branch)).state === "missing";
   } catch {
     return false;
   }
@@ -805,7 +816,15 @@ export const command = {
 
     for (const entry of allEntries) {
       const classification = classifyWorktree(entry, { minAgeSecs, lanesOnly });
-      if (!classification.eligible) continue;
+      if (!classification.eligible) {
+        if (entry.host !== "local" && entry.mergeState === "unmerged" && !entry.isMain &&
+            (!lanesOnly || entry.lane)) {
+          context.stdout.write(
+            `Kept ${entry.worktree} (${entry.host}): unmerged into a freshly fetched origin branch.\n`,
+          );
+        }
+        continue;
+      }
 
       const label = entry.lane ? entry.lane.handle : entry.worktree;
       const branchLabel = entry.branch ?? "(detached)";
@@ -824,6 +843,8 @@ export const command = {
             hooks: true,
             keepBranch: false,
             checked: false,
+            base: entry.base,
+            mainBranch: config.main_branch,
             ...(classification.squashMerged ? { squashMerged: true } : {}),
           },
         );
@@ -831,7 +852,7 @@ export const command = {
           `Removed ${label} (${entry.host}) branch=${branchLabel} commit=${commitLabel}\n`,
         );
       } catch (err) {
-        if (await isRemovalAlreadyComplete(entry.io, entry.repo, entry.worktree, entry.branch)) {
+        if (await isRemovalAlreadyComplete(entry.io, entry.repo, entry.worktree, entry.branch, entry.host)) {
           if (entry.lane) {
             await removePointer(context, entry.lane).catch(() => {});
           }

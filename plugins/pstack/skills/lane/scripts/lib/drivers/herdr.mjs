@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { fork, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
@@ -33,6 +33,7 @@ import { LaneError } from "../errors.mjs";
  *   stderr: string,
  *   timedOut?: boolean,
  *   spawnError?: string,
+ *   createGuard?: { release: () => void, abandon: () => void },
  * }} TransportResult
  */
 
@@ -53,7 +54,7 @@ import { LaneError } from "../errors.mjs";
 
 /**
  * @typedef {{
- *   run: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal }) => Promise<TransportResult>,
+ *   run: (args: string[], opts?: { timeoutMs?: number, signal?: AbortSignal, background?: boolean }) => Promise<TransportResult>,
  *   connectSocket: (socketPath: string, requestObj: Record<string, unknown>, handlers?: SocketHandlers) => SocketHandle,
  * }} HerdrTransport
  */
@@ -157,6 +158,7 @@ const DEFAULT_TIMINGS = Object.freeze({
   commandTimeoutMs: 30_000,
   execWaitMs: 120_000,
   execWaitGraceMs: 15_000,
+  helperLeaseMs: 60_000,
   readyTimeoutMs: 4_000,
   readyPollMs: 50,
   pasteSettleMs: 100,
@@ -166,68 +168,163 @@ const DEFAULT_TIMINGS = Object.freeze({
   clockProbeTimeoutMs: 10_000,
 });
 
-const REMOTE_PUT_CHUNK_B64_LEN = 16_384;
+// Pane input goes directly to the raw-mode worker. Leave room for metadata
+// below the controller's CreateProcess limit (32K) or Linux argv limit (128 KiB).
+const REMOTE_PUT_CHUNK_B64_LEN = process.platform === "win32" ? 24_576 : 98_304;
+// cmd.exe drops inherited environment variables over 8191 characters.
+const INITIAL_REQUEST_LIMIT = 8_000;
+const PANE_INPUT_LIMIT = process.platform === "win32" ? 28_672 : 122_880;
 const REMOTE_EXEC_CHUNK_B64_LEN = 32_768;
+const EXEC_REQ_PREFIX = "__LHREQ__";
 
 // Constant shell-agnostic expressions that work identically in node -e, bun -e,
 // POSIX sh/bash/zsh, fish, nu, csh/tcsh, PowerShell, and cmd.exe.
 // String.fromCharCode(114,101,113,117,105,114,101) === "require" avoids inner quotes.
 const EXEC_BOOTSTRAP_EXPR =
   "Function(String.fromCharCode(114,101,113,117,105,114,101),Buffer.from(process.env.LANE_HERDR_S,process.env.LANE_HERDR_E).toString())(require)";
-const EXEC_CHUNK_BOOTSTRAP_EXPR =
-  "Function(String.fromCharCode(114,101,113,117,105,114,101),Buffer.from(process.env.LANE_HERDR_R,process.env.LANE_HERDR_E).toString())(require)";
 const ARGV_BOOTSTRAP_EXPR =
   "Function(String.fromCharCode(114,101,113,117,105,114,101),Buffer.from(process.env.LANE_HERDR_ARGV_S,process.env.LANE_HERDR_E).toString())(require)";
 
 const REMOTE_EXEC_SCRIPT = [
-  'const { spawnSync } = require("node:child_process");',
+  'const { execFile } = require("node:child_process");',
   'const fs = require("node:fs");',
   'const os = require("node:os");',
   'const path = require("node:path");',
-  'const p = JSON.parse(Buffer.from(process.env.LANE_HERDR_P, "base64").toString("utf8"));',
-  "const baseEnv = Object.assign({}, process.env);",
-  "delete baseEnv.LANE_HERDR_S; delete baseEnv.LANE_HERDR_R; delete baseEnv.LANE_HERDR_P; delete baseEnv.LANE_HERDR_E;",
-  "const env = p.env ? Object.assign(baseEnv, p.env) : baseEnv;",
-  "const opts = { cwd: p.cwd, env, shell: false, maxBuffer: 64 * 1024 * 1024 };",
-  'if (typeof p.timeoutMs === "number" && p.timeoutMs > 0) opts.timeout = p.timeoutMs;',
-  "const r = spawnSync(p.argv[0], p.argv.slice(1), opts);",
-  'const timedOut = Boolean(r.error && r.error.code === "ETIMEDOUT");',
-  'const spawnError = r.error && !timedOut ? (r.error.message || String(r.error)) : null;',
-  "const out = {",
-  '  code: typeof r.status === "number" ? r.status : null,',
-  "  signal: r.signal || null,",
-  '  stdout: r.stdout ? Buffer.from(r.stdout).toString("utf8") : "",',
-  '  stderr: r.stderr ? Buffer.from(r.stderr).toString("utf8") : "",',
-  "  timedOut,",
-  "  spawnError,",
-  "};",
-  'const b64 = Buffer.from(JSON.stringify(out), "utf8").toString("base64");',
-  'const maxInline = typeof p.maxInlineB64 === "number" && p.maxInlineB64 > 0 ? p.maxInlineB64 : 32768;',
-  "if (b64.length <= maxInline) {",
-  '  process.stdout.write(p.startSentinel + b64 + p.endSentinel + "\\n");',
-  "} else {",
-  '  const file = path.join(os.tmpdir(), "lane-herdr-exec-" + p.token + ".b64");',
-  '  fs.writeFileSync(file, b64, { encoding: "utf8", mode: 0o600 });',
-  '  const ptr = Buffer.from(JSON.stringify({ __laneHerdrFile: file, len: b64.length }), "utf8").toString("base64");',
-  '  process.stdout.write(p.startSentinel + ptr + p.endSentinel + "\\n");',
+  "const tempFiles = new Set();",
+  "let child;",
+  "function expire() {",
+  '  if (child) child.kill("SIGKILL");',
+  "  process.exit(0);",
   "}",
-].join("\n");
-
-const REMOTE_EXEC_READ_CHUNK_SCRIPT = [
-  'const fs = require("node:fs");',
-  "const raw = process.argv[process.argv.length - 1];",
-  'const req = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));',
-  "if (req.unlinkOnly) {",
-  "  try { fs.unlinkSync(req.file); } catch {}",
-  '  process.stdout.write(req.start + req.end + "\\n");',
-  "} else {",
+  "const lease = setTimeout(expire, Number(process.env.LANE_HERDR_LEASE));",
+  'process.on("SIGHUP", expire);',
+  'process.on("SIGTERM", expire);',
+  "function removeTemp(file) {",
+  '  try { fs.unlinkSync(file); } catch (e) { if (e.code !== "ENOENT") return; }',
+  "  tempFiles.delete(file);",
+  "}",
+  'process.on("exit", () => { for (const file of tempFiles) removeTemp(file); });',
+  "const cleanBaseEnv = Object.assign({}, process.env);",
+  "delete cleanBaseEnv.LANE_HERDR_LEASE;",
+  "delete cleanBaseEnv.LANE_HERDR_S; delete cleanBaseEnv.LANE_HERDR_R; delete cleanBaseEnv.LANE_HERDR_P; delete cleanBaseEnv.LANE_HERDR_D; delete cleanBaseEnv.LANE_HERDR_E;",
+  "function writeFramed(start, end, obj, token, maxInline) {",
+  '  const b64 = Buffer.from(JSON.stringify(obj), "utf8").toString("base64");',
+  '  const limit = typeof maxInline === "number" && maxInline > 0 ? maxInline : 32768;',
+  "  if (!token || b64.length <= limit) {",
+  '    process.stdout.write(start + b64 + end + "\\n");',
+  "  } else {",
+  '    const file = path.join(os.tmpdir(), "lane-herdr-exec-" + token + ".b64");',
+  "    tempFiles.add(file);",
+  "    try {",
+  '      fs.writeFileSync(file, b64, { encoding: "utf8", mode: 0o600 });',
+  "    } catch (err) {",
+  "      writeFramed(start, end, { workerError: String(err) });",
+  "      return;",
+  "    }",
+  '    const ptr = Buffer.from(JSON.stringify({ __laneHerdrFile: file, len: b64.length }), "utf8").toString("base64");',
+  '    process.stdout.write(start + ptr + end + "\\n");',
+  "  }",
+  "}",
+  "function handleExec(p) {",
+  "  const env = p.env ? Object.assign({}, cleanBaseEnv, p.env) : cleanBaseEnv;",
+  '  const opts = { cwd: p.cwd, env, shell: false, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 };',
+  "  let timedOut = false;",
+  "  let deadline;",
+  "  child = execFile(p.argv[0], p.argv.slice(1), opts, (err, stdout, stderr) => {",
+  "    clearTimeout(deadline);",
+  "    child = null;",
+  "    writeFramed(p.startSentinel, p.endSentinel, {",
+  '      code: err ? (typeof err.code === "number" ? err.code : null) : 0,',
+  "      signal: err?.signal || null,",
+  '      stdout: stdout.toString("utf8"), stderr: stderr.toString("utf8"), timedOut,',
+  '      spawnError: typeof err?.code === "string" && !timedOut ? err.message : null,',
+  "    }, p.token, p.maxInlineB64);",
+  "  });",
+  "  child.stdin?.end();",
+  "  if (p.timeoutMs > 0) {",
+  '    deadline = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, p.timeoutMs);',
+  "  }",
+  "}",
+  "function handleReadChunk(req) {",
   '  const fd = fs.openSync(req.file, "r");',
   "  const buf = Buffer.alloc(req.len);",
   "  let n = 0;",
   "  try { n = fs.readSync(fd, buf, 0, req.len, req.offset); } finally { fs.closeSync(fd); }",
-  "  if (req.unlink) { try { fs.unlinkSync(req.file); } catch {} }",
+  "  if (req.unlink) removeTemp(req.file);",
   '  process.stdout.write(req.start + buf.subarray(0, n).toString("utf8") + req.end + "\\n");',
   "}",
+  "function handlePut(meta, dataB64) {",
+  "  const tmp = path.join(path.dirname(meta.dst), meta.tmp);",
+  "  try {",
+  '    if (dataB64.length !== meta.length) throw new Error("incomplete put chunk");',
+  '    const buf = Buffer.from(dataB64, "base64");',
+  "    if (meta.isFirst) {",
+  "      fs.mkdirSync(path.dirname(meta.dst), { recursive: true });",
+  "      tempFiles.add(tmp);",
+  "      fs.writeFileSync(tmp, buf);",
+  "    } else {",
+  '      if (!tempFiles.has(tmp)) throw new Error("put worker lost before transfer completed");',
+  "      fs.appendFileSync(tmp, buf);",
+  "    }",
+  "    if (meta.isLast) {",
+  '      if (typeof meta.mode === "number" && process.platform !== "win32") { try { fs.chmodSync(tmp, meta.mode); } catch {} }',
+  "      fs.renameSync(tmp, meta.dst);",
+  "      tempFiles.delete(tmp);",
+  "    }",
+  '    writeFramed(meta.startSentinel, meta.endSentinel, { code: 0, stdout: "", stderr: "" });',
+  "  } catch (e) {",
+  '    if (tempFiles.has(tmp)) removeTemp(tmp);',
+  '    writeFramed(meta.startSentinel, meta.endSentinel, { code: 1, stdout: "", stderr: (e && e.message) ? e.message : String(e) });',
+  "  }",
+  "}",
+  "function handleUnlink(meta) {",
+  "  removeTemp(meta.file ?? path.join(path.dirname(meta.dst), meta.tmp));",
+  '  writeFramed(meta.startSentinel, meta.endSentinel, { code: 0, stdout: "", stderr: "" });',
+  "}",
+  "function dispatch(kind, metaB64, dataB64) {",
+  '  const meta = JSON.parse(Buffer.from(metaB64, "base64url").toString("utf8"));',
+  '  if (kind === "E") handleExec(meta);',
+  '  else if (kind === "R") handleReadChunk(meta);',
+  '  else if (kind === "P") handlePut(meta, dataB64 || "");',
+  '  else if (kind === "U") handleUnlink(meta);',
+  '  else if (kind === "H") writeFramed(meta.startSentinel, meta.endSentinel, {});',
+  "}",
+  "if (process.env.LANE_HERDR_P) {",
+  "  const initRaw = process.env.LANE_HERDR_P;",
+  '  const initData = process.env.LANE_HERDR_D || "";',
+  "  try {",
+  "    if (process.stdin.isTTY) process.stdin.setRawMode(true);",
+  "    dispatch(initRaw[0], initRaw.slice(2), initData);",
+  "  } catch (err) {",
+  '    const meta = JSON.parse(Buffer.from(initRaw.slice(2), "base64").toString());',
+  "    writeFramed(meta.startSentinel, meta.endSentinel, { workerError: String(err) });",
+  "    return;",
+  "  }",
+  "}",
+  'let buf = "";',
+  "process.stdin.resume();",
+  'process.stdin.setEncoding("utf8");',
+  'process.stdin.on("data", (chunk) => {',
+  "  lease.refresh();",
+  // A heartbeat can arrive between fragments; neither base64 alphabet contains a period.
+  '  buf += chunk.replaceAll(".", "");',
+  "  const parts = buf.split(/[\\r\\n]+/);",
+  '  buf = parts.pop() || "";',
+  "  for (const line of parts) {",
+  `    const idx = line.indexOf("${EXEC_REQ_PREFIX}");`,
+  "    if (idx < 0) continue;",
+  `    const body = line.slice(idx + ${EXEC_REQ_PREFIX.length});`,
+  '    if (body.length < 3 || body[1] !== ":") continue;',
+  "    const kind = body[0];",
+  "    const rest = body.slice(2);",
+  '    const sep = rest.indexOf(":");',
+  "    try {",
+  '      if (sep >= 0) dispatch(kind, rest.slice(0, sep), rest.slice(sep + 1));',
+  '      else dispatch(kind, rest, "");',
+  '    } catch (err) { process.stderr.write(String(err)); process.exit(1); }',
+  "  }",
+  "});",
+  'process.stdin.on("end", expire);',
 ].join("\n");
 
 const ARGV_LAUNCHER_SCRIPT = [
@@ -241,7 +338,6 @@ const ARGV_LAUNCHER_SCRIPT = [
 ].join("\n");
 
 const REMOTE_EXEC_SCRIPT_B64 = Buffer.from(REMOTE_EXEC_SCRIPT, "utf8").toString("base64");
-const REMOTE_EXEC_READ_CHUNK_SCRIPT_B64 = Buffer.from(REMOTE_EXEC_READ_CHUNK_SCRIPT, "utf8").toString("base64");
 const ARGV_LAUNCHER_SCRIPT_B64 = Buffer.from(ARGV_LAUNCHER_SCRIPT, "utf8").toString("base64");
 
 /**
@@ -794,50 +890,25 @@ function quoteCmdBin(bin) {
 /**
  * @param {string} nodeBin
  * @param {string | null} shellName
+ * @param {string} bootstrap
  * @returns {string}
  */
-function formatArgvLaunchCommand(nodeBin, shellName) {
+function formatNodeLaunchCommand(nodeBin, shellName, bootstrap) {
   const normalized = normalizeExeName(shellName);
   if (normalized === "pwsh" || normalized === "powershell") {
-    return `& ${quotePwshBin(nodeBin)} -e "${ARGV_BOOTSTRAP_EXPR}"; exit $LASTEXITCODE`;
+    return `& ${quotePwshBin(nodeBin)} -e "${bootstrap}"; exit $LASTEXITCODE`;
   }
   if (normalized === "cmd") {
-    return `${quoteCmdBin(nodeBin)} -e "${ARGV_BOOTSTRAP_EXPR}" & exit`;
+    return `${quoteCmdBin(nodeBin)} -e "${bootstrap}" & exit`;
   }
-  return `exec ${quotePosixBin(nodeBin)} -e "${ARGV_BOOTSTRAP_EXPR}"`;
-}
-
-/**
- * @param {string} nodeBin
- * @param {string | null} shellName
- * @returns {string}
- */
-function formatRemoteExecCommand(nodeBin, shellName) {
-  const normalized = normalizeExeName(shellName);
-  if (normalized === "pwsh" || normalized === "powershell") {
-    return `& ${quotePwshBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
+  const command = `${quotePosixBin(nodeBin)} -e "${bootstrap}"`;
+  if (bootstrap === EXEC_BOOTSTRAP_EXPR) {
+    if (POSIX_SHELLS.has(normalized)) return `${command}; exit`;
+    // cmd.exe treats single quotes as ordinary characters and runs the enclosed exit.
+    // Other shells pass the quoted argument to Node, then execute the trailing exit.
+    if (!shellName) return `${command} '& exit &' ; exit`;
   }
-  if (normalized === "cmd") {
-    return `${quoteCmdBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
-  }
-  return `${quotePosixBin(nodeBin)} -e "${EXEC_BOOTSTRAP_EXPR}"`;
-}
-
-/**
- * @param {string} nodeBin
- * @param {string | null} shellName
- * @param {string} reqB64Url
- * @returns {string}
- */
-function formatRemoteExecChunkCommand(nodeBin, shellName, reqB64Url) {
-  const normalized = normalizeExeName(shellName);
-  if (normalized === "pwsh" || normalized === "powershell") {
-    return `& ${quotePwshBin(nodeBin)} -e "${EXEC_CHUNK_BOOTSTRAP_EXPR}" ${reqB64Url}`;
-  }
-  if (normalized === "cmd") {
-    return `${quoteCmdBin(nodeBin)} -e "${EXEC_CHUNK_BOOTSTRAP_EXPR}" ${reqB64Url}`;
-  }
-  return `${quotePosixBin(nodeBin)} -e "${EXEC_CHUNK_BOOTSTRAP_EXPR}" ${reqB64Url}`;
+  return `exec ${command}`;
 }
 
 /**
@@ -1210,7 +1281,7 @@ export function resolveHerdrSpawnEnv(args, env, pathExists = existsSync) {
 function createDefaultTransport({ herdrBin, env, commandTimeoutMs }) {
   /**
    * @param {string[]} args
-   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [runOpts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal, background?: boolean }} [runOpts]
    * @returns {Promise<TransportResult>}
    */
   function run(args, runOpts = {}) {
@@ -1227,8 +1298,9 @@ function createDefaultTransport({ herdrBin, env, commandTimeoutMs }) {
         child = spawn(herdrBin, args, {
           env: spawnEnv,
           shell: false,
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: runOpts.background ? "ignore" : ["ignore", "pipe", "pipe"],
         });
+        if (runOpts.background) child.unref();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         resolveRun({ code: 127, stdout: "", stderr: message, timedOut: false, spawnError: message });
@@ -1429,6 +1501,7 @@ function parseSocketEventFrame(frame) {
  *   herdrBin?: string,
  *   execNodeBin?: string,
  *   timings?: Partial<typeof DEFAULT_TIMINGS>,
+ *   proc?: Pick<NodeJS.Process, "on" | "off" | "listenerCount" | "kill" | "pid">,
  * }} [deps]
  * @returns {LaneDriver}
  */
@@ -1436,6 +1509,8 @@ export function createDriver(deps = {}) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => new Date());
   const sleep = deps.sleep ?? defaultSleep;
+  const proc = deps.proc ?? process;
+  const usesDefaultTransport = !deps.transport;
   const sessionName = typeof deps.session === "string" && deps.session.length > 0 ? deps.session : null;
   const defaultWorkspace =
     typeof deps.defaultWorkspace === "string" && deps.defaultWorkspace.length > 0
@@ -1483,6 +1558,138 @@ export function createDriver(deps = {}) {
   const execWorkspaceCache = new Map();
 
   /**
+   * @typedef {{
+   *   host: string,
+   *   tabId: string | null,
+   *   workspaceId: string | null,
+   *   paneId: string,
+   *   createGuard?: TransportResult["createGuard"],
+   *   heartbeat?: NodeJS.Timeout,
+   *   renewal?: AbortController,
+   * }} ExecHelper
+   */
+
+  /** @type {Map<string, ExecHelper>} */
+  const execHelpers = new Map();
+
+  /** @type {Map<string, Promise<void>>} */
+  const execQueues = new Map();
+
+  /** @type {Set<ExecHelper>} */
+  const ownedHelpers = new Set();
+  let pendingOpens = 0;
+  /** @type {NodeJS.Signals | null} */
+  let pendingSignal = null;
+  let cleanupHooksAttached = false;
+
+  /**
+   * @param {string} host
+   * @param {() => Promise<any>} fn
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<any>}
+   */
+  async function withHostExecLock(host, fn, signal) {
+    signal?.throwIfAborted();
+    const key = hostKey(host);
+    const previous = execQueues.get(key) ?? Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const cancel = () => reject(signal?.reason);
+      signal?.addEventListener("abort", cancel, { once: true });
+      const turn = previous.then(async () => {
+        signal?.removeEventListener("abort", cancel);
+        if (signal?.aborted) return;
+        try {
+          resolve(await fn());
+        } catch (err) {
+          reject(err);
+        }
+      });
+      execQueues.set(key, turn);
+      void turn.then(() => {
+        if (execQueues.get(key) === turn) execQueues.delete(key);
+      });
+    });
+  }
+
+  function closeArgs(helper) {
+    return helper.tabId ? ["tab", "close", helper.tabId] : ["workspace", "close", helper.workspaceId];
+  }
+
+  async function closeExecHelper(helper) {
+    clearInterval(helper.heartbeat);
+    helper.renewal?.abort();
+    if (execHelpers.get(hostKey(helper.host)) === helper) execHelpers.delete(hostKey(helper.host));
+    try {
+      const res = await runHerdr(helper.host, closeArgs(helper));
+      if (res.code === 0 || isObjectNotFoundError(res)) {
+        helper.createGuard?.release();
+        ownedHelpers.delete(helper);
+      }
+    } finally {
+      if (!ownedHelpers.size && !pendingOpens) detachCleanupHooks();
+    }
+  }
+
+  function onBeforeExit() {
+    proc.off("beforeExit", onBeforeExit);
+    void Promise.allSettled(Array.from(ownedHelpers, closeExecHelper));
+  }
+
+  function onExit() {
+    detachCleanupHooks();
+    execHelpers.clear();
+    for (const helper of ownedHelpers) {
+      clearInterval(helper.heartbeat);
+      helper.renewal?.abort();
+    }
+    if (!usesDefaultTransport) return;
+    for (const helper of ownedHelpers) {
+      if (helper.createGuard) {
+        helper.createGuard.abandon();
+        continue;
+      }
+      const args = herdrArgs(helper.host, closeArgs(helper), sessionName);
+      spawnSync(herdrBin, args, {
+        env: resolveHerdrSpawnEnv(args, env),
+        shell: false,
+        stdio: "ignore",
+        timeout: timings.commandTimeoutMs,
+      });
+    }
+    ownedHelpers.clear();
+  }
+
+  function onSignal(signal) {
+    if (pendingOpens) {
+      // The create response contains the only ID we can safely close.
+      pendingSignal = signal;
+      return;
+    }
+    pendingSignal = null;
+    onExit();
+    if (!proc.listenerCount(signal)) proc.kill(proc.pid, signal);
+  }
+
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  if (process.platform !== "win32") signals.push("SIGQUIT");
+
+  function attachCleanupHooks() {
+    if (cleanupHooksAttached) return;
+    cleanupHooksAttached = true;
+    proc.on("beforeExit", onBeforeExit);
+    proc.on("exit", onExit);
+    for (const signal of signals) proc.on(signal, onSignal);
+  }
+
+  function detachCleanupHooks() {
+    if (!cleanupHooksAttached) return;
+    cleanupHooksAttached = false;
+    proc.off("beforeExit", onBeforeExit);
+    proc.off("exit", onExit);
+    for (const signal of signals) proc.off(signal, onSignal);
+  }
+
+  /**
    * @param {string | null} host
    * @returns {string}
    */
@@ -1512,7 +1719,7 @@ export function createDriver(deps = {}) {
   /**
    * @param {string | null} host
    * @param {string[]} args
-   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal, background?: boolean }} [opts]
    * @returns {Promise<TransportResult>}
    */
   function runHerdr(host, args, opts = {}) {
@@ -1727,13 +1934,12 @@ export function createDriver(deps = {}) {
   }
 
   /**
-   * @param {Record<string, any>} snapshot
+   * @param {Array<Record<string, any>>} workspaces
    * @param {string | null} candidate
    * @returns {Record<string, any> | null}
    */
-  function findWorkspaceByIdOrLabel(snapshot, candidate) {
+  function findWorkspaceByIdOrLabel(workspaces, candidate) {
     if (!candidate) return null;
-    const workspaces = Array.isArray(snapshot.workspaces) ? snapshot.workspaces : [];
     return (
       workspaces.find((w) => isPlainObject(w) && w.workspace_id === candidate) ??
       workspaces.find((w) => isPlainObject(w) && w.label === candidate) ??
@@ -1744,16 +1950,34 @@ export function createDriver(deps = {}) {
   /**
    * @param {string | null} host
    * @param {Record<string, any>} snapshot
+   * @returns {Array<Record<string, any>>}
+   */
+  function selectableWorkspaces(host, snapshot) {
+    const workspaces = Array.isArray(snapshot.workspaces) ? snapshot.workspaces : [];
+    const owned = new Set();
+    for (const helper of ownedHelpers) {
+      if (helper.host === host && helper.workspaceId) owned.add(helper.workspaceId);
+    }
+    // The generated label also identifies helper workspaces owned by other lane commands.
+    return workspaces.filter((ws) => {
+      if (!isPlainObject(ws) || owned.has(ws.workspace_id)) return false;
+      return typeof ws.label !== "string" || !/^lane-exec-[0-9a-f]{12}$/.test(ws.label);
+    });
+  }
+
+  /**
+   * @param {string | null} host
+   * @param {Record<string, any>} snapshot
+   * @param {Array<Record<string, any>>} [workspaces]
    * @returns {string | null}
    */
-  function pickExistingWorkspaceId(host, snapshot) {
-    const workspaces = Array.isArray(snapshot.workspaces) ? snapshot.workspaces : [];
+  function pickExistingWorkspaceId(host, snapshot, workspaces = selectableWorkspaces(host, snapshot)) {
     if (defaultWorkspace) {
-      const match = findWorkspaceByIdOrLabel(snapshot, defaultWorkspace);
+      const match = findWorkspaceByIdOrLabel(workspaces, defaultWorkspace);
       if (match?.workspace_id) return match.workspace_id;
     }
     if (host === null && typeof env.HERDR_WORKSPACE_ID === "string" && env.HERDR_WORKSPACE_ID.trim().length > 0) {
-      const callerWs = findWorkspaceByIdOrLabel(snapshot, env.HERDR_WORKSPACE_ID.trim());
+      const callerWs = findWorkspaceByIdOrLabel(workspaces, env.HERDR_WORKSPACE_ID.trim());
       if (callerWs?.workspace_id) return callerWs.workspace_id;
     }
     if (typeof snapshot.focused_workspace_id === "string" && snapshot.focused_workspace_id.length > 0) {
@@ -1771,7 +1995,7 @@ export function createDriver(deps = {}) {
    * @returns {{ kind: "existing", workspaceId: string } | { kind: "create", label: string }}
    */
   function resolveWindowWorkspace(host, snapshot, opts) {
-    const workspaces = Array.isArray(snapshot.workspaces) ? snapshot.workspaces : [];
+    const workspaces = selectableWorkspaces(host, snapshot);
     if (typeof opts.parentSession === "string" && opts.parentSession.length > 0) {
       const existing = workspaces.find(
         (w) => isPlainObject(w) && w.label === opts.parentSession && typeof w.workspace_id === "string",
@@ -1814,11 +2038,294 @@ export function createDriver(deps = {}) {
       return { kind: "create", label: groupLabel };
     }
 
-    const targetWsId = pickExistingWorkspaceId(host, snapshot);
+    const targetWsId = pickExistingWorkspaceId(host, snapshot, workspaces);
     if (targetWsId) {
       return { kind: "existing", workspaceId: targetWsId };
     }
     return { kind: "create", label: opts.name === "lane" ? "lane-workspace" : "lane" };
+  }
+
+  /**
+   * @param {string} host
+   * @param {string[]} args
+   * @returns {Promise<TransportResult>}
+   */
+  async function createHelperResource(host, args) {
+    if (!usesDefaultTransport) return runHerdr(host, args);
+    const prefix = herdrArgs(host, [], sessionName);
+    const child = fork(new URL("./herdr-create.mjs", import.meta.url), [], {
+      env: resolveHerdrSpawnEnv([...prefix, ...args], env),
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      execArgv: [],
+      detached: process.platform !== "win32",
+      serialization: "json",
+    });
+    return new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code, signal) => reject(new LaneError("error", `herdr create guard exited (${signal ?? code})`)));
+      child.once("message", (reply) => {
+        child.unref();
+        child.channel?.unref?.();
+        const abandon = () => { if (child.connected) child.disconnect(); };
+        const release = () => { if (child.connected) child.send("release", () => {}); };
+        resolve({ ...reply, createGuard: { release, abandon } });
+      });
+      child.send({ bin: herdrBin, prefix, args, timeout: timings.commandTimeoutMs }, (err) => {
+        if (err) reject(err);
+      });
+    });
+  }
+
+  /**
+   * @param {string} host
+   * @param {string} initKind
+   * @param {string} initMetaB64
+   * @param {string} initDataB64
+   * @param {string} labelToken
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<ExecHelper>}
+   */
+  async function openExecHelper(host, initKind, initMetaB64, initDataB64, labelToken, signal) {
+    /** @type {Record<string, string>} */
+    const helperEnv = {
+      LANE_HERDR_S: REMOTE_EXEC_SCRIPT_B64,
+      LANE_HERDR_LEASE: String(timings.helperLeaseMs),
+      LANE_HERDR_P: `${initKind}:${initMetaB64}`,
+      LANE_HERDR_E: "base64",
+    };
+    if (initDataB64) {
+      helperEnv.LANE_HERDR_D = initDataB64;
+    }
+
+    const hKey = hostKey(host);
+    const cachedWsId = execWorkspaceCache.get(hKey) ?? null;
+    let existingWsId = cachedWsId;
+    if (!existingWsId) {
+      const snapshot = await readSnapshot(host, { signal });
+      existingWsId = pickExistingWorkspaceId(host, snapshot);
+    }
+
+    /** @type {string | null} */
+    let disposableWsId = null;
+    /** @type {string | null} */
+    let disposableTabId = null;
+    /** @type {string | null} */
+    let paneId = null;
+
+    let helper;
+    let createGuard;
+    let opening = true;
+    pendingOpens++;
+    attachCleanupHooks();
+
+    function finishOpen() {
+      opening = false;
+      pendingOpens--;
+      if (!pendingOpens && pendingSignal) onSignal(pendingSignal);
+      if (!pendingOpens && !ownedHelpers.size) detachCleanupHooks();
+    }
+
+    try {
+      if (existingWsId) {
+        const createArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${labelToken}`];
+        appendEnvArgs(createArgs, helperEnv);
+        createArgs.push("--no-focus");
+        let created = await createHelperResource(host, createArgs);
+        if (created.code !== 0 && cachedWsId && isObjectNotFoundError(created)) {
+          execWorkspaceCache.delete(hKey);
+          const snapshot = await readSnapshot(host, { signal });
+          existingWsId = pickExistingWorkspaceId(host, snapshot);
+          if (existingWsId) {
+            const retryArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${labelToken}`];
+            appendEnvArgs(retryArgs, helperEnv);
+            retryArgs.push("--no-focus");
+            created = await createHelperResource(host, retryArgs);
+          } else {
+            created = null;
+          }
+        }
+        if (created !== null) {
+          if (created.code !== 0) failHerdr(created, "herdr tab create (exec)");
+          const r = tryParseJson(created.stdout)?.result ?? {};
+          createGuard = created.createGuard;
+          disposableTabId = r.tab?.tab_id ?? null;
+          paneId = r.root_pane?.pane_id ?? null;
+        }
+      }
+      if (!existingWsId) {
+        const createArgs = ["workspace", "create", "--label", `lane-exec-${labelToken}`];
+        appendEnvArgs(createArgs, helperEnv);
+        createArgs.push("--no-focus");
+        const created = await createHelperResource(host, createArgs);
+        if (created.code !== 0) failHerdr(created, "herdr workspace create (exec)");
+        const r = tryParseJson(created.stdout)?.result ?? {};
+        createGuard = created.createGuard;
+        disposableWsId = r.workspace?.workspace_id ?? null;
+        paneId = r.root_pane?.pane_id ?? null;
+      }
+
+      if (disposableTabId || disposableWsId) {
+        helper = { host, tabId: disposableTabId, workspaceId: disposableWsId, paneId, createGuard };
+        ownedHelpers.add(helper);
+      }
+      const interrupted = Boolean(pendingSignal) || signal?.aborted;
+      finishOpen();
+      if (interrupted) throw new LaneError("error", "herdr exec interrupted during helper creation");
+      if (!helper || typeof paneId !== "string" || !paneId) {
+        throw new LaneError("error", "herdr exec failed to obtain disposable pane ID");
+      }
+      execHelpers.set(hKey, helper);
+      const shellName = await waitForPaneShell(host, paneId, signal);
+      const execCmd = formatNodeLaunchCommand(jsBinFor(host), shellName, EXEC_BOOTSTRAP_EXPR);
+      const runRes = await runHerdr(host, ["pane", "run", paneId, execCmd], { signal });
+      if (runRes.code !== 0) failHerdr(runRes, "herdr pane run (exec)");
+      helper.heartbeat = setInterval(async () => {
+        if (helper.renewal) return;
+        helper.renewal = new AbortController();
+        try {
+          await runHerdr(host, ["pane", "send-text", paneId, "."], { background: true, signal: helper.renewal.signal });
+        } catch {
+          // If the transport stays down, the worker's own lease expires.
+        } finally {
+          delete helper.renewal;
+        }
+      }, Math.max(1, Math.floor(timings.helperLeaseMs / 3)));
+      helper.heartbeat.unref();
+      return helper;
+    } catch (err) {
+      if (opening) finishOpen();
+      if (helper && ownedHelpers.has(helper)) await closeExecHelper(helper);
+      throw err;
+    }
+  }
+
+  async function sendWorkerRequest(helper, line, signal) {
+    for (let offset = 0; offset < line.length; offset += PANE_INPUT_LIMIT) {
+      const part = line.slice(offset, offset + PANE_INPUT_LIMIT);
+      const command = offset + part.length === line.length ? "run" : "send-text";
+      const res = await runHerdr(helper.host, ["pane", command, helper.paneId, part], { signal });
+      if (res.code !== 0) {
+        await closeExecHelper(helper);
+        if (isObjectNotFoundError(res)) return false;
+        failHerdr(res, "herdr pane input (exec)");
+      }
+      helper.heartbeat?.refresh();
+    }
+    return true;
+  }
+
+  /**
+   * @param {string} host
+   * @param {"E" | "P" | "U" | "H"} kind
+   * @param {Record<string, any> & { startSentinel: string, endSentinel: string }} meta
+   * @param {string} dataB64
+   * @param {string} labelToken
+   * @param {number} waitTimeoutMs
+   * @param {AbortSignal | undefined} signal
+   * @returns {Promise<{ helper: ExecHelper, timedOut: true } | { helper: ExecHelper, timedOut: false, envelope: Record<string, any> }>}
+   */
+  async function dispatchHelperEnvelope(host, kind, meta, dataB64, labelToken, waitTimeoutMs, signal) {
+    const hKey = hostKey(host);
+    const metaB64 = Buffer.from(JSON.stringify(meta)).toString("base64");
+    const line = `${EXEC_REQ_PREFIX}${kind}:${metaB64}${dataB64 ? ":" + dataB64 : ""}`;
+    let helper = execHelpers.get(hKey) ?? null;
+    if (helper && !await sendWorkerRequest(helper, line, signal)) helper = null;
+
+    if (!helper) {
+      if (metaB64.length + 2 <= INITIAL_REQUEST_LIMIT && dataB64.length <= INITIAL_REQUEST_LIMIT) {
+        helper = await openExecHelper(host, kind, metaB64, dataB64, labelToken, signal);
+      } else {
+        // Wait until the worker owns the terminal before sending large frames.
+        const ready = await dispatchHelperEnvelope(host, "H", {
+          startSentinel: `__LH_READY_S_${labelToken}__`,
+          endSentinel: `__LH_READY_E_${labelToken}__`,
+        }, "", labelToken, timings.execWaitMs, signal);
+        if (ready.timedOut) return ready;
+        helper = ready.helper;
+        if (!await sendWorkerRequest(helper, line, signal)) {
+          throw new LaneError("notFound", "herdr exec helper disappeared during startup");
+        }
+      }
+    }
+
+    const waitRes = await runHerdr(
+      host,
+      [
+        "pane",
+        "wait-output",
+        helper.paneId,
+        "--match",
+        meta.endSentinel,
+        "--source",
+        "recent-unwrapped",
+        "--timeout",
+        String(waitTimeoutMs),
+      ],
+      { timeoutMs: waitTimeoutMs + 5_000, signal },
+    );
+    if (waitRes.code !== 0) {
+      const parsedWaitErr = parseHerdrError(waitRes);
+      const waitErrCode = (parsedWaitErr.code ?? "").toLowerCase();
+      if (waitErrCode === "timeout") {
+        await closeExecHelper(helper);
+        return { helper, timedOut: true };
+      }
+      await closeExecHelper(helper);
+      failHerdr(waitRes, "herdr pane wait-output (exec)");
+    }
+
+    let envelope = null;
+    const waitClean = extractWaitOutputText(waitRes, meta.startSentinel, meta.endSentinel);
+    if (waitClean !== null) {
+      const wStart = waitClean.indexOf(meta.startSentinel);
+      const wEnd = wStart >= 0 ? waitClean.indexOf(meta.endSentinel, wStart + meta.startSentinel.length) : -1;
+      if (wStart >= 0 && wEnd >= 0) {
+        const wB64 = waitClean.slice(wStart + meta.startSentinel.length, wEnd).replace(/\s+/g, "");
+        try {
+          const parsed = JSON.parse(Buffer.from(wB64, "base64").toString("utf8"));
+          if (isPlainObject(parsed)) {
+            envelope = parsed;
+          }
+        } catch {}
+      }
+    }
+    if (envelope === null) {
+      const readRes = await runHerdr(
+        host,
+        ["pane", "read", helper.paneId, "--source", "recent-unwrapped", "--lines", "4000"],
+        { signal },
+      );
+      if (readRes.code !== 0) {
+        await closeExecHelper(helper);
+        failHerdr(readRes, "herdr pane read (exec)");
+      }
+      const clean = stripVTControlCharacters(readRes.stdout);
+      const startIdx = clean.indexOf(meta.startSentinel);
+      const endIdx = startIdx >= 0 ? clean.indexOf(meta.endSentinel, startIdx + meta.startSentinel.length) : -1;
+      if (startIdx < 0 || endIdx < 0) {
+        await closeExecHelper(helper);
+        throw new LaneError("error", "herdr remote exec output missing framing sentinels");
+      }
+      const framedB64 = clean.slice(startIdx + meta.startSentinel.length, endIdx).replace(/\s+/g, "");
+      try {
+        envelope = JSON.parse(Buffer.from(framedB64, "base64").toString("utf8"));
+      } catch {
+        await closeExecHelper(helper);
+        throw new LaneError("error", "herdr remote exec returned corrupt framing payload");
+      }
+      if (!isPlainObject(envelope)) {
+        await closeExecHelper(helper);
+        throw new LaneError("error", "herdr remote exec returned non-object framing payload");
+      }
+    }
+
+    if (typeof envelope.workerError === "string") {
+      await closeExecHelper(helper);
+      throw new LaneError("error", `herdr remote worker failed: ${envelope.workerError}`);
+    }
+    helper.createGuard?.release();
+    delete helper.createGuard;
+    return { helper, timedOut: false, envelope };
   }
 
   /**
@@ -1828,7 +2335,10 @@ export function createDriver(deps = {}) {
    * @param {AbortSignal} [signal]
    * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
    */
-  async function execRemote(host, argv, opts = {}, signal) {
+  async function execOnHelper(host, argv, opts = {}, signal) {
+    if (signal?.aborted) {
+      throw new LaneError("error", "herdr remote exec aborted");
+    }
     const token = randomBytes(6).toString("hex");
     const startSentinel = `__LANE_HERDR_S_${token}__`;
     const endSentinel = `__LANE_HERDR_E_${token}__`;
@@ -1842,161 +2352,33 @@ export function createDriver(deps = {}) {
       startSentinel,
       endSentinel,
     };
-    const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
-    const helperEnv = {
-      LANE_HERDR_S: REMOTE_EXEC_SCRIPT_B64,
-      LANE_HERDR_R: REMOTE_EXEC_READ_CHUNK_SCRIPT_B64,
-      LANE_HERDR_P: payloadB64,
-      LANE_HERDR_E: "base64",
-    };
 
-    const hKey = hostKey(host);
-    let cachedWsId = execWorkspaceCache.get(hKey) ?? null;
-    let existingWsId = cachedWsId;
-    if (!existingWsId) {
-      const snapshot = await readSnapshot(host, { signal });
-      existingWsId = pickExistingWorkspaceId(host, snapshot);
+    const hasCallerTimeout =
+      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
+    const waitTimeoutMs = hasCallerTimeout
+      ? Math.max(Math.ceil(opts.timeoutMs) + timings.execWaitGraceMs, timings.execWaitGraceMs)
+      : timings.execWaitMs;
+
+    const dispatched = await dispatchHelperEnvelope(host, "E", payload, "", token, waitTimeoutMs, signal);
+    if (dispatched.timedOut) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `remote exec timed out waiting for output after ${waitTimeoutMs}ms`,
+      };
     }
 
-    /** @type {string | null} */
-    let disposableWsId = null;
-    /** @type {string | null} */
-    let disposableTabId = null;
-    /** @type {string | null} */
-    let paneId = null;
-    /** @type {string | null} */
-    let shellName = null;
-    /** @type {string | null} */
-    let remoteSpillFile = null;
-    let remoteSpillUnlinked = false;
-
-    try {
-      if (existingWsId) {
-        const createArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${token}`];
-        appendEnvArgs(createArgs, helperEnv);
-        createArgs.push("--no-focus");
-        let created = await runHerdr(host, createArgs, { signal });
-        if (created.code !== 0 && cachedWsId && isObjectNotFoundError(created)) {
-          execWorkspaceCache.delete(hKey);
-          const snapshot = await readSnapshot(host, { signal });
-          existingWsId = pickExistingWorkspaceId(host, snapshot);
-          if (existingWsId) {
-            const retryArgs = ["tab", "create", "--workspace", existingWsId, "--label", `lane-exec-${token}`];
-            appendEnvArgs(retryArgs, helperEnv);
-            retryArgs.push("--no-focus");
-            created = await runHerdr(host, retryArgs, { signal });
-          } else {
-            created = null;
-          }
-        }
-        if (created !== null) {
-          if (created.code !== 0) failHerdr(created, "herdr tab create (exec)");
-          const r = tryParseJson(created.stdout)?.result ?? {};
-          disposableTabId = r.tab?.tab_id ?? null;
-          paneId = r.root_pane?.pane_id ?? null;
-        }
-      }
-      if (!existingWsId) {
-        const createArgs = ["workspace", "create", "--label", `lane-exec-${token}`];
-        appendEnvArgs(createArgs, helperEnv);
-        createArgs.push("--no-focus");
-        const created = await runHerdr(host, createArgs, { signal });
-        if (created.code !== 0) failHerdr(created, "herdr workspace create (exec)");
-        const r = tryParseJson(created.stdout)?.result ?? {};
-        disposableWsId = r.workspace?.workspace_id ?? null;
-        paneId = r.root_pane?.pane_id ?? null;
-      }
-
-      if (typeof paneId !== "string" || paneId.length === 0) {
-        throw new LaneError("error", "herdr exec failed to obtain disposable pane ID");
-      }
-
-      shellName = await waitForPaneShell(host, paneId, signal);
-      const execCmd = formatRemoteExecCommand(jsBinFor(host), shellName);
-      const runRes = await runHerdr(host, ["pane", "run", paneId, execCmd], { signal });
-      if (runRes.code !== 0) failHerdr(runRes, "herdr pane run (exec)");
-
-      const hasCallerTimeout =
-        typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
-      const waitTimeoutMs = hasCallerTimeout
-        ? Math.max(Math.ceil(opts.timeoutMs) + timings.execWaitGraceMs, timings.execWaitGraceMs)
-        : timings.execWaitMs;
-
-      const waitRes = await runHerdr(
-        host,
-        [
-          "pane",
-          "wait-output",
-          paneId,
-          "--match",
-          endSentinel,
-          "--source",
-          "recent-unwrapped",
-          "--timeout",
-          String(waitTimeoutMs),
-        ],
-        { timeoutMs: waitTimeoutMs + 5_000, signal },
-      );
-      if (waitRes.code !== 0) {
-        const parsedWaitErr = parseHerdrError(waitRes);
-        const waitErrCode = (parsedWaitErr.code ?? "").toLowerCase();
-        if (waitErrCode === "timeout") {
-          return {
-            code: 1,
-            stdout: "",
-            stderr: `remote exec timed out waiting for output after ${waitTimeoutMs}ms`,
-          };
-        }
-        failHerdr(waitRes, "herdr pane wait-output (exec)");
-      }
-
-      let envelope = null;
-      const waitClean = extractWaitOutputText(waitRes, startSentinel, endSentinel);
-      if (waitClean !== null) {
-        const wStart = waitClean.indexOf(startSentinel);
-        const wEnd = wStart >= 0 ? waitClean.indexOf(endSentinel, wStart + startSentinel.length) : -1;
-        if (wStart >= 0 && wEnd >= 0) {
-          const wB64 = waitClean.slice(wStart + startSentinel.length, wEnd).replace(/\s+/g, "");
-          try {
-            const parsed = JSON.parse(Buffer.from(wB64, "base64").toString("utf8"));
-            if (isPlainObject(parsed)) {
-              envelope = parsed;
-            }
-          } catch {}
-        }
-      }
-      if (envelope === null) {
-        const readRes = await runHerdr(
-          host,
-          ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
-          { signal },
-        );
-        if (readRes.code !== 0) failHerdr(readRes, "herdr pane read (exec)");
-        const clean = stripVTControlCharacters(readRes.stdout);
-        const startIdx = clean.indexOf(startSentinel);
-        const endIdx = startIdx >= 0 ? clean.indexOf(endSentinel, startIdx + startSentinel.length) : -1;
-        if (startIdx < 0 || endIdx < 0) {
-          throw new LaneError("error", "herdr remote exec output missing framing sentinels");
-        }
-        const framedB64 = clean.slice(startIdx + startSentinel.length, endIdx).replace(/\s+/g, "");
-        try {
-          envelope = JSON.parse(Buffer.from(framedB64, "base64").toString("utf8"));
-        } catch {
-          throw new LaneError("error", "herdr remote exec returned corrupt framing payload");
-        }
-        if (!isPlainObject(envelope)) {
-          throw new LaneError("error", "herdr remote exec returned non-object framing payload");
-        }
-      }
-
-      if (
-        typeof envelope.__laneHerdrFile === "string" &&
-        envelope.__laneHerdrFile.length > 0 &&
-        typeof envelope.len === "number" &&
-        Number.isFinite(envelope.len) &&
-        envelope.len > 0
-      ) {
-        remoteSpillFile = envelope.__laneHerdrFile;
+    const helper = dispatched.helper;
+    let envelope = dispatched.envelope;
+    if (
+      typeof envelope.__laneHerdrFile === "string" &&
+      envelope.__laneHerdrFile.length > 0 &&
+      typeof envelope.len === "number" &&
+      Number.isFinite(envelope.len) &&
+      envelope.len > 0
+    ) {
+      const remoteSpillFile = envelope.__laneHerdrFile;
+      try {
         const totalLen = Math.floor(envelope.len);
         const chunks = [];
         const chunkTimeoutMs = Math.max(timings.execWaitGraceMs, 15_000);
@@ -2017,16 +2399,19 @@ export function createDriver(deps = {}) {
             }),
             "utf8",
           ).toString("base64url");
-          const chunkCmd = formatRemoteExecChunkCommand(jsBinFor(host), shellName, reqB64Url);
-          const chunkRunRes = await runHerdr(host, ["pane", "run", paneId, chunkCmd], { signal });
-          if (chunkRunRes.code !== 0) failHerdr(chunkRunRes, "herdr pane run (exec chunk)");
+          const chunkRunRes = await runHerdr(host, ["pane", "run", helper.paneId, `${EXEC_REQ_PREFIX}R:${reqB64Url}`], {
+            signal,
+          });
+          if (chunkRunRes.code !== 0) {
+            failHerdr(chunkRunRes, "herdr pane run (exec chunk)");
+          }
 
           const chunkWaitRes = await runHerdr(
             host,
             [
               "pane",
               "wait-output",
-              paneId,
+              helper.paneId,
               "--match",
               chunkEnd,
               "--source",
@@ -2036,16 +2421,20 @@ export function createDriver(deps = {}) {
             ],
             { timeoutMs: chunkTimeoutMs + 5_000, signal },
           );
-          if (chunkWaitRes.code !== 0) failHerdr(chunkWaitRes, "herdr pane wait-output (exec chunk)");
+          if (chunkWaitRes.code !== 0) {
+            failHerdr(chunkWaitRes, "herdr pane wait-output (exec chunk)");
+          }
 
           let chunkClean = extractWaitOutputText(chunkWaitRes, chunkStart, chunkEnd);
           if (chunkClean === null) {
             const chunkReadRes = await runHerdr(
               host,
-              ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "4000"],
+              ["pane", "read", helper.paneId, "--source", "recent-unwrapped", "--lines", "4000"],
               { signal },
             );
-            if (chunkReadRes.code !== 0) failHerdr(chunkReadRes, "herdr pane read (exec chunk)");
+            if (chunkReadRes.code !== 0) {
+              failHerdr(chunkReadRes, "herdr pane read (exec chunk)");
+            }
             chunkClean = stripVTControlCharacters(chunkReadRes.stdout);
           }
           const cStart = chunkClean.indexOf(chunkStart);
@@ -2053,10 +2442,9 @@ export function createDriver(deps = {}) {
           if (cStart < 0 || cEnd < 0) {
             throw new LaneError("error", "herdr remote exec chunk output missing framing sentinels");
           }
-          chunks.push(chunkClean.slice(cStart + chunkStart.length, cEnd).replace(/\s+/g, ""));
-          if (isLast) {
-            remoteSpillUnlinked = true;
-          }
+          const chunk = chunkClean.slice(cStart + chunkStart.length, cEnd).replace(/\s+/g, "");
+          if (chunk.length !== len) throw new LaneError("error", "herdr remote exec returned an incomplete chunk");
+          chunks.push(chunk);
         }
         try {
           envelope = JSON.parse(Buffer.from(chunks.join(""), "base64").toString("utf8"));
@@ -2066,66 +2454,99 @@ export function createDriver(deps = {}) {
         if (!isPlainObject(envelope)) {
           throw new LaneError("error", "herdr remote exec returned non-object chunked framing payload");
         }
+      } catch (err) {
+        await closeExecHelper(helper).catch(() => {});
+        try {
+          const cleanToken = randomBytes(6).toString("hex");
+          await dispatchHelperEnvelope(host, "U", {
+            file: remoteSpillFile,
+            startSentinel: `__LHRC_S_${cleanToken}__`,
+            endSentinel: `__LHRC_E_${cleanToken}__`,
+          }, "", cleanToken, 5_000);
+        } catch {
+          const replacement = execHelpers.get(hostKey(host));
+          if (replacement) await closeExecHelper(replacement).catch(() => {});
+        }
+        throw err;
       }
+    }
 
-      const stdout = typeof envelope.stdout === "string" ? envelope.stdout : "";
-      const stderr = typeof envelope.stderr === "string" ? envelope.stderr : "";
+    const stdout = typeof envelope.stdout === "string" ? envelope.stdout : "";
+    const stderr = typeof envelope.stderr === "string" ? envelope.stderr : "";
 
-      if (typeof envelope.spawnError === "string" && envelope.spawnError.length > 0) {
-        throw new LaneError("error", `failed to run "${argv[0]}": ${envelope.spawnError}`);
-      }
-      if (envelope.timedOut) {
-        const diagnostic = `command timed out: ${argv[0]}`;
+    if (typeof envelope.spawnError === "string" && envelope.spawnError.length > 0) {
+      throw new LaneError("error", `failed to run "${argv[0]}": ${envelope.spawnError}`);
+    }
+    if (envelope.timedOut) {
+      const diagnostic = `command timed out: ${argv[0]}`;
+      return {
+        code: 1,
+        stdout,
+        stderr: stderr ? `${stderr}\n${diagnostic}` : diagnostic,
+      };
+    }
+    return {
+      code: typeof envelope.code === "number" ? envelope.code : 1,
+      stdout,
+      stderr,
+    };
+  }
+
+  /**
+   * @param {string} host
+   * @param {string} hostPath
+   * @param {string} tmpSuffix
+   * @param {number | null} mode
+   * @param {string} chunkB64
+   * @param {boolean} isFirst
+   * @param {boolean} isLast
+   * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
+   */
+  async function putChunkRemote(host, hostPath, tmpSuffix, mode, chunkB64, isFirst, isLast) {
+    return withHostExecLock(host, async () => {
+      const token = randomBytes(6).toString("hex");
+      const meta = {
+        dst: hostPath,
+        tmp: tmpSuffix,
+        mode,
+        isFirst,
+        isLast,
+        length: chunkB64.length,
+        startSentinel: `__LANE_HERDR_S_${token}__`,
+        endSentinel: `__LANE_HERDR_E_${token}__`,
+      };
+      const dispatched = await dispatchHelperEnvelope(host, "P", meta, chunkB64, token, timings.execWaitMs, undefined);
+      if (dispatched.timedOut) {
         return {
           code: 1,
-          stdout,
-          stderr: stderr ? `${stderr}\n${diagnostic}` : diagnostic,
+          stdout: "",
+          stderr: `remote put timed out waiting for output after ${timings.execWaitMs}ms`,
         };
       }
       return {
-        code: typeof envelope.code === "number" ? envelope.code : 1,
-        stdout,
-        stderr,
+        code: typeof dispatched.envelope.code === "number" ? dispatched.envelope.code : 1,
+        stdout: typeof dispatched.envelope.stdout === "string" ? dispatched.envelope.stdout : "",
+        stderr: typeof dispatched.envelope.stderr === "string" ? dispatched.envelope.stderr : "",
       };
-    } finally {
-      if (remoteSpillFile && !remoteSpillUnlinked && paneId) {
-        try {
-          const cleanToken = randomBytes(6).toString("hex");
-          const cleanStart = `__LHRC_S_${cleanToken}__`;
-          const cleanEnd = `__LHRC_E_${cleanToken}__`;
-          const cleanReq = Buffer.from(
-            JSON.stringify({ file: remoteSpillFile, unlinkOnly: true, start: cleanStart, end: cleanEnd }),
-            "utf8",
-          ).toString("base64url");
-          const cleanCmd = formatRemoteExecChunkCommand(jsBinFor(host), shellName, cleanReq);
-          await runHerdr(host, ["pane", "run", paneId, cleanCmd]);
-          await runHerdr(
-            host,
-            [
-              "pane",
-              "wait-output",
-              paneId,
-              "--match",
-              cleanEnd,
-              "--source",
-              "recent-unwrapped",
-              "--timeout",
-              "5000",
-            ],
-            { timeoutMs: 8_000 },
-          );
-        } catch {}
-      }
-      if (disposableTabId) {
-        try {
-          await runHerdr(host, ["tab", "close", disposableTabId]);
-        } catch {}
-      } else if (disposableWsId) {
-        try {
-          await runHerdr(host, ["workspace", "close", disposableWsId]);
-        } catch {}
-      }
-    }
+    });
+  }
+
+  /**
+   * @param {string} host
+   * @param {string} hostPath
+   * @param {string} tmpSuffix
+   */
+  async function unlinkPutTmpRemote(host, hostPath, tmpSuffix) {
+    return withHostExecLock(host, async () => {
+      const token = randomBytes(6).toString("hex");
+      const meta = {
+        dst: hostPath,
+        tmp: tmpSuffix,
+        startSentinel: `__LANE_HERDR_S_${token}__`,
+        endSentinel: `__LANE_HERDR_E_${token}__`,
+      };
+      await dispatchHelperEnvelope(host, "U", meta, "", token, timings.execWaitGraceMs, undefined);
+    });
   }
 
   /**
@@ -2138,25 +2559,29 @@ export function createDriver(deps = {}) {
     if (remoteClockOffsetCache.has(key)) {
       return remoteClockOffsetCache.get(key) ?? 0;
     }
-    if (signal?.aborted) return 0;
-
-    try {
-      const t0 = now().getTime();
-      const res = await execRemote(
-        host,
-        [jsBinFor(host), "-e", "process.stdout.write(String(Date.now()))"],
-        { timeoutMs: timings.clockProbeTimeoutMs },
-        signal,
-      );
-      const t1 = now().getTime();
-      const remoteMs = Number(res.stdout.trim());
-      if (res.code === 0 && Number.isFinite(remoteMs) && remoteMs > 0) {
-        const offset = remoteMs - Math.round((t0 + t1) / 2);
-        remoteClockOffsetCache.set(key, offset);
-        return offset;
+    return withHostExecLock(host, async () => {
+      if (remoteClockOffsetCache.has(key)) return remoteClockOffsetCache.get(key);
+      try {
+        const t0 = now().getTime();
+        const res = await execOnHelper(
+          host,
+          [jsBinFor(host), "-e", "process.stdout.write(String(Date.now()))"],
+          { timeoutMs: timings.clockProbeTimeoutMs },
+          signal,
+        );
+        signal?.throwIfAborted();
+        const t1 = now().getTime();
+        const remoteMs = Number(res.stdout.trim());
+        if (res.code === 0 && Number.isFinite(remoteMs) && remoteMs > 0) {
+          const offset = remoteMs - Math.round((t0 + t1) / 2);
+          remoteClockOffsetCache.set(key, offset);
+          return offset;
+        }
+      } catch {
+        signal?.throwIfAborted();
       }
-    } catch {}
-    return 0;
+      return 0;
+    }, signal);
   }
 
   /**
@@ -2238,7 +2663,7 @@ export function createDriver(deps = {}) {
 
     const shellName = await waitForPaneShell(host, paneId);
     const command = hasArgv
-      ? formatArgvLaunchCommand(jsBinFor(host), shellName)
+      ? formatNodeLaunchCommand(jsBinFor(host), shellName, ARGV_BOOTSTRAP_EXPR)
       : wrapForNonPosixShell(/** @type {string} */ (pane.run), shellName);
 
     const res = await runHerdr(host, ["pane", "run", paneId, command]);
@@ -2280,7 +2705,7 @@ export function createDriver(deps = {}) {
       const hostNowMs =
         ref.host === null
           ? now().getTime()
-          : now().getTime() + (await measureRemoteClockOffset(ref.host, opts.signal));
+          : (await measureRemoteClockOffset(ref.host, opts.signal)) + now().getTime();
       return observationFromRecord(next, hostNowMs);
     }
 
@@ -2313,7 +2738,7 @@ export function createDriver(deps = {}) {
       const hostNowMs =
         ref.host === null
           ? now().getTime()
-          : now().getTime() + (await measureRemoteClockOffset(ref.host, opts.signal));
+          : (await measureRemoteClockOffset(ref.host, opts.signal)) + now().getTime();
       return observationFromRecord(next, hostNowMs);
     }
 
@@ -2329,10 +2754,9 @@ export function createDriver(deps = {}) {
       null;
     const title = typeof rawTitle === "string" && rawTitle.length > 0 ? rawTitle : undefined;
 
-    const hostNowMs =
-      ref.host === null
-        ? now().getTime()
-        : now().getTime() + (await measureRemoteClockOffset(ref.host, opts.signal));
+    const sampledAt = now().getTime();
+    const offset = ref.host === null ? 0 : await measureRemoteClockOffset(ref.host, opts.signal);
+    const hostNowMs = ref.host === null ? sampledAt : now().getTime() + offset;
     const flooredHostMs = Math.floor(hostNowMs / 1000) * 1000;
 
     const rawState = agentInfo?.agent_status ?? paneInfo.agent_status ?? "unknown";
@@ -2370,7 +2794,7 @@ export function createDriver(deps = {}) {
       state,
       stateChangeSeq,
       revision,
-      atMs: hostNowMs,
+      atMs: sampledAt + offset,
       startedAtVersion,
       title,
       app: app.length > 0 ? app : undefined,
@@ -2415,7 +2839,7 @@ export function createDriver(deps = {}) {
           timeoutMs: opts?.timeoutMs,
         });
       }
-      return execRemote(host, argv, opts);
+      return withHostExecLock(host, () => execOnHelper(host, argv, opts));
     },
 
     async put(host, localPath, hostPath) {
@@ -2447,27 +2871,11 @@ export function createDriver(deps = {}) {
       } catch {}
 
       const b64 = Buffer.from(bytes).toString("base64");
-      const jsBin = jsBinFor(host);
       const tmpSuffix = `.lane-put-${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
 
-      if (b64.length <= REMOTE_PUT_CHUNK_B64_LEN) {
-        const script = [
-          'const fs = require("node:fs");',
-          'const path = require("node:path");',
-          "const dst = process.argv[1];",
-          "const tmp = path.join(path.dirname(dst), process.argv[2]);",
-          "const mode = process.argv[3] ? Number(process.argv[3]) : null;",
-          "fs.mkdirSync(path.dirname(dst), { recursive: true });",
-          'try { fs.writeFileSync(tmp, Buffer.from(process.env.LANE_PUT_DATA || "", "base64"));',
-          "  if (mode !== null && process.platform !== 'win32') { try { fs.chmodSync(tmp, mode); } catch {} }",
-          "  fs.renameSync(tmp, dst);",
-          "} catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }",
-        ].join("\n");
-        const res = await execRemote(
-          host,
-          [jsBin, "-e", script, "--", hostPath, tmpSuffix, mode !== null ? String(mode) : ""],
-          { env: { LANE_PUT_DATA: b64 } },
-        );
+      const firstLimit = execHelpers.has(hostKey(host)) ? REMOTE_PUT_CHUNK_B64_LEN : INITIAL_REQUEST_LIMIT;
+      if (b64.length <= firstLimit) {
+        const res = await putChunkRemote(host, hostPath, tmpSuffix, mode, b64, true, true);
         if (res.code !== 0) {
           throw new LaneError(
             "error",
@@ -2479,42 +2887,13 @@ export function createDriver(deps = {}) {
 
       let attemptedTmp = false;
       try {
-        for (let offset = 0; offset < b64.length; offset += REMOTE_PUT_CHUNK_B64_LEN) {
-          const chunk = b64.slice(offset, offset + REMOTE_PUT_CHUNK_B64_LEN);
+        for (let offset = 0; offset < b64.length;) {
+          const chunk = b64.slice(offset, offset + (offset === 0 ? firstLimit : REMOTE_PUT_CHUNK_B64_LEN));
           const isFirst = offset === 0;
-          const isLast = offset + REMOTE_PUT_CHUNK_B64_LEN >= b64.length;
+          offset += chunk.length;
+          const isLast = offset === b64.length;
           if (isFirst) attemptedTmp = true;
-          const script = [
-            'const fs = require("node:fs");',
-            'const path = require("node:path");',
-            "const dst = process.argv[1];",
-            "const tmp = path.join(path.dirname(dst), process.argv[2]);",
-            'const isFirst = process.argv[3] === "1";',
-            'const isLast = process.argv[4] === "1";',
-            "const mode = process.argv[5] ? Number(process.argv[5]) : null;",
-            'const buf = Buffer.from(process.env.LANE_PUT_DATA || "", "base64");',
-            "if (isFirst) { fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.writeFileSync(tmp, buf); }",
-            "else { fs.appendFileSync(tmp, buf); }",
-            "if (isLast) {",
-            "  if (mode !== null && process.platform !== 'win32') { try { fs.chmodSync(tmp, mode); } catch {} }",
-            "  fs.renameSync(tmp, dst);",
-            "}",
-          ].join("\n");
-          const res = await execRemote(
-            host,
-            [
-              jsBin,
-              "-e",
-              script,
-              "--",
-              hostPath,
-              tmpSuffix,
-              isFirst ? "1" : "0",
-              isLast ? "1" : "0",
-              mode !== null ? String(mode) : "",
-            ],
-            { env: { LANE_PUT_DATA: chunk } },
-          );
+          const res = await putChunkRemote(host, hostPath, tmpSuffix, mode, chunk, isFirst, isLast);
           if (res.code !== 0) {
             throw new LaneError(
               "error",
@@ -2526,18 +2905,7 @@ export function createDriver(deps = {}) {
       } catch (err) {
         if (attemptedTmp) {
           try {
-            await execRemote(
-              host,
-              [
-                jsBin,
-                "-e",
-                'const fs=require("node:fs"),p=require("node:path");try{fs.unlinkSync(p.join(p.dirname(process.argv[1]),process.argv[2]))}catch{}',
-                "--",
-                hostPath,
-                tmpSuffix,
-              ],
-              {},
-            );
+            await unlinkPutTmpRemote(host, hostPath, tmpSuffix);
           } catch {}
         }
         throw err;
@@ -3192,7 +3560,7 @@ export function createDriver(deps = {}) {
           preferredWsIds.push(env.HERDR_WORKSPACE_ID.trim());
         }
         if (defaultWorkspace) {
-          const defWs = findWorkspaceByIdOrLabel(snapshot, defaultWorkspace);
+          const defWs = findWorkspaceByIdOrLabel(workspaces, defaultWorkspace);
           if (defWs?.workspace_id) preferredWsIds.push(defWs.workspace_id);
         }
         if (typeof snapshot.focused_workspace_id === "string" && snapshot.focused_workspace_id.length > 0) {

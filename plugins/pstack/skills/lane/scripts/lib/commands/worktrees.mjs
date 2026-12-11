@@ -815,6 +815,12 @@ export const command = {
     let hadErrors = false;
 
     for (const entry of allEntries) {
+      if (
+        entry.host !== "local" && entry.mergeState === "unmerged" && entry.branch && entry.head &&
+        prs.some((pr) => pr.state === "merged" && pr.branch === entry.branch && pr.head === entry.head)
+      ) {
+        entry.mergeState = "squash-merged";
+      }
       const classification = classifyWorktree(entry, { minAgeSecs, lanesOnly });
       if (!classification.eligible) {
         if (entry.host !== "local" && entry.mergeState === "unmerged" && !entry.isMain &&
@@ -845,7 +851,8 @@ export const command = {
             checked: false,
             base: entry.base,
             mainBranch: config.main_branch,
-            ...(classification.squashMerged ? { squashMerged: true } : {}),
+            squashMerged: entry.host === "local" && classification.squashMerged,
+            mergedPrHead: entry.host !== "local" && classification.squashMerged ? entry.head : null,
           },
         );
         context.stdout.write(

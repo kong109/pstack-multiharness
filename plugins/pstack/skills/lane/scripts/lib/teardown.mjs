@@ -84,6 +84,7 @@ import { forgetTrust, STORES } from "./trust.mjs";
  * @property {boolean} [keepBranch]
  * @property {boolean} [checked]
  * @property {boolean} [squashMerged]
+ * @property {string | null} [mergedPrHead]
  * @property {Record<string, string> | null} [agentEnv]
  * @property {number | null} [device]
  * @property {number | null} [inode]
@@ -1499,6 +1500,7 @@ export function buildDeferredTeardownArgv(self, spec) {
     ["branch", spec.branch],
     ["base", spec.base],
     ["main-branch", spec.mainBranch],
+    ["merged-pr-head", spec.mergedPrHead],
     ["admin-dir", spec.adminDir],
     ["common-dir", spec.commonDir],
   ];
@@ -2315,6 +2317,7 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
  *   keepBranch: boolean,
  *   checked: boolean,
  *   squashMerged: boolean,
+ *   mergedPrHead?: string | null,
  *   broughtHome: boolean,
  *   isHomecomingCleanupOnly: boolean,
  *   pointerKey: { project: string, handle: string, host: string } | null,
@@ -2405,7 +2408,10 @@ export async function finishDestructiveTeardown(context, io, plan) {
     }
 
     const comparison = { base: plan.base, mainBranch: plan.mainBranch };
-    if (branchTip && effectiveRepo && !(await isHostLaneMerged(finalIo, effectiveRepo, { ...comparison, tip: branchTip }))) {
+    if (
+      branchTip && effectiveRepo && branchTip !== plan.mergedPrHead &&
+      !(await isHostLaneMerged(finalIo, effectiveRepo, { ...comparison, tip: branchTip }))
+    ) {
       throw new LaneError("error", `Keeping '${worktree}': branch '${branch}' is not merged into a freshly fetched origin branch`);
     }
     if (headTip && headTip !== branchTip && !(await isHostLaneMerged(finalIo, worktree, { ...comparison, tip: headTip }))) {
@@ -2988,6 +2994,7 @@ export async function removeLane(context, target, opts) {
       keepBranch: effectiveKeepBranch,
       checked: Boolean(opts.checked),
       squashMerged: Boolean(opts.squashMerged),
+      mergedPrHead: opts.mergedPrHead,
       agentEnv,
       device: freshIdentity.device,
       inode: freshIdentity.inode,
@@ -3035,6 +3042,7 @@ export async function removeLane(context, target, opts) {
     keepBranch: Boolean(opts.keepBranch),
     checked: Boolean(opts.checked),
     squashMerged: Boolean(opts.squashMerged),
+    mergedPrHead: opts.mergedPrHead,
     broughtHome,
     isHomecomingCleanupOnly,
     closeSessions: verifyHostTips ? closeSessions : undefined,
@@ -3146,6 +3154,7 @@ export async function runDeferredTeardown(context, spec) {
     keepBranch: Boolean(spec.keepBranch),
     checked: Boolean(spec.checked),
     squashMerged: Boolean(spec.squashMerged),
+    mergedPrHead: spec.mergedPrHead,
     broughtHome: false,
     isHomecomingCleanupOnly: false,
     closeSessions: verifyHostTips ? closeSessions : undefined,

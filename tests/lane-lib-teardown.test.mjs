@@ -391,6 +391,9 @@ describe("pure helpers: metadataMatches, planSessionClose, buildDeferredTeardown
       session: "-session-ref",
       defaultSession: "-main",
       branch: "-leading-dash-branch",
+      base: "release",
+      mainBranch: "trunk",
+      allowUnmerged: true,
       keepBranch: true,
       checked: true,
       squashMerged: true,
@@ -415,6 +418,9 @@ describe("pure helpers: metadataMatches, planSessionClose, buildDeferredTeardown
     const parsed = parseArgs(teardownCommand, argv.slice(3));
     expect(parsed.flags.worktree).toBe("/tmp/-weird-wt");
     expect(parsed.flags.branch).toBe("-leading-dash-branch");
+    expect(parsed.flags.base).toBe("release");
+    expect(parsed.flags["main-branch"]).toBe("trunk");
+    expect(parsed.flags["allow-unmerged"]).toBe(true);
     expect(parsed.flags.session).toBe("-session-ref");
     expect(parsed.flags["default-session"]).toBe("-main");
     expect(parsed.flags["keep-branch"]).toBe(true);
@@ -847,6 +853,10 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
     const checked = mode === "checked";
     const base = await makeTempDir();
     const { repoDir, io } = await createRepoWithCommit(base);
+    if (host === "remote" && !checked) {
+      await runGit(io, repoDir, ["clone", "--bare", ".", join(base, "origin.git")]);
+      await runGit(io, repoDir, ["remote", "add", "origin", join(base, "origin.git")]);
+    }
     const branch = "topic";
     const worktree = await createWorktreeFixture(io, repoDir, branch);
     const home = join(base, "home");
@@ -882,7 +892,7 @@ describe("removeLane: local teardown, call order, convergence, and safety", () =
     await writeLane(io, lane);
     const schedule = globalThis.setTimeout;
     const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
-      schedule(fn, Math.min(ms, 1), ...args));
+      schedule(fn, ms <= 400 ? Math.min(ms, 1) : ms, ...args));
     try {
       const action = () => removeLane(ctx, { worktree, lane, host, branch },
         { checked, keepBranch: false, hooks: false });
@@ -2163,6 +2173,9 @@ describe("removeLane: remote lanes", () => {
     await runGit(bootstrapIo, remoteRepo, ["add", "."]);
     await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
 
+    await runGit(bootstrapIo, remoteRepo, ["clone", "--bare", ".", join(base, "origin.git")]);
+    await runGit(bootstrapIo, remoteRepo, ["remote", "add", "origin", join(base, "origin.git")]);
+
     const rexDriver = createTestDriver({ id: "rex", unreachableHosts: ["box-rex"] });
     const tuiosDriver = createTestDriver({ id: "tuios" });
     const tuiosIo = makeHostIoFromDriver(tuiosDriver, "box-tuios", "linux");
@@ -2362,6 +2375,8 @@ describe("removeLane: remote lanes", () => {
     await writeFile(join(remoteRepo, "README.md"), "hello\n", "utf8");
     await runGit(bootstrapIo, remoteRepo, ["add", "."]);
     await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
+    await runGit(bootstrapIo, remoteRepo, ["clone", "--bare", ".", join(base, "origin.git")]);
+    await runGit(bootstrapIo, remoteRepo, ["remote", "add", "origin", join(base, "origin.git")]);
 
     const availableHosts = [];
     const rexDriver = {
@@ -2441,6 +2456,8 @@ describe("removeLane: remote lanes", () => {
     await writeFile(join(remoteRepo, "README.md"), "hello\n", "utf8");
     await runGit(bootstrapIo, remoteRepo, ["add", "."]);
     await runGit(bootstrapIo, remoteRepo, ["commit", "-m", "init"]);
+    await runGit(bootstrapIo, remoteRepo, ["clone", "--bare", ".", join(base, "origin.git")]);
+    await runGit(bootstrapIo, remoteRepo, ["remote", "add", "origin", join(base, "origin.git")]);
 
     const tuiosDriver = createTestDriver({ id: "tuios" });
     const tuiosIo = makeHostIoFromDriver(tuiosDriver, "box-tuios", "linux");

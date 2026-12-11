@@ -1,0 +1,1 @@
+Switches `plugins/pstack/skills/brutal-plan/SKILL.md` from `workrex` to `lane` for all lane commands (`remote list`, `status`, `add`, `capture`, `wait`, `send`, and `remove --force`) and terminology, leaving Rex-only remote wording for a follow-up.

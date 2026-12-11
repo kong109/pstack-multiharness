@@ -28,7 +28,8 @@ const REALPATH_MANY_SCRIPT =
 const CLONE_PROBE_SCRIPT = [
   "(()=>{",
   'const fs=require("node:fs"),path=require("node:path"),{spawnSync}=require("node:child_process");',
-  "const p=process.argv[1],cloneUrl=process.argv[2]||\"\";",
+  'const req=JSON.parse(Buffer.from(process.argv[1],"base64").toString("utf8"));',
+  'const p=req.path,directUrl=req.directUrl||"",ghSlug=req.githubSlug||"";',
   'const write=(o)=>process.stdout.write(JSON.stringify(o));',
   'const clip=(s)=>String(s||"").slice(-16384);',
   'let state="missing";',
@@ -38,11 +39,18 @@ const CLONE_PROBE_SCRIPT = [
   "const opts={encoding:\"utf8\",env,maxBuffer:64*1024*1024};",
   'if(state==="missing"||state==="empty"){',
   "  try{fs.mkdirSync(path.dirname(p),{recursive:true});}catch(e){write({state,mkdirError:String(e&&e.message||e)});return;}",
+  "  let cloneUrl=directUrl,reportedProtocol=null,ghMissing=false;",
+  "  if(ghSlug){",
+  '    const g=spawnSync("gh",["config","get","git_protocol","-h","github.com"],opts);',
+  '    if(g.error||g.status===127||g.status===9009){ghMissing=true;}',
+  '    else if(g.status===0){const v=String(g.stdout||"").trim();if(v)reportedProtocol=v;}',
+  '    cloneUrl=(reportedProtocol==="ssh")?("git@github.com:"+ghSlug+".git"):("https://github.com/"+ghSlug+".git");',
+  "  }",
   "  if(cloneUrl){",
   '    const c=spawnSync("git",["clone",cloneUrl,p],opts);',
-  '    if(c.error){write({state,spawnError:c.error.message||String(c.error)});return;}',
-  '    if(c.status===0){write({state,cloned:true});return;}',
-  '    write({state,cloned:false,cloneCode:c.status,cloneStdout:clip(c.stdout),cloneStderr:clip(c.stderr)});return;',
+  '    if(c.error){write({state,cloned:false,cloneUrl,reportedProtocol,ghMissing,spawnError:c.error.message||String(c.error)});return;}',
+  '    if(c.status===0){write({state,cloned:true,cloneUrl,reportedProtocol,ghMissing});return;}',
+  '    write({state,cloned:false,cloneUrl,reportedProtocol,ghMissing,cloneCode:c.status,cloneStdout:clip(c.stdout),cloneStderr:clip(c.stderr)});return;',
   "  }",
   "  write({state});return;",
   "}",
@@ -353,6 +361,37 @@ export async function branchExists(io, repo, ref) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} branch
+ * @returns {Promise<{state: "found", tip: string} | {state: "missing"} | {state: "unknown"}>}
+ */
+export async function hostBranchTip(io, repo, branch) {
+  const ref = `refs/heads/${branch}`;
+  const result = await runGit(io, repo, [
+    "for-each-ref", "--format=%(refname)%09%(objectname)", ref,
+  ], { readOnly: true, timeoutMs: 30_000 }).catch(() => null);
+  if (result?.code !== 0) return { state: "unknown" };
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const [name, tip] = line.split("\t");
+    if (name === ref) return tip ? { state: "found", tip } : { state: "unknown" };
+  }
+  return { state: "missing" };
+}
+
+/**
+ * @param {Io} io
+ * @param {string} worktree
+ * @returns {Promise<string | null>} HEAD's commit ID, or null if it could not be read.
+ */
+export async function hostWorktreeHead(io, worktree) {
+  const result = await runGit(io, worktree, [
+    "rev-parse", "--verify", "HEAD^{commit}",
+  ], { readOnly: true, timeoutMs: 30_000 }).catch(() => null);
+  return result?.code === 0 ? result.stdout.trim() || null : null;
+}
+
+/**
  * Check whether a local branch `refs/heads/<branch>` exists in `repo`.
  *
  * @param {Io} io
@@ -468,13 +507,15 @@ export async function resolveBase(io, repo, opts = {}) {
  *
  * @param {Io} io
  * @param {string} repo
+ * @param {{ timeoutMs?: number }} [opts]
  * @returns {Promise<WorktreeEntry[]>}
  */
-export async function worktreeList(io, repo) {
+export async function worktreeList(io, repo, opts = {}) {
   const args = ["worktree", "list", "--porcelain"];
-  let res = await runGit(io, repo, [...args, "-z"], { readOnly: true });
+  const execOpts = { readOnly: true, timeoutMs: opts.timeoutMs };
+  let res = await runGit(io, repo, [...args, "-z"], execOpts);
   const legacy = res.code === 129;
-  if (legacy) res = await runGit(io, repo, args, { readOnly: true });
+  if (legacy) res = await runGit(io, repo, args, execOpts);
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git worktree list in '${repo}'`, res));
   }
@@ -711,6 +752,28 @@ export async function branchDelete(io, repo, opts) {
 }
 
 /**
+ * Check for worktree checkouts before deleting a branch at its expected commit.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} branch
+ * @param {string} tip
+ * @returns {Promise<void>}
+ */
+export async function branchDeleteAtTip(io, repo, branch, tip) {
+  const checkout = (await worktreeList(io, repo, { timeoutMs: 30_000 })).find((wt) => wt.branch === branch);
+  if (checkout) {
+    throw new LaneError("error", `Cannot delete branch '${branch}' used by worktree at '${checkout.path}'`);
+  }
+  const ref = `refs/heads/${branch}`;
+  const res = await runGit(io, repo, ["update-ref", "-d", ref, tip]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git update-ref -d '${ref}'`, res));
+  }
+  await runGit(io, repo, ["config", "--local", "--remove-section", `branch.${branch}`]).catch(() => {});
+}
+
+/**
  * Rename a local git branch.
  *
  * @param {Io} io
@@ -855,12 +918,12 @@ export async function listRemotes(io, repo) {
 }
 
 /**
- * Fetch from a remote, with optional `--prune` and explicit `refspec`.
+ * Fetch from a remote, with optional `--prune`, explicit `refspec`, and `timeoutMs`.
  *
  * @param {Io} io
  * @param {string} repo
  * @param {string} [remote]
- * @param {{ prune?: boolean, refspec?: string }} [opts]
+ * @param {{ prune?: boolean, refspec?: string, timeoutMs?: number }} [opts]
  * @returns {Promise<void>}
  */
 export async function fetchRemote(io, repo, remote = "origin", opts = {}) {
@@ -869,10 +932,67 @@ export async function fetchRemote(io, repo, remote = "origin", opts = {}) {
   if (opts?.prune) args.push("--prune");
   args.push(remote);
   if (opts?.refspec) args.push(opts.refspec);
-  const res = await runGit(io, repo, args);
+  const res = await runGit(
+    io,
+    repo,
+    args,
+    opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {},
+  );
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git fetch ${remote}`, res));
   }
+}
+
+/**
+ * A host clone's local branches and cached tracking refs can both be stale.
+ * Only ancestry against a branch fetched during this check counts.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {{ tip: string, base?: string | null, mainBranch?: string | null }} opts
+ */
+export async function isHostLaneMerged(io, repo, { tip, base, mainBranch }) {
+  const timeoutMs = 30_000;
+  if (!(await remoteUrl(io, repo).catch(() => null))) return false;
+
+  let defaultName = mainBranch?.trim();
+  let recorded = base;
+  if (recorded && (
+    ["origin", "HEAD", "origin/HEAD", "@"].includes(recorded) ||
+    recorded.startsWith("refs/") ||
+    /[~^:]|@\{|\.\./.test(recorded) ||
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(recorded)
+  )) {
+    recorded = null;
+  }
+
+  // origin/topic can name a literal branch on origin, even when the clone has never fetched it.
+  const literalRef = recorded?.startsWith("origin/") ? `refs/heads/${recorded}` : null;
+  if (!defaultName || literalRef) {
+    const query = ["ls-remote", "--symref", "origin", "HEAD"];
+    if (literalRef) query.push(literalRef);
+    const refs = await runGit(io, repo, query, { readOnly: true, timeoutMs }).catch(() => null);
+    const advertisement = refs?.code === 0 ? refs.stdout : "";
+    defaultName ||= /^ref: refs\/heads\/([^\t\r\n]+)\tHEAD\r?$/m.exec(advertisement)?.[1];
+    if (recorded && literalRef) {
+      const literalExists = advertisement.split(/\r?\n/).some(line => line.split("\t")[1] === literalRef);
+      if (!literalExists) recorded = refs?.code === 0 ? recorded.slice("origin/".length) : null;
+    }
+  }
+
+  let merged = false;
+  for (const name of new Set([defaultName, recorded])) {
+    if (!name || !(await isValidBranchName(io, repo, name).catch(() => false))) continue;
+    const tracking = `refs/remotes/origin/${name}`;
+    try {
+      await fetchRemote(io, repo, "origin", { refspec: `+refs/heads/${name}:${tracking}`, timeoutMs });
+      const result = await runGit(io, repo, ["merge-base", "--is-ancestor", tip, tracking], { readOnly: true });
+      if (result.code === 0) merged = true;
+    } catch {
+      // A failed fetch or host command supplies no evidence for this candidate.
+    }
+  }
+  return merged;
 }
 
 /**
@@ -971,7 +1091,7 @@ export function parseRemoteProject(url) {
   if (!trimmed || trimmed.startsWith("file://")) return null;
 
   let repoPath = null;
-  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+  if (/^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
       repoPath = parsed.pathname;
@@ -1315,6 +1435,61 @@ function normalizeUrlKey(raw) {
   return s;
 }
 
+const GITHUB_HOSTS = new Set(["github.com", "www.github.com", "ssh.github.com"]);
+
+/**
+ * @param {string} url
+ * @returns {{ owner: string, name: string } | null}
+ */
+function parseGitHubProject(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith("file://")) return null;
+
+  let repoPath = null;
+  if (/^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (!GITHUB_HOSTS.has(parsed.hostname.toLowerCase().replace(/\.$/, ""))) return null;
+      repoPath = parsed.pathname;
+    } catch {
+      return null;
+    }
+  } else {
+    if (
+      /^[A-Za-z]:[\\/]/.test(trimmed) ||
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("./") ||
+      trimmed.startsWith("../")
+    ) {
+      return null;
+    }
+    const scp = /^(?:[^@/\s]+@)?([A-Za-z0-9._-]+):(.+)$/.exec(trimmed);
+    if (!scp) return null;
+    if (!GITHUB_HOSTS.has(scp[1].toLowerCase().replace(/\.$/, ""))) return null;
+    repoPath = scp[2];
+  }
+
+  let cleaned = repoPath.replaceAll("\\", "/").replace(/^\/+/, "").replace(/\/+$/, "");
+  if (cleaned.endsWith(".git")) {
+    cleaned = cleaned.slice(0, -4);
+  }
+  const segments = cleaned.split("/").filter((s) => s.length > 0);
+  if (segments.length !== 2) return null;
+  const [owner, name] = segments;
+  if (
+    owner === "." ||
+    owner === ".." ||
+    name === "." ||
+    name === ".." ||
+    /\s/.test(owner) ||
+    /\s/.test(name)
+  ) {
+    return null;
+  }
+  return { owner, name };
+}
+
 /**
  * Clone `opts.project` into `opts.path` if missing. Idempotent when `opts.path`
  * already holds the same repository; refuses another repository or non-empty non-repo directory.
@@ -1325,16 +1500,26 @@ function normalizeUrlKey(raw) {
  */
 export async function cloneIfMissing(io, opts) {
   const { path: targetPath, project, url } = opts;
-  const candidateCloneUrl =
-    url ||
-    (/^[^/\s]+\/[^/\s]+$/.test(project) && !project.includes("..")
-      ? `https://github.com/${project}.git`
-      : "");
-  const probeRes = await io.exec(["node", "-e", CLONE_PROBE_SCRIPT, "--", targetPath, candidateCloneUrl]);
+  const githubTarget = url
+    ? parseGitHubProject(url)
+    : /^[^/\s]+\/[^/\s]+$/.test(project) && !project.includes("..")
+      ? { owner: project.split("/")[0], name: project.split("/")[1] }
+      : null;
+  const githubSlug = githubTarget ? `${githubTarget.owner}/${githubTarget.name}` : "";
+  const directCloneUrl = githubSlug ? "" : url || "";
+  const probePayload = Buffer.from(
+    JSON.stringify({
+      path: targetPath,
+      directUrl: directCloneUrl,
+      githubSlug,
+    }),
+    "utf8",
+  ).toString("base64");
+  const probeRes = await io.exec(["node", "-e", CLONE_PROBE_SCRIPT, "--", probePayload]);
   if (probeRes.code !== 0) {
     throw new LaneError("error", gitDetail(`inspect '${targetPath}'`, probeRes));
   }
-  /** @type {{ state: string, isGit?: boolean, isTopLevel?: boolean, originUrl?: string | null, mkdirError?: string, spawnError?: string, cloned?: boolean, cloneCode?: number, cloneStdout?: string, cloneStderr?: string }} */
+  /** @type {{ state: string, isGit?: boolean, isTopLevel?: boolean, originUrl?: string | null, mkdirError?: string, spawnError?: string, cloned?: boolean, cloneUrl?: string, reportedProtocol?: string | null, ghMissing?: boolean, cloneCode?: number, cloneStdout?: string, cloneStderr?: string }} */
   let probe;
   try {
     probe = JSON.parse(probeRes.stdout);
@@ -1342,8 +1527,15 @@ export async function cloneIfMissing(io, opts) {
     throw new LaneError("error", `inspect '${targetPath}' returned invalid JSON`);
   }
 
+  const protocolNote = githubSlug
+    ? ` (host git_protocol: ${probe.reportedProtocol ?? (probe.ghMissing ? "unavailable (gh not found)" : "unset")})`
+    : "";
+
   if (probe.spawnError) {
-    throw new LaneError("error", `failed to run "git": ${probe.spawnError}`);
+    const cloneContext = probe.cloneUrl
+      ? ` (git clone '${probe.cloneUrl}' into '${targetPath}'${protocolNote})`
+      : "";
+    throw new LaneError("error", `failed to run "git": ${probe.spawnError}${cloneContext}`);
   }
 
   if (probe.state === "file") {
@@ -1398,16 +1590,17 @@ export async function cloneIfMissing(io, opts) {
     throw new LaneError("error", `create parent directory for '${targetPath}': ${probe.mkdirError}`);
   }
 
-  if (!candidateCloneUrl) {
+  if (!githubSlug && !directCloneUrl) {
     throw new LaneError(
       "error",
       `Cannot clone '${project}' from GitHub: expected 'owner/name' format`,
     );
   }
   if (!probe.cloned) {
+    const triedUrl = probe.cloneUrl || directCloneUrl;
     throw new LaneError(
       "error",
-      gitDetail(`git clone '${candidateCloneUrl}' into '${targetPath}'`, {
+      gitDetail(`git clone '${triedUrl}' into '${targetPath}'${protocolNote}`, {
         code: probe.cloneCode ?? 1,
         stdout: probe.cloneStdout ?? "",
         stderr: probe.cloneStderr ?? "",

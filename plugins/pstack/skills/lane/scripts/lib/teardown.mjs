@@ -2882,6 +2882,8 @@ export async function removeLane(context, target, opts) {
 
   const agentEnv = resolveTrustAgentEnv(config, lane?.agent ?? null, context.env);
   const pointerKey = lane ? { project: lane.project, handle: lane.handle, host: lane.host } : null;
+  const allowUnmerged = opts.allowUnmerged ?? opts.checked;
+  const verifyHostTips = isRemote && !allowUnmerged;
 
   /** @type {string[]} */
   const candidateWindows = [];
@@ -2908,7 +2910,7 @@ export async function removeLane(context, target, opts) {
 
   if (currentRef !== null && lane && driver) {
     for (const ref of candidateWindows) {
-      if (!isRemote && ref !== currentRef) {
+      if (!verifyHostTips && ref !== currentRef) {
         await closeDriverSession(driver, ref);
       }
     }
@@ -2933,8 +2935,8 @@ export async function removeLane(context, target, opts) {
       remainingLane.extraWindows.length !== origExtras.length ||
       remainingLane.extraWindows.some((ref, idx) => ref !== origExtras[idx]);
 
-    if (!isRemote && laneChanged) {
-      const laneWorktree = resolveLocalWorktreePath(context.cwd, lane.worktree);
+    if (!verifyHostTips && laneChanged) {
+      const laneWorktree = isRemote ? lane.worktree : resolveLocalWorktreePath(context.cwd, lane.worktree);
       const dir = await probeGitDir(io, laneWorktree);
       if (dir !== null) {
         await writeLane(
@@ -2977,12 +2979,12 @@ export async function removeLane(context, target, opts) {
       mux: lane.mux,
       mode: lane.mode,
       session: currentRef,
-      otherSessions: isRemote ? candidateWindows.filter(ref => ref !== currentRef) : [],
+      otherSessions: verifyHostTips ? candidateWindows.filter(ref => ref !== currentRef) : [],
       defaultSession: lane.mode === "session" ? config?.layout?.defaultSession ?? null : null,
       branch,
       base: isRemote ? opts.base ?? lane.base : null,
       mainBranch: isRemote ? mainBranch : null,
-      allowUnmerged: isRemote && (opts.allowUnmerged ?? opts.checked),
+      allowUnmerged: isRemote && allowUnmerged,
       keepBranch: effectiveKeepBranch,
       checked: Boolean(opts.checked),
       squashMerged: Boolean(opts.squashMerged),
@@ -3005,7 +3007,7 @@ export async function removeLane(context, target, opts) {
   const closeSessions = lane && candidateWindows.length > 0
     ? () => closeSession(context, lane, { which: "all" })
     : undefined;
-  if (!isRemote) await closeSessions?.();
+  if (!verifyHostTips) await closeSessions?.();
 
   if (opts.hooks && identity.exists && (config?.hooks?.pre_remove?.length ?? 0) > 0) {
     await runHooks(io, {
@@ -3029,13 +3031,13 @@ export async function removeLane(context, target, opts) {
     branch,
     base: opts.base ?? lane?.base,
     mainBranch,
-    allowUnmerged: opts.allowUnmerged ?? opts.checked,
+    allowUnmerged,
     keepBranch: Boolean(opts.keepBranch),
     checked: Boolean(opts.checked),
     squashMerged: Boolean(opts.squashMerged),
     broughtHome,
     isHomecomingCleanupOnly,
-    closeSessions: isRemote ? closeSessions : undefined,
+    closeSessions: verifyHostTips ? closeSessions : undefined,
     pointerKey,
     agentEnv,
     expectedIdentity: identity.exists
@@ -3066,6 +3068,7 @@ export async function runDeferredTeardown(context, spec) {
 
   const host = spec.host || "local";
   const isRemote = host !== "local";
+  const verifyHostTips = isRemote && !spec.allowUnmerged;
   const delayMs = typeof spec.delayMs === "number" && spec.delayMs > 0 ? spec.delayMs : 0;
   const closeTimeoutMs =
     typeof spec.closeTimeoutMs === "number" && spec.closeTimeoutMs > 0
@@ -3112,7 +3115,7 @@ export async function runDeferredTeardown(context, spec) {
       await sleep(Math.min(CLOSE_POLL_INTERVAL_MS, remaining));
     }
   };
-  if (!isRemote) await closeSessions();
+  if (!verifyHostTips) await closeSessions();
 
   const deferredWorktree = isRemote
     ? normalizeGitPath(spec.worktree)
@@ -3145,7 +3148,7 @@ export async function runDeferredTeardown(context, spec) {
     squashMerged: Boolean(spec.squashMerged),
     broughtHome: false,
     isHomecomingCleanupOnly: false,
-    closeSessions: isRemote ? closeSessions : undefined,
+    closeSessions: verifyHostTips ? closeSessions : undefined,
     pointerKey,
     agentEnv: filterTrustAgentEnv(spec.agentEnv),
     expectedIdentity: {

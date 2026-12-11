@@ -3,10 +3,12 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { harnesses, native, parseEntry, providers, resolveEntry } from "../../poteto-mode/scripts/resolve-models.mjs";
 import { checkForeignTarget } from "../../poteto-mode/scripts/foreign-launch.mjs";
+import { main as laneMain } from "../../lane/scripts/lib/cli.mjs";
+import { defaultContext as laneDefaultContext } from "../../lane/scripts/lib/context.mjs";
 import { decodeRef } from "../../lane/scripts/lib/drivers/rex.mjs";
 
 const run = (command, args, opts = {}) => spawnSync(command, args, { encoding: "utf8", ...opts });
@@ -67,7 +69,7 @@ export function sandbox({ env = process.env, now = Date.now() } = {}) {
     mkdirSync(dir, { recursive: true });
     git(dir, "init", "-q", "-b", "main");
     writeFileSync(join(dir, "README.md"), "# pstack-verify sandbox\n\nScratch repository for /pstack-verify-agents runs.\n");
-    writeFileSync(join(dir, ".gitignore"), ".pstack/\n.workrex/\n");
+    writeFileSync(join(dir, ".gitignore"), ".pstack/\n.lane/\n");
     git(dir, "add", "-A");
     git(dir, "-c", "user.name=pstack-verify", "-c", "user.email=pstack-verify@localhost", "commit", "-q", "-m", "sandbox");
   }
@@ -132,7 +134,40 @@ function decodeRexRef(raw) {
   }
 }
 
-export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 1000, rex = rexJson, workrex = () => json(run("workrex", ["status", "--all", "--json"])) }) {
+async function pollLaneStatus({ cwd = process.cwd(), env = process.env, home, driverFor } = {}) {
+  let stdout = "";
+  let stderr = "";
+  const ctx = laneDefaultContext({
+    cwd,
+    env,
+    ...(home ? { home } : env.HOME ? { home: env.HOME } : {}),
+    ...(driverFor ? { driverFor } : {}),
+    stdout: { write(chunk) { stdout += String(chunk); return true; } },
+    stderr: { write(chunk) { stderr += String(chunk); return true; } },
+  });
+  ctx.stdin = "";
+  let status;
+  try {
+    status = await laneMain(["status", "--all", "--json"], ctx);
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+  if (status !== 0) {
+    return { ok: false, error: (stderr || stdout).trim().slice(0, 300) || `lane status exited with ${status}` };
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch (error) {
+    return { ok: false, error: `lane status returned invalid JSON: ${error?.message ?? String(error)}` };
+  }
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.agents)) {
+    return { ok: false, error: "lane status returned unexpected JSON shape (missing agents array)" };
+  }
+  return { ok: true, report: parsed };
+}
+
+export async function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 1000, rex = rexJson, lane, cwd = process.cwd(), env = process.env, home, driverFor } = {}) {
   const seen = new Map();
   const emit = (key, value, event) => {
     const text = JSON.stringify(value);
@@ -140,6 +175,7 @@ export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 
     seen.set(key, text);
     appendFileSync(log, `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`);
   };
+  const pollLane = lane ?? (() => pollLaneStatus({ cwd, env, home, driverFor }));
   const end = Date.now() + maxMs;
   while (Date.now() < end && !existsSync(stop)) {
     for (const { session_id: session, label: sessionLabel } of rex(["session", "list"]).sessions ?? []) {
@@ -159,22 +195,31 @@ export function watch({ log, stop, panes, intervalMs = 1000, maxMs = 2 * 3600 * 
         emit(`window ${w.window_id}`, { label: w.label, panes: paneIds }, { kind: "tab", session, window: w.window_id, panes: paneIds, label: w.label });
       }
     }
-    for (const a of workrex()?.agents ?? []) {
-      emit(`agent ${a.pane_id}`, a.status, { kind: "status", pane: a.pane_id, worktree: a.worktree, workdir: a.workdir, status: a.status });
+    const res = await pollLane();
+    if (!res || !res.ok) {
+      const detail = res?.error ?? "lane status failed";
+      emit("status_error", detail, { kind: "status_error", detail });
+    } else {
+      seen.delete("status_error");
+      for (const a of res.report.agents) {
+        emit(`agent ${a.pane_id}`, a.status, { kind: "status", pane: a.pane_id, worktree: a.worktree, workdir: a.workdir, status: a.status });
+      }
+      const unreachable = Array.isArray(res.report.unreachable) ? [...res.report.unreachable].sort() : [];
+      if (unreachable.length > 0 || seen.has("unreachable")) {
+        emit("unreachable", unreachable, { kind: "unreachable", hosts: unreachable });
+      }
     }
     for (const s of readStates(panes)) {
       const { name, mux, harness, model, effort, access, worktree, ids, result } = s;
       emit(`seat ${name}`, { mux, worktree, ids, result }, { kind: "seat", name, mux, harness, model, effort, access, worktree, ids, result });
     }
     if (existsSync(stop)) break;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, intervalMs);
+    await new Promise((done) => setTimeout(done, intervalMs));
   }
 }
 
-export const ICONS = { done: "✅", working: "🤖", waiting: "💬" };
-
 // The worktree list is shared by every checkout, so it also catches an Agent-tool worktree under the coordinator's own checkout.
-export function judge(events, seats, { sandboxDir, userSession, worktrees = [], icons = ICONS, mux } = {}) {
+export function judge(events, seats, { sandboxDir, userSession, worktrees = [], mux } = {}) {
   const seen = new Map();
   for (const e of events.filter((e) => e.kind === "seat")) seen.set(e.name, { ...seen.get(e.name), ...e });
   const launched = [...seen.values()];
@@ -183,7 +228,11 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
       ref.windowId ? e.window === ref.windowId : Boolean(ref.blockId) && Array.isArray(e.panes) && e.panes.includes(ref.blockId)
     ))
     .map((e) => e.label);
-  const statuses = (pane) => events.filter((e) => e.kind === "status" && e.pane === pane).map((e) => e.status);
+  const statuses = (rawPane, blockId) => events
+    .filter((e) => e.kind === "status" && (
+      e.pane === rawPane || (Boolean(blockId) && (e.pane === blockId || decodeRexRef(e.pane)?.blockId === blockId))
+    ))
+    .map((e) => e.status);
   const unclaimed = new Set(launched.map((s) => s.name));
   const rows = seats.map((seat) => {
     const match = launched.find((s) => unclaimed.has(s.name) && s.harness === seat.harness && s.model === seat.model);
@@ -198,15 +247,12 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
       return { entry: seat.entry, name: match.name, status: "not checked", reason: "pane reference could not be decoded as a Rex reference" };
     }
     const labels = tabs(decoded);
-    const firstDone = labels.findIndex((l) => l.startsWith(icons.done));
     const checks = {
       launched: true,
       effort: (match.effort ?? null) === (seat.effort ?? null),
-      workrex: match.access !== "write" || Boolean(match.worktree?.workrex),
+      lane: match.access !== "write" || Boolean(match.worktree?.lane),
       tabShown: labels.length > 0,
-      tabDone: firstDone >= 0,
-      tabStayedDone: firstDone >= 0 && labels.slice(firstDone).every((l) => l.startsWith(icons.done)),
-      statusDone: Boolean(decoded.blockId) && statuses(decoded.blockId).includes("done"),
+      statusDone: statuses(match.ids?.pane, decoded.blockId).includes("done"),
       result: Boolean(match.result),
     };
     return { entry: seat.entry, name: match.name, ok: Object.values(checks).every(Boolean), checks, labels };
@@ -216,12 +262,15 @@ export function judge(events, seats, { sandboxDir, userSession, worktrees = [], 
     ...(sandboxDir && existsSync(join(sandboxDir, ".claude", "worktrees")) ? readdirSync(join(sandboxDir, ".claude", "worktrees")) : []),
     ...worktrees.filter((path) => /[\\/]\.claude[\\/]worktrees[\\/]/.test(path)).map((path) => basename(path)),
   ])];
+  const unreachableHosts = [...new Set(
+    events.filter((e) => e.kind === "unreachable").flatMap((e) => (Array.isArray(e.hosts) ? e.hosts : [])),
+  )].sort();
   const run = {
     userSessionKept: new Set(sessionNames).size <= 1,
     noPlainWorktrees: plainWorktrees.length === 0,
     noStraySeats: unclaimed.size === 0,
   };
-  return { ok: rows.every((r) => r.ok === true) && Object.values(run).every(Boolean), seats: rows, run, strays: [...unclaimed], plainWorktrees };
+  return { ok: rows.every((r) => r.ok === true) && Object.values(run).every(Boolean), seats: rows, run, strays: [...unclaimed], plainWorktrees, unreachableHosts };
 }
 
 export const readLog = (log) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -245,7 +294,7 @@ const report = (planned, kind) => {
   return found.length;
 };
 
-export function main(argv) {
+export async function main(argv) {
   const [command, ...rest] = argv;
   const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: {
     log: { type: "string" }, stop: { type: "string" }, panes: { type: "string" }, "user-session": { type: "string" },
@@ -263,7 +312,10 @@ export function main(argv) {
     if (report(planned, "grammar")) return 2;
     return process.stdout.write(brief(planned)), 0;
   }
-  if (command === "watch" && values.log && values.stop && values.panes) return watch(values), 0;
+  if (command === "watch" && values.log && values.stop && values.panes) {
+    await watch(values);
+    return 0;
+  }
   if (command === "judge" && values.log) {
     const sandboxDir = sandboxPath();
     const worktrees = existsSync(join(sandboxDir, ".git")) ? git(sandboxDir, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).map((l) => l.slice("worktree ".length)) : [];
@@ -278,7 +330,7 @@ export function main(argv) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
   try {
-    process.exitCode = main(process.argv.slice(2));
+    process.exitCode = await main(process.argv.slice(2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

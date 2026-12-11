@@ -24,7 +24,7 @@ When invoking this skill, the user may override defaults inline:
 
 - A reconciled audit or review report (default: the newest run under `$HOME/.agents/brutal-audit/<repo-slug>/` from the **brutal-audit** skill, or any report path or review summary the user supplies).
 - `gh` authenticated on the repository owner account (verify with `gh auth status`; never file issues under a review-only machine account).
-- `workrex` on `PATH` and the resolved max-judgment harness installed locally (with pstack, including the **align-intent** skill, installed).
+- `lane` on `PATH` and the resolved max-judgment harness installed locally (with pstack, including the **align-intent** skill, installed).
 
 ## Step 1: Preflight and Parse the Review
 
@@ -44,15 +44,15 @@ When invoking this skill, the user may override defaults inline:
    - Otherwise resolve pstack's `strongest judgment` role from the active override sheet using [resolve-models.mjs](../poteto-mode/scripts/resolve-models.mjs) (passing `--session <this-harness> --active "strongest judgment"` and falling back to the `strongest judgment` line in [poteto-mode](../poteto-mode/SKILL.md#models) when no sheet exists).
    - Upgrade effort to `max` (or the highest effort that model and harness accept in [providers.json](../poteto-mode/scripts/providers.json) and [harnesses.json](../poteto-mode/scripts/harnesses.json), such as `xhigh` on models without `max`) unless the user explicitly overrode the effort.
    - Build the local launch command from the resolved harness entry in [harnesses.json](../poteto-mode/scripts/harnesses.json) (with its non-interactive approval flags and `--add-dir "$RUN_DIR"` where supported).
-4. Verify GitHub and Workrex state upfront:
+4. Verify GitHub and lane state upfront:
    ```sh
    gh auth status
    REPO_NAME=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
-   workrex remote list
-   workrex status --all
+   lane remote list
+   lane status --all
    ```
 
-**Done when:** `RUN_DIR`, `REPO_NAME`, the confirmed-findings list, the decisions-to-revisit list, the resolved Track A agent command, and available Workrex remotes are captured.
+**Done when:** `RUN_DIR`, `REPO_NAME`, the confirmed-findings list, the decisions-to-revisit list, the resolved Track A agent command, and available lane remotes are captured.
 
 ## Step 2: Launch the Max-Judgment `align-intent` Agent (Track A)
 
@@ -78,9 +78,9 @@ Because `align-intent` serves its interactive interview on `127.0.0.1`, this age
    > - Use `<ALIGN_DIR>` as the `align-intent` session directory (write `state.json` atomically there, start `grill-server.mjs --dir <ALIGN_DIR>` as a background daemon, confirm `<ALIGN_DIR>/port.txt` is written, open or print the `http://127.0.0.1:<port>/` URL, and arm `wait-answer.mjs --dir <ALIGN_DIR> --after 0` in the background).
    > - Do NOT edit repository files or write ADRs yet. Keep the server running and wait reactively for the user's Submit/Clarify responses when they review the page.
 
-3. Launch the local max-judgment agent in its own Workrex tab/worktree so it runs in parallel while you execute Steps 3 and 4:
+3. Launch the local max-judgment agent in its own lane tab/worktree so it runs in parallel while you execute Steps 3 and 4:
    ```sh
-   workrex add "$HANDLE_DECISIONS" --local --base "$BASE_SHA" --name "$HANDLE_DECISIONS" -b \
+   lane add "$HANDLE_DECISIONS" --local --base "$BASE_SHA" --name "$HANDLE_DECISIONS" -b \
      -a "<RESOLVED_AGENT_CMD>" \
      -P "$RUN_DIR/prompt-align-intent.md"
    ```
@@ -115,7 +115,7 @@ Log one GitHub issue per distinct confirmed finding (**Confirmed by Both** and *
 Design `$RUN_DIR/plan.md` to resolve every issue in `$RUN_DIR/issues.json` in the shortest wall-clock time without merge conflicts or host overload.
 
 1. **Assess live host capacity:**
-   - Read configured remotes from `workrex remote list` and active agent counts from `workrex status --all`.
+   - Read configured remotes from `lane remote list` and active agent counts from `lane status --all`.
    - Check headroom on each configured remote (and locally when needed) with lightweight read-only probes (`nproc`, available memory, free disk space) so lane counts fit real capacity.
    - **Host placement rule:** Apply any user lane-location override first. Otherwise prioritize configured Rex remotes (highest-resource remote first, then secondary remotes) and spill excess lanes in wide waves locally (`--local`) whenever remotes get tight on CPU, RAM, disk, or active-agent slots — or when a lane requires local-only verification.
 2. **Analyze dependencies and touch surfaces:**
@@ -132,7 +132,7 @@ Design `$RUN_DIR/plan.md` to resolve every issue in `$RUN_DIR/issues.json` in th
    - **Host allocation and spillover policy:** remote capacity snapshot, any user placement overrides applied, max concurrent lanes per host, and the explicit rule for running overflow lanes locally when remotes get tight.
    - **Per-wave sections (`Wave 1`, `Wave 2`, ...):**
      - For each lane: issue `#N` link, branch/handle name, assigned host (`--remote <name>` or `--local`), prerequisites, files/modules in scope, concrete verification gate (using the repo's own discovered test/lint/build commands), and merge gate before the next wave branches from updated trunk.
-     - Standard lane execution pattern: each lane runs in its own Workrex worktree following the **poteto-mode** skill (implement, independently verify, open PR, merge cleanly before dependent waves start).
+     - Standard lane execution pattern: each lane runs in its own lane worktree following the **poteto-mode** skill (implement, independently verify, open PR, merge cleanly before dependent waves start).
    - **Decisions pending review:** list of decisions handed to the `align-intent` agent, noting which planned waves (if any) they could affect once settled.
    - **Unresolved audit items:** list of any `Unresolved` findings from the review with the exact check that would settle each one.
 
@@ -141,11 +141,11 @@ Design `$RUN_DIR/plan.md` to resolve every issue in `$RUN_DIR/issues.json` in th
 ## Step 5: Verify `align-intent` Is Live and Report
 
 1. If Step 2 launched `$HANDLE_DECISIONS`:
-   - Check whether `$ALIGN_DIR/port.txt` exists and the server responds on `http://127.0.0.1:<port>/` (and inspect `workrex status "$HANDLE_DECISIONS"` / `workrex capture "$HANDLE_DECISIONS" -n 60`).
-   - If the agent is still finishing Round 1 question authoring, wait via `workrex wait "$HANDLE_DECISIONS" --status done --timeout 600` (or until `$ALIGN_DIR/port.txt` appears and the page is live). Clear any routine trust prompt with `workrex send`.
+   - Check whether `$ALIGN_DIR/port.txt` exists and the server responds on `http://127.0.0.1:<port>/` (and inspect `lane status "$HANDLE_DECISIONS"` / `lane capture "$HANDLE_DECISIONS" -n 60`).
+   - If the agent is still finishing Round 1 question authoring, wait via `lane wait "$HANDLE_DECISIONS" --status done --timeout 600` (or until `$ALIGN_DIR/port.txt` appears and the page is live). Clear any routine trust prompt with `lane send`.
    - **Keep `$HANDLE_DECISIONS` and its `grill-server.mjs` running.** Do NOT close or remove `$HANDLE_DECISIONS` — it stays live so the user can review the page asynchronously and its `wait-answer.mjs` waiter can handle Submit/Clarify rounds.
 2. Reply concisely with:
-   - **`align-intent` review status:** model/harness used (noting any override), live `http://127.0.0.1:<port>/` URL, `$ALIGN_DIR`, number of frontier decisions queued, and the live Workrex handle (`$HANDLE_DECISIONS`, plus `workrex remove --force $HANDLE_DECISIONS` for cleanup after alignment).
+   - **`align-intent` review status:** model/harness used (noting any override), live `http://127.0.0.1:<port>/` URL, `$ALIGN_DIR`, number of frontier decisions queued, and the live lane handle (`$HANDLE_DECISIONS`, plus `lane remove --force $HANDLE_DECISIONS` for cleanup after alignment).
    - **GitHub issues logged/reused:** compact table of `#N`, priority, title, and URL.
    - **Parallel-wave plan overview:** wave count, lane count per wave, Rex remote vs local placement summary (noting any overrides), and clickable links to `$RUN_DIR/plan.md` and `$RUN_DIR/issues.json`.
    - **Unresolved items:** brief note of any `Unresolved` audit items left unfiled.

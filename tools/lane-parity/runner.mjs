@@ -75,13 +75,11 @@ import {
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 export const DEFAULT_HOST_TOOL_TIMEOUT_MS = 90_000;
-export const DEFAULT_HOST_HERDR_TOOL_TIMEOUT_MS = 120_000;
 export const MAX_TOOL_TIMEOUT_MS = 600_000;
 
-export function resolveToolTimeoutMs({ host = null, mux = "rex", toolTimeoutMs } = {}) {
+export function resolveToolTimeoutMs({ host = null, toolTimeoutMs } = {}) {
   if (toolTimeoutMs === undefined || toolTimeoutMs === null) {
-    if (!host) return DEFAULT_TOOL_TIMEOUT_MS;
-    return mux === "herdr" ? DEFAULT_HOST_HERDR_TOOL_TIMEOUT_MS : DEFAULT_HOST_TOOL_TIMEOUT_MS;
+    return host ? DEFAULT_HOST_TOOL_TIMEOUT_MS : DEFAULT_TOOL_TIMEOUT_MS;
   }
   if (
     typeof toolTimeoutMs !== "number" ||

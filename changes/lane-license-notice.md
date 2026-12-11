@@ -1,0 +1,1 @@
+Adds an MIT `LICENSE` and a `NOTICE` file under `plugins/pstack/skills/lane/`. The `LICENSE` preserves the copyright notices of `workmux`, Workrex, and project contributors. The `NOTICE` file states that `lane` derives from Workrex and `workmux`, and points to the vendored `js-yaml` license at `scripts/vendor/LICENSE`.

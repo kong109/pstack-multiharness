@@ -1,1 +1,0 @@
-Lane waits keep polling across system clock changes and bound the initial read when the timeout is zero. Single-lane and multi-lane waits use the newer observation when a status read races a watch event. Multi-lane waits give a ready sibling a chance to finish the round when another lane disappears or stalls, with a time limit for unresponsive drivers.

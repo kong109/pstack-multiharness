@@ -1,1 +1,0 @@
-Implemented the `lane remote` command (`remote`, `list`, `logs`, `doctor`, `login`, `pull`, and `gc`) in `plugins/pstack/skills/lane/scripts/lib/commands/remote.mjs`, with unit/integration tests in `tests/lane-remote.test.mjs` and parity cases in `tools/lane-parity/cases/remote.mjs`.

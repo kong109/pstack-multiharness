@@ -1,1 +1,0 @@
-Host lane cleanup checks whether the lane tip is contained in the project's default branch or its recorded branch base after fetching from origin. Remove, prune, garbage collection, merge cleanup, and the unmerged mark in list use the same check.

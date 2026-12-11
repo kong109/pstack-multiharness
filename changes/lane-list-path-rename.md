@@ -1,1 +1,0 @@
-Implements the `lane list` (alias `ls`), `lane path`, and `lane rename` commands (unit 19) under `plugins/pstack/skills/lane/scripts/lib/commands/`, along with their parity specifications in `docs/lanes/parity/`, unit tests in `tests/`, and parity harness cases in `tools/lane-parity/cases/`.

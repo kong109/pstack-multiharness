@@ -1,1 +1,0 @@
-`OpenOpts` now accepts an optional `parentSession` string or `null` so callers can target a named session in `window` mode while rejecting non-empty values in `session` mode. The driver conformance suite adds an opt-in `readParentSession` check, and the in-memory test driver implements `parentSession` tracking and validation.

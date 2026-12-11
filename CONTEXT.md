@@ -14,7 +14,7 @@ Names for the concepts this repo's design discussions keep reaching for. Archite
 - **Upstream pin** — the per-component upstream SHA in `tools/upstream.json` that the port is synced to. `sync.mjs` advances it only when a sync completes without denylist hits or three-way binary conflicts. A text conflict does not hold it back: the conflict is written into the tree with git's markers, which the generator rejects.
 - **Invariants** — layout and flag rules enforced inside `tools/generate.mjs` (`agentSkills`, `validatePluginLayout`); `tests/invariants.test.mjs` proves each can fail against fixture trees. `tests/skill-collision-repro.sh` is the one behavioral check, needing the `claude` CLI.
 - **Lane** — one agent working in its own git worktree on one host, addressed by a handle. _Avoid_: workspace, agent, tab.
-- **Host** — a machine a lane runs on. It has one name in the lane tool, whatever each multiplexer calls it. The `lane remote` command keeps Workrex's name for it. _Avoid_: remote, node, box.
+- **Host** — a machine a lane runs on. It has one name in the lane tool, whatever each multiplexer calls it. The `lane remote` command keeps the legacy `remote` subcommand name. _Avoid_: remote, node, box.
 - **Lane driver** — the part of the lane tool that makes lanes work on one multiplexer. _Avoid_: backend, mux.
 - **Coordinator** — the agent that starts lanes, waits on them, and lands their work. _Avoid_: orchestrator, lead.
 - **Brief** — the file that tells a lane's agent what to do. _Avoid_: prompt file.

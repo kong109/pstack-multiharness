@@ -14,7 +14,7 @@
     },
     "plugins/pstack/skills/arena/SKILL.md": {
       "kind": "port-feature",
-      "why": "In Rex with workrex on PATH, gives every candidate, native seats included, a Workrex worktree through the pane route, and has a pane-route seat for an auto or inherit-parent entry take the parent's own model id.",
+      "why": "In Rex with lane on PATH, gives every candidate, native seats included, a lane worktree through the pane route, and has a pane-route seat for an auto or inherit-parent entry take the parent's own model id.",
       "since": "0.9.138",
       "upstream": "not-proposed"
     },

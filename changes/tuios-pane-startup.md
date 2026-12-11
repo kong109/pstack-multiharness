@@ -1,0 +1,1 @@
+The tuios lane driver waits for every pane in a layout to be ready before releasing startup commands. Narrow splits recognize wrapped readiness markers, and dash loads its configured startup profile. On a timeout the driver removes the panes it opened and checks whether it can remove a newly created empty parent session.

@@ -1455,7 +1455,9 @@ test("legacy state.json carrying worktree.workrex is rejected without deleting s
     () => close("legacy-wx", {}, deps),
     () => askParent(run, deps),
   ]) {
-    await expect(call()).rejects.toThrow(/lane migrate.*lane remove pstack-legacy-wx/);
+    await expect(call()).rejects.toThrow(
+      `Pane agent legacy-wx uses a legacy Workrex state record (pstack-legacy-wx in ${dir}). Run \`cd ${dir} && lane remove pstack-legacy-wx\``,
+    );
   }
   expect(existsSync(stateFile)).toBe(true);
   expect(existsSync(run)).toBe(true);

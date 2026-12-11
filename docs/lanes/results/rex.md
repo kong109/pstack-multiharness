@@ -36,7 +36,7 @@ Run from this unit checkout on each host in a fresh temporary git repository (`w
 | `lane config reference` | exit 0 | exit 0 | exit 0 | exit 0 |
 | `lane completions` (`bash` / `zsh` / `powershell`) | exit 0 | exit 0 | exit 0 | exit 0 |
 | `lane remote list` | exit 0 | exit 0 | exit 0 | exit 0 |
-| `lane migrate --dry-run` | exit 0 | exit 0 | exit 0 | exit 0 |
+| One-time migration dry run (`migrate --dry-run`) | exit 0 | exit 0 | exit 0 | exit 0 |
 | `lane worktrees` | exit 0 | exit 0 | exit 0 | exit 0 |
 | `lane add --headless` + `lane worktrees --prune --lanes` | exit 0 | exit 0 | exit 0 | exit 0 |
 

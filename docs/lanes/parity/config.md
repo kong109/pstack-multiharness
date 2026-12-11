@@ -51,7 +51,7 @@ This reference documents the `lane config` command (`edit`, `path`, `reference`)
 | File | Location | Verdict |
 |---|---|---|
 | User config | `<context.dirs.config>/config.yaml` or `<context.dirs.config>/config.yml`. | `carry` |
-| Legacy `~/.config/workrex/` fallback | Handled by `lane migrate`, not `lane config` (per `docs/lanes/parity/lib-config.md`). | `drop` |
+| Legacy `~/.config/workrex/` fallback | The one-time migration handled this fallback. | `drop` |
 
 ## 6. Behavior no flag shows
 

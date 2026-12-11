@@ -37,7 +37,7 @@ Run from this unit checkout on each host in a fresh temporary git repository (`w
 | `lane completions bash` / `zsh` / `powershell` | exit 0 | exit 0 | exit 0 | exit 0 |
 | `lane worktrees --mux tuios` | exit 0 | exit 0 | exit 0 | exit 0 |
 | `lane add --mux tuios --headless` + `lane worktrees --mux tuios --prune --lanes` | exit 0 | exit 0 | exit 0 | exit 0 |
-| `lane migrate --dry-run` | exit 0 | exit 0 | exit 0 | exit 0 |
+| One-time migration dry run (`migrate --dry-run`) | exit 0 | exit 0 | exit 0 | exit 0 |
 
 ## Local parity cases (129 cases)
 

@@ -65,7 +65,7 @@ Neither `lane completions` nor `lane _complete` writes to disk, mutates git stat
   - `branches` returns local git branches from `branchList(context.local, context.cwd)` for `add`, `add --base`, and `merge --into`.
 - **Silent degradation outside git repositories.** Matching `src/cli.rs:174-180`, `lane _complete branches` and `lane _complete handles` exit `0` with empty or pointer-only output when run outside a git repository so shell tab-completion never prints errors into the prompt.
 - **Deliberate differences from Workrex:**
-  - Completion scripts target the `lane` binary and `lane`'s command set (24 visible commands, including `worktrees` and `migrate`, and excluding Workrex-only commands such as `dashboard`, `sidebar`, `sandbox`, `setup`, `update`, `docs`, `changelog`, and `claude`).
+  - Completion scripts target the `lane` binary and its 23 visible commands, including `worktrees`. They omit Workrex-only commands such as `dashboard`, `sidebar`, `sandbox`, `setup`, `update`, `docs`, `changelog`, and `claude`.
   - Dynamic handle completion uses `knownHandles(context)` instead of contacting a multiplexer or scanning arbitrary worktree directory names, and never queries another host.
   - Dynamic branch completion uses `branchList` (`refs/heads`) rather than `refs/heads` plus `refs/remotes` minus checked-out branches.
   - PowerShell and Elvish scripts also call `lane _complete` for dynamic positional completion, whereas Workrex omits dynamic wrappers for PowerShell and Elvish because `clap_complete` emits anonymous completers (`src/cli.rs:1452-1453`).

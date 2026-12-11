@@ -37,7 +37,7 @@ Run from this unit checkout on each host in a fresh temporary git repository (`w
 | `lane remote` / `remote list` / `remote list --json` | exit 0 (3/3) | exit 0 (3/3) | exit 0 (3/3) | exit 0 (3/3) |
 | `lane worktrees` | exit 0 | exit 0 | exit 0 | exit 0 |
 | `lane add --headless --mux herdr` + `worktrees --keep` / `--no-keep` / `--prune --lanes` | exit 0 | exit 0 | exit 0 | exit 0 |
-| `lane migrate --dry-run` | exit 0 | exit 0 | exit 0 | exit 0 |
+| One-time migration dry run (`migrate --dry-run`) | exit 0 | exit 0 | exit 0 | exit 0 |
 
 ## Local parity cases (129 cases)
 

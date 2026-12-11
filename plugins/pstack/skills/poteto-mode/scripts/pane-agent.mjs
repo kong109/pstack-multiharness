@@ -127,7 +127,7 @@ function assertCurrentState(state, name) {
     const handle = String(state.worktree.workrex);
     const repo = state.worktree.repo ?? "<repo>";
     throw new Error(
-      `Pane agent ${name} uses a legacy Workrex state record (${handle} in ${repo}); run \`lane migrate\` or \`cd ${repo} && lane remove ${handle}\`, verify the worktree is gone, and then remove ${state.run}`,
+      `Pane agent ${name} uses a legacy Workrex state record (${handle} in ${repo}). Run \`cd ${repo} && lane remove ${handle}\`. Verify the worktree is gone, then remove ${state.run}.`,
     );
   }
   if (state.worktree && !state.worktree.lane) {

@@ -1133,10 +1133,14 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
         if (!allowUnmerged && (branch || identity.exists)) {
           const hostRepo = identity.repo ?? configuredClone ?? worktree;
           const comparison = { base: lane?.base, mainBranch: config.main_branch };
-          const checkHead = identity.exists && (!branch || await currentBranch(hostIo, worktree) !== branch);
-          const merged = (!branch || await isHostLaneMerged(hostIo, hostRepo, {
-            ...comparison, tip: `refs/heads/${branch}`,
-          })) && (!checkHead || await isHostLaneMerged(hostIo, worktree, { ...comparison, tip: "HEAD" }));
+          const ref = branch && await hostIo.exec([
+            "git", "-C", hostRepo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`,
+          ]);
+          const branchMissing = !ref || ref.code === 1;
+          const checkHead = identity.exists && (branchMissing || await currentBranch(hostIo, worktree) !== branch);
+          const merged = (branchMissing || (ref.code === 0 && await isHostLaneMerged(hostIo, hostRepo, {
+            ...comparison, tip: ref.stdout.trim(),
+          }))) && (!checkHead || await isHostLaneMerged(hostIo, worktree, { ...comparison, tip: "HEAD" }));
           if (!merged) {
             const base = lane?.base || config.main_branch || "origin default";
             context.stdout.write(

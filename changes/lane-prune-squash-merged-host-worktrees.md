@@ -1,1 +1,0 @@
-`lane worktrees --prune` and `--prune --lanes` can remove a host worktree when a merged pull request matches its branch and exact tip. The command checks the branch and worktree tips again after closing sessions and deletes the branch only at the verified commit.

@@ -1,1 +1,0 @@
-- Cut `lane add --mux rex --remote` Rex round trips (72 -> 26 on existing clones, 73 -> 35 on fresh clones) by seeding and reusing the per-invocation Rex working session across `find`/`exec`/`open`, parallelizing `find` session inspection, passing `--no-track` in `worktreeAdd`, and batching remote clone, fetch/ref, and trust-store probes into single remote calls.

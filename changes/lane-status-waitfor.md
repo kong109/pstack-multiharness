@@ -1,1 +1,0 @@
-Deletes the unused `waitForMany` export and its tests from `plugins/pstack/skills/lane/scripts/lib/status.mjs` and `tests/lane-lib-status.test.mjs`, and hardens `waitFor` so `driver.status` reads run sequentially, `driver.watch` events only signal another read without carrying readings, and stopped watches restart with bounded backoff.

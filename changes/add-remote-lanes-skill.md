@@ -1,1 +1,0 @@
-Add the `remote-lanes` skill under `plugins/pstack/skills/remote-lanes/` with bundled polling, Rex pane fallback, host-health, and timer-overshoot scripts plus brief templates. Update `docs/reference.md` and generated manifests to register `/remote-lanes`.

@@ -1,1 +1,0 @@
-`lane remove` now retries transient Windows directory-lock errors (`EBUSY`, `EPERM`, `EACCES`, `Permission denied`, `Directory not empty`, `used by another process`) with bounded backoff after closing a pane, and safely cleans up an empty worktree directory left behind by a partial `git worktree remove` without deleting replaced or repopulated directories.

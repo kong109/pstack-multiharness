@@ -1,1 +1,0 @@
-Lane lookups preserve a tracked lane's handle after a pull and report an unreachable host when an offline lane could change the result. Directory selectors use the controller checkout name and survive a temporary Git failure. Pointer cleanup preserves links to worktree directories and removes symlink loops.

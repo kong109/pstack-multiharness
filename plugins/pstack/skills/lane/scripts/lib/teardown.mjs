@@ -9,11 +9,13 @@ import { resolveAgent } from "./agents.mjs";
 import { LaneError } from "./errors.mjs";
 import {
   branchDelete,
+  branchDeleteAtTip,
   bringHome,
   currentBranch,
   dropRemoteBranch,
   gitCommonDir,
   hostBranchTip,
+  hostWorktreeHead,
   isHostLaneMerged,
   localBranchExists,
   mainWorktreeRoot,
@@ -2292,10 +2294,11 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
 
 /**
  * Shared destructive finisher run by both `removeLane` (sync path) and `runDeferredTeardown` (`_teardown`).
- * Validates worktree and identity first, then runs in Workrex order:
+ * Validates worktree identity, then checks host tips before and after closing sessions.
+ * Cleanup runs in Workrex order:
  * 1. `forgetTrust`
  * 2. Worktree removal (`checked` unlock + rename aside + `pruneWorktrees`, or `unchecked` `worktreeRemove` / `pruneWorktrees`)
- * 3. Branch deletion (`branchDelete`)
+ * 3. Branch deletion (`branchDeleteAtTip` for a judged host branch)
  * 4. Pointer removal (`removePointer`)
  * 5. Quarantined trash deletion (`checked` only)
  *
@@ -2387,28 +2390,41 @@ export async function finishDestructiveTeardown(context, io, plan) {
       ? withSafeExecCwd(io, pickSafeLocalCwd(context, effectiveRepo, worktree))
       : execIo;
 
-  let deleteBranch = shouldDeleteBranch;
-  if (isRemote && deleteBranch && plan.branch) {
-    const ref = effectiveRepo ? await hostBranchTip(finalIo, effectiveRepo, plan.branch) : null;
-    if ((!ref || ref.state === "unknown") && !plan.allowUnmerged) {
-      throw new LaneError("error", `Keeping '${worktree}': could not inspect branch '${plan.branch}'`);
+  const branch = shouldDeleteBranch ? plan.branch : null;
+  const verifyHostTips = isRemote && !plan.allowUnmerged;
+  const ref = isRemote && branch && effectiveRepo ? await hostBranchTip(finalIo, effectiveRepo, branch) : null;
+  const branchTip = ref?.state === "found" ? ref.tip : null;
+  let headTip = null;
+  if (verifyHostTips) {
+    if (branch && (!ref || ref.state === "unknown")) {
+      throw new LaneError("error", `Keeping '${worktree}': could not inspect branch '${branch}'`);
     }
-    deleteBranch = ref?.state !== "missing";
-    if (effectiveRepo && ref?.state === "found" && !plan.allowUnmerged && !(await isHostLaneMerged(finalIo, effectiveRepo, {
-      base: plan.base, mainBranch: plan.mainBranch, tip: ref.tip,
-    }))) {
-      throw new LaneError("error", `Keeping '${worktree}': branch '${plan.branch}' is not merged into a freshly fetched origin branch`);
+    if (identity.exists) {
+      headTip = await hostWorktreeHead(finalIo, worktree);
+      if (!headTip) throw new LaneError("error", `Keeping '${worktree}': could not inspect HEAD`);
     }
-  }
-  if (isRemote && !plan.allowUnmerged) {
-    const candidates = { base: plan.base, mainBranch: plan.mainBranch };
-    if (identity.exists && (!plan.branch || !deleteBranch || await currentBranch(finalIo, worktree) !== plan.branch) &&
-        !(await isHostLaneMerged(finalIo, worktree, { ...candidates, tip: "HEAD" }))) {
+
+    const comparison = { base: plan.base, mainBranch: plan.mainBranch };
+    if (branchTip && effectiveRepo && !(await isHostLaneMerged(finalIo, effectiveRepo, { ...comparison, tip: branchTip }))) {
+      throw new LaneError("error", `Keeping '${worktree}': branch '${branch}' is not merged into a freshly fetched origin branch`);
+    }
+    if (headTip && headTip !== branchTip && !(await isHostLaneMerged(finalIo, worktree, { ...comparison, tip: headTip }))) {
       throw new LaneError("error", `Keeping '${worktree}': HEAD is not merged into a freshly fetched origin branch`);
     }
   }
 
   await plan.closeSessions?.();
+
+  if (verifyHostTips) {
+    const freshRef = branch && effectiveRepo ? await hostBranchTip(finalIo, effectiveRepo, branch) : null;
+    const freshHead = identity.exists ? await hostWorktreeHead(finalIo, worktree) : null;
+    const branchMoved = freshRef?.state !== ref?.state || (freshRef?.state === "found" && freshRef.tip !== branchTip);
+    if (branchMoved || freshHead !== headTip) {
+      const moved = branchMoved ? `branch '${branch}'` : "worktree HEAD";
+      throw new LaneError("error", `Keeping '${worktree}': ${moved} moved during the check. Its sessions are already closed.`);
+    }
+  }
+
   const agentEnv = filterTrustAgentEnv(plan.agentEnv);
   const trustEnv = isRemote ? { ...agentEnv } : localTrustEnv(context, finalIo, agentEnv);
   await forgetTrust(finalIo, { worktree, env: trustEnv });
@@ -2439,10 +2455,12 @@ export async function finishDestructiveTeardown(context, io, plan) {
       await removeWorktreeUnchecked(finalIo, effectiveRepo, worktree, identity.adminDir);
     }
 
-    if (deleteBranch && plan.branch && effectiveRepo) {
-      if (isRemote || await localBranchExists(finalIo, effectiveRepo, plan.branch)) {
+    if (branch && effectiveRepo) {
+      if (verifyHostTips) {
+        if (branchTip) await branchDeleteAtTip(finalIo, effectiveRepo, branch, branchTip);
+      } else if (isRemote ? ref?.state !== "missing" : await localBranchExists(finalIo, effectiveRepo, branch)) {
         await branchDelete(finalIo, effectiveRepo, {
-          branch: plan.branch,
+          branch,
           force: isRemote || plan.checked || plan.squashMerged === true,
         });
       }

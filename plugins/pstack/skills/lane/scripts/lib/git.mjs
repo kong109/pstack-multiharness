@@ -371,13 +371,24 @@ export async function hostBranchTip(io, repo, branch) {
   const result = await runGit(io, repo, [
     "for-each-ref", "--format=%(refname)%09%(objectname)", ref,
   ], { readOnly: true, timeoutMs: 30_000 }).catch(() => null);
-  // Git can skip a broken ref with a warning and still exit successfully.
-  if (result?.code !== 0 || result.stderr.trim()) return { state: "unknown" };
+  if (result?.code !== 0) return { state: "unknown" };
   for (const line of result.stdout.split(/\r?\n/)) {
     const [name, tip] = line.split("\t");
     if (name === ref) return tip ? { state: "found", tip } : { state: "unknown" };
   }
   return { state: "missing" };
+}
+
+/**
+ * @param {Io} io
+ * @param {string} worktree
+ * @returns {Promise<string | null>} HEAD's commit ID, or null if it could not be read.
+ */
+export async function hostWorktreeHead(io, worktree) {
+  const result = await runGit(io, worktree, [
+    "rev-parse", "--verify", "HEAD^{commit}",
+  ], { readOnly: true, timeoutMs: 30_000 }).catch(() => null);
+  return result?.code === 0 ? result.stdout.trim() || null : null;
 }
 
 /**
@@ -736,6 +747,24 @@ export async function branchDelete(io, repo, opts) {
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git branch ${flag} '${opts.branch}'`, res));
   }
+}
+
+/**
+ * Delete a branch only if it still points to the expected commit.
+ *
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} branch
+ * @param {string} tip
+ * @returns {Promise<void>}
+ */
+export async function branchDeleteAtTip(io, repo, branch, tip) {
+  const ref = `refs/heads/${branch}`;
+  const res = await runGit(io, repo, ["update-ref", "-d", ref, tip]);
+  if (res.code !== 0) {
+    throw new LaneError("error", gitDetail(`git update-ref -d '${ref}'`, res));
+  }
+  await runGit(io, repo, ["config", "--local", "--remove-section", `branch.${branch}`]).catch(() => {});
 }
 
 /**

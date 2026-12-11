@@ -26,7 +26,7 @@ import { LaneError } from "../errors.mjs";
  * }} TuiosRef
  */
 
-/** @typedef {{ text: string } | { marker: string }} PaneStartup */
+/** @typedef {{ marker: string, bootstrap?: string }} PaneStartup */
 
 /**
  * @typedef {{
@@ -177,7 +177,6 @@ const SHELL_NAMES = new Set([
 const DEFAULT_TIMINGS = Object.freeze({
   commandTimeoutMs: 30_000,
   readyTimeoutMs: 30_000,
-  readyPollMs: 50,
   clockProbeTimeoutMs: 2_000,
   watchLivenessPollMs: 2_000,
 });
@@ -1507,13 +1506,31 @@ function buildStartupProgram(shell, text, marker) {
   }
 
   const gate = `/bin/sh -c 'printf "%s%s\\n" "$1" "$2"; IFS= read -r release' _ ${left} ${right}`;
+  const resolveShell = [
+    'case "$0" in',
+    '  /*) shell=$0 ;;',
+    '  *) if [ "${SHELL##*/}" = "$0" ] && [ -x "$SHELL" ]; then shell=$SHELL;',
+    '     else shell=$(command -v "$0") || shell=$(PATH=/usr/bin:/bin command -v "$0") || exit 127; fi ;;',
+    'esac',
+  ].join("\n");
+  if (name === "zsh") {
+    // Keep the command off the terminal input queue while zsh loads its profile
+    // and runs prompt hooks. The short source command enters the interactive shell.
+    const input = `_lane_release_${right}`;
+    const script = `exec 3<&-\nbuiltin printf '%s${right}\\n' ${left} && builtin read -r ${input} && unset ${input} || return 1\n${text}`;
+    const launcher = `${resolveShell}\nexec 3<<LANE_${right}\n$1\nLANE_${right}\nexec "$shell" -i`;
+    return ["/bin/sh", "-c", launcher, shell, script];
+  }
   if (name === "fish") return [shell, "-i", "-C", `${gate}; or exit 1\n${text}`];
   if (name === "nu" || name === "nushell") {
     return [shell, "-i", "-e", `${gate}\nif $env.LAST_EXIT_CODE != 0 { exit 1 }\n${text}`];
   }
 
-  const posixStartup = `${gate} || exit 1\n${text}`;
-  if (name === "dash") return [shell, "-isc", posixStartup];
+  // A foreground helper makes interactive dash hand the tty to a new process
+  // group before readiness. Keep the wait in the shell that owns the tty.
+  const releaseVar = `_lane_release_${right}`;
+  const dashGate = `command printf '%s${right}\\n' ${left} && command read -r ${releaseVar} && unset ${releaseVar} || exit 1`;
+  if (name === "dash") return [shell, "-isc", `${dashGate}\n${text}`];
 
   if (POSIX_SHELLS.has(name)) {
     // The startup file is an inherited descriptor. It disappears with the pane,
@@ -1536,20 +1553,13 @@ function buildStartupProgram(shell, text, marker) {
       ? 'exec "$shell" --rcfile /dev/fd/3 -i'
       : 'if [ "${ENV+x}" ]; then export _LANE_SHELL_ENV=$ENV; else unset _LANE_SHELL_ENV; fi\nENV=/dev/fd/3 exec "$shell" -i';
     const delimiter = `LANE_RC_${right}`;
-    const resolveShell = [
-      'case "$0" in',
-      '  /*) shell=$0 ;;',
-      '  *) if [ "${SHELL##*/}" = "$0" ] && [ -x "$SHELL" ]; then shell=$SHELL;',
-      '     else shell=$(command -v "$0") || shell=$(PATH=/usr/bin:/bin command -v "$0") || exit 127; fi ;;',
-      'esac',
-    ].join("\n");
     // dash reads stdin after its -c command when -s is also set. Other sh
     // implementations can exit there. Probe without starting an interactive profile.
     const tryCommandAndStdin = name === "sh"
-      ? 'if [ "$(printf \'%s\\n\' \'echo yes\' | ENV= BASH_ENV= "$shell" -sc :)" = yes ]; then exec "$shell" -isc "$1"; fi\n'
+      ? 'if [ "$(printf \'%s\\n\' \'echo yes\' | ENV= BASH_ENV= "$shell" -sc :)" = yes ]; then exec "$shell" -isc "$3\n$1"; fi\n'
       : "";
     const wrapper = `${resolveShell}\n${tryCommandAndStdin}exec 3<<${delimiter}\n$2\n$1\n${delimiter}\n${start}`;
-    return ["/bin/sh", "-c", wrapper, shell, posixStartup, `exec 3<&-\n${startupFile}`];
+    return ["/bin/sh", "-c", wrapper, shell, text, `exec 3<&-\n${startupFile}\n${gate} || exit 1`, ...(name === "sh" ? [dashGate] : [])];
   }
 
   // Shells without an interactive initialization option still leave a terminal
@@ -1662,26 +1672,6 @@ function toPowerShellPathExpr(remotePath) {
     return `(Join-Path $env:USERPROFILE ${quotePowerShellSingle(rel)})`;
   }
   return quotePowerShellSingle(remotePath.replace(/\//g, "\\"));
-}
-
-/**
- * @param {number} ms
- * @param {AbortSignal} [signal]
- * @returns {Promise<void>}
- */
-function sleep(ms, signal) {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /**
@@ -2065,37 +2055,6 @@ export function createDriver(deps = {}) {
   /**
    * @param {string | null} host
    * @param {string} session
-   * @param {string} windowId
-   * @param {AbortSignal} [signal]
-   * @returns {Promise<void>}
-   */
-  async function waitForShellReady(host, session, windowId, signal) {
-    const deadline = Date.now() + timings.readyTimeoutMs;
-    while (!signal?.aborted) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const win = await transport.call(
-        host,
-        "get-window",
-        { session, window: windowId },
-        { timeoutMs: remaining, signal },
-      );
-      const sleepBudget = deadline - Date.now();
-      if (sleepBudget <= 0) break;
-      if (win?.at_prompt === true) return;
-      await sleep(Math.min(timings.readyPollMs, sleepBudget), signal);
-    }
-    if (!signal?.aborted) {
-      throw new LaneError(
-        "error",
-        `tuios window ${windowId} did not report a shell prompt within ${timings.readyTimeoutMs}ms (OSC 133 shell integration required)`,
-      );
-    }
-  }
-
-  /**
-   * @param {string | null} host
-   * @param {string} session
    * @param {Array<{ windowId: string, startup: PaneStartup }>} tasks
    */
   async function startPanes(host, session, tasks) {
@@ -2103,22 +2062,18 @@ export function createDriver(deps = {}) {
     const { signal } = controller;
     try {
       await Promise.all(tasks.map(async ({ windowId, startup }) => {
-        if ("marker" in startup) {
-          // tuios searches rendered rows; a soft wrap can split any pair of marker characters.
-          const pattern = [...startup.marker].join("\\n?");
-          await transport.call(host, "wait-for", {
-            session, window: windowId, condition: "window-output", pattern, timeout: timings.readyTimeoutMs,
-          }, { signal, timeoutMs: timings.readyTimeoutMs }).catch((err) => {
-            throw wrapTransportError(err, `tuios window ${windowId} waiting for its startup marker (deadline ${timings.readyTimeoutMs}ms)`);
-          });
-        } else {
-          await waitForShellReady(host, session, windowId, signal);
+        if (startup.bootstrap) {
+          await transport.call(host, "send-text", {
+            session, window: windowId, text: startup.bootstrap, paste: false, submit: true,
+          }, { signal });
         }
-      }));
-      await Promise.all(tasks.map(({ windowId, startup }) => {
-        if ("text" in startup) return transport.call(host, "send-text", {
-          session, window: windowId, text: startup.text, paste: false, submit: false,
-        }, { signal });
+        // tuios searches rendered rows; a soft wrap can split any pair of marker characters.
+        const pattern = [...startup.marker].join("\\n?");
+        await transport.call(host, "wait-for", {
+          session, window: windowId, condition: "window-output", pattern, timeout: timings.readyTimeoutMs,
+        }, { signal, timeoutMs: timings.readyTimeoutMs }).catch((err) => {
+          throw wrapTransportError(err, `tuios window ${windowId} waiting for its startup marker (deadline ${timings.readyTimeoutMs}ms)`);
+        });
       }));
       await Promise.all(tasks.map(({ windowId }) =>
         transport.call(host, "send-keys", { session, window: windowId, keys: "Enter" }, { signal })
@@ -2197,9 +2152,8 @@ export function createDriver(deps = {}) {
         if (pane.run && hostOs !== "windows") text = wrapForNonPosixShell(text, shell);
         const hasStartupProgram = POSIX_SHELLS.has(name) || WINDOWS_SHELLS.has(name) ||
           ["fish", "nu", "nushell", "csh", "tcsh"].includes(name);
-        if (!shell || !hasStartupProgram || name === "zsh" || (name === "bash" && hostOs !== "macos")) {
-          verbFields.shell_integration = "auto";
-          return { verbFields, startup: { text } };
+        if (!shell || !hasStartupProgram) {
+          throw new LaneError("error", `tuios cannot start a command in ${shell || "an unidentified shell"}: no startup program is available`);
         }
 
         const marker = `lane${randomBytes(12).toString("hex")}`;
@@ -2210,7 +2164,8 @@ export function createDriver(deps = {}) {
         } else {
           verbFields.command = command;
         }
-        return { verbFields, startup: { marker } };
+        const startup = name === "zsh" ? { marker, bootstrap: "builtin source /dev/fd/3" } : { marker };
+        return { verbFields, startup };
       }
     }
     return { verbFields, startup: null };

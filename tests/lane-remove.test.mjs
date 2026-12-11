@@ -2876,6 +2876,28 @@ describe("remote teardown commit IDs", () => {
     });
   });
 
+  test("keeps the branch and pointer when another worktree has the branch checked out", async () => {
+    await withTempDir(async (tmp) => {
+      const { localRepo, hostRepo, hostWorktree, lane, driver } = await setupRemoteFixtures(tmp);
+      const tip = git(hostWorktree, ["rev-parse", "HEAD"]);
+      git(hostWorktree, ["checkout", "--detach"]);
+      const otherWorktree = join(dirname(hostRepo), "other-worktree");
+      git(hostRepo, ["worktree", "add", otherWorktree, lane.branch]);
+
+      const result = await runLane(["remove", lane.handle], {
+        cwd: localRepo, rootDir: tmp, driver, stdin: async () => "",
+      });
+
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(`'${lane.branch}'`);
+      expect(result.stderr).toContain(otherWorktree);
+      expect(existsSync(hostWorktree)).toBe(false);
+      expect(git(otherWorktree, ["rev-parse", "HEAD"])).toBe(tip);
+      expect(git(hostRepo, ["rev-parse", `refs/heads/${lane.branch}`])).toBe(tip);
+      expect(await listPointers(result.ctx)).toHaveLength(1);
+    });
+  });
+
   test("accepts an exact branch lookup with trace output on stderr", async () => {
     await withTempDir(async (tmp) => {
       const { localRepo, hostRepo, hostWorktree, lane, session, driver } = await setupRemoteFixtures(tmp);

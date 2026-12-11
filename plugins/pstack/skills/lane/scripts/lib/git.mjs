@@ -507,13 +507,15 @@ export async function resolveBase(io, repo, opts = {}) {
  *
  * @param {Io} io
  * @param {string} repo
+ * @param {{ timeoutMs?: number }} [opts]
  * @returns {Promise<WorktreeEntry[]>}
  */
-export async function worktreeList(io, repo) {
+export async function worktreeList(io, repo, opts = {}) {
   const args = ["worktree", "list", "--porcelain"];
-  let res = await runGit(io, repo, [...args, "-z"], { readOnly: true });
+  const execOpts = { readOnly: true, timeoutMs: opts.timeoutMs };
+  let res = await runGit(io, repo, [...args, "-z"], execOpts);
   const legacy = res.code === 129;
-  if (legacy) res = await runGit(io, repo, args, { readOnly: true });
+  if (legacy) res = await runGit(io, repo, args, execOpts);
   if (res.code !== 0) {
     throw new LaneError("error", gitDetail(`git worktree list in '${repo}'`, res));
   }
@@ -750,7 +752,7 @@ export async function branchDelete(io, repo, opts) {
 }
 
 /**
- * Delete a branch only if it still points to the expected commit.
+ * Check for worktree checkouts before deleting a branch at its expected commit.
  *
  * @param {Io} io
  * @param {string} repo
@@ -759,6 +761,10 @@ export async function branchDelete(io, repo, opts) {
  * @returns {Promise<void>}
  */
 export async function branchDeleteAtTip(io, repo, branch, tip) {
+  const checkout = (await worktreeList(io, repo, { timeoutMs: 30_000 })).find((wt) => wt.branch === branch);
+  if (checkout) {
+    throw new LaneError("error", `Cannot delete branch '${branch}' used by worktree at '${checkout.path}'`);
+  }
   const ref = `refs/heads/${branch}`;
   const res = await runGit(io, repo, ["update-ref", "-d", ref, tip]);
   if (res.code !== 0) {

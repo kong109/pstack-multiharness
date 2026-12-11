@@ -1774,14 +1774,15 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
    * }>} */
   const cases = [
     {
-      name: "1. clean and merged",
+      name: "1. clean and merged locally without origin",
       handle: "row-clean",
       setup: async (f, io) => {
         git(f.hostRepo, ["worktree", "add", "-b", "row-clean", f.wt, "main"]);
+        git(f.hostRepo, ["branch", "-m", "trunk"]);
         await f.recordOrphan(io, "row-clean");
         return { branch: "row-clean" };
       },
-      noForce: { action: "remove", worktreeExists: false, refExists: false },
+      noForce: { action: "keep", worktreeExists: true, refExists: true },
       withForce: { action: "remove", worktreeExists: false, refExists: false },
     },
     {
@@ -1890,6 +1891,7 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
     {
       name: "9. recorded branch missing",
       handle: "row-branch-missing",
+      withOrigin: true,
       setup: async (f, io) => {
         git(f.hostRepo, ["worktree", "add", "--detach", f.wt, "main"]);
         await f.recordOrphan(io, "missing-recorded-branch");
@@ -1899,6 +1901,60 @@ describe("remote gc 9-row safety matrix (planGc + apply)", () => {
       withForce: { action: "remove", worktreeExists: false, refExists: false },
     },
   ];
+
+  test("remote gc keeps an orphan when the origin URL lookup throws", async () => {
+    const root = await makeTempDir("lane-gc-lookup-");
+    const f = await initGcFixture(root, "orphan", { withOrigin: true });
+    git(f.hostRepo, ["worktree", "add", "-b", "orphan", f.wt, "main"]);
+    git(f.wt, ["commit", "--allow-empty", "-m", "orphan work"]);
+    const tip = git(f.wt, ["rev-parse", "HEAD"]).trim();
+    git(f.hostRepo, ["update-ref", "refs/remotes/origin/main", tip]);
+    const driver = createTestDriver({ id: "rex" });
+    const exec = driver.exec.bind(driver);
+    let failOn = "remote.origin.url";
+    driver.exec = async (host, argv, opts) => {
+      if (argv.includes(failOn)) {
+        failOn = "";
+        throw new Error("transport failed");
+      }
+      return exec(host, argv, opts);
+    };
+    const run = makeContext({ cwd: root, home: f.home, drivers: { rex: driver } });
+    const io = await run.ctx.ioFor("box", "rex");
+    await f.recordOrphan(io, "orphan");
+    const plan = await planGc(run.ctx, "box", f.host, io);
+    expect(plan.orphans[0]?.action).toBe("keep");
+    failOn = "ls-remote";
+    const afterDiscoveryError = await planGc(run.ctx, "box", f.host, io);
+    expect(afterDiscoveryError.orphans[0]?.action).toBe("keep");
+    expect(git(f.wt, ["rev-parse", "HEAD"]).trim()).toBe(tip);
+  });
+
+  for (const phase of ["planning", "collection"]) {
+    test(`remote gc keeps the orphan when branch lookup fails during ${phase}`, async () => {
+      const root = await makeTempDir("lane-gc-lookup-");
+      const f = await initGcFixture(root, "orphan", { withOrigin: true });
+      git(f.hostRepo, ["worktree", "add", "--detach", f.wt, "main"]);
+      const driver = createTestDriver({ id: "rex" });
+      const run = makeContext({ cwd: root, home: f.home, drivers: { rex: driver } });
+      await f.recordOrphan(await run.ctx.ioFor("box", "rex"), "missing");
+      const exec = driver.exec.bind(driver);
+      let lookups = 0;
+      driver.exec = (host, argv, opts) => {
+        if (argv.includes("refs/heads/missing") && (argv.includes("show-ref") || argv.includes("for-each-ref"))) {
+          if (++lookups === (phase === "planning" ? 1 : 2)) {
+            return Promise.resolve({ code: 1, stdout: "", stderr: "" });
+          }
+        }
+        return exec(host, argv, opts);
+      };
+
+      run.ctx.stdin = fakeTtyStdin("y\n");
+      expect(await main(["remote", "gc", "box"], run.ctx)).toBe(0);
+      expect(existsSync(f.wt)).toBe(true);
+      expect(run.streams.out()).toContain("failed to check branch 'missing'");
+    });
+  }
 
   for (const row of cases) {
     test(row.name, async () => {

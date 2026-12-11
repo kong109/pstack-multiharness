@@ -43,6 +43,8 @@
  * @property {boolean} checked
  * @property {boolean} [squashMerged]
  * @property {string | null} [base]
+ * @property {string | null} [mainBranch]
+ * @property {boolean} [allowUnmerged] Explicit authorization to delete unpublished work on a host.
  * @property {boolean} [forget]
  */
 
@@ -280,7 +282,7 @@
  * @property {{ write(text: string): void }} stdout
  * @property {{ write(text: string): void }} stderr
  * @property {() => Date} now
- * @property {(opts?: { projectFile?: string, agent?: string, layout?: string }) => Promise<Config>} config
+ * @property {(opts?: { cwd?: string, projectFile?: string, agent?: string, layout?: string }) => Promise<Config>} config
  * @property {(mux: Lane["mux"]) => Promise<LaneDriver>} driverFor
  * @property {Io} local
  * @property {(host: string, mux: Lane["mux"]) => Promise<Io>} ioFor

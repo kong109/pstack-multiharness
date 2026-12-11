@@ -1033,7 +1033,7 @@ describe("lane list command", () => {
     expect(allEntries.some((e) => e.handle === "forgotten-lane")).toBe(false);
   });
 
-  test("queries git dirty and unmerged status for reachable remote lanes (and skips homecoming)", async () => {
+  test("marks reachable remote lanes unmerged without origin and skips dirty status during homecoming", async () => {
     const root = await makeTempDir("lane-list-rem-git-");
     const repoDir = await createRepo(root, "rem-git-repo");
     const remoteRepoDir = await createRepo(root, "remote-host-repo");
@@ -1094,7 +1094,7 @@ describe("lane list command", () => {
     expect(dirtyLine).toContain("●");
     const hcLine = tText.stdout.split("\n").find((l) => l.includes("feat/rem-hc"));
     expect(hcLine).toBeDefined();
-    expect(hcLine).not.toContain("●");
+    expect(hcLine).toContain("●");
 
     const tJson = createTestContext({
       cwd: repoDir,

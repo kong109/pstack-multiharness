@@ -9,12 +9,14 @@ import { resolveAgent } from "./agents.mjs";
 import { LaneError } from "./errors.mjs";
 import {
   branchDelete,
+  branchDeleteAtTip,
   bringHome,
   currentBranch,
-  defaultBranch,
   dropRemoteBranch,
   gitCommonDir,
-  isMerged,
+  hostBranchTip,
+  hostWorktreeHead,
+  isHostLaneMerged,
   localBranchExists,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -73,8 +75,12 @@ import { forgetTrust, STORES } from "./trust.mjs";
  * @property {Lane["mux"] | null} [mux]
  * @property {"window" | "session"} [mode]
  * @property {string | null} [session]
+ * @property {string[]} [otherSessions]
  * @property {string | null} [defaultSession]
  * @property {string | null} [branch]
+ * @property {string | null} [base]
+ * @property {string | null} [mainBranch]
+ * @property {boolean} [allowUnmerged]
  * @property {boolean} [keepBranch]
  * @property {boolean} [checked]
  * @property {boolean} [squashMerged]
@@ -1491,6 +1497,8 @@ export function buildDeferredTeardownArgv(self, spec) {
     ["session", spec.session],
     ["default-session", spec.defaultSession],
     ["branch", spec.branch],
+    ["base", spec.base],
+    ["main-branch", spec.mainBranch],
     ["admin-dir", spec.adminDir],
     ["common-dir", spec.commonDir],
   ];
@@ -1501,6 +1509,8 @@ export function buildDeferredTeardownArgv(self, spec) {
     }
   }
 
+  for (const ref of spec.otherSessions ?? []) argv.push(`--other-session=${ref}`);
+  if (spec.allowUnmerged === true) argv.push("--allow-unmerged");
   if (spec.keepBranch === true) argv.push("--keep-branch");
   if (spec.checked === true) argv.push("--checked");
   if (spec.squashMerged === true) argv.push("--squash-merged");
@@ -2284,10 +2294,11 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
 
 /**
  * Shared destructive finisher run by both `removeLane` (sync path) and `runDeferredTeardown` (`_teardown`).
- * Validates worktree and identity first, then runs in Workrex order:
+ * Validates worktree identity, then checks host tips before and after closing sessions.
+ * Cleanup runs in Workrex order:
  * 1. `forgetTrust`
  * 2. Worktree removal (`checked` unlock + rename aside + `pruneWorktrees`, or `unchecked` `worktreeRemove` / `pruneWorktrees`)
- * 3. Branch deletion (`branchDelete`)
+ * 3. Branch deletion (`branchDeleteAtTip` for a judged host branch)
  * 4. Pointer removal (`removePointer`)
  * 5. Quarantined trash deletion (`checked` only)
  *
@@ -2299,6 +2310,8 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
  *   host: string,
  *   branch: string | null,
  *   base?: string | null,
+ *   mainBranch?: string | null,
+ *   allowUnmerged?: boolean,
  *   keepBranch: boolean,
  *   checked: boolean,
  *   squashMerged: boolean,
@@ -2312,6 +2325,7 @@ async function removeWorktreeUnchecked(io, repo, worktree, adminDir) {
  *     adminDir?: string | null,
  *     commonDir?: string | null,
  *   } | null,
+ *   closeSessions?: () => Promise<void>,
  *   trashDeleteOpts?: {
  *     retryTimeoutMs?: number,
  *     initialDelayMs?: number,
@@ -2376,6 +2390,41 @@ export async function finishDestructiveTeardown(context, io, plan) {
       ? withSafeExecCwd(io, pickSafeLocalCwd(context, effectiveRepo, worktree))
       : execIo;
 
+  const branch = shouldDeleteBranch ? plan.branch : null;
+  const verifyHostTips = isRemote && !plan.allowUnmerged;
+  const ref = isRemote && branch && effectiveRepo ? await hostBranchTip(finalIo, effectiveRepo, branch) : null;
+  const branchTip = ref?.state === "found" ? ref.tip : null;
+  let headTip = null;
+  if (verifyHostTips) {
+    if (branch && (!ref || ref.state === "unknown")) {
+      throw new LaneError("error", `Keeping '${worktree}': could not inspect branch '${branch}'`);
+    }
+    if (identity.exists) {
+      headTip = await hostWorktreeHead(finalIo, worktree);
+      if (!headTip) throw new LaneError("error", `Keeping '${worktree}': could not inspect HEAD`);
+    }
+
+    const comparison = { base: plan.base, mainBranch: plan.mainBranch };
+    if (branchTip && effectiveRepo && !(await isHostLaneMerged(finalIo, effectiveRepo, { ...comparison, tip: branchTip }))) {
+      throw new LaneError("error", `Keeping '${worktree}': branch '${branch}' is not merged into a freshly fetched origin branch`);
+    }
+    if (headTip && headTip !== branchTip && !(await isHostLaneMerged(finalIo, worktree, { ...comparison, tip: headTip }))) {
+      throw new LaneError("error", `Keeping '${worktree}': HEAD is not merged into a freshly fetched origin branch`);
+    }
+  }
+
+  await plan.closeSessions?.();
+
+  if (verifyHostTips) {
+    const freshRef = branch && effectiveRepo ? await hostBranchTip(finalIo, effectiveRepo, branch) : null;
+    const freshHead = identity.exists ? await hostWorktreeHead(finalIo, worktree) : null;
+    const branchMoved = freshRef?.state !== ref?.state || (freshRef?.state === "found" && freshRef.tip !== branchTip);
+    if (branchMoved || freshHead !== headTip) {
+      const moved = branchMoved ? `branch '${branch}'` : "worktree HEAD";
+      throw new LaneError("error", `Keeping '${worktree}': ${moved} moved during the check. Its sessions are already closed.`);
+    }
+  }
+
   const agentEnv = filterTrustAgentEnv(plan.agentEnv);
   const trustEnv = isRemote ? { ...agentEnv } : localTrustEnv(context, finalIo, agentEnv);
   await forgetTrust(finalIo, { worktree, env: trustEnv });
@@ -2406,22 +2455,13 @@ export async function finishDestructiveTeardown(context, io, plan) {
       await removeWorktreeUnchecked(finalIo, effectiveRepo, worktree, identity.adminDir);
     }
 
-    if (shouldDeleteBranch && plan.branch && effectiveRepo) {
-      if (await localBranchExists(finalIo, effectiveRepo, plan.branch)) {
-        let forceDelete = plan.checked || plan.squashMerged === true;
-        if (!forceDelete && isRemote) {
-          try {
-            const base = plan.base || (await defaultBranch(finalIo, effectiveRepo));
-            forceDelete = await isMerged(finalIo, effectiveRepo, {
-              branch: plan.branch,
-              into: base,
-              preferOrigin: true,
-            });
-          } catch {}
-        }
+    if (branch && effectiveRepo) {
+      if (verifyHostTips) {
+        if (branchTip) await branchDeleteAtTip(finalIo, effectiveRepo, branch, branchTip);
+      } else if (isRemote ? ref?.state !== "missing" : await localBranchExists(finalIo, effectiveRepo, branch)) {
         await branchDelete(finalIo, effectiveRepo, {
-          branch: plan.branch,
-          force: forceDelete,
+          branch,
+          force: isRemote || plan.checked || plan.squashMerged === true,
         });
       }
     }
@@ -2650,6 +2690,7 @@ export async function removeLane(context, target, opts) {
   const explicitMux = optionalMux(opts?.mux) ?? optionalMux(target?.mux);
   /** @type {Lane["mux"] | null} */
   let mux = lane?.mux ?? null;
+  const mainBranch = opts.mainBranch === undefined ? config.main_branch : opts.mainBranch;
   const homecomingStage = lane?.homecoming?.stage ?? null;
   const isHomecomingCleanupOnly =
     isRemote && (homecomingStage === "merged" || homecomingStage === "pulled");
@@ -2867,7 +2908,7 @@ export async function removeLane(context, target, opts) {
 
   if (currentRef !== null && lane && driver) {
     for (const ref of candidateWindows) {
-      if (ref !== currentRef) {
+      if (!isRemote && ref !== currentRef) {
         await closeDriverSession(driver, ref);
       }
     }
@@ -2892,8 +2933,8 @@ export async function removeLane(context, target, opts) {
       remainingLane.extraWindows.length !== origExtras.length ||
       remainingLane.extraWindows.some((ref, idx) => ref !== origExtras[idx]);
 
-    if (laneChanged) {
-      const laneWorktree = !isRemote ? resolveLocalWorktreePath(context.cwd, lane.worktree) : lane.worktree;
+    if (!isRemote && laneChanged) {
+      const laneWorktree = resolveLocalWorktreePath(context.cwd, lane.worktree);
       const dir = await probeGitDir(io, laneWorktree);
       if (dir !== null) {
         await writeLane(
@@ -2936,8 +2977,12 @@ export async function removeLane(context, target, opts) {
       mux: lane.mux,
       mode: lane.mode,
       session: currentRef,
+      otherSessions: isRemote ? candidateWindows.filter(ref => ref !== currentRef) : [],
       defaultSession: lane.mode === "session" ? config?.layout?.defaultSession ?? null : null,
       branch,
+      base: isRemote ? opts.base ?? lane.base : null,
+      mainBranch: isRemote ? mainBranch : null,
+      allowUnmerged: isRemote && (opts.allowUnmerged ?? opts.checked),
       keepBranch: effectiveKeepBranch,
       checked: Boolean(opts.checked),
       squashMerged: Boolean(opts.squashMerged),
@@ -2957,9 +3002,10 @@ export async function removeLane(context, target, opts) {
     return;
   }
 
-  if (lane && !lane.headless && candidateWindows.length > 0) {
-    await closeSession(context, lane, { which: "all" });
-  }
+  const closeSessions = lane && candidateWindows.length > 0
+    ? () => closeSession(context, lane, { which: "all" })
+    : undefined;
+  if (!isRemote) await closeSessions?.();
 
   if (opts.hooks && identity.exists && (config?.hooks?.pre_remove?.length ?? 0) > 0) {
     await runHooks(io, {
@@ -2981,12 +3027,15 @@ export async function removeLane(context, target, opts) {
     repo,
     host,
     branch,
-    base: opts.base ?? null,
+    base: opts.base ?? lane?.base,
+    mainBranch,
+    allowUnmerged: opts.allowUnmerged ?? opts.checked,
     keepBranch: Boolean(opts.keepBranch),
     checked: Boolean(opts.checked),
     squashMerged: Boolean(opts.squashMerged),
     broughtHome,
     isHomecomingCleanupOnly,
+    closeSessions: isRemote ? closeSessions : undefined,
     pointerKey,
     agentEnv,
     expectedIdentity: identity.exists
@@ -3033,7 +3082,8 @@ export async function runDeferredTeardown(context, spec) {
     mux = inferRemoteMux(config, host);
   }
 
-  if (spec.session) {
+  const closeSessions = async () => {
+    if (!spec.session) return;
     if (!mux) {
       throw new LaneError("error", "Deferred teardown requires --mux when --session is set");
     }
@@ -3047,6 +3097,7 @@ export async function runDeferredTeardown(context, spec) {
       }
     }
 
+    for (const ref of spec.otherSessions ?? []) await closeDriverSession(driver, ref);
     await closeDriverSession(driver, spec.session);
 
     const deadline = Date.now() + closeTimeoutMs;
@@ -3060,7 +3111,8 @@ export async function runDeferredTeardown(context, spec) {
       }
       await sleep(Math.min(CLOSE_POLL_INTERVAL_MS, remaining));
     }
-  }
+  };
+  if (!isRemote) await closeSessions();
 
   const deferredWorktree = isRemote
     ? normalizeGitPath(spec.worktree)
@@ -3085,11 +3137,15 @@ export async function runDeferredTeardown(context, spec) {
     repo,
     host,
     branch: spec.branch ?? null,
+    base: spec.base,
+    mainBranch: spec.mainBranch,
+    allowUnmerged: spec.allowUnmerged,
     keepBranch: Boolean(spec.keepBranch),
     checked: Boolean(spec.checked),
     squashMerged: Boolean(spec.squashMerged),
     broughtHome: false,
     isHomecomingCleanupOnly: false,
+    closeSessions: isRemote ? closeSessions : undefined,
     pointerKey,
     agentEnv: filterTrustAgentEnv(spec.agentEnv),
     expectedIdentity: {

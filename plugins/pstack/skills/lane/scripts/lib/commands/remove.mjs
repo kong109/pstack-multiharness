@@ -9,6 +9,7 @@ import {
   currentBranch,
   defaultBranch,
   goneBranches,
+  hostBranchTip,
   isClean,
   isHostLaneMerged,
   isMerged,
@@ -1133,18 +1134,19 @@ async function executeRemoteRemoval(context, targetCtx, { force, keepBranch }) {
         if (!allowUnmerged && (branch || identity.exists)) {
           const hostRepo = identity.repo ?? configuredClone ?? worktree;
           const comparison = { base: lane?.base, mainBranch: config.main_branch };
-          const ref = branch && await hostIo.exec([
-            "git", "-C", hostRepo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`,
-          ]);
-          const branchMissing = !ref || ref.code === 1;
-          const checkHead = identity.exists && (branchMissing || await currentBranch(hostIo, worktree) !== branch);
-          const merged = (branchMissing || (ref.code === 0 && await isHostLaneMerged(hostIo, hostRepo, {
-            ...comparison, tip: ref.stdout.trim(),
-          }))) && (!checkHead || await isHostLaneMerged(hostIo, worktree, { ...comparison, tip: "HEAD" }));
+          const ref = branch ? await hostBranchTip(hostIo, hostRepo, branch) : null;
+          const branchMerged = !ref || ref.state === "missing" || (ref.state === "found" &&
+            await isHostLaneMerged(hostIo, hostRepo, { ...comparison, tip: ref.tip }));
+          const merged = branchMerged && (!identity.exists || (ref?.state === "found" &&
+            await currentBranch(hostIo, worktree) === branch) ||
+            await isHostLaneMerged(hostIo, worktree, { ...comparison, tip: "HEAD" }));
           if (!merged) {
             const base = lane?.base || config.main_branch || "origin default";
+            const reason = ref?.state === "unknown"
+              ? "Could not inspect the host branch:"
+              : "The following branches have commits not merged into their base:";
             context.stdout.write(
-              `The following branches have commits not merged into their base:\n  - ${branch || target.handle} (base: ${base})\n\nThis will delete the remote worktree on '${target.host}', its agent and branch.\n`,
+              `${reason}\n  - ${branch || target.handle} (base: ${base})\n\nThis will delete the remote worktree on '${target.host}', its agent and branch.\n`,
             );
             allowUnmerged = await confirmPrompt(context, "Are you sure you want to continue? [y/N] ");
             if (!allowUnmerged) {

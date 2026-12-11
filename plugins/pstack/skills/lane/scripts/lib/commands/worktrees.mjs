@@ -9,6 +9,7 @@ import { LaneError } from "../errors.mjs";
 import {
   defaultBranch,
   gitDir,
+  hostBranchTip,
   inspectPath,
   isAbsolutePathAnyOs,
   isClean,
@@ -642,17 +643,17 @@ function formatReport(entries, lanesOnly) {
  * @param {string} repo
  * @param {string} worktree
  * @param {string | null} branch
+ * @param {string} host
  * @returns {Promise<boolean>}
  */
-async function isRemovalAlreadyComplete(io, repo, worktree, branch) {
+async function isRemovalAlreadyComplete(io, repo, worktree, branch, host) {
   try {
     const state = await inspectPath(io, worktree);
     const treeGone = state === "missing" || (await probeGitDir(io, worktree)) === null;
     if (!treeGone) return false;
-    if (branch !== null && (await localBranchExists(io, repo, branch))) {
-      return false;
-    }
-    return true;
+    if (branch === null) return true;
+    if (host === "local") return !(await localBranchExists(io, repo, branch));
+    return (await hostBranchTip(io, repo, branch)).state === "missing";
   } catch {
     return false;
   }
@@ -851,7 +852,7 @@ export const command = {
           `Removed ${label} (${entry.host}) branch=${branchLabel} commit=${commitLabel}\n`,
         );
       } catch (err) {
-        if (await isRemovalAlreadyComplete(entry.io, entry.repo, entry.worktree, entry.branch)) {
+        if (await isRemovalAlreadyComplete(entry.io, entry.repo, entry.worktree, entry.branch, entry.host)) {
           if (entry.lane) {
             await removePointer(context, entry.lane).catch(() => {});
           }

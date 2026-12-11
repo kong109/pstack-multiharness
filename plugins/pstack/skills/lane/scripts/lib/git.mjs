@@ -361,6 +361,26 @@ export async function branchExists(io, repo, ref) {
 }
 
 /**
+ * @param {Io} io
+ * @param {string} repo
+ * @param {string} branch
+ * @returns {Promise<{state: "found", tip: string} | {state: "missing"} | {state: "unknown"}>}
+ */
+export async function hostBranchTip(io, repo, branch) {
+  const ref = `refs/heads/${branch}`;
+  const result = await runGit(io, repo, [
+    "for-each-ref", "--format=%(refname)%09%(objectname)", ref,
+  ], { readOnly: true, timeoutMs: 30_000 }).catch(() => null);
+  // Git can skip a broken ref with a warning and still exit successfully.
+  if (result?.code !== 0 || result.stderr.trim()) return { state: "unknown" };
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const [name, tip] = line.split("\t");
+    if (name === ref) return tip ? { state: "found", tip } : { state: "unknown" };
+  }
+  return { state: "missing" };
+}
+
+/**
  * Check whether a local branch `refs/heads/<branch>` exists in `repo`.
  *
  * @param {Io} io

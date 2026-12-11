@@ -6,6 +6,8 @@ import { hostFor, loadConfig, resolvePlacement } from "../config.mjs";
 import { selectDriver } from "../drivers/select.mjs";
 import { LaneError } from "../errors.mjs";
 import {
+  currentBranch,
+  hostBranchTip,
   isHostLaneMerged,
   mainWorktreeRoot,
   normalizeGitPath,
@@ -816,15 +818,9 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
 
   /** @type {string | null} */
   let checkedOutBranch = null;
-  const symRes = await safeExec(io, ["git", "-C", worktree, "symbolic-ref", "-q", "HEAD"]);
-  if (symRes.code === 0) {
-    const sym = symRes.stdout.trim();
-    if (sym.startsWith("refs/heads/")) {
-      checkedOutBranch = sym.slice("refs/heads/".length);
-    } else {
-      reasons.push("unexpected symbolic HEAD");
-    }
-  } else if (symRes.code !== 1) {
+  try {
+    checkedOutBranch = await currentBranch(io, worktree);
+  } catch {
     reasons.push("failed to inspect worktree HEAD");
   }
 
@@ -841,38 +837,14 @@ export async function evaluateOrphanSafety(io, cloneDir, worktree, recordedBranc
   const normWt = normalizeGitPath(worktree);
 
   for (const branch of branchesToCheck) {
-    const refRes = await safeExec(io, [
-      "git",
-      "-C",
-      cloneDir,
-      "show-ref",
-      "--verify",
-      "--quiet",
-      `refs/heads/${branch}`,
-    ]);
-    if (refRes.code === 1) {
-      continue;
-    }
-    if (refRes.code !== 0) {
+    const ref = await hostBranchTip(io, cloneDir, branch);
+    if (ref.state === "missing") continue;
+    if (ref.state === "unknown") {
       reasons.push(`failed to check branch '${branch}'`);
       continue;
     }
 
-    const tipRes = await safeExec(io, [
-      "git",
-      "-C",
-      cloneDir,
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `refs/heads/${branch}`,
-    ]);
-    const tip = tipRes.code === 0 ? tipRes.stdout.trim() : "";
-    if (tip.length === 0) {
-      reasons.push(`branch '${branch}' tip could not be resolved`);
-      continue;
-    }
-
+    const tip = ref.tip;
     if (tip !== worktreeHead && !(await isHostLaneMerged(io, cloneDir, { ...opts, tip }))) {
       reasons.push(`branch '${branch}' is not merged into a freshly fetched origin branch`);
     }

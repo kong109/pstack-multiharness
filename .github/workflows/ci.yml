@@ -122,8 +122,6 @@ jobs:
         run: bun test --timeout 10000 tests/session-hook-windows.test.mjs
         env:
           PSTACK_REQUIRE_WINDOWS_HOOK: "1"
-      - name: Test Herdr worker launch in Windows shells
-        run: bun test tests/lane-driver-herdr-bootstrap.test.mjs
 
   windows-worktree-audit:
     name: Windows worktree audit

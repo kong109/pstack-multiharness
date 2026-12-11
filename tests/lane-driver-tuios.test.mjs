@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -131,6 +131,34 @@ function createFakeTransport(handlers = {}) {
   };
 
   return { transport, calls, cliCalls, subs };
+}
+
+const testBash = process.platform === "win32" ? null : Bun.which("bash");
+
+/** Handle the fake pane's local terminal input; use a real shell only in execution tests. */
+function createPromptTransport(handlers, submit = async (line) => {
+  const ticket = line.match(/'([^']+\.ticket(?:-\d+)?)'/)?.[1];
+  if (!ticket) throw new Error("submitted startup line is missing its ticket");
+  const payload = ticket.replace(/\.ticket(?:-\d+)?$/, "");
+  await rename(ticket, payload + ".ready");
+  await writeFile(payload + ".taken", "");
+}) {
+  const lines = new Map();
+  return createFakeTransport({
+    ...handlers,
+    async call(host, verb, params, opts) {
+      const reply = await handlers.call(host, verb, params, opts);
+      if (host !== null) return reply;
+      if (verb === "send-text") lines.set(params.window, params.text);
+      const submitted = (verb === "send-text" && params.submit) || (verb === "send-keys" && params.keys === "Enter");
+      if (submitted && lines.has(params.window)) {
+        const line = lines.get(params.window);
+        lines.delete(params.window);
+        await submit(line, params.window);
+      }
+      return reply;
+    },
+  });
 }
 
 describe("tuios driver pure helpers & contract shape", () => {
@@ -960,7 +988,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       const run = "echo " + "x".repeat(1500);
       let polls = 0;
       const promptSeenAtInput = [];
-      const { transport, calls } = createFakeTransport({
+      const { transport, calls } = createPromptTransport({
         call(_host, verb) {
           if (verb === "list-windows") return { shell };
           if (verb === "new-window") return { window_id: "hook-pane" };
@@ -976,16 +1004,18 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       const opened = calls.find(({ verb }) => verb === "new-window");
       expect(opened.params.command).toBeUndefined();
       const typed = calls.filter(({ verb }) => verb === "send-text").map(({ params }) => params.text);
-      expect(typed).toHaveLength(1);
-      expect(Buffer.byteLength(typed[0])).toBeLessThan(1024);
-      expect(typed[0]).not.toContain(run);
+      expect(typed.length).toBeGreaterThan(0);
+      for (const line of typed) {
+        expect(Buffer.byteLength(line)).toBeLessThan(1024);
+        expect(line).not.toContain(run);
+      }
       expect(promptSeenAtInput.every(Boolean)).toBe(true);
     });
   }
 
   for (const shell of [null, "unrecognized-shell"]) {
     test(`open respects the prompt mark in ${shell ?? "an unspecified shell"}`, async () => {
-      const { transport, calls } = createFakeTransport({
+      const { transport, calls } = createPromptTransport({
         call(_host, verb) {
           if (verb === "list-windows") return { shell };
           if (verb === "new-window") return { window_id: "unrecognized" };
@@ -1005,14 +1035,30 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     });
   }
 
-  for (const [os, shell] of [["linux", "dash"], ["windows", "powershell"]]) {
+  for (const [os, shell] of [["linux", "dash"], ["windows", "powershell"], ["windows", "cmd"]]) {
     test(`open runs a start command with an unmarked ${shell} prompt`, async () => {
+      let entered = false;
+      const uploads = [];
       const { transport, calls } = createFakeTransport({
-        call(_host, verb) {
+        cli(args) {
+          if (args[0] === "cp") uploads.push(readFileSync(args[4], "utf8"));
+          return { code: 0 };
+        },
+        call(_host, verb, params) {
           if (verb === "new-window") return { window_id: "unmarked" };
           if (verb === "list-windows") return { shell };
           if (verb === "get-window") return { at_prompt: false, revision: 1 };
-          if (verb === "wait-for") return { matched: true };
+          if ((verb === "send-text" && params.submit) || (verb === "send-keys" && params.keys === "Enter")) entered = true;
+          if (verb === "exec") {
+            const script = os === "windows"
+              ? Buffer.from(params.line.split(" ").at(-1), "base64").toString("utf16le")
+              : params.line;
+            if (script.includes("New-Item")) {
+              const name = script.match(/lane-tuios-[a-f0-9]+/)[0];
+              return { exit: 0, stdout: Buffer.from(`C:\\Temp\\${name}`).toString("base64") };
+            }
+            if (script.includes(".ready")) return { exit: entered ? 0 : 1 };
+          }
           return {};
         },
       });
@@ -1020,7 +1066,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         transport,
         env: {},
         hostOsByHost: { target: os },
-        timings: { readyTimeoutMs: 100 },
+        timings: { readyTimeoutMs: 500 },
       });
       const ref = await driver.open("target", {
         name: "451-unmarked",
@@ -1030,49 +1076,31 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         windows: [{ panes: [{ run: "echo started" }] }],
       });
       expect(decodeRef(ref).windowId).toBe("unmarked");
-      const startup = calls.filter(({ verb }) => ["new-window", "wait-for", "send-keys", "send-text"].includes(verb));
-      expect(startup.map(({ verb }) => verb)).toEqual(["new-window", "wait-for", "send-keys"]);
-      const command = startup[0].params.command;
-      const script = os === "windows" ? Buffer.from(command.at(-1), "base64").toString("utf16le") : command.join(" ");
-      expect(script.match(/echo started/g)).toHaveLength(1);
-      expect(startup[1].params).toMatchObject({ condition: "window-output", window: "unmarked" });
-      expect(startup[2].params).toMatchObject({ window: "unmarked", keys: "Enter" });
+      const opened = calls.find(({ verb }) => verb === "new-window");
+      expect(opened.params.command).toBeUndefined();
+      expect(uploads.join("\n").match(/echo started/g)).toHaveLength(1);
+      expect(calls.some(({ verb, params }) => verb === "send-text" && params.window === "unmarked")).toBe(true);
     });
   }
 
-  test.skipIf(!Bun.which("dash")).each(["dash", "sh"])("dash invoked as %s waits in the foreground shell", async (shellName) => {
-    const dir = await mkdtemp(join(tmpdir(), "451-dash-"));
-    const shell = join(dir, shellName);
-    const profile = join(dir, "profile");
-    const { transport, calls } = createFakeTransport({
-      call(_host, verb) {
-        if (verb === "list-windows") return { shell };
-        if (verb === "new-window") return { window_id: "dash-pane" };
-        return {};
-      },
-    });
-    try {
-      await symlink(/** @type {string} */ (Bun.which("dash")), shell);
-      await writeFile(profile, [
-        "readonly release=preserved",
-        "printf() { return 1; }",
-        "read() { return 1; }",
-        "trap 'saw_child=yes' CHLD",
-      ].join("\n"));
+  for (const shell of ["dash", "sh"]) {
+    test(`the daemon starts its configured ${shell} with the supplied profile environment`, async () => {
+      const { transport, calls } = createPromptTransport({
+        call(_host, verb) {
+          if (verb === "list-windows") return { shell };
+          if (verb === "new-window") return { window_id: "dash-pane" };
+          return {};
+        },
+      });
       await createDriver({ transport, env: {} }).open(null, {
-        name: "451-dash", cwd: dir, mode: "session",
-        windows: [{ panes: [{ run: 'echo "started ${saw_child-no} $release"' }] }],
+        name: "451-dash", cwd: "/work", mode: "session", env: { ENV: "${RC_DIR}/profile" },
+        windows: [{ panes: [{ run: "echo started" }] }],
       });
-      const { command } = calls.find(({ verb }) => verb === "new-window").params;
-      const result = spawnSync(command[0], command.slice(1), {
-        input: "\nexit\n", env: { PATH: process.env.PATH, ENV: profile }, encoding: "utf8", timeout: 5000,
-      });
-      expect(result.status).toBe(0);
-      expect(result.stdout.trim().split("\n")).toEqual([expect.stringMatching(/^lane[0-9a-f]{24}$/), "started no preserved"]);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+      const opened = calls.find(({ verb }) => verb === "new-window");
+      expect(opened.params.command).toBeUndefined();
+      expect(opened.params.env).toEqual({ ENV: "${RC_DIR}/profile" });
+    });
+  }
 
   test("a deferred Windows argv command keeps empty arguments and uses the pane environment", async () => {
     const args = ["", "a b", 'a"b', "-x"];
@@ -1098,9 +1126,30 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(JSON.parse(result.stdout.trim().split("\n").at(-1))).toEqual(["once", ...args]);
   });
 
+  test("open rolls back if an argv pane exited before it could return the layout", async () => {
+    let goneChecks = 0;
+    const { transport, calls } = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "new-window") return { window_id: "alive" };
+        if (verb === "split-window") return { window_id: "gone" };
+        if (verb === "get-window") {
+          if (params.window === "gone" && ++goneChecks === 2) throw rpcError("window_not_found", "window gone");
+          return { pid: 123 };
+        }
+        return {};
+      },
+    });
+    const driver = createDriver({ transport, env: {} });
+    await expect(driver.open(null, {
+      name: "451-exited", cwd: "/work", mode: "session", focus: false,
+      windows: [{ panes: [{ argv: ["worker"] }, { split: "horizontal", argv: ["short-task"] }] }],
+    })).rejects.toThrow(/gone/);
+    expect(calls.some(({ verb, params }) => verb === "kill-session" && params.session === "451-exited")).toBe(true);
+  });
+
   test("open: window/session modes, workspace picking, env filtering, remote env wrapping, focus/zoom Audit L7, group", async () => {
     let winSeq = 0;
-    const { transport, calls } = createFakeTransport({
+    const { transport, calls } = createPromptTransport({
       call(h, verb, params) {
         if (verb === "list-sessions") {
           return { sessions: [{ name: "existing-sess", id: "sid-1" }] };
@@ -1126,7 +1175,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
           return { shell: "fish", windows: [] };
         }
         if (verb === "get-window") {
-          return { window_id: params.window, at_prompt: true };
+          return { window_id: params.window, pid: 123, at_prompt: true };
         }
         if (verb === "switch-session") {
           throw rpcError("needs_client", "detached");
@@ -1191,9 +1240,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       name: "lane-bg",
       env: { KEEP: "yes" },
     });
-    expect(firstSplit?.params.command).toEqual([
-      "fish", "-i", "-C", expect.stringContaining("sh -c 'echo hi'"),
-    ]);
+    expect(firstSplit?.params.command).toBeUndefined();
 
     calls.length = 0;
     const remoteSessRef = await driver.open("linux-box", {
@@ -1223,13 +1270,11 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     });
     const remNewWin = calls.find((c) => c.verb === "new-window");
     expect(remNewWin?.params.env).toBeUndefined();
-    expect(remNewWin?.params.command).toEqual(["/bin/sh", "-c", expect.any(String), expect.any(String), "env", "A=b", "claude", "--flag"]);
+    expect(remNewWin?.params.command).toEqual(["env", "A=b", "/bin/sh", "-c", expect.any(String), expect.any(String), "claude", "--flag"]);
     expect(remNewWin?.params.close_on_exit).toBe(true);
     const remoteSplit = calls.find((c) => c.verb === "split-window");
     expect(remoteSplit?.params.env).toBeUndefined();
-    expect(remoteSplit?.params.command).toEqual([
-      "fish", "-i", "-C", expect.stringContaining("sh -c 'export A=\\'b\\'; tail -f log'"),
-    ]);
+    expect(remoteSplit?.params.command).toBeUndefined();
     expect(calls).toContainEqual(
       expect.objectContaining({ host: "linux-box", verb: "focus-window", params: { session: "rem-sess", window: "w-4" } }),
     );
@@ -1898,20 +1943,19 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         if (verb === "split-window") return { window_id: "child" };
         if (verb === "list-windows") return { shell: "zsh" };
         if (verb === "get-window") return { at_prompt: true };
-        if (verb === "wait-for") throw rpcError("timeout", "timed out waiting for output");
         return {};
       },
     });
-    const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "linux" }, timings: { readyTimeoutMs: 20 } });
+    const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "linux" }, timings: { readyTimeoutMs: 100 } });
     const parent = encodeRef({ v: 1, kind: "window", host: null, session: "451-parent", windowId: "parent", workspace: 1 });
-    await expect(driver.split(parent, { cwd: "/work", run: "echo child" })).rejects.toThrow(/startup marker/i);
+    await expect(driver.split(parent, { cwd: "/work", run: "echo child" })).rejects.toThrow(/child/i);
     expect(calls.filter(({ verb }) => verb === "close-window" || verb === "kill-session").map(({ params }) => params))
       .toEqual([{ session: "451-parent", window: "child" }]);
     expect(calls.some(({ params }) => params.text === "echo child")).toBe(false);
   });
 
   test("split returns kind:'pane' ref with argv/run support and respects direction/ratio", async () => {
-    const { transport, calls } = createFakeTransport({
+    const { transport, calls } = createPromptTransport({
       call(h, verb, params) {
         if (verb === "split-window") return { window_id: "w-child", workspace: 2 };
         if (verb === "list-windows") return { shell: "zsh" };
@@ -2268,7 +2312,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
 
   test("open handles all-9-workspaces-occupied fallback, env.TUIOS_SESSION priority, and remote default-shell env export", async () => {
     let wSeq = 0;
-    let uploadedScript = "";
+    const uploadedScripts = [];
     let uploadPath = "";
     const occupiedWorkspaces = Array.from({ length: 9 }, (_, i) => ({
       workspace: i + 1,
@@ -2279,7 +2323,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       cli(args) {
         if (args[0] === "cp") {
           uploadPath = args[4];
-          uploadedScript = readFileSync(uploadPath, "utf8");
+          uploadedScripts.push(readFileSync(uploadPath, "utf8"));
         }
         return { code: 0, stdout: "", stderr: "" };
       },
@@ -2338,7 +2382,7 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     const remote = calls.find((c) => c.host === "linux-box" && c.verb === "new-window");
     expect(remote.params.session).toBe("def-sess");
     expect(remote.params.command).toBeUndefined();
-    expect(uploadedScript).toContain("export FOO='bar baz'");
+    expect(uploadedScripts.join("\n")).toContain("export FOO='bar baz'");
     expect(await Bun.file(uploadPath).exists()).toBe(false);
   });
 
@@ -2851,28 +2895,74 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
     expect(res.stdout.trim()).toBe("AVAIL=true FOUND=true");
   });
 
-  test("failed multi-pane open aborts a sibling waiting for its marker", async () => {
-    let waitingAborted = false;
-    const { transport, calls } = createFakeTransport({
-      async call(_host, verb, params, opts) {
-        if (verb === "new-window") return { window_id: "first" };
-        if (verb === "split-window") return { window_id: "second" };
-        if (verb === "list-windows") return { shell: "dash" };
-        if (verb === "wait-for" && params.window === "first") throw rpcError("timeout", "not ready");
-        if (verb === "wait-for" && params.window === "second") {
-          await new Promise((resolve) => opts.signal.addEventListener("abort", resolve, { once: true }));
-          waitingAborted = true;
+  test.skipIf(!testBash)("a queued startup retry cannot become input to the user's command", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "451-queued-"));
+    const shell = spawn(/** @type {string} */ (testBash), ["--noprofile", "--norc"], { cwd: dir, stdio: ["pipe", "ignore", "ignore"] });
+    const exited = new Promise((resolve) => shell.once("close", resolve));
+    const queued = [];
+    let line = "";
+    let deliveryStarted = false;
+    const { transport } = createFakeTransport({
+      call(_host, verb, params) {
+        if (verb === "new-window") return { window_id: "queued" };
+        if (verb === "list-windows") return { shell: "bash" };
+        if (verb === "get-window") return { at_prompt: true };
+        if (verb === "send-text") line = params.text;
+        if ((verb === "send-text" && params.submit) || (verb === "send-keys" && params.keys === "Enter")) {
+          queued.push(line);
+          if (queued.length >= 2 || deliveryStarted) {
+            deliveryStarted = true;
+            shell.stdin.write(queued.splice(0).join("\n") + "\n");
+          }
         }
         return {};
       },
     });
-    const driver = createDriver({ transport, env: {} });
-    await expect(driver.open(null, {
-      name: "451-abort", cwd: "/work", mode: "session",
-      windows: [{ panes: [{ run: "echo first" }, { split: "horizontal", run: "echo second" }] }],
-    })).rejects.toThrow(/startup marker/);
-    expect(waitingAborted).toBe(true);
-    expect(calls.some(({ verb }) => verb === "send-keys" || verb === "send-text")).toBe(false);
+    try {
+      await createDriver({ transport, env: {}, timings: { readyTimeoutMs: 3000 } }).open(null, {
+        name: "451-queued", cwd: dir, mode: "session",
+        windows: [{ panes: [{ run: 'IFS= read -r answer; echo "$answer" >> received' }] }],
+      });
+      shell.stdin.end("caller input\n");
+      await exited;
+      expect(await Bun.file(join(dir, "received")).text()).toBe("caller input\n");
+    } finally {
+      shell.kill();
+      await exited;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!testBash)("startup retries a lost submission and tolerates replay", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "451-retry-"));
+    const starts = join(dir, "starts");
+    let submissions = 0;
+    let typedLine;
+    const { transport } = createPromptTransport({
+      call(_host, verb, params) {
+        if (verb === "new-window") return { window_id: "retry" };
+        if (verb === "list-windows") return { shell: "dash" };
+        if (verb === "get-window") return { at_prompt: true };
+        if (verb === "send-text") typedLine = params.text;
+        return {};
+      },
+    }, (line) => {
+      if (++submissions > 1) spawn(/** @type {string} */ (testBash), ["-c", line], { stdio: "ignore" });
+    });
+    const driver = createDriver({ transport, env: {}, timings: { readyTimeoutMs: 3000 } });
+    try {
+      await driver.open(null, {
+        name: "451-retry", cwd: dir, mode: "session",
+        windows: [{ panes: [{ run: `echo ran >> '${starts}'` }] }],
+      });
+      expect(submissions).toBeGreaterThan(1);
+      spawnSync("/bin/sh", ["-c", typedLine]);
+      const deadline = Date.now() + 1000;
+      while (!(await Bun.file(starts).exists()) && Date.now() < deadline) await Bun.sleep(10);
+      expect(await Bun.file(starts).text()).toBe("ran\n");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -4433,12 +4523,7 @@ test.skipIf(!localTuios.available || process.platform === "win32")(
     const name = `451-slow-${randomBytes(5).toString("hex")}`;
     const dir = await mkdtemp(join(tmpdir(), "451-slow-"));
     const startup = join(dir, ".bashrc");
-    const { transport } = createFakeTransport({
-      call: async (_host, verb, params) => {
-        const reply = await rawTuiosCall(socket, verb, params);
-        return verb === "list-windows" ? { ...reply, shell: "/bin/bash" } : reply;
-      },
-    });
+    const transport = liveShellTransport(socket, "/bin/bash");
     const driver = createDriver({ transport, env: {} });
     try {
       await writeFile(startup, [
@@ -4473,28 +4558,33 @@ test.skipIf(!localTuios.available || process.platform === "win32")(
   35_000,
 );
 
-test("open holds ready panes while a sibling still needs its startup marker", async () => {
-  const { transport, calls } = createFakeTransport({
-    async call(_host, verb, params) {
+test.skipIf(!testBash)("open releases no commands if a sibling never accepts input", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "451-barrier-"));
+  const starts = join(dir, "starts");
+  const { transport, calls } = createPromptTransport({
+    call(_host, verb, params) {
       if (verb === "list-windows") return { shell: "dash" };
       if (verb === "new-window") return { window_id: "ready" };
       if (verb === "split-window") return { window_id: "waiting" };
-      if (verb === "wait-for" && params.window === "waiting") {
-        await Bun.sleep(15);
-        throw rpcError("timeout", "timed out waiting for output");
-      }
+      if (verb === "get-window") return { window_id: params.window, at_prompt: true };
       return {};
     },
+  }, (line, window) => {
+    if (window === "ready") spawn(/** @type {string} */ (testBash), ["-c", line], { stdio: "ignore" });
   });
-  const driver = createDriver({ transport, env: {}, timings: { readyTimeoutMs: 15 } });
-  const open = driver.open(null, {
-    name: "451-barrier",
-    cwd: "/work",
-    mode: "session",
-    windows: [{ panes: [{ run: "echo first" }, { split: "horizontal", run: "echo second" }] }],
-  });
-  await expect(open).rejects.toThrow(/window waiting.*startup marker.*15ms.*timed out/i);
-  expect(calls.filter(({ verb }) => verb === "send-keys" || verb === "send-text")).toEqual([]);
+  const driver = createDriver({ transport, env: {}, timings: { readyTimeoutMs: 500 } });
+  try {
+    const run = `echo ran >> '${starts}'`;
+    await expect(driver.open(null, {
+      name: "451-barrier", cwd: dir, mode: "session",
+      windows: [{ panes: [{ run }, { split: "horizontal", run }] }],
+    })).rejects.toThrow(/window waiting/i);
+    expect(calls.some(({ verb, params }) => verb === "send-text" && params.window === "ready")).toBe(true);
+    expect(calls.some(({ verb }) => verb === "kill-session")).toBe(true);
+    expect(await Bun.file(starts).exists()).toBe(false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test.skipIf(!localTuios.available || !Bun.which("dash"))(
@@ -4503,12 +4593,7 @@ test.skipIf(!localTuios.available || !Bun.which("dash"))(
     const socket = /** @type {string} */ (localTuios.socket);
     const name = `451-narrow-${randomBytes(5).toString("hex")}`;
     const dir = await mkdtemp(join(tmpdir(), "451-narrow-"));
-    const { transport } = createFakeTransport({
-      async call(_host, verb, params) {
-        const reply = await rawTuiosCall(socket, verb, params);
-        return verb === "list-windows" ? { ...reply, shell: "dash" } : reply;
-      },
-    });
+    const transport = liveShellTransport(socket, /** @type {string} */ (Bun.which("dash")));
     const driver = createDriver({ transport, env: {}, timings: { readyTimeoutMs: 3000 } });
     try {
       const panes = [
@@ -4580,17 +4665,17 @@ test.skipIf(!localTuios.available || !Bun.which("dash")).each(["dash", "sh"])(
   25_000,
 );
 
-/** Use the daemon's native zsh startup whenever it is configured as the default. */
-function liveZshTransport(socket, shell) {
+/** Select a test shell without reconfiguring the running daemon. */
+function liveShellTransport(socket, shell) {
   let useDefaultShell = false;
   return createFakeTransport({
     async call(_host, verb, params) {
-      if (verb === "new-window" && !params.command && !useDefaultShell) {
+      if (["new-window", "split-window"].includes(verb) && !params.command && !useDefaultShell) {
         params = { ...params, command: [shell, "-i"] };
       }
       const reply = await rawTuiosCall(socket, verb, params);
       if (verb !== "list-windows") return reply;
-      useDefaultShell = typeof reply.shell === "string" && basename(reply.shell) === "zsh";
+      useDefaultShell = typeof reply.shell === "string" && basename(reply.shell) === basename(shell);
       return { ...reply, shell };
     },
   }).transport;
@@ -4603,7 +4688,7 @@ test.skipIf(!localTuios.available || !Bun.which("zsh"))(
     const shell = /** @type {string} */ (Bun.which("zsh"));
     const dir = await mkdtemp(join(tmpdir(), "451-precmd-"));
     const name = `451-precmd-${randomBytes(5).toString("hex")}`;
-    const transport = liveZshTransport(socket, shell);
+    const transport = liveShellTransport(socket, shell);
     const driver = createDriver({ transport, env: {} });
     try {
       await writeFile(join(dir, ".zshrc"), [
@@ -4651,7 +4736,7 @@ test.skipIf(!localTuios.available || !Bun.which("zsh"))(
     const shell = /** @type {string} */ (Bun.which("zsh"));
     const dir = await mkdtemp(join(tmpdir(), "451-profile-read-"));
     const name = `451-profile-read-${randomBytes(5).toString("hex")}`;
-    const transport = liveZshTransport(socket, shell);
+    const transport = liveShellTransport(socket, shell);
     const driver = createDriver({ transport, env: {}, timings: { readyTimeoutMs: 2500 } });
     try {
       await writeFile(join(dir, ".zshrc"), [
@@ -4677,3 +4762,75 @@ test.skipIf(!localTuios.available || !Bun.which("zsh"))(
   },
   10_000,
 );
+
+test.skipIf(!localTuios.available || process.platform === "win32")(
+  "native startup rejects a missing argv before its sibling runs",
+  async () => {
+    const socket = /** @type {string} */ (localTuios.socket);
+    const dir = await mkdtemp(join(tmpdir(), "451-argv-missing-"));
+    const name = basename(dir);
+    const driver = createDriver({ timings: { readyTimeoutMs: 3000 } });
+    const sessions = async () => (await rawTuiosCall(socket, "list-sessions")).sessions.filter((s) => s.name === name);
+    try {
+      for (const sibling of [{ run: "echo ran >> starts" }, { argv: ["/bin/sh", "-c", "echo ran >> starts; exec sleep 10"] }]) {
+        await expect(driver.open(null, {
+          name, cwd: dir, mode: "session", focus: false,
+          windows: [{ panes: [sibling, { split: "horizontal", argv: [join(dir, "missing-program")] }] }],
+        })).rejects.toThrow(/missing-program/);
+        expect(await sessions()).toEqual([]);
+        expect(await Bun.file(join(dir, "starts")).exists()).toBe(false);
+      }
+    } finally {
+      if ((await sessions()).length) await rawTuiosCall(socket, "kill-session", { session: name });
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  10_000,
+);
+
+for (const [shellName, condition, profile, run] of [
+  ["zsh", "the profile disables ICRNL", "stty -icrnl", "echo ran >> starts"],
+  ["zsh", "the command invokes the interactive shell through $0", "", '"$0" -c "echo ran >> starts"'],
+  ["ksh", "the default profile defines the command", "record_start() { echo ran >> starts; }", "record_start"],
+  ["bash", "the command is on PATH only after the first prompt hook",
+    'load_path() { export PATH="$HOME/bin:$PATH"; }\nPROMPT_COMMAND=load_path', "run-from-hook"],
+  ["tcsh", "the command is on PATH only after the first prompt hook",
+    "alias precmd 'setenv PATH \"${HOME}/bin:${PATH}\"'", "run-from-hook"],
+]) {
+  const shell = Bun.which(shellName);
+  test.skipIf(!localTuios.available || process.platform === "win32" || !shell)(
+    `native startup runs once in ${shellName} when ${condition}`,
+    async () => {
+      const socket = /** @type {string} */ (localTuios.socket);
+      const dir = await mkdtemp(join(tmpdir(), "451-native-"));
+      const name = basename(dir);
+      const transport = liveShellTransport(socket, shell);
+      const driver = createDriver({ transport, env: {}, timings: { readyTimeoutMs: 3000 } });
+      try {
+        if (run === "run-from-hook") {
+          await mkdir(join(dir, "bin"));
+          await writeFile(join(dir, "bin", run), "#!/bin/sh\necho ran >> starts\n", { mode: 0o700 });
+        }
+        await writeFile(join(dir, `.${shellName}rc`), profile + "\n");
+        await driver.open(null, {
+          name, cwd: dir, mode: "session", focus: false, env: { HOME: dir, ZDOTDIR: dir },
+          windows: [{ panes: [{ run }] }],
+        });
+        const starts = join(dir, "starts");
+        const deadline = Date.now() + 2000;
+        let records = "";
+        do {
+          if (await Bun.file(starts).exists()) records = readFileSync(starts, "utf8");
+          if (records.includes("\n")) break;
+          await Bun.sleep(20);
+        } while (Date.now() < deadline);
+        expect(records).toBe("ran\n");
+      } finally {
+        const { sessions } = await rawTuiosCall(socket, "list-sessions");
+        if (sessions.some((s) => s.name === name)) await rawTuiosCall(socket, "kill-session", { session: name });
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    10_000,
+  );
+}

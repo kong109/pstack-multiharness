@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix, win32 } from "node:path";
 import { LaneError } from "../errors.mjs";
 
 /**
@@ -27,7 +27,7 @@ import { LaneError } from "../errors.mjs";
  * }} TuiosRef
  */
 
-/** @typedef {{ marker: string, prompt?: { script: string, source: boolean } }} PaneStartup */
+/** @typedef {{ shell: string, text: string, windows: boolean, envOnly: boolean, preferPrompt: boolean }} PaneStartup */
 
 /**
  * @typedef {{
@@ -65,16 +65,65 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const POSIX_EXEC_SH_SCRIPT = 'if (PATH=/dev/null exec -- /bin/sh -c :) 2>/dev/null; then exec -- "$@"; else exec "$@"; fi';
 const POSIX_REMOTE_FALLBACK_PATH =
   'PATH="${PATH:+$PATH:}${HOME:+$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.bun/bin:}/opt/homebrew/bin:/usr/local/bin"; export PATH; ';
-// PowerShell would resolve aliases and re-quote native arguments. Keep the
-// executable and its argv separate when a multi-pane open delays their launch.
+// Multi-pane layouts keep argv programs idle until their siblings are ready.
+// Resolve the executable in the gate's own cwd and PATH, including empty PATH entries.
+const POSIX_ARGV_STARTUP = `
+(
+  path=$1
+  case "$path" in
+    */*) ;;
+    *) dirs=$PATH:
+       while [ -n "$dirs" ]; do
+         dir=\${dirs%%:*}; dirs=\${dirs#*:}
+         path=\${dir:-.}/$1
+         [ -f "$path" ] && [ -x "$path" ] && break
+       done ;;
+  esac
+  [ -f "$path" ] && [ -x "$path" ] || exit 127
+  if [ -r "$path" ]; then
+    if /usr/bin/head -c 2 < "$path" | /usr/bin/grep -q '^#!'; then
+      IFS= read -r header < "$path"
+      set -f
+      set -- \${header#??}
+      [ -f "$1" ] && [ -x "$1" ] || exit 126
+    elif [ ! -s "$path" ] || LC_ALL=C /usr/bin/grep -Iq '^' < "$path"; then
+      # sh would interpret executable text on ENOEXEC. A direct argv spawn rejects it.
+      exit 126
+    fi
+  fi
+) || exec /bin/sh -c 'IFS= read -r release; exit 127' "$0-failed"
+exec /bin/sh -c '(IFS= read -r release) || exit 1; ${POSIX_EXEC_SH_SCRIPT}' "$0-ready" "$@"
+`.trim();
+// The pane PID survives exec. Query its gate tag on the target. Only the exit
+// status crosses the transport, even when the program's arguments are private.
+const POSIX_ARGV_STATE = `
+image=$(/bin/ps -ww -p "$1" -o stat= -o args=) || exit 1
+case "$image" in
+  *"$2-failed"*) exit 3 ;;
+  *"$2-ready"*) [ "$3" = ready ] && exit 0; exit 2 ;;
+  *"$2"*) exit 2 ;;
+esac
+[ "$3" = exec ] || exit 1
+set -f; set -- $image
+[ "$#" -gt 0 ] && [ "\${1#Z}" = "$1" ]
+`.trim();
 const WINDOWS_ARGV_STARTUP = `
 const [marker, env, program, ...args] = process.argv.slice(1);
-process.stdout.write(marker + "\\n");
-if (!require("node:fs").readSync(0, Buffer.alloc(4096), 0, 4096, null)) process.exit(1);
 Object.assign(process.env, JSON.parse(env));
-const child = require("node:child_process").spawnSync(program, args, { stdio: "inherit" });
-if (child.error) console.error(child.error.message);
-process.exit(child.status ?? 1);
+const fs = require("node:fs");
+const path = require("node:path");
+const dirs = path.dirname(program) === "." ? [process.cwd(), ...(process.env.PATH || "").split(path.delimiter)] : [""];
+const extensions = process.platform === "win32" ? ["", ".com", ".exe"] : [""];
+if (!dirs.some(dir => extensions.some(ext => fs.statSync(path.resolve(dir, program + ext), { throwIfNoEntry: false })?.isFile()))) {
+  console.error("failed to start " + program);
+  process.exit(1);
+}
+process.stdout.write(marker + "\\n");
+if (!fs.readSync(0, Buffer.alloc(4096), 0, 4096, null)) process.exit(1);
+const child = require("node:child_process").spawn(program, args, { stdio: "inherit" });
+child.on("error", err => { console.error(err.message); process.exit(1); });
+child.on("spawn", () => process.stdout.write(marker + "exec\\n"));
+child.on("exit", code => process.exit(code ?? 1));
 `.trim();
 const WINDOWS_EXEC_MAX_INLINE_LEN = 6000;
 
@@ -1453,11 +1502,10 @@ function mergeAndFilterEnv(baseEnv, paneEnv) {
 
 /**
  * @param {Record<string, string>} envMap
- * @param {"macos" | "linux" | "windows"} hostOs
  * @param {string | null | undefined} shellName
  * @returns {string}
  */
-function buildShellEnvExport(envMap, hostOs, shellName) {
+function buildShellEnvExport(envMap, shellName) {
   const entries = Object.entries(envMap);
   if (entries.length === 0) return "";
   for (const [k, v] of entries) {
@@ -1466,7 +1514,7 @@ function buildShellEnvExport(envMap, hostOs, shellName) {
     }
   }
   const normShell = normalizeExeName(shellName);
-  if (hostOs === "windows" || WINDOWS_SHELLS.has(normShell)) {
+  if (WINDOWS_SHELLS.has(normShell)) {
     return entries.map(([k, v]) => `$env:${k} = ${quotePowerShellSingle(v)}`).join("; ");
   }
   if (normShell === "fish") {
@@ -1485,80 +1533,86 @@ function buildShellEnvExport(envMap, hostOs, shellName) {
   return `export ${entries.map(([k, v]) => `${k}=${quotePosixSingle(v)}`).join(" ")}`;
 }
 
+// The controller may rename an unclaimed ticket for another delivery. Only
+// the terminal line holding its current name can claim it. Older queued lines
+// therefore finish before the user's command can read from the terminal.
+const POSIX_PROMPT_GATE = `payload=\${0%.ticket*}
+/bin/mv "$0" "$payload.ready" 2>/dev/null || exit 1
+while [ ! -f "\${payload%/*}/release" ]; do
+  [ -f "$payload" ] || exit 1
+  /bin/sleep 0.05
+done
+`;
+
 /**
- * Start unmarked shells with an initialization command. The two fragments of the
- * marker appear together only in its output, including when a profile traces
- * commands. The read holds the terminal until the driver releases this pane.
- *
- * @param {string} shell
- * @param {string} text
- * @param {string} marker
- * @returns {string[]}
+ * @param {PaneStartup} startup
+ * @param {string} path
+ * @param {string} release
  */
-function buildStartupProgram(shell, text, marker) {
-  const name = normalizeExeName(shell);
-  const left = marker.slice(0, 12);
-  const right = marker.slice(12);
-  if (name === "cmd") {
-    return [shell, "/K", `echo ${left}^${right}& pause >nul${text ? ` && ${text}` : ""}`];
+function promptDelivery({ shell, text, envOnly, windows }, path, release) {
+  if (WINDOWS_SHELLS.has(shell)) {
+    const file = quotePowerShellSingle(path);
+    const wait = `while (![IO.File]::Exists(${quotePowerShellSingle(release)})) { if (![IO.File]::Exists(${file})) { return }; Start-Sleep -Milliseconds 50 }`;
+    if (shell === "cmd") {
+      const gate = `try { [IO.File]::Move(${file} + '.ticket' + $env:_lane_attempt,${file} + '.ready') } catch [IO.IOException] { exit 1 }\n${wait.replace("return", "exit 1")}`;
+      const encoded = Buffer.from(gate, "utf16le").toString("base64");
+      return {
+        ticket: "",
+        line: (/** @type {string} */ attempt) => `if exist "${path}.ticket${attempt}" call "${path}" "${attempt}"`,
+        script: `@setlocal\r\n@set "_lane_attempt=%~1"\r\n@powershell -NoProfile -NonInteractive -EncodedCommand ${encoded} || exit /b\r\n@endlocal\r\n@(\r\n@type nul > "${path}.taken"\r\n${text}\r\n)\r\n`,
+      };
+    }
+    return {
+      ticket: "",
+      line: (/** @type {string} */ attempt) => {
+        const ticket = quotePowerShellSingle(path + ".ticket" + attempt);
+        return `if ($(try { [IO.File]::Move(${ticket},${file} + '.ready'); $true } catch [IO.IOException] { $false })) { . ([scriptblock]::Create([IO.File]::ReadAllText(${file}))) }`;
+      },
+      script: `${wait}\n[IO.File]::WriteAllText(${file} + '.taken','')\n${text}`,
+    };
   }
-  if (name === "powershell" || name === "pwsh") {
-    const script = `[Console]::WriteLine('${left}' + '${right}')\nif ($null -eq [Console]::ReadLine()) { exit 1 }\n${text}`;
-    return [shell, "-NoExit", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+  const shellPath = windows ? path.replaceAll("\\", "/") : path;
+  const file = quotePosixSingle(shellPath);
+  const ticketPath = (/** @type {string} */ attempt) => quotePosixSingle(shellPath + ".ticket" + attempt);
+  const wait = (/** @type {string} */ attempt) => `/bin/sh ${ticketPath(attempt)}`;
+  const taken = `: > ${file}.taken`;
+  if (!shell || POSIX_SHELLS.has(shell) || LOGIN_WRAPPERS.has(shell)) {
+    const evaluate = ["zsh", "bash"].includes(shell) ? "builtin eval" : "eval";
+    return {
+      ticket: POSIX_PROMPT_GATE + 'exec /bin/cat "$payload"\n',
+      line: (/** @type {string} */ attempt) => ` ${evaluate} "$(${wait(attempt)} 2>/dev/null)"`,
+      script: `${taken}\n${text}\n`,
+    };
   }
-
-  const gate = `/bin/sh -c 'printf "%s%s\\n" "$1" "$2"; IFS= read -r release' _ ${left} ${right}`;
-  const resolveShell = [
-    'case "$0" in',
-    '  /*) shell=$0 ;;',
-    '  *) if [ "${SHELL##*/}" = "$0" ] && [ -x "$SHELL" ]; then shell=$SHELL;',
-    '     else shell=$(command -v "$0") || shell=$(PATH=/usr/bin:/bin command -v "$0") || exit 127; fi ;;',
-    'esac',
-  ].join("\n");
-  if (name === "fish") return [shell, "-i", "-C", `${gate}; or exit 1\n${text}`];
-  if (name === "nu" || name === "nushell") {
-    return [shell, "-i", "-e", `${gate}\nif $env.LAST_EXIT_CODE != 0 { exit 1 }\n${text}`];
+  if (!envOnly) {
+    // Lane supplies POSIX run text even when the user's prompt is fish or csh.
+    return {
+      ticket: POSIX_PROMPT_GATE + 'exec /bin/sh "$payload"\n',
+      line: (/** @type {string} */ attempt) => `/bin/sh -c 'if [ -f "$1" ]; then exec /bin/sh "$1"; fi' sh ${ticketPath(attempt)}`,
+      script: `${taken}\n${text}\n`,
+    };
   }
-
-  // A foreground helper makes interactive dash hand the tty to a new process
-  // group before readiness. Keep the wait in the shell that owns the tty.
-  const releaseVar = `_lane_release_${right}`;
-  const dashGate = `command printf '%s${right}\\n' ${left} && command read -r ${releaseVar} && unset ${releaseVar} || exit 1`;
-  if (name === "dash") return [shell, "-isc", `${dashGate}\n${text}`];
-
-  if (POSIX_SHELLS.has(name)) {
-    // The startup file is an inherited descriptor. It disappears with the pane,
-    // even if a profile blocks and open rolls back.
-    const startupFile = name === "bash"
-      ? '[ ! -r "$HOME/.bashrc" ] || . "$HOME/.bashrc"'
-      : [
-          'if [ "${_LANE_SHELL_ENV+x}" ]; then',
-          '  ENV=$_LANE_SHELL_ENV; export ENV; unset _LANE_SHELL_ENV',
-          '  case $ENV in',
-          '    \'$HOME/\'*) _lane_rc=$HOME/${ENV#*/} ;;',
-          '    \'${HOME}/\'*) _lane_rc=$HOME/${ENV#*/} ;;',
-          '    *) _lane_rc=$ENV ;;',
-          '  esac',
-          '  [ ! -r "$_lane_rc" ] || . "$_lane_rc"',
-          '  unset _lane_rc',
-          'else unset ENV; fi',
-        ].join("\n");
-    const start = name === "bash"
-      ? 'exec "$shell" --rcfile /dev/fd/3 -i'
-      : 'if [ "${ENV+x}" ]; then export _LANE_SHELL_ENV=$ENV; else unset _LANE_SHELL_ENV; fi\nENV=/dev/fd/3 exec "$shell" -i';
-    const delimiter = `LANE_RC_${right}`;
-    // dash reads stdin after its -c command when -s is also set. Other sh
-    // implementations can exit there. Probe without starting an interactive profile.
-    const tryCommandAndStdin = name === "sh"
-      ? 'if [ "$(printf \'%s\\n\' \'echo yes\' | ENV= BASH_ENV= "$shell" -sc :)" = yes ]; then exec "$shell" -isc "$3\n$1"; fi\n'
-      : "";
-    const wrapper = `${resolveShell}\n${tryCommandAndStdin}exec 3<<${delimiter}\n$2\n$1\n${delimiter}\n${start}`;
-    return ["/bin/sh", "-c", wrapper, shell, text, `exec 3<&-\n${startupFile}\n${gate} || exit 1`, ...(name === "sh" ? [dashGate] : [])];
-  }
-
-  // Shells without an interactive initialization option still leave a terminal
-  // in the configured shell when the foreground program finishes.
-  return [shell, "-ic", `${gate}\nif ($status != 0) exit 1\n${text}\nexec $shell:q -i`];
+  // An environment-only open needs to modify the interactive shell itself.
+  if (shell === "fish") return {
+    ticket: POSIX_PROMPT_GATE,
+    line: (/** @type {string} */ attempt) => `test -f ${file}.ticket${attempt}; and ${wait(attempt)}; and source ${file}`,
+    script: `${text}\necho > ${file}.taken\n`,
+  };
+  if (shell === "csh" || shell === "tcsh") return {
+    ticket: POSIX_PROMPT_GATE,
+    line: (/** @type {string} */ attempt) => `if ( -f ${file}.ticket${attempt} && { ${wait(attempt)} } ) source ${file}`,
+    script: `${text}\necho > ${file}.taken\n`,
+  };
+  if (shell === "nu" || shell === "nushell") return {
+    ticket: POSIX_PROMPT_GATE,
+    line: (/** @type {string} */ attempt) => `${wait(attempt)}; if $env.LAST_EXIT_CODE == 0 { source-env ${file} }`,
+    script: `${text}\n'' | save -f '${path}.taken'\n`,
+  };
+  return {
+    ticket: POSIX_PROMPT_GATE,
+    line: (/** @type {string} */ attempt) => `[ -f ${file}.ticket${attempt} ] && ${wait(attempt)} && . ${file}`,
+    script: `${text}\n${taken}\n`,
+  };
 }
 
 /**
@@ -2014,38 +2068,90 @@ export function createDriver(deps = {}) {
   }
 
   /**
-   * Keep the terminal line short regardless of command size or the controller's
-   * temp path. A private directory also protects a partially transferred file.
    * @param {string | null} host
-   * @param {string} script
+   * @param {boolean} windows
    */
-  async function stagePromptScript(host, script) {
-    const localDir = await mkdtemp(join(host === null ? "/tmp" : tmpdir(), "lane-tuios-"));
-    const id = randomBytes(12).toString("hex");
-    const localPath = join(localDir, `run-${id}`);
-    const removeLocal = () => rm(localDir, { recursive: true, force: true });
-    try {
-      await writeFile(localPath, script, { mode: 0o600 });
-      if (host === null) return { path: localPath, remove: removeLocal };
-
-      const remoteDir = `/tmp/lane-tuios-${id}`;
-      const path = `${remoteDir}/run`;
-      const created = await execInternal(host, ["mkdir", "-m", "700", remoteDir]);
-      if (created.code !== 0) throw new LaneError("error", `tuios startup staging failed: ${created.stderr.trim()}`);
-      const remove = async () => {
-        const result = await execInternal(host, ["rm", "-rf", remoteDir]);
-        if (result.code !== 0) throw new LaneError("error", `tuios startup cleanup failed: ${result.stderr.trim()}`);
-      };
+  async function createPromptStage(host, windows) {
+    const local = await mkdtemp(join(host === null && process.platform !== "win32" && !windows ? "/tmp" : tmpdir(), "lane-tuios-"));
+    let directory = local;
+    const targetJoin = windows ? win32.join : posix.join;
+    const powershell = (/** @type {string} */ script) =>
+      execInternal(host, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]);
+    const check = (/** @type {{ code: number, stderr: string }} */ res) => {
+      if (res.code !== 0) throw new LaneError("error", `tuios startup staging failed: ${res.stderr.trim()}`);
+    };
+    const remove = async () => {
       try {
-        await driver.put(host, localPath, path);
-        await removeLocal();
-        return { path, remove };
-      } catch (err) {
-        await remove();
-        throw err;
+        if (host !== null && directory !== local) {
+          check(windows
+            ? await powershell(`Remove-Item -LiteralPath ${quotePowerShellSingle(directory)} -Force -Recurse -ErrorAction Stop`)
+            : await execInternal(host, ["rm", "-rf", directory]));
+        }
+      } finally {
+        await rm(local, { recursive: true, force: true });
       }
+    };
+    try {
+      if (host !== null) {
+        const name = `lane-tuios-${randomBytes(12).toString("hex")}`;
+        if (windows) {
+          const created = await powershell(`$ErrorActionPreference='Stop'; (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) '${name}')).FullName`);
+          check(created);
+          const target = created.stdout.trim();
+          if (!win32.isAbsolute(target) || win32.basename(target) !== name) {
+            throw new LaneError("error", "tuios could not resolve the remote startup directory");
+          }
+          directory = target;
+        } else {
+          const target = `/tmp/${name}`;
+          check(await execInternal(host, ["mkdir", "-m", "700", target]));
+          directory = target;
+        }
+      }
+      const pathFor = (/** @type {string} */ name) => targetJoin(directory, name);
+      const put = async (/** @type {string} */ name, /** @type {string} */ content) => {
+        const localPath = join(local, name);
+        await writeFile(localPath, content, { mode: 0o600 });
+        if (host !== null) await driver.put(host, localPath, pathFor(name));
+      };
+      return {
+        pathFor, put, remove,
+        async exists(/** @type {string} */ path) {
+          if (host === null) {
+            try { await access(path); return true; } catch (err) {
+              if (/** @type {NodeJS.ErrnoException} */ (err).code === "ENOENT") return false;
+              throw err;
+            }
+          }
+          const res = windows
+            ? await powershell(`if (!(Test-Path -LiteralPath ${quotePowerShellSingle(path)})) { exit 1 }`)
+            : await execInternal(host, ["test", "-e", path]);
+          if (res.code !== 1) check(res);
+          return res.code === 0;
+        },
+        async renew(/** @type {string} */ ticket, /** @type {string} */ next) {
+          if (host === null) {
+            try { await rename(ticket, next); return true; } catch (err) {
+              if (/** @type {NodeJS.ErrnoException} */ (err).code === "ENOENT") return false;
+              throw err;
+            }
+          }
+          const res = windows
+            ? await powershell(`try { [IO.File]::Move(${quotePowerShellSingle(ticket)},${quotePowerShellSingle(next)}) } catch [IO.FileNotFoundException] { exit 1 }`)
+            : await execInternal(host, ["mv", ticket, next]);
+          if (res.code === 1) return false;
+          check(res);
+          return true;
+        },
+        async release() {
+          const path = pathFor("release");
+          if (host === null) await writeFile(path, "", { mode: 0o600 });
+          else check(windows ? await powershell(`[IO.File]::WriteAllText(${quotePowerShellSingle(path)},'')`)
+            : await execInternal(host, ["touch", path]));
+        },
+      };
     } catch (err) {
-      await removeLocal();
+      await remove();
       throw err;
     }
   }
@@ -2085,68 +2191,150 @@ export function createDriver(deps = {}) {
 
   /**
    * @param {string | null} host
-   * @param {{ session: string, window: string }} target
-   * @param {number} deadline
-   * @param {AbortSignal} signal
+   * @param {string} session
+   * @param {Array<{ windowId: string, startup: PaneStartup }>} tasks
+   * @param {() => Promise<void>} [beforeRun]
    */
-  async function waitForPrompt(host, target, deadline, signal) {
-    while (Date.now() < deadline) {
-      signal.throwIfAborted();
-      const win = await transport.call(host, "get-window", target, {
-        signal, timeoutMs: Math.max(1, deadline - Date.now()),
-      });
-      if (win?.at_prompt === true) return;
-      await delay(Math.min(timings.readyPollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
+  async function startPanes(host, session, tasks, beforeRun = async () => {}) {
+    if (!tasks.length) return beforeRun();
+    const stage = await createPromptStage(host, tasks[0].startup.windows);
+    const controller = new AbortController();
+    const { signal } = controller;
+    /** @template T @param {Promise<T>[]} work */
+    async function together(work) {
+      try {
+        return await Promise.all(work);
+      } catch (err) {
+        controller.abort();
+        await Promise.allSettled(work);
+        throw err;
+      }
     }
-    throw new LaneError("error", `tuios window ${target.window} did not report a shell prompt within ${timings.readyTimeoutMs}ms (OSC 133 shell integration required)`);
+    try {
+      const panes = await together(tasks.map(async ({ windowId, startup }) => {
+        const ext = startup.shell === "cmd" ? ".cmd" : WINDOWS_SHELLS.has(startup.shell) ? ".ps1" : "";
+        const name = `run-${randomBytes(8).toString("hex")}${ext}`;
+        const path = stage.pathFor(name);
+        const { script, ticket, line } = promptDelivery(startup, path, stage.pathFor("release"));
+        await stage.put(name, script);
+        await stage.put(name + ".ticket", ticket);
+        return { path, line, windowId, startup };
+      }));
+      let deadline = Date.now() + timings.readyTimeoutMs;
+      const poll = () => delay(Math.min(timings.readyPollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
+      const timeout = (/** @type {string} */ id, /** @type {string} */ phase) =>
+        new LaneError("error", `tuios window ${id} did not acknowledge ${phase} within ${timings.readyTimeoutMs}ms`);
+
+      await together(panes.map(async ({ path, line, windowId, startup }) => {
+        const target = { session, window: windowId };
+        // A first prompt can arrive while the line editor is still starting.
+        // If marks are unavailable, probe with a simple command before sending
+        // shell syntax that a partial read could leave at a continuation prompt.
+        if (startup.preferPrompt) {
+          let nextProbe = Date.now() + 1500;
+          let probed = false;
+          const probe = path + ".prompt";
+          while (true) {
+            const win = await transport.call(host, "get-window", target, { signal });
+            if (win.at_prompt || (probed && await stage.exists(probe))) break;
+            if (Date.now() >= deadline) throw timeout(windowId, "the shell prompt");
+            if (Date.now() >= nextProbe) {
+              const shellPath = startup.windows ? probe.replaceAll("\\", "/") : probe;
+              const argument = /^[/A-Za-z0-9_.-]+$/.test(shellPath) ? shellPath : quotePosixSingle(shellPath);
+              await transport.call(host, "send-text", { ...target, text: `/usr/bin/touch ${argument}`, paste: false, submit: false }, { signal });
+              await transport.call(host, "send-keys", { ...target, keys: "Enter" }, { signal });
+              nextProbe = Date.now() + 1500;
+              probed = true;
+            }
+            await poll();
+          }
+        }
+        let attempt = "";
+        let retries = 0;
+        let retryAt = 0;
+        let interval = 250;
+        do {
+          signal.throwIfAborted();
+          if (await stage.exists(path + ".ready")) return;
+          if (Date.now() >= retryAt) {
+            if (retryAt !== 0) {
+              const next = `-${++retries}`;
+              if (!await stage.renew(path + ".ticket" + attempt, path + ".ticket" + next)) {
+                if (await stage.exists(path + ".ready")) return;
+                throw new LaneError("error", `tuios window ${windowId} lost its startup ticket`);
+              }
+              attempt = next;
+            }
+            const submit = startup.shell === "zsh";
+            await transport.call(host, "send-text", { ...target, text: line(attempt), paste: false, submit }, { signal });
+            if (!submit) await transport.call(host, "send-keys", { ...target, keys: "Enter" }, { signal });
+            retryAt = Date.now() + interval;
+            interval = Math.min(5000, interval * 2);
+          }
+          await poll();
+        } while (Date.now() < deadline);
+        throw timeout(windowId, "the shell prompt");
+      }));
+      await beforeRun();
+      await stage.release();
+      deadline = Date.now() + timings.readyTimeoutMs;
+      await together(panes.map(async ({ path, windowId }) => {
+        do {
+          if (await stage.exists(path + ".taken")) return;
+          await poll();
+        } while (Date.now() < deadline);
+        throw timeout(windowId, "the start command");
+      }));
+    } finally {
+      await stage.remove();
+    }
   }
 
   /**
    * @param {string | null} host
    * @param {string} session
-   * @param {Array<{ windowId: string, startup: PaneStartup }>} tasks
+   * @param {string} hostOs
+   * @param {Array<{ windowId: string, program: string, marker?: string }>} panes
    */
-  async function startPanes(host, session, tasks) {
-    const controller = new AbortController();
-    const { signal } = controller;
-    const deadline = Date.now() + timings.readyTimeoutMs;
-    const preparing = tasks.map(async ({ windowId, startup }) => {
+  async function prepareArgv(host, session, hostOs, panes) {
+    let deadline = Date.now() + timings.readyTimeoutMs;
+    const remaining = () => Math.max(1, deadline - Date.now());
+    const gates = [];
+    for (const { windowId, program, marker } of panes) {
+      if (!marker) continue;
       const target = { session, window: windowId };
-      let staged;
-      try {
-        if (startup.prompt) {
-          await waitForPrompt(host, target, deadline, signal);
-          signal.throwIfAborted();
-          staged = await stagePromptScript(host, startup.prompt.script);
-          signal.throwIfAborted();
-          const command = startup.prompt.source ? "." : "/bin/sh";
-          await transport.call(host, "send-text", {
-            ...target, text: `${command} ${quotePosixSingle(staged.path)}`, paste: false, submit: true,
-          }, { signal });
+      const fail = (/** @type {unknown} */ err) =>
+        wrapTransportError(err, `tuios window ${windowId} failed to start ${program}`);
+      const { pid } = await transport.call(host, "get-window", target).catch((err) => { throw fail(err); });
+      const waitFor = async (/** @type {"ready" | "exec"} */ phase) => {
+        if (hostOs === "windows") {
+          const value = phase === "ready" ? marker : marker + "exec";
+          await transport.call(host, "wait-for", {
+            ...target, condition: "window-output", pattern: [...value].join("\n?"), timeout: remaining(),
+          }, { timeoutMs: remaining() });
+          return;
         }
-        // tuios searches rendered rows; a soft wrap can split any pair of marker characters.
-        const pattern = [...startup.marker].join("\\n?");
-        const remaining = Math.max(1, deadline - Date.now());
-        await transport.call(host, "wait-for", {
-          ...target, condition: "window-output", pattern, timeout: remaining,
-        }, { signal, timeoutMs: remaining }).catch((err) => {
-          throw wrapTransportError(err, `tuios window ${windowId} waiting for its startup marker (deadline ${timings.readyTimeoutMs}ms)`);
-        });
-      } finally {
-        // The shell has the script open. Remove its name before release so the
-        // short command cannot replay it from history.
-        if (staged) await staged.remove();
-      }
-    });
-    try {
-      await Promise.all(preparing);
-      await Promise.all(tasks.map(({ windowId }) =>
-        transport.call(host, "send-keys", { session, window: windowId, keys: "Enter" }, { signal })
-      ));
-    } finally {
-      controller.abort();
-      await Promise.allSettled(preparing);
+        if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("missing pane PID");
+        const argv = ["/bin/sh", "-c", POSIX_ARGV_STATE, "_", String(pid), marker, phase];
+        while (true) {
+          const { code } = await execInternal(host, argv, { timeoutMs: remaining() });
+          if (code === 0) return;
+          if (code === 3) throw new Error("program or interpreter is missing, not executable, or has an invalid format");
+          if (code !== 2) throw new Error("program exited before its pane opened");
+          if (Date.now() >= deadline) throw new Error(`timed out waiting for ${phase}`);
+          await delay(Math.min(timings.readyPollMs, remaining()));
+        }
+      };
+      await waitFor("ready").catch((err) => { throw fail(err); });
+      gates.push({ target, waitFor, fail });
     }
+    return async () => {
+      deadline = Date.now() + timings.readyTimeoutMs;
+      for (const { target, waitFor, fail } of gates) {
+        await transport.call(host, "send-keys", { ...target, keys: "Enter" }).catch((err) => { throw fail(err); });
+        await waitFor("exec").catch((err) => { throw fail(err); });
+      }
+    };
   }
 
   /**
@@ -2154,7 +2342,7 @@ export function createDriver(deps = {}) {
    * @param {string} session
    * @param {Pane} pane
    * @param {{ cwd: string, env?: Record<string, string>, hostOs: "macos" | "linux" | "windows", deferArgv?: boolean }} ctx
-   * @returns {Promise<{ verbFields: Record<string, unknown>, startup: PaneStartup | null }>}
+   * @returns {Promise<{ verbFields: Record<string, unknown>, startup: PaneStartup | null, argvMarker?: string }>}
    */
   async function buildPaneVerbFields(host, session, pane, { cwd, env: baseEnv, hostOs, deferArgv = false }) {
     const filteredEnv = mergeAndFilterEnv(baseEnv, pane.env);
@@ -2166,11 +2354,18 @@ export function createDriver(deps = {}) {
       const envEntries = validateArgvAndEnv(pane.argv, filteredEnv);
       verbFields.close_on_exit = true;
       if (host === null && hasEnv) verbFields.env = filteredEnv;
-      if (deferArgv && hostOs === "windows") {
+      if (deferArgv) {
         const marker = `lane${randomBytes(12).toString("hex")}`;
-        const env = host === null ? {} : Object.fromEntries(envEntries);
-        verbFields.command = ["node", "-e", WINDOWS_ARGV_STARTUP, "--", marker, JSON.stringify(env), ...pane.argv];
-        return { verbFields, startup: { marker } };
+        if (hostOs === "windows") {
+          const env = host === null ? {} : Object.fromEntries(envEntries);
+          verbFields.command = ["node", "-e", WINDOWS_ARGV_STARTUP, "--", marker, JSON.stringify(env), ...pane.argv];
+        } else {
+          const gate = ["/bin/sh", "-c", POSIX_ARGV_STARTUP, marker, ...pane.argv];
+          verbFields.command = host !== null && hasEnv
+            ? ["env", ...envEntries.map(([k, v]) => `${k}=${v}`), ...gate]
+            : gate;
+        }
+        return { verbFields, startup: null, argvMarker: marker };
       }
       let command = [...pane.argv];
       if (host !== null && hasEnv) {
@@ -2196,12 +2391,6 @@ export function createDriver(deps = {}) {
           command = ["env", ...envEntries.map(([k, v]) => `${k}=${v}`), ...pane.argv];
         }
       }
-      if (deferArgv) {
-        const marker = `lane${randomBytes(12).toString("hex")}`;
-        const waitAndExec = `printf '%s\\n' "$0"; IFS= read -r release || exit 1; ${POSIX_EXEC_SH_SCRIPT}`;
-        verbFields.command = ["/bin/sh", "-c", waitAndExec, marker, ...command];
-        return { verbFields, startup: { marker } };
-      }
       verbFields.command = command;
     } else {
       if (host === null && hasEnv) verbFields.env = filteredEnv;
@@ -2210,42 +2399,23 @@ export function createDriver(deps = {}) {
         const listing = await transport.call(host, "list-windows", { session });
         const shell = typeof listing.shell === "string" ? listing.shell : null;
         const name = normalizeExeName(shell);
+        const windows = hostOs === "windows";
+        const envOnly = !pane.run;
         let text = pane.run || "";
-        if (remoteEnv && name !== "cmd") {
-          const assignments = buildShellEnvExport(filteredEnv, hostOs, text && hostOs !== "windows" ? "sh" : shell);
-          text = text ? `${assignments}; ${text}` : assignments;
-        }
-        if (pane.run && hostOs !== "windows") text = wrapForNonPosixShell(text, shell);
-        const hasStartupProgram = POSIX_SHELLS.has(name) || WINDOWS_SHELLS.has(name) ||
-          ["fish", "nu", "nushell", "csh", "tcsh"].includes(name);
-        const marker = `lane${randomBytes(12).toString("hex")}`;
-        if (!shell || name === "zsh" || (name === "bash" && hostOs === "linux") || !hasStartupProgram) {
-          if (hostOs === "windows") {
-            throw new LaneError("error", `tuios cannot start a command in ${shell || "an unidentified shell"}: no startup program is available`);
-          }
-          const nativeShell = name === "zsh" || name === "bash";
-          const exportInShell = !nativeShell && !pane.run;
-          const source = nativeShell || exportInShell;
-          const builtin = nativeShell ? "builtin " : "";
-          const right = marker.slice(12);
-          const input = `_lane_release_${right}`;
-          const gate = `${builtin}printf '%s${right}\\n' ${marker.slice(0, 12)} && ${builtin}read -r ${input} && unset ${input}`;
-          // An env-only open must export in the pane's own shell. A child
-          // cannot change its parent, so acknowledge only after export succeeds.
-          const script = exportInShell
-            ? `${text} || return 1\n${gate}\n`
-            : `${gate} || ${source ? "return" : "exit"} 1\n${text}\n`;
-          verbFields.shell_integration = "auto";
-          return { verbFields, startup: { marker, prompt: { script, source } } };
-        }
-        const command = buildStartupProgram(shell, text, marker);
         if (remoteEnv && name === "cmd") {
+          // Remote new-window rejects env. Pass it through the same literal
+          // argv launcher as a remote program so cmd receives arbitrary values.
+          const command = [shell || "cmd"];
           const entries = validateArgvAndEnv(command, filteredEnv);
           verbFields.command = ["powershell", "-NoProfile", "-EncodedCommand", encodePowerShellExec(command, entries)];
-        } else {
-          verbFields.command = command;
+          if (envOnly) return { verbFields, startup: null };
+        } else if (remoteEnv) {
+          const assignments = buildShellEnvExport(filteredEnv, envOnly || WINDOWS_SHELLS.has(name) ? shell : "sh");
+          text = text ? `${assignments}\n${text}` : assignments;
         }
-        return { verbFields, startup: { marker } };
+        verbFields.shell_integration = "auto";
+        const preferPrompt = name === "zsh" || (name === "bash" && hostOs === "linux") || !name || !SHELL_NAMES.has(name);
+        return { verbFields, startup: { shell: name, text, windows, envOnly, preferPrompt } };
       }
     }
     return { verbFields, startup: null };
@@ -2818,6 +2988,8 @@ export function createDriver(deps = {}) {
       const deferArgv = opts.windows.length > 1 || opts.windows[0].panes.slice(1).some(
         (pane) => pane.split === "horizontal" || pane.split === "vertical",
       );
+      /** @type {Array<{ windowId: string, program: string, marker?: string }>} */
+      const argvPanes = [];
 
       /**
        * @param {number} wIdx
@@ -2833,7 +3005,7 @@ export function createDriver(deps = {}) {
             : opts.mode === "window" && isPrimary
               ? opts.name
               : undefined;
-        const { verbFields, startup } = await buildPaneVerbFields(host, sessionName, pane, {
+        const { verbFields, startup, argvMarker } = await buildPaneVerbFields(host, sessionName, pane, {
           cwd: opts.cwd,
           env: opts.env,
           hostOs,
@@ -2853,6 +3025,7 @@ export function createDriver(deps = {}) {
         if (!createdId) {
           throw new LaneError("error", "tuios new-window returned no window_id");
         }
+        if (pane.argv?.length) argvPanes.push({ windowId: createdId, program: pane.argv[0], marker: argvMarker });
         return { createdId, startupTask: startup ? { windowId: createdId, startup } : null };
       };
 
@@ -3069,7 +3242,7 @@ export function createDriver(deps = {}) {
                   ? opts.name
                   : undefined;
 
-            const { verbFields, startup } = await buildPaneVerbFields(host, sessionName, pane, {
+            const { verbFields, startup, argvMarker } = await buildPaneVerbFields(host, sessionName, pane, {
               cwd: opts.cwd,
               env: opts.env,
               hostOs,
@@ -3108,11 +3281,14 @@ export function createDriver(deps = {}) {
             allPaneIds.push(createdId);
             lastCreatedPaneIndex = pIdx;
 
+            if (pane.argv?.length) argvPanes.push({ windowId: createdId, program: pane.argv[0], marker: argvMarker });
             if (startup) startupTasks.push({ windowId: createdId, startup });
           }
 
           createdWindows.push({ wIdx, workspace, dedicated, paneToWindowId });
         }
+
+        const launchArgv = await prepareArgv(host, sessionName, hostOs, argvPanes);
 
         /** @type {string | null} */
         let focusWindowId = createdWindows[0]?.paneToWindowId.get(0) ?? allPaneIds[0] ?? null;
@@ -3175,10 +3351,15 @@ export function createDriver(deps = {}) {
               .catch(() => {});
           }
         }
-        if (startupTasks.length > 0) {
-          await startPanes(host, sessionName, startupTasks).catch((err) => {
-            throw wrapTransportError(err, "tuios pane startup failed");
-          });
+        await startPanes(host, sessionName, startupTasks, launchArgv).catch((err) => {
+          throw wrapTransportError(err, "tuios pane startup failed");
+        });
+        if (deferArgv) {
+          for (const { windowId, program } of argvPanes) {
+            await transport.call(host, "get-window", { session: sessionName, window: windowId }).catch((err) => {
+              throw wrapTransportError(err, `tuios window ${windowId}: ${program} exited during open`);
+            });
+          }
         }
       } catch (err) {
         await rollbackOpen();

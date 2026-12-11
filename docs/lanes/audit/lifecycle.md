@@ -67,7 +67,7 @@ Classes: `shared shape` means a type or library signature that more than one uni
   - `path`, `open`, `close`, `merge`, `rebase` and `rename` all resolve through `find_worktree`.
 - What the source does: Workrex has no notion of a "record". Every command works on a worktree made by hand or by `git worktree add`, and `remove` runs `pre_remove` hooks for it.
 - Effect on the plan:
-  - Every carried command refuses a worktree that has no `lane.json`. That covers everything made before `lane migrate` and every hand-made worktree.
+  - Every carried command refuses a worktree that has no `lane.json`. Before the one-time migration, that included existing Workrex worktrees. It also covers hand-made worktrees.
   - U28 removes a record-less worktree without hooks, which contradicts plan line 597.
 - Smallest change:
   ```ts
@@ -351,7 +351,7 @@ Classes: `shared shape` means a type or library signature that more than one uni
 
 - Workrex keeps it in `branch.<b>.workrex-base` (`src/workflow/create.rs` 539).
 - It survives a worktree with no metadata, a `rename -b` (`rename_branch` migrates it), and the dashboard's `set_base`.
-- `lane migrate` (U12-U14) reads this key into `Lane.base` and must not read `workrex.worktree.*` for it.
+- The one-time migration (U12-U14) had to read this key into `Lane.base` without reading `workrex.worktree.*` for it.
 
 ---
 

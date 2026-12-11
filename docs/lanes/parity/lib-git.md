@@ -253,7 +253,7 @@ Every Workrex item cited in issue #57 under `src/` is accounted for below with e
 | `find_worktree_in` | `src/git/worktree.rs:306-320` | `lanes.mjs`: `findTarget` | Handle beats branch, linked worktree beats main worktree on handle tie. |
 | `get_all_worktree_meta_key_in` | `src/git/worktree.rs:523-550` | drop | Replaced by `listLanes` reading `<worktree-git-dir>/lane.json`. |
 | `get_all_worktree_modes_in` | `src/git/worktree.rs:553-589` | drop | Replaced by `Lane.mode` inside `lane.json` (Audit C S1). |
-| `get_branch_base` | `src/git/branch.rs:407-409` | drop | Replaced by `Lane.base` in `lane.json` (`migrate` reads legacy git config directly per Audit C L9). |
+| `get_branch_base` | `src/git/branch.rs:407-409` | drop | Replaced by `Lane.base` in `lane.json` (the one-time migration read legacy git config directly per Audit C L9). |
 | `get_branch_base_in` | `src/git/branch.rs:412-428` | drop | Replaced by `Lane.base` in `lane.json`. |
 | `get_branch_for_worktree` | `src/git/branch.rs:300-305` | `git.mjs`: `currentBranch` | Runs `git branch --show-current`. |
 | `get_current_branch_in` | `src/git/branch.rs:143-148` | `git.mjs`: `currentBranch` | Returns branch name or `null` when HEAD is detached. |

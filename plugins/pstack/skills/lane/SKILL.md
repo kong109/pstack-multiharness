@@ -169,7 +169,7 @@ lane reap-agents --hours 24
 - `lane worktrees` lists worktrees across hosts without removing anything. End coordinator runs with `lane worktrees --prune --lanes`, which removes merged, clean, idle lane worktrees older than `cleanup.min_age`, one day by default, that are not pinned. Mark a worktree to keep with `lane worktrees --keep <handle-or-path>` and clear the mark with `--no-keep`.
 - `lane remote gc <host>` removes orphaned or forgotten lane worktrees on a host. Pass `--dry-run` to preview or `--force` to remove worktrees with unmerged work. Use `lane remote doctor <host>` to check host health and `lane remote logs <host> [request]` to inspect local operation logs.
 - `lane reap-agents` exits local lane agents whose last activity is at least `--hours` old, 24 by default, and leaves their sessions open. It is a dry run without `--force`.
-- `lane sync-files` reapplies project `files` rules, `lane completions` prints shell completion scripts, and `lane migrate` converts existing Workrex config and local worktrees once per machine.
+- `lane sync-files` reapplies project `files` rules, and `lane completions` prints shell completion scripts.
 
 ## Configuration
 

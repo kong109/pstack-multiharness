@@ -1679,11 +1679,55 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       );
     }
 
-    for (const listedId of ["original", "replacement"]) {
+    {
       const { transport, calls } = createFakeTransport({
         call(_h, verb, params) {
-          if (verb === "new-session") return { session: params.name, session_id: "original" };
-          if (verb === "list-sessions") return { sessions: [{ name: "lane-sess-rb", id: listedId }] };
+          if (verb === "new-session") return { session: params.name };
+          if (verb === "new-window") return { window_id: "w-sess-1", workspace: params.workspace };
+          if (verb === "split-window") throw rpcError("split_failed", "boom");
+          return {};
+        },
+      });
+      const driver = createDriver({ transport, env: {}, hostOsByHost: { local: "macos" } });
+      await expect(
+        driver.open(null, {
+          name: "lane-sess-rb",
+          cwd: "/work",
+          mode: "session",
+          focus: false,
+          windows: [
+            {
+              panes: [
+                { argv: ["node", "-v"], agent: true },
+                { argv: ["node", "-v"], split: "horizontal" },
+              ],
+            },
+          ],
+        }),
+      ).rejects.toThrow(LaneError);
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          verb: "kill-session",
+          params: { session: "lane-sess-rb" },
+        }),
+      );
+      expect(calls.some((c) => c.verb === "close-window")).toBe(false);
+    }
+  });
+
+  test("session rollback checks the listed ID before killing by name", async () => {
+    const original = { name: "lane-sess-rb", session_id: "original" };
+    const replacement = { name: original.name, session_id: "replacement" };
+    const renamed = { ...original, name: "451-renamed" };
+    for (const [sessions, expectedKills] of [
+      [[original], [original.name]],
+      [[replacement], []],
+      [[replacement, renamed], [renamed.name]],
+    ]) {
+      const { transport, calls } = createFakeTransport({
+        call(_h, verb, params) {
+          if (verb === "new-session") return { session: params.name, id: "original" };
+          if (verb === "list-sessions") return { sessions };
           if (verb === "new-window") return { window_id: "w-sess-1", workspace: params.workspace };
           if (verb === "split-window") throw rpcError("split_failed", "boom");
           return {};
@@ -1707,8 +1751,8 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
         }),
       ).rejects.toThrow(LaneError);
       const kills = calls.filter(c => c.verb === "kill-session").map(c => c.params.session);
-      expect(kills).toEqual(listedId === "original" ? ["lane-sess-rb"] : []);
-      if (listedId === "original") expect(calls.some((c) => c.verb === "close-window")).toBe(false);
+      expect(kills).toEqual(expectedKills);
+      expect(calls.some((c) => c.verb === "close-window")).toBe(false);
     }
   });
 
@@ -4347,6 +4391,23 @@ test("pane startup keeps output settle for bash with no reported marks", async (
   });
   expect(calls.filter(c => c.verb === "get-window").length).toBeGreaterThan(1);
   expect(calls.filter(c => c.verb === "send-keys")).toHaveLength(1);
+});
+
+test("pane startup submits the command when a settle-path probe fails", async () => {
+  const { transport, calls } = createFakeTransport({
+    call(_host, verb) {
+      if (verb === "new-window") return { window_id: "unmarked" };
+      if (verb === "list-windows") return { shell: "bash" };
+      if (verb === "get-window") throw rpcError("internal", "probe failed");
+      return {};
+    },
+  });
+  const driver = createDriver({ transport, timings: { promptTimeoutMs: 30, readyPollMs: 1 } });
+  await driver.open(null, {
+    name: "451-unmarked", cwd: "/work", mode: "session", windows: [{ panes: [{ run: "echo ready" }] }],
+  });
+  expect(calls.filter(c => c.verb === "get-window")).toHaveLength(1);
+  expect(calls.filter(c => c.verb.startsWith("send-")).map(c => c.verb)).toEqual(["send-text", "send-keys"]);
 });
 
 test("pane startup timeout skips the stalled pane and removes the parent it created", async () => {

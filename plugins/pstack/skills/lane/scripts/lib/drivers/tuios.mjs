@@ -2008,6 +2008,7 @@ export function createDriver(deps = {}) {
     const settleDeadline = start + timings.readyTimeoutMs;
     /** @type {number | null} */
     let firstOutputAt = null;
+    let probeFailed = false;
 
     while (!signal?.aborted) {
       const remaining = promptDeadline - Date.now();
@@ -2027,9 +2028,12 @@ export function createDriver(deps = {}) {
       } catch (err) {
         const code = /** @type {any} */ (err)?.rpcCode;
         if (code === "window_not_found" || code === "pane_not_found" || code === "session_not_found") throw err;
+        if (!expectsPrompt) return;
+        probeFailed = true;
         await sleep(Math.min(timings.readyPollMs, promptDeadline - Date.now()), signal);
         continue;
       }
+      probeFailed = false;
       if (signal?.aborted) return;
       if (Date.now() >= promptDeadline) break;
       if (atPrompt === true) return;
@@ -2046,7 +2050,8 @@ export function createDriver(deps = {}) {
       await sleep(Math.min(timings.readyPollMs, deadline - Date.now()), signal);
     }
     if (!signal?.aborted) {
-      throw new LaneError("error", `tuios window "${windowId}" shell reported no prompt mark within ${timings.promptTimeoutMs}ms`);
+      const reason = probeFailed ? "readiness probe failed" : "shell reported no prompt mark";
+      throw new LaneError("error", `tuios window "${windowId}" ${reason} within ${timings.promptTimeoutMs}ms`);
     }
   }
 
@@ -2774,12 +2779,22 @@ export function createDriver(deps = {}) {
       };
 
       const removeCreatedSession = async () => {
-        if (!createdSessionId) return;
-        const listing = await transport.call(host, "list-sessions", {}).catch(() => null);
-        const owned = extractSessions(listing).find((s) => s.id === createdSessionId);
-        if (owned?.name && (opts.mode === "session" || (owned.window_count === 0 && owned.attached === false))) {
-          await transport.call(host, "kill-session", { session: owned.name }).catch(() => {});
+        if (!createdNewSession) return;
+        let killName = sessionName;
+        if (createdSessionId || opts.mode === "window") {
+          const listing = await transport.call(host, "list-sessions", {}).catch(() => null);
+          if (Array.isArray(listing) || Array.isArray(listing?.sessions)) {
+            const sessions = extractSessions(listing);
+            const owned = createdSessionId && sessions.find((s) => (s.id ?? s.session_id) === createdSessionId);
+            const current = owned || sessions.find((s) => s.name === sessionName);
+            if (!current?.name) return;
+            const currentId = current.id ?? current.session_id;
+            if (createdSessionId && currentId && currentId !== createdSessionId) return;
+            if (opts.mode === "window" && (current.window_count !== 0 || current.attached !== false)) return;
+            killName = current.name;
+          }
         }
+        await transport.call(host, "kill-session", { session: killName }).catch(() => {});
       };
 
       const rollbackOpen = async () => {
@@ -2827,7 +2842,7 @@ export function createDriver(deps = {}) {
           });
         sessionName = typeof created?.session === "string" && created.session.length > 0 ? created.session : opts.name;
         createdNewSession = true;
-        createdSessionId = typeof created?.session_id === "string" ? created.session_id : null;
+        createdSessionId = created?.session_id ?? created?.id ?? null;
       } else {
         for (let attempt = 0; attempt < MAX_WINDOW_SESSION_ATTEMPTS; attempt += 1) {
           sessionName = "";
@@ -2860,7 +2875,7 @@ export function createDriver(deps = {}) {
                   ? created.session
                   : target.sessionName;
               createdNewSession = true;
-              createdSessionId = typeof created?.session_id === "string" ? created.session_id : null;
+              createdSessionId = created?.session_id ?? created?.id ?? null;
             } catch (err) {
               if (!isSessionExistsRpcError(err)) {
                 throw wrapTransportError(err, target.errorLabel);

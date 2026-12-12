@@ -2025,9 +2025,10 @@ export function createDriver(deps = {}) {
           atPrompt = extractWindows(listing).find((entry) => extractWindowId(entry) === windowId)?.at_prompt;
         }
       } catch (err) {
-        if (Date.now() >= promptDeadline) break;
-        if (expectsPrompt) throw err;
-        return;
+        const code = /** @type {any} */ (err)?.rpcCode;
+        if (code === "window_not_found" || code === "pane_not_found" || code === "session_not_found") throw err;
+        await sleep(Math.min(timings.readyPollMs, promptDeadline - Date.now()), signal);
+        continue;
       }
       if (signal?.aborted) return;
       if (Date.now() >= promptDeadline) break;
@@ -2045,7 +2046,7 @@ export function createDriver(deps = {}) {
       await sleep(Math.min(timings.readyPollMs, deadline - Date.now()), signal);
     }
     if (!signal?.aborted) {
-      throw new LaneError("error", `tuios window "${windowId}" shell was not ready within ${timings.promptTimeoutMs}ms`);
+      throw new LaneError("error", `tuios window "${windowId}" shell reported no prompt mark within ${timings.promptTimeoutMs}ms`);
     }
   }
 
@@ -2055,16 +2056,19 @@ export function createDriver(deps = {}) {
    * @param {string} windowId
    * @param {string | null} runCommand
    * @param {Record<string, string>} filteredEnv
-   * @param {string | null | undefined} shellName
+   * @param {{ shellName: string | null, expectsPrompt: boolean }} shell
    * @param {"macos" | "linux" | "windows"} hostOs
    * @param {AbortSignal} [signal]
    */
-  async function typePaneStartup(host, session, windowId, runCommand, filteredEnv, shellName, hostOs, signal) {
+  async function typePaneStartup(host, session, windowId, runCommand, filteredEnv, { shellName, expectsPrompt }, hostOs, signal) {
     if (signal?.aborted) return;
     const isRemote = host !== null;
     const hasRemoteEnv = isRemote && Object.keys(filteredEnv).length > 0;
     const hasRun = typeof runCommand === "string" && runCommand.length > 0;
     if (!hasRun && !hasRemoteEnv) return;
+
+    await waitForShellReady(host, session, windowId, expectsPrompt, signal);
+    if (signal?.aborted) return;
 
     let textToType = "";
     if (hasRun) {
@@ -2711,7 +2715,7 @@ export function createDriver(deps = {}) {
       let sessionName = "";
       let createdNewSession = false;
       /** @type {string | null} */
-      let createdParentId = null;
+      let createdSessionId = null;
       /** @type {Record<string, any> | null} */
       let wsListRes = null;
       /** @type {Set<number>} */
@@ -2769,10 +2773,19 @@ export function createDriver(deps = {}) {
         return { createdId, startupTask };
       };
 
+      const removeCreatedSession = async () => {
+        if (!createdSessionId) return;
+        const listing = await transport.call(host, "list-sessions", {}).catch(() => null);
+        const owned = extractSessions(listing).find((s) => s.id === createdSessionId);
+        if (owned?.name && (opts.mode === "session" || (owned.window_count === 0 && owned.attached === false))) {
+          await transport.call(host, "kill-session", { session: owned.name }).catch(() => {});
+        }
+      };
+
       const rollbackOpen = async () => {
         if (!sessionName) return;
         if (opts.mode === "session" && createdNewSession) {
-          await transport.call(host, "kill-session", { session: sessionName }).catch(() => {});
+          await removeCreatedSession();
           return;
         }
         if (allPaneIds.length > 0) {
@@ -2794,13 +2807,7 @@ export function createDriver(deps = {}) {
             }
           } catch {}
         }
-        if (createdParentId) {
-          const listing = await transport.call(host, "list-sessions", {}).catch(() => null);
-          const parent = extractSessions(listing).find((s) => s.name === sessionName);
-          if (parent?.id === createdParentId && parent.window_count === 0 && parent.attached === false) {
-            await transport.call(host, "kill-session", { session: sessionName }).catch(() => {});
-          }
-        }
+        await removeCreatedSession();
       };
 
       /** @type {{ workspace: number, dedicated: boolean, createdId: string } | null} */
@@ -2820,11 +2827,12 @@ export function createDriver(deps = {}) {
           });
         sessionName = typeof created?.session === "string" && created.session.length > 0 ? created.session : opts.name;
         createdNewSession = true;
+        createdSessionId = typeof created?.session_id === "string" ? created.session_id : null;
       } else {
         for (let attempt = 0; attempt < MAX_WINDOW_SESSION_ATTEMPTS; attempt += 1) {
           sessionName = "";
           createdNewSession = false;
-          createdParentId = null;
+          createdSessionId = null;
           wsListRes = null;
           reservedWorkspaces.clear();
           namedDedicatedWorkspaces.clear();
@@ -2852,7 +2860,7 @@ export function createDriver(deps = {}) {
                   ? created.session
                   : target.sessionName;
               createdNewSession = true;
-              createdParentId = typeof created?.session_id === "string" ? created.session_id : null;
+              createdSessionId = typeof created?.session_id === "string" ? created.session_id : null;
             } catch (err) {
               if (!isSessionExistsRpcError(err)) {
                 throw wrapTransportError(err, target.errorLabel);
@@ -3032,12 +3040,9 @@ export function createDriver(deps = {}) {
         }
 
         if (startupTasks.length > 0) {
-          const { shellName, expectsPrompt } = await startupShell(host, sessionName, hostOs);
+          const shell = await startupShell(host, sessionName, hostOs);
           const startupAc = new AbortController();
           try {
-            await Promise.all(startupTasks.map((task) =>
-              waitForShellReady(host, sessionName, task.windowId, expectsPrompt, startupAc.signal),
-            ));
             await Promise.all(
               startupTasks.map((task) =>
                 typePaneStartup(
@@ -3046,14 +3051,15 @@ export function createDriver(deps = {}) {
                   task.windowId,
                   task.run,
                   task.filteredEnv,
-                  shellName,
+                  shell,
                   hostOs,
                   startupAc.signal,
-                ),
+                ).catch((err) => {
+                  startupAc.abort();
+                  throw wrapTransportError(err, "tuios pane startup failed");
+                }),
               ),
             );
-          } catch (err) {
-            throw wrapTransportError(err, "tuios pane startup failed");
           } finally {
             startupAc.abort();
           }
@@ -3202,10 +3208,9 @@ export function createDriver(deps = {}) {
       if (!Array.isArray(pane.argv) || pane.argv.length === 0) {
         const runCmd = typeof pane.run === "string" && pane.run.length > 0 ? pane.run : null;
         if (runCmd !== null || (ref.host !== null && Object.keys(filteredEnv).length > 0)) {
-          const { shellName, expectsPrompt } = await startupShell(ref.host, sessionName, hostOs);
+          const shell = await startupShell(ref.host, sessionName, hostOs);
           try {
-            await waitForShellReady(ref.host, sessionName, newWindowId, expectsPrompt);
-            await typePaneStartup(ref.host, sessionName, newWindowId, runCmd, filteredEnv, shellName, hostOs);
+            await typePaneStartup(ref.host, sessionName, newWindowId, runCmd, filteredEnv, shell, hostOs);
           } catch (err) {
             await transport.call(ref.host, "close-window", { session: sessionName, window: newWindowId }).catch(() => {});
             throw wrapTransportError(err, "tuios split pane startup failed");

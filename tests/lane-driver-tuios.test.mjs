@@ -1679,10 +1679,11 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       );
     }
 
-    {
+    for (const listedId of ["original", "replacement"]) {
       const { transport, calls } = createFakeTransport({
         call(_h, verb, params) {
-          if (verb === "new-session") return { session: params.name };
+          if (verb === "new-session") return { session: params.name, session_id: "original" };
+          if (verb === "list-sessions") return { sessions: [{ name: "lane-sess-rb", id: listedId }] };
           if (verb === "new-window") return { window_id: "w-sess-1", workspace: params.workspace };
           if (verb === "split-window") throw rpcError("split_failed", "boom");
           return {};
@@ -1705,13 +1706,9 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
           ],
         }),
       ).rejects.toThrow(LaneError);
-      expect(calls).toContainEqual(
-        expect.objectContaining({
-          verb: "kill-session",
-          params: { session: "lane-sess-rb" },
-        }),
-      );
-      expect(calls.some((c) => c.verb === "close-window")).toBe(false);
+      const kills = calls.filter(c => c.verb === "kill-session").map(c => c.params.session);
+      expect(kills).toEqual(listedId === "original" ? ["lane-sess-rb"] : []);
+      if (listedId === "original") expect(calls.some((c) => c.verb === "close-window")).toBe(false);
     }
   });
 
@@ -2731,13 +2728,13 @@ describe("tuios driver fake-transport unit tests (all 19 methods, local & remote
       "      if (verb === 'new-session') return { session: 'probe' };",
       "      if (verb === 'new-window') return { window_id: 'w-1' };",
       "      if (verb === 'split-window') return { window_id: 'w-2' };",
-      "      if (verb === 'list-windows') return { shell: 'zsh', windows: [{ window_id: 'w-1', workspace: 1 }, { window_id: 'w-2', workspace: 1 }] };",
+      "      if (verb === 'list-windows') return { shell: 'bash', windows: [{ window_id: 'w-1', workspace: 1 }, { window_id: 'w-2', workspace: 1 }] };",
       "      if (verb === 'get-window') {",
-      "        if (params.window === 'w-1') { await new Promise(resolve => setImmediate(resolve)); throw new Error('window unavailable'); }",
+      "        if (params.window === 'w-1') return { window_id: 'w-1', at_prompt: true, revision: 1 };",
       "        return { window_id: 'w-2', at_prompt: false, revision: 0 };",
       "      }",
-      "      if (verb === 'get-option') {",
-      "        return { value: 'auto' };",
+      "      if (verb === 'send-text' && params.window === 'w-1') {",
+      "        throw new Error('boom send-text');",
       "      }",
       "      return {};",
       "    },",
@@ -4313,6 +4310,27 @@ test("pane startup waits for the prompt after early output", async () => {
   expect(sends).toEqual([{ verb: "send-text", polls: 4 }, { verb: "send-keys", polls: 4 }]);
 });
 
+test("pane startup can depend on a sibling start command", async () => {
+  const submitted = [];
+  const { transport } = createFakeTransport({
+    call(_host, verb, params) {
+      if (verb === "new-window") return { window_id: "dependent" };
+      if (verb === "split-window") return { window_id: "producer" };
+      if (verb === "get-window") {
+        return { revision: 1, at_prompt: params.window === "producer" || submitted.includes("producer") };
+      }
+      if (verb === "send-keys" && params.keys === "Enter") submitted.push(params.window);
+      return {};
+    },
+  });
+  const driver = createDriver({ transport, timings: { readyPollMs: 1, promptTimeoutMs: 250 } });
+  await driver.open(null, {
+    name: "451-dependent", cwd: "/work", mode: "session",
+    windows: [{ panes: [{ run: "echo ready" }, { split: "horizontal", run: "touch ready" }] }],
+  });
+  expect(submitted).toEqual(["producer", "dependent"]);
+});
+
 test("pane startup keeps output settle for bash with no reported marks", async () => {
   const { transport, calls } = createFakeTransport({
     call(_host, verb) {
@@ -4331,7 +4349,7 @@ test("pane startup keeps output settle for bash with no reported marks", async (
   expect(calls.filter(c => c.verb === "send-keys")).toHaveLength(1);
 });
 
-test("pane startup timeout sends nothing and removes the parent it created", async () => {
+test("pane startup timeout skips the stalled pane and removes the parent it created", async () => {
   const windows = new Set();
   let parent = null;
   const { transport, calls } = createFakeTransport({
@@ -4360,8 +4378,9 @@ test("pane startup timeout sends nothing and removes the parent it created", asy
   await expect(driver.open(null, {
     name: "451-timeout", parentSession: "451-parent", cwd: "/work", mode: "window",
     windows: [{ panes: [{ run: "echo first" }, { split: "horizontal", run: "echo second" }] }],
-  })).rejects.toThrow(/stalled.*30\s?ms/i);
-  expect(calls.filter(c => c.verb === "send-text" || c.verb === "send-keys")).toHaveLength(0);
+  })).rejects.toThrow(/stalled.*no prompt mark.*30\s?ms/i);
+  expect(calls.filter(c => c.verb === "send-text" || c.verb === "send-keys").map(c => c.params.window)).toEqual(["ready", "ready"]);
+  expect(windows.size).toBe(0);
   expect(parent).toBeNull();
 });
 

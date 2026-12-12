@@ -561,6 +561,24 @@ describe("open-pstack CLI", () => {
     }
   });
 
+  run("keeps a plugin-managed lane release newer than the pin", () => {
+    const s = laneSandbox();
+    try {
+      const tag = "v10.0.0";
+      writeLaneLauncher(s.launcher, tag, { managed: true });
+      s.env.PATH = [dirname(s.launcher), s.env.PATH].join(delimiter);
+      const content = readFileSync(s.launcher);
+      const result = s.open("--only", "skills");
+      expect(result.code).toBe(0);
+      const output = onWindows ? result.out.replace(/\.cmd$/gim, ".cmd") : result.out;
+      expect(output).toContain(`lane ${tag}: already installed at ${s.launcher}`);
+      expect(readFileSync(s.launcher)).toEqual(content);
+      expect(s.downloads()).toEqual([]);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
   run("keeps an unmanaged lane launcher with one message and no download", () => {
     const s = laneSandbox();
     try {

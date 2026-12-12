@@ -40,7 +40,7 @@ export function bundledLaneSkill(entry) {
     : null;
 }
 
-function olderThanPin(tag) {
+export function olderThanPin(tag) {
   const actual = tag.slice(1).split(".").map(Number);
   const pinned = laneTag.slice(1).split(".").map(Number);
   const mismatch = actual.findIndex((part, index) => part !== pinned[index]);

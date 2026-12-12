@@ -81,15 +81,17 @@ export async function ensureLaneInstallation(ctx, { log = console.log } = {}) {
   };
   let installer;
   try {
-    const { laneTag, installedLaneVersion, laneInstaller } = await laneRelease();
+    const { laneTag, installedLaneVersion, laneInstaller, bundledLaneSkill, olderThanPin } = await laneRelease();
     installer = laneInstaller(platform);
 
     const onPath = which("lane", ctx);
     const owner = ownership(dest, windows);
     if (owner === "unmanaged") return unmanaged(dest);
     const executable = onPath ?? (owner === "managed" ? dest : null);
-    const tag = executable && installedLaneVersion(executable, env)?.tag;
-    if (tag !== laneTag) {
+    const installed = executable && installedLaneVersion(executable, env);
+    const tag = installed?.tag;
+    const current = Boolean(tag) && !olderThanPin(tag) && !bundledLaneSkill(installed.entry);
+    if (!current) {
       if (onPath && (owner !== "managed" || relative(realpathSync.native(onPath), realpathSync.native(dest)) !== "")) {
         return unmanaged(onPath);
       }
@@ -97,10 +99,10 @@ export async function ensureLaneInstallation(ctx, { log = console.log } = {}) {
       if (installedLaneVersion(dest, env)?.tag !== laneTag) throw new Error(`expected lane ${laneTag} at ${dest}`);
       log(`  lane ${laneTag}: installed at ${dest}`);
     } else {
-      log(`  lane ${laneTag}: already installed at ${executable}`);
+      log(`  lane ${tag}: already installed at ${executable}`);
     }
     if (!onPath && !which("lane", ctx)) log(`  Add ${dirname(dest)} to PATH to run lane.`);
-    return tag === laneTag ? "current" : "installed";
+    return current ? "current" : "installed";
   } catch (error) {
     const hint = installer ? ` Run by hand: ${installer.command}` : "";
     log(`  warning: lane installation failed (${error.message}).${hint}`);

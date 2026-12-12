@@ -2792,6 +2792,8 @@ export function createDriver(deps = {}) {
             if (createdSessionId && currentId && currentId !== createdSessionId) return;
             if (opts.mode === "window" && (current.window_count !== 0 || current.attached !== false)) return;
             killName = current.name;
+          } else if (opts.mode === "window") {
+            return;
           }
         }
         await transport.call(host, "kill-session", { session: killName }).catch(() => {});

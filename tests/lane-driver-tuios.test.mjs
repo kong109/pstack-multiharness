@@ -4246,6 +4246,47 @@ describe("tuios driver real-tuios conformance on controller", () => {
     30_000,
   );
 
+  test.skipIf(!localTuios.available)("window rollback preserves a sibling lane when list-sessions fails", async () => {
+    const socket = /** @type {string} */ (localTuios.socket);
+    const prefix = `451-probe-${randomBytes(6).toString("hex")}`;
+    const parentSession = `${prefix}-parent`;
+    const options = { cwd: tmpdir(), mode: /** @type {const} */ ("window"), focus: false, parentSession };
+    const sibling = createDriver({ env: { ...process.env, TUIOS_SOCKET: socket } });
+    let siblingRef;
+    let listingFailed = false;
+    const { transport, calls } = createFakeTransport({
+      async call(_host, verb, params) {
+        if (verb === "split-window") {
+          siblingRef = await sibling.open(null, {
+            ...options,
+            name: `${prefix}-sibling`,
+            windows: [{ panes: [{}] }],
+          });
+          throw rpcError("split_failed", "injected split failure");
+        }
+        if (siblingRef && verb === "list-sessions") {
+          listingFailed = true;
+          throw new Error("injected list-sessions failure");
+        }
+        return rawTuiosCall(socket, verb, params);
+      },
+    });
+
+    try {
+      await expect(createDriver({ transport }).open(null, {
+        ...options,
+        name: `${prefix}-first`,
+        windows: [{ panes: [{}, { split: "horizontal" }] }],
+      })).rejects.toThrow("injected split failure");
+      expect(listingFailed).toBe(true);
+      expect(calls.some((call) => call.verb === "kill-session")).toBe(false);
+      const { windows } = await rawTuiosCall(socket, "list-windows", { session: parentSession });
+      expect(windows.map((w) => w.window_id)).toEqual([decodeRef(siblingRef).windowId]);
+    } finally {
+      await rawTuiosCall(socket, "kill-session", { session: parentSession }).catch(() => {});
+    }
+  });
+
   const liveRaceTitle = localTuios.available
     ? "live tuios (Act-on 1): concurrent open into same absent parentSession succeeds with zero leftovers"
     : `live tuios (Act-on 1): concurrent parentSession open [skipped: ${localTuios.reason}]`;

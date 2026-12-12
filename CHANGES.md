@@ -2,6 +2,10 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. A pull request adds a `changes/<slug>.md` fragment instead of editing it, and `bun tools/release.mjs fold` writes the fragments into the next entry. The Cursor-to-Claude rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 0.9.183 - lane 0.1.1
+
+Raised the pinned `lane` release to v0.1.1. Its tuios driver waits for a shell that reports its prompt before it types a pane's start command, so a slow shell start no longer loses the command.
+
 ## 0.9.182 - lane moves to its own repository
 
 Removed the one-time `lane migrate` command after the Workrex migration finished on every host. The error for legacy Workrex pane records now directs you to `lane remove`.

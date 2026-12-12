@@ -9,7 +9,9 @@ description: Manage coding agents, git worktrees, and multiplexer lanes on local
 
 ## Install lane
 
-`lane` requires a separate installation and Node.js 20.3 or later. `open-pstack` installs the [release pinned by this skill](release-tag). For a manual install, download the installer from that tag and run `sh install.sh --version <tag>` on macOS or Linux, or `powershell.exe -File install.ps1 -Version <tag>` on Windows. Find the scripts under the tag in the [lane repository](https://github.com/kong109/lane/releases).
+`lane` requires a separate installation and Node.js 20.3 or later. `open-pstack` installs the [release pinned by this skill](release-tag).
+
+For a manual install, select the pinned tag in the [lane source repository](https://github.com/kong109/lane). On macOS or Linux, download `install.sh` from the root of the tagged source tree and run `sh install.sh --version <tag>`. On Windows, download `install.ps1` from the same location and run `powershell.exe -File install.ps1 -Version <tag>`.
 
 Add `~/.local/bin` to `PATH` and run `lane --version` to verify the install. Install the tool on the controller and on each remote host that runs lanes. See the [command reference](https://github.com/kong109/lane#commands) or run `lane --help` for command options.
 

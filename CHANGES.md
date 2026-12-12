@@ -2,6 +2,12 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. A pull request adds a `changes/<slug>.md` fragment instead of editing it, and `bun tools/release.mjs fold` writes the fragments into the next entry. The Cursor-to-Claude rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 0.9.182 - lane moves to its own repository
+
+Removed the one-time `lane migrate` command after the Workrex migration finished on every host. The error for legacy Workrex pane records now directs you to `lane remove`.
+
+Use the pinned stand-alone `lane` release for pane and coordination workflows. `open-pstack` installs it on macOS, Linux, and Windows while leaving user-managed launchers alone. The lane skill records how to install the tool on each remote host.
+
 ## 0.9.181 - lane replaces Workrex
 
 Adds the `coordinator` skill under `plugins/pstack/skills/coordinator/` to orchestrate parallel lanes through the `lane` CLI, including spawning with brief files, monitoring status across interruptions, steering lanes, running local checks, merging one at a time with `lane merge`, and ending runs with `lane worktrees --prune --lanes`. The skill reads hosts and GitHub accounts from `hosts`, `github.author`, and `github.reviewer` in the lane user config without naming private machines or accounts, lists `/coordinator` in `docs/reference.md`, and verifies packaging, privacy, CLI contracts, and shell snippets in `tests/coordinator.test.mjs`.

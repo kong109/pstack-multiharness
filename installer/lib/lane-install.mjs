@@ -30,10 +30,15 @@ async function runInstaller({ filename, url }, tag, { env, platform }) {
   try {
     const script = join(dir, filename);
     writeFileSync(script, await response.text());
-    const [bin, ...args] = platform === "win32"
+    const windows = platform === "win32";
+    const [bin, ...args] = windows
       ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Version", tag]
       : ["sh", script, "--version", tag];
-    const result = spawnSync(bin, args, { env, encoding: "utf8", timeout: 120_000, windowsHide: true });
+    // Windows PowerShell needs its own modules when Node launches it from PowerShell 7.
+    const childEnv = windows
+      ? Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== "psmodulepath"))
+      : env;
+    const result = spawnSync(bin, args, { env: childEnv, encoding: "utf8", timeout: 120_000, windowsHide: true });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(result.stderr.trim() || `installer exited with ${result.status ?? result.signal}`);
   } finally {

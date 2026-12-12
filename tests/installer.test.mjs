@@ -288,9 +288,18 @@ function laneSandbox({ downloadFails = false } = {}) {
     chmodSync(${JSON.stringify(launcher)}, 0o755);
   `);
   writeLaneLauncher(join(s.root, laneFilename), laneTag, { managed: true });
-  writeFileSync(installer, onWindows
-    ? `param([string]$Version)\nnode '${payload.replaceAll("'", "''")}' $Version\nexit $LASTEXITCODE\n`
-    : `test "$1" = --version || exit 1\nexec node "${payload}" "$2"\n`);
+  if (onWindows) {
+    const callerModules = join(s.root, "caller modules");
+    mkdirSync(callerModules);
+    s.env.PsMoDuLePaTh = callerModules;
+    writeFileSync(installer, `param([string]$Version)
+Get-Command Expand-Archive -ErrorAction Stop | Out-Null
+node '${payload.replaceAll("'", "''")}' $Version
+exit $LASTEXITCODE
+`);
+  } else {
+    writeFileSync(installer, `test "$1" = --version || exit 1\nexec node "${payload}" "$2"\n`);
+  }
   s.env.PATH += delimiter + (onWindows ? join(s.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0") : "/bin");
   Object.assign(s.env, {
     LANE_FIXTURE_REQUESTS: requestLog,

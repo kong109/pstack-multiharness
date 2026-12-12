@@ -7,16 +7,16 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
-import { resolveAgent } from "../../lane/scripts/lib/agents.mjs";
-import { main as laneMain } from "../../lane/scripts/lib/cli.mjs";
-import { defaultContext as laneDefaultContext } from "../../lane/scripts/lib/context.mjs";
-import { loadDriver } from "../../lane/scripts/lib/drivers/index.mjs";
-import { detectMux as selectDetectMux, selectDriver } from "../../lane/scripts/lib/drivers/select.mjs";
-import { findLane, findTarget } from "../../lane/scripts/lib/lanes.mjs";
-import { classifyPaneCommand, resolvePaneConfiguration } from "../../lane/scripts/lib/session.mjs";
+import { loadLaneApi } from "../../lane/release.mjs";
 import { NAME, fill, checkForeignRequest, protocolPointer, withWorkerKickoff } from "./foreign-launch.mjs";
 import { harnesses } from "./resolve-models.mjs";
 import { classifierEnabled, classifyScreen, screenSettle } from "./screen-classifier.mjs";
+
+const cli = Boolean(process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href);
+const {
+  resolveAgent, main: laneMain, defaultContext: laneDefaultContext, loadDriver, detectMux: selectDetectMux,
+  selectDriver, findLane, findTarget, classifyPaneCommand, resolvePaneConfiguration,
+} = await loadLaneApi({ cli });
 
 const TURN_START_MS = 90_000;
 const turnPending = (state, now) => Boolean(state.awaitTurn) && (state.turnAt === undefined || now - state.turnAt < TURN_START_MS);
@@ -1189,7 +1189,7 @@ export async function main(argv, deps = {}) {
   return out.verdict ? (exitCodes[out.verdict] ?? 2) : 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
+if (cli) {
   try {
     process.exitCode = await main(process.argv.slice(2));
   } catch (error) {

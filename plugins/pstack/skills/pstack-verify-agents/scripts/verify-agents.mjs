@@ -7,9 +7,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { harnesses, native, parseEntry, providers, resolveEntry } from "../../poteto-mode/scripts/resolve-models.mjs";
 import { checkForeignTarget } from "../../poteto-mode/scripts/foreign-launch.mjs";
-import { main as laneMain } from "../../lane/scripts/lib/cli.mjs";
-import { defaultContext as laneDefaultContext } from "../../lane/scripts/lib/context.mjs";
-import { decodeRef } from "../../lane/scripts/lib/drivers/rex.mjs";
+import { loadLaneApi } from "../../lane/release.mjs";
+
+const cli = Boolean(process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href);
+const { main: laneMain, defaultContext: laneDefaultContext, decodeRef } = await loadLaneApi({ cli });
 
 const run = (command, args, opts = {}) => spawnSync(command, args, { encoding: "utf8", ...opts });
 const json = (r) => { try { return JSON.parse(r.stdout); } catch { return null; } };
@@ -328,7 +329,7 @@ export async function main(argv) {
   throw new Error(usage);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
+if (cli) {
   try {
     process.exitCode = await main(process.argv.slice(2));
   } catch (error) {

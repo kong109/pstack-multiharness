@@ -1,6 +1,0 @@
-Show detailed documentation (renders README.md)
-
-Usage: workrex-0.1.284-rex.2 docs
-
-Options:
-  -h, --help  Print help

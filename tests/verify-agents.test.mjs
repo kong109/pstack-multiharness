@@ -4,8 +4,6 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { encodeRef } from "../plugins/pstack/skills/lane/scripts/lib/drivers/rex.mjs";
-import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { brief, defaultEntries, judge, planSeat, readLog, resolveUserSession, sandbox, splitEntries, watch } from "../plugins/pstack/skills/pstack-verify-agents/scripts/verify-agents.mjs";
 
 const directories = [];
@@ -54,6 +52,7 @@ test("the brief names a task and the seats, not the skill or the scripts", () =>
   expect(text).not.toMatch(/arena skill|pane-agent|lane|\/pstack/i);
 });
 
+const encodeRef = (ref) => `rex:1:${Buffer.from(JSON.stringify(ref)).toString("base64url")}`;
 const rexRef = (name, overrides = {}) => encodeRef({
   v: 1, kind: "pane", host: null, sessionId: "s-run", windowId: `w-${name}`, blockId: `b-${name}`, ...overrides,
 });
@@ -259,9 +258,9 @@ test("watch runs real lane status --all --json for a Rex seat with opaque pane_i
   writeFileSync(join(seatDir, "result.md"), "done\n");
 
   const nowIso = new Date().toISOString();
-  const baseDriver = createTestDriver({ id: "rex", available: true });
   const rexDriver = {
-    ...baseDriver,
+    id: "rex",
+    async available() { return true; },
     async alive(ref) { return ref === paneRef; },
     async status(ref) {
       if (ref !== paneRef) return null;

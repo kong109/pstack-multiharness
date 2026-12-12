@@ -1,0 +1,1 @@
+Use the pinned stand-alone `lane` release for pane and coordination workflows. `open-pstack` installs it on macOS, Linux, and Windows while leaving user-managed launchers alone. The lane skill records how to install the tool on each remote host.

@@ -1,9 +1,0 @@
-Close a worktree's Rex window (keeps the worktree and branch)
-
-Usage: workrex-0.1.284-rex.2 close [NAME]
-
-Arguments:
-  [NAME]  Worktree name (defaults to current directory if omitted)
-
-Options:
-  -h, --help  Print help

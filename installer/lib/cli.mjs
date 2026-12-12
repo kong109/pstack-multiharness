@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { bundledPluginSource, stableDir, stagePlugin } from "./bundle.mjs";
 import { detect } from "./detect.mjs";
 import { HARNESSES } from "./harnesses.mjs";
-import { ensureLaneLauncher, launcherBinDir } from "./lane-launcher.mjs";
+import { ensureLaneInstallation, laneLauncherDest } from "./lane-install.mjs";
 import { describeStep, execute } from "./steps.mjs";
 
 const USAGE = `Usage: open-pstack [options]
@@ -86,12 +86,6 @@ async function chooseInteractively(detected, rl) {
   return pickByIds(tokens.map((t) => HARNESSES[Number(t) - 1]?.id ?? t));
 }
 
-export function laneLauncherDest(ctx) {
-  if (!ctx?.home) return null;
-  const platform = ctx.platform ?? process.platform;
-  return join(launcherBinDir(ctx), platform === "win32" ? "lane.cmd" : "lane");
-}
-
 export function formatPlan(selected, ctx, { dryRun = false, source = null } = {}) {
   const lines = [dryRun ? "\nPlanned steps (dry run, nothing will change):" : "\nPlanned steps:"];
   if (source) lines.push(`\nstage the bundled plugin: ${source} -> ${ctx.pluginDir}`);
@@ -100,7 +94,7 @@ export function formatPlan(selected, ctx, { dryRun = false, source = null } = {}
     for (const step of h.steps(ctx)) lines.push(`  ${describeStep(step)}`);
   }
   const dest = laneLauncherDest(ctx);
-  if (dest) lines.push(`\nwrite the lane launcher: ${dest}`);
+  if (dest) lines.push(`\ninstall the pinned lane release at ${dest} when needed`);
   return lines;
 }
 
@@ -220,8 +214,8 @@ export async function main(argv) {
   }
 
   if (laneLauncherDest(ctx) && results.some(([, r]) => r.status !== "failed")) {
-    console.log("\n== lane launcher ==");
-    ensureLaneLauncher(ctx);
+    console.log("\n== lane ==");
+    await ensureLaneInstallation(ctx);
   }
 
   console.log("\nSummary");

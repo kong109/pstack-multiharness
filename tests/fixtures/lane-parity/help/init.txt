@@ -1,6 +1,0 @@
-Generate example .workrex.yaml configuration file
-
-Usage: workrex-0.1.284-rex.2 init
-
-Options:
-  -h, --help  Print help

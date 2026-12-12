@@ -72,6 +72,16 @@ jobs:
         working-directory: plugins
       - name: Check generated files and plugin invariants
         run: bun tools/generate.mjs --check
+      - name: Install the pinned lane release
+        run: |
+          lane_home=$(mktemp -d)
+          HOME="$lane_home" XDG_DATA_HOME="$lane_home/data" node --input-type=module <<'JS'
+          import { homedir } from "node:os";
+          import { ensureLaneInstallation } from "./installer/lib/lane-install.mjs";
+          const status = await ensureLaneInstallation({ home: homedir(), env: process.env, platform: process.platform });
+          if (status !== "installed") process.exitCode = 1;
+          JS
+          echo "$lane_home/.local/bin" >> "$GITHUB_PATH"
       # A pull request adds a changes/ fragment and leaves VERSION and the
       # CHANGES.md release headings to the release, whose diff folds at least
       # one of the base's fragments. Only an author who can push here ships a
@@ -157,10 +167,24 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
+      - name: Install the pinned lane release
+        run: |
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'pstack-lane'
+          $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'data'
+          @'
+          import { homedir } from "node:os";
+          import { ensureLaneInstallation } from "./installer/lib/lane-install.mjs";
+          const status = await ensureLaneInstallation({ home: homedir(), env: process.env, platform: process.platform });
+          if (status !== "installed") process.exitCode = 1;
+          '@ | node --input-type=module
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$(Join-Path $env:USERPROFILE '.local/bin');$env:PATH"
+          $env:PSTACK_PANES_DIR = Join-Path $env:USERPROFILE 'panes'
+          node plugins/pstack/skills/poteto-mode/scripts/pane-agent.mjs list
       # The CLI runs under the runner's node, and launches each harness stub
       # as a .cmd shim through cmd.exe, as npm installs a harness CLI.
       - name: Test the installer CLI end to end
-        run: bun test tests/installer.test.mjs
+        run: bun test tests/installer.test.mjs tests/installed-lane.test.mjs
 
   forks:
     name: Fork registry

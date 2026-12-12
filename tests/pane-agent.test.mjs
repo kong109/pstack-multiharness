@@ -5,8 +5,6 @@ import {
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { isAbsolute, join } from "node:path";
-import { assertDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
-import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { worker, workerKickoff } from "../plugins/pstack/skills/poteto-mode/scripts/foreign-launch.mjs";
 import {
   askParent, briefText, close, closeFinished, detectMux, detectedMuxes, harnessArgs, launch, launchPrompt, list, main, nudgePrompt, panesRoot, peek, script, selfState, send, sh, waitFor,
@@ -65,20 +63,19 @@ function nextFrom(seq, counters, key, ...args) {
 }
 
 function makeDriver(id = "herdr", handlers = {}) {
-  const base = createTestDriver({
-    id,
-    available: handlers.available ?? true,
-    isCurrent: handlers.isCurrent ?? false,
-    adopt: handlers.adopt ?? undefined,
-  });
   const counters = new Map();
   const calls = { open: [], split: [], send: [], keys: [], capture: [], status: [], alive: [], close: [], adopt: [], isCurrent: [] };
   const live = new Set();
   let seq = 0;
 
   const driver = {
-    ...base,
     id,
+    async available(host) {
+      return typeof handlers.available === "function" ? handlers.available(host) : handlers.available ?? true;
+    },
+    async find() { return null; },
+    async epoch() { return "test-epoch"; },
+    reportsState() { return id !== "tmux"; },
     async open(host, opts) {
       const ref = handlers.open
         ? await nextFrom(handlers.open, counters, "open", host, opts)
@@ -154,7 +151,6 @@ function makeDriver(id = "herdr", handlers = {}) {
       return false;
     },
   };
-  assertDriver(driver);
   return { driver, calls, live };
 }
 
@@ -1781,15 +1777,17 @@ test("selfState rejects duplicate split siblings and cross-mux prefix collisions
 test("write launch via lane succeeds when process stdin is piped with text", () => {
   const dir = repo();
   const runnerScript = join(root, "piped-launch.mjs");
-  const testDriverUrl = new URL("../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs", import.meta.url).href;
   const paneAgentUrl = new URL("../plugins/pstack/skills/poteto-mode/scripts/pane-agent.mjs", import.meta.url).href;
   writeFileSync(runnerScript, `
-    import { createTestDriver } from ${JSON.stringify(testDriverUrl)};
     import { launch, close } from ${JSON.stringify(paneAgentUrl)};
-    const base = createTestDriver({ id: "rex", available: true });
     const live = new Set();
     const driver = {
-      ...base,
+      id: "rex",
+      async available() { return true; },
+      async find() { return null; },
+      async epoch() { return "test-epoch"; },
+      reportsState() { return true; },
+      async isCurrent() { return false; },
       async open() { const ref = "rex:ref:piped-1"; live.add(ref); return ref; },
       async alive(ref) { return live.has(ref); },
       async close(ref) { live.delete(ref); },
@@ -1821,7 +1819,7 @@ test("write launch via lane succeeds when process stdin is piped with text", () 
     timeout: 15_000,
   });
   expect(res.stderr).not.toContain("Cannot use --agent when stdin is piped");
-  expect(res.status).toBe(0);
+  expect({ code: res.status, stderr: res.stderr }).toEqual({ code: 0, stderr: "" });
   const parsed = JSON.parse(res.stdout);
   expect(parsed.out).toMatchObject({ name: "piped-a", launched: true });
   expect(parsed.closed).toMatchObject({ closed: true, worktree: { removed: true, branch: null } });

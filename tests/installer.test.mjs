@@ -570,7 +570,8 @@ describe("open-pstack CLI", () => {
       const content = readFileSync(s.launcher);
       const result = s.open("--only", "skills");
       expect(result.code).toBe(0);
-      expect(result.out).toContain(`lane ${tag}: already installed at ${s.launcher}`);
+      const output = onWindows ? result.out.replace(/\.cmd$/gim, ".cmd") : result.out;
+      expect(output).toContain(`lane ${tag}: already installed at ${s.launcher}`);
       expect(readFileSync(s.launcher)).toEqual(content);
       expect(s.downloads()).toEqual([]);
     } finally {

@@ -13,10 +13,6 @@ import { harnesses } from "./resolve-models.mjs";
 import { classifierEnabled, classifyScreen, screenSettle } from "./screen-classifier.mjs";
 
 const cli = Boolean(process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href);
-const {
-  resolveAgent, main: laneMain, defaultContext: laneDefaultContext, loadDriver, detectMux: selectDetectMux,
-  selectDriver, findLane, findTarget, classifyPaneCommand, resolvePaneConfiguration,
-} = await loadLaneApi({ cli });
 
 const TURN_START_MS = 90_000;
 const turnPending = (state, now) => Boolean(state.awaitTurn) && (state.turnAt === undefined || now - state.turnAt < TURN_START_MS);
@@ -200,7 +196,7 @@ function laneContext(cwd, deps, { driverFor } = {}) {
     ...deps.env,
     ...(deps.env.PATH === undefined && process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
   };
-  const ctx = laneDefaultContext({
+  const ctx = deps.api.defaultContext({
     cwd,
     env: laneEnv,
     ...(laneEnv.HOME ? { home: laneEnv.HOME } : {}),
@@ -214,13 +210,13 @@ function laneContext(cwd, deps, { driverFor } = {}) {
 
 async function runLane(args, cwd, deps) {
   const { ctx, output } = laneContext(cwd, deps);
-  const status = await laneMain(args, ctx);
+  const status = await deps.api.main(args, ctx);
   return { status, ...output() };
 }
 
 async function resolveActualWorktreePath(tree, deps) {
   const { ctx } = laneContext(tree.repo, deps);
-  const target = await findTarget(ctx, tree.lane).catch(() => null);
+  const target = await deps.api.findTarget(ctx, tree.lane).catch(() => null);
   if (target?.worktree && existsSync(target.worktree)) return target.worktree;
   if (target?.lane?.worktree && existsSync(target.lane.worktree)) return target.lane.worktree;
   if (existsSync(tree.path)) return tree.path;
@@ -348,27 +344,27 @@ function screenBlocked({ runner, env }, text) {
   return !classified || classified.label === "dialog_open" || classified.confidence < PARENT_CLEAR_MIN_CONFIDENCE;
 }
 
-export function detectedMuxes(env) {
+export async function detectedMuxes(env) {
+  const api = await loadLaneApi().catch(() => null);
+  if (!api) return null;
   try {
-    return [selectDetectMux(env)];
+    return [api.detectMux(env)];
   } catch (error) {
     const match = error?.message?.match(/multiple multiplexers detected in environment \(([^)]+)\)/);
     return match ? match[1].split(", ") : [];
   }
 }
 
-export function detectMux(env, requested) {
+export async function detectMux(env, requested) {
   if (requested) return requested;
-  return selectDetectMux(env);
+  const api = await loadLaneApi();
+  return api.detectMux(env);
 }
 
-const resolveDeps = ({ runner = sh, env = process.env, clock = systemClock, driverFor = loadDriver } = {}) => ({
-  runner,
-  env,
-  clock,
-  driverFor,
-  drivers: new Map(),
-});
+async function resolveDeps({ runner = sh, env = process.env, clock = systemClock, driverFor, api } = {}) {
+  api ??= await loadLaneApi();
+  return { runner, env, clock, api, driverFor: driverFor ?? api.loadDriver, drivers: new Map() };
+}
 
 async function getDriver(muxId, deps) {
   if (!VALID_MUXES.has(muxId)) throw new Error(`Unknown mux: ${muxId} (use ${[...VALID_MUXES].join(", ")})`);
@@ -384,7 +380,7 @@ async function pickDriver(requestedMux, deps) {
     hostName: async () => null,
     driverFor: (id) => getDriver(id, deps),
   };
-  return selectDriver(context, { mux: requestedMux ?? null, host: "local" });
+  return deps.api.selectDriver(context, { mux: requestedMux ?? null, host: "local" });
 }
 
 async function resolveId(driver, id) {
@@ -632,6 +628,7 @@ async function openRexSplit(state, driver, parentRef, argv, deps) {
 }
 
 async function openLane(state, driver, argv, deps) {
+  const { resolveAgent, resolvePaneConfiguration, classifyPaneCommand, main: laneMain, findLane } = deps.api;
   const { repo, branch, base, lane: handle } = state.worktree;
   const scriptFile = join(state.run, "agent.sh");
   const sub = relative(state.worktree.path, state.worktree.cwd) || ".";
@@ -786,7 +783,7 @@ function disambiguateNestedMatches(matches) {
 }
 
 export async function selfState(deps) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const states = readStates(panesRoot(deps.env)).filter((state) => VALID_MUXES.has(state.mux) && !state.closed && state.ids?.pane);
   const matches = [];
   for (const state of states) {
@@ -884,7 +881,7 @@ function nestedName(self, given) {
 }
 
 export async function launch(options, deps) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const { env } = deps;
   const { harness, model, effort = null, access = "read", brief, cwd = process.cwd(), inPlace = false, wait = true } = options;
   const self = await selfState(deps);
@@ -947,7 +944,7 @@ export async function launch(options, deps) {
 }
 
 export async function waitFor(name, options = {}, deps) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const state = loadState(name, deps.env);
   const driver = await getDriver(state.mux, deps);
   const ref = await resolveStateRef(driver, state);
@@ -972,7 +969,7 @@ async function blockedVerdict(state, driver, ref) {
 }
 
 export async function send(name, { text, keys, answer, timeoutMs = DEFAULT_WAIT_MS }, deps) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   if (Boolean(text) === Boolean(keys)) throw new Error("send takes exactly one of --text or --keys");
   if (answer !== undefined && !text) throw new Error("--answer goes with --text");
   const state = loadState(name, deps.env);
@@ -1025,7 +1022,7 @@ export async function send(name, { text, keys, answer, timeoutMs = DEFAULT_WAIT_
 }
 
 export async function askParent(run, deps) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const dir = resolve(run ?? "");
   const path = join(dir, "state.json");
   if (!run || !existsSync(path)) throw new Error("--run must name a pane agent's run directory");
@@ -1059,7 +1056,7 @@ export async function askParent(run, deps) {
 }
 
 export async function peek(name, deps) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const state = loadState(name, deps.env);
   const driver = await getDriver(state.mux, deps);
   const ref = await resolveStateRef(driver, state);
@@ -1068,7 +1065,7 @@ export async function peek(name, deps) {
 
 export async function close(name, { keep = false, discard = false } = {}, deps) {
   if (keep && discard) throw new Error("close takes --keep or --discard, not both");
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const state = loadState(name, deps.env);
   const driver = await getDriver(state.mux, deps);
   const tree = state.worktree;
@@ -1126,7 +1123,7 @@ async function withFinished(out, deps, except) {
 }
 
 export async function closeFinished(deps) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const open = await finishedOpen(deps);
   const closed = [];
   const failed = [];
@@ -1143,7 +1140,7 @@ export async function closeFinished(deps) {
 }
 
 export async function list(deps = {}) {
-  deps = resolveDeps(deps);
+  deps = await resolveDeps(deps);
   const mine = new Set((await finishedOpen(deps)).map((s) => s.name));
   return readStates(panesRoot(deps.env)).map(({ name, mux, harness, model, effort, run, worktree, startedAt }) => ({
     name, mux, harness, model, effort, run, ...(worktree && { worktree: worktree.path }), startedAt, ...(mine.has(name) && { finished: true }),

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const laneTag = readFileSync(new URL("./release-tag", import.meta.url), "utf8").trim();
@@ -28,10 +28,16 @@ function queryLane(executable, option, env) {
   return spawnSync(executable, [option], options);
 }
 
-export function installedLaneTag(executable = "lane", env = process.env) {
+export function installedLaneVersion(executable = "lane", env = process.env) {
   const result = queryLane(executable, "--version", env);
-  const version = result.status === 0 && /^lane v?([0-9]+\.[0-9]+\.[0-9]+) \([^\r\n]+\)$/.exec(result.stdout.trim());
-  return version ? `v${version[1]}` : null;
+  const version = result.status === 0 && /^lane v?([0-9]+\.[0-9]+\.[0-9]+)([-+][^\s]+)? \(([^\r\n]+)\)$/.exec(result.stdout.trim());
+  return version ? { tag: version[2] ? null : `v${version[1]}`, entry: version[3] } : null;
+}
+
+export function bundledLaneSkill(entry) {
+  return entry && isAbsolute(entry) && /[\\/]skills[\\/]lane[\\/]scripts[\\/]lane\.mjs$/.test(entry)
+    ? dirname(dirname(entry))
+    : null;
 }
 
 function olderThanPin(tag) {
@@ -41,7 +47,10 @@ function olderThanPin(tag) {
   return mismatch !== -1 && actual[mismatch] < pinned[mismatch];
 }
 
+let laneApi;
+
 export async function loadLaneApi({ cli = false } = {}) {
+  if (laneApi) return laneApi;
   const fail = (message) => {
     const text = `${message} Install lane with: ${laneInstaller().command}`;
     if (!cli) throw new Error(text);
@@ -49,13 +58,14 @@ export async function loadLaneApi({ cli = false } = {}) {
     process.exit(1);
   };
 
-  const tag = installedLaneTag();
-  if (!tag) fail("lane is missing from PATH or did not report its version.");
-  if (olderThanPin(tag)) fail(`lane ${tag} is too old. This plugin requires ${laneTag} or later.`);
+  const installed = installedLaneVersion();
+  const bundled = bundledLaneSkill(installed?.entry);
+  if (!installed?.tag && !bundled) fail("lane is missing from PATH or did not report its version.");
+  if (installed?.tag && olderThanPin(installed.tag)) fail(`lane ${installed.tag} is too old. This plugin requires ${laneTag} or later.`);
 
   const result = queryLane("lane", "--api-path", process.env);
   const path = result.status === 0 ? result.stdout.trim() : "";
-  if (!isAbsolute(path)) fail("lane did not report an absolute API path.");
+  if (!isAbsolute(path)) fail(bundled ? "lane on PATH is the old copy bundled with pstack." : "lane did not report an absolute API path.");
 
   let api;
   try {
@@ -64,5 +74,6 @@ export async function loadLaneApi({ cli = false } = {}) {
     fail("Could not load the installed lane API.");
   }
   if (api.apiVersion !== 1) fail("The installed lane API is incompatible. This plugin requires API version 1.");
+  laneApi = api;
   return api;
 }

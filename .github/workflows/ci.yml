@@ -171,13 +171,15 @@ jobs:
         run: |
           $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'pstack-lane'
           $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'data'
-          @'
-          import { homedir } from "node:os";
-          import { ensureLaneInstallation } from "./installer/lib/lane-install.mjs";
-          const status = await ensureLaneInstallation({ home: homedir(), env: process.env, platform: process.platform });
-          if (status !== "installed") process.exitCode = 1;
-          '@ | node --input-type=module
+          $env:XDG_DATA_HOME = $env:LOCALAPPDATA
+          node installer/bin/open-pstack.mjs --only skills
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pin = (Get-Content -LiteralPath 'plugins/pstack/skills/lane/release-tag' -Raw).Trim()
+          $launcher = Join-Path $env:USERPROFILE '.local/bin/lane.cmd'
+          $version = & $launcher --version
+          if ($LASTEXITCODE -ne 0 -or $version -notlike "lane $($pin.Substring(1)) (*") {
+            throw "The lane launcher did not report the pin $pin."
+          }
           $env:PATH = "$(Join-Path $env:USERPROFILE '.local/bin');$env:PATH"
           $env:PSTACK_PANES_DIR = Join-Path $env:USERPROFILE 'panes'
           node plugins/pstack/skills/poteto-mode/scripts/pane-agent.mjs list

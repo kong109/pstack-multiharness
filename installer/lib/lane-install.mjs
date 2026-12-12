@@ -1,14 +1,37 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { bundledPluginSource } from "./bundle.mjs";
 import { which } from "./detect.mjs";
 
+const laneRelease = () => import(pathToFileURL(join(bundledPluginSource(), "skills", "lane", "release.mjs")).href);
+
 export function laneLauncherDest({ home, platform = process.platform }) {
   return home ? join(home, ".local", "bin", platform === "win32" ? "lane.cmd" : "lane") : null;
+}
+
+function laneEnv({ env, home, platform }) {
+  return { ...env, HOME: home, ...(platform === "win32" && { USERPROFILE: home }) };
+}
+
+export async function bundledLaneEntries(ctx) {
+  const dest = laneLauncherDest(ctx);
+  if (!dest) return [];
+  try {
+    if (ownership(dest, ctx.platform === "win32") !== "managed") return [];
+    const { installedLaneVersion, bundledLaneSkill } = await laneRelease();
+    const probeEnv = laneEnv({ ...ctx, env: { ...process.env, ...ctx.env } });
+    const skill = bundledLaneSkill(installedLaneVersion(dest, probeEnv)?.entry);
+    if (!skill || !existsSync(join(skill, "scripts", "lane.mjs"))) return [];
+    return ["scripts", "LICENSE", "NOTICE"]
+      .filter((name) => existsSync(join(skill, name)))
+      .map((name) => ({ from: join(skill, name), to: join("skills", "lane", name) }));
+  } catch {
+    return [];
+  }
 }
 
 function ownership(path, windows) {
@@ -49,7 +72,8 @@ async function runInstaller({ filename, url }, tag, { env, platform }) {
 export async function ensureLaneInstallation(ctx, { log = console.log } = {}) {
   const dest = laneLauncherDest(ctx);
   if (!dest) return "skipped";
-  const { env, platform } = ctx;
+  const { platform } = ctx;
+  const env = laneEnv(ctx);
   const windows = platform === "win32";
   const unmanaged = (path) => {
     log(`  lane: kept unmanaged launcher at ${path}`);
@@ -57,19 +81,20 @@ export async function ensureLaneInstallation(ctx, { log = console.log } = {}) {
   };
   let installer;
   try {
-    const release = join(bundledPluginSource(), "skills", "lane", "release.mjs");
-    const { laneTag, installedLaneTag, laneInstaller } = await import(pathToFileURL(release).href);
+    const { laneTag, installedLaneVersion, laneInstaller } = await laneRelease();
     installer = laneInstaller(platform);
 
     const onPath = which("lane", ctx);
     const owner = ownership(dest, windows);
     if (owner === "unmanaged") return unmanaged(dest);
     const executable = onPath ?? (owner === "managed" ? dest : null);
-    const tag = executable && installedLaneTag(executable, env);
+    const tag = executable && installedLaneVersion(executable, env)?.tag;
     if (tag !== laneTag) {
-      if (onPath && relative(resolve(onPath), dest) !== "") return unmanaged(onPath);
-      await runInstaller(installer, laneTag, ctx);
-      if (installedLaneTag(dest, env) !== laneTag) throw new Error(`expected lane ${laneTag} at ${dest}`);
+      if (onPath && (owner !== "managed" || relative(realpathSync.native(onPath), realpathSync.native(dest)) !== "")) {
+        return unmanaged(onPath);
+      }
+      await runInstaller(installer, laneTag, { env, platform });
+      if (installedLaneVersion(dest, env)?.tag !== laneTag) throw new Error(`expected lane ${laneTag} at ${dest}`);
       log(`  lane ${laneTag}: installed at ${dest}`);
     } else {
       log(`  lane ${laneTag}: already installed at ${executable}`);

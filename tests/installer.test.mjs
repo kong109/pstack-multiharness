@@ -281,11 +281,21 @@ function laneSandbox({ downloadFails = false } = {}) {
   const installer = join(s.root, file);
   const payload = join(s.root, "publish-lane.mjs");
   writeFileSync(requestLog, "");
-  writeFileSync(payload, `import { mkdirSync, copyFileSync, chmodSync } from "node:fs";
+  const dataHome = onWindows ? join(s.home, "AppData", "Local") : s.xdg;
+  if (onWindows) s.env.LOCALAPPDATA = dataHome;
+  writeFileSync(payload, `import { mkdirSync, copyFileSync, chmodSync, realpathSync } from "node:fs";
+    import { homedir } from "node:os";
+    import { join, dirname } from "node:path";
     if (process.argv[2] !== ${JSON.stringify(laneTag)}) process.exit(1);
-    mkdirSync(${JSON.stringify(dirname(launcher))}, { recursive: true });
-    copyFileSync(${JSON.stringify(join(s.root, laneFilename))}, ${JSON.stringify(launcher)});
-    chmodSync(${JSON.stringify(launcher)}, 0o755);
+    const home = process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME;
+    const dataHome = process.platform === "win32" ? process.env.LOCALAPPDATA : process.env.XDG_DATA_HOME;
+    if (!home || realpathSync(home) !== realpathSync(${JSON.stringify(s.home)}) || dataHome !== ${JSON.stringify(dataHome)}) {
+      throw new Error("release installer did not receive the CLI's home and data directory");
+    }
+    const launcher = join(homedir(), ".local", "bin", ${JSON.stringify(laneFilename)});
+    mkdirSync(dirname(launcher), { recursive: true });
+    copyFileSync(${JSON.stringify(join(s.root, laneFilename))}, launcher);
+    chmodSync(launcher, 0o755);
   `);
   writeLaneLauncher(join(s.root, laneFilename), laneTag, { managed: true });
   if (onWindows) {
@@ -306,7 +316,28 @@ exit $LASTEXITCODE
     LANE_FIXTURE_URL: `https://raw.githubusercontent.com/kong109/lane/refs/tags/${laneTag}/${file}`,
     ...(downloadFails ? {} : { LANE_FIXTURE_INSTALLER: installer }),
   });
-  return { ...s, launcher, downloads: () => readFileSync(requestLog, "utf8").trim().split("\n").filter(Boolean) };
+  return { ...s, launcher, installer, downloads: () => readFileSync(requestLog, "utf8").trim().split("\n").filter(Boolean) };
+}
+
+function seedBundledLane({ root, staged, launcher }) {
+  const entry = join(staged, "skills", "lane", "scripts", "lane.mjs");
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, `console.log(\`lane 0.9.181 (\${process.argv[1]})\`);\n`);
+  const runner = join(root, "find-bundled-lane.mjs");
+  writeFileSync(runner, `import { existsSync } from "node:fs";
+    import { spawnSync } from "node:child_process";
+    const entry = ${JSON.stringify(entry)};
+    if (!existsSync(entry)) {
+      console.error("no pstack install with lane found");
+      process.exit(1);
+    }
+    process.exitCode = spawnSync(process.execPath, [entry, ...process.argv.slice(2)], { stdio: "inherit" }).status;
+  `);
+  mkdirSync(dirname(launcher), { recursive: true });
+  writeFileSync(launcher, onWindows
+    ? `@echo off\r\nrem pstack-lane-launcher\r\nnode "${runner}" %*\r\nexit /b %ERRORLEVEL%\r\n`
+    : `#!/bin/sh\n# pstack-lane-launcher\nexec node "${runner}" "$@"\n`, { mode: 0o755 });
+  return { entry, runner };
 }
 
 describe("open-pstack CLI", () => {
@@ -452,7 +483,7 @@ describe("open-pstack CLI", () => {
     expect(existsSync(launcherDest)).toBe(false);
   });
 
-  run("downloads the pinned lane installer once and reuses its launcher off PATH", () => {
+  run("installs into the CLI's home and reuses its launcher off PATH", () => {
     const s = laneSandbox();
     try {
       const first = s.open("--only", "pi");
@@ -467,6 +498,51 @@ describe("open-pstack CLI", () => {
       expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL]);
       expect(readFileSync(s.launcher)).toEqual(content);
       expect(statSync(s.launcher).mtimeMs).toBe(modified);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  run("keeps an existing bundled lane working after a failed upgrade and drops it after a successful retry", () => {
+    const s = laneSandbox({ downloadFails: true });
+    try {
+      const { entry, runner } = seedBundledLane(s);
+      const prior = spawnSync(nodePath(), [runner, "--version"], { env: s.env, encoding: "utf8" });
+      expect(prior.status).toBe(0);
+      const first = s.open("--only", "skills");
+      expect(first.code).toBe(0);
+      expect(first.out).toContain("installer download returned HTTP 404");
+      expect(first.out).toMatch(/Summary\r?\n\s+skills\s+ok/);
+      expect(existsSync(join(s.staged, "skills", "lane", "release-tag"))).toBe(true);
+      const retained = spawnSync(nodePath(), [runner, "--version"], { env: s.env, encoding: "utf8" });
+      expect({ status: retained.status, stdout: retained.stdout, stderr: retained.stderr }).toEqual({
+        status: 0, stdout: prior.stdout, stderr: "",
+      });
+
+      s.env.LANE_FIXTURE_INSTALLER = s.installer;
+      const second = s.open("--only", "skills");
+      expect(second.code).toBe(0);
+      expect(second.out).toContain(`lane ${laneTag}: installed at ${s.launcher}`);
+      expect(existsSync(entry)).toBe(false);
+      expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL, s.env.LANE_FIXTURE_URL]);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  run("upgrades the managed lane when PATH and the home use different names for the same directory", () => {
+    const s = laneSandbox();
+    try {
+      const homeLink = join(s.root, "linked-home");
+      symlinkSync(s.home, homeLink, onWindows ? "junction" : "dir");
+      s.env[onWindows ? "USERPROFILE" : "HOME"] = homeLink;
+      s.env.PATH = [dirname(s.launcher), s.env.PATH].join(delimiter);
+      writeLaneLauncher(s.launcher, "v0.0.0", { managed: true });
+      const result = s.open("--only", "pi");
+      expect(result.code).toBe(0);
+      expect(result.out).toContain(`lane ${laneTag}: installed at ${join(homeLink, ".local", "bin", laneFilename)}`);
+      expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL]);
+      expect(readFileSync(s.launcher, "utf8")).toContain(`lane ${laneTag.slice(1)} (fixture.mjs)`);
     } finally {
       rmSync(s.root, { recursive: true, force: true });
     }

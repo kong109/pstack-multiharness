@@ -630,29 +630,29 @@ test("a second launch under a live name is refused", async () => {
   await expect(launch(options(), deps)).rejects.toThrow("already exists");
 });
 
-test("detectMux and detectedMuxes delegate to drivers/select.mjs", () => {
-  expect(detectMux({ HERDR_ENV: "1" })).toBe("herdr");
-  expect(detectMux({ TUIOS_ENV: "1" })).toBe("tuios");
-  expect(detectMux({}, "tuios")).toBe("tuios");
-  expect(() => detectMux({ HERDR_ENV: "1", TUIOS_ENV: "1" })).toThrow("pass --mux");
-  expect(() => detectMux({})).toThrow("not running inside a supported multiplexer");
+test("detectMux and detectedMuxes use the installed lane detector", async () => {
+  expect(await detectMux({ HERDR_ENV: "1" })).toBe("herdr");
+  expect(await detectMux({ TUIOS_ENV: "1" })).toBe("tuios");
+  expect(await detectMux({}, "tuios")).toBe("tuios");
+  await expect(detectMux({ HERDR_ENV: "1", TUIOS_ENV: "1" })).rejects.toThrow("pass --mux");
+  await expect(detectMux({})).rejects.toThrow("not running inside a supported multiplexer");
   const rex = { REX_SESSION: "session:x", REX_BLOCK: "block:y" };
-  expect(detectMux(rex)).toBe("rex");
-  expect(detectMux({ ...rex, HERDR_ENV: "1" })).toBe("herdr");
-  expect(detectMux({ ...rex, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
-  expect(() => detectMux({ ...rex, HERDR_ENV: "1", TUIOS_ENV: "1" })).toThrow("pass --mux tuios or --mux herdr");
+  expect(await detectMux(rex)).toBe("rex");
+  expect(await detectMux({ ...rex, HERDR_ENV: "1" })).toBe("herdr");
+  expect(await detectMux({ ...rex, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
+  await expect(detectMux({ ...rex, HERDR_ENV: "1", TUIOS_ENV: "1" })).rejects.toThrow("pass --mux tuios or --mux herdr");
   const rexBlockOnly = { REX_BLOCK: "block:y" };
-  expect(detectMux(rexBlockOnly)).toBe("rex");
-  expect(detectMux({ ...rexBlockOnly, HERDR_ENV: "1" })).toBe("herdr");
-  expect(detectMux({ ...rexBlockOnly, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
+  expect(await detectMux(rexBlockOnly)).toBe("rex");
+  expect(await detectMux({ ...rexBlockOnly, HERDR_ENV: "1" })).toBe("herdr");
+  expect(await detectMux({ ...rexBlockOnly, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
 
-  expect(detectMux({ TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" })).toBe("tmux");
-  expect(() => detectMux({ HERDR_ENV: "1", TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" }))
-    .toThrow("multiple multiplexers detected in environment (herdr, tmux)");
+  expect(await detectMux({ TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" })).toBe("tmux");
+  await expect(detectMux({ HERDR_ENV: "1", TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" }))
+    .rejects.toThrow("multiple multiplexers detected in environment (herdr, tmux)");
 
-  expect(detectedMuxes({})).toEqual([]);
-  expect(detectedMuxes({ HERDR_ENV: "1" })).toEqual(["herdr"]);
-  expect(detectedMuxes({ HERDR_ENV: "1", TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toEqual(["herdr", "tmux"]);
+  expect(await detectedMuxes({})).toEqual([]);
+  expect(await detectedMuxes({ HERDR_ENV: "1" })).toEqual(["herdr"]);
+  expect(await detectedMuxes({ HERDR_ENV: "1", TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toEqual(["herdr", "tmux"]);
 });
 
 test("launch uses selectDriver and refuses when the chosen driver is unavailable", async () => {

@@ -346,13 +346,13 @@ function message(root, sheetPath, next, base = readFileSync(sheetPath, "utf8")) 
 
 const twoNative = "feature: opus@high\narena runners: opus@xhigh, gpt-6.1-sol@xhigh\n";
 
-test("apply backs up the sheet and writes the new one", () => {
+test("apply backs up the sheet and writes the new one", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   writeFileSync(sheetPath, twoNative);
   const next = twoNative.replace("opus@high", "opus@max");
   const logs = [];
-  const result = apply({ message: message(root, sheetPath, next), env: { TUIOS_ENV: "1" }, log: (line) => logs.push(line) });
+  const result = await apply({ message: message(root, sheetPath, next), env: { TUIOS_ENV: "1" }, log: (line) => logs.push(line) });
   expect(readFileSync(sheetPath, "utf8")).toBe(next);
   expect(readFileSync(`${sheetPath}.bak`, "utf8")).toBe(twoNative);
   expect(result.backup).toBe(`${sheetPath}.bak`);
@@ -361,37 +361,53 @@ test("apply backs up the sheet and writes the new one", () => {
   expect(logs.join("\n")).not.toContain("none of them");
 });
 
-test("dry run writes nothing", () => {
+test("dry run writes nothing", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   writeFileSync(sheetPath, twoNative);
-  apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), dryRun: true, log: () => {} });
+  await apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), dryRun: true, log: () => {} });
   expect(readFileSync(sheetPath, "utf8")).toBe(twoNative);
   expect(existsSync(`${sheetPath}.bak`)).toBe(false);
 });
 
-test("warns when the sheet routes to another harness and the shell has no multiplexer", () => {
+test("the apply CLI previews a change without lane on PATH", () => {
+  const home = scratch();
+  const sheetPath = join(home, "pstack-models.md");
+  writeFileSync(sheetPath, twoNative);
+  const entry = fileURLToPath(new URL("../plugins/pstack/skills/pstack-effort/scripts/apply.mjs", import.meta.url));
+  const file = message(home, sheetPath, twoNative.replace("@high", "@low"));
+  const result = spawnSync(Bun.which("node"), [entry, "--message", file, "--dry-run"], {
+    cwd: home,
+    env: { HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot, PATH: home },
+    encoding: "utf8",
+  });
+  expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+  expect(result.stdout).toContain("feature: opus@high -> opus@low");
+  expect(readFileSync(sheetPath, "utf8")).toBe(twoNative);
+});
+
+test("warns when the sheet routes to another harness and the shell has no multiplexer", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   writeFileSync(sheetPath, twoNative);
   const logs = [];
-  apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: {}, log: (line) => logs.push(line) });
+  await apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: {}, log: (line) => logs.push(line) });
   expect(logs.join("\n")).toContain("run as T3 Code subagents");
   expect(logs.join("\n")).toContain("need herdr, tuios, tmux, or Rex, and this shell runs in none of them");
   writeFileSync(sheetPath, twoNative);
   logs.length = 0;
-  apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: { REX_SESSION: "session:x", REX_BLOCK: "block:y" }, log: (line) => logs.push(line) });
+  await apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: { REX_SESSION: "session:x", REX_BLOCK: "block:y" }, log: (line) => logs.push(line) });
   expect(logs.join("\n")).toContain("wrote");
   expect(logs.join("\n")).not.toContain("run as T3 Code subagents");
   writeFileSync(sheetPath, twoNative);
   logs.length = 0;
-  apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: { REX_BLOCK: "block:y" }, log: (line) => logs.push(line) });
+  await apply({ message: message(root, sheetPath, twoNative.replace("@high", "@low")), env: { REX_BLOCK: "block:y" }, log: (line) => logs.push(line) });
   expect(logs.join("\n")).toContain("wrote");
   expect(logs.join("\n")).not.toContain("run as T3 Code subagents");
   const native = "feature: opus->claude@high\n";
   writeFileSync(sheetPath, native);
   logs.length = 0;
-  apply({ message: message(root, sheetPath, native.replace("@high", "@low")), env: {}, log: (line) => logs.push(line) });
+  await apply({ message: message(root, sheetPath, native.replace("@high", "@low")), env: {}, log: (line) => logs.push(line) });
   expect(logs.join("\n")).toContain("wrote");
   expect(logs.join("\n")).not.toContain("run as T3 Code subagents");
 });
@@ -442,19 +458,19 @@ test("a slot on Antigravity offers agy's effort levels and writes an entry the r
   expect(planApply(sheet, pasted.next, pasted.base).changes.map((c) => c.role)).toEqual(["feature"]);
 });
 
-test("apply writes an Antigravity slot that replaced an effort-bearing one", () => {
+test("apply writes an Antigravity slot that replaced an effort-bearing one", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   writeFileSync(sheetPath, twoNative);
   const next = twoNative.replace("gpt-6.1-sol@xhigh", "gemini-3.8-flash-high");
-  apply({ message: message(root, sheetPath, next), env: { TUIOS_ENV: "1" }, log: () => {} });
+  await apply({ message: message(root, sheetPath, next), env: { TUIOS_ENV: "1" }, log: () => {} });
   expect(resolveRole(readFileSync(sheetPath, "utf8"), "arena runners")).toEqual([
     { model: "opus", effort: "xhigh" },
     { harness: "agy", model: "gemini-3.8-flash-high", effort: null },
   ]);
   const stuck = twoNative.replace("gpt-6.1-sol@xhigh", "gemini-3.8-flash-high@xhigh");
-  expect(() => apply({ message: message(root, sheetPath, stuck, next), env: {}, log: () => {} }))
-    .toThrow("gemini-3.8-flash-high already names its effort");
+  await expect(apply({ message: message(root, sheetPath, stuck, next), env: {}, log: () => {} }))
+    .rejects.toThrow("gemini-3.8-flash-high already names its effort");
   expect(readFileSync(sheetPath, "utf8")).toBe(next);
 });
 
@@ -509,35 +525,35 @@ test("the message fence is longer than any backtick run inside the sheet", () =>
   expect(page.next()).toContain("Example:\n```\ncode\n```\n");
 });
 
-test("apply changes only the role lines of the file on disk, so lines added after the page was rendered survive", () => {
+test("apply changes only the role lines of the file on disk, so lines added after the page was rendered survive", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   const rendered = "feature: opus@high\nbug-fix: opus@medium\n";
   const onDisk = `${rendered}\n# added after the page was rendered\ndefault effort: max\nsession hook: off\n`;
   writeFileSync(sheetPath, onDisk);
-  apply({ message: message(root, sheetPath, rendered.replace("@high", "@low"), rendered), log: () => {} });
+  await apply({ message: message(root, sheetPath, rendered.replace("@high", "@low"), rendered), log: () => {} });
   expect(readFileSync(sheetPath, "utf8")).toBe(onDisk.replace("feature: opus@high", "feature: opus@low"));
 });
 
-test("apply leaves a role edited on disk after the page was rendered when the page did not touch it", () => {
+test("apply leaves a role edited on disk after the page was rendered when the page did not touch it", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   const rendered = "feature: opus@high\nbug-fix: opus@medium\n";
   const onDisk = "feature: opus@max\nbug-fix: opus@medium\n";
   writeFileSync(sheetPath, onDisk);
-  const result = apply({ message: message(root, sheetPath, rendered.replace("bug-fix: opus@medium", "bug-fix: opus@low"), rendered), log: () => {} });
+  const result = await apply({ message: message(root, sheetPath, rendered.replace("bug-fix: opus@medium", "bug-fix: opus@low"), rendered), log: () => {} });
   expect(readFileSync(sheetPath, "utf8")).toBe("feature: opus@max\nbug-fix: opus@low\n");
   expect(result.changes.map((c) => c.role)).toEqual(["bug-fix"]);
 });
 
-test("apply refuses a role the page changed when the file's line moved on, and writes nothing", () => {
+test("apply refuses a role the page changed when the file's line moved on, and writes nothing", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   const rendered = "feature: opus@high\nbug-fix: opus@medium\n";
   const onDisk = "feature: opus@max\nbug-fix: opus@medium\n";
   writeFileSync(sheetPath, onDisk);
   const file = message(root, sheetPath, rendered.replace("feature: opus@high", "feature: opus@low"), rendered);
-  expect(() => apply({ message: file, log: () => {} })).toThrow(/refused: feature changed in the file after the page was rendered/);
+  await expect(apply({ message: file, log: () => {} })).rejects.toThrow(/refused: feature changed in the file after the page was rendered/);
   expect(readFileSync(sheetPath, "utf8")).toBe(onDisk);
   expect(existsSync(`${sheetPath}.bak`)).toBe(false);
 });
@@ -550,7 +566,7 @@ test("the page's message carries the role lines as it read them, so apply can te
   expect(parseSheet(base).roles.map((r) => r.role)).toEqual(parseSheet(pageSheet).roles.map((r) => r.role));
 });
 
-test("apply keeps a sheet's code fence and CRLF endings intact", () => {
+test("apply keeps a sheet's code fence and CRLF endings intact", async () => {
   const root = scratch();
   const sheetPath = join(root, "pstack-models.md");
   const onDisk = "feature: opus@high\r\n```\r\nnot a role: x\r\n```\r\nbug-fix: opus@medium\r\n";
@@ -559,7 +575,7 @@ test("apply keeps a sheet's code fence and CRLF endings intact", () => {
   const file = join(root, "message.txt");
   const base = onDisk.replace(/\r\n/g, "\n").replace(/\n$/, "");
   writeFileSync(file, `/pstack-effort apply\nsheet: ${sheetPath}\nscope: user\n\n\`\`\`\`pstack-base\n${base}\n\`\`\`\`\n\`\`\`\`pstack-sheet\n${next.replace(/\n$/, "")}\n\`\`\`\`\n`);
-  apply({ message: file, log: () => {} });
+  await apply({ message: file, log: () => {} });
   expect(readFileSync(sheetPath, "utf8")).toBe(onDisk.replace("@high", "@low"));
 });
 

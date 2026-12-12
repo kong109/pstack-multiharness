@@ -66,7 +66,7 @@ export function planApply(current, next, base) {
   return { changes, text, foreign };
 }
 
-export function apply({ message, dryRun = false, env = process.env, log = console.log }) {
+export async function apply({ message, dryRun = false, env = process.env, log = console.log }) {
   const { sheetPath, base, next } = parseMessage(readFileSync(message, "utf8"));
   if (!existsSync(sheetPath)) throw new Error(`sheet not found: ${sheetPath}`);
   const { changes, text, foreign } = planApply(readFileSync(sheetPath, "utf8"), next, base);
@@ -78,7 +78,7 @@ export function apply({ message, dryRun = false, env = process.env, log = consol
   copyFileSync(sheetPath, backup);
   writeFileSync(sheetPath, text);
   log(`wrote ${sheetPath} (backup ${backup})`);
-  if (foreign && detectedMuxes(env).length === 0) {
+  if (foreign && (await detectedMuxes(env))?.length === 0) {
     log("note: this sheet routes roles to another harness. Inside T3 Code those roles run as T3 Code subagents. Elsewhere they need herdr, tuios, tmux, or Rex, and this shell runs in none of them");
   }
   return { changes, backup };
@@ -88,7 +88,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(pr
   try {
     const { values } = parseArgs({ options: { message: { type: "string" }, "dry-run": { type: "boolean" } } });
     if (!values.message) throw new Error("usage: apply.mjs --message <file> [--dry-run]");
-    apply({ message: values.message, dryRun: values["dry-run"] });
+    await apply({ message: values.message, dryRun: values["dry-run"] });
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

@@ -1,6 +1,0 @@
-Update workrex to the latest version
-
-Usage: workrex-0.1.284-rex.2 update
-
-Options:
-  -h, --help  Print help

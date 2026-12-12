@@ -30,7 +30,6 @@ This plugin is a port of upstream MIT-licensed work. The port's modifications an
 | `plugins/pstack/skills/brooks-audit/` (including `_shared/`), `plugins/pstack/skills/brooks-debt/` | [hyhmrright/brooks-lint @ b383a3d](https://github.com/hyhmrright/brooks-lint/tree/b383a3d8520563e8967ec9da47584876dce78df1/skills) | (c) 2025 hyhmrright | MIT | [LICENSE-brooks-lint](LICENSE-brooks-lint) |
 | `plugins/pstack/skills/architecture-auditor/` (renamed from `ln-56-architecture-auditor`) | [levnikolaevich/claude-code-skills @ 8098459](https://github.com/levnikolaevich/claude-code-skills/tree/809845957a79a8e470d97a794ab7f19fa4f246b7/plugins/quality-assurance-suite/skills/ln-56-architecture-auditor) | (c) 2026 Lev Nikolaevich | MIT | [LICENSE-claude-code-skills](LICENSE-claude-code-skills) |
 | `plugins/pstack/skills/codebase-auditor/` (renamed from `ln-54-codebase-auditor`) | [levnikolaevich/claude-code-skills @ 8098459](https://github.com/levnikolaevich/claude-code-skills/tree/809845957a79a8e470d97a794ab7f19fa4f246b7/plugins/quality-assurance-suite/skills/ln-54-codebase-auditor) | (c) 2026 Lev Nikolaevich | MIT | [LICENSE-claude-code-skills](LICENSE-claude-code-skills) |
-| `plugins/pstack/skills/lane/scripts/vendor/js-yaml.mjs` | [nodeca/js-yaml @ v5.5.1](https://github.com/nodeca/js-yaml/tree/5.5.1) (npm `js-yaml@5.5.1`) | (c) 2011-2015 Vitaly Puzrin | MIT | [plugins/pstack/skills/lane/scripts/vendor/LICENSE](plugins/pstack/skills/lane/scripts/vendor/LICENSE) |
 
 ## What changed in the port
 
@@ -62,7 +61,7 @@ Port-authored files covered by this notice include:
 - `plugins/pstack/skills/poteto-mode/references/codex-tools.md`
 - `plugins/pstack/skills/babysit/SKILL.md` (independently authored; workflow informed by Cursor's public `/babysit` behavior)
 - `plugins/pstack/skills/align-intent/`, `plugins/pstack/skills/bro-survey/`, `plugins/pstack/skills/bro-status/`, `plugins/pstack/skills/brutal-audit/`, and `plugins/pstack/skills/brutal-plan/` (fork-authored interactive browser interview, compact decision survey, plain-English status check, dual-auditor architecture audit, reconciliation, HTML presentation, and parallel-wave remediation planning workflows)
-- `plugins/pstack/skills/lane/`, excluding the vendored `scripts/vendor/js-yaml.mjs` and `scripts/vendor/LICENSE`
+- `plugins/pstack/skills/lane/`, the skill and its release integration with the [standalone lane tool](https://github.com/kong109/lane)
 - `plugins/pstack/hooks/hooks.json`, `plugins/pstack/hooks/codex-hooks.json`, and `plugins/pstack/hooks/session-start-context.md` (each runtime's auto-fire hook and its mandate)
 - `NOTICE.md` (this file)
 - `NOTICE-skills.md`

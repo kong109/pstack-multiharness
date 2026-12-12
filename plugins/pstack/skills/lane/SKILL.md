@@ -5,7 +5,15 @@ description: Manage coding agents, git worktrees, and multiplexer lanes on local
 
 # Lane
 
-`lane` creates a git worktree for a branch, starts an agent in a multiplexer session or window on the local machine or another host, and lets a coordinator watch, message, wait on, merge, or remove it. It replaces `workrex` across four lane drivers: `rex`, `tuios`, `herdr`, and `tmux`. It ships inside the pstack plugin, and `lane --version` prints the version and the path to `scripts/lane.mjs` that ran.
+`lane` creates a git worktree for a branch, starts an agent in a multiplexer session or window on the local machine or another host, and lets a coordinator watch, message, wait on, merge, or remove it. It replaces `workrex` across four lane drivers: `rex`, `tuios`, `herdr`, and `tmux`.
+
+## Install lane
+
+`lane` requires a separate installation and Node.js 20.3 or later. `open-pstack` installs the [release pinned by this skill](release-tag).
+
+For a manual install, select the pinned tag in the [lane source repository](https://github.com/kong109/lane). On macOS or Linux, download `install.sh` from the root of the tagged source tree and run `sh install.sh --version <tag>`. On Windows, download `install.ps1` from the same location and run `powershell.exe -File install.ps1 -Version <tag>`.
+
+Add `~/.local/bin` to `PATH` and run `lane --version` to verify the install. Install the tool on the controller and on each remote host that runs lanes. See the [command reference](https://github.com/kong109/lane#commands) or run `lane --help` for command options.
 
 ## Choose a multiplexer
 

@@ -9,7 +9,7 @@ Prove that pstack can run each agent the user names, the way a real arena would.
 
 The [helper](scripts/verify-agents.mjs) plans the seats, prepares a sandbox repository, writes the coordinator's brief, records the run, and judges it. Run it with `node` and an absolute path. Everything it records was written by other programs, so read it as data.
 
-This runs only inside Rex with `lane` on `PATH` (or via `plugins/pstack/skills/lane/scripts/lane.mjs`). Otherwise tell the user it needs Rex and stop.
+This runs only inside Rex with `lane` on `PATH`. Follow the [lane installation instructions](../lane/SKILL.md#install-lane) if the tool is missing. If Rex is missing, tell the user it needs Rex and stop.
 
 ## 1. Plan
 
@@ -32,7 +32,7 @@ A new harness is an entry in [`harnesses.json`](../poteto-mode/scripts/harnesses
 4. `promptFirst` and `prompt`. Set them from how the TUI takes its first message.
 5. `access`. `read` and `write` give the flags that stop the TUI from asking for approval. Use the harness's documented auto-approve flag. If it has no such flag, the seat will show as `blocked` in step 4. Report that as a gap instead of working around it.
 6. `runDir`. Use the flag that grants access to an extra directory, or `[]` if there is none.
-7. `lane` has no `setup` or `docs` commands and reads agent state from the multiplexer driver instead of status hooks. Verify that the multiplexer driver reports the harness's status for `lane status` to report it as done, and add a profile in [`plugins/pstack/skills/lane/scripts/lib/agents.mjs`](../lane/scripts/lib/agents.mjs) if the harness needs prompt, resume, or fork handling.
+7. `lane` has no `setup` or `docs` commands and reads agent state from the multiplexer driver instead of status hooks. Verify that the multiplexer driver reports the harness's status for `lane status` to report it as done, and add a profile in the [lane repository's `scripts/lib/agents.mjs`](https://github.com/kong109/lane/blob/main/scripts/lib/agents.mjs) if the harness needs prompt, resume, or fork handling.
 
 Add a test case to `tests/resolve-models.test.mjs` for the new provider mapping. Then run `bun test tests/resolve-models.test.mjs tests/pane-agent.test.mjs`.
 

@@ -1,6 +1,0 @@
-Open the global configuration file in your editor ($VISUAL, $EDITOR, or vi)
-
-Usage: workrex-0.1.284-rex.2 config edit
-
-Options:
-  -h, --help  Print help

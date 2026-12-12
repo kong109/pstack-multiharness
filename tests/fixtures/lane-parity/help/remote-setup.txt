@@ -1,9 +1,0 @@
-Install this workrex's node binary and the agents' status hooks on a remote
-
-Usage: workrex-0.1.284-rex.2 remote setup <NAME>
-
-Arguments:
-  <NAME>  Remote name from `remotes:` in the global config
-
-Options:
-  -h, --help  Print help

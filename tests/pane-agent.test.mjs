@@ -5,8 +5,6 @@ import {
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { isAbsolute, join } from "node:path";
-import { assertDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/contract.mjs";
-import { createTestDriver } from "../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs";
 import { worker, workerKickoff } from "../plugins/pstack/skills/poteto-mode/scripts/foreign-launch.mjs";
 import {
   askParent, briefText, close, closeFinished, detectMux, detectedMuxes, harnessArgs, launch, launchPrompt, list, main, nudgePrompt, panesRoot, peek, script, selfState, send, sh, waitFor,
@@ -65,20 +63,19 @@ function nextFrom(seq, counters, key, ...args) {
 }
 
 function makeDriver(id = "herdr", handlers = {}) {
-  const base = createTestDriver({
-    id,
-    available: handlers.available ?? true,
-    isCurrent: handlers.isCurrent ?? false,
-    adopt: handlers.adopt ?? undefined,
-  });
   const counters = new Map();
   const calls = { open: [], split: [], send: [], keys: [], capture: [], status: [], alive: [], close: [], adopt: [], isCurrent: [] };
   const live = new Set();
   let seq = 0;
 
   const driver = {
-    ...base,
     id,
+    async available(host) {
+      return typeof handlers.available === "function" ? handlers.available(host) : handlers.available ?? true;
+    },
+    async find() { return null; },
+    async epoch() { return "test-epoch"; },
+    reportsState() { return id !== "tmux"; },
     async open(host, opts) {
       const ref = handlers.open
         ? await nextFrom(handlers.open, counters, "open", host, opts)
@@ -154,7 +151,6 @@ function makeDriver(id = "herdr", handlers = {}) {
       return false;
     },
   };
-  assertDriver(driver);
   return { driver, calls, live };
 }
 
@@ -634,29 +630,29 @@ test("a second launch under a live name is refused", async () => {
   await expect(launch(options(), deps)).rejects.toThrow("already exists");
 });
 
-test("detectMux and detectedMuxes delegate to drivers/select.mjs", () => {
-  expect(detectMux({ HERDR_ENV: "1" })).toBe("herdr");
-  expect(detectMux({ TUIOS_ENV: "1" })).toBe("tuios");
-  expect(detectMux({}, "tuios")).toBe("tuios");
-  expect(() => detectMux({ HERDR_ENV: "1", TUIOS_ENV: "1" })).toThrow("pass --mux");
-  expect(() => detectMux({})).toThrow("not running inside a supported multiplexer");
+test("detectMux and detectedMuxes use the installed lane detector", async () => {
+  expect(await detectMux({ HERDR_ENV: "1" })).toBe("herdr");
+  expect(await detectMux({ TUIOS_ENV: "1" })).toBe("tuios");
+  expect(await detectMux({}, "tuios")).toBe("tuios");
+  await expect(detectMux({ HERDR_ENV: "1", TUIOS_ENV: "1" })).rejects.toThrow("pass --mux");
+  await expect(detectMux({})).rejects.toThrow("not running inside a supported multiplexer");
   const rex = { REX_SESSION: "session:x", REX_BLOCK: "block:y" };
-  expect(detectMux(rex)).toBe("rex");
-  expect(detectMux({ ...rex, HERDR_ENV: "1" })).toBe("herdr");
-  expect(detectMux({ ...rex, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
-  expect(() => detectMux({ ...rex, HERDR_ENV: "1", TUIOS_ENV: "1" })).toThrow("pass --mux tuios or --mux herdr");
+  expect(await detectMux(rex)).toBe("rex");
+  expect(await detectMux({ ...rex, HERDR_ENV: "1" })).toBe("herdr");
+  expect(await detectMux({ ...rex, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
+  await expect(detectMux({ ...rex, HERDR_ENV: "1", TUIOS_ENV: "1" })).rejects.toThrow("pass --mux tuios or --mux herdr");
   const rexBlockOnly = { REX_BLOCK: "block:y" };
-  expect(detectMux(rexBlockOnly)).toBe("rex");
-  expect(detectMux({ ...rexBlockOnly, HERDR_ENV: "1" })).toBe("herdr");
-  expect(detectMux({ ...rexBlockOnly, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
+  expect(await detectMux(rexBlockOnly)).toBe("rex");
+  expect(await detectMux({ ...rexBlockOnly, HERDR_ENV: "1" })).toBe("herdr");
+  expect(await detectMux({ ...rexBlockOnly, TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toBe("tmux");
 
-  expect(detectMux({ TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" })).toBe("tmux");
-  expect(() => detectMux({ HERDR_ENV: "1", TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" }))
-    .toThrow("multiple multiplexers detected in environment (herdr, tmux)");
+  expect(await detectMux({ TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" })).toBe("tmux");
+  await expect(detectMux({ HERDR_ENV: "1", TMUX: "/tmp/tmux-501/default,1,0", TMUX_PANE: "%0" }))
+    .rejects.toThrow("multiple multiplexers detected in environment (herdr, tmux)");
 
-  expect(detectedMuxes({})).toEqual([]);
-  expect(detectedMuxes({ HERDR_ENV: "1" })).toEqual(["herdr"]);
-  expect(detectedMuxes({ HERDR_ENV: "1", TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toEqual(["herdr", "tmux"]);
+  expect(await detectedMuxes({})).toEqual([]);
+  expect(await detectedMuxes({ HERDR_ENV: "1" })).toEqual(["herdr"]);
+  expect(await detectedMuxes({ HERDR_ENV: "1", TMUX: "/tmp/t,1,0", TMUX_PANE: "%0" })).toEqual(["herdr", "tmux"]);
 });
 
 test("launch uses selectDriver and refuses when the chosen driver is unavailable", async () => {
@@ -1781,15 +1777,17 @@ test("selfState rejects duplicate split siblings and cross-mux prefix collisions
 test("write launch via lane succeeds when process stdin is piped with text", () => {
   const dir = repo();
   const runnerScript = join(root, "piped-launch.mjs");
-  const testDriverUrl = new URL("../plugins/pstack/skills/lane/scripts/lib/drivers/test.mjs", import.meta.url).href;
   const paneAgentUrl = new URL("../plugins/pstack/skills/poteto-mode/scripts/pane-agent.mjs", import.meta.url).href;
   writeFileSync(runnerScript, `
-    import { createTestDriver } from ${JSON.stringify(testDriverUrl)};
     import { launch, close } from ${JSON.stringify(paneAgentUrl)};
-    const base = createTestDriver({ id: "rex", available: true });
     const live = new Set();
     const driver = {
-      ...base,
+      id: "rex",
+      async available() { return true; },
+      async find() { return null; },
+      async epoch() { return "test-epoch"; },
+      reportsState() { return true; },
+      async isCurrent() { return false; },
       async open() { const ref = "rex:ref:piped-1"; live.add(ref); return ref; },
       async alive(ref) { return live.has(ref); },
       async close(ref) { live.delete(ref); },
@@ -1821,7 +1819,7 @@ test("write launch via lane succeeds when process stdin is piped with text", () 
     timeout: 15_000,
   });
   expect(res.stderr).not.toContain("Cannot use --agent when stdin is piped");
-  expect(res.status).toBe(0);
+  expect({ code: res.status, stderr: res.stderr }).toEqual({ code: 0, stderr: "" });
   const parsed = JSON.parse(res.stdout);
   expect(parsed.out).toMatchObject({ name: "piped-a", launched: true });
   expect(parsed.closed).toMatchObject({ closed: true, worktree: { removed: true, branch: null } });

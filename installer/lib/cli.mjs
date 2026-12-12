@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { bundledPluginSource, stableDir, stagePlugin } from "./bundle.mjs";
 import { detect } from "./detect.mjs";
 import { HARNESSES } from "./harnesses.mjs";
-import { ensureLaneLauncher, launcherBinDir } from "./lane-launcher.mjs";
+import { bundledLaneEntries, ensureLaneInstallation, laneLauncherDest } from "./lane-install.mjs";
 import { describeStep, execute } from "./steps.mjs";
 
 const USAGE = `Usage: open-pstack [options]
@@ -86,12 +86,6 @@ async function chooseInteractively(detected, rl) {
   return pickByIds(tokens.map((t) => HARNESSES[Number(t) - 1]?.id ?? t));
 }
 
-export function laneLauncherDest(ctx) {
-  if (!ctx?.home) return null;
-  const platform = ctx.platform ?? process.platform;
-  return join(launcherBinDir(ctx), platform === "win32" ? "lane.cmd" : "lane");
-}
-
 export function formatPlan(selected, ctx, { dryRun = false, source = null } = {}) {
   const lines = [dryRun ? "\nPlanned steps (dry run, nothing will change):" : "\nPlanned steps:"];
   if (source) lines.push(`\nstage the bundled plugin: ${source} -> ${ctx.pluginDir}`);
@@ -100,7 +94,7 @@ export function formatPlan(selected, ctx, { dryRun = false, source = null } = {}
     for (const step of h.steps(ctx)) lines.push(`  ${describeStep(step)}`);
   }
   const dest = laneLauncherDest(ctx);
-  if (dest) lines.push(`\nwrite the lane launcher: ${dest}`);
+  if (dest) lines.push(`\ninstall the pinned lane release at ${dest} when needed`);
   return lines;
 }
 
@@ -122,11 +116,12 @@ function installHarness(harness, ctx, detected) {
   return { status: "ok" };
 }
 
-// The only variables the installer reads; nothing else is looked at or passed on.
 function readEnv() {
-  const { PATH, Path, PATHEXT, XDG_DATA_HOME, MINIMAX_DATA_DIR, VIBE_HOME, FREEHAND_HOME } = process.env;
-  const env = { PATH, Path, PATHEXT, XDG_DATA_HOME, MINIMAX_DATA_DIR, VIBE_HOME, FREEHAND_HOME };
-  return Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
+  const names = [
+    "PATH", "Path", "PATHEXT", "XDG_DATA_HOME", "MINIMAX_DATA_DIR", "VIBE_HOME", "FREEHAND_HOME",
+    "LOCALAPPDATA", "SystemRoot", "ComSpec", "TMPDIR", "TEMP", "TMP",
+  ];
+  return Object.fromEntries(names.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 }
 
 export async function main(argv) {
@@ -203,10 +198,18 @@ export async function main(argv) {
     }
   }
 
+  const installLane = () => {
+    console.log("\n== lane ==");
+    return ensureLaneInstallation(ctx);
+  };
+  const legacyEntries = needsBundle ? await bundledLaneEntries(ctx) : [];
+  const laneStatus = legacyEntries.length ? await installLane() : null;
+
   if (needsBundle) {
     console.log(`\nStaging the bundled plugin at ${ctx.pluginDir}`);
     try {
-      for (const warning of stagePlugin(source, ctx.pluginDir)) console.log(`  ${warning}`);
+      const add = laneStatus === "installed" ? [] : legacyEntries;
+      for (const warning of stagePlugin(source, ctx.pluginDir, { add })) console.log(`  ${warning}`);
     } catch (error) {
       console.error(`Could not stage the plugin at ${ctx.pluginDir}: ${error.message}`);
       return 1;
@@ -219,9 +222,8 @@ export async function main(argv) {
     results.push([h, installHarness(h, ctx, detected)]);
   }
 
-  if (laneLauncherDest(ctx) && results.some(([, r]) => r.status !== "failed")) {
-    console.log("\n== lane launcher ==");
-    ensureLaneLauncher(ctx);
+  if (!laneStatus && laneLauncherDest(ctx) && results.some(([, r]) => r.status !== "failed")) {
+    await installLane();
   }
 
   console.log("\nSummary");

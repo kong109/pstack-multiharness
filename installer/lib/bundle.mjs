@@ -1,5 +1,5 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const installerRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,10 +49,9 @@ const running = (pid) => {
 // manifest: a harness that loads every directory in the destination's parent
 // (Vibe does) never reads a leftover from an interrupted run as a second
 // pstack. `exclude` names top-level entries only, so a nested
-// directory of the same name is still copied. `add` copies entries from the
-// source into the fresh copy after it, which is how a runtime whose manifest
-// must sit at the plugin root gets one. Returns the warnings from removing the
-// scratch directories earlier runs left.
+// directory of the same name is still copied. `add` copies extra paths into the
+// fresh copy. These paths can be absolute or relative to the source. Returns
+// warnings from cleaning up earlier staging directories.
 export function stagePlugin(source, dest, { exclude = [], add = [] } = {}) {
   const keep = withoutNodeModules(source);
   const filter = (src) => keep(src) && !exclude.includes(relative(source, src).split(sep)[0]);
@@ -63,7 +62,7 @@ export function stagePlugin(source, dest, { exclude = [], add = [] } = {}) {
   try {
     cpSync(source, fresh, { recursive: true, filter });
     for (const { from, to } of add) {
-      const entry = join(source, from);
+      const entry = resolve(source, from);
       mkdirSync(dirname(join(fresh, to)), { recursive: true });
       cpSync(entry, join(fresh, to), { recursive: true, filter: withoutNodeModules(entry) });
     }

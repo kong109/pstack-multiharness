@@ -14,6 +14,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -31,6 +32,8 @@ const cli = join(repoRoot, "installer/bin/open-pstack.mjs");
 const readme = readFileSync(join(repoRoot, "README.md"), "utf8");
 const PLUGIN_DIR = "<pluginDir>";
 const AGY_PLUGIN_DIR = `${PLUGIN_DIR}-agy`;
+const laneTag = readFileSync(join(repoRoot, "plugins/pstack/skills/lane/release-tag"), "utf8").trim();
+const laneFilename = process.platform === "win32" ? "lane.cmd" : "lane";
 
 // README -> argv lists -----------------------------------------------------
 
@@ -201,9 +204,18 @@ function nodePath() {
 // USERPROFILE, and a .cmd shim launches through ComSpec, which needs SystemRoot.
 function userEnv(home, extra) {
   const windows = onWindows
-    ? { USERPROFILE: home, ComSpec: process.env.ComSpec, SystemRoot: process.env.SystemRoot, PATHEXT: process.env.PATHEXT }
+    ? { USERPROFILE: home, TEMP: home, TMP: home, ComSpec: process.env.ComSpec, SystemRoot: process.env.SystemRoot, PATHEXT: process.env.PATHEXT }
     : {};
-  return { HOME: home, ...windows, ...extra };
+  return { HOME: home, NODE_OPTIONS: `--import=${new URL("./fixtures/open-pstack-lane-download.mjs", import.meta.url).href}`, ...windows, ...extra };
+}
+
+function writeLaneLauncher(path, tag, { managed = false } = {}) {
+  const report = `lane ${tag.slice(1)} (fixture.mjs)`;
+  const lines = onWindows
+    ? ["@echo off", managed ? "rem pstack-lane-launcher" : "rem user launcher", `echo ${report}`]
+    : ["#!/bin/sh", managed ? "# pstack-lane-launcher" : "# user launcher", `printf '%s\\n' '${report}'`];
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${lines.join(onWindows ? "\r\n" : "\n")}\n`, { mode: 0o755 });
 }
 
 // Each stub records its argv as one JSON line and exits with its code. On
@@ -235,7 +247,7 @@ function writeStubs(root, bin, log, exitCodes) {
 // the CLI passes on (SystemRoot, on Windows), so a staged path reaches a .cmd
 // shim unchanged only if each argument is escaped for cmd.exe. The stubs sit in
 // a directory with a space and &, as a home like C:\Users\Jane Doe can put them.
-function sandbox(exitCodes = {}, extraEnv = {}) {
+function sandbox(exitCodes = {}, extraEnv = {}, { laneOnPath = true } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "open-pstack-")));
   const home = join(root, "home");
   const xdg = join(root, "x d&g^%SystemRoot%");
@@ -245,6 +257,7 @@ function sandbox(exitCodes = {}, extraEnv = {}) {
   for (const dir of [home, xdg, bin]) mkdirSync(dir);
   writeFileSync(log, "");
   writeStubs(root, bin, log, exitCodes);
+  if (laneOnPath) writeLaneLauncher(join(bin, laneFilename), laneTag);
   const env = userEnv(home, {
     PATH: [bin, dirname(nodePath())].join(delimiter),
     XDG_DATA_HOME: xdg,
@@ -258,6 +271,73 @@ function sandbox(exitCodes = {}, extraEnv = {}) {
   const argvs = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   const calls = () => argvs().map((argv) => argv.join(" "));
   return { root, home, xdg, minimax, env, open, argvs, calls, staged: join(xdg, "open-pstack", "pstack") };
+}
+
+function laneSandbox({ downloadFails = false } = {}) {
+  const s = sandbox({}, {}, { laneOnPath: false });
+  const launcher = join(s.home, ".local", "bin", laneFilename);
+  const file = onWindows ? "install.ps1" : "install.sh";
+  const requestLog = join(s.root, "lane-downloads.log");
+  const installer = join(s.root, file);
+  const payload = join(s.root, "publish-lane.mjs");
+  writeFileSync(requestLog, "");
+  const dataHome = onWindows ? join(s.home, "AppData", "Local") : s.xdg;
+  if (onWindows) s.env.LOCALAPPDATA = dataHome;
+  writeFileSync(payload, `import { mkdirSync, copyFileSync, chmodSync, realpathSync } from "node:fs";
+    import { homedir } from "node:os";
+    import { join, dirname } from "node:path";
+    if (process.argv[2] !== ${JSON.stringify(laneTag)}) process.exit(1);
+    const home = process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME;
+    const dataHome = process.platform === "win32" ? process.env.LOCALAPPDATA : process.env.XDG_DATA_HOME;
+    if (!home || realpathSync(home) !== realpathSync(${JSON.stringify(s.home)}) || dataHome !== ${JSON.stringify(dataHome)}) {
+      throw new Error("release installer did not receive the CLI's home and data directory");
+    }
+    const launcher = join(homedir(), ".local", "bin", ${JSON.stringify(laneFilename)});
+    mkdirSync(dirname(launcher), { recursive: true });
+    copyFileSync(${JSON.stringify(join(s.root, laneFilename))}, launcher);
+    chmodSync(launcher, 0o755);
+  `);
+  writeLaneLauncher(join(s.root, laneFilename), laneTag, { managed: true });
+  if (onWindows) {
+    const callerModules = join(s.root, "caller modules");
+    mkdirSync(callerModules);
+    s.env.PsMoDuLePaTh = callerModules;
+    writeFileSync(installer, `param([string]$Version)
+Get-Command Expand-Archive -ErrorAction Stop | Out-Null
+node '${payload.replaceAll("'", "''")}' $Version
+exit $LASTEXITCODE
+`);
+  } else {
+    writeFileSync(installer, `test "$1" = --version || exit 1\nexec node "${payload}" "$2"\n`);
+  }
+  s.env.PATH += delimiter + (onWindows ? join(s.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0") : "/bin");
+  Object.assign(s.env, {
+    LANE_FIXTURE_REQUESTS: requestLog,
+    LANE_FIXTURE_URL: `https://raw.githubusercontent.com/kong109/lane/refs/tags/${laneTag}/${file}`,
+    ...(downloadFails ? {} : { LANE_FIXTURE_INSTALLER: installer }),
+  });
+  return { ...s, launcher, installer, downloads: () => readFileSync(requestLog, "utf8").trim().split("\n").filter(Boolean) };
+}
+
+function seedBundledLane({ root, staged, launcher }) {
+  const entry = join(staged, "skills", "lane", "scripts", "lane.mjs");
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, `console.log(\`lane 0.9.181 (\${process.argv[1]})\`);\n`);
+  const runner = join(root, "find-bundled-lane.mjs");
+  writeFileSync(runner, `import { existsSync } from "node:fs";
+    import { spawnSync } from "node:child_process";
+    const entry = ${JSON.stringify(entry)};
+    if (!existsSync(entry)) {
+      console.error("no pstack install with lane found");
+      process.exit(1);
+    }
+    process.exitCode = spawnSync(process.execPath, [entry, ...process.argv.slice(2)], { stdio: "inherit" }).status;
+  `);
+  mkdirSync(dirname(launcher), { recursive: true });
+  writeFileSync(launcher, onWindows
+    ? `@echo off\r\nrem pstack-lane-launcher\r\nnode "${runner}" %*\r\nexit /b %ERRORLEVEL%\r\n`
+    : `#!/bin/sh\n# pstack-lane-launcher\nexec node "${runner}" "$@"\n`, { mode: 0o755 });
+  return { entry, runner };
 }
 
 describe("open-pstack CLI", () => {
@@ -389,7 +469,7 @@ describe("open-pstack CLI", () => {
     expect(r.code).toBe(0);
     expect(r.out).toContain("claude plugin install pstack@pstack-multiharness");
     expect(r.out).toContain(`muse plugins install ${s.staged}`);
-    expect(r.out).toContain(`write the lane launcher: ${launcherDest}`);
+    expect(r.out).toContain(`install the pinned lane release at ${launcherDest} when needed`);
     expect(s.calls()).toEqual([]);
     expect(readdirSync(s.home)).toEqual([]);
     expect(readdirSync(s.xdg)).toEqual([]);
@@ -398,9 +478,120 @@ describe("open-pstack CLI", () => {
 
     const kimiOnly = s.open("--only", "kimi", "--dry-run");
     expect(kimiOnly.code).toBe(0);
-    expect(kimiOnly.out).toContain(`write the lane launcher: ${launcherDest}`);
+    expect(kimiOnly.out).toContain(`install the pinned lane release at ${launcherDest} when needed`);
     expect(readdirSync(s.home)).toEqual([]);
     expect(existsSync(launcherDest)).toBe(false);
+  });
+
+  run("installs into the CLI's home and reuses its launcher off PATH", () => {
+    const s = laneSandbox();
+    try {
+      const first = s.open("--only", "pi");
+      expect(first.code).toBe(0);
+      expect(first.out).toContain(`lane ${laneTag}: installed at ${s.launcher}`);
+      const content = readFileSync(s.launcher);
+      const modified = statSync(s.launcher).mtimeMs;
+      expect(content.toString()).toContain(`lane ${laneTag.slice(1)} (fixture.mjs)`);
+      const second = s.open("--only", "pi");
+      expect(second.code).toBe(0);
+      expect(second.out).toContain(`lane ${laneTag}: already installed at ${s.launcher}`);
+      expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL]);
+      expect(readFileSync(s.launcher)).toEqual(content);
+      expect(statSync(s.launcher).mtimeMs).toBe(modified);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  run("keeps an existing bundled lane working after a failed upgrade and drops it after a successful retry", () => {
+    const s = laneSandbox({ downloadFails: true });
+    try {
+      const { entry, runner } = seedBundledLane(s);
+      const prior = spawnSync(nodePath(), [runner, "--version"], { env: s.env, encoding: "utf8" });
+      expect(prior.status).toBe(0);
+      const first = s.open("--only", "skills");
+      expect(first.code).toBe(0);
+      expect(first.out).toContain("installer download returned HTTP 404");
+      expect(first.out).toMatch(/Summary\r?\n\s+skills\s+ok/);
+      expect(existsSync(join(s.staged, "skills", "lane", "release-tag"))).toBe(true);
+      const retained = spawnSync(nodePath(), [runner, "--version"], { env: s.env, encoding: "utf8" });
+      expect({ status: retained.status, stdout: retained.stdout, stderr: retained.stderr }).toEqual({
+        status: 0, stdout: prior.stdout, stderr: "",
+      });
+
+      s.env.LANE_FIXTURE_INSTALLER = s.installer;
+      const second = s.open("--only", "skills");
+      expect(second.code).toBe(0);
+      expect(second.out).toContain(`lane ${laneTag}: installed at ${s.launcher}`);
+      expect(existsSync(entry)).toBe(false);
+      expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL, s.env.LANE_FIXTURE_URL]);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  run("upgrades the managed lane when PATH and the home use different names for the same directory", () => {
+    const s = laneSandbox();
+    try {
+      const homeLink = join(s.root, "linked-home");
+      symlinkSync(s.home, homeLink, onWindows ? "junction" : "dir");
+      s.env[onWindows ? "USERPROFILE" : "HOME"] = homeLink;
+      s.env.PATH = [dirname(s.launcher), s.env.PATH].join(delimiter);
+      writeLaneLauncher(s.launcher, "v0.0.0", { managed: true });
+      const result = s.open("--only", "pi");
+      expect(result.code).toBe(0);
+      expect(result.out).toContain(`lane ${laneTag}: installed at ${join(homeLink, ".local", "bin", laneFilename)}`);
+      expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL]);
+      expect(readFileSync(s.launcher, "utf8")).toContain(`lane ${laneTag.slice(1)} (fixture.mjs)`);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  run("replaces an older plugin-managed lane launcher", () => {
+    const s = laneSandbox();
+    try {
+      writeLaneLauncher(s.launcher, "v0.0.0", { managed: true });
+      const result = s.open("--only", "pi");
+      expect(result.code).toBe(0);
+      expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL]);
+      expect(readFileSync(s.launcher, "utf8")).toContain(`lane ${laneTag.slice(1)} (fixture.mjs)`);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  run("keeps an unmanaged lane launcher with one message and no download", () => {
+    const s = laneSandbox();
+    try {
+      writeLaneLauncher(s.launcher, "v0.0.0");
+      const content = readFileSync(s.launcher);
+      const result = s.open("--only", "pi");
+      expect(result.code).toBe(0);
+      expect(result.out.split(/\r?\n/).filter((line) => line.includes("launcher"))).toEqual([
+        `  lane: kept unmanaged launcher at ${s.launcher}`,
+      ]);
+      expect(s.downloads()).toEqual([]);
+      expect(readFileSync(s.launcher)).toEqual(content);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  run("reports a failed lane download and still reports the successful harness install", () => {
+    const s = laneSandbox({ downloadFails: true });
+    try {
+      const result = s.open("--only", "pi");
+      expect(result.code).toBe(0);
+      expect(result.out).toContain("lane installation failed (installer download returned HTTP 404)");
+      expect(result.out).toContain("Run by hand:");
+      expect(result.out).toContain(s.env.LANE_FIXTURE_URL);
+      expect(result.out).toMatch(/Summary\r?\n\s+pi\s+ok/);
+      expect(s.downloads()).toEqual([s.env.LANE_FIXTURE_URL]);
+      expect(existsSync(s.launcher)).toBe(false);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
   });
 
   run("no terminal and no flags exits 2 with usage", () => {
@@ -594,7 +785,7 @@ describe("open-pstack CLI", () => {
       filter: (src) => !src.split(sep).includes("node_modules"),
     });
     const r = spawnSync(nodePath(), [join(pkg, "bin/open-pstack.mjs"), "--only", "skills"], {
-      env: userEnv(s.home, { PATH: dirname(nodePath()), XDG_DATA_HOME: s.xdg }),
+      env: s.env,
       encoding: "utf8",
     });
     expect(r.status).toBe(0);

@@ -109,7 +109,7 @@ test("renders the sheet into the page with escaped data and no placeholder left"
 });
 
 class Node {
-  constructor(tag) { Object.assign(this, { tag, attrs: {}, children: [], listeners: {}, text: "", value: "", checked: false, selected: false, disabled: false }); }
+  constructor(tag) { Object.assign(this, { tag, style: { setProperty(key, value) { this[key] = value; } }, attrs: {}, children: [], listeners: {}, text: "", value: "", checked: false, selected: false, disabled: false }); }
   setAttribute(name, value) { this.attrs[name] = String(value); if (name === "value") this.value = String(value); if (name === "disabled") this.disabled = true; }
   removeAttribute(name) { delete this.attrs[name]; if (name === "disabled") this.disabled = false; }
   append(...kids) { this.children.push(...kids); }
@@ -139,7 +139,11 @@ function mount(text, store = new Map(), dir = scratch()) {
 function mountHtml(html, text, store = new Map()) {
   const script = /<script>\r?\n([\s\S]*)\r?\n<\/script>/.exec(html)[1];
   const root = new Node("root");
-  for (const id of ["meta", "legend", "preset", "preset-note", "undo", "clip-badge", "slot-status", "roles", "changes", "out", "reset", "copy", "status"]) { const n = new Node("div"); n.setAttribute("id", id); root.append(n); }
+  for (const [, id] of html.split("<script>")[0].matchAll(/\bid="([^"]+)"/g)) {
+    const n = new Node("div");
+    n.setAttribute("id", id);
+    root.append(n);
+  }
   const context = {
     document: { getElementById: (id) => root.find(id), createElement: (tag) => new Node(tag), createTextNode: (t) => Object.assign(new Node("#text"), { text: t }) },
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
@@ -151,20 +155,53 @@ function mountHtml(html, text, store = new Map()) {
   const tick = (id) => { const n = at(id); n.checked = !n.checked; n.fire("change"); };
   const message = () => at("out").textContent;
   const role = (name) => parseMessage(message()).next.split("\n").find((l) => l.startsWith(`${name}:`));
-  const roleIndex = (name) => parseSheet(text).roles.findIndex((r) => r.role === name);
+  const roles = root.findAll(n => n.tag === "article");
+  const roleIndex = (name) => roles.findIndex(n => n.attrs["aria-label"] === name);
   const efforts = (ri, si) => ["low", "medium", "high", "xhigh", "max", "ultra"].filter((e) => root.find(`e-${ri}-${si}-${e}`));
   const buttons = (label) => root.buttons(label);
   const press = (label, nth = 0) => root.buttons(label)[nth].fire("click");
   const rolesText = () => at("roles").textContent;
   const options = (id) => at(id).children.map((c) => c.text);
   const selected = (id) => at(id).children.find((c) => c.selected)?.text;
-  return { options, selected, at, choose, tick, message, role, roleIndex, efforts, buttons, press, rolesText, findAll: (pred) => root.findAll(pred), has: (id) => Boolean(root.find(id)), click: (id) => at(id).fire("click"), next: () => parseMessage(message()).next };
+  return { options, selected, at, choose, tick, message, role, roleIndex, roles, efforts, buttons, press, rolesText, findAll: (pred) => root.findAll(pred), has: (id) => Boolean(root.find(id)), click: (id) => at(id).fire("click"), next: () => parseMessage(message()).next };
 }
 
 test("the page writes an unchanged sheet back byte for byte", () => {
   const page = mount(pageSheet);
   expect(page.message()).toContain("changes: 0");
   expect(page.next()).toBe(pageSheet);
+});
+
+test("review compares only changed roles and undo steps through individual edits", () => {
+  const page = mount(sheet);
+  expect(page.at("review").textContent).toBe("Review");
+  page.choose("m-0-0", "sonnet");
+  page.tick("e-0-0-medium");
+  expect(page.at("review").textContent).toBe("Review (1)");
+  const rows = page.at("changes").children;
+  expect(rows).toHaveLength(1);
+  expect(rows[0].children.map(c => c.textContent)).toEqual(["feature", "opus@high", "sonnet@medium"]);
+  page.click("undo");
+  expect(page.role("feature")).toBe("feature: sonnet@high");
+  page.click("undo");
+  expect(page.next()).toBe(sheet);
+  expect(page.at("changes").children).toHaveLength(0);
+  expect(page.at("undo").disabled).toBe(true);
+});
+
+test("the slot menu and summary track panel size across edits and undo", () => {
+  const page = mount(sheet);
+  const count = page.buttons("Copy").length;
+  expect(page.at("summary").textContent).toBe(`User sheet · ${page.roles.length} roles · ${count} slots`);
+  expect(page.at("more-1-0").attrs.popovertarget).toBe("menu-1-0");
+  expect(page.at("menu-1-0").buttons("Repeat")).toHaveLength(1);
+  page.press("Repeat");
+  expect(page.at("summary").textContent).toContain(`${count + 1} slots`);
+  expect(page.at("role-1").textContent).toContain("3 slots");
+  page.click("undo");
+  expect(page.at("summary").textContent).toContain(`${count} slots`);
+  expect(page.at("role-1").textContent).toContain("2 slots");
+  expect(page.next()).toBe(sheet);
 });
 
 test("switching a slot to another provider writes its model bare and keeps a supported effort", () => {
@@ -585,6 +622,7 @@ feature: opus
 arena runners: gpt-6-astra, sonnet
 swarm workers: sonnet@low
 bug-fix: opus@low
+retired role: sonnet
 default effort: medium
 `;
 
@@ -638,11 +676,13 @@ test("loading a preset fills the roles it names and keeps the rest", () => {
   expect(page.role("arena runners")).toBe("arena runners: gpt-6-astra@medium, sonnet@medium");
   expect(page.role("swarm workers")).toBe("swarm workers: sonnet@low");
   expect(page.role("perf-issue")).toBe("perf-issue: opus->claude@medium");
-  expect(page.message()).toContain("changes: 3");
+  expect(page.role("reduce runners")).toBe("reduce runners: gpt-6-astra@medium, sonnet@medium");
+  expect(page.message()).toContain("changes: 5");
+  expect(page.role("bug-fix")).toBe("bug-fix: opus@low");
   expect(page.at("preset-note").textContent).toBe(
-    "Loaded user/mid. Not in the preset, kept as is: perf-issue. Not on this sheet, skipped: bug-fix.");
+    "Loaded user/mid. Not in the preset, kept as is: perf-issue. Not on this sheet, skipped: retired role.");
   const pasted = parseMessage(page.message());
-  expect(planApply(sheet, pasted.next, pasted.base).changes.map((c) => c.role)).toEqual(["feature", "arena runners", "swarm workers"]);
+  expect(planApply(sheet, pasted.next, pasted.base).changes.map((c) => c.role)).toEqual(["feature", "arena runners", "swarm workers", "bug-fix", "reduce runners"]);
   page.choose("preset", "1");
   expect(page.role("feature")).toBe("feature: gpt-6.1-sol@ultra");
   page.click("reset");
@@ -691,7 +731,7 @@ test("effort pills render visually hidden checkbox inputs and toggle on and off 
 
 test("copy and paste clone slot configs independently across single and panel slots", () => {
   const page = mount(pageSheet);
-  const totalSlots = parseSheet(pageSheet).roles.reduce((sum, r) => sum + r.slots.length, 0);
+  const totalSlots = page.findAll(n => n.className === "slot").length;
   expect(page.buttons("Copy")).toHaveLength(totalSlots);
   expect(page.buttons("Paste")).toHaveLength(totalSlots);
   expect(page.buttons("Apply all")).toHaveLength(totalSlots);
@@ -704,7 +744,7 @@ test("copy and paste clone slot configs independently across single and panel sl
   expect(page.next()).toBe(pageSheet);
 
   // Copy judgment and prose slot 2: gpt-6.1-sol->codex@high (last slot on pageSheet).
-  const srcIndex = totalSlots - 1;
+  const srcIndex = 7;
   page.press("Copy", srcIndex);
   expect(page.buttons("Copy")[srcIndex].attrs["data-copied"]).toBe("true");
   expect(page.at("clip-badge").textContent).toBe("Copied: gpt-6.1-sol->codex@high");
@@ -742,11 +782,11 @@ test("copy and paste clone slot configs independently across single and panel sl
 
 test("apply all propagates a slot config across every role while keeping panel slot counts", () => {
   const page = mount(pageSheet);
-  const totalSlots = parseSheet(pageSheet).roles.reduce((sum, r) => sum + r.slots.length, 0);
-  const lastSlot = totalSlots - 1; // judgment and prose #2: gpt-6.1-sol->codex@high
+  const totalSlots = page.findAll(n => n.className === "slot").length;
+  const lastSlot = 7; // judgment and prose #2: gpt-6.1-sol->codex@high
 
   page.press("Apply all", lastSlot);
-  expect(page.at("slot-status").textContent).toBe(`Applied gpt-6.1-sol->codex@high to all ${totalSlots} entries across 6 roles.`);
+  expect(page.at("slot-status").textContent).toBe(`Applied gpt-6.1-sol->codex@high to all ${totalSlots} entries across ${page.roles.length} roles.`);
   expect(page.role("feature")).toBe("feature: gpt-6.1-sol->codex@high");
   expect(page.role("arena runners")).toBe("arena runners: gpt-6.1-sol->codex@high, gpt-6.1-sol->codex@high");
   expect(page.role("swarm workers")).toBe("swarm workers: gpt-6.1-sol->codex@high");
@@ -763,7 +803,7 @@ test("apply all propagates a slot config across every role while keeping panel s
   // The resulting message must be accepted by planApply.
   const pasted = parseMessage(page.message());
   const plan = planApply(pageSheet, pasted.next, pasted.base);
-  expect(plan.changes).toHaveLength(6);
+  expect(plan.changes).toHaveLength(page.roles.length);
 
   // Apply all from an alias slot (inherit-parent) also works across every role.
   const aliasPage = mount(pageSheet);
@@ -773,7 +813,7 @@ test("apply all propagates a slot config across every role while keeping panel s
   expect(aliasPage.role("arena runners")).toBe("arena runners: inherit-parent, inherit-parent");
   expect(aliasPage.role("judgment and prose")).toBe("judgment and prose: inherit-parent, inherit-parent");
   const aliasPasted = parseMessage(aliasPage.message());
-  expect(planApply(pageSheet, aliasPasted.next, aliasPasted.base).changes).toHaveLength(5);
+  expect(planApply(pageSheet, aliasPasted.next, aliasPasted.base).changes).toHaveLength(page.roles.length - 1);
 });
 
 test("undo reverts paste, apply all, and preset loads, and reset clears undo", () => {
@@ -807,4 +847,54 @@ test("undo reverts paste, apply all, and preset loads, and reset clears undo", (
   expect(page.next()).toBe(sheet);
   expect(page.at("undo").disabled).toBe(true);
   expect(page.at("slot-status").textContent).toBe("");
+});
+
+test("absent reviewer roles inherit one slot each and only edited defaults become overrides", () => {
+  const page = mount(sheet);
+  expect(page.next()).toBe(sheet);
+  expect(page.findAll(n => n.className === "info")).toHaveLength(page.roles.length);
+  for (const name of ["thermos reviewers", "no-comments reviewer"]) {
+    const ri = page.roleIndex(name);
+    expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+    expect(page.at(`menu-${ri}-0`).buttons("Repeat")).toHaveLength(0);
+    expect(page.role(name)).toBeUndefined();
+    page.tick(`e-${ri}-0-high`);
+    const { next, base } = parseMessage(page.message());
+    expect(planApply(sheet, next, base).text).toBe(sheet + name + ": opus@high\n");
+    expect(() => planApply(sheet + name + ": opus@max\n", next, base)).toThrow("changed");
+    page.click("undo");
+    expect(page.next()).toBe(sheet);
+  }
+  const source = sheet + "thermos reviewers: sonnet@low\nno-comments reviewer: opus@high\n";
+  const existing = mount(source);
+  expect(existing.roles).toHaveLength(page.roles.length);
+  expect(existing.selected(`m-${existing.roleIndex("thermos reviewers")}-0`)).toBe("Sonnet");
+  expect(existing.next()).toBe(source);
+  expect(() => planApply(sheet, sheet + "unknown: opus\n", sheet + "# inherited unknown: fable\n")).toThrow("refused");
+});
+
+test("Reduce inherits the Arena panel until edited and can be resized independently", () => {
+  const page = mount(sheet);
+  const ri = page.roleIndex("reduce runners");
+  expect(ri).toBeGreaterThan(-1);
+  expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+  expect(page.role("reduce runners")).toBeUndefined();
+  page.at(`menu-${ri}-0`).buttons("Repeat")[0].fire("click");
+  expect(page.role("arena runners")).toBe("arena runners: opus@xhigh, gpt-6.1-sol@xhigh");
+  const { base, next } = parseMessage(page.message());
+  const applied = planApply(sheet, next, base);
+  expect(applied.changes.map(c => c.role)).toEqual(["reduce runners"]);
+  expect(resolveRole(applied.text, "reduce runners")).toHaveLength(3);
+  expect(resolveRole(applied.text, "arena runners")).toHaveLength(2);
+});
+
+test("coordinators use one strongest slot on older maps and can be edited separately", () => {
+  const source = sheet + "strongest judgment: opus@max\njudgment and prose: sonnet@high\n";
+  const page = mount(source);
+  const ri = page.roleIndex("coordinators");
+  expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+  expect(page.at(`menu-${ri}-0`).buttons("Repeat")).toHaveLength(0);
+  page.tick(`e-${ri}-0-high`);
+  const { base, next } = parseMessage(page.message());
+  expect(planApply(source, next, base).text).toBe(source + "coordinators: opus@high\n");
 });

@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { checkForeignTarget } from "../../poteto-mode/scripts/foreign-launch.mjs";
 import { detectedMuxes } from "../../poteto-mode/scripts/pane-agent.mjs";
 import { resolveRole } from "../../poteto-mode/scripts/resolve-models.mjs";
-import { parseSheet, allRoleLabels, slotText } from "./sheet.mjs";
+import { parseSheet, allRoleLabels, declaredRoles, roleDefaults, slotText } from "./sheet.mjs";
 
 const { native } = JSON.parse(readFileSync(new URL("../../poteto-mode/scripts/providers.json", import.meta.url), "utf8"));
 
@@ -31,28 +31,59 @@ export function planApply(current, next, base) {
   const disk = new Map(parseSheet(current).roles.map((r) => [r.role, r]));
   const rendered = parseSheet(base);
   const wanted = parseSheet(next);
+  const declared = declaredRoles(current);
+  const defaults = roleDefaults(native);
+  // Only a default explicitly shown by the page can become a new override.
+  const seen = new Set(rendered.roles.map(r => r.role));
+  for (const [, row] of base.matchAll(/^# inherited (.+)$/gm)) {
+    const role = parseSheet(row).roles[0];
+    if (!role || !defaults.has(role.role) || seen.has(role.role)) {
+      throw new Error(`refused: unknown or repeated inherited role: ${row}`);
+    }
+    seen.add(role.role);
+    rendered.roles.push({ ...role, line: null });
+  }
   const names = (sheet) => sheet.roles.map((r) => r.role).join("|");
   if (names(rendered) !== names(wanted)) {
     throw new Error("refused: the pasted sheet's roles differ from the roles the page rendered (added, removed or reordered roles)");
   }
   const lines = current.split("\n");
+  const additions = [];
   const changes = [];
   const drifted = [];
   rendered.roles.forEach((role, i) => {
     if (fmt(role) === fmt(wanted.roles[i])) return;
+    const line = `${role.role}: ${fmt(wanted.roles[i])}`;
+    if (role.line === null) {
+      if (declared.has(role.role)) {
+        drifted.push(role.role);
+        return;
+      }
+      additions.push(line);
+      changes.push({ role: role.role, from: `inherited ${fmt(role)}`, to: fmt(wanted.roles[i]) });
+      return;
+    }
     const there = disk.get(role.role);
     if (!there || fmt(there) !== fmt(role)) {
       drifted.push(role.role);
       return;
     }
-    const line = `${role.role}: ${fmt(wanted.roles[i])}`;
     lines[there.line] = lines[there.line].endsWith("\r") ? `${line}\r` : line;
     changes.push({ role: role.role, from: fmt(there), to: fmt(wanted.roles[i]) });
   });
   if (drifted.length) {
     throw new Error(`refused: ${drifted.join(", ")} changed in the file after the page was rendered. Render the page again and redo those edits.`);
   }
-  const text = lines.join("\n");
+  let text = lines.join("\n");
+  if (additions.length) {
+    const eol = current.includes("\r\n") ? "\r\n" : "\n";
+    if (text && !text.endsWith("\n")) text += eol;
+    text += additions.join(eol) + eol;
+  }
+  return { changes, text, foreign: validateMapping(text) };
+}
+
+export function validateMapping(text) {
   let foreign = false;
   for (const role of allRoleLabels(text)) {
     for (const { harness = native, model, effort } of resolveRole(text, role)) {
@@ -63,7 +94,7 @@ export function planApply(current, next, base) {
       checkForeignTarget(role, { harness, model: model ?? "inherit-parent", effort });
     }
   }
-  return { changes, text, foreign };
+  return foreign;
 }
 
 export async function apply({ message, dryRun = false, env = process.env, log = console.log }) {

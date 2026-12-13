@@ -4,6 +4,8 @@ import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from
 import { join } from "node:path";
 import { type Static, Type } from "typebox";
 
+import { checkoutName } from "../skills/poteto-mode/scripts/worktree-name.mjs";
+
 export const worktreeSchema = Type.Object({ repo: Type.String(), path: Type.String(), branch: Type.String(), base: Type.String(), owner: Type.Optional(Type.String()) });
 export type Worktree = Static<typeof worktreeSchema>;
 
@@ -15,12 +17,16 @@ function git(cwd: string, args: string[], input?: string): string {
   return r.stdout.trim();
 }
 
-export function planWorktree(cwd: string, agentId: string): Worktree {
+export function agentWorktreeName(cwd: string, agentId: string, description: string) {
+  return checkoutName(cwd, `agent-${agentId}`, { description });
+}
+
+export function planWorktree(cwd: string, agentId: string, description = ""): Worktree {
   const repo = git(cwd, ["rev-parse", "--show-toplevel"]);
   return {
     repo,
     owner: randomUUID(),
-    path: join(repo, ".claude", "worktrees", `agent-${agentId}`),
+    path: join(repo, ".claude", "worktrees", agentWorktreeName(cwd, agentId, description)),
     branch: `worktree-agent-${agentId}`,
     base: git(repo, ["rev-parse", "HEAD"]),
   };

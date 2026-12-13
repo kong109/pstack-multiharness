@@ -14,6 +14,7 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/how` | walk through how a subsystem works |
 | `/why` | investigate why something was built this way (parallel multi-MCP evidence) |
 | `/architect` | settle types and module shape before writing code that crosses a function boundary |
+| `/reduce` | compare independent reductions in Arena, preserve behavior and verify the smallest maintainable implementation |
 | `/arena` | run N parallel attempts at the same task and pick the best parts |
 | `/interrogate` | have three different models try to break a diff |
 | `/automate-me` | draft your own personal -mode skill from recent transcripts |
@@ -37,7 +38,7 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/ketchup-video` | get the `/ketchup` catch-up as a short silent video of slides, with the calls waiting on you as text under it |
 | `/setup-pstack` | configure pstack per-role model choices |
 | `/pstack-preset` | save the current role mapping as a named project or user preset |
-| `/pstack-effort` | edit the role mapping as a page with a provider, model, harness, and effort choice per slot, then apply it |
+| `/pstack-effort` | edit role assignments, save user or project presets, delete user presets, and review and apply a user default or project map |
 | `/pstack-verify-agents` | check that pstack runs the given agents end to end in Rex and `lane`, add a new harness, and fix what fails |
 | `/poteto-help` | answer a question about pstack with the prompt to send and the file the answer came from |
 | `/unslop` | clean up writing by removing AI tells |

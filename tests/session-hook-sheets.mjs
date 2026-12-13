@@ -85,6 +85,10 @@ export const sessionHookValues = [
 ];
 
 export const roleCases = [
+  { name: "a legacy lead model", sheet: "strongest judgment: a-1@high\n", roles: ["coordinators: a-1@high", "strongest judgment: a-1@high"] },
+  { name: "a separate coordinator", sheet: "judgment and prose: a-1\nstrongest judgment: b-2@max\ncoordinators: b-2@high\n", roles: ["coordinators: b-2@high", "judgment and prose: a-1", "strongest judgment: b-2@max"] },
+  { name: "an older Arena lineup", sheet: "arena runners: a-1, b-2@high\n", roles: ["arena runners: a-1, b-2@high", "reduce runners: a-1, b-2@high"] },
+  { name: "independent Reduce seats", sheet: "reduce runners: b-2, b-2\narena runners: a-1, b-2@high\n", roles: ["arena runners: a-1, b-2@high", "reduce runners: b-2, b-2"] },
   { name: "a model ID", sheet: "bug-fix: muse-wonder-1.0\n", roles: ["bug-fix: muse-wonder-1.0"] },
   { name: "two model IDs", sheet: "bug-fix: a-1, b-2\n", roles: ["bug-fix: a-1, b-2"] },
   { name: "a known effort suffix", sheet: "bug-fix: muse-wonder-1.0@xhigh\n", roles: ["bug-fix: muse-wonder-1.0@xhigh"] },

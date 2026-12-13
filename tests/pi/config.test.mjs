@@ -129,6 +129,9 @@ test("a sheet committed at the git root replaces the agent sheet, from a subdire
     mkdirSync(deep, { recursive: true });
     expect(readSheet(agent, deep)?.piModels.get("opus")).toBe("project/model");
     expect(readSheet(agent, repo)?.piModels.get("opus")).toBe("project/model");
+    mkdirSync(join(repo, ".pstack"));
+    writeFileSync(join(repo, ".pstack", "models.md"), "bug-fix: fable@high\n");
+    expect(readSheet(agent, deep)?.text).toContain("bug-fix: fable@high");
     // Without a working directory the agent sheet stands, as before.
     expect(readSheet(agent)?.piModels.get("opus")).toBe("agent/model");
   } finally {

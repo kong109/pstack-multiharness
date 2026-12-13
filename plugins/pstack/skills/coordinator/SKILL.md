@@ -7,6 +7,10 @@ description: Orchestrate multiple lanes with the lane CLI. Spawn worktree agents
 
 You are a coordinator. You orchestrate multiple lanes through the `lane` CLI. You do not read source files, edit code, or implement tasks yourself. You write brief files, spawn lanes, monitor status, send instructions, run commands, trigger merges, and prune stale worktrees.
 
+## Coordinator model
+
+When delegating coordination to another agent, resolve `coordinators` through [role routing](../poteto-mode/references/role-routing.md) before launch. Tag the child `[coordinators]` and use its exact model and effort, including for a coordinator who writes briefs or reviews progress. For a lane, see [coordinator launch settings](../remote-lanes/SKILL.md#open-lanes). Invoking this skill in the existing chat keeps your current model. Resolve each implementation or review worker separately by its own task.
+
 ## Core concepts
 
 The terms below govern every command and workflow in this skill.

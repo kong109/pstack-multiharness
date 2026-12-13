@@ -263,7 +263,7 @@ describe("worktree isolation", () => {
     const git = gitRepo(w.cwd);
     const result = await pi.call("agent", { description: "w", prompt: "x", isolation: "worktree" }, ctx);
     const id = result.details.agentId;
-    const path = join(w.cwd, ".claude", "worktrees", `agent-${id}`);
+    const path = join(w.cwd, ".claude", "worktrees", `wo-agent-${id}`);
     expect(w.invocations()[0].cwd).toBe(path);
     expect(resultText(result)).toContain("no changes; removed");
     expect(existsSync(path)).toBe(false);
@@ -275,7 +275,7 @@ describe("worktree isolation", () => {
     const git = gitRepo(w.cwd);
     const result = await pi.call("agent", { description: "w", prompt: "x", isolation: "worktree" }, ctx);
     const id = result.details.agentId;
-    const path = join(w.cwd, ".claude", "worktrees", `agent-${id}`);
+    const path = join(w.cwd, ".claude", "worktrees", `wo-agent-${id}`);
     expect(resultText(result)).toContain(`worktree: ${path} (branch worktree-agent-${id})`);
     expect(existsSync(join(path, "new-file"))).toBe(true);
     expect(git("branch", "--list", `worktree-agent-${id}`)).toContain(`worktree-agent-${id}`);
@@ -286,7 +286,7 @@ describe("worktree isolation", () => {
     const { w, pi, ctx } = setup({ script: { default: [{ touch: "partial" }, { exit: 3 }] } });
     gitRepo(w.cwd);
     const result = await pi.call("agent", { description: "w", prompt: "x", isolation: "worktree" }, ctx);
-    const path = join(w.cwd, ".claude", "worktrees", `agent-${result.details.agentId}`);
+    const path = join(w.cwd, ".claude", "worktrees", `wo-agent-${result.details.agentId}`);
     expect(result.details.status).toBe("failed");
     expect(resultText(result)).toContain(`worktree: ${path} (branch worktree-agent-${result.details.agentId})`);
     expect(existsSync(join(path, "partial"))).toBe(true);

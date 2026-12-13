@@ -1,4 +1,23 @@
+import { existsSync, readFileSync } from "node:fs";
 import { parseEntry } from "../../poteto-mode/scripts/resolve-models.mjs";
+
+const catalog = new URL("../../../models.json", import.meta.url);
+const policy = existsSync(catalog) ? JSON.parse(readFileSync(catalog, "utf8")) : {};
+export const panelRoles = (policy.roles ?? []).filter(r => Array.isArray(policy.tiers[r.models])).map(r => r.role);
+export const available = policy.available ?? [];
+
+export function roleDefaults(native) {
+  const tiers = policy[native]?.default ? policy[native] : policy.tiers;
+  return new Map((policy.roles ?? []).map(({ role, models }) => {
+    const value = Array.isArray(models) ? models : tiers[models];
+    return [role, [value].flat().join(", ")];
+  }));
+}
+
+// An empty or malformed override still occupies its name. Never append a duplicate.
+export function declaredRoles(text) {
+  return new Set(text.split(/\r?\n/).filter(line => line.includes(":")).map(line => line.split(":", 1)[0].trim()));
+}
 
 const NOT_ROLES = new Set(["default effort", "session hook"]);
 

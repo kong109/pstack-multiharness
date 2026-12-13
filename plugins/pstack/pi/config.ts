@@ -132,7 +132,10 @@ export function projectRoot(cwd: string): string {
 }
 
 function projectSheetFile(cwd: string): string | undefined {
-  const file = join(projectRoot(cwd), ".claude", "pstack-models.md");
+  const root = projectRoot(cwd);
+  const shared = join(root, ".pstack", "models.md");
+  if (existsSync(shared)) return shared;
+  const file = join(root, ".claude", "pstack-models.md");
   return existsSync(file) ? file : undefined;
 }
 

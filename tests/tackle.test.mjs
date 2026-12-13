@@ -97,16 +97,31 @@ function walkFiles(dir) {
 }
 
 describe("tackle CLI", () => {
+  test("retains existing worktrees on resume and prefixes new paths with the project ID", () => {
+    const r = makeRun([115], { repo: "org/ZovaChart", worktreeDir: join(root, "legacy") });
+    expect(status(r.dir).worktree).toBe(join(r.run.worktreeDir, "zc115-owner"));
+    mkdirSync(join(r.run.worktreeDir, "115"), { recursive: true });
+    mkdirSync(join(r.run.worktreeDir, "live"));
+    r.write("115/handin-1.json", handin(1, sha("a")));
+    const state = status(r.dir);
+    expect(state.worktree).toBe(join(r.run.worktreeDir, "115"));
+    expect(state.lanes.live).toBe(join(r.run.worktreeDir, "live"));
+    expect(state.lanes.gates).toBe(join(r.run.worktreeDir, "zc115-gates"));
+    r.run.projectId = "../";
+    r.saveRun();
+    expect(status(r.dir).error).toContain("projectId");
+  });
+
   test("walks one issue from fix to merge", () => {
     const r = makeRun();
     expect([status(r.dir).next, status(r.dir).issue, status(r.dir).round]).toEqual(["fix", 11, 1]);
-    expect(status(r.dir).worktree).toBe(join(r.run.worktreeDir, "11"));
+    expect(status(r.dir).worktree).toBe(join(r.run.worktreeDir, "sa11-owner"));
     r.write("11/handin-1.json", handin(1, sha("a")));
     expect(status(r.dir).next).toBe("verify");
     expect(status(r.dir).lanes).toEqual({
-      gates: join(r.run.worktreeDir, "gates"),
-      live: join(r.run.worktreeDir, "live"),
-      regression: join(r.run.worktreeDir, "regression"),
+      gates: join(r.run.worktreeDir, "sa11-gates"),
+      live: join(r.run.worktreeDir, "sa11-live"),
+      regression: join(r.run.worktreeDir, "sa11-regression"),
     });
     r.write("11/review-1.json", review(1, sha("a"), "FAIL", [actOn]));
     expect([status(r.dir).next, status(r.dir).round, status(r.dir).strikes]).toEqual(["rework", 2, 1]);
@@ -292,7 +307,7 @@ describe("tackle CLI", () => {
     expect(html).toMatch(/<title>sample-app issues #11 #12 #13<\/title>/);
     expect(html).toMatch(/Stopped at #12/);
     expect(html).toMatch(/Why the run stopped at #12/);
-    expect(html).toContain(`still on disk at <code>${join(r.run.worktreeDir, "12")}</code>`);
+    expect(html).toContain(`still on disk at <code>${join(r.run.worktreeDir, "sa12-owner")}</code>`);
     expect(html).toMatch(/Kept the &lt;legacy&gt; path/);
     expect(html).toMatch(/href="https:\/\/github\.com\/example-org\/sample-app\/issues\/40"/);
     expect(html).toMatch(/Filed <a [^>]*issues\/77/);
@@ -328,7 +343,7 @@ describe("tackle CLI", () => {
 
     let q = tackle("queue", repo);
     expect(q.queue.map((e) => e.runId)).toEqual(["run-03", "run-01", "run-02"]);
-    expect([q.next, q.runDir, q.pr, q.worktree]).toEqual(["land", early.dir, 3, join(early.run.worktreeDir, "land")]);
+    expect([q.next, q.runDir, q.pr, q.worktree]).toEqual(["land", early.dir, 3, join(early.run.worktreeDir, "sapr3-land")]);
 
     early.run.final = { pr: 3, url: "u", commit: sha("f") };
     early.saveRun();

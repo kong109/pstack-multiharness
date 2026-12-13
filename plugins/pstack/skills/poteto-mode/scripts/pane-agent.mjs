@@ -7,6 +7,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
+import { checkoutName } from "./worktree-name.mjs";
 import { loadLaneApi } from "../../lane/release.mjs";
 import { NAME, fill, checkForeignRequest, protocolPointer, withWorkerKickoff } from "./foreign-launch.mjs";
 import { harnesses } from "./resolve-models.mjs";
@@ -169,11 +170,11 @@ function git(cwd, args) {
 const branchTip = (repo, branch) => sh("git", ["-C", repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).stdout.trim();
 
 // Branched from the committed HEAD, so the worker never sees the caller's uncommitted changes.
-function planWorktree(name, from) {
+function planWorktree(name, from, options) {
   const common = git(from, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (basename(common) !== ".git") throw new Error(`${from} is not in a repository with a .git directory, so it cannot get a worktree; pass --in-place`);
   const repo = dirname(common);
-  const handle = `pstack-${name}`;
+  const handle = checkoutName(from, name, options);
   const tree = {
     repo,
     path: `${repo}__worktrees/${handle}`,
@@ -900,7 +901,7 @@ export async function launch(options, deps) {
 
   ownedPrivateDir(panesRoot(env));
   // A nested agent cannot create a worktree from inside a Codex sandbox, and its child needs its uncommitted edits, so it runs in place.
-  const worktree = access === "write" && !inPlace && !self ? planWorktree(name, resolve(cwd)) : null;
+  const worktree = access === "write" && !inPlace && !self ? planWorktree(name, resolve(cwd), options) : null;
   let state = null;
   try {
     mkdirSync(run, { recursive: true });
@@ -1155,6 +1156,7 @@ export async function main(argv, deps = {}) {
     args: rest,
     options: {
       name: { type: "string" }, harness: { type: "string" }, model: { type: "string" }, effort: { type: "string" },
+      pr: { type: "string" }, issue: { type: "string" },
       brief: { type: "string" }, cwd: { type: "string" }, access: { type: "string" }, mux: { type: "string" },
       "timeout-ms": { type: "string" }, "no-wait": { type: "boolean" }, text: { type: "string" },
       keys: { type: "string" }, keep: { type: "boolean" }, discard: { type: "boolean" }, finished: { type: "boolean" }, "in-place": { type: "boolean" }, answer: { type: "string" }, run: { type: "string" },

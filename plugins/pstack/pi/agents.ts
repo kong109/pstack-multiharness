@@ -15,7 +15,7 @@ import { RexChild, rexSession } from "./rex-child.ts";
 import { t3Brief, T3_ENV_REMOVED, T3Child, t3Host, t3Session, type T3Task } from "./t3-child.ts";
 import { loadAgentTypes } from "./agent-files.ts";
 import { checkEffort, DEPTH_FLAG, GENERAL_PURPOSE, InvalidValueError, projectRoot, PSTACK_STATE_DIR, readSheet, resolveModel, type Settings } from "./config.ts";
-import { ensureWorktree, planWorktree, settleWorktree, type Worktree, worktreeSchema } from "./worktree.ts";
+import { agentWorktreeName, ensureWorktree, planWorktree, settleWorktree, type Worktree, worktreeSchema } from "./worktree.ts";
 
 const STATUS_KEY = "pstack-agents";
 // Claude Code lets agents nest three layers below the main session and withholds
@@ -289,7 +289,7 @@ export class AgentRunner {
       : "rpc";
     const isolated = params.isolation === "worktree";
     const hostIsolates = isolated && (host === "t3" || host === "orca");
-    const worktree = isolated && !hostIsolates ? planWorktree(ctx.cwd, id) : undefined;
+    const worktree = isolated && !hostIsolates ? planWorktree(ctx.cwd, id, params.description) : undefined;
     const identity: AgentIdentity = {
       id,
       description: params.description,
@@ -396,7 +396,7 @@ export class AgentRunner {
     if (orca) {
       const child = new OrcaChild(command, interactiveArgs, {
         session: workspace ? { ...orca, worktree: { id: workspace } } : orca,
-        create: identity.hostWorktree && !workspace ? { name: `agent-${identity.id}`, onWorktree } : undefined,
+        create: identity.hostWorktree && !workspace ? { name: agentWorktreeName(identity.cwd, identity.id, identity.description), onWorktree } : undefined,
         title: `${identity.description} (${identity.id})`,
         cwd: identity.cwd,
         env: { ...env, PI_CODING_AGENT_DIR: this.settings.agentDir },

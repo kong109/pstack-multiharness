@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, unlinkSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -11,8 +12,8 @@ export function presetDirectory(scope, project = process.cwd(), home = homedir()
   throw new Error("Scope must be user or project");
 }
 
-function presetPath(directory, name) {
-  if (!/^[a-z0-9]+(?:[-.][a-z0-9]+)*$/.test(name) || name.length > 64 ||
+export function presetPath(directory, name) {
+  if (typeof name !== "string" || !/^[a-z0-9]+(?:[-.][a-z0-9]+)*$/.test(name) || name.length > 64 ||
       /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/.test(name)) {
     throw new Error("Preset name must be a portable lowercase name, at most 64 characters");
   }
@@ -41,11 +42,25 @@ export function listPresets(directory) {
 }
 
 export function savePreset(directory, name, source, replace = false) {
+  return saveMapping(directory, name, readFileSync(source, "utf8"), replace);
+}
+
+export function saveMapping(directory, name, mapping, replace = false) {
   const target = presetPath(directory, name);
-  const text = snapshot(readFileSync(source, "utf8"));
+  const text = snapshot(mapping);
   mkdirSync(directory, { recursive: true });
   writeFileSync(target, text, { flag: replace ? "w" : "wx" });
   return target;
+}
+
+export const revision = text => createHash("sha256").update(text).digest("hex");
+
+export function deletePreset(directory, name, expected) {
+  const target = presetPath(directory, name);
+  if (!lstatSync(target).isFile() || revision(readFileSync(target)) !== expected) {
+    throw new Error("The preset changed. Reload before deleting it.");
+  }
+  unlinkSync(target);
 }
 
 export function applyPreset(directory, name, target, replace = false) {

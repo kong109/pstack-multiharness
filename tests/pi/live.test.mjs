@@ -279,7 +279,7 @@ suite("pstack on live pi", () => {
         );
         const file = await parent.sessionFile();
         const clean = agentByDescription(file, "wt-clean").at(-1);
-        const prefix = join(work, ".claude", "worktrees", "agent-");
+        const prefix = join(work, ".claude", "worktrees", "wo-agent-");
         expect(clean.agent.worktree.path.startsWith(prefix)).toBe(true);
         const [cleanResult] = parent.toolResults("agent", cleanFrom);
         expect(textOf(cleanResult)).toContain(`worktree: ${clean.agent.worktree.path} (no changes; removed)`);

@@ -51,6 +51,12 @@ function ModelSheet([string[]] $lines) {
         $value[$key] = $line.Substring($colon + 1).Trim([char[]]" `t")
         if ($key.Equals('panel vendors', [System.StringComparison]::Ordinal) -and $value[$key].Equals('any', [System.StringComparison]::Ordinal)) { $anyVendor = $true }
     }
+    if (-not $value.ContainsKey('coordinators') -and $value.ContainsKey('strongest judgment')) {
+        $value['coordinators'] = $value['strongest judgment']
+    }
+    if (-not $value.ContainsKey('reduce runners') -and $value.ContainsKey('arena runners')) {
+        $value['reduce runners'] = $value['arena runners']
+    }
     $problems = ''
     foreach ($role in $models.roles.role) {
         if (-not $value.ContainsKey($role)) { $problems += "; missing role ``$role``" }

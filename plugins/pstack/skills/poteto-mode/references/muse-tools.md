@@ -45,8 +45,8 @@ Skills name Claude defaults (a single-role default for code/prose/judgment, a wo
 
 - Single-model roles: your primary Muse model (for example `muse-wonder-full-1.0`).
 - Roles that default to the Claude worker model (`feature, refactoring`): your fast Muse model (for example `muse-wonder-full-1.0`).
-- Roles that default to the strongest Claude model (`strongest judgment`): your strongest Muse model (for example `muse-wonder-full-1.0`).
-- Diverse-model panels (`arena`, `interrogate`): the adversarial signal comes from model diversity, so use the distinct Muse models available to you. A good default panel is `muse-wonder-full-1.0`. Muse serves one model family, so vary reasoning effort across the panel too and note in the verdict that diversity was reduced.
+- Roles that default to the strongest Claude model (`coordinators`, `strongest judgment`): your strongest Muse model (for example `muse-wonder-full-1.0`).
+- Diverse-model panels (`arena`, `reduce`, `interrogate`): the adversarial signal comes from model diversity, so use the distinct Muse models available to you. A good default panel is `muse-wonder-full-1.0`. Muse serves one model family, so vary reasoning effort across the panel too and note in the verdict that diversity was reduced.
 
 Pass a role's model where the dispatch takes one: a Workflow child's `model`, or the session model when the dispatch has no model field. `subagent_spawn` takes an agent definition, not a model, so a role dispatched that way runs on the session's model and effort; a Workflow child takes both (see Subagent policy). `inherit-parent` or `auto` omits `model`.
 

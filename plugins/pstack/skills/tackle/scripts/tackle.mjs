@@ -2,6 +2,8 @@
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
+import { projectId, worktreeName } from '../../poteto-mode/scripts/worktree-name.mjs';
+
 const MAX_STRIKES = 3;
 const VERDICTS = ['PASS', 'PASS+NOTES', 'FAIL'];
 const CATEGORIES = { 'act-on': 'Act on', consider: 'Consider', noted: 'Noted' };
@@ -146,6 +148,8 @@ function load(dir) {
   const run = readJson(file);
   need(run, file, { repo: 'string', runId: 'string', base: 'string', branch: 'string', worktreeDir: 'string', issues: 'array' });
   if (!isAbsolute(run.worktreeDir)) fail(file, '"worktreeDir" must be an absolute path');
+  if (run.projectId !== undefined && (typeof run.projectId !== 'string' || !/^[a-z0-9]{2}$/.test(run.projectId)))
+    fail(file, '"projectId" must be two lowercase letters or digits');
   if (!run.issues.length) fail(file, '"issues" is empty');
   run.issues.forEach((it, i) => {
     const where = `${file} issues[${i}]`;
@@ -176,11 +180,19 @@ function load(dir) {
   return { run, issues };
 }
 
+// Keep existing paths on resume. Shared verification checkouts belong to the run's first issue.
+function worktree(run, role, issue = run.issues[0].number) {
+  const old = join(run.worktreeDir, role === 'owner' ? String(issue) : role);
+  if (existsSync(old)) return old;
+  const ref = role === 'land' ? { pr: run.landing.pr } : { issue };
+  return join(run.worktreeDir, worktreeName(run.projectId ?? projectId(run.repo), role, ref));
+}
+
 function status({ run, issues }) {
   const summary = issues.map((i) => ({ issue: i.meta.number, state: i.state, rounds: i.rounds.length, strikes: i.strikes }));
   if (run.final) return { outcome: 'merged', next: 'done', issues: summary };
   if (run.abort) return { outcome: 'aborted', next: 'stopped', issue: run.abort.issue, reason: run.abort.reason, issues: summary };
-  const wt = (name) => join(run.worktreeDir, name);
+  const wt = (name) => worktree(run, name);
   const cur = issues.find((i) => i.state !== 'merged');
   if (!cur && !run.landing) return { outcome: 'running', next: 'land', issues: summary };
   if (!cur) {
@@ -191,7 +203,7 @@ function status({ run, issues }) {
   }
   const { meta, rounds, state, ...step } = cur;
   const lanes = step.next === 'verify' ? { lanes: { gates: wt('gates'), live: wt('live'), regression: wt('regression') } } : {};
-  return { outcome: 'running', issue: meta.number, ...step, worktree: wt(String(meta.number)), ...lanes, issues: summary };
+  return { outcome: 'running', issue: meta.number, ...step, worktree: worktree(run, 'owner', meta.number), ...lanes, issues: summary };
 }
 
 function queue(repoDir) {
@@ -226,7 +238,7 @@ function queue(repoDir) {
     url: run.landing.url,
     head: run.landing.head,
     approvedAt: run.landing.approvedAt,
-    worktree: join(run.worktreeDir, 'land'),
+    worktree: worktree(run, 'land'),
     ...(run.landing.blocked && { blocked: run.landing.blocked.reason }),
   }));
   const [first] = entries;
@@ -482,7 +494,7 @@ function abortSlide(run, issues) {
       }</div>
       <div><h3>Where things stand</h3><ul class="plain">
         <li>Run branch <code>${esc(run.branch)}</code> holds ${merged.length ? merged.map((i) => `#${i.meta.number}`).join(', ') : 'no merged issues'}. It is not merged to ${esc(run.base)}.</li>
-        ${work ? `<li>PR ${a(work.url, `#${work.pr}`)} for #${run.abort.issue} is open with its verdicts. Its worktree is still on disk at <code>${esc(join(run.worktreeDir, String(run.abort.issue)))}</code>.</li>` : ''}
+        ${work ? `<li>PR ${a(work.url, `#${work.pr}`)} for #${run.abort.issue} is open with its verdicts. Its worktree is still on disk at <code>${esc(worktree(run, 'owner', run.abort.issue))}</code>.</li>` : ''}
         <li>${unstarted.length ? `Not started: ${unstarted.map((i) => `#${i.meta.number}`).join(', ')}.` : 'No later issues were waiting.'}</li>
       </ul></div>
     </div>

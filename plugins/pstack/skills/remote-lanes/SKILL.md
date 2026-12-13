@@ -17,7 +17,7 @@ Check each host in the `hosts` table once before opening lanes, because a lane c
 - Confirm the `tackle` skill is installed on each host.
 - Confirm the owner's pstack model sheet is present in the user config on each host. A repository's `.pstack/models.md` is untracked, so a fresh remote checkout falls back to the user sheet.
 - Create `~/lanes` on each host with `mkdir -p ~/lanes` for status files.
-- Verify `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml` defines the `hosts` table, `github.author`, `github.reviewer`, and the agent profile with model, effort, and `--permission-mode auto` in `args`. Check your own session model as well, because it is separate from the lane profile.
+- Verify `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml` defines the `hosts` table, `github.author`, `github.reviewer`, and the intended agent profiles. For unattended Claude profiles check `--permission-mode auto` in `args`. Check your own session model as well, because it is separate from the lane profile.
 
 ## Write the brief
 
@@ -34,6 +34,10 @@ Start from [templates/lane-brief.md](templates/lane-brief.md). Include these ite
 - The status file path under `~/lanes/` and its line vocabulary (`START`, `PR`, `MERGED`, `LANDING`, `DONE`, `STOPPED`).
 
 ## Open lanes
+
+Use a short lowercase handle for each new worktree. Start with the two-character project ID from `~/.agents/pstack/project-ids.json` (lowercase repository key), falling back to the repository’s first two word initials or the first two letters of one word. Append `pr<number>` for a PR, the issue number for issue work, or nothing for unnumbered work. Finish with a hyphen and a unique label. For SampleApp use `sapr7-d`, `sa7-d`, or `sa-d`. Use the first assigned issue for a shared batch. Pass `--name <handle>` when the branch differs. Keep the original handle when reopening.
+
+Resolve `coordinators` through [role routing](../poteto-mode/references/role-routing.md) in the originating project before launching each delegated lead. Use the resolved harness, model and exact effort for `profile`. Check the profile’s actual launch arguments. If no profile matches, use the [coordinator command helper](../coordinator/scripts/lane-agent.mjs) from the originating checkout, e.g. `profile=$(node /path/to/coordinator/scripts/lane-agent.mjs --session codex)` for a Codex parent. Use its output as a single quoted `--agent` value and preserve required host-specific launch options. Stop on resolution failure. Never substitute a prose role or a generic profile.
 
 Set `handle`, `host`, `profile`, and `brief` for each lane, then start it with `lane add`.
 

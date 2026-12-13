@@ -50,9 +50,9 @@ Each tier question below writes every role in its row. The panel row's roles eac
 | Tier | Roles |
 | --- | --- |
 | Default | `bug-fix`, `perf-issue`, `hillclimb`, `judgment and prose`, `swarm workers`, `thermos reviewers`, `no-comments reviewer` |
-| Strongest | `strongest judgment` |
+| Strongest | `coordinators`, `strongest judgment` |
 | Worker | `feature, refactoring` |
-| Panel | `arena runners`, `arena cross-judge pool`, `interrogate reviewers` |
+| Panel | `arena runners`, `reduce runners`, `arena cross-judge pool`, `interrogate reviewers` |
 
 ## Question sequence
 

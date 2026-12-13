@@ -47,10 +47,10 @@ Vibe loads pstack as a native plugin. Its manifest registers each skill as `psta
 
 Claude Code model aliases are not Vibe model aliases. Vibe names a model in a `[[models]]` entry of `config.toml`, and `agents.spawn` has no model field: a child runs on the session's model, or on the `active_model` of the agent configuration its `config_name` names.
 
-- The model sheet is `${VIBE_HOME:-~/.vibe}/pstack-models.md`. Vibe loads no sheet by itself, so reference it from `AGENTS.md` in that directory to have it in every session. Before a skill that needs a role model (`arena`, `interrogate`, `no-comments`, `poteto-mode`, `swarm`, `thermos`), read it.
+- The model sheet is `${VIBE_HOME:-~/.vibe}/pstack-models.md`. Vibe loads no sheet by itself, so reference it from `AGENTS.md` in that directory to have it in every session. Before a skill that needs a role model (`arena`, `interrogate`, `no-comments`, `poteto-mode`, `reduce`, `swarm`, `thermos`), read it.
 - Express a role's model as an agent configuration under `${VIBE_HOME:-~/.vibe}/agents/` whose `active_model` names an alias from `config.toml`, and pass that configuration's name as `config_name`. There is no per-call model or effort field.
 - Roles that default to the worker model (`feature, refactoring`): the worker model the user chose.
-- Roles that default to the strongest model (`strongest judgment`): the strongest model the user chose.
-- Diverse-model panels (`arena`, `interrogate`): the adversarial signal comes from model diversity, so spawn each panel member from a configuration on a different model. If only one model is configured, report that diversity was reduced.
+- Roles that default to the strongest model (`coordinators`, `strongest judgment`): the strongest model the user chose.
+- Diverse-model panels (`arena`, `reduce`, `interrogate`): the adversarial signal comes from model diversity, so spawn each panel member from a configuration on a different model. If only one model is configured, report that diversity was reduced.
 
 `/setup-pstack` writes the sheet. On Vibe, list the aliases in `config.toml` and write only those.

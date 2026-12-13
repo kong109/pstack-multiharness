@@ -468,13 +468,13 @@ test("a write launch runs in a new lane worktree of the committed HEAD, and clos
   writeFileSync(join(dir, "a.txt"), "uncommitted\n");
   const { driver, calls } = doneDriver("herdr");
   const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
-  const out = await launch(options({ access: "write", cwd: dir }), deps);
-  const tree = `${dir}__worktrees/pstack-arena-a`;
+  const out = await launch(options({ access: "write", cwd: dir, pr: "115" }), deps);
+  const tree = `${dir}__worktrees/repr115-arena-a`;
   expect(out).toMatchObject({ verdict: "done", worktree: tree, route: "lane" });
-  expect(savedState().worktree).toMatchObject({ path: tree, branch: "pstack/arena-a", lane: "pstack-arena-a", opened: true });
+  expect(savedState().worktree).toMatchObject({ path: tree, branch: "pstack/arena-a", lane: "repr115-arena-a", opened: true });
   const laneJsonPath = join(gitIn(tree, "rev-parse", "--git-dir"), "lane.json");
   expect(existsSync(laneJsonPath)).toBe(true);
-  expect(JSON.parse(readFileSync(laneJsonPath, "utf8"))).toMatchObject({ handle: "pstack-arena-a", branch: "pstack/arena-a", mux: "herdr" });
+  expect(JSON.parse(readFileSync(laneJsonPath, "utf8"))).toMatchObject({ handle: "repr115-arena-a", branch: "pstack/arena-a", mux: "herdr" });
   expect(calls.open[0].opts.cwd).toBe(tree);
   expect(readFileSync(join(tree, "a.txt"), "utf8")).toBe("committed\n");
   expect(gitIn(tree, "branch", "--show-current")).toBe("pstack/arena-a");
@@ -490,7 +490,7 @@ test("close keeps a dirty worktree and a committed branch's worktree while closi
   const { driver, calls } = doneDriver("herdr");
   const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
   await launch(options({ access: "write", cwd: dir }), deps);
-  const tree = `${dir}__worktrees/pstack-arena-a`;
+  const tree = `${dir}__worktrees/re-arena-a`;
   writeFileSync(join(tree, "a.txt"), "worker edit\n");
   const dirtyClosed = await close("arena-a", {}, deps);
   expect(dirtyClosed).toMatchObject({ closed: true, kept: null, worktree: { path: tree, removed: false, branch: "pstack/arena-a" } });
@@ -504,7 +504,7 @@ test("close keeps a dirty worktree and a committed branch's worktree while closi
   });
   const depsB = { driverFor: driverMap({ herdr: driverB.driver }), env: herdrEnv(), clock: fakeClock() };
   await launch(options({ access: "write", cwd: dir, name: "arena-b" }), depsB);
-  const second = `${dir}__worktrees/pstack-arena-b`;
+  const second = `${dir}__worktrees/re-arena-b`;
   gitIn(second, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "work");
   const committedClosed = await close("arena-b", {}, depsB);
   expect(committedClosed).toMatchObject({ closed: true, kept: null, worktree: { path: second, removed: false, branch: "pstack/arena-b" } });
@@ -518,7 +518,7 @@ test("close --discard removes a worktree with uncommitted changes and commits, a
   const { driver } = doneDriver("herdr");
   const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
   await launch(options({ access: "write", cwd: dir }), deps);
-  const tree = `${dir}__worktrees/pstack-arena-a`;
+  const tree = `${dir}__worktrees/re-arena-a`;
   gitIn(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "work");
   gitIn(tree, "switch", "-q", "-c", "release");
   writeFileSync(join(tree, "a.txt"), "worker edit\n");
@@ -546,7 +546,7 @@ test("a relaunch under a name whose worktree or branch is left over is refused b
   const { driver } = doneDriver("herdr");
   const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
   await launch(options({ access: "write", cwd: dir }), deps);
-  writeFileSync(join(`${dir}__worktrees/pstack-arena-a`, "a.txt"), "worker edit\n");
+  writeFileSync(join(`${dir}__worktrees/re-arena-a`, "a.txt"), "worker edit\n");
   await close("arena-a", {}, deps);
 
   const again = doneDriver("herdr");
@@ -554,7 +554,7 @@ test("a relaunch under a name whose worktree or branch is left over is refused b
     .rejects.toThrow("left from an earlier arena-a");
   expect(again.calls.open).toEqual([]);
   expect(existsSync(runDir())).toBe(false);
-  expect(readFileSync(join(`${dir}__worktrees/pstack-arena-a`, "a.txt"), "utf8")).toBe("worker edit\n");
+  expect(readFileSync(join(`${dir}__worktrees/re-arena-a`, "a.txt"), "utf8")).toBe("worker edit\n");
 });
 
 test("a write launch from a subdirectory starts in the same subdirectory of its worktree", async () => {
@@ -565,7 +565,7 @@ test("a write launch from a subdirectory starts in the same subdirectory of its 
   gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "pkg");
   const { driver } = doneDriver("herdr");
   await launch(options({ access: "write", cwd: join(dir, "pkg") }), { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() });
-  expect(savedState().cwd).toBe(`${dir}__worktrees/pstack-arena-a/pkg`);
+  expect(savedState().cwd).toBe(`${dir}__worktrees/re-arena-a/pkg`);
   expect(readFileSync(join(runDir(), "agent.sh"), "utf8")).toContain("cd 'pkg' && exec ");
 });
 
@@ -606,7 +606,7 @@ test("a failed write launch removes its worktree and branch", async () => {
   const { driver } = makeDriver("herdr", { open: () => { throw new Error("no codex"); } });
   await expect(launch(options({ access: "write", cwd: dir }), { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() }))
     .rejects.toThrow("no codex");
-  expect(existsSync(`${dir}__worktrees/pstack-arena-a`)).toBe(false);
+  expect(existsSync(`${dir}__worktrees/re-arena-a`)).toBe(false);
   expect(branches(dir)).toEqual(["main"]);
 });
 
@@ -1380,14 +1380,14 @@ test("in Rex a write agent's worktree comes from lane add and close hands it bac
   });
   const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
   const out = await launch(options({ access: "write", cwd: dir }), deps);
-  const tree = `${dir}__worktrees/pstack-arena-a`;
+  const tree = `${dir}__worktrees/re-arena-a`;
   expect(out).toMatchObject({ verdict: "done", result: "lane done\n", worktree: tree, route: "lane" });
   expect(calls.open).toHaveLength(1);
   expect(calls.split).toHaveLength(0);
   expect(savedState().ids.pane).toBe(calls.open[0].ref);
-  expect(savedState().worktree).toMatchObject({ path: tree, lane: "pstack-arena-a", opened: true });
+  expect(savedState().worktree).toMatchObject({ path: tree, lane: "re-arena-a", opened: true });
   const laneJsonPath = join(gitIn(tree, "rev-parse", "--git-dir"), "lane.json");
-  expect(JSON.parse(readFileSync(laneJsonPath, "utf8"))).toMatchObject({ handle: "pstack-arena-a", mux: "rex", session: calls.open[0].ref });
+  expect(JSON.parse(readFileSync(laneJsonPath, "utf8"))).toMatchObject({ handle: "re-arena-a", mux: "rex", session: calls.open[0].ref });
   expect((await close("arena-a", {}, deps)).worktree).toEqual({ path: tree, removed: true, branch: null });
   expect(calls.close.at(-1).session).toBe(calls.open[0].ref);
   expect(existsSync(tree)).toBe(false);
@@ -1408,7 +1408,7 @@ test("a lane write launch follows a custom worktree_dir in .lane.yaml and preser
     status: () => { write("result.md", "r\n"); return obs("done", { at: 4000 }); },
   });
   const deps = { driverFor: driverMap({ rex: driver }), env: rexEnv(), clock: fakeClock() };
-  const tree = join(elsewhere, "pstack-arena-a");
+  const tree = join(elsewhere, "re-arena-a");
   const out = await launch(options({ access: "write", cwd: join(dir, "pkg") }), deps);
   expect(out).toMatchObject({ verdict: "done", worktree: tree, route: "lane" });
   expect(savedState().worktree.path).toBe(tree);
@@ -2028,7 +2028,7 @@ test("write launch fails cleanly before creating worktree or pane when .lane.yam
       .rejects.toThrow(/has no pane that runs the requested agent \(codex\)/);
     expect(calls.open).toEqual([]);
     expect(calls.split).toEqual([]);
-    expect(existsSync(`${dir}__worktrees/pstack-${name}`)).toBe(false);
+    expect(existsSync(`${dir}__worktrees/re-${name}`)).toBe(false);
     expect(branches(dir)).toEqual(["main"]);
     expect(existsSync(runDir(name))).toBe(false);
   }
@@ -2202,7 +2202,7 @@ test("mixed .lane.yaml layout targets only the <agent> pane and rejects multiple
   await expect(launch(options({ name: "double-a", harness: "codex", model: "gpt-6.1-sol", access: "write", cwd: dir }), deps2))
     .rejects.toThrow(/multiple panes running the requested agent \(codex\)/);
   expect(second.calls.open).toEqual([]);
-  expect(existsSync(`${dir}__worktrees/pstack-double-a`)).toBe(false);
+  expect(existsSync(`${dir}__worktrees/re-double-a`)).toBe(false);
   expect(branches(dir)).toEqual(["main"]);
 });
 

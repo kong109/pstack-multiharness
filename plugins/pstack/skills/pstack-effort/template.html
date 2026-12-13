@@ -1,321 +1,472 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pstack Effort Map</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600..800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
 <style>
 :root {
-  --ground: #f1f2f6;
-  --surface: #ffffff;
-  --surface-2: #f6f7fa;
-  --ink: #16171d;
-  --ink-2: #4c4f5c;
-  --ink-3: #737787;
-  --line: #d9dbe3;
-  --accent: #5b3fd1;
-  --accent-soft: #ebe6fb;
-  --on-accent: #ffffff;
-  --changed: #b4560f;
-  --changed-soft: #fcecde;
-  --e-minimal: #4d6a78;
-  --e-low: #3d6e4c;
-  --e-medium: #2e6b9e;
-  --e-high: #5b3fd1;
-  --e-xhigh: #a63f9c;
-  --e-max: #c2402f;
-  --e-ultra: #7a1f5c;
-  --focus: #1f6fd1;
-  --display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
-  --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
-  --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --ground: #0f1015;
-    --surface: #171821;
-    --surface-2: #12131a;
-    --ink: #e8e9ef;
-    --ink-2: #a6a9b8;
-    --ink-3: #7d8092;
-    --line: #2a2c3a;
-    --accent: #9d86ff;
-    --accent-soft: #231d3d;
-    --on-accent: #0f1015;
-    --changed: #f09a52;
-    --changed-soft: #35220f;
-    --e-minimal: #8faab8;
-    --e-low: #7fb38e;
-    --e-medium: #6cb0e4;
-    --e-high: #9d86ff;
-    --e-xhigh: #de79d2;
-    --e-max: #f07866;
-    --e-ultra: #f27fc6;
-    --focus: #6aa8ff;
-  }
-}
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --ground: #0f1015;
-  --surface: #171821;
-  --surface-2: #12131a;
-  --ink: #e8e9ef;
-  --ink-2: #a6a9b8;
-  --ink-3: #7d8092;
-  --line: #2a2c3a;
-  --accent: #9d86ff;
-  --accent-soft: #231d3d;
-  --on-accent: #0f1015;
-  --changed: #f09a52;
-  --changed-soft: #35220f;
-  --e-minimal: #8faab8;
-  --e-low: #7fb38e;
-  --e-medium: #6cb0e4;
-  --e-high: #9d86ff;
-  --e-xhigh: #de79d2;
-  --e-max: #f07866;
-  --e-ultra: #f27fc6;
-  --focus: #6aa8ff;
+  color-scheme: light dark;
+  --paper: light-dark(#f6f7f9, #14171c);
+  --surface: light-dark(white, #1c2026);
+  --tint: light-dark(#f0f3f5, #282e36);
+  --hover: light-dark(#f8fafb, #22272f);
+  --line: light-dark(#e2e6eb, #323943);
+  --border: light-dark(#d5dce3, #454e5b);
+  --ink: light-dark(#1a2431, #f0f4fa);
+  --muted: light-dark(#566474, #b4bfcc);
+  --quiet: light-dark(#728092, #98a6b9);
+  --accent: light-dark(#096c60, #79dcc4);
+  --inverse: light-dark(white, #09382f);
+  --soft: light-dark(#e4f5ef, #193c37);
+  --warn: light-dark(#904912, #ffbf83);
+  --columns: 19% 12% 18% 10% minmax(0, 1fr) 92px;
+  --shadow: 0 1px 3px #13203408;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--ground); color: var(--ink); font-family: var(--body); font-size: 14px; line-height: 1.45; overflow-wrap: break-word; }
-.wrap { max-width: 1260px; margin: 0 auto; padding-inline: 16px; padding-block: 16px 40px; display: grid; gap: 12px; }
-h1, h2 { font-family: var(--display); margin: 0; line-height: 1.1; text-wrap: balance; }
-h1 { font-size: clamp(22px, 3vw, 28px); font-weight: 800; letter-spacing: -0.02em; }
-h2 { font-size: 18px; font-weight: 700; }
-p { margin: 0; max-width: 88ch; text-wrap: pretty; }
-li { text-wrap: pretty; }
-code { font-family: var(--mono); font-size: 0.88em; overflow-wrap: anywhere; }
-:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.sr-only {
-  position: absolute;
-  clip-path: inset(50%);
-  overflow: hidden;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  border: 0;
-  white-space: nowrap;
+body { margin: 0; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; color: var(--ink); background: var(--paper); }
+.wrap { width: min(1192px, 96%); margin: auto; padding-bottom: 8px; }
+h1, h2, p, pre { margin: 0; }
+h1 { font-size: 21px; letter-spacing: -.65px; line-height: 1.2; }
+h2 { font-size: 18px; }
+button, select { cursor: pointer; font: inherit; color: inherit; border: 0; padding: 0; background: none; border-radius: 7px; }
+button, .preset { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; font-size: 13px; font-weight: 500; white-space: nowrap; }
+button { padding: 0 10px; }
+button:hover:enabled, select:hover { background-color: var(--tint); }
+button:disabled, select:disabled { opacity: .47; cursor: default; }
+:focus-visible, .eff:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.sr-only { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
+[hidden], .mobile-role, :is(#clip-badge,#preset-note,#status):empty { display: none; }
+header, .toolbar, .identity, .actions, footer { display: flex; align-items: center; gap: 10px; }
+header { position: sticky; top: 0; z-index: 2; background: var(--paper); padding: clamp(10px, calc(5vh - 26px), 22px) 0; justify-content: space-between; }
+html { scroll-padding-top: 90px; }
+.mark { width: 38px; height: 38px; padding: 8px; background: var(--accent); color: var(--inverse); border-radius: 11px; }
+#summary, footer, .note, .session-note { font-size: 12px; color: var(--muted); }
+.toolbar { gap: 4px; color: var(--muted); }
+.outline, .preset { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); color: var(--ink); }
+.preset { position: relative; margin-right: 6px; width: 186px; }
+.preset svg { position: absolute; left: 10px; pointer-events: none; color: var(--muted); }
+#preset { width: 100%; height: 33px; }
+#review { margin-inline: 6px 3px; }
+#review.active { color: var(--accent); border-color: currentColor; }
+.primary { background: var(--accent); color: var(--inverse); min-height: 35px; font-weight: 600; padding-inline: 14px; }
+.primary:hover:enabled { background: var(--accent); filter: brightness(1.1); }
+.note { display: flex; gap: 10px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.note > span { padding-bottom: 10px; }
+#clip-badge { color: var(--accent); }
+.map { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); }
+.columns, .slot { display: grid; grid-template-columns: var(--columns); align-items: center; padding: 0 12px; }
+.columns { height: 34px; background: var(--hover); border-radius: 12px 12px 0 0; font-size: 11px; font-weight: 600; letter-spacing: .055em; text-transform: uppercase; color: var(--muted); }
+.columns span { padding-left: 9px; }
+.columns span:last-child { padding-left: 4px; }
+.role { position: relative; border-top: 1px solid var(--line); }
+.role:last-child, .role:last-child .slot:last-child { border-radius: 0 0 12px 12px; }
+.role.changed::before { content: ""; position: absolute; inset: 5px auto 5px 0; width: 3px; background: var(--accent); border-radius: 0 4px 4px 0; }
+.slot { min-height: clamp(33px, calc((100vh - 176px) / var(--slots, 18)), 46px); font-size: 13px; }
+.slot + .slot { border-top: 1px dashed var(--line); }
+.slot:hover, .slot:focus-within { background: var(--hover); }
+.role-head { padding: 0 12px 0 9px; display: flex; align-items: center; justify-content: space-between; gap: 3px; }
+.role-name { font-weight: 550; overflow-wrap: anywhere; }
+.role-name::first-letter { text-transform: uppercase; }
+.changed .role-name { color: var(--accent); }
+.slot-n { margin-left: auto; text-align: center; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; background: var(--tint); min-width: 20px; line-height: 20px; border-radius: 6px; }
+select, .choice { min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+select { appearance: none; background: var(--surface); }
+#preset, .choice { padding: 0 24px 0 9px; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' stroke='%238692a1' stroke-width='1.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") right 8px center no-repeat; }
+#preset { padding-left: 34px; }
+.choice { position: relative; margin-right: 10px; line-height: 30px; border-radius: 6px; }
+.choice:hover, .choice:focus-within { background-color: var(--tint); }
+.choice:has(:focus-visible) { outline: 2px solid var(--accent); }
+.choice select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+.provider, .harness { color: var(--muted); }
+.provider::before { content: ""; display: inline-block; width: 7px; height: 7px; background: var(--dot, var(--quiet)); border-radius: 50%; margin-right: 8px; vertical-align: 1px; }
+[data-provider="anthropic"] { --dot: #db8059; }
+[data-provider="openai"] { --dot: #2ca68a; }
+[data-provider="meta"] { --dot: #6483e7; }
+[data-provider="google"] { --dot: #d4a429; }
+.model { grid-column: 3; font-weight: 500; }
+.effort-cell { grid-column: 5; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-block: 2px; }
+.efforts { display: inline-flex; flex-wrap: wrap; border: 0; margin: 0; padding: 2px; border-radius: 8px; background: var(--tint); min-width: 0; }
+.eff { display: grid; place-items: center; min-height: 25px; padding-inline: clamp(6px, calc(1vw - 5px), 8px); border-radius: 6px; font-size: 12px; font-weight: 500; color: var(--muted); cursor: pointer; user-select: none; }
+.eff:hover { color: var(--accent); background: var(--surface); }
+.eff:has(:checked) { color: var(--inverse); background: var(--accent); }
+.session-note { font-size: 11px; }
+.warning { color: var(--warn); }
+.slot-actions { grid-column: 6; display: flex; justify-content: flex-end; align-items: center; color: var(--quiet); }
+.slot-actions > button { width: 30px; padding: 0; min-height: 30px; }
+.slot-actions > button:hover, [data-copied], .paste-slot { color: var(--accent); }
+.slot-actions > .slot-btn { font-size: 0; gap: 0; }
+.slot-btn::before { content: ""; width: 16px; height: 16px; background: currentColor; }
+.copy-slot::before { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8'%3E%3Crect x='8' y='8' width='12' height='13' rx='2'/%3E%3Cpath d='M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1'/%3E%3C/svg%3E"); }
+.paste-slot::before { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8'%3E%3Crect x='9' y='2' width='6' height='5' rx='1'/%3E%3Cpath d='M9 5H5v16h14V5h-4M8 12h8M8 16h6'/%3E%3C/svg%3E"); }
+.paste-slot:disabled { display: none; }
+.more { font-weight: 700; letter-spacing: 1px; }
+[popover], dialog { color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 10px 36px #081c3724; }
+[popover] { margin: 0; padding: 5px; inset: auto; }
+[popover] button { width: 100%; display: flex; justify-content: start; min-width: 134px; }
+footer { justify-content: space-between; padding: 5px 8px 0; }
+footer button { padding: 0 3px; font-size: inherit; }
+dialog { width: min(630px, 95vw); padding: 20px; overflow-wrap: anywhere; }
+dialog::backdrop { background: #101b2b55; }
+dialog .actions { justify-content: space-between; }
+dialog p, table, details { margin-block: 14px; color: var(--muted); font-size: 13px; }
+#preview { width: min(740px, 95vw); }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: left; }
+td, th { border-bottom: 1px solid var(--line); vertical-align: top; padding: 7px 4px; }
+th:first-child { width: 28%; }
+tbody th { font-weight: 500; color: var(--ink); }
+td { white-space: pre-line; }
+td:last-child { color: var(--accent); }
+table:has(tbody:empty) { display: none; }
+table:not(:has(tbody:empty)) + p { display: none; }
+summary { cursor: pointer; }
+pre { font-size: 12px; padding: 12px; white-space: pre-wrap; background: var(--tint); border-radius: 8px; margin-top: 8px; max-height: 40vh; overflow: auto; }
+#meta { display: grid; gap: 4px; font: 12px/1.5 ui-monospace, monospace; }
+#status { position: fixed; bottom: 15px; left: 50%; transform: translateX(-50%); padding: 9px 16px; background: var(--ink); color: var(--surface); border-radius: 9px; width: max-content; max-width: 90vw; pointer-events: none; }
+@media (max-width: 1160px) {
+  :root { --columns: 19% 12% 18% 10% minmax(0, 1fr) 80px; }
+  .wrap { width: 98%; }
+  .columns, .slot { padding-inline: 6px; }
+  .slot { font-size: 12px; }
+  .choice { margin-right: 3px; }
+  .eff { padding-inline: clamp(4px, calc(1.8vw - 13.8px), 6px); }
+  .slot-actions > button { width: 26px; }
+  .role-head { padding-inline: 6px; }
+  .columns span:first-child { padding-left: 6px; }
 }
-.eyebrow { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
-header { display: grid; gap: 5px; }
-header p { font-size: 13px; color: var(--ink-2); }
-.meta { display: flex; flex-wrap: wrap; gap: 3px 14px; font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); }
-.meta span { overflow-wrap: anywhere; }
-.legend-details { font-size: 12px; color: var(--ink-2); }
-.legend-details summary { cursor: pointer; font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); width: fit-content; user-select: none; padding-block: 2px; }
-.legend-details summary:hover { color: var(--ink); }
-.legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--ink-2); margin-top: 4px; }
-
-.toolbar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
-.preset { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
-.clip-badge {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--accent);
-  background: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
-  border-radius: 999px;
-  padding: 2px 9px;
-  line-height: 1.3;
+@media (max-width: 980px) {
+  .wrap { width: min(96%, 740px); }
+  header { flex-wrap: wrap; padding-block: 10px; }
+  html { scroll-padding-top: 120px; }
+  .toolbar { width: 100%; }
+  .preset { flex: 1; min-width: 0; max-width: 300px; margin-right: auto; }
+  .columns, .role-head, .role:not(.open) .slots { display: none; }
+  .mobile-role { width: 100%; display: grid; grid-template-columns: 1fr auto 14px; text-align: left; min-height: 48px; white-space: normal; }
+  .mobile-role::after { content: "⌄"; font-size: 16px; color: var(--muted); text-align: center; }
+  .open .mobile-role::after { transform: rotate(180deg); }
+  .role:first-child { border-top: 0; }
+  .role-summary { font-size: 12px; color: var(--muted); text-align: right; overflow-wrap: anywhere; }
+  .slot { padding: 4px 8px; grid-template-columns: 1fr 1.5fr 1fr auto; font-size: 13px; background: var(--hover); }
+  .choice { line-height: 40px; }
+  .model { grid-column: 2; }
+  .slot-actions { grid-column: 4; grid-row: 1; }
+  .effort-cell { grid-row: 2; grid-column: 1 / -1; }
+  .eff { min-height: 36px; padding-inline: 12px; }
 }
-.clip-badge[hidden] { display: none; }
-.slot-status { font-size: 12px; color: var(--ink-2); }
-.preset-note { flex-basis: 100%; font-size: 12px; color: var(--ink-3); }
-.slot-status:empty, .preset-note:empty { display: none; }
-
-.roles { display: grid; gap: 5px; }
-.role { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; display: grid; gap: 4px; }
-.role.changed { border-color: var(--changed); box-shadow: inset 3px 0 0 var(--changed); }
-.role-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
-.role-name { font-weight: 600; font-size: 13.5px; }
-.role-kind { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); letter-spacing: 0.03em; }
-.role-note { font-size: 12px; color: var(--ink-3); }
-.was { font-family: var(--mono); font-size: 11px; color: var(--changed); margin-left: auto; }
-
-.slots { display: grid; gap: 3px; }
-.slot { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; padding: 3px 7px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 5px; }
-.slot-n { font-family: var(--mono); font-size: 11px; color: var(--ink-3); width: 14px; text-align: right; }
-select {
-  font: inherit;
-  font-size: 12px;
-  font-family: var(--mono);
-  color: var(--ink);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 2px 5px;
-  min-block-size: 26px;
-  max-width: 100%;
+@media (max-width: 620px) {
+  .toolbar { gap: 3px; }
+  #undo, #reset { padding: 0 8px; }
+  .toolbar .label, footer span { display: none; }
+  .primary, #review { padding-inline: 9px; margin: 0; }
+  .toolbar .primary { position: absolute; top: 12px; right: 0; }
+  .slot { grid-template-columns: 1fr 1fr; }
+  dialog { padding: 12px; }
+  dialog .actions { flex-wrap: wrap; }
+  table { font-size: 12px; }
+  .choice { margin: 0; }
+  .model { grid-column: 1 / -1; grid-row: 2; margin-right: 120px; }
+  .effort-cell { grid-row: 3; }
+  .slot-actions { grid-row: 2; grid-column: 1 / -1; justify-self: end; }
+  .slot-actions > button { width: 40px; min-height: 38px; }
+  .efforts { width: 100%; }
+  .eff { flex: auto; padding-inline: 6px; }
+  .mobile-role { grid-template-columns: 45% 1fr 14px; }
+  footer { justify-content: center; }
 }
-.sel-provider { max-width: 164px; }
-.sel-model { max-width: 172px; }
-.sel-harness { max-width: 164px; }
-
-.efforts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; border: 0; margin: 0; padding: 0; }
-.efforts legend {
-  position: absolute;
-  clip-path: inset(50%);
-  overflow: hidden;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  border: 0;
-  white-space: nowrap;
-}
-.eff {
-  --c: var(--accent);
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  min-block-size: 24px;
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.2;
-  padding: 2px 7px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--ink-2);
-  cursor: pointer;
-  user-select: none;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-.eff:hover { border-color: var(--c); color: var(--ink); }
-.eff:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
-.eff:has(input:checked) {
-  border-color: var(--c);
-  background: var(--c);
-  color: var(--on-accent);
-  font-weight: 600;
-}
-.eff:has(input:checked)::before {
-  content: "\2713";
-  font-size: 0.9em;
-  line-height: 1;
-}
-.eff[data-e="minimal"] { --c: var(--e-minimal); }
-.eff[data-e="low"] { --c: var(--e-low); }
-.eff[data-e="medium"] { --c: var(--e-medium); }
-.eff[data-e="high"] { --c: var(--e-high); }
-.eff[data-e="xhigh"] { --c: var(--e-xhigh); }
-.eff[data-e="max"] { --c: var(--e-max); }
-.eff[data-e="ultra"] { --c: var(--e-ultra); }
-.session-note { font-size: 11.5px; color: var(--ink-3); font-style: italic; }
-
-.slot-actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.slot-sep { width: 1px; align-self: stretch; margin-block: 3px; background: var(--line); }
-button { font: inherit; cursor: pointer; }
-.ghost {
-  font-size: 12px;
-  color: var(--ink-2);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 3px 9px;
-  min-block-size: 26px;
-}
-.ghost:hover { color: var(--ink); border-color: var(--ink-3); }
-.ghost:disabled { opacity: 0.45; cursor: not-allowed; }
-.ghost:disabled:hover { color: var(--ink-2); border-color: var(--line); }
-.slot-btn {
-  font-size: 11px;
-  padding: 2px 6px;
-  min-block-size: 24px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-.slot-btn[data-copied] {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.response { background: var(--surface); border: 2px solid var(--accent); border-radius: 6px; padding: 14px 16px; display: grid; gap: 10px; }
-.response p { color: var(--ink-2); font-size: 13px; }
-.changes { margin: 0; padding-left: 18px; font-size: 13px; color: var(--ink-2); display: grid; gap: 2px; }
-.changes .none { list-style: none; margin-left: -18px; font-style: italic; color: var(--ink-3); }
-pre.out { margin: 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-2); border: 1px solid var(--line); border-radius: 5px; padding: 10px 12px; max-height: 320px; overflow: auto; }
-.actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.primary { font-weight: 600; color: var(--on-accent); background: var(--accent); border: 0; border-radius: 5px; padding: 8px 16px; min-block-size: 34px; }
-.primary:hover { filter: brightness(1.08); }
-.status { font-size: 12.5px; color: var(--ink-2); }
-
-@media (prefers-reduced-motion: reduce) {
-  .eff { transition: none; }
+@media (max-width: 380px) {
+  .mark, .toolbar .primary svg { display: none; }
+  #summary { font-size: 11px; }
+  .mobile-role { grid-template-columns: 1fr auto 14px; }
+  .role-summary { max-width: 36vw; }
+  .slot-actions > button { width: 35px; }
+  .model { margin-right: 105px; }
+  #preset { padding-left: 8px; }
+  .preset svg { display: none; }
 }
 @media (forced-colors: active) {
-  .eff:has(input:checked) { background: Highlight; color: HighlightText; border-color: Highlight; }
+  .eff:has(:checked) { border: 2px solid Highlight; }
+  .slot-btn::before { background: ButtonText; }
 }
-@media (pointer: coarse) {
-  .eff, select, .ghost, .slot-btn, .primary, .legend-details summary { min-block-size: 44px; }
-  .eff { padding: 6px 12px; }
-  .slot-btn { padding: 6px 10px; }
+#library { width: min(520px,95vw); }
+#library h3 { font-size: 13px; margin: 16px 0 6px; }
+.form-row, .preset-item { display: flex; gap: 8px; align-items: center; }
+.form-row { margin: 10px 0; flex-wrap: wrap; }
+.form-row input, .form-row select {
+  padding: 8px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--ink); font: inherit; min-width: 0;
 }
-@media (max-width: 520px) {
-  .slot-actions { margin-left: 0; }
-  .was { margin-left: 0; flex-basis: 100%; }
-  .sel-provider, .sel-model, .sel-harness { max-width: 100%; }
+.form-row input, #destination { flex: 1 1 140px; }
+.form-row select { appearance: auto; max-width: 100%; }
+small { color: var(--muted); }
+#preset-list { max-height: 36vh; overflow-y: auto; }
+.preset-item span { flex: 1; min-width: 0; }
+.preset-item .overwrite { color: var(--accent); }
+.preset-item { justify-content: space-between; padding: 3px 5px; border-top: 1px solid var(--line); }
+.preset-item button { color: var(--warn); padding-inline: 7px; }
+#delete-preset { background: #b43332; color: white; }
+#library-status, #apply-status { color: var(--warn); }
+#library-status:empty, #apply-status:empty { display: none; }
+#apply-dialog { width: min(770px,95vw); }
+#comparison { max-height: 52vh; overflow: auto; }
+#comparison details { margin: 6px 0; }
+#comparison ul { margin: 4px 0; padding-left: 22px; font: 12px/1.6 ui-monospace,monospace; }
+#comparison table { margin: 0 0 10px; }
+#apply-dialog .actions { flex-wrap: wrap; }
+#apply-dialog .actions:last-child { margin-top: 12px; }
+#manage { margin-right: 6px; }
+#apply-map { margin-left: 6px; }
+#switch-map { font-size: 12px; color: var(--accent); }
+#switch-map:not([hidden]) + span { display: none; }
+@media (max-width: 620px) {
+  #manage { margin: 0; padding-inline: 7px; }
+  .toolbar .preset { margin: 0; }
+  #preset { padding-left: 8px; }
+  .preset svg { display: none; }
+  #undo, #reset { padding-inline: 5px; }
+  #apply-map { margin: 0; }
 }
+.info { position: absolute; z-index: 1; left: 12px; top: 3px; width: 27px; min-height: 27px; padding: 0; border-radius: 50%; color: var(--muted); font: 600 12px Georgia, serif; }
+.info::before { content: ""; position: absolute; inset: 6px; border: 1px solid var(--quiet); border-radius: 50%; }
+.info:hover:enabled { background: var(--soft); color: var(--accent); }
+#role-title::first-letter { text-transform: uppercase; }
+#role-guide h3 { font-size: 13px; margin: 16px 0 4px; }
+#role-guide p { font-size: 14px; line-height: 1.55; margin: 0; }
+@media (min-width: 981px) {
+  .info { top: calc(clamp(33px, (100vh - 176px) / var(--slots, 18), 46px) / 2 - 13px); }
+  .columns span:first-child, .role-head { padding-left: 32px; }
+}
+@media (min-width: 981px) and (max-width: 1160px) {
+  .info { left: 5px; }
+  .columns span:first-child, .role-head { padding-left: 29px; }
+  :root { --columns: 21% 12% 18% 10% minmax(0,1fr) 78px; }
+}
+@media (max-width: 980px) {
+  .info { left: 4px; top: 9px; width: 30px; height: 30px; }
+  .mobile-role { padding-left: 38px; }
+}
+#role-guide .advice { margin-top: 18px; background: var(--soft); padding: 12px 14px; border-radius: 8px; }
+#role-guide .advice h3 { margin-top: 0; color: var(--accent); }
+#role-guide .advice p { color: var(--ink); }
 </style>
 
-<div class="wrap">
+<main class="wrap">
   <header>
-    <div class="eyebrow">pstack routing</div>
-    <h1>Role to model map</h1>
-    <p>Pick a provider, model, harness, and effort pill for each slot. Click an active pill to clear it and fall back to the default or session effort. Use Copy, Paste, and Apply all on any slot to reuse settings across roles, then copy the message at the bottom back into Claude Code.</p>
-    <div class="meta" id="meta"></div>
-    <details class="legend-details">
-      <summary>Providers and routing details</summary>
-      <div class="legend" id="legend"></div>
-    </details>
-  </header>
-
-  <div class="toolbar">
-    <label class="preset" for="preset">Preset <select id="preset"></select></label>
-    <button class="ghost" type="button" id="undo" disabled>Undo</button>
-    <button class="ghost" type="button" id="reset">Reset to the current sheet</button>
-    <span class="clip-badge" id="clip-badge" hidden></span>
-    <span class="slot-status" id="slot-status" role="status" aria-live="polite"></span>
-    <span class="preset-note" id="preset-note" aria-live="polite"></span>
-  </div>
-
-  <section class="roles" id="roles" aria-label="Roles"></section>
-
-  <section class="response" aria-labelledby="resp-h">
-    <h2 id="resp-h">Message to paste back</h2>
-    <p>Copy this and paste it into Claude Code. It names the sheet, lists what changed, and carries the whole new sheet, so the update needs nothing else.</p>
-    <ul class="changes" id="changes"></ul>
-    <pre class="out" id="out" tabindex="0" aria-label="Message text"></pre>
-    <div class="actions">
-      <button class="primary" type="button" id="copy">Copy message</button>
-      <span class="status" id="status" aria-live="polite"></span>
+    <div class="identity">
+      <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h3m4 0h11M3 12h11m4 0h3M3 18h5m4 0h9"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg>
+      <div><h1>Effort map</h1><div id="summary"></div></div>
     </div>
-  </section>
-</div>
+    <div class="toolbar">
+      <label class="preset">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
+        <select id="preset" aria-label="Load preset"></select>
+      </label>
+      <button id="manage" class="outline" title="Save or overwrite a preset, or delete a user preset" hidden>Save &amp; manage</button>
+      <button id="undo" aria-label="Undo" title="Undo last edit" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4 3 10l6 6M3 10h12a6 6 0 0 1 0 12"/></svg><span class="label">Undo</span>
+      </button>
+      <button id="reset" aria-label="Reset" title="Restore the original sheet">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg><span class="label">Reset</span>
+      </button>
+      <button class="outline" id="review">Review</button>
+      <button id="apply-map" class="primary" hidden>Apply map…</button>
+      <button class="primary" id="copy">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1"/></svg>Copy message
+      </button>
+    </div>
+  </header>
+  <div class="note" aria-live="polite"><span id="clip-badge" hidden></span><span id="preset-note"></span></div>
+  <span class="sr-only" id="slot-status" role="status"></span>
+  <div class="map">
+    <div class="columns" aria-hidden="true"><span>Role</span><span>Provider</span><span>Model</span><span>Harness</span><span>Effort</span></div>
+    <section id="roles" aria-label="Roles"></section>
+  </div>
+  <footer>
+    <a id="switch-map" hidden></a>
+    <span>Click a selected effort to use the default. Select ⓘ for role details.</span>
+    <button id="help">Sheet &amp; routing details</button>
+  </footer>
+  <div id="status" role="status"></div>
+</main>
+<dialog id="library" aria-labelledby="library-title">
+  <form method="dialog" class="actions"><h2 id="library-title">Presets</h2><button class="outline">Close</button></form>
+  <p>Save the current rows as a reusable preset. This leaves both defaults unchanged.</p>
+  <form id="save-preset">
+    <label for="preset-name">Preset name</label>
+    <div class="form-row">
+      <input id="preset-name" required maxlength="64" placeholder="e.g. daily-review" autocapitalize="off" spellcheck="false">
+      <select id="save-scope" class="outline" aria-label="Save preset to"></select>
+      <button class="primary">Save</button>
+    </div>
+    <small>Use lowercase letters and digits, separated by single hyphens or dots.</small>
+  </form>
+  <p role="status" id="library-status"></p>
+  <div id="preset-list"></div>
+</dialog>
+<dialog id="confirm-overwrite" aria-labelledby="overwrite-title">
+  <h2 id="overwrite-title">Overwrite preset?</h2>
+  <p id="overwrite-detail"></p>
+  <form method="dialog" class="actions">
+    <button class="outline" autofocus>Cancel</button>
+    <button type="button" class="primary" id="overwrite-preset">Overwrite preset</button>
+  </form>
+</dialog>
+<dialog id="confirm-delete" aria-labelledby="delete-title">
+  <h2 id="delete-title">Delete user preset?</h2>
+  <p id="delete-detail"></p>
+  <form method="dialog" class="actions">
+    <button class="outline" autofocus>Cancel</button>
+    <button type="button" id="delete-preset">Delete preset</button>
+  </form>
+</dialog>
+<dialog id="apply-dialog" aria-labelledby="apply-title">
+  <form method="dialog" class="actions"><h2 id="apply-title">Apply map</h2><button class="outline">Cancel</button></form>
+  <div class="form-row"><label for="destination">Apply to</label><select id="destination" class="outline"></select></div>
+  <p id="destination-note"></p>
+  <div id="comparison"></div>
+  <p id="apply-status" role="status"></p>
+  <div class="actions">
+    <small id="backup-note"></small>
+    <button id="apply-now" class="primary" disabled>Apply</button>
+  </div>
+</dialog>
+<dialog id="about-role" aria-labelledby="role-title">
+  <form method="dialog" class="actions"><h2 id="role-title"></h2><button class="outline">Close</button></form>
+  <div id="role-guide"></div>
+</dialog>
+<dialog id="details" aria-labelledby="details-heading">
+  <form method="dialog" class="actions"><h2 id="details-heading">Sheet &amp; routing details</h2><button class="outline">Close</button></form>
+  <p id="meta"></p>
+  <p>Click a selected effort to clear it. Copy a slot to reveal Paste on every row. Open the ••• menu to apply a slot everywhere or edit panel sizes.</p>
+  <p id="legend"></p>
+</dialog>
+<dialog id="preview" aria-labelledby="preview-heading">
+  <form method="dialog" class="actions"><h2 id="preview-heading">Review changes</h2><button class="outline">Close</button></form>
+  <table>
+    <thead><tr><th>Role</th><th>Current</th><th>Proposed</th></tr></thead>
+    <tbody id="changes"></tbody>
+  </table>
+  <p>No changes to the original sheet.</p>
+  <details id="message"><summary>Full message</summary><pre id="out" tabindex="0" aria-label="Message text"></pre></details>
+  <div class="actions"><span id="copy-hint">Paste the message back into chat to apply.</span><button class="primary" id="copy-preview">Copy message</button></div>
+</dialog>
 
 <script>
 const DATA = /*__PSTACK_DATA__*/null;
 const PROVIDERS = DATA.providers;
 const HARNESSES = DATA.harnesses;
 const ALIASES = ["inherit-parent", "auto"];
-const PANEL = /(runners|pool|reviewers)$/;
-const NOTES = {
-  "feature, refactoring": "Code delegates for Feature and Refactoring playbooks.",
-  "bug-fix": "Bug fix playbook delegate.",
-  "perf-issue": "Perf issue playbook delegate.",
-  "hillclimb": "Hillclimb loop workers.",
-  "judgment and prose": "Default for judgment calls, reviews and writing.",
-  "strongest judgment": "Hardest changes: cross-cutting design, concurrency, subtle algorithms.",
-  "swarm workers": "swarm skill fan-out workers and verifiers.",
-  "arena runners": "arena: one competing build per slot.",
-  "arena cross-judge pool": "arena: judges drawn from this pool.",
-  "interrogate reviewers": "interrogate: one adversarial reviewer per slot."
+const panels = new Set(DATA.panels);
+const GUIDE = {
+  "feature, refactoring": [
+    "The Feature playbook delegates a scoped part of a new capability. Refactoring delegates structural changes once existing behavior has been captured in a test or comparison.",
+    "A focused implementation and evidence that the requested behavior works. For a refactor, expect the same observable results before and after the change.",
+    "Both playbooks use this one setting. The parent defines the scope and checks the result."
+  ],
+  "bug-fix": [
+    "The Bug fix playbook uses this delegate once the failure is reproducible. A tightly scoped bug may also start here for investigation.",
+    "A fix tied to the failing case, a regression check, and a rerun of the original reproduction.",
+    "This sets the model for a bug-fix assignment. A separate design review can still precede a change across function boundaries."
+  ],
+  "perf-issue": [
+    "A specific operation is slow or uses too many resources, and a trace points to the likely bottleneck.",
+    "A targeted change with a before-and-after measurement on the same workload and a check for regressions.",
+    "This setting covers a focused performance fix. Repeated experiments against a metric use Hillclimb."
+  ],
+  "hillclimb": [
+    "The Hillclimb playbook is trying to improve a measurable result over a series of experiments. Each assignment tests a specific hypothesis.",
+    "A small candidate change. The parent checks it against the baseline and decides whether to keep it, revert it, or try another idea.",
+    "This model may run several times during one optimization. Higher effort can increase the cost of each attempt."
+  ],
+  "coordinators": [
+    "A parent delegates responsibility for a team of agents, a Tackle run or a lane that manages other agents.",
+    "The lead plans assignments, tracks dependencies, handles blockers and verifies the combined result before reporting back.",
+    "This controls newly delegated leads. Your current chat keeps its model and individual workers keep their own roles. Older maps start with the strongest judgment setting."
+  ],
+  "judgment and prose": [
+    "A skill delegates a judgment call, a review, or a writing task using the general judgment role.",
+    "A recommendation with reasons, a review of tradeoffs, or drafted text suited to the intended reader.",
+    "Use the coordinators row for a lead managing agents. Specialized reviewers have their own rows."
+  ],
+  "strongest judgment": [
+    "Outside a panel, pstack uses this exception when you explicitly request it or two xhigh attempts on the same brief with the normal role model fail their check.",
+    "A fresh attempt on the same problem, evaluated against the original check. The parent explains what triggered the escalation.",
+    "Choose the model you want for an escalation. A difficult task alone does not activate this role."
+  ],
+  "swarm workers": [
+    "Swarm splits work into independently scoped assignments, such as parallel investigations, implementations, or verification passes.",
+    "Each worker returns its own result and evidence. The coordinator checks how those pieces fit together and resolves conflicts.",
+    "One setting supplies the default for multiple workers. The task determines how many run. A comparison may assign different models to its alternatives."
+  ],
+  "arena runners": [
+    "Arena has a shared brief and needs independent candidates to compare against the same criteria.",
+    "Each runner works separately and produces a candidate with a short rationale. The parent compares the results and assembles a final answer.",
+    "Each slot is one runner. Keep at least two. Repeating a model gives it another attempt, while different models can offer different approaches."
+  ],
+  "reduce runners": [
+    "Each time you run /reduce, Arena gives these runners the same code, scope, checks and reduction goal. With --audit they propose changes without editing.",
+    "Each runner returns an independent simplification, before and after counts, and verification results. The Arena cross-judge compares correctness, readability and savings.",
+    "Use at least two slots for variety. A single slot runs twice. Older maps start with the Arena lineup. Edit this row to tune /reduce independently."
+  ],
+  "arena cross-judge pool": [
+    "After Arena’s candidates finish, it looks for an independent judge to score them while the parent reviews them.",
+    "A read-only comparison against the rubric and a recommendation for which candidate should be the starting point.",
+    "Only one judge runs. Put preferred choices first. Arena looks for a different model family from the parent and may skip the judge if no eligible choice works."
+  ],
+  "interrogate reviewers": [
+    "Interrogate stress-tests a design or change against its intended behavior, looking for concrete ways it could fail.",
+    "Independent challenges and attempted reproductions. The parent checks the evidence and reports verified findings without applying fixes.",
+    "Each slot adds a reviewer. Different model families can surface different assumptions. More slots also mean more work."
+  ],
+  "thermos reviewers": [
+    "Thermos launches two review passes in parallel on the same branch, diff, or files.",
+    "One reviewer checks for bugs, regressions, and operational risks. The other reviews structure and maintainability. The parent combines their findings and removes duplicates.",
+    "Both reviewers share this model and effort. Changing this row affects both passes and leaves the reviewer count at two."
+  ],
+  "no-comments reviewer": [
+    "No-comments delegates a fresh review of comments in the selected files or diff.",
+    "Findings about stale, redundant, or misleading comments and suggestions for making intent clearer in the code. The parent evaluates the findings and verifies the edits it accepts.",
+    "One reviewer uses this setting. Claims about external constraints may require a separate check or your approval before a follow-up change."
+  ]
 };
+const ADVICE = {
+  "feature, refactoring": "Start with a capable coding model at medium effort for a well-defined change. Use high for an API migration, unfamiliar code, or a change that spans several modules. A fast model is usually enough for repetitive edits with strong test coverage.",
+  "bug-fix": "Start with a strong debugging model at high effort. Medium is usually enough for a small, deterministic failure. Try xhigh for intermittent failures, concurrency, or inconsistent state across components.",
+  "perf-issue": "Choose a model that can interpret profiles and reason about algorithms. Start at high for a bottleneck with several possible causes. Medium is usually enough once a trace isolates a single hot loop.",
+  "hillclimb": "A fast coding model at medium effort is a good fit for many small, measurable trials. Raise it to high if interpreting noisy results or designing the next experiment is the bottleneck.",
+  "coordinators": "Choose a strong reasoning model that can track long tasks and spot conflicting results. Start at high or xhigh. Use max for complex dependencies or long unattended runs when supported.",
+  "judgment and prose": "Pick a clear writer with good instruction following. Medium suits summaries and routine drafts. Use a stronger reasoning model at high for a recommendation that must reconcile conflicting evidence or weigh significant tradeoffs.",
+  "strongest judgment": "Reserve a top reasoning model for this row. Start at xhigh, or the highest supported level if lower. Use max when available and the cost of an incorrect decision justifies another substantial attempt.",
+  "swarm workers": "Use a reliable, fast model at medium effort for well-scoped parallel work. Choose high for workers that must independently verify subtle behavior. Costs multiply with the number of workers.",
+  "arena runners": "Mix model families with different strengths, such as a fast implementer at medium and a strong design model at high. For creative alternatives, multiple medium-effort attempts may be more useful than one maximum-effort attempt.",
+  "reduce runners": "Pair a strong refactoring model at high effort with a different family skilled at tracing behavior and simplifying algorithms. Use xhigh for cross-module changes or subtle invariants.",
+  "arena cross-judge pool": "Put a strong, evidence-driven reviewer at high effort first. Include a second family so the judge can be independent of the parent. Use xhigh for close calls with subtle correctness or design tradeoffs.",
+  "interrogate reviewers": "Choose independent reasoning models from different families at high effort. Include one at xhigh for subtle edge cases or contested assumptions. Favor models that can turn a concern into a reproducible test.",
+  "thermos reviewers": "Choose a strong code reviewer at high effort that can follow behavior across files and evaluate design. Use xhigh for a large, risky change. Medium can suit a small diff with good tests. Both passes incur the chosen effort.",
+  "no-comments reviewer": "A precise, fast model at medium effort is usually enough for stale comments and obvious repetition. Use a stronger model at high when comments document subtle invariants, unusual platform behavior, or external requirements."
+};
+function roleInfo(r) {
+  const button = el("button", { class: "info", text: "i", title: "About " + r.role, "aria-label": "About " + r.role, "aria-haspopup": "dialog" });
+  button.addEventListener("click", () => {
+    const guide = GUIDE[r.role] || [
+      "A skill can request this role by its exact name in your model sheet.",
+      "This role is outside the current catalog. The calling skill defines the work and the expected result.",
+      "The editor preserves this custom entry. Check the calling skill before changing it."
+    ];
+    document.getElementById("role-title").textContent = r.role;
+    const body = document.getElementById("role-guide");
+    body.textContent = "";
+    ["When it runs", "What to expect", "How the setting works"].forEach((label, i) => {
+      body.append(el("h3", { text: label }), el("p", { text: guide[i] }));
+    });
+    body.append(el("div", { class: "advice" }, [
+      el("h3", { text: "Choosing a model and effort" }),
+      el("p", { text: ADVICE[r.role] || "Start with a general-purpose model at medium effort. Increase effort if the task needs deeper reasoning and the selected harness supports it." })
+    ]));
+    body.append(el("h3", { text: "Current selection" }), el("pre", { text: r.slots.map(entry).join("\n") }));
+    document.getElementById("about-role").showModal();
+  });
+  return button;
+}
 function digest(text) { let h = 5381; for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0; return h.toString(36); }
 const STORE = "pstack-effort:v4:" + DATA.sheetPath + ":" + digest(DATA.lines.join("\n"));
 
@@ -369,14 +520,16 @@ const original = DATA.roles.map(r => ({
 let state = clone(original);
 let copiedSlot = null;
 let copiedSourceKey = null;
-let undoSnapshot = null;
+const historyStack = [];
+const expanded = new Set();
 try {
   const saved = JSON.parse(localStorage.getItem(STORE) || "null");
-  const fits = saved && saved.length === original.length &&
+  const fits = saved && saved.length <= original.length && original.slice(saved.length).every(r => r.line === null) &&
     saved.every((r, i) => r.role === original[i].role && r.slots.every(s => "provider" in s && "harness" in s && "model" in s));
-  if (fits) state = saved;
+  if (fits) state.splice(0, saved.length, ...saved);
 } catch (e) {}
 
+let previous = clone(state);
 function save() { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) {} }
 function el(tag, attrs, kids) {
   const n = document.createElement(tag);
@@ -393,15 +546,13 @@ function announceSlot(msg) {
 }
 function renderToolbarState() {
   const undoBtn = document.getElementById("undo");
-  if (undoBtn) {
-    if (undoSnapshot === null) {
-      undoBtn.setAttribute("disabled", "");
-      undoBtn.disabled = true;
-    } else {
-      undoBtn.removeAttribute("disabled");
-      undoBtn.disabled = false;
-    }
-  }
+  if (historyStack.length) undoBtn.removeAttribute("disabled");
+  else undoBtn.setAttribute("disabled", "");
+  const total = state.reduce((n, r) => n + r.slots.length, 0);
+  document.getElementById("roles").style.setProperty("--slots", total);
+  document.getElementById("summary").textContent =
+    (DATA.scope === "user" ? "User" : "Project") + " sheet · " + state.length +
+    (state.length === 1 ? " role" : " roles") + " · " + total + (total === 1 ? " slot" : " slots");
   const badge = document.getElementById("clip-badge");
   if (badge) {
     if (copiedSlot) {
@@ -419,7 +570,7 @@ function renderMeta() {
   m.append(el("span", { text: "sheet " + DATA.sheetPath }));
   m.append(el("span", { text: "scope " + DATA.scope }));
   m.append(el("span", { text: "native harness " + DATA.native }));
-  m.append(el("span", { text: "read " + DATA.generated }));
+  m.append(el("span", { text: "read " + DATA.generated + " UTC" }));
   const lg = document.getElementById("legend");
   lg.textContent = "Providers: " + PROVIDERS.map(p => p.label + " runs on " + p.harness).join("; ") +
     ". A slot can name another harness that serves its provider, written as model->harness. A slot on a harness other than " + DATA.native +
@@ -502,7 +653,7 @@ function harnessSelect(r, s, si, ri) {
 }
 
 function effortPills(r, s, si, ri) {
-  const fs = el("fieldset", { class: "efforts" }, [el("legend", { text: `${r.role} slot ${si + 1} effort` })]);
+  const fs = el("fieldset", { class: "efforts" }, [el("legend", { class: "sr-only", text: `${r.role} slot ${si + 1} effort` })]);
   effortsOf(s).forEach(e => {
     const id = `e-${ri}-${si}-${e}`;
     const cb = el("input", { type: "checkbox", class: "sr-only", id, value: e });
@@ -525,12 +676,24 @@ function effortNote(s) {
 function slotActions(r, s, si, ri, isPanel) {
   const acts = el("div", { class: "slot-actions" });
   const key = `${ri}-${si}`;
+  const target = `${r.role} slot ${si + 1}`;
+  const more = el("button", { id: "more-" + key, class: "more", text: "•••",
+    "aria-label": "More actions for " + target, title: "More actions", popovertarget: "menu-" + key });
+  const menu = el("div", { popover: "auto", id: "menu-" + key });
+  menu.addEventListener("beforetoggle", event => {
+    if (event.newState !== "open") return;
+    const box = more.getBoundingClientRect();
+    menu.style.right = Math.max(6, window.innerWidth - box.right) + "px";
+    const above = window.innerHeight - box.bottom < 160;
+    menu.style.top = above ? "auto" : box.bottom + 3 + "px";
+    menu.style.bottom = above ? window.innerHeight - box.top + 3 + "px" : "auto";
+  });
   const copyAttrs = {
-    class: "ghost slot-btn",
+    class: "slot-btn copy-slot", id: "copy-" + key,
     type: "button",
     text: "Copy",
     "aria-label": `Copy ${r.role} slot ${si + 1}`,
-    title: "Copy this entry's config"
+    title: "Copy slot settings"
   };
   if (copiedSourceKey === key) copyAttrs["data-copied"] = "true";
   const copyBtn = el("button", copyAttrs);
@@ -550,7 +713,7 @@ function slotActions(r, s, si, ri, isPanel) {
   acts.append(copyBtn);
 
   const pasteAttrs = {
-    class: "ghost slot-btn",
+    class: "slot-btn paste-slot", id: "paste-" + key,
     type: "button",
     text: "Paste",
     "aria-label": `Paste into ${r.role} slot ${si + 1}`,
@@ -561,7 +724,6 @@ function slotActions(r, s, si, ri, isPanel) {
   if (copiedSlot === null) pasteBtn.disabled = true;
   pasteBtn.addEventListener("click", () => {
     if (!copiedSlot) return;
-    undoSnapshot = clone(state);
     const pasted = clone(copiedSlot);
     r.slots[si] = pasted;
     announceSlot(`Pasted ${entry(pasted)} into ${r.role}${isPanel ? " #" + (si + 1) : ""}.`);
@@ -570,14 +732,12 @@ function slotActions(r, s, si, ri, isPanel) {
   acts.append(pasteBtn);
 
   const applyAllBtn = el("button", {
-    class: "ghost slot-btn",
     type: "button",
     text: "Apply all",
     "aria-label": `Apply all from ${r.role} slot ${si + 1}`,
     title: "Apply this config to every entry on the sheet"
   });
   applyAllBtn.addEventListener("click", () => {
-    undoSnapshot = clone(state);
     const src = clone(s);
     let totalSlots = 0;
     state.forEach(role => {
@@ -589,75 +749,128 @@ function slotActions(r, s, si, ri, isPanel) {
     announceSlot(`Applied ${entry(src)} to all ${totalSlots} entries across ${state.length} roles.`);
     commit();
   });
-  acts.append(applyAllBtn);
+  menu.append(applyAllBtn);
 
   if (isPanel) {
-    acts.append(el("span", { class: "slot-sep", "aria-hidden": "true" }));
-    const dup = el("button", { class: "ghost slot-btn", type: "button", text: "Repeat" });
+    const dup = el("button", { type: "button", text: "Repeat" });
     dup.addEventListener("click", () => { r.slots.splice(si + 1, 0, clone(s)); commit(); });
-    acts.append(dup);
+    menu.append(dup);
     if (r.slots.length > 1) {
-      const rm = el("button", { class: "ghost slot-btn", type: "button", text: "Remove" });
+      const rm = el("button", { type: "button", text: "Remove" });
       rm.addEventListener("click", () => { r.slots.splice(si, 1); commit(); });
-      acts.append(rm);
+      menu.append(rm);
     }
   }
+  acts.append(more, menu);
   return acts;
 }
 
+// Keep the full option text in the native picker and use a short label in the grid.
+function choice(select, kind, label) {
+  return el("div", { class: "choice " + kind, title: label }, [
+    el("span", { text: label, "aria-hidden": "true" }), select
+  ]);
+}
+function modelLabel(s) {
+  const p = byId(s.provider);
+  return p && p.harness === s.model ? s.model + " (default)" : modelOf(s)?.label || s.model;
+}
+function effortCell(r, s, si, ri) {
+  const cell = el("div", { class: "effort-cell" });
+  if (isAlias(s)) {
+    cell.append(el("span", { class: "session-note", text: "Parent model and effort" }));
+  } else if (!modelOf(s)) {
+    cell.append(el("span", { class: "session-note", text: "Kept " + entry(s) + " · unlisted model" }));
+  } else {
+    const levels = effortsOf(s);
+    if (levels.length) cell.append(effortPills(r, s, si, ri));
+    const note = effortNote(s);
+    if (note) {
+      const label = unsupportedEffort(s) ? "Kept " + s.effort : !levels.length ? "No effort setting" :
+        modelDefault(s) ? "Default · " + modelDefault(s) : DATA.defaultEffort ? "Harness default" : "Session";
+      cell.append(el("span", { class: "session-note" + (unsupportedEffort(s) ? " warning" : ""), title: note },
+        [el("span", { text: label }), el("span", { class: "sr-only", text: note })]));
+    }
+  }
+  return cell;
+}
+
 function renderRoles() {
+  const active = document.activeElement;
+  const restore = active?.closest("[popover]")?.id.replace("menu-", "more-") || active?.id;
   const host = document.getElementById("roles");
   host.textContent = "";
   state.forEach((r, ri) => {
-    const isPanel = PANEL.test(r.role) || r.slots.length > 1;
+    const isPanel = panels.has(r.role) || original[ri].slots.length > 1 || r.slots.length > 1;
     const changed = line(r) !== line(original[ri]);
-    const card = el("article", { class: "role" + (changed ? " changed" : ""), "aria-label": r.role });
-    const head = el("div", { class: "role-head" }, [
-      el("span", { class: "role-name", text: r.role }),
-      el("span", { class: "role-kind", text: isPanel ? `panel, ${r.slots.length} slot${r.slots.length === 1 ? "" : "s"}` : "single" })
-    ]);
-    if (NOTES[r.role]) head.append(el("span", { class: "role-note", text: NOTES[r.role] }));
-    if (changed) head.append(el("span", { class: "was", text: "was " + original[ri].slots.map(entry).join(", ") }));
-    card.append(head);
-    const slots = el("div", { class: "slots" });
+    const card = el("article", { class: "role" + (changed ? " changed" : "") + (expanded.has(ri) ? " open" : ""), "aria-label": r.role });
+    const inherited = original[ri].line === null && !changed;
+    const roleName = () => el("span", { class: "role-name", text: r.role,
+      title: r.role + (inherited ? " Using the skill default." : "") });
+    const summary = r.slots.length > 1 ? r.slots.length + " slots" :
+      [modelLabel(r.slots[0]), r.slots[0].effort].filter(Boolean).join(" · ");
+    const toggle = el("button", { id: "role-" + ri, class: "mobile-role", "aria-expanded": expanded.has(ri),
+      "aria-controls": "slots-" + ri }, [roleName(), el("span", { class: "role-summary", text: summary })]);
+    toggle.addEventListener("click", () => {
+      if (expanded.has(ri)) expanded.delete(ri); else expanded.add(ri);
+      card.classList.toggle("open", expanded.has(ri));
+      toggle.setAttribute("aria-expanded", expanded.has(ri));
+    });
+    const slots = el("div", { class: "slots", id: "slots-" + ri });
     r.slots.forEach((s, si) => {
-      const row = el("div", { class: "slot" });
-      if (isPanel) row.append(el("span", { class: "slot-n", text: String(si + 1) }));
-      if (!isAlias(s)) row.append(providerSelect(r, s, si, ri));
-      row.append(modelSelect(r, s, si, ri));
-      if (!isAlias(s) && byId(s.provider)) row.append(harnessSelect(r, s, si, ri));
-      if (isAlias(s)) {
-        row.append(el("span", { class: "session-note", text: "runs on the parent session's model and effort" }));
-      } else if (!modelOf(s)) {
-        row.append(el("span", { class: "session-note", text: "Current entry is preserved. Select a model to edit its effort." }));
-      } else {
-        if (effortsOf(s).length) row.append(effortPills(r, s, si, ri));
-        const note = effortNote(s);
-        if (note) row.append(el("span", { class: "session-note", text: note }));
-      }
-      row.append(slotActions(r, s, si, ri, isPanel));
+      const p = byId(s.provider);
+      const row = el("div", { class: "slot", "data-provider": s.provider });
+      row.append(el("div", { class: "role-head" }, [si === 0 && roleName(),
+        isPanel && el("span", { class: "slot-n", text: String(si + 1) })]));
+      if (!isAlias(s)) row.append(choice(providerSelect(r, s, si, ri), "provider", p ? p.label.split(" (")[0] : "Unlisted"));
+      row.append(choice(modelSelect(r, s, si, ri), "model", modelLabel(s)));
+      if (!isAlias(s) && p) row.append(choice(harnessSelect(r, s, si, ri), "harness", s.harness ? "→ " + s.harness : p.harness));
+      row.append(effortCell(r, s, si, ri), slotActions(r, s, si, ri, isPanel));
       slots.append(row);
     });
-    card.append(slots);
+    card.append(roleInfo(r), toggle, slots);
     host.append(card);
   });
+  if (restore && active !== document.activeElement) document.getElementById(restore)?.focus({ preventScroll: true });
 }
 
 function sheetText() {
   const lines = DATA.lines.slice();
-  state.forEach((r, i) => { if (line(r) !== line(original[i])) lines[r.line] = line(r); });
-  return lines.join("\n").replace(/\n+$/, "") + "\n";
+  if (lines.at(-1) === "") lines.pop();
+  const additions = [];
+  state.forEach((r, i) => {
+    if (line(r) === line(original[i])) return;
+    if (original[i].line === null) additions.push(line(r));
+    else lines[original[i].line] = line(r);
+  });
+  return [...lines, ...additions].join("\n").replace(/\n+$/, "") + "\n";
 }
 
 function renderResponse() {
   const diffs = [];
-  state.forEach((r, i) => { if (line(r) !== line(original[i])) diffs.push(`${r.role}: ${original[i].slots.map(entry).join(", ")} -> ${r.slots.map(entry).join(", ")}`); });
-  const ul = document.getElementById("changes");
-  ul.textContent = "";
-  if (!diffs.length) ul.append(el("li", { class: "none", text: "No changes yet. The message below would rewrite the sheet unchanged." }));
-  diffs.forEach(d => ul.append(el("li", { text: d })));
+  const changes = document.getElementById("changes");
+  changes.textContent = "";
+  state.forEach((r, i) => {
+    if (line(r) === line(original[i])) return;
+    const before = original[i].slots.map(entry);
+    const after = r.slots.map(entry);
+    diffs.push(`${r.role}: ${before.join(", ")} -> ${after.join(", ")}`);
+    changes.append(el("tr", {}, [
+      el("th", { scope: "row", text: r.role }),
+      el("td", { text: before.join("\n") + (original[i].line === null ? " (inherited)" : "") }),
+      el("td", { text: after.join("\n") })
+    ]));
+  });
+  const review = document.getElementById("review");
+  review.textContent = diffs.length ? "Review (" + diffs.length + ")" : "Review";
+  document.getElementById("apply-map").textContent = diffs.length ? "Apply map (" + diffs.length + ")" : "Apply map…";
+  review.className = diffs.length ? "outline active" : "outline";
+  document.getElementById("reset").disabled = !diffs.length && !historyStack.length && !document.getElementById("preset").value;
   const body = sheetText();
-  const base = original.map(r => DATA.lines[r.line]).join("\n");
+  const base = original.flatMap((r, i) => {
+    if (r.line !== null) return [DATA.lines[r.line]];
+    return line(r) !== line(state[i]) ? ["# inherited " + line(r)] : [];
+  }).join("\n");
   const fence = "`".repeat(Math.max(3, Math.max(0, ...((body + base).match(/`+/g) || []).map(t => t.length)) + 1));
   const msg = [
     "/pstack-effort apply",
@@ -677,7 +890,23 @@ function renderResponse() {
   return msg;
 }
 
-function commit() { copiedSourceKey = null; save(); renderToolbarState(); renderRoles(); renderResponse(); }
+function commit(action = "edit") {
+  if (action !== "undo" && action !== "reset" && state.some((r, i) => line(r) !== line(previous[i]))) {
+    historyStack.push(previous);
+    if (historyStack.length > 50) historyStack.shift();
+  }
+  previous = clone(state);
+  if (action !== "preset") {
+    document.getElementById("preset").value = "";
+    document.getElementById("preset-note").textContent = "";
+  }
+  copiedSourceKey = null;
+  document.getElementById("status").textContent = "";
+  if (action !== "reset") save();
+  renderToolbarState();
+  renderRoles();
+  renderResponse();
+}
 
 function presetLabel(p) { return p.scope + "/" + p.name; }
 function presetSlot(p, s) {
@@ -687,61 +916,87 @@ function presetSlot(p, s) {
   return slot;
 }
 function loadPreset(p) {
-  undoSnapshot = clone(state);
   const kept = [];
-  state.forEach(r => {
-    const hit = p.roles.find(x => x.role === r.role);
-    if (hit) r.slots = hit.slots.map(s => presetSlot(p, s)); else kept.push(r.role);
+  state.forEach((r, i) => {
+    const hit = p.roles.find(x => x.role === r.role) ??
+      p.roles.find(x => x.role === DATA.fallbackRoles[r.role]);
+    if (hit) r.slots = hit.slots.map(s => presetSlot(p, s)); else if (r.line !== null || line(r) !== line(original[i])) kept.push(r.role);
   });
   const extra = p.roles.filter(x => !state.some(r => r.role === x.role)).map(x => x.role);
   const notes = ["Loaded " + presetLabel(p) + "."];
   if (kept.length) notes.push("Not in the preset, kept as is: " + kept.join("; ") + ".");
   if (extra.length) notes.push("Not on this sheet, skipped: " + extra.join("; ") + ".");
   document.getElementById("preset-note").textContent = notes.join(" ");
-  commit();
+  commit("preset");
 }
 function renderPresets() {
   const sel = document.getElementById("preset");
+  sel.textContent = "";
+  sel.removeAttribute("disabled");
   const presets = DATA.presets || [];
   sel.append(el("option", { value: "", text: presets.length ? "Choose a preset" : "No presets saved" }));
   presets.forEach((p, i) => sel.append(el("option", { value: String(i), text: presetLabel(p) })));
   if (!presets.length) sel.setAttribute("disabled", "");
-  sel.addEventListener("change", () => { const p = presets[Number(sel.value)]; if (sel.value !== "" && p) loadPreset(p); });
 }
+document.getElementById("preset").addEventListener("change", () => {
+  const index = document.getElementById("preset").value;
+  if (index !== "" && DATA.presets[index]) loadPreset(DATA.presets[index]);
+});
 
 document.getElementById("undo").addEventListener("click", () => {
-  if (!undoSnapshot) return;
-  state = clone(undoSnapshot);
-  undoSnapshot = null;
+  if (!historyStack.length) return;
+  state = historyStack.pop();
   announceSlot("Undid last change.");
-  commit();
+  commit("undo");
 });
 
 document.getElementById("reset").addEventListener("click", () => {
   state = clone(original);
-  undoSnapshot = null;
-  copiedSourceKey = null;
+  copiedSlot = null;
+  historyStack.length = 0;
   try { localStorage.removeItem(STORE); } catch (e) {}
-  renderToolbarState(); renderRoles(); renderResponse();
-  document.getElementById("preset").value = "";
-  document.getElementById("preset-note").textContent = "";
   document.getElementById("slot-status").textContent = "";
-  document.getElementById("status").textContent = "Reset to the sheet as read.";
+  commit("reset");
 });
-document.getElementById("copy").addEventListener("click", () => {
-  const msg = renderResponse();
-  const status = document.getElementById("status");
-  const fallback = () => {
-    const r = document.createRange(); r.selectNodeContents(document.getElementById("out"));
-    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
-    status.textContent = "Copying is blocked here. The message is selected; press Ctrl+C.";
-  };
-  try { navigator.clipboard.writeText(msg).then(() => { status.textContent = "Copied. Paste it into Claude Code."; }, fallback); } catch (e) { fallback(); }
+
+const preview = document.getElementById("preview");
+document.getElementById("help").addEventListener("click", () => document.getElementById("details").showModal());
+document.getElementById("review").addEventListener("click", () => {
+  document.getElementById("message").open = false;
+  document.getElementById("copy-hint").textContent = "Paste the message back into chat to apply.";
+  preview.showModal();
 });
+let noticeTimer;
+async function copyMessage() {
+  const msg = document.getElementById("out").textContent;
+  try {
+    await navigator.clipboard.writeText(msg);
+    if (preview.open) preview.close();
+    const status = document.getElementById("status");
+    status.textContent = "Copied. Paste it back into chat to apply.";
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { status.textContent = ""; }, 4200);
+  } catch {
+    if (!preview.open) preview.showModal();
+    document.getElementById("message").open = true;
+    document.getElementById("copy-hint").textContent = "Message selected. Press ⌘C or Ctrl+C to copy.";
+    const out = document.getElementById("out");
+    out.focus();
+    const range = document.createRange();
+    range.selectNodeContents(out);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+}
+document.getElementById("copy").addEventListener("click", copyMessage);
+document.getElementById("copy-preview").addEventListener("click", copyMessage);
 
 renderMeta();
 renderPresets();
 renderToolbarState();
 renderRoles();
 renderResponse();
+/*__LOCAL_EDITOR__*/
 </script>
+</html>

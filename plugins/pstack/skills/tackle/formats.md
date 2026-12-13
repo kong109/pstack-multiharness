@@ -19,6 +19,8 @@
 }
 ```
 
+Set `projectId` to the established two-character lowercase project ID when it differs from the repository initials. Keep it unchanged on resume.
+
 `worktreeDir` is the run's worktree directory `$W`, an absolute path. Every checkout the run makes lives under it, and `status` prints the path for the next step.
 
 The coordinator adds these as the run moves:

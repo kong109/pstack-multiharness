@@ -118,6 +118,9 @@ export function resolveEntry({ model: written, harness: chosen, explicitEffort }
   };
 }
 
+// Earlier sheets lack these rows. Only inherit within the selected sheet.
+export const fallbackRoles = Object.freeze({ "reduce runners": "arena runners", coordinators: "strongest judgment" });
+
 export function resolveRole(text, role, defaults, options = {}) {
   let value;
   let defaultEffort = "session";
@@ -139,6 +142,9 @@ export function resolveRole(text, role, defaults, options = {}) {
       value = rest;
     }
   }
+  if (value === undefined && Object.hasOwn(fallbackRoles, role)) {
+    return resolveRole(text, fallbackRoles[role], defaults, options);
+  }
   value ??= defaults;
   if (!value) throw new Error(`No mapping or defaults for role: ${role}`);
   return value.split(",").map((entry) => resolveEntry(parseEntry(entry, options.harnesses), { ...options, defaultEffort }));
@@ -159,6 +165,8 @@ const sheetHomes = {
   kimi: ["KIMI_CODE_HOME", ".kimi-code"],
 };
 
+export const sheetSessions = Object.keys(sheetHomes);
+
 export function userSheet(session = "claude", { env = process.env, home = homedir() } = {}) {
   const known = sheetHomes[session];
   if (!known) throw new Error(`No user sheet path is known for ${session} (${Object.keys(sheetHomes).join(", ")}); pass the sheet's path`);
@@ -178,9 +186,10 @@ export function findSheet({ session = "claude", cwd = process.cwd(), env = proce
   const common = top && gitPath(cwd, ["--git-common-dir"]);
   const main = common && /[\\/]\.git$/.test(common) ? dirname(common) : null;
   const roots = [...new Set([top ?? resolve(cwd), main].filter(Boolean))];
-  const checked = [...roots.map((root) => join(root, ".pstack", "models.md")), userSheet(session, { env, home })];
+  const projects = roots.map((root) => join(root, ".pstack", "models.md"));
+  const checked = [...projects, userSheet(session, { env, home }), join(home, ".agents", "pstack", "models.md")];
   const path = checked.find((candidate) => existsSync(candidate)) ?? null;
-  return { path, scope: path === null ? null : path === checked.at(-1) ? "user" : "project", checked };
+  return { path, scope: path === null ? null : projects.includes(path) ? "project" : "user", checked };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {

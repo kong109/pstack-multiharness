@@ -51,6 +51,8 @@ List saved presets with the [preset helper](../pstack-preset/scripts/presets.mjs
 
 ### 3. Map and confirm
 
+Give `coordinators` its own single model and effort for delegated leads. For an older sheet or preset without this role, start it from that mapping’s `strongest judgment` value. Keep the two settings independent once saved.
+
 Show every role with its current model, marking any real slug not in the detected set as needing a choice. Also list each line step 2 dropped or rewrote. Ask whether to accept as-is or change specific roles, offering the detected models plus `inherit-parent` and `auto` as the options. Prefer `AskUserQuestion` over free text. For panel roles (arena runners, interrogate reviewers) the value is a list, and one subagent runs per entry, alias entries included, so the list length sets the count. `arena cross-judge pool` is also a list, but Arena runs one judge. It tries only values from a family other than the parent's, in list order, so order it by preference. An `inherit-parent` or `auto` value never judges. `swarm workers` is the default model for every worker unless a race or comparison assigns another model per arm.
 
 Then ask for the default reasoning effort, the `default effort` line. It is `session`, which keeps the parent session's effort, or one of the levels in [Models](#models). Start from the default listed there. Every role value without a suffix runs at it. Then ask whether any role should run at another level. A role value may carry one after its slug, as in `<slug>@xhigh`; panel entries take their own, as in `<slug>@xhigh, <slug>@max`. Each level is passed as the dispatch's effort, so the choice holds without changing the session. Leave the suffix off for the default effort.
@@ -76,9 +78,11 @@ feature, refactoring: sonnet
 bug-fix: opus
 perf-issue: opus
 hillclimb: opus
+coordinators: fable
 judgment and prose: opus
 strongest judgment: fable
 arena runners: opus, fable, sonnet, haiku
+reduce runners: opus, fable, sonnet, haiku
 arena cross-judge pool: opus, fable, sonnet, haiku
 swarm workers: opus
 interrogate reviewers: opus, fable, sonnet, haiku

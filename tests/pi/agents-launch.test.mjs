@@ -352,7 +352,7 @@ describe("pi agent host: orca", () => {
   const tabs = (w) => (existsSync(join(w.agentDir, "pi.jsonl")) ? readEntries(join(w.agentDir, "pi.jsonl")) : []);
   const git = (cwd, ...args) => spawnSync("git", args, { cwd, encoding: "utf8" }).stdout.trim();
   const script = (w, value) => writeFileSync(join(w.agentDir, "script.json"), JSON.stringify(value));
-  const workspaceOf = (w, id) => join(w.agentDir, "workspaces", `agent-${id}`);
+  const workspaceOf = (w, id) => join(w.agentDir, "workspaces", `wo-agent-${id}`);
 
   test("an agent runs as an interactive pi in an Orca terminal, and its record names the host and the pid", async () => {
     const { w, pi, ctx } = setup({ sheet, settings: tabPi });
@@ -518,17 +518,17 @@ describe("pi agent host: orca", () => {
     const result = await withEnv(inOrca(w), () => pi.call("agent", { description: "own tree", prompt: "x", isolation: "worktree" }, ctx));
     const { agent } = pi.entries.at(-1).data;
     const path = workspaceOf(w, agent.id);
-    expect(created(w)).toEqual([{ argv: ["worktree", "create", `--name=agent-${agent.id}`, "--parent-worktree=id:repo::/path", `--base-branch=${head}`, "--json"], cwd: sub }]);
+    expect(created(w)).toEqual([{ argv: ["worktree", "create", `--name=wo-agent-${agent.id}`, "--parent-worktree=id:repo::/path", `--base-branch=${head}`, "--json"], cwd: sub }]);
     expect(worktreeFlags(w)).toEqual([`--worktree=id:repo-1::${path}`]);
     expect(tabs(w)[0].cwd).toBe(path);
     expect(git(path, "rev-parse", "HEAD")).toBe(head);
-    expect(agent).toMatchObject({ host: "orca", cwd: path, hostWorktree: { id: `repo-1::${path}`, path, branch: `agent-${agent.id}` } });
+    expect(agent).toMatchObject({ host: "orca", cwd: path, hostWorktree: { id: `repo-1::${path}`, path, branch: `wo-agent-${agent.id}` } });
     expect(agent.worktree).toBeUndefined();
     expect(pi.entries.some((e) => e.data.status === "running" && e.data.agent.hostWorktree.path === path)).toBe(true);
     expect(existsSync(join(w.cwd, ".claude"))).toBe(false);
     expect(existsSync(path)).toBe(true);
-    expect(resultText(result)).toContain(`worktree: ${path} (branch agent-${agent.id}; Orca keeps it until you remove the workspace, e.g. with the Orca CLI's worktree rm)`);
-    expect((await listAgents(pi, ctx))[0]).toMatchObject({ worktree: path, branch: `agent-${agent.id}` });
+    expect(resultText(result)).toContain(`worktree: ${path} (branch wo-agent-${agent.id}; Orca keeps it until you remove the workspace, e.g. with the Orca CLI's worktree rm)`);
+    expect((await listAgents(pi, ctx))[0]).toMatchObject({ worktree: path, branch: `wo-agent-${agent.id}` });
   });
 
   test("a finished worktree agent resumes in its workspace, with no second one, in a tab inside Orca and as an RPC child outside", async () => {
@@ -590,7 +590,7 @@ describe("pi agent host: orca", () => {
     });
     expect(callsOf(w, "worktree create")).toHaveLength(1);
     expect(tabs(w).map((tab) => tab.cwd)).toEqual([path]);
-    expect(pi.entries.at(-1).data.agent).toMatchObject({ cwd: path, hostWorktree: { id: `repo-1::${path}`, path, branch: `agent-${id}` } });
+    expect(pi.entries.at(-1).data.agent).toMatchObject({ cwd: path, hostWorktree: { id: `repo-1::${path}`, path, branch: `wo-agent-${id}` } });
   }, 15_000);
 
   test("a worktree agent in a directory that is no git repository fails with git's error, and Orca is not asked for a workspace", async () => {

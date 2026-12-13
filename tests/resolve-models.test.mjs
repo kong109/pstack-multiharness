@@ -285,7 +285,8 @@ test("the active sheet is the project's, then the main checkout's for a linked w
     expect(find(repo)).toMatchObject({ path: null, scope: null });
     writeFileSync(user, "bug-fix: gpt-6.1-sol\n");
     expect(find(tree)).toMatchObject({ path: user, scope: "user" });
-    expect(find(tree).checked).toEqual([join(tree, ".pstack", "models.md"), join(repo, ".pstack", "models.md"), user]);
+    const shared = join(home, ".agents", "pstack", "models.md");
+    expect(find(tree).checked).toEqual([join(tree, ".pstack", "models.md"), join(repo, ".pstack", "models.md"), user, shared]);
     mkdirSync(join(repo, ".pstack"));
     writeFileSync(join(repo, ".pstack", "models.md"), "bug-fix: opus@high\n");
     expect(find(join(repo, "sub"))).toMatchObject({ path: join(repo, ".pstack", "models.md"), scope: "project" });
@@ -293,7 +294,11 @@ test("the active sheet is the project's, then the main checkout's for a linked w
     mkdirSync(join(tree, ".pstack"));
     writeFileSync(join(tree, ".pstack", "models.md"), "bug-fix: fable\n");
     expect(find(tree).path).toBe(join(tree, ".pstack", "models.md"));
-    expect(find(base, "claude")).toMatchObject({ path: null, checked: [join(base, ".pstack", "models.md"), join(home, ".claude", "pstack-models.md")] });
+    expect(find(base, "claude")).toMatchObject({ path: null, checked: [join(base, ".pstack", "models.md"), join(home, ".claude", "pstack-models.md"), shared] });
+    mkdirSync(join(home, ".agents", "pstack"), { recursive: true });
+    writeFileSync(shared, "bug-fix: opus@low\n");
+    expect(find(base, "claude")).toMatchObject({ path: shared, scope: "user" });
+    expect(find(base, "codex")).toMatchObject({ path: user, scope: "user" });
 
     const script = fileURLToPath(new URL("../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs", import.meta.url));
     const run = (...args) => spawnSync("node", [script, ...args], { encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: "" } });

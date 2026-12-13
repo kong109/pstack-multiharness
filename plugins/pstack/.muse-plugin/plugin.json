@@ -341,6 +341,11 @@
         "enabledDefault": true
       },
       {
+        "id": "reduce",
+        "path": "skills/reduce/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "reflect",
         "path": "skills/reflect/SKILL.md",
         "enabledDefault": true

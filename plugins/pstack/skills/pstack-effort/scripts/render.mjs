@@ -4,9 +4,9 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { levelledIds, ownProvider, harnesses as registry } from "../../poteto-mode/scripts/resolve-models.mjs";
-import { allRoleLabels, parseSheet } from "./sheet.mjs";
-import { listPresets, presetDirectory } from "../../pstack-preset/scripts/presets.mjs";
+import { fallbackRoles, levelledIds, ownProvider, harnesses as registry } from "../../poteto-mode/scripts/resolve-models.mjs";
+import { allRoleLabels, available, declaredRoles, panelRoles, parseSheet, roleDefaults } from "./sheet.mjs";
+import { listPresets, presetDirectory, revision } from "../../pstack-preset/scripts/presets.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const skillDir = join(here, "..");
@@ -44,8 +44,9 @@ export function readPresets(project = process.cwd(), home = homedir()) {
   return ["user", "project"].flatMap((scope) => {
     const directory = presetDirectory(scope, project, home);
     return listPresets(directory).flatMap((name) => {
-      const { roles, defaultEffort } = parseSheet(readFileSync(join(directory, `${name}.md`), "utf8"));
-      return roles.length ? [{ scope, name, roles: roles.map(({ role, slots }) => ({ role, slots })), defaultEffort }] : [];
+      const text = readFileSync(join(directory, `${name}.md`), "utf8");
+      const { roles, defaultEffort } = parseSheet(text);
+      return roles.length ? [{ scope, name, revision: revision(text), roles: roles.map(({ role, slots }) => ({ role, slots })), defaultEffort }] : [];
     });
   });
 }
@@ -62,11 +63,20 @@ export const harnessChoices = (list) => Object.fromEntries(Object.entries(list).
 
 export function pageData({ sheetPath, scope, native, generated, text, catalog, presets = [], harnesses = registry }) {
   const { lines, roles, defaultEffort } = parseSheet(text);
+  const declared = declaredRoles(text);
+  const defaults = roleDefaults(native);
+  for (const [role, value] of defaults) {
+    if (declared.has(role)) continue;
+    const inherited = roles.find(r => r.role === fallbackRoles[role]);
+    const slots = inherited?.slots ?? parseSheet(`${role}: ${value}`).roles[0].slots;
+    roles.push({ role, slots, line: null });
+  }
   if (!roles.length) throw new Error(`no role lines found in ${sheetPath}`);
   const withProvider = (list) => list.map((r) => ({ ...r, slots: r.slots.map((s) => ({ ...s, provider: providerFor(s.model, catalog.providers, native) })) }));
   return {
     sheetPath, scope, native, generated, lines, defaultEffort,
     roles: withProvider(roles),
+    panels: panelRoles, fallbackRoles,
     presets: presets.map((p) => ({ ...p, roles: withProvider(p.roles) })),
     providers: buildProviders(catalog),
     harnesses: harnessChoices(harnesses),
@@ -77,7 +87,18 @@ export function pageData({ sheetPath, scope, native, generated, text, catalog, p
 export function pageHtml(data) {
   const template = readFileSync(join(skillDir, "template.html"), "utf8");
   const json = JSON.stringify(data).replace(/</g, "\\u003c");
-  return template.replace("/*__PSTACK_DATA__*/null", () => json);
+  const editor = data.local ? readFileSync(join(here, "editor.js"), "utf8") : "";
+  return template.replace("/*__LOCAL_EDITOR__*/", () => editor).replace("/*__PSTACK_DATA__*/null", () => json);
+}
+
+export function loadPage({ sheetPath, scope, native, project, home = homedir(), text = readFileSync(sheetPath, "utf8") }) {
+  const defaults = readJson(join(skillDir, "..", "poteto-mode", "scripts", "providers.json"));
+  return pageData({
+    sheetPath, scope, text, native: native ?? defaults.native,
+    generated: new Date().toISOString().slice(0, 16).replace("T", " "),
+    catalog: { providers: defaults.providers, available, codex: codexModels() },
+    presets: readPresets(project, home),
+  });
 }
 
 function main(argv) {
@@ -88,20 +109,10 @@ function main(argv) {
   if (!values.sheet || !values.out) {
     throw new Error("usage: render.mjs --sheet <models.md> --out <page.html> [--scope project|user] [--native claude|codex] [--project-root <dir>]");
   }
-  const defaults = readJson(join(skillDir, "..", "poteto-mode", "scripts", "providers.json"));
-  const modelsPath = join(skillDir, "..", "..", "models.json");
-  const available = existsSync(modelsPath) ? readJson(modelsPath).available ?? [] : [];
   const sheetPath = resolve(values.sheet);
   const text = readFileSync(sheetPath, "utf8");
-  const data = pageData({
-    sheetPath,
-    scope: values.scope ?? "project",
-    native: values.native ?? defaults.native,
-    generated: new Date().toISOString().slice(0, 16).replace("T", " "),
-    text,
-    catalog: { providers: defaults.providers, available, codex: codexModels() },
-    presets: readPresets(resolve(values["project-root"] ?? process.cwd())),
-  });
+  const data = loadPage({ sheetPath, text, scope: values.scope ?? "project",
+    native: values.native, project: resolve(values["project-root"] ?? process.cwd()) });
   writeFileSync(values.out, pageHtml(data));
   console.log(`rendered ${data.roles.length} roles and ${data.presets.length} presets from ${sheetPath} -> ${resolve(values.out)}`);
   const shown = new Set(data.roles.map((r) => r.role));

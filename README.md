@@ -2,9 +2,23 @@
 
 **pstack is a set of agent skills for debugging, refactoring, code review, and testing.** Give your coding agent a goal. The `poteto-mode` skill picks a workflow, delegates parts of the task, and asks for evidence that the change works.
 
-This fork adds **multi-agent orchestration** across coding tools. You can start in Codex, assign a review to Claude Code, and run competing fixes in separate Git worktrees. A model map lets you choose the model, CLI, and reasoning effort for each role. Start with one tool and add others as you need them.
+This fork adds **multi-agent orchestration across CLIs and machines**. You can start in Codex, run competing fixes in separate Git worktrees, and send the result to Claude Code for review.
 
-[Install](#install) · [Try a task](#try-a-task) · [Choose models](docs/model-routing.md) · [Browse 62 public skills](docs/reference.md#slash-commands) · [Check tool support](docs/reference.md#runtime-support)
+[Install](#install) · [Why this fork?](#why-this-fork) · [Try a task](#try-a-task) · [Choose models](docs/model-routing.md) · [Browse 62 public skills](docs/reference.md#slash-commands) · [Check tool support](docs/reference.md#runtime-support)
+
+## Why this fork?
+
+We wanted to switch coding tools without reconfiguring every agent. A big refactor might need a strong model to coordinate the work, a faster one for routine edits, and a different one for review. With a **model map**, you choose the model, CLI, and reasoning effort for each role once. You can reuse that map across projects and pass it to agents working on other machines.
+
+| Choose | When it fits |
+| --- | --- |
+| [Lauren Tan's original pstack](https://github.com/cursor/plugins/tree/main/pstack) | You work in Cursor or want the original author's workflows and Claude Code adapter. |
+| [Michael Denyer's pstack-claude](https://github.com/michael-denyer/pstack-claude) | You want the upstream port for Claude Code, Codex, Pi, and other tools. It already includes parallel agents, per-role model settings, and multi-model review. |
+| **[pstack-multiharness](#install) (this fork)** | You want to assign jobs across CLIs, [save model and effort presets](docs/model-routing.md), or have a coordinator manage local and remote worktrees that [inherit the parent's choices](docs/model-routing.md#how-child-workspaces-inherit-a-map). |
+
+You can also use this fork with one CLI. For example, [`reduce`](plugins/pstack/skills/reduce/SKILL.md) compares smaller implementations against the same tests and keeps the original if the alternatives make the code harder to maintain.
+
+The projects release independently. [Compare the workflows and setup requirements](docs/reference.md#how-this-fork-differs-from-upstream) before switching.
 
 ## Try a task
 
@@ -326,10 +340,6 @@ pstack runs locally and has no hosted service or telemetry. Tools such as `pstac
 - Ask [`poteto-help`](plugins/pstack/skills/poteto-help/SKILL.md) which skill fits a task, or browse the [command reference](docs/reference.md#slash-commands).
 - [Report a bug](https://github.com/kong109/pstack-multiharness/issues) with your pstack version, coding tool, steps, and result. Remove sensitive information and summarize logs.
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes. Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
-
-## Project origins
-
-Lauren Tan created [pstack for Cursor](https://github.com/cursor/plugins/tree/main/pstack). Michael Denyer [ported it to Claude Code and other tools](https://github.com/michael-denyer/pstack-claude). This fork, `kong109/pstack-multiharness`, adds cross-CLI model routing, reusable presets, and [workflows for planning, audits, and status reports](docs/reference.md#fork-specific-workflows). See the [maintenance notes](docs/reference.md#maintenance) and [list of intentional differences](tools/forks.json).
 
 ## Third-party skills
 

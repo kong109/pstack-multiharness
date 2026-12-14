@@ -75,6 +75,36 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/coordinator` | orchestrate multiple lanes through the `lane` CLI to spawn, monitor, steer, merge, and prune worktree agents |
 | `/remote-lanes` | run GitHub issues in parallel as unattended coordinator lanes on remote hosts with `lane` and `tackle`, then monitor, recover, and land them |
 
+## How this fork differs from upstream
+
+[Lauren Tan's pstack](https://github.com/cursor/plugins/tree/main/pstack) introduced the workflows for planning, delegating, and verifying changes. [Michael Denyer's port](https://github.com/michael-denyer/pstack-claude) adapted them for Claude Code and other coding tools. We build on that port. Both projects include `poteto-mode`, `arena`, `swarm`, `interrogate`, and `setup-pstack`.
+
+The difference matters when you move a task between tools. Suppose you usually work in Codex, sometimes start in Pi, and want Claude Code to review changes in either case. You also want a more capable model to coordinate a large refactor than you use for routine edits.
+
+1. In [`pstack-effort`](model-routing.md), choose a model, CLI, and reasoning effort for each role. Set **Coordinators** independently of **Judgment and prose**. Choose Claude Code for **Thermos reviewers**.
+2. Save the choices as a named preset. Apply it as your user default to update configured tools on this machine. For a repository that needs different reviewers, apply a project map there.
+3. Start in Codex or Pi and ask for a [Thermos review](../plugins/pstack/skills/thermos/SKILL.md). Your current session stays in its original tool. The two delegated reviewers use the Claude Code choice.
+4. If a [coordinator](../plugins/pstack/skills/coordinator/SKILL.md) starts new worktrees through pstack's Lane launcher, each gets a Git-ignored snapshot of the active roles. An agent in a remote worktree can delegate with the same settings even if that machine has different user defaults. Later edits to your map leave existing worktrees alone.
+
+### Other reasons to choose this fork
+
+| If you need to… | What the fork adds |
+| --- | --- |
+| Simplify a module without changing its behavior | [`reduce`](../plugins/pstack/skills/reduce/SKILL.md) builds on Arena. It gives candidates a common baseline, measures production code, and checks behavior. Try `reduce --audit` for a read-only plan. |
+| Split GitHub issues across machines | [`remote-lanes`](../plugins/pstack/skills/remote-lanes/SKILL.md) coordinates isolated worktrees. [`tackle`](../plugins/pstack/skills/tackle/SKILL.md) handles the order in which changes land. |
+| Resolve design questions before agents start coding | [`align-intent`](#align-intent) presents options in a local browser and records decisions. [`bro-status`](#bro-status) summarizes progress and blockers. |
+| Review a codebase beyond the current diff | The [bundled audit skills](../README.md#third-party-skills) examine module boundaries, dependencies, and technical debt. |
+
+### What to check before switching
+
+If you already use the upstream port for parallel reviews, you may have what you need. Its [Claude Code integration with Orca](https://github.com/michael-denyer/pstack-claude/blob/843f044e93e711ab78a4dbbf617570ca0873f676/docs/reference.md#orca-seats-on-claude-code) can add other coding agents to Arena and Interrogate panels. This fork lets you choose the CLI for individual roles across workflows, including coordinators and reviewers.
+
+Cross-CLI delegation requires access to the target tools and models. [Lane](../plugins/pstack/skills/lane/SKILL.md#install-lane) adds Git worktrees and a terminal multiplexer to the setup. Install Lane on every participating host. Each delegated agent consumes model usage. You can use the editor and presets without setting up remote machines.
+
+The two repositories have separate release histories. For example, this fork [merged the upstream port at 0.9.179](https://github.com/kong109/pstack-multiharness/commit/3e5b31f54b246da14414c1bf3e3a3bc452da9754) and continued developing its Lane integration. This comparison uses [pstack-claude 0.9.188](https://github.com/michael-denyer/pstack-claude/tree/843f044e93e711ab78a4dbbf617570ca0873f676). A matching version number alone doesn't tell you which features a build contains.
+
+Use [this fork's install commands](../README.md#install) for the features above. See [maintenance](#maintenance) for the Cursor source versions and [the port's recorded changes to Cursor files](../tools/forks.json).
+
 ## Fork-specific workflows
 
 For browser-based planning, use `align-intent` or `bro-survey`. For a plain-language progress report, use `bro-status`. These three skills work independently. The larger `brutal-audit` and `brutal-plan` workflows require Rex and [Lane](../plugins/pstack/skills/lane/SKILL.md) for isolated local and remote Git worktrees. Request them explicitly.

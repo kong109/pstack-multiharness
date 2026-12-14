@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/michael-denyer/pstack-claude/security/advisories/new
-    about: Report a vulnerability privately. Do not open a public issue for it.
+    url: https://github.com/kong109/pstack-multiharness/blob/main/SECURITY.md
+    about: Check where to report a vulnerability. Keep details out of public issues.

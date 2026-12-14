@@ -1,7 +1,7 @@
 {
   "name": "pstack",
   "version": "0.9.183",
-  "description": "If you want to go fast, go deep first. pstack helps you write less, but higher quality code. rigorous agent workflows you can parallelize with confidence. Codex port of the Claude Code plugin; skills are shared, tool names resolve via skills/poteto-mode/references/codex-tools.md. Original pstack by Lauren Tan (poteto).",
+  "description": "Agent skills for Codex. Run parallel coding agents in Git worktrees, route tasks by model and reasoning effort, and verify fixes with tests and independent code review. Original pstack by Lauren Tan (poteto).",
   "author": {
     "name": "Michael Denyer",
     "url": "https://github.com/michael-denyer"
@@ -12,9 +12,6 @@
   "keywords": [
     "pstack",
     "poteto-mode",
-    "workflow",
-    "principles",
-    "agent-style",
     "subagents",
     "unslop",
     "claude-code",
@@ -26,14 +23,19 @@
     "opencode",
     "vibe",
     "gemini-cli",
-    "prime-agent"
+    "prime-agent",
+    "agent-skills",
+    "multi-agent",
+    "model-routing",
+    "git-worktrees",
+    "refactoring"
   ],
   "skills": "./skills/",
   "hooks": "./hooks/codex-hooks.json",
   "interface": {
     "displayName": "pstack",
-    "shortDescription": "Rigorous, parallelizable agent workflows: go deep first, write less, verify everything",
-    "longDescription": "pstack guides agent work through poteto-mode's principles, parallel design exploration (architect/arena), adversarial multi-model review (interrogate), root-cause debugging, prose deslopping, and verified delivery. Skills are shared with the Claude Code build; on Codex, tool names resolve via the codex-tools mapping.",
+    "shortDescription": "Parallel coding agents, model routing, and code review",
+    "longDescription": "Use poteto-mode to investigate a bug, compare fixes in isolated Git worktrees, and verify the result. Choose a model and reasoning effort for each role with pstack-effort. Delegate reviews to other coding tools while staying in Codex.",
     "developerName": "Michael Denyer (port of Lauren Tan's pstack)",
     "category": "Developer Tools",
     "capabilities": [

@@ -70,6 +70,11 @@ const sections = readmeCommands();
 const ctx = { home: "/home/u", env: {}, platform: "linux", pluginDir: PLUGIN_DIR };
 
 describe("registry matches the README recipes", () => {
+  test("the quickstart previews this fork instead of installing the upstream package", () => {
+    expect(readme).toContain("node installer/bin/open-pstack.mjs --only codex --dry-run");
+    expect(readme).not.toMatch(/(?:npx|npm install -g) open-pstack|brew install michael-denyer\/tap\/open-pstack/);
+  });
+
   const withBin = HARNESSES.filter((h) => h.bin && !["minimax", "kimi", "vibe", "agy", "freehand"].includes(h.id));
   for (const harness of withBin) {
     test(`${harness.id} runs the README commands`, () => {
@@ -95,7 +100,7 @@ describe("registry matches the README recipes", () => {
       { kind: "run", argv: ["agy", "plugin", "install", AGY_PLUGIN_DIR] },
     ]);
     const agyLines = sections["Antigravity (agy)"];
-    expect(agyLines).toContain("npx open-pstack --only agy");
+    expect(agyLines).toContain("git clone https://github.com/kong109/pstack-multiharness");
     expect(agyLines).toContain("node installer/bin/open-pstack.mjs --only agy");
   });
 
@@ -127,7 +132,7 @@ describe("registry matches the README recipes", () => {
       ],
     });
     const vibeLines = sections.Vibe;
-    expect(vibeLines).toContain("npx open-pstack --only vibe");
+    expect(vibeLines).toContain("git clone https://github.com/kong109/pstack-multiharness");
     expect(vibeLines).toContain("node installer/bin/open-pstack.mjs --only vibe");
     const [step] = vibe.steps({ ...ctx, env: {} });
     expect(step).toEqual({
@@ -151,7 +156,7 @@ describe("registry matches the README recipes", () => {
 
   test("Freehand links user skills and its README delegates to open-pstack", () => {
     const freehand = HARNESSES.find((h) => h.id === "freehand");
-    expect(sections.Freehand).toContain("npx open-pstack --only freehand");
+    expect(sections.Freehand).toContain("git clone https://github.com/kong109/pstack-multiharness");
     expect(sections.Freehand).toContain("node installer/bin/open-pstack.mjs --only freehand");
     expect(freehand.steps(ctx)).toEqual([
       { kind: "link-skills", from: join(PLUGIN_DIR, "skills"), to: resolve(ctx.home, ".freehand", "skills") },

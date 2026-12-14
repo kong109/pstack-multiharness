@@ -1,6 +1,8 @@
 # Security
 
-Report a vulnerability through [GitHub's private vulnerability reporting form](https://github.com/michael-denyer/pstack-claude/security/advisories/new), which is enabled on this repository. Please do not open a public issue for a vulnerability, because the issue tracker is public from the moment you press submit. A private advisory keeps the details between us until a fix is released.
+Keep vulnerability details out of public issues. For a problem specific to this fork, ask [the fork maintainer](https://github.com/kong109) for a private reporting channel before sharing details. GitHub private vulnerability reporting is currently disabled for this repository.
+
+For a problem in the upstream Claude Code port, use [the upstream maintainer's private reporting form](https://github.com/michael-denyer/pstack-claude/security/advisories/new).
 
 The skill tree, the hooks, the vendored bun scripts under `plugins/pstack/skills/poteto-mode/scripts`, and the CI workflows are all in scope. Anything that makes an agent run a command the user did not intend, exfiltrate a secret, or reach outside the repository it was pointed at counts, as does a supply-chain weakness in how this repository pins and installs its own dependencies. Findings in Claude Code itself belong to Anthropic, and findings in the upstream project this repository syncs from belong upstream.
 

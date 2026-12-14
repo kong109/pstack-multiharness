@@ -1,20 +1,26 @@
-# pstack
+# pstack agent skills
 
-Lauren Tan's [pstack](https://github.com/cursor/plugins/tree/main/pstack) is an opinionated skill stack that improves agent outcomes. This is the port for Claude Code, Codex, and other agent harnesses: the same skills, with Cursor primitives translated to each runtime's tools.
+Use pstack in Claude Code, Codex, Pi, OpenCode, and [other coding tools](https://github.com/kong109/pstack-multiharness/blob/main/docs/reference.md#runtime-support) to investigate bugs, compare fixes, and review code. This plugin is part of [pstack-multiharness](https://github.com/kong109/pstack-multiharness#install), a fork of [Michael Denyer's port](https://github.com/michael-denyer/pstack-claude) of [Lauren Tan's pstack](https://github.com/cursor/plugins/tree/main/pstack).
 
-Tell `poteto-mode` your goal and it invokes the workflow that fits: reproduce and root-cause a bug, sketch a design with `architect`, race candidates in `arena`, review a diff with `interrogate`, cut prose with `unslop`. It keeps code concise, simple, and verified, and it reports what it checked.
+## Try a skill
 
-## What it contains
+Open a new session in a project. Ask for a walkthrough before you make changes.
 
-- Skills: Markdown instructions the agent reads. Public ones appear as `/pstack:<name>` slash commands.
-- Agents: `pstack:poteto-agent` and `pstack:comment-sicko`.
-- A SessionStart hook that injects the poteto-mode routing mandate unless your `pstack-models.md` sheet turns it off.
-- A Pi extension that supplies the subagent, question, and wake-up tools, `/loop`, and the same routing mandate when the repository is installed as a Pi package.
-- Local scripts for watching and shipping pull requests, orchestrating multi-phase plans, and auditing worktrees.
+```text
+Use the how skill to trace one test to the code it checks.
+Show the file paths and the command to rerun it. Leave files unchanged.
+```
+
+Select `/pstack:how` in Claude Code, `$pstack:how` in Codex, or `/skill:how` in Pi. For a larger task, ask `poteto-mode` to choose a workflow.
+
+- Use `arena` to compare independent solutions or `swarm` to split work across agents.
+- Use `reduce` to simplify code and verify that behavior stays the same.
+- Use `interrogate` to review a diff with multiple models.
+- Use `pstack-effort` to [choose a model and reasoning effort for each role](https://github.com/kong109/pstack-multiharness/blob/main/docs/model-routing.md).
 
 ## Data handling
 
-pstack has no server or telemetry. Anything its skills ask your agent to read, including session transcripts, goes to your model provider. Scripts run locally, and PR tools use your GitHub CLI login.
+pstack runs locally and has no telemetry. The model editor starts a local server on `127.0.0.1`. Your coding tool may send files and transcripts to your model provider. Pull request workflows use your GitHub CLI login.
 
 ## Links
 

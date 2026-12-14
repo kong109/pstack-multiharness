@@ -2,7 +2,7 @@
   "name": "pstack",
   "displayName": "pstack (Claude Code port)",
   "version": "0.9.183",
-  "description": "If you want to go fast, go deep first. pstack helps you write less, but higher quality code. rigorous agent workflows you can parallelize with confidence. Ported from cursor/plugins/pstack to Claude Code. Original pstack by Lauren Tan (poteto).",
+  "description": "Agent skills for Claude Code. Run parallel coding agents in Git worktrees, route tasks by model and reasoning effort, and verify fixes with tests and independent code review. Original pstack by Lauren Tan (poteto).",
   "author": {
     "name": "Michael Denyer",
     "url": "https://github.com/michael-denyer"
@@ -13,9 +13,6 @@
   "keywords": [
     "pstack",
     "poteto-mode",
-    "workflow",
-    "principles",
-    "agent-style",
     "subagents",
     "unslop",
     "claude-code",
@@ -27,6 +24,11 @@
     "opencode",
     "vibe",
     "gemini-cli",
-    "prime-agent"
+    "prime-agent",
+    "agent-skills",
+    "multi-agent",
+    "model-routing",
+    "git-worktrees",
+    "refactoring"
   ]
 }

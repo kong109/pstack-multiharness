@@ -1,7 +1,7 @@
 {
   "name": "pstack",
   "version": "0.9.183",
-  "description": "pstack workflows and skills for Grok Build",
+  "description": "Agent skills for Grok Build. Run parallel coding agents in Git worktrees, route tasks by model and reasoning effort, and verify fixes with tests and independent code review.",
   "skills": [
     "./skills",
     "./grok/skills"

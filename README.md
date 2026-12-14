@@ -1,56 +1,66 @@
-# pstack
+# pstack for Claude Code, Codex, and other AI coding agents
 
-[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-yellow?logo=buy-me-a-coffee&logoColor=white)](https://buymeacoffee.com/codenyer)
-[![Mentioned in Awesome Claude Code](https://awesome.re/mentioned-badge.svg)](https://github.com/hesreallyhim/awesome-claude-code)
+**pstack is a set of agent skills for debugging, refactoring, code review, and testing.** Give your coding agent a goal. The `poteto-mode` skill picks a workflow, delegates parts of the task, and asks for evidence that the change works.
 
-Lauren Tan's [pstack](https://github.com/cursor/plugins/tree/main/pstack) is an opinionated Cursor skill stack that improves agent outcomes. This is a port for Claude Code, Codex, Pi, GitHub Copilot, Muse, and other agent harnesses. It tracks upstream and also carries named policy forks, each declared in [`tools/forks.json`](tools/forks.json).
+This fork adds **multi-agent orchestration** across coding tools. You can start in Codex, assign a review to Claude Code, and run competing fixes in separate Git worktrees. A model map lets you choose the model, CLI, and reasoning effort for each role. Start with one tool and add others as you need them.
 
-This repository, pstack-multiharness, is a fork of [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude). It adds three things. A role can run on another CLI harness, such as `gpt-6.1-sol@xhigh` on Codex or `gpt-6.1-sol->pi@max`, in a pane you can watch. Role mappings can be saved and reused as presets. The `/pstack-effort` page edits the mapping. The install commands below install the fork.
+[Install](#install) · [Try a task](#try-a-task) · [Choose models](docs/model-routing.md) · [Browse 62 public skills](docs/reference.md#slash-commands) · [Check tool support](docs/reference.md#runtime-support)
 
-Tell `poteto-mode` your goal and it will invoke the correct workflow for the task. It keeps your code concise, simple and verified.
+## Try a task
 
-For concurrency bugs and invariants that tests cannot reach, `/create-formal-verification-skill` picks the riskiest property in your code, verifies it with a tool that fits, and leaves a project skill the next agent reruns. The separate [agent-formal-verify](https://github.com/michael-denyer/agent-formal-verify) plugin goes deeper on the method, with guided TLA+ model checking, Lean proofs, and Kani for Rust.
+After [installing pstack](#install), open a fresh session in a repository you know. Try a read-only walkthrough first.
 
-## Built for Claude Code
+```text
+Use the how skill to trace one test from the command that runs it to the
+code it checks. Show me the file paths and how to rerun it. Leave files unchanged.
+```
 
-This port translates upstream's Cursor skills for Claude Code before installation. [Upstream's Claude Code install](https://github.com/cursor/plugins/tree/b87eb86/harness/pstack/claude-code) asks agents to translate Cursor names at runtime, using extra tokens and relying on them to apply the mapping correctly. This port also adds a SessionStart hook that routes tasks to `poteto-mode`.
+You should get a command you can try and a tour of the relevant code. To select the skill explicitly, use `/pstack:how` in Claude Code, pick `$pstack:how` in Codex, or type `/skill:how` in Pi.
+
+For a change, describe the problem and what success looks like.
+
+```text
+Use poteto-mode to fix the search filter resetting when I change pages.
+Show me the failing test before the fix and the passing result afterward.
+```
+
+For this bug, the [bug-fix workflow](plugins/pstack/skills/poteto-mode/playbooks/bug-fix.md) starts with reproduction, investigates the cause, and checks the fix against the original failure. You can also choose a skill directly.
+
+| What you want to do | Skill to use |
+| --- | --- |
+| Compare several solutions to the same problem | [`arena`](plugins/pstack/skills/arena/SKILL.md) runs independent attempts and compares the results. |
+| Split a large task across parallel agents | [`swarm`](plugins/pstack/skills/swarm/SKILL.md) assigns separate pieces and combines the findings. |
+| Reduce code while preserving behavior | [`reduce`](plugins/pstack/skills/reduce/SKILL.md) compares smaller implementations and checks them against the original. |
+| Get an independent code review | [`interrogate`](plugins/pstack/skills/interrogate/SKILL.md) asks multiple models to look for failures in a diff. |
+| Coordinate changes across branches or machines | [`coordinator`](plugins/pstack/skills/coordinator/SKILL.md) manages agents in local or remote worktrees using Lane. |
+| Choose which model handles each job | [`pstack-effort`](docs/model-routing.md) opens a local editor for model routing and presets. |
 
 ## Install
 
-### Any harness: npm or Homebrew
+For a single tool, jump to [Claude Code](#claude-code), [Codex](#codex), [Pi](#pi), or [another tool](#install-for-one-coding-tool). For several tools, use the installer below.
+
+Choose **one** installation method for each coding tool. In pstack, a *harness* is the app or CLI that runs an agent. You need an installed harness and access to the models you plan to use.
+
+### Install from this repository
+
+For a guided install, use Git and Node.js 20.3 or later so the installer can also set up Lane. The `open-pstack` package on npm belongs to the upstream port. Run this fork's installer from the checkout to get its model editor and cross-CLI workflows.
 
 ```shell
-npx open-pstack
+git clone https://github.com/kong109/pstack-multiharness
+cd pstack-multiharness
+node installer/bin/open-pstack.mjs --list
+node installer/bin/open-pstack.mjs --only codex --dry-run
 ```
 
-Or install it once and run it by name:
+Replace `codex` with an ID from the list, or use a comma-separated list such as `claude,pi`. The dry run prints the commands and paths without changing your setup. To install, repeat the last command without `--dry-run`. For an interactive picker, run `node installer/bin/open-pstack.mjs` with no options.
 
-```shell
-npm install -g open-pstack
-open-pstack
-```
+The installer also checks for the pinned Lane release. Use the `skills` option only for tools that need the shared `~/.agents/skills` directory. Codex and OpenCode can load duplicate skills if you also install their plugins. See [updates and removal](docs/reference.md#install-with-open-pstack).
 
-With Homebrew:
+### Install for one coding tool
 
-```shell
-brew install michael-denyer/tap/open-pstack
-```
+Expand your tool for its install commands. Then [check routing](#configure) and [try a task](#try-a-task).
 
-`open-pstack` needs Node 20 or later; Homebrew installs Node for you. It finds the agent harnesses on your `PATH` and shows a picker. Press Enter to install into the ones it found, or choose others by number or id, then confirm the planned steps. It runs the same recipe as each harness's section below.
-
-| Option | Effect |
-| --- | --- |
-| `--only claude,pi` | Install into the named harnesses without the picker. Each section below gives its id. |
-| `--yes` | Install into every detected harness without asking. |
-| `--dry-run` | Print every step without running or writing anything. |
-| `--list` | Show each harness id and whether it was detected. |
-
-The shared `~/.agents/skills` directory (id `skills`) is never chosen by default, because Codex and OpenCode read it as well as their own plugin and would load each skill twice. Choose it for Gemini CLI, Prime Agent, or DeepSeek Harness.
-
-Muse, Grok Build, MiniMax Code, Antigravity, Vibe, Freehand, and the shared skills directory install from a local copy of the plugin, so no clone is needed. `open-pstack` stages the copy that ships with it at `~/.local/share/open-pstack/pstack`, or under `XDG_DATA_HOME` when that is set, and stages a copy without `agents/` at `pstack-agy` beside `pstack` for Antigravity. To update, upgrade the installer (`npm update -g open-pstack` or `brew upgrade open-pstack`) and run `open-pstack` again. That refreshes the staged copy, so the skill links pick up the new version and any new skills. Plugins that a harness installed itself update through that harness, as its section below describes. See [Install with open-pstack](docs/reference.md#install-with-open-pstack) for uninstalling.
-
-### One harness at a time
-
+<a id="claude-code"></a>
 <details>
 <summary><strong>Claude Code</strong></summary>
 
@@ -62,8 +72,6 @@ Run in Claude Code 2.1.292 or later:
 ```
 
 Claude Code leaves auto-update off for third-party marketplaces, so pstack stays on the version you installed. To turn it on, run `/plugin`, open the **Marketplaces** tab, select `pstack-multiharness`, and choose **Enable auto-update**. To update once by hand, run `claude plugin update pstack@pstack-multiharness`.
-
-Or: `npx open-pstack --only claude`.
 
 </details>
 
@@ -80,10 +88,9 @@ codex plugin add pstack@pstack-multiharness
 
 Invoke a skill by typing `$` and its name, such as `$poteto-mode` or `$babysit`, then choosing its entry, which inserts `$pstack:<name>`. `/skills` lists every skill.
 
-Or: `npx open-pstack --only codex`.
-
 </details>
 
+<a id="pi"></a>
 <details>
 <summary><strong>Pi</strong></summary>
 
@@ -94,8 +101,6 @@ pi install git:github.com/kong109/pstack-multiharness
 ```
 
 The package loads the skills and the pstack Pi extension, which adds the subagent, question, and wake-up tools the skills use, plus `/loop` and the routing instruction. Invoke a skill with `/skill:<name>`.
-
-Or: `npx open-pstack --only pi`.
 
 </details>
 
@@ -113,8 +118,6 @@ This installs pstack for the Copilot CLI and the GitHub Copilot app, which share
 
 The Copilot build is tested on Copilot CLI 1.0.87 through 1.0.92. On those versions the routing hook's context reaches the session alongside other plugins' session-start context. If a later version keeps only one plugin's context, `setup-pstack` offers a [standing instruction](plugins/pstack/skills/setup-pstack/copilot.md#wire-it-in) for `~/.copilot/copilot-instructions.md` instead. On 1.0.92, once the CLI caches its computer-use experiment assignment, `copilot -p` sessions list no plugin skills and a `skill` call returns "Skill not found". Interactive sessions, the hooks, and the agents are unaffected.
 
-Or: `npx open-pstack --only copilot`.
-
 </details>
 
 <details>
@@ -129,9 +132,7 @@ muse plugins install ./plugins/pstack
 muse plugins approve pstack
 ```
 
-The first command installs the native Muse plugin bundle. The second approves its `SessionStart` hook and agent definitions, which Muse runs only after approval. Start a new session afterwards. Invoke a skill with `/<name>` (for example `/poteto-mode`), which Muse lists for each user-invocable skill.
-
-Or, without a clone: `npx open-pstack --only muse`.
+The install command adds the native Muse plugin bundle. The approval command enables its `SessionStart` hook and agent definitions, which Muse runs only after approval. Start a new session afterwards. Invoke a skill with `/<name>` (for example `/poteto-mode`), which Muse lists for each user-invocable skill.
 
 </details>
 
@@ -145,25 +146,23 @@ omp plugin marketplace add kong109/pstack-multiharness
 omp plugin install --scope user pstack@pstack-multiharness
 ```
 
-Restart OMP after installing, disabling, or uninstalling pstack. OMP 18.16.0 shares one plugin cache across scopes, so an upgrade or removal can affect other installations; inspect their source and scope before changing them. See [OMP issue 16827](https://github.com/can1357/oh-my-pi/issues/16827).
-
-Or: `npx open-pstack --only omp`.
+Restart OMP after installing, disabling, or uninstalling pstack. OMP 18.16.0 shares one plugin cache across scopes, so an upgrade or removal can affect other installations. Inspect their source and scope before changing them. See [OMP issue 16827](https://github.com/can1357/oh-my-pi/issues/16827).
 
 </details>
 
 <details>
 <summary><strong>Kimi Code CLI</strong></summary>
 
-After a release containing `kimi.plugin.json` is published, close other Kimi sessions and install it in a fresh Kimi Code CLI session:
+For a release containing `kimi.plugin.json`, close other Kimi sessions and install it in a fresh Kimi Code CLI session:
 
 ```text
 /plugins install https://github.com/kong109/pstack-multiharness
 /reload
 ```
 
-To test an unreleased checkout, use `/plugins install /absolute/path/to/pstack-multiharness` instead, followed by `/reload`; Kimi copies the whole checkout, including Git metadata and local files, so use a clean, reviewed copy. To update, close other Kimi sessions, reinstall from the same source in a fresh session, and run `/reload`. Invoke a skill as `/skill:pstack:poteto-mode`; see the [Kimi mapping](plugins/pstack/skills/poteto-mode/references/kimi-tools.md) for tool guidance.
+To test an unreleased checkout, use `/plugins install /absolute/path/to/pstack-multiharness` instead, followed by `/reload`. Kimi copies the whole checkout, including Git metadata and local files, so use a clean, reviewed copy. To update, close other Kimi sessions, reinstall from the same source in a fresh session, and run `/reload`. Invoke a skill as `/skill:pstack:poteto-mode`. See the [Kimi mapping](plugins/pstack/skills/poteto-mode/references/kimi-tools.md) for tool guidance.
 
-`open-pstack --only kimi` prints these steps; Kimi installs plugins only from inside a session.
+From the checkout, `node installer/bin/open-pstack.mjs --only kimi` prints these steps. Kimi installs plugins only from inside a session.
 
 </details>
 
@@ -178,8 +177,6 @@ grok plugin enable pstack
 ```
 
 Start a new session and use `/poteto-mode` to load the skill explicitly. To update a local install, quit Grok sessions, inspect `grok plugin details pstack` and back up any edits in the installed copy, pull the checkout, run `grok plugin uninstall pstack --keep-data`, and repeat the last two commands. If pstack was disabled, disable it again before restarting. `grok plugin update` does not refresh a local install.
-
-Or, without a clone: `npx open-pstack --only grok`.
 
 </details>
 
@@ -196,8 +193,6 @@ cp -R plugins/pstack "${MINIMAX_DATA_DIR:-$HOME/.minimax}/plugins/pstack"
 ```
 
 MiniMax Code loads each directory under `plugins/` in its data directory as a local plugin, and reads pstack through its Claude Code reader with the skills, agents, and routing hook. `mcode plugin list` shows it as `pstack@local`. To update, record its enabled state, quit every `mcode` process, and move `plugins/pstack` to an unused path outside `plugins/`. Run `git pull` and the `cp` line again. Check `mcode plugin list` and restore the previous enabled state if needed.
-
-Or, without a clone: `npx open-pstack --only minimax`.
 
 </details>
 
@@ -220,20 +215,12 @@ If you previously installed pstack skills into `~/.agents/skills`, inspect the l
 
 The plugin registers `pstack-` skill IDs, registers the bundled agents as subagents under their Claude Code names, such as `pstack:poteto-agent`, and adds routing in root sessions. If routing is missing, run `opencode api get /api/skill` and check that each `pstack-` path belongs to this plugin. Resolve any conflicting skill before manually invoking that ID. Use `session hook: off` in the OpenCode model sheet to disable routing. To remove the plugin, remove its configured path and restart the service, or use `opencode plugin remove` with the exact Git specifier. OpenCode 1 is unsupported. See the [OpenCode mapping](plugins/pstack/skills/poteto-mode/references/opencode-tools.md).
 
-Or: `npx open-pstack --only opencode`.
-
 </details>
 
 <details>
 <summary><strong>Antigravity (agy)</strong></summary>
 
-Run in your terminal:
-
-```shell
-npx open-pstack --only agy
-```
-
-Or from a local checkout (Node 20+):
+Run in your terminal with Node.js 20.3 or later.
 
 ```shell
 git clone https://github.com/kong109/pstack-multiharness
@@ -248,13 +235,7 @@ This stages a copy of `plugins/pstack` without top-level `agents/` and installs 
 <details>
 <summary><strong>Vibe</strong></summary>
 
-Run in your terminal:
-
-```shell
-npx open-pstack --only vibe
-```
-
-Or from a local checkout (Node 20+):
+Run in your terminal with Node.js 20.3 or later.
 
 ```shell
 git clone https://github.com/kong109/pstack-multiharness
@@ -264,7 +245,7 @@ node installer/bin/open-pstack.mjs --only vibe
 
 Vibe's native plugin format needs its manifest at the plugin root, so the installer stages the shared tree and overlays `vibe/plugin.json` and `vibe/ai.mistral.vibe/` at the root. The plugin then registers each skill as `pstack:<name>`, adds the poteto-mode mandate at session start, and loads the four bundled agents as subagent configurations. See the [Vibe mapping](plugins/pstack/skills/poteto-mode/references/vibe-tools.md).
 
-Vibe keeps its plugins under `$VIBE_HOME/plugins` when `VIBE_HOME` is set, and under `~/.vibe/plugins` otherwise. Set `VIBE_HOME` to an absolute path or one that starts with `~/`, or with `~\` on Windows. The installer and session-start hook expand a leading `~` and ignore any other relative value, printing a warning when they fall back to `~/.vibe`. To update, rerun `npx open-pstack --only vibe` (or `git pull` and `node installer/bin/open-pstack.mjs --only vibe`), which stages a fresh copy and swaps it in atomically, then run `/reload-plugins` in a session to pick up the change.
+Vibe keeps its plugins under `$VIBE_HOME/plugins` when `VIBE_HOME` is set, and under `~/.vibe/plugins` otherwise. Set `VIBE_HOME` to an absolute path or one that starts with `~/`, or with `~\` on Windows. The installer and session-start hook expand a leading `~` and ignore any other relative value, printing a warning when they fall back to `~/.vibe`. To update, run `git pull` and `node installer/bin/open-pstack.mjs --only vibe` in the checkout. Then run `/reload-plugins` in Vibe.
 
 </details>
 
@@ -275,12 +256,8 @@ Vibe keeps its plugins under `$VIBE_HOME/plugins` when `VIBE_HOME` is set, and u
 With [Freehand](https://github.com/microsoft/FreeHand#install) on your PATH, run:
 
 ```shell
-npx open-pstack --only freehand
-```
-
-Or from a local checkout (Node 20+):
-
-```shell
+git clone https://github.com/kong109/pstack-multiharness
+cd pstack-multiharness
 node installer/bin/open-pstack.mjs --only freehand
 ```
 
@@ -293,8 +270,6 @@ The installer links pstack's skills into `~/.freehand/skills/` or `$FREEHAND_HOM
 <summary><strong>DeepSeek Harness (skills-only)</strong></summary>
 
 Use the [shared skills installation](#other-harnesses) below to link each pstack skill directory into `~/.agents/skills/`, which DSH discovers by default. Ask for `poteto-mode` by name and use the [DSH mapping](plugins/pstack/skills/poteto-mode/references/dsh-tools.md), regardless of the model provider. This skills-only installation adds no native DSH bundle, Pi extension, routing hook, or role sheet.
-
-Or, without a clone: `npx open-pstack --only skills`.
 
 </details>
 
@@ -316,63 +291,45 @@ done
 
 To update, run `git pull` in the clone, then run the `for` loop again to link skills added since the last run. These installs have no routing hook, so ask for `poteto-mode` by name or add a standing instruction to the harness's instruction file. See [shared installation](docs/reference.md#shared-skills-installation) for per-harness notes and uninstalling.
 
-Or, without a clone: `npx open-pstack --only skills`.
-
 </details>
 
 ### Configure
 
-pstack provides automatic routing on Claude Code, Codex, Pi, GitHub Copilot, Muse, MiniMax Code, Antigravity, OMP, Kimi Code CLI, OpenCode 2, and Vibe. The runtimes deliver the instruction at different points: Kimi adds it while the plugin is enabled, OMP adds it before each main-agent turn, and OpenCode adds it at each model step in root sessions. Grok Build exposes a routing hint through a skill description; the model may not follow it. Codex requires hook trust through `/hooks`, and Muse requires `muse plugins approve pstack`. Other harnesses have no automatic routing.
+pstack provides automatic routing on Claude Code, Codex, Pi, GitHub Copilot, Muse, MiniMax Code, Antigravity, OMP, Kimi Code CLI, OpenCode 2, and Vibe. The runtimes deliver instructions that tell the agent when to use `poteto-mode`. In Codex, review and trust the hook in `/hooks`. In Muse, run `muse plugins approve pstack`. On tools without automatic routing, ask for the skill by name.
 
-Run `setup-pstack` to turn automatic routing on or off, change model defaults, or set a reasoning effort per role (`arena runners: opus@xhigh, fable@max`). On OMP, the session hook setting applies globally across profiles; on Kimi, enable or disable the plugin to control routing. See the [routing reference](docs/reference.md#automatic-routing).
+Use `setup-pstack` to change [automatic routing](docs/reference.md#automatic-routing) or choose models. Use `pstack-effort` to [set a user default or a project map](docs/model-routing.md). Your current agent stays in place. The map controls the agents it delegates to.
 
-## Getting started
+## How parallel coding agents work
 
-```text
-Use poteto-mode to fix the search filter resetting when I change pages.
-```
+Use [Arena](plugins/pstack/skills/arena/SKILL.md) when you want different answers to one question. For example, ask two agents to simplify the same parser and compare their patches against the same tests. Use [Swarm](plugins/pstack/skills/swarm/SKILL.md) when the work divides naturally, such as checking the parser, command line, and documentation separately.
 
-For a bug, it reproduces the failure, uses `how` and `why` to investigate, delegates the fix, then reruns the failing case. If the fix crosses a function boundary, it brings in `architect` before implementation. You receive the fix and the failing and passing evidence.
+Agents that edit files in separate [Lane worktrees](docs/model-routing.md#how-child-workspaces-inherit-a-map) can work on the same repository without sharing a working directory. Each agent consumes its own model usage. Check [dependencies](docs/reference.md#configuration-and-dependencies) before running work across tools or machines.
 
-A localized bug with a demonstrated cause can use the [focused-fix exception](plugins/pstack/skills/poteto-mode/playbooks/bug-fix.md#focused-fix-exception). One delegate investigates and implements the correction when it preserves existing interfaces and state semantics and has a focused regression check. Reproduction, verification, and required independent review still apply; a small patch alone does not qualify.
-
-[Other playbooks](plugins/pstack/skills/poteto-mode/SKILL.md#playbooks) cover planning, features, refactoring, performance issues, investigations, prototypes, PR maintenance, shipping, and longer projects.
-
-![poteto-mode on Claude Code, Codex, and Pi turns a request into verified work. Choose a playbook, plan and delegate with architect, arena, or swarm, then review and verify with interrogate, tests, and measurements. Project playbooks customize the workflow, and setup-pstack configures the model and reasoning effort per role. Supporting skills include how, why, and unslop.](assets/pstack-overview.png)
-
-## Details
-
-- [Skills and slash commands](docs/reference.md#slash-commands)
-- [Fork-specific workflows (`align-intent`, `bro-survey`, `bro-status`, `brutal-audit`, `brutal-plan`)](docs/reference.md#fork-specific-workflows)
-- [Runtime setup](docs/reference.md#runtime-support)
-- [Models and dependencies](docs/reference.md#configuration-and-dependencies)
-- [Maintenance and port scope](docs/reference.md#maintenance)
+![How poteto-mode selects a workflow, delegates work, and verifies the result](assets/pstack-overview.png)
 
 ## Data handling
 
-pstack has no server or telemetry. Anything its skills ask your agent to read, including session transcripts, goes to your model provider. Scripts run locally, and PR tools use your GitHub CLI login.
+pstack runs locally and has no hosted service or telemetry. Tools such as `pstack-effort` open a local server on `127.0.0.1`. Your agent can send the files and transcripts it reads to your model provider. Pull request tools use your GitHub CLI login. Review permissions and costs before starting unattended work.
 
-This port has no automatic agent-diary reporting or diary opt-in setting. For a local decision trail, ask for [`show-me-your-work`](plugins/pstack/skills/show-me-your-work/SKILL.md). Longer or unattended workflows also invoke it. The trail stays uncommitted by default. If the trail is committed and pushed to a shared PR, anyone with access to the PR can read it.
+[`show-me-your-work`](plugins/pstack/skills/show-me-your-work/SKILL.md) records decisions locally. Longer workflows may invoke it automatically. The log stays uncommitted by default. Review it before sharing it or adding it to a pull request.
 
-To share feedback, submit a short, manually reviewed report through [GitHub issues](https://github.com/michael-denyer/pstack-claude/issues). Include the pstack version, runtime, relevant workflow, and observed result. Remove credentials, customer data, private repository links, and sensitive log or configuration values before posting; share a summary instead of raw transcripts.
+## Troubleshooting
 
-## Contributing
+| Symptom | What to check |
+| --- | --- |
+| The skill is missing | Start a fresh session. Check `/skills` in Codex, `/plugin` in Claude Code, or the [setup notes for your tool](docs/reference.md#runtime-support). |
+| The skill works by name but never runs automatically | Check [hook approval and routing settings](docs/reference.md#automatic-routing). Skills-only installs require an explicit request. |
+| A role still uses the previous model | Verify that you applied the preset. [Check the active map](docs/model-routing.md#check-which-map-an-agent-uses) for a project override or an older worktree snapshot. |
 
-Thanks for helping make this port better. Bug reports, documentation fixes, and runtime improvements are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks and where your change belongs. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+## Help and contributions
 
-To support maintenance of this port, [buy the maintainer a coffee](https://buymeacoffee.com/codenyer).
+- Ask [`poteto-help`](plugins/pstack/skills/poteto-help/SKILL.md) which skill fits a task, or browse the [command reference](docs/reference.md#slash-commands).
+- [Report a bug](https://github.com/kong109/pstack-multiharness/issues) with your pstack version, coding tool, steps, and result. Remove sensitive information and summarize logs.
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes. Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
 
-## Fork-specific workflows
+## Project origins
 
-> **Note:** `align-intent`, `bro-survey`, `bro-status`, `brutal-audit`, and `brutal-plan` are authored for this fork's personal setup and workflow. `brutal-audit` and `brutal-plan` work with **Rex** (terminal multiplexer/host) and [`lane`](plugins/pstack/skills/lane/SKILL.md) (local and remote git worktree orchestration), and run only when explicitly requested. None of these skills alter pstack's automatic routing.
-
-- [`align-intent`](plugins/pstack/skills/align-intent/SKILL.md): local browser interview (`127.0.0.1`) with plain-language `/bro` summaries, pros and cons on every option, product-first recommendations, option-reactive animated SVG previews, Submit/Clarify rounds, and live glossary and decision updates. Runs standalone on any local harness with Node.js, and pairs with `brutal-plan`.
-- [`bro-survey`](plugins/pstack/skills/bro-survey/SKILL.md): compact offline single-question HTML stepper for blocking owner decisions, with ELI12/ELI15 framing, side-by-side **Today** vs. **With selected option** animated visuals or images that swap on option click, 3+ options with recommendation and pros/cons, automatic None of the above + comments, top pill navigation, left/right Prev/Next controls, and one-click Copy all results.
-- [`bro-status`](plugins/pstack/skills/bro-status/SKILL.md): read-only 3-part plain-English status brief covering last owner instructions and goal, done vs. remaining (including waves, lanes, PRs, or issues), and blocking issue count with one-line summaries pointing to `/bro-survey`.
-- [`brutal-audit`](plugins/pstack/skills/brutal-audit/SKILL.md): runs two blind `architecture-auditor` passes in remote lane worktrees (Antigravity Gemini 4 Neon XHigh and Claude Opus Max) treating decision records as testable hypotheses, reconciles every finding against the repository in a third local lane worktree (Claude Fable High), and builds a comprehensive standalone HTML presentation.
-- [`brutal-plan`](plugins/pstack/skills/brutal-plan/SKILL.md): turns a reconciled audit or review into a live local `align-intent` interview on revisited decisions (run by a max-judgment agent and left running for async review), logs deduplicated GitHub issues via `gh` for every confirmed finding, and writes a conflict-free parallel-wave remediation plan prioritizing Rex remotes with local spillover. Supports inline overrides for the model and lane locations.
-
-See [Fork-specific workflows](docs/reference.md#fork-specific-workflows) for full usage, prerequisites, and override examples.
+Lauren Tan created [pstack for Cursor](https://github.com/cursor/plugins/tree/main/pstack). Michael Denyer [ported it to Claude Code and other tools](https://github.com/michael-denyer/pstack-claude). This fork, `kong109/pstack-multiharness`, adds cross-CLI model routing, reusable presets, and [workflows for planning, audits, and status reports](docs/reference.md#fork-specific-workflows). See the [maintenance notes](docs/reference.md#maintenance) and [list of intentional differences](tools/forks.json).
 
 ## Third-party skills
 

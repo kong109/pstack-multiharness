@@ -35,6 +35,8 @@ User configuration lives at `~/.config/lane/config.yaml` (or `$XDG_CONFIG_HOME/l
 
 ### Spawn lanes
 
+For every new workspace, set `lane_map` to the absolute path of the installed [pstack launcher](../poteto-mode/scripts/lane-map.mjs) and `parent_harness` to the controller’s harness (for example, `codex`). It runs `lane add` with the [parent map](../poteto-mode/references/role-routing.md#new-lane-workspaces). Stop if setup fails.
+
 Before starting a new lane, check whether an earlier lane handled related work (see [Follow-up work](#follow-up-work)). Reuse that session when available. For an independent task, write a brief file and run `lane add`. You are a dispatcher. Do not read source files, edit code, or implement tasks yourself.
 
 Follow these rules when you write a brief file:
@@ -61,8 +63,8 @@ Write API integration tests under tests/api/.
 EOF
 
 # Step 2: Spawn all lanes in parallel after every brief file exists
-lane add auth-module -b -P "$tmpfile_a"
-lane add api-tests -b -P "$tmpfile_b"
+node "$lane_map" --session "$parent_harness" add auth-module -b -P "$tmpfile_a"
+node "$lane_map" --session "$parent_harness" add api-tests -b -P "$tmpfile_b"
 ```
 
 Set the command's working directory to the target Git repository. By default `lane add` opens a separate session in your active multiplexer (Rex, tuios, herdr, or local tmux). Push the base branch to `origin` before spawning a lane on another host with `--remote`. For an explicitly requested window inside an existing multiplexer session, inspect the multiplexer first and pass `--mode window --parent-session <label>`. Session labels and repository paths are independent. Under Rex, run `rex whoami --json` to check inherited IDs and `rex ls --json` to resolve a named target. Never infer a session label from a directory path.
@@ -70,15 +72,15 @@ Set the command's working directory to the target Git repository. By default `la
 ```bash
 # Push the base branch before starting a lane on another host
 git push origin main
-lane add auth-module --base main --remote linux-host -b -P "$tmpfile_a"
+node "$lane_map" --session "$parent_harness" add auth-module --base main --remote linux-host -b -P "$tmpfile_a"
 
 # Force a local lane or choose a specific multiplexer driver
-lane add api-tests --local --mux rex -b -P "$tmpfile_b"
+node "$lane_map" --session "$parent_harness" add api-tests --local --mux rex -b -P "$tmpfile_b"
 
 # Place a lane window inside a verified Rex session
 rex whoami --json
 rex ls --json
-lane add docs-update --mode window --parent-session dev-main -b -P "$tmpfile_a"
+node "$lane_map" --session "$parent_harness" add docs-update --mode window --parent-session dev-main -b -P "$tmpfile_a"
 ```
 
 The `lane add` command supports these flags:
@@ -265,7 +267,7 @@ For improvements or corrections to earlier work, reuse the original lane session
 
 - **Lane running.** Run `lane send auth-module -f followup.md`.
 - **Worktree exists and window is closed.** Run `lane open auth-module --continue -P followup.md`.
-- **Worktree removed.** Run `lane add auth-module --name auth-module --continue -b -P followup.md`, and pass `--remote <host>` (or `--local`) matching the original host so `--continue` resumes on the same host and path.
+- **Worktree removed.** Run `node "$lane_map" --session "$parent_harness" add auth-module --name auth-module --continue -b -P followup.md`, and pass `--remote <host>` (or `--local`) matching the original host so `--continue` resumes on the same host and path.
 
 Reuse the same handle name. State in the follow-up brief whether the earlier work is already merged, then resume the normal monitor, review, and merge loop.
 
@@ -276,9 +278,9 @@ Spawn multiple lanes in parallel, review and merge each lane as soon as it finis
 ```bash
 # 1. Write all brief files first (see Spawn lanes)
 # 2. Spawn lanes in the background
-lane add auth-module -b -P "$tmpfile_auth"
-lane add api-tests -b -P "$tmpfile_tests"
-lane add docs-update -b -P "$tmpfile_docs"
+node "$lane_map" --session "$parent_harness" add auth-module -b -P "$tmpfile_auth"
+node "$lane_map" --session "$parent_harness" add api-tests -b -P "$tmpfile_tests"
+node "$lane_map" --session "$parent_harness" add docs-update -b -P "$tmpfile_docs"
 
 # 3. Confirm that every lane started working
 remaining=(auth-module api-tests docs-update)

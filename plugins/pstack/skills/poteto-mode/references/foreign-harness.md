@@ -90,12 +90,14 @@ The name is the agent's identity, for example `arena-a` or `review-codex`. It mu
 3. Run the launch with `run_in_background: true`, one command per agent, all in the same turn for a panel.
 
 ```sh
-node /path/to/poteto-mode/scripts/pane-agent.mjs launch --name arena-a --harness codex --model gpt-6.1-sol --effort xhigh --brief /path/to/brief.md --access read --cwd /path/to/repo
+node /path/to/poteto-mode/scripts/pane-agent.mjs launch --session claude --name arena-a --harness codex --model gpt-6.1-sol --effort xhigh --brief /path/to/brief.md --access read --cwd /path/to/repo
 ```
 
 Take `--harness`, `--model`, and `--effort` from the resolver output, and omit `--effort` when it is null. The command blocks on the multiplexer's own events and prints one JSON verdict when the agent finishes or needs you. The background task notification is your wake-up signal. Do not poll the pane, sleep, or loop on `peek`. The default wait is 30 minutes, and `--timeout-ms` changes it. Lanes started through `pane-agent.mjs launch` need no separate `lane wait`. When you start or resume a lane directly with `lane add -b` or `lane send` instead, arm a background `lane wait` before ending the turn per [Wait for lanes](watchdog.md#wait-for-lanes).
 
 ### Worktrees
+
+Pass `--session` with the launching harness to `pane-agent.mjs launch` (`claude` in the example). Each new writer lane gets the [parent role map](role-routing.md#new-lane-workspaces) before startup. The worker’s `--harness` selects its own executable.
 
 A `write` launch creates a git worktree for the agent and runs the agent in it, so parallel writers never share a checkout with each other or with you. Take the repository from `--cwd`.
 

@@ -79,8 +79,10 @@ Because `align-intent` serves its interactive interview on `127.0.0.1`, this age
    > - Do NOT edit repository files or write ADRs yet. Keep the server running and wait reactively for the user's Submit/Clarify responses when they review the page.
 
 3. Launch the local max-judgment agent in its own lane tab/worktree so it runs in parallel while you execute Steps 3 and 4:
+   For every new workspace, set `lane_map` to the absolute path of the installed [pstack launcher](../poteto-mode/scripts/lane-map.mjs) and `parent_harness` to the controller’s harness (for example, `codex`). It runs `lane add` with the [parent map](../poteto-mode/references/role-routing.md#new-lane-workspaces). Stop if setup fails.
+
    ```sh
-   lane add "$HANDLE_DECISIONS" --local --base "$BASE_SHA" --name "$HANDLE_DECISIONS" -b \
+   node "$lane_map" --session "$parent_harness" add "$HANDLE_DECISIONS" --local --base "$BASE_SHA" --name "$HANDLE_DECISIONS" -b \
      -a "<RESOLVED_AGENT_CMD>" \
      -P "$RUN_DIR/prompt-align-intent.md"
    ```

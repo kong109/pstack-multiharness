@@ -1,0 +1,1 @@
+New pstack lanes carry the launching workspace’s role assignments and effort settings across hosts and nested worktrees. The map stays out of Git. Cleanup recognizes an untouched inherited copy and keeps workspaces with local map edits for review.

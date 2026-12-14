@@ -58,15 +58,17 @@ Write two prompt files in `$RUN_DIR` (`prompt-neon.md` and `prompt-opus.md`), id
 
 Launch both remote worktrees in the background:
 
+For every new workspace, set `lane_map` to the absolute path of the installed [pstack launcher](../poteto-mode/scripts/lane-map.mjs) and `parent_harness` to the controller’s harness (for example, `codex`). It runs `lane add` with the [parent map](../poteto-mode/references/role-routing.md#new-lane-workspaces). Stop if setup fails.
+
 ```sh
 HANDLE_NEON="${RUN_ID}-neon"
 HANDLE_OPUS="${RUN_ID}-opus"
 
-lane add "$HANDLE_NEON" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_NEON" -b \
+node "$lane_map" --session "$parent_harness" add "$HANDLE_NEON" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_NEON" -b \
   -a "agy --model gemini-4-neon --effort xhigh --dangerously-skip-permissions --add-dir $REPORT_DIR" \
   -P "$RUN_DIR/prompt-neon.md" </dev/null
 
-lane add "$HANDLE_OPUS" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_OPUS" -b \
+node "$lane_map" --session "$parent_harness" add "$HANDLE_OPUS" --remote "$REMOTE" --base "$BASE_SHA" --name "$HANDLE_OPUS" -b \
   -a "claude --model opus --effort max --permission-mode auto --add-dir $REPORT_DIR" \
   -P "$RUN_DIR/prompt-opus.md" </dev/null
 ```
@@ -137,7 +139,7 @@ Launch the local reconciler and wait for it to finish:
 ```sh
 HANDLE_REC="${RUN_ID}-reconcile"
 
-lane add "$HANDLE_REC" --local --base "$BASE_SHA" --name "$HANDLE_REC" -b \
+node "$lane_map" --session "$parent_harness" add "$HANDLE_REC" --local --base "$BASE_SHA" --name "$HANDLE_REC" -b \
   -a "claude --model fable --effort high --permission-mode auto --add-dir $RUN_DIR" \
   -P "$RUN_DIR/prompt-reconcile.md" </dev/null
 

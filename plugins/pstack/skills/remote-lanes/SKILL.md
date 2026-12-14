@@ -15,7 +15,7 @@ Check each host in the `hosts` table once before opening lanes, because a lane c
 
 - Confirm `gh auth status` shows both the `github.author` and `github.reviewer` logins from `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml`. On a macOS host, `gh` reads the macOS keychain, so run the check inside a multiplexer session (for example `rex -S <host> run ...`) instead of plain SSH.
 - Confirm the `tackle` skill is installed on each host.
-- Confirm the owner's pstack model sheet is present in the user config on each host. A repository's `.pstack/models.md` is untracked, so a fresh remote checkout falls back to the user sheet.
+- Confirm the owner's pstack model sheet is present in the user config on each host. The launcher installs the controller’s role map in the remote checkout before the child starts. Independently opened workspaces use their own defaults.
 - Create `~/lanes` on each host with `mkdir -p ~/lanes` for status files.
 - Verify `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml` defines the `hosts` table, `github.author`, `github.reviewer`, and the intended agent profiles. For unattended Claude profiles check `--permission-mode auto` in `args`. Check your own session model as well, because it is separate from the lane profile.
 
@@ -39,10 +39,12 @@ Use a short lowercase handle for each new worktree. Start with the two-character
 
 Resolve `coordinators` through [role routing](../poteto-mode/references/role-routing.md) in the originating project before launching each delegated lead. Use the resolved harness, model and exact effort for `profile`. Check the profile’s actual launch arguments. If no profile matches, use the [coordinator command helper](../coordinator/scripts/lane-agent.mjs) from the originating checkout, e.g. `profile=$(node /path/to/coordinator/scripts/lane-agent.mjs --session codex)` for a Codex parent. Use its output as a single quoted `--agent` value and preserve required host-specific launch options. Stop on resolution failure. Never substitute a prose role or a generic profile.
 
-Set `handle`, `host`, `profile`, and `brief` for each lane, then start it with `lane add`.
+For every new workspace, set `lane_map` to the absolute path of the installed [pstack launcher](../poteto-mode/scripts/lane-map.mjs) and `parent_harness` to the controller’s harness (for example, `codex`). It runs `lane add` with the [parent map](../poteto-mode/references/role-routing.md#new-lane-workspaces). Stop if setup fails.
+
+Set `handle`, `host`, `profile`, and `brief` for each lane, then run the launcher from the originating checkout.
 
 ```sh
-lane add "$handle" --remote "$host" -a "$profile" --base origin/main -b -P "$brief"
+node "$lane_map" --session "$parent_harness" add "$handle" --remote "$host" -a "$profile" --base origin/main -b -P "$brief"
 ```
 
 - Run one `lane add` per shell command. Pass a host key from the `hosts` table to `--remote`.

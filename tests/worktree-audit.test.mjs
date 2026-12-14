@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1149,4 +1149,22 @@ describe("compressed Codex rollouts", () => {
     writePacked(fixture, "plain.jsonl", jsonl("/workspace/project"));
     inNode(fixture, 'zlib.zstdDecompressSync = undefined;', 'assert.equal(scan().has("/workspace/project"), true);', true);
   });
+});
+
+test("only an unmodified inherited model map can be discounted in an ignored directory", () => {
+  const fixture = createFixture();
+  writeFileSync(join(fixture.repo, ".git/info/exclude"), "/.pstack/\n");
+  const tree = addWorktree(fixture, "ps-child");
+  const file = join(tree, ".pstack/models.md");
+  const install = join(import.meta.dir, "../plugins/pstack/skills/poteto-mode/scripts/install-lane-map.cjs");
+  execFileSync("node", ["-e", readFileSync(install, "utf8"), Buffer.from("coordinators: opus@high\n").toString("base64")], {
+    cwd: tree, env: { ...process.env, LANE_WORKTREE_PATH: tree },
+  });
+  const status = () => rowFor(runAudit(fixture).rows, tree)[7];
+  expect(status()).toBe("safe");
+  writeFileSync(join(tree, ".pstack/notes"), "manual");
+  expect(status()).toBe("hold-ignored");
+  rmSync(join(tree, ".pstack/notes"));
+  writeFileSync(file, "coordinators: fable@high\n");
+  expect(status()).toBe("hold-ignored");
 });

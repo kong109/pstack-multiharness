@@ -7,6 +7,8 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
+import { withLaneMap } from "./lane-map.mjs";
+import { laneMapStatus } from "./lane-map-status.mjs";
 import { checkoutName } from "./worktree-name.mjs";
 import { loadLaneApi } from "../../lane/release.mjs";
 import { NAME, fill, checkForeignRequest, protocolPointer, withWorkerKickoff } from "./foreign-launch.mjs";
@@ -181,6 +183,8 @@ function planWorktree(name, from, options) {
     branch: `pstack/${name}`,
     base: git(from, ["rev-parse", "HEAD"]),
     lane: handle,
+    parentCwd: from,
+    parentSession: options.session,
     opened: false,
   };
   if (branchTip(repo, tree.branch) || existsSync(tree.path)) {
@@ -291,7 +295,7 @@ async function releaseLane(tree, state, driver, { keep = false, discard = false 
       return { closed: true, worktree: worktreeSummary(repo, actualPath, branch) };
     }
     const statusRes = sh("git", ["-C", actualPath, "status", "--porcelain", "-uall"]);
-    if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0) {
+    if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0 || laneMapStatus(actualPath) === "keep") {
       return { closed: true, worktree: worktreeSummary(repo, actualPath, branch) };
     }
     const r = await runLane(["remove", "--force", "--keep-branch", handle], repo, deps);
@@ -686,7 +690,10 @@ async function openLane(state, driver, argv, deps) {
   }
   const status = await laneMain(
     ["add", branch, "--name", handle, "--base", base, "--background", "--local", "--mux", driver.id, "--agent", agentCmd],
-    ctx,
+    withLaneMap(ctx, {
+      cwd: state.worktree.parentCwd, session: state.worktree.parentSession,
+      env: deps.env, home: ctx.home,
+    }),
   );
   if (status !== 0) throw new Error(`lane add failed: ${failure(output())}`);
   state.worktree.opened = true;
@@ -1156,7 +1163,7 @@ export async function main(argv, deps = {}) {
     args: rest,
     options: {
       name: { type: "string" }, harness: { type: "string" }, model: { type: "string" }, effort: { type: "string" },
-      pr: { type: "string" }, issue: { type: "string" },
+      session: { type: "string" }, pr: { type: "string" }, issue: { type: "string" },
       brief: { type: "string" }, cwd: { type: "string" }, access: { type: "string" }, mux: { type: "string" },
       "timeout-ms": { type: "string" }, "no-wait": { type: "boolean" }, text: { type: "string" },
       keys: { type: "string" }, keep: { type: "boolean" }, discard: { type: "boolean" }, finished: { type: "boolean" }, "in-place": { type: "boolean" }, answer: { type: "string" }, run: { type: "string" },

@@ -27,6 +27,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
+import { laneMapStatus } from "./lane-map-status.mjs";
 import { candidates, rethrowUnlessRemoved } from "../../reflect/scripts/find-transcript.mjs";
 
 const known = (value) => ({ known: true, value });
@@ -290,7 +291,11 @@ function dirtyState(path) {
   const untracked = lines.filter((line) => line.startsWith("??")).length;
   const ignoredLines = lines.filter((line) => line.startsWith("!!"));
   const keepIgnored = (name) => !name.split("/").some((part) => DISPOSABLE.has(part));
-  let ignored = ignoredLines.filter((line) => keepIgnored(line.slice(3).replace(/^"|"$/g, ""))).length;
+  let ignored = ignoredLines.filter(line => {
+    const name = line.slice(3).replace(/^"|"$/g, "");
+    if (name === ".pstack/" || name === ".pstack/models.md") return laneMapStatus(path) !== "inherited";
+    return keepIgnored(name);
+  }).length;
   // Superproject status omits ignored files in initialized submodules, even with --ignore-submodules=none.
   if (statSync(join(path, ".gitmodules"), { throwIfNoEntry: false })) {
     const nested = git(path, "submodule", "foreach", "--quiet", "--recursive",

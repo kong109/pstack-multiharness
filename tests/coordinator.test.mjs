@@ -145,6 +145,12 @@ esac
   );
   chmodSync(stubPath, 0o755);
 
+  const launcher = join(dir, "lane-map.cjs");
+  writeFileSync(launcher, `
+const [flag, session, ...args] = process.argv.slice(2);
+if (flag !== "--session" || session !== "codex") process.exit(1);
+require("node:child_process").execFileSync("lane", args);
+`);
   const fanInBlock = extractShellBlocks(section(skillText, "### Fan-out and fan-in"))[0];
   expect(fanInBlock).toBeDefined();
 
@@ -153,6 +159,7 @@ esac
     env: {
       ...process.env,
       PATH: `${dir}:${process.env.PATH ?? ""}`,
+      lane_map: launcher, parent_harness: "codex",
       tmpfile_auth: join(dir, "auth.md"),
       tmpfile_tests: join(dir, "tests.md"),
       tmpfile_docs: join(dir, "docs.md"),

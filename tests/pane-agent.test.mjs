@@ -2333,3 +2333,33 @@ test("close --finished lists pre_remove hook failures under failed and exits 1",
   expect(existsSync(runDir("fin-hook-fail"))).toBe(true);
   expect(existsSync(runDir("fin-ok"))).toBe(false);
 });
+
+test("a lane writer inherits the launching worktree map before startup and keeps manual edits on close", async () => {
+  const dir = repo();
+  const parent = join(root, "re-parent");
+  gitIn(dir, "worktree", "add", "-q", "-b", "parent", parent);
+  writeFileSync(join(dir, ".lane.yaml"), "files:\n  copy:\n    - .pstack/models.md\n");
+  for (const path of [dir, parent]) mkdirSync(join(path, ".pstack"));
+  writeFileSync(join(dir, ".pstack/models.md"), "coordinators: opus@medium\n");
+  const sheet = join(parent, ".pstack/models.md");
+  writeFileSync(sheet, "Private header\nsession hook: off\ncoordinators: gpt-6.3-astra@high\ndefault effort: medium\n");
+  const tree = dir + "__worktrees/re-arena-a";
+  const file = join(tree, ".pstack/models.md");
+  let atStart;
+  const { driver } = doneDriver();
+  const open = driver.open;
+  driver.open = async (...args) => {
+    atStart = readFileSync(file, "utf8");
+    return open.apply(driver, args);
+  };
+  const deps = { driverFor: driverMap({ herdr: driver }), env: herdrEnv(), clock: fakeClock() };
+  await launch(options({ access: "write", cwd: parent, session: "codex" }), deps);
+  expect(atStart).toContain("coordinators: gpt-6.3-astra@high");
+  expect(atStart).toContain("default effort: medium");
+  expect(atStart).not.toContain("Private header");
+  expect(atStart).not.toContain("session hook");
+  expect(gitIn(tree, "status", "--porcelain", "-uall")).toBe("");
+  writeFileSync(file, atStart.replace("astra@high", "astra@medium"));
+  expect((await close("arena-a", {}, deps)).worktree.removed).toBe(false);
+  expect(readFileSync(file, "utf8")).toContain("astra@medium");
+});

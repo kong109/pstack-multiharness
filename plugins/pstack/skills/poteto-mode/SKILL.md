@@ -100,7 +100,7 @@ Role defaults for code, prose, judgment, trivial mechanical edits, and the diver
 
 **Dispatch coordinators by responsibility.** Before spawning a lead that directs agents, sequences issues, monitors lanes or integrates other agents’ work, resolve `coordinators` on the active sheet and tag the assignment `[coordinators]`. This includes delegated Tackle and remote lane leads, even when their output is a plan or report. Apply the selected model and effort unchanged. Never use `judgment and prose` for this job. On an older sheet use its `strongest judgment` value, then the strongest runtime default. The escalation condition below applies only to the escalation role. The existing conversation keeps its model. Workers and reviewers keep their own roles.
 
-**Sheet and role tags.** Resolve active `.pstack/models.md` or user sheets with `scripts/resolve-models.mjs --session <harness> --active` and tag each `Agent` `description` with `[<role>]` per [role-routing.md](references/role-routing.md).
+**Sheet and role tags.** For new local and remote lanes use the [parent map launcher](references/role-routing.md#new-lane-workspaces). Resolve active `.pstack/models.md` or user sheets with `scripts/resolve-models.mjs --session <harness> --active` and tag each `Agent` `description` with `[<role>]` per [role-routing.md](references/role-routing.md).
 
 **The `strongest judgment` role is an exception.** It runs outside a panel only when the user named it for this task or two xhigh runs of the same brief on the task's own role model failed their check. Say which. Difficulty alone never qualifies.
 

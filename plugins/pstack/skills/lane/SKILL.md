@@ -29,7 +29,7 @@ If the chosen multiplexer has no server on the target host, `lane` refuses and l
 
 Use a short lowercase handle for each new worktree. Start with the two-character project ID from `~/.agents/pstack/project-ids.json` (lowercase repository key), falling back to the repository’s first two word initials or the first two letters of one word. Append `pr<number>` for a PR, the issue number for issue work, or nothing for unnumbered work. Finish with a hyphen and a unique label. For SampleApp use `sapr7-d`, `sa7-d`, or `sa-d`. Use the first assigned issue for a shared batch. Pass `--name <handle>` when the branch differs. Keep the original handle when reopening.
 
-Run `lane add` from the target git repository:
+For a poteto-mode agent, use the [pstack map launcher](../poteto-mode/references/role-routing.md#new-lane-workspaces) for each new workspace. For standalone Lane use, run `lane add` from the target git repository:
 
 ```bash
 lane add <branch> -b -P <brief-file>

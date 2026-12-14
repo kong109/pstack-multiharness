@@ -1030,11 +1030,18 @@ fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(
 `,
       );
 
+      const launcher = join(binDir, "lane-map.cjs");
+      writeFileSync(launcher, `
+const [flag, session, ...args] = process.argv.slice(2);
+if (flag !== "--session" || session !== "claude") process.exit(1);
+require("node:child_process").execFileSync("lane", args);
+`);
       for (const block of blocks) {
         const res = spawnSync(shell, ["-eu", "-c", block], {
           env: {
             ...process.env,
             PATH: `${binDir}:${process.env.PATH}`,
+            lane_map: launcher, parent_harness: "claude",
             handle: "lane-a",
             host: "linux-host",
             profile: "default",

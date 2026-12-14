@@ -6,6 +6,12 @@ The override sheet is the project sheet at `<project-root>/.pstack/models.md` wh
 
 Run `node /path/to/poteto-mode/scripts/resolve-models.mjs --session <this session's harness> --active` to print the active sheet and every path it checked, and pass a role and its defaults after `--active` to resolve that role from the active sheet. Read the sheet this way in every session that dispatches. Do not wait for a line in `CLAUDE.md` or `AGENTS.md` to point at it, since an install may lack that line.
 
+## New lane workspaces
+
+For each new poteto-mode lane, run `node /path/to/poteto-mode/scripts/lane-map.mjs --session <parent harness> add <lane arguments>` from the launching checkout. Keep the same profile, brief and placement flags. The [launcher](../scripts/lane-map.mjs) supplies a one-time setup hook for local and remote lanes. Keep hooks enabled. If setup fails, stop and report the error. Use ordinary Lane commands to monitor, reopen or remove the workspace.
+
+The child gets a Git-ignored snapshot of the effective parent roles and default effort in `.pstack/models.md` before the agent starts. Nested launches use their immediate parent’s current map. Later parent edits leave running children alone. The launch profile still controls the child itself. A plain `lane add` has no pstack handoff.
+
 ## Tag each spawn with its role
 
 On Claude Code, start each `Agent` call's `description` with the role in brackets, as in `[strongest judgment] Review the parser`. Name the role as `poteto-mode`'s Models section or the calling skill's Models section writes it. For a role line that lists several names, such as `feature, refactoring`, either name works.

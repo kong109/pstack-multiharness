@@ -19,6 +19,7 @@
     { "role": "arena runners", "models": "panel", "skill": "arena" },
     { "role": "reduce runners", "models": "panel", "skill": "reduce" },
     { "role": "arena cross-judge pool", "models": "panel", "skill": "arena" },
+    { "role": "trail reviewer pool", "models": "panel", "skill": "show-me-your-work" },
     { "role": "swarm workers", "models": "default", "skill": "swarm" },
     { "role": "interrogate reviewers", "models": "panel", "skill": "interrogate" },
     { "role": "thermos reviewers", "models": "default", "skill": "thermos" },

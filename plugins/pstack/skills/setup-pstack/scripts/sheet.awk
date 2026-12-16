@@ -21,6 +21,7 @@ function sheet_roles(roles, panel,    n) {
   roles[++n] = "arena runners"
   roles[++n] = "reduce runners"
   roles[++n] = "arena cross-judge pool"
+  roles[++n] = "trail reviewer pool"
   roles[++n] = "swarm workers"
   roles[++n] = "interrogate reviewers"
   roles[++n] = "thermos reviewers"
@@ -28,6 +29,7 @@ function sheet_roles(roles, panel,    n) {
   panel["arena runners"] = 1
   panel["reduce runners"] = 1
   panel["arena cross-judge pool"] = 1
+  panel["trail reviewer pool"] = 1
   panel["interrogate reviewers"] = 1
   SHEET_EFFORT["low"] = 1
   SHEET_EFFORT["medium"] = 1
@@ -121,6 +123,7 @@ function sheet_problems(    roles, panel, n, want, any, i, label, out, E, m, j, 
   }
   if (!("coordinators" in VALUE) && ("strongest judgment" in VALUE)) VALUE["coordinators"] = VALUE["strongest judgment"]
   if (!("reduce runners" in VALUE) && ("arena runners" in VALUE)) VALUE["reduce runners"] = VALUE["arena runners"]
+  if (!("trail reviewer pool" in VALUE) && ("arena cross-judge pool" in VALUE)) VALUE["trail reviewer pool"] = VALUE["arena cross-judge pool"]
   out = ""
   for (i = 1; i <= n; i++) if (!(roles[i] in VALUE)) out = out "; missing role `" roles[i] "`"
   SHEET_EFFORT_OK = ("default effort" in VALUE) && (VALUE["default effort"] == "session" || (VALUE["default effort"] in SHEET_EFFORT))

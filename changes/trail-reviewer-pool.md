@@ -1,0 +1,1 @@
+The new trail reviewer pool lets you choose who checks a run’s decision log against its transcript. Older maps use their Arena cross-judge pool. If no approved reviewer from another model family can run, show-me-your-work records the blocked review and explains why.

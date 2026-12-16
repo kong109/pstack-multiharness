@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createEditorServer, editor } from "../plugins/pstack/skills/pstack-effort/scripts/serve.mjs";
-import { findSheet, resolveRole, userSheet } from "../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs";
+import { findSheet, resolveRole, trailReviewers, userSheet } from "../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs";
 import { parseSheet, slotText } from "../plugins/pstack/skills/pstack-effort/scripts/sheet.mjs";
 
 const homes = [];
@@ -31,7 +31,7 @@ function fixture() {
   return { app, data, request, options, sheets, project, home };
 }
 
-test("applying user and project defaults agrees across eight harnesses, including both reviewer roles", () => {
+test("applying user and project defaults across eight harnesses leaves unconfigured trail review blocked", () => {
   const { app, request, options, sheets, project, home } = fixture();
   const preview = app.action({ ...request, action: "preview" });
   expect(preview.files).toHaveLength(9);
@@ -41,7 +41,8 @@ test("applying user and project defaults agrees across eight harnesses, includin
     expect(read(path + ".bak")).toBe(old);
     expect(read(path)).toStartWith(old.replace("opus@high", "sonnet@medium"));
     expect(read(path)).toContain("thermos reviewers: opus\r\nno-comments reviewer: opus\r\n");
-    expect(parseSheet(read(path)).roles).toHaveLength(14);
+    expect(read(path)).toContain("trail reviewer pool: inherit-parent\r\n");
+    expect(parseSheet(read(path)).roles).toHaveLength(15);
   }
   const shared = join(home, ".agents", "pstack", "models.md");
   expect(read(shared)).not.toContain("session hook");
@@ -174,6 +175,26 @@ test("a saved Reduce lineup stays independent of Arena in both scopes and every 
     }
   }
   for (const file of sheets) expect(read(file)).toContain("reduce runners: " + lineup.join(", "));
+});
+
+test("a saved trail pool stays independent of Arena for user and project defaults", () => {
+  const { app, request, options, project } = fixture();
+  const pool = ["gpt-6.3-astra@high", "opus@medium", "gemini-4-neon@high"];
+  const rows = request.rows.map(row => row.startsWith("trail reviewer pool:") ? "trail reviewer pool: " + pool.join(", ") : row);
+  for (const scope of ["user", "project"]) {
+    const action = { ...request, scope, rows, revision: app.load("user").local.revision };
+    app.action({ ...action, action: "save", name: "independent" });
+    const saved = app.load().presets.find(p => p.scope === scope && p.name === "independent");
+    expect(saved.roles.find(r => r.role === "trail reviewer pool").slots.map(slotText)).toEqual(pool);
+    const { review } = app.action({ ...action, action: "preview" });
+    app.action({ ...action, action: "apply", review });
+    for (const session of harnesses) {
+      const active = findSheet({ ...options, session, cwd: project });
+      expect(active.scope).toBe(scope);
+      const seats = trailReviewers(read(active.path), "gpt-6.3-astra", { session });
+      expect(seats.map(s => [s.model, s.effort])).toEqual([["opus", "medium"], ["gemini-4-neon", "high"]]);
+    }
+  }
 });
 
 test("coordinators keep their configured effort independently of prose and escalation", () => {

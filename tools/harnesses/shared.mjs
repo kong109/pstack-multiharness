@@ -39,8 +39,10 @@ export const tierRoles = (models, tier) =>
     .map((r) => code(r.role))
     .join(", ");
 
+// Ordered pools choose one reviewer. Only fan-out roles use the platform's
+// panel examples and reduced-diversity fallback.
 export const panelSkills = (models) =>
-  codeList([...new Set(models.roles.filter((r) => r.tier === "panel").map((r) => r.skill))]);
+  codeList([...new Set(models.roles.filter((r) => r.tier === "panel" && !r.role.endsWith(" pool")).map((r) => r.skill))]);
 
 // The skills that dispatch on role models.
 export const roleSkills = (models) => [...new Set(models.roles.map((r) => r.skill))].sort();

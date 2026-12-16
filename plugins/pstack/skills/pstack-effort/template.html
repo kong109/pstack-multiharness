@@ -412,6 +412,11 @@ const GUIDE = {
     "A read-only comparison against the rubric and a recommendation for which candidate should be the starting point.",
     "Only one judge runs. Put preferred choices first. Arena looks for a different model family from the parent and may skip the judge if no eligible choice works."
   ],
+  "trail reviewer pool": [
+    "At a handoff or a landing, Show me your work checks the decision log against the run’s transcript.",
+    "One independent reviewer flags weak evidence, missed checks and risky decisions. Only models from a different family than the worker qualify.",
+    "Put preferred reviewers first. Older maps use the Arena cross-judge pool until you set this row. If no eligible reviewer can run, the agent reports BLOCKED."
+  ],
   "interrogate reviewers": [
     "Interrogate stress-tests a design or change against its intended behavior, looking for concrete ways it could fail.",
     "Independent challenges and attempted reproductions. The parent checks the evidence and reports verified findings without applying fixes.",
@@ -440,6 +445,7 @@ const ADVICE = {
   "arena runners": "Mix model families with different strengths, such as a fast implementer at medium and a strong design model at high. For creative alternatives, multiple medium-effort attempts may be more useful than one maximum-effort attempt.",
   "reduce runners": "Pair a strong refactoring model at high effort with a different family skilled at tracing behavior and simplifying algorithms. Use xhigh for cross-module changes or subtle invariants.",
   "arena cross-judge pool": "Put a strong, evidence-driven reviewer at high effort first. Include a second family so the judge can be independent of the parent. Use xhigh for close calls with subtle correctness or design tradeoffs.",
+  "trail reviewer pool": "Choose evidence-driven reasoning models from at least two families. Start at high for unattended runs with long transcripts. Keep a second family available on a harness permitted to read the trail.",
   "interrogate reviewers": "Choose independent reasoning models from different families at high effort. Include one at xhigh for subtle edge cases or contested assumptions. Favor models that can turn a concern into a reproducible test.",
   "thermos reviewers": "Choose a strong code reviewer at high effort that can follow behavior across files and evaluate design. Use xhigh for a large, risky change. Medium can suit a small diff with good tests. Both passes incur the chosen effort.",
   "no-comments reviewer": "A precise, fast model at medium effort is usually enough for stale comments and obvious repetition. Use a stronger model at high when comments document subtle invariants, unusual platform behavior, or external requirements."

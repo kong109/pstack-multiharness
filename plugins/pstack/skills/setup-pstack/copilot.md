@@ -52,7 +52,9 @@ Each tier question below writes every role in its row. The panel row's roles eac
 | Default | `bug-fix`, `perf-issue`, `hillclimb`, `judgment and prose`, `swarm workers`, `thermos reviewers`, `no-comments reviewer` |
 | Strongest | `coordinators`, `strongest judgment` |
 | Worker | `feature, refactoring` |
-| Panel | `arena runners`, `reduce runners`, `arena cross-judge pool`, `interrogate reviewers` |
+| Panel | `arena runners`, `reduce runners`, `arena cross-judge pool`, `trail reviewer pool`, `interrogate reviewers` |
+
+The trail pool supplies one independent reviewer. With only inherited models, the review is `BLOCKED`. Offer an explicit different family for this role when available.
 
 ## Question sequence
 

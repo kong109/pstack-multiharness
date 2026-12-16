@@ -59,6 +59,8 @@ List saved presets with the [preset helper](../pstack-preset/scripts/presets.mjs
 
 ### 3. Map and confirm
 
+Offer the `trail reviewer pool` as an ordered list for one independent decision-trail reviewer. For older maps and presets, start from their `arena cross-judge pool`. Keep the two lists separately editable. Explain that aliases and the worker’s family cannot review the trail. If neither pool is configured, ask which reviewers to authorize before saving a pool.
+
 Give `coordinators` its own single model and effort for delegated leads. For an older sheet or preset without this role, start it from that mapping’s `strongest judgment` value. Keep the two settings independent once saved.
 
 Show every role with its current model, marking any real slug not in the detected set as needing a choice. Also list each line step 2 dropped or rewrote. Ask whether to accept as-is or change specific roles, offering the detected models plus `inherit-parent` and `auto` as the options. Prefer `AskUserQuestion` over free text. For panel roles (arena runners, interrogate reviewers) the value is a list, and one subagent runs per entry, alias entries included, so the list length sets the count. `arena cross-judge pool` is also a list, but Arena runs one judge. It tries only values from a family other than the parent's, in list order, so order it by preference. An `inherit-parent` or `auto` value never judges. `swarm workers` is the default model for every worker unless a race or comparison assigns another model per arm.
@@ -80,7 +82,7 @@ Write the current runtime's sheet with the shape below. Overwrite the whole file
 ```markdown
 # pstack model configuration
 
-Per-role model overrides for pstack skills. Each pstack SKILL.md names its defaults in a Models section; the values here override those defaults. Delete a line to fall back to the skill default. A value of `inherit-parent` or `auto` runs that role on the parent session's model (the `Agent` call omits `model`); an alias entry in a panel list still counts toward that panel's fan-out. A model may carry a reasoning effort, as in `opus@xhigh` (levels: low, medium, high, xhigh, max); the role's subagent then runs at that level, each entry of a panel list on its own. `default effort` sets the level for a value without one; `session` uses the runtime's platform mapping to start from the parent session's effort. On Codex this requires active-turn metadata or an explicit effort choice. `session hook: off` stops the supported runtime's pstack routing hook from injecting the poteto-mode mandate; any other value, or no line, leaves it on. Setting `PSTACK_SESSION_HOOK=off` in the environment also keeps the hook off on Claude Code, and on Codex, GitHub Copilot, Muse, Antigravity, and Vibe when the runtime passes the variable to its hooks; MiniMax Code passes its hooks a fixed set of variables, and the Pi, OMP, and OpenCode 2 plugins read only the sheet.
+Per-role model overrides for pstack skills. Each pstack SKILL.md names its defaults in a Models section; the values here override those defaults. Delete a line to fall back to the skill default. Trail reviews require an explicit trail reviewer pool or, on older maps, the same sheet’s arena cross-judge pool. Only one reviewer from a different family runs. A value of `inherit-parent` or `auto` runs that role on the parent session's model (the `Agent` call omits `model`); an alias counts toward panel fan-out but cannot serve as a trail reviewer. A model may carry a reasoning effort, as in `opus@xhigh` (levels: low, medium, high, xhigh, max); the role's subagent then runs at that level, each entry of a panel list on its own. `default effort` sets the level for a value without one; `session` uses the runtime's platform mapping to start from the parent session's effort. On Codex this requires active-turn metadata or an explicit effort choice. `session hook: off` stops the supported runtime's pstack routing hook from injecting the poteto-mode mandate; any other value, or no line, leaves it on. Setting `PSTACK_SESSION_HOOK=off` in the environment also keeps the hook off on Claude Code, and on Codex, GitHub Copilot, Muse, Antigravity, and Vibe when the runtime passes the variable to its hooks; MiniMax Code passes its hooks a fixed set of variables, and the Pi, OMP, and OpenCode 2 plugins read only the sheet.
 
 feature, refactoring: sonnet
 bug-fix: opus
@@ -92,6 +94,7 @@ strongest judgment: fable
 arena runners: opus, fable, sonnet, haiku
 reduce runners: opus, fable, sonnet, haiku
 arena cross-judge pool: opus, fable, sonnet, haiku
+trail reviewer pool: opus, fable, sonnet, haiku
 swarm workers: opus
 interrogate reviewers: opus, fable, sonnet, haiku
 thermos reviewers: opus

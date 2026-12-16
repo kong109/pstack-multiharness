@@ -813,7 +813,10 @@ test("apply all propagates a slot config across every role while keeping panel s
   expect(aliasPage.role("arena runners")).toBe("arena runners: inherit-parent, inherit-parent");
   expect(aliasPage.role("judgment and prose")).toBe("judgment and prose: inherit-parent, inherit-parent");
   const aliasPasted = parseMessage(aliasPage.message());
-  expect(planApply(pageSheet, aliasPasted.next, aliasPasted.base).changes).toHaveLength(page.roles.length - 1);
+  const changes = planApply(pageSheet, aliasPasted.next, aliasPasted.base).changes;
+  // The swarm slot and the unconfigured trail pool already inherit.
+  expect(changes).toHaveLength(page.roles.length - 2);
+  expect(changes.map(change => change.role)).not.toContain("trail reviewer pool");
 });
 
 test("undo reverts paste, apply all, and preset loads, and reset clears undo", () => {
@@ -886,6 +889,17 @@ test("Reduce inherits the Arena panel until edited and can be resized independen
   expect(applied.changes.map(c => c.role)).toEqual(["reduce runners"]);
   expect(resolveRole(applied.text, "reduce runners")).toHaveLength(3);
   expect(resolveRole(applied.text, "arena runners")).toHaveLength(2);
+});
+
+test("the trail reviewer pool inherits the configured judge pool and can be edited independently", () => {
+  const source = sheet + "arena cross-judge pool: opus@medium, gpt-6.1-sol@high\n";
+  const page = mount(source);
+  const ri = page.roleIndex("trail reviewer pool");
+  expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+  expect(page.next()).toBe(source);
+  page.tick(`e-${ri}-0-high`);
+  const { base, next } = parseMessage(page.message());
+  expect(planApply(source, next, base).text).toBe(source + "trail reviewer pool: opus@high, gpt-6.1-sol@high\n");
 });
 
 test("coordinators use one strongest slot on older maps and can be edited separately", () => {

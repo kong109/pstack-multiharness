@@ -32,6 +32,9 @@ const invalid = (problems) => ({ status: 1, out: `sheet invalid: ${problems}\n`,
 
 describe("check-sheet.sh", () => {
   test("passes a sheet with every role", () => expect(check(sheet())).toEqual(ok));
+  test("older sheets use the Arena judge pool for independent trail reviews", () => {
+    expect(check(sheet({ "trail reviewer pool": null }))).toEqual(ok);
+  });
 
   test("reports a sheet it cannot decode", () => {
     const oddUtf16 = Buffer.concat([Buffer.from(`\ufeff${sheet()}`, "utf16le"), Buffer.from([0x0a])]);

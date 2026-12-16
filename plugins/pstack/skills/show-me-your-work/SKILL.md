@@ -76,14 +76,21 @@ Correct the log, not the story. The audit never edits or removes a row, even an 
 
 ## Cross-model review of the trail
 
-Before handing back, spawn a subagent on a model from another family than the one that did the work. Self-review is not a substitute. The subagent reads the audit trail and the run's transcript, then flags what the user should pay attention to. Not a redo of the work, a scan for what's suboptimal or risky. Pick each subagent's reasoning level for the job, per the Subagents section of the **poteto-mode** skill.
+Before handing back, dispatch **one read-only reviewer** from the active sheet's `trail reviewer pool`. This rule takes precedence over general verification, model substitution and effort adjustment rules. Self-review cannot satisfy it.
+
+1. From the working checkout, run the [resolver](../poteto-mode/scripts/resolve-models.mjs) with `node <poteto-mode>/scripts/resolve-models.mjs --session <harness> --active --trail-worker <actual-worker-model>`. Use the model that did the work, even when a different model coordinates it. The resolver returns eligible entries in sheet order. Only a missing pool inherits the same sheet's `arena cross-judge pool`. The [Models](#models) list is for setup only.
+2. Try the first eligible entry. Tag the assignment `[trail reviewer pool]`. Preserve its exact model, harness and effort through the runtime controls, following [foreign-harness dispatch](../poteto-mode/references/foreign-harness.md) for a named harness. Confirm a different family before sharing any material. Give the reviewer only the relevant trail and redacted transcript for this run. Never send secrets or unrelated sessions.
+3. If a seat cannot run as mapped, record why and try only the next eligible entry when policy permits. Respect any denial covering the whole task. Never borrow another role, guess a slug, omit the model, change effort to simulate independence or use a platform example.
+4. If resolution fails, the worker's family is unknown, or no eligible reviewer can complete the review, append a `BLOCKED` row with the reason and evidence. Start **Attention** with `Trail review BLOCKED` and the reason. Ask for an approved map change if needed. Never claim a review or report no flags in this case.
+
+The reviewer compares the trail with the transcript and flags what the user should pay attention to.
 
 - Decisions logged with weak or absent evidence.
 - Verification steps skipped or claimed without proof in the transcript.
 - Choices that look risky in hindsight (premature, scope-creeping, papering over a symptom).
 - Gaps the user would otherwise miss on a casual skim.
 
-Every reply for a run that produced a trail ends with an "Attention" section. Lead with the reviewer's model on its own line (`reviewed by <model>`), then list each flag pointing to specific rows or moments. "No flags" is a valid value. The model name is not.
+Every reply for a run that produced a trail ends with an "Attention" section. Only after a completed review, lead with `reviewed by <model>` on its own line, then list each flag with a specific row or moment. Use "No flags" only if the reviewer found none.
 
 A run that goes on past a landing instead of handing back runs the audit above and this review at that landing. That audit covers the rows written since the last one. The `reviewed by` line names the model that read the trail, not a unit's code reviewer.
 
@@ -94,3 +101,13 @@ Read top to bottom, follow the evidence pointers, spot-check. GitHub renders a c
 ## Composing this skill
 
 Other skills route their audit trail here instead of inventing one. Reference it by name and let it own the format. Don't restate the columns.
+
+## Models
+
+Setup suggestions from `plugins/pstack/models.json`. Only the active sheet can supply trail reviewers.
+
+- trail reviewer pool: `opus`, `fable`, `sonnet`, `haiku`
+
+## Reasoning effort
+
+A role value in the override sheet may name a reasoning effort after its model, as in `opus@xhigh`. Levels on Claude Code: `low`, `medium`, `high`, `xhigh`, `max`. Which ones apply depends on the model. A value without `@` takes the sheet's `default effort` line, a level or `session`, and `session` when the sheet has no such line. On Claude Code, `session` sets no effort. On other runtimes, follow the platform mapping for `session`. Strip the suffix before reading the model: `inherit-parent` or `auto` still omits `model` at every level, and a model name is passed as `model`. Pass the level as the dispatch's effort field and keep the `subagent_type` you would otherwise use. That is `effort` on the Claude Code `Agent` call and `reasoning_effort` on Codex's `spawn_agent`. On Codex, pass `model` and `reasoning_effort` only as the platform mapping's schema check allows. On Muse it is `effort` on a Workflow child; a `subagent_spawn` dispatch keeps the session's effort.

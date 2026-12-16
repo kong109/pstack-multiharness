@@ -204,8 +204,9 @@ describe("role labels reach the prose", () => {
   }
 });
 
-test("each runtime mapping names exactly the skills with a panel role as its diverse-model panels", () => {
-  const panelSkills = [...new Set(models.roles.filter((r) => r.tier === "panel").map((r) => r.skill))].sort();
+test("diverse-model panel examples apply to fan-out roles and never to trail review", () => {
+  const panelSkills = [...new Set(models.roles.filter((r) => r.tier === "panel" && !r.role.endsWith(" pool")).map((r) => r.skill))].sort();
+  expect(panelSkills).not.toContain("show-me-your-work");
   const lists = markdownFiles(join(skillsDir, "poteto-mode/references")).flatMap((file) =>
     [...readFileSync(file, "utf8").matchAll(/Diverse-model panels \(([^)]*)\)/g)].map((m) => ({
       file: relative(repoRoot, file),

@@ -13,6 +13,12 @@ A **model map** tells pstack which model to use when it delegates a job. Each jo
 
 For example, give **Coordinators** a strong reasoning model at high effort if they need to divide work across branches and reconcile conflicting results. Keep routine edits on a faster model. If you only want to try a different review model, change **Thermos reviewers**. That one choice applies to both parallel reviews.
 
+## Choose an independent trail reviewer
+
+**Trail reviewer pool** controls who checks the decision log against the run transcript in `show-me-your-work`. Put your preferred reviewer first and include at least two model families. Only one reviewer runs. A different version, effort setting or harness for the worker's family cannot provide an independent review.
+
+Older maps use their **Arena cross-judge pool** until you save a separate trail pool. An explicit trail pool replaces that fallback. If the worker's family is unknown, neither pool exists, or no eligible reviewer can run with the required permissions, the agent records `BLOCKED` and explains why under **Attention**. It cannot substitute an example model or describe the trail as reviewed.
+
 ## Save a preset or change a default
 
 A **preset** is a named copy of your settings. Saving or overwriting one leaves the active map unchanged. To use a saved preset, select it at the top of the editor, check the rows, and choose **Apply map**.

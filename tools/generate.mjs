@@ -757,6 +757,9 @@ export function deriveSkill(file, text, models, leads) {
 
 function modelsSection(roles) {
   const bullets = roles.map((r) => `- ${r.role}: ${codeList(r.models)}`).join("\n");
+  if (roles.every(r => r.skill === "show-me-your-work")) {
+    return "Setup suggestions from `plugins/pstack/models.json`. Only the active sheet can supply trail reviewers.\n\n" + bullets;
+  }
   return (
     "Role defaults, stamped from `plugins/pstack/models.json` (edit there, rerun `tools/generate.mjs`). " +
     "A matching role line in the `pstack-models.md` override sheet overrides each at runtime; `/setup-pstack` writes it and lists its path per runtime.\n\n" +
@@ -829,8 +832,9 @@ function overrideSheetBlock(models) {
     "# pstack model configuration\n\n" +
     "Per-role model overrides for pstack skills. Each pstack SKILL.md names its defaults in a Models section; " +
     "the values here override those defaults. Delete a line to fall back to the skill default. " +
+    "Trail reviews require an explicit trail reviewer pool or, on older maps, the same sheet’s arena cross-judge pool. Only one reviewer from a different family runs. " +
     "A value of `inherit-parent` or `auto` runs that role on the parent session's model (the `Agent` call omits `model`); " +
-    "an alias entry in a panel list still counts toward that panel's fan-out. " +
+    "an alias counts toward panel fan-out but cannot serve as a trail reviewer. " +
     "A model may carry a reasoning effort, as in `opus@xhigh` (levels: " + models.efforts.join(", ") + "); " +
     "the role's subagent then runs at that level, each entry of a panel list on its own. " +
     "`default effort` sets the level for a value without one; `session` uses the runtime's platform mapping to start from the parent session's effort. On Codex this requires active-turn metadata or an explicit effort choice. " +

@@ -57,6 +57,9 @@ function ModelSheet([string[]] $lines) {
     if (-not $value.ContainsKey('reduce runners') -and $value.ContainsKey('arena runners')) {
         $value['reduce runners'] = $value['arena runners']
     }
+    if (-not $value.ContainsKey('trail reviewer pool') -and $value.ContainsKey('arena cross-judge pool')) {
+        $value['trail reviewer pool'] = $value['arena cross-judge pool']
+    }
     $problems = ''
     foreach ($role in $models.roles.role) {
         if (-not $value.ContainsKey($role)) { $problems += "; missing role ``$role``" }

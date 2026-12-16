@@ -4,8 +4,54 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findSheet, parseEntry, resolveRole, userSheet } from "../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs";
+import { findSheet, parseEntry, resolveRole, trailReviewers, userSheet } from "../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs";
 import { checkForeignTarget } from "../plugins/pstack/skills/poteto-mode/scripts/foreign-launch.mjs";
+
+test("trail reviews keep only eligible mapped seats in order and preserve harness and effort", () => {
+  const legacy = "arena cross-judge pool: opus@medium, gpt-6.3-astra@high, gemini-4-neon@high\n";
+  expect(trailReviewers(legacy, "gpt-6.3-astra", { session: "codex" })).toEqual([
+    { model: "opus", harness: "claude", effort: "medium" },
+    { model: "gemini-4-neon", harness: "agy", effort: "high" },
+  ]);
+  const explicit = legacy + "trail reviewer pool: auto, opus->agy@high, gpt-6.2-astra->pi, sonnet@high\ndefault effort: medium";
+  expect(trailReviewers(explicit, "anthropic/claude-opus-5-5", { session: "claude" })).toEqual([
+    { model: "openai-codex/gpt-6.2-astra", harness: "pi", effort: "medium" },
+    { model: "sonnet", effort: "high" },
+  ]);
+});
+
+test("trail review never invents seats, weakens independence or borrows a fallback after an explicit pool", () => {
+  const sheet = "coordinators: gpt-6.3-astra\njudgment and prose: opus\narena cross-judge pool: opus, sonnet\n";
+  for (const pool of ["inherit-parent, auto", "gpt-6.2-astra->pi@low, gpt-6-astra@high", "unknown", ""]) {
+    expect(() => trailReviewers(sheet + "trail reviewer pool: " + pool, "openai/gpt-6.3-astra#high")).toThrow();
+  }
+  expect(() => trailReviewers(sheet, "unknown-worker")).toThrow("Unknown worker family");
+  expect(() => trailReviewers("trail reviewer pool: gemini-4-neon-xhigh", "gemini-4-neon")).toThrow();
+  expect(() => resolveRole("arena runners: opus", "trail reviewer pool", "gpt-6-luna")).toThrow();
+});
+
+test("trail CLI uses the project pool exclusively and reports BLOCKED with no launch target", () => {
+  const script = fileURLToPath(new URL("../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs", import.meta.url));
+  const cwd = mkdtempSync(join(tmpdir(), "pstack-trail-"));
+  const env = { ...process.env, CODEX_HOME: cwd, HOME: cwd, USERPROFILE: cwd };
+  const run = (...args) => spawnSync(process.execPath, [script, "--session", "codex", "--active", "--trail-worker", "gpt-6.3-astra", ...args], { cwd, env, encoding: "utf8" });
+  try {
+    expect(run().stderr).toContain("BLOCKED");
+    writeFileSync(join(cwd, "pstack-models.md"), "trail reviewer pool: opus@high");
+    expect(JSON.parse(run().stdout)).toEqual([{ model: "opus", effort: "high", harness: "claude" }]);
+    mkdirSync(join(cwd, ".pstack"));
+    for (const text of ["trail reviewer pool: gpt-6.1-astra", "bug-fix: sonnet"]) {
+      writeFileSync(join(cwd, ".pstack/models.md"), text);
+      const result = run();
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("BLOCKED");
+    }
+    expect(run("gpt-5.6-luna").status).toBe(1);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 test("a panel keeps its order and duplicates, each entry with its own effort", () => {
   expect(resolveRole("arena runners: sonnet@high, opus, sonnet@low", "arena runners")).toEqual([

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { fallbackRoles, levelledIds, ownProvider, harnesses as registry } from "../../poteto-mode/scripts/resolve-models.mjs";
+import { fallbackRoles, levelledIds, ownProvider, harnesses as registry, trailRole } from "../../poteto-mode/scripts/resolve-models.mjs";
 import { allRoleLabels, available, declaredRoles, panelRoles, parseSheet, roleDefaults } from "./sheet.mjs";
 import { listPresets, presetDirectory, revision } from "../../pstack-preset/scripts/presets.mjs";
 
@@ -67,8 +67,9 @@ export function pageData({ sheetPath, scope, native, generated, text, catalog, p
   const defaults = roleDefaults(native);
   for (const [role, value] of defaults) {
     if (declared.has(role)) continue;
-    const inherited = roles.find(r => r.role === fallbackRoles[role]);
-    const slots = inherited?.slots ?? parseSheet(`${role}: ${value}`).roles[0].slots;
+    const inherited = roles.find(r => r.role === fallbackRoles[role] && (role !== trailRole || r.line !== null));
+    // An unconfigured pool stays ineligible even if the user applies unrelated edits.
+    const slots = inherited?.slots ?? parseSheet(`${role}: ${role === trailRole ? "inherit-parent" : value}`).roles[0].slots;
     roles.push({ role, slots, line: null });
   }
   if (!roles.length) throw new Error(`no role lines found in ${sheetPath}`);

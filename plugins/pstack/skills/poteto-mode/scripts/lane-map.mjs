@@ -3,7 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { loadLaneApi } from "../../lane/release.mjs";
 import { roleDefaults } from "../../pstack-effort/scripts/sheet.mjs";
-import { fallbackRoles, findSheet, native, resolveRole } from "./resolve-models.mjs";
+import { fallbackRoles, findSheet, native, resolveRole, trailRole } from "./resolve-models.mjs";
 
 // Materialize the controller's defaults before crossing a machine or harness
 // boundary. Only registered roles travel, never source paths, hooks or prose.
@@ -20,6 +20,12 @@ export function laneMap({ session = native, cwd, env, home }) {
   }
   const rows = ["# pstack model configuration", ""];
   for (const [role, fallback] of defaults) {
+    // Keep an unconfigured review blocked across nested lanes. Otherwise the
+    // child's materialized Arena defaults could become eligible reviewers.
+    if (role === trailRole && !entries.has(role) && !entries.has(fallbackRoles[role])) {
+      rows.push(role + ": inherit-parent");
+      continue;
+    }
     resolveRole(text, role, fallback, { session });
     const value = entries.get(role) ?? entries.get(fallbackRoles[role]) ?? fallback;
     rows.push(role + ": " + value);

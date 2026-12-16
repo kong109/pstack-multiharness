@@ -326,6 +326,16 @@ const rules = [
     phrase: "A run that goes on past a landing instead of handing back runs the audit above and this review at that landing.",
   },
   {
+    source: "trail review requires a sheet-approved independent reviewer",
+    file: "show-me-your-work/SKILL.md",
+    phrase: "--active --trail-worker <actual-worker-model>",
+  },
+  {
+    source: "an unavailable trail reviewer must be visible at handoff",
+    file: "show-me-your-work/SKILL.md",
+    phrase: "Start **Attention** with `Trail review BLOCKED` and the reason.",
+  },
+  {
     source: "#568 item 1 reviewed by names the trail's reader",
     file: "show-me-your-work/SKILL.md",
     phrase: "The `reviewed by` line names the model that read the trail, not a unit's code reviewer.",

@@ -119,7 +119,10 @@ export function resolveEntry({ model: written, harness: chosen, explicitEffort }
 }
 
 // Earlier sheets lack these rows. Only inherit within the selected sheet.
-export const fallbackRoles = Object.freeze({ "reduce runners": "arena runners", coordinators: "strongest judgment" });
+export const trailRole = "trail reviewer pool";
+export const fallbackRoles = Object.freeze({
+  "reduce runners": "arena runners", coordinators: "strongest judgment", [trailRole]: "arena cross-judge pool",
+});
 
 export function resolveRole(text, role, defaults, options = {}) {
   let value;
@@ -143,11 +146,39 @@ export function resolveRole(text, role, defaults, options = {}) {
     }
   }
   if (value === undefined && Object.hasOwn(fallbackRoles, role)) {
-    return resolveRole(text, fallbackRoles[role], defaults, options);
+    // Trail reviews may read private transcripts. A catalog example is never a seat.
+    return resolveRole(text, fallbackRoles[role], role === trailRole ? undefined : defaults, options);
   }
   value ??= defaults;
   if (!value) throw new Error(`No mapping or defaults for role: ${role}`);
   return value.split(",").map((entry) => resolveEntry(parseEntry(entry, options.harnesses), { ...options, defaultEffort }));
+}
+
+// Compare the underlying family even across harnesses, version changes and
+// effort variants. An unrecognized name cannot prove independence.
+function trailFamily(model) {
+  if (!model) return null;
+  const id = model.toLowerCase().split("/").pop().split(/[#@]/)[0];
+  const claude = /^(?:claude-)?(opus|sonnet|haiku|fable)(?:-|$)/.exec(id);
+  if (claude) return claude[1];
+  const gpt = /^gpt-\d+(?:\.\d+)*-(astra|sol|terra|luna)(?:-|$)/.exec(id);
+  if (gpt) return gpt[1];
+  const gemini = /^gemini-\d+(?:\.\d+)*-(neon|argon|flash|pro)(?:-|$)/.exec(id);
+  if (gemini) return gemini[1];
+  if (/^grok-/.test(id)) return "grok";
+  if (/^muse-/.test(id)) return "muse";
+  return null;
+}
+
+export function trailReviewers(text, worker, options = {}) {
+  const family = trailFamily(worker);
+  if (!family) throw new Error("Unknown worker family. Supply the actual worker model.");
+  const candidates = resolveRole(text, trailRole, undefined, options).filter(({ model }) => {
+    const reviewer = trailFamily(model);
+    return reviewer && reviewer !== family;
+  });
+  if (!candidates.length) throw new Error("No confirmed different family in the trail reviewer pool.");
+  return candidates;
 }
 
 // Each runtime keeps its user sheet in its own config folder: [the variable that moves the folder, the folder under home, a subfolder].
@@ -193,13 +224,22 @@ export function findSheet({ session = "claude", cwd = process.cwd(), env = proce
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
+  let worker;
   try {
-    const { values, positionals } = parseArgs({ allowPositionals: true, options: { session: { type: "string" }, active: { type: "boolean" }, cwd: { type: "string" } } });
+    const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+      session: { type: "string" }, active: { type: "boolean" }, cwd: { type: "string" }, "trail-worker": { type: "string" },
+    } });
+    worker = values["trail-worker"];
     const usage = 'Usage: resolve-models.mjs [--session <harness>] <sheet|-> "role" ["default-models"]\n       resolve-models.mjs [--session <harness>] --active [--cwd <dir>] ["role" ["default-models"]]';
     if (values.cwd && !values.active) throw new Error(usage);
     const found = values.active ? findSheet({ session: values.session, cwd: values.cwd }) : null;
     const [file, role, defaults, ...extra] = found ? [found.path ?? "-", ...positionals] : positionals;
-    if (found && !role && !extra.length) {
+    if (worker !== undefined) {
+      if (!found || !values.session || positionals.length) throw new Error("Use --session <harness> --active --trail-worker <worker-model> without defaults.");
+      if (!found.path) throw new Error("No active sheet for trail review.");
+      console.error(`sheet: ${found.path} (${found.scope})`);
+      console.log(JSON.stringify(trailReviewers(readFileSync(found.path, "utf8"), worker, { session: values.session }), null, 2));
+    } else if (found && !role && !extra.length) {
       console.log(JSON.stringify(found, null, 2));
     } else {
       if (!file || !role || extra.length) throw new Error(usage);
@@ -211,7 +251,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(pr
       console.log(JSON.stringify(resolveRole(text, role, defaults, { session: values.session }), null, 2));
     }
   } catch (error) {
-    console.error(error.message);
+    console.error(worker === undefined ? error.message : "BLOCKED: " + error.message);
     process.exitCode = 1;
   }
 }

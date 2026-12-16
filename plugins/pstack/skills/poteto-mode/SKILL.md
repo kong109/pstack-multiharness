@@ -104,6 +104,8 @@ Role defaults for code, prose, judgment, trivial mechanical edits, and the diver
 
 **The `strongest judgment` role is an exception.** It runs outside a panel only when the user named it for this task or two xhigh runs of the same brief on the task's own role model failed their check. Say which. Difficulty alone never qualifies.
 
+**Decision-trail reviews.** For [show-me-your-work](../show-me-your-work/SKILL.md#cross-model-review-of-the-trail), use only its `trail reviewer pool` procedure. It overrides the verification, effort adjustment and fallback rules below. An unavailable independent review is `BLOCKED`.
+
 **Match the model to the job.** Start from the role's line or default, keep its family, and set the level the job needs. The role's `@level`, or the sheet's `default effort` line, sets its starting level, and `session` starts from the session's level. Panel seats and coordinators keep their listed level. Raise any other role one step, up to xhigh, for the hardest or subtlest work, lower it one step for judgment, and two or more steps for routine work. No role runs above xhigh unless the sheet sets a higher level on the role's line or the `default effort` line. Verification always runs on the `swarm workers` model (default in the **swarm** skill's Models section). If the `Agent` tool rejects a slug, never pass it again. Fall back to the role's line or default, then the calling skill's fallback, then the closest valid slug of the same family, then omit `model`. Say so.
 
 You own every subagent's work. Review the diff and write your own summary. A second opinion is the same prompt on a model from another family.

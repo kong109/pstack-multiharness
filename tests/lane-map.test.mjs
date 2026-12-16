@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { laneMap, withLaneMap } from "../plugins/pstack/skills/poteto-mode/scripts/lane-map.mjs";
-import { findSheet, resolveRole } from "../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs";
+import { findSheet, resolveRole, trailReviewers } from "../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs";
 
 let home;
 afterEach(() => { if (home) rmSync(home, { recursive: true, force: true }); });
@@ -60,8 +60,19 @@ test("the remote hook installs only the parent's role settings, even when the de
   expect(text).toContain("reduce runners: opus->agy@high, opus->agy@high");
   expect(resolveRole(text, "bug-fix", null, child)[0].effort).toBe("medium");
   expect(laneMap(child)).toBe(text);
+  expect(() => trailReviewers(laneMap(child), "opus")).toThrow("No confirmed different family");
   expect(execFileSync("git", ["status", "--porcelain"], { cwd: target, env: { ...process.env, ...env }, encoding: "utf8" })).toBe("");
   expect(execFileSync("git", ["check-ignore", ".pstack/models.md.bak"], { cwd: target, env: { ...process.env, ...env }, encoding: "utf8" }).trim()).toBe(".pstack/models.md.bak");
+});
+
+test("children inherit only the parent's selected review pool and mapped effort", () => {
+  const options = fixture();
+  const file = join(home, ".codex/pstack-models.md");
+  const legacy = "arena cross-judge pool: gpt-6.3-astra@high, opus@medium\n";
+  writeFileSync(file, legacy);
+  expect(trailReviewers(laneMap(options), "gpt-6.3-astra")).toEqual([{ model: "opus", effort: "medium" }]);
+  writeFileSync(file, legacy + "trail reviewer pool: gemini-4-neon@high\n");
+  expect(trailReviewers(laneMap(options), "gpt-6.3-astra")).toEqual([{ model: "gemini-4-neon", effort: "high", harness: "agy" }]);
 });
 
 test("a conflicting destination map cannot be overwritten, tracked or untracked", async () => {

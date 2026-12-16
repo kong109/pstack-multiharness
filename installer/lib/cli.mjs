@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { bundledPluginSource, stableDir, stagePlugin } from "./bundle.mjs";
 import { detect } from "./detect.mjs";
@@ -17,6 +17,9 @@ Install pstack into the agent harnesses on this machine.
 Options:
   --only <ids>   comma list of harness ids to install into
   --yes          install into every detected harness, no prompt
+  --authorize-cross-harness
+                 allow pstack to share task code, including private code, with
+                 harnesses in owner-approved maps via global instructions
   --dry-run      print every step, run nothing, write nothing
   --list         show the harnesses and which are detected
   --version      print the version
@@ -51,6 +54,7 @@ function parseArgs(argv) {
       opts.only = idList(arg.slice(7));
       if (opts.only.length === 0) throw new UsageError("--only needs a comma list of ids");
     }
+    else if (arg === "--authorize-cross-harness") opts.authorize = true;
     else if (arg === "--yes" || arg === "-y") opts.yes = true;
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--list") opts.list = true;
@@ -185,6 +189,29 @@ export async function main(argv) {
     console.log(line);
   }
 
+  let applyAuthorization;
+  if (opts.authorize || rl) {
+    try {
+      const helper = join(bundledPluginSource(), "skills", "setup-pstack", "scripts", "cross-harness.mjs");
+      const { planAuthorization } = await import(pathToFileURL(helper).href);
+      console.log("\nOptional global permission for pstack agents");
+      const apply = planAuthorization();
+      if (apply && !opts.dryRun && rl && !opts.authorize) {
+        const reply = await rl.question("\nGrant this permission across projects? [y/N] ");
+        opts.authorize = /^y(es)?$/i.test(reply.trim());
+      }
+      if (opts.authorize) applyAuthorization = apply;
+    } catch (error) {
+      console.error(`Could not plan cross-harness authorization: ${error.message}`);
+      if (opts.authorize) {
+        rl?.close();
+        return 1;
+      }
+    }
+  } else {
+    console.log("\nUse --authorize-cross-harness to allow sharing task code with agents in owner-approved maps.");
+  }
+
   if (opts.dryRun) {
     rl?.close();
     return 0;
@@ -229,6 +256,14 @@ export async function main(argv) {
   console.log("\nSummary");
   for (const [h, r] of results) {
     console.log(`  ${h.id.padEnd(9)} ${r.status}${r.detail ? ` (${r.detail})` : ""}`);
+  }
+  if (applyAuthorization && results.some(([, r]) => r.status === "ok" || r.status === "skipped")) {
+    try {
+      applyAuthorization();
+    } catch (error) {
+      console.error(`Could not update global instructions: ${error.message}`);
+      return 1;
+    }
   }
   return results.some(([, r]) => r.status === "failed") ? 1 : 0;
 }

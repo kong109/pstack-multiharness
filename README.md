@@ -68,6 +68,8 @@ node installer/bin/open-pstack.mjs --only codex --dry-run
 
 Replace `codex` with an ID from the list, or use a comma-separated list such as `claude,pi`. The dry run prints the commands and paths without changing your setup. To install, repeat the last command without `--dry-run`. For an interactive picker, run `node installer/bin/open-pstack.mjs` with no options.
 
+**Working across harnesses?** The picker offers to record your permission for agents to share task materials, including private code, with providers in model maps you approve. For unattended installs, add `--authorize-cross-harness` to both the preview and the install command. See [cross-harness authorization](docs/reference.md#cross-harness-authorization) for file locations and how to revoke it.
+
 The installer also checks for the pinned Lane release. Use the `skills` option only for tools that need the shared `~/.agents/skills` directory. Codex and OpenCode can load duplicate skills if you also install their plugins. See [updates and removal](docs/reference.md#install-with-open-pstack).
 
 ### Install for one coding tool

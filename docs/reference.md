@@ -227,6 +227,21 @@ For tools that need a local copy, the installer stages files under `~/.local/sha
 - **Update a marketplace plugin.** Use the tool's plugin update command. Repeating the install command can leave the existing version in place.
 - **Uninstall.** Remove the plugin in each tool. Inspect links in `~/.agents/skills/` and `~/.freehand/skills/` (or `$FREEHAND_HOME/skills/`). Remove only links pointing to this installation. Remove a staged copy once no tool uses it.
 
+#### Cross-harness authorization
+
+If you want agents to work across providers without asking for the same permission on every handoff, accept the installer's global permission prompt. With `--only` or `--yes`, opt in explicitly. For example, preview and then install with
+
+```shell
+node installer/bin/open-pstack.mjs --only codex,claude --authorize-cross-harness --dry-run
+node installer/bin/open-pstack.mjs --only codex,claude --authorize-cross-harness
+```
+
+The grant covers task briefs, relevant private code, diffs, tests and redacted logs shared with agents on any harness or provider selected by a user or project map you approve. It follows that map into child worktrees, whichever harness leads. An untrusted checkout cannot grant permission. Secrets stay out, and organization and runtime policies still apply.
+
+The installer appends a marked block to `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md`. It honors `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. When Claude imports a global `AGENTS.md` (for example, `@~/.agents/AGENTS.md`), the installer updates the imported file and leaves `CLAUDE.md` alone. Reinstalling preserves an existing grant.
+
+For a direct plugin install, ask `/setup-pstack` to set up cross-harness authorization. To revoke it, remove the blocks between and including the `BEGIN PSTACK CROSS-HARNESS AUTHORIZATION` and `END PSTACK CROSS-HARNESS AUTHORIZATION` markers from the listed files. Start fresh sessions after changing global instructions.
+
 ### Install with the skills CLI
 
 This command installs all skills for every agent the skills CLI selects. Check for existing pstack plugins first to avoid duplicates.

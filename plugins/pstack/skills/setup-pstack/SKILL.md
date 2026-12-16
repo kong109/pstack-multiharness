@@ -29,6 +29,14 @@ On Claude Code the config directory is `$CLAUDE_CONFIG_DIR` when that variable i
 
 with `<config>` written as the resolved path, so the file is loaded as context for every session. A project sheet loads from `@.pstack/models.md` in the project's `CLAUDE.md`.
 
+## Cross-harness authorization
+
+During initial user setup after a direct plugin install, or when the owner asks for global cross-harness permission, preview the [authorization helper](scripts/cross-harness.mjs) with `node <setup-pstack>/scripts/cross-harness.mjs --dry-run`. Resolve `<setup-pstack>` to this skill's directory. Skip this step for routine map edits and project-only setup.
+
+If the grant is already present, leave it alone. Otherwise show the proposed permission and paths. Run the same command with `--apply` in place of `--dry-run` only if the owner explicitly approves sharing task materials, including private code, across providers. Report the files updated. A project map alone cannot authorize global edits. The helper handles Claude imports independently of the model sheet in step 7.
+
+If the owner requested only authorization, stop here and leave the map unchanged.
+
 ## Steps
 
 ### 1. Detect available models

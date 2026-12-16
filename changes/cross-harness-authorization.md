@@ -1,0 +1,1 @@
+The guided installer and setup-pstack can now record your permission for agents to share relevant code across the harnesses in model maps you approve. Unattended installs can opt in with `--authorize-cross-harness`. Claude imports and existing grants are preserved.

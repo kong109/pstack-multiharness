@@ -346,6 +346,96 @@ function seedBundledLane({ root, staged, launcher }) {
 }
 
 describe("open-pstack CLI", () => {
+  run("authorized installs add the global grant once and preserve unrelated instructions", () => {
+    const s = sandbox();
+    const codex = join(s.root, "codex home");
+    const claude = join(s.root, "claude home");
+    Object.assign(s.env, { CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude });
+    for (const folder of [codex, claude]) mkdirSync(folder);
+    const agents = join(codex, "AGENTS.md");
+    const instructions = join(claude, "CLAUDE.md");
+    const shared = join(s.home, ".agents", "AGENTS.md");
+    writeFileSync(agents, "# Local rules\r\nKeep these.");
+    writeFileSync(instructions, "# Example\n```text\n@~/.agents/AGENTS.md\n```\n");
+    const args = ["--only", "codex", "--authorize-cross-harness"];
+    const preview = s.open(...args, "--dry-run");
+    expect(preview.code).toBe(0);
+    for (const path of [agents, shared, instructions]) expect(preview.out).toContain(path);
+    expect(s.calls()).toEqual([]);
+    expect(existsSync(shared)).toBe(false);
+    expect(readFileSync(agents, "utf8")).toBe("# Local rules\r\nKeep these.");
+    expect(s.open(...args).code).toBe(0);
+    const first = [agents, shared, instructions].map(path => readFileSync(path, "utf8"));
+    expect(first[0]).toStartWith("# Local rules\r\nKeep these.\r\n\r\n");
+    expect(first[0]).not.toMatch(/[^\r]\n/);
+    expect(first[2]).toStartWith("# Example\n```text\n@~/.agents/AGENTS.md\n```\n");
+    for (const text of first) {
+      expect(text).toContain("owner-approved user or project model map");
+      expect(text).toContain("private repository code");
+      expect(text).toContain("Never send .env files, tokens, credentials");
+    }
+    expect(s.open(...args).code).toBe(0);
+    expect([agents, shared, instructions].map(path => readFileSync(path, "utf8"))).toEqual(first);
+  });
+
+  run("Claude imports the shared grant and the installer leaves its file untouched", () => {
+    const s = sandbox();
+    const claude = join(s.home, ".claude", "CLAUDE.md");
+    mkdirSync(dirname(claude));
+    const old = "@~/.agents/AGENTS.md\n\n@~/.claude/pstack-models.md\n";
+    writeFileSync(claude, old);
+    const r = s.open("--only", "claude", "--authorize-cross-harness");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("imports " + join(s.home, ".agents", "AGENTS.md"));
+    expect(readFileSync(claude, "utf8")).toBe(old);
+    for (const dir of [".agents", ".codex"]) {
+      expect(readFileSync(join(s.home, dir, "AGENTS.md"), "utf8")).toContain("BEGIN PSTACK CROSS-HARNESS AUTHORIZATION");
+    }
+  });
+
+  run("direct setup honors relative imports and preserves a synced owner grant", () => {
+    const s = sandbox({}, { CODEX_HOME: "~/custom" });
+    const file = join(repoRoot, "plugins/pstack/skills/setup-pstack/scripts/cross-harness.mjs");
+    const setup = arg => spawnSync(nodePath(), [file, arg], { env: s.env, encoding: "utf8" });
+    const agents = join(s.home, "custom", "AGENTS.md");
+    const shared = join(s.home, ".agents", "AGENTS.md");
+    const claude = join(s.home, ".claude", "CLAUDE.md");
+    const grant = "## pstack: cross-harness agents may see the code\nMy own terms.\n";
+    const imports = "<!--\n@~/.agents/AGENTS.md\n-->\n@../custom/AGENTS.md\n";
+    for (const path of [agents, shared, claude]) mkdirSync(dirname(path));
+    writeFileSync(claude, imports);
+    writeFileSync(shared, grant);
+    expect(setup("--dry-run").stdout).toContain("imports " + agents);
+    expect(existsSync(agents)).toBe(false);
+    expect(setup("--apply").status).toBe(0);
+    expect(readFileSync(agents, "utf8")).toContain("BEGIN PSTACK CROSS-HARNESS AUTHORIZATION");
+    expect(readFileSync(shared, "utf8")).toBe(grant);
+    expect(readFileSync(claude, "utf8")).toBe(imports);
+    expect(setup("--dry-run").stdout).toContain("Existing pstack cross-harness authorization preserved");
+  });
+
+  run("an incomplete grant fails before changing any instructions", () => {
+    const s = sandbox();
+    const claude = join(s.home, ".claude", "CLAUDE.md");
+    mkdirSync(dirname(claude));
+    const original = "<!-- BEGIN PSTACK CROSS-HARNESS AUTHORIZATION -->\n";
+    writeFileSync(claude, original);
+    const result = s.open("--only", "codex", "--authorize-cross-harness");
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("Incomplete authorization block");
+    expect(readFileSync(claude, "utf8")).toBe(original);
+    expect(readdirSync(s.home)).toEqual([".claude"]);
+    expect(s.calls()).toEqual([]);
+  });
+
+  run("a failed, manual-only or unapproved install leaves global instructions alone", () => {
+    const s = sandbox({ codex: 3 });
+    expect(s.open("--only", "codex", "--authorize-cross-harness").code).toBe(1);
+    expect(s.open("--only", "kimi", "--authorize-cross-harness").code).toBe(0);
+    expect(s.open("--only", "claude").code).toBe(0);
+    expect(readdirSync(s.home)).toEqual([]);
+  });
+
   run("--yes installs into every detected harness", () => {
     const s = sandbox();
     const r = s.open("--yes");
@@ -897,7 +987,10 @@ describe("open-pstack CLI", () => {
         .sort();
       const expectedVibeManifest = readFileSync(join(repoRoot, "plugins/pstack/vibe/plugin.json"), "utf8");
 
-      const vibeTilde = runPacked({ VIBE_HOME: "~/example" }, "--only", "vibe");
+      const vibeTilde = runPacked({ VIBE_HOME: "~/example" }, "--only", "vibe", "--authorize-cross-harness");
+      for (const file of [".agents/AGENTS.md", ".codex/AGENTS.md", ".claude/CLAUDE.md"]) {
+        expect(readFileSync(join(vibeTilde.s.home, file), "utf8")).toContain("BEGIN PSTACK CROSS-HARNESS AUTHORIZATION");
+      }
       expect({ code: vibeTilde.code, err: vibeTilde.err }).toEqual({ code: 0, err: "" });
       const vibeDest = join(vibeTilde.s.home, "example", "plugins", "pstack");
       expect(readFileSync(join(vibeDest, "plugin.json"), "utf8")).toBe(expectedVibeManifest);

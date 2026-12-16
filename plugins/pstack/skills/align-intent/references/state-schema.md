@@ -7,6 +7,7 @@
 ```json
 {
   "version": 1,
+  "lastProcessedSeq": 0,
   "round": 1,
   "title": "Checkout Retries & Idempotency Alignment",
   "agentName": "Claude",
@@ -32,8 +33,9 @@
 ```
 
 Field notes:
-- `version` (number): increment on every write. SSE compares `version` against the browser's loaded version to trigger the green `Updates ready` badge and toast.
-- `agentStatus`: `"waiting"` | `"processing"` | `"aligned"`.
+- `version` (number): increment on every write. The browser watches SSE versions and updates changed cards in place. Unsent comments and option choices stay in the current tab.
+- `lastSubmittedSeq` tracks the newest browser event. `lastProcessedSeq` tracks the highest contiguous sequence applied by the agent. Resume waiting after `lastProcessedSeq` even when it trails the latest waiter result.
+- `agentStatus` is `"processing"` while events are pending, `"waiting"` while more answers are needed, and `"awaiting-confirmation"` when every card is settled. Only explicit chat confirmation finishes the interview.
 - `scopeItems` (alias `issuesCovered`): optional array for the collapsible top reference drawer. Hide drawer automatically when both `scopeItems` and `glossary` are empty.
 - `glossary[].state`: `"existing"` | `"pending"` | `"resolved"`.
 - `customCss`: optional CSS string injected into `<style id="session-custom-css">` for SVG `@keyframes` animations shared across questions.
@@ -122,9 +124,9 @@ Option field notes:
 
 ### Question lifecycle statuses
 - `"open"`: active frontier question awaiting Submit or Clarify.
-- `"clarifying"`: set automatically by `POST /api/clarify`; carries `clarificationRequest: { seq, ts, comment, previewedChoiceId }` and preserves `clarificationHistory`. Does NOT set `userAnswer`. When you revise the question, set `status: "open"`, delete `clarificationRequest`, and set `revisionNote` so the card displays a blue `"Revised from your feedback"` callout.
+- `"clarifying"`: set automatically by `POST /api/clarify`; carries `clarificationRequest: { seq, ts, comment, previewedChoiceId }` and preserves `clarificationHistory`. A clarification clears any earlier answer and resolution on that card. The agent supplies a `revision` with `revisionNote`. The server reopens the card and removes `clarificationRequest`.
 - `"submitted"`: set automatically by `POST /api/answer`; carries `userAnswer: { seq, ts, choiceId, choiceLabel, acceptedRecommendation, comment }`.
-- `"settled"`: set by the agent after recording the decision and setting `agentResolution`.
+- `"settled"`: set by the server when the agent publishes `agentResolution` for the current answer.
 
 ## Authoring option-reactive animated visuals
 
@@ -162,4 +164,4 @@ Always pair either pattern with per-option `visualCaption` and 2-3 short `implic
 
 ## Atomic updates to `state.json`
 
-Always read `<session-dir>/state.json` fresh, mutate in memory, write to a temporary sibling file (`state.json.tmp.<pid>`), and rename over `state.json`. Never blindly overwrite from an old in-memory copy or you risk clobbering a concurrent submission made while you were thinking.
+Write the initial file with a temporary sibling and rename it before starting the server. Once running, the server owns the file. Use [the per-event command](harness-loop.md#apply-one-event) to post an edit to `/api/process` with `X-Align-Intent: agent`. The server accepts the next sequence only. It checks the question ID, reads the current submission, applies the edit and advances the cursor in the same atomic write. A newer submission on that card supersedes the older event. Its acknowledgment advances the cursor without applying the old resolution or follow-ups.

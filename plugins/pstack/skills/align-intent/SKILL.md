@@ -1,6 +1,6 @@
 ---
 name: align-intent
-description: Align intent with the user through an interactive browser interview with option-reactive animated visuals, plain-language /bro summaries with expandable details, Submit and Clarify rounds, and live glossary and decision docs. Use for /align-intent, visual grill-with-docs sessions, or resolving ambiguous specs, plans, and issues before writing code.
+description: Align intent with the user through an interactive browser interview with option-reactive animated visuals, plain-language /bro summaries with expandable details, live Submit and Clarify updates, and live glossary and decision docs. Use for /align-intent, visual grill-with-docs sessions, or resolving ambiguous specs, plans, and issues before writing code.
 ---
 
 # Align Intent
@@ -8,8 +8,8 @@ description: Align intent with the user through an interactive browser interview
 Interview the user through a live local web page until every branch of the design tree is settled and shared understanding is confirmed. Combines relentless design-tree grilling, active domain modeling (glossary and sparse ADRs), plain-English `/bro` framing, and option-reactive animated visuals.
 
 Bundled runtime assets live beside this file in this skill's directory (`<skill>/`):
-- `scripts/grill-server.mjs`: local HTTP + SSE server (`GET /`, `GET /api/state`, `GET /api/events`, `POST /api/answer`, `POST /api/clarify`).
-- `scripts/wait-answer.mjs`: one-shot background waiter that exits with new `inbox.jsonl` events (`answer` or `clarify`).
+- `scripts/grill-server.mjs`: local HTTP + SSE server (`GET /`, `GET /api/state`, `GET /api/events`, `POST /api/answer`, `POST /api/clarify`, agent-only `POST /api/process`).
+- `scripts/wait-answer.mjs`: one-shot waiter that exits with new `inbox.jsonl` events (`answer` or `clarify`).
 - `assets/grill.html`: interactive UI served automatically by `grill-server.mjs`.
 
 Run the scripts with `node` and the absolute path to this skill directory (`<skill>/scripts/...`).
@@ -21,10 +21,10 @@ Finding facts is your job, never the user's. Before drafting questions:
 2. Read the repo's glossary if present (`CONTEXT.md`, `GLOSSARY.md`, or `GLOSSARY-MAP.md`) and any decision records (`docs/decisions/` or `docs/adr/`).
 3. Note concrete contradictions between what the user said, what the glossary defines, and what the code currently does. Bring those contradictions forward as specific scenarios.
 
-## Step 2: Map the design tree and draft the Round 1 frontier
+## Step 2: Map the design tree and draft the first available questions
 
 Model the design as a **decision tree** where each choice unblocks the decisions beneath it:
-- Include only **frontier** questions whose prerequisites are already settled. Hold downstream questions for later rounds.
+- Include only **frontier** questions whose prerequisites are already settled. Add downstream questions as soon as their own prerequisites settle.
 - Word each question so accepting your recommendation takes one click, and pre-select the recommended option (`recommended: true`).
 - **Recommend for the best product and end-user outcome, never budget savings:** We are not constrained by implementation budget or shortcut convenience. Always choose `recommended: true` based on what yields the best outcome for the end user and the product across user experience, correctness, performance, maintainability, and code quality—even when it requires more engineering effort.
 - Actively challenge domain language: flag fuzzy, overloaded, or conflicting terms against the glossary and add pending terms to `state.glossary` so the user sees terminology crystallizing in the top drawer.
@@ -37,42 +37,30 @@ Write every question card with four required layers:
 
 Read [references/state-schema.md](references/state-schema.md) before writing `state.json` for the exact JSON shape, option-reactive SVG authoring rules, and custom CSS `@keyframes` field.
 
-## Step 3: Launch the local server and background waiter
+## Step 3: Start the server and choose the wait mode
 
-1. Create a session directory outside the git working tree (for example `$TMPDIR/align-intent-<topic-slug>` or your harness's scratch directory) and write `state.json` atomically (`tmp` file + rename).
-2. Start `scripts/grill-server.mjs --dir <session-dir>` as a persistent background daemon, wait for `GRILL_SERVER_READY http://127.0.0.1:<port>/` (or read `<session-dir>/port.txt`), and open the URL in the user's browser (`open` on macOS, `xdg-open` on Linux). Print the URL in chat.
-3. Arm `scripts/wait-answer.mjs --dir <session-dir> --after 0` as a background task, post a brief intro in chat noting how many frontier questions are ready, and end your turn to wait reactively.
+1. Read [the harness loop](references/harness-loop.md) **before opening the page**. Create a new session directory outside Git. Write the initial `state.json` atomically with `lastProcessedSeq: 0`. When resuming, keep the existing state and inbox.
+2. Run `scripts/grill-server.mjs --dir <session-dir>` as a persistent background server. Wait for `GRILL_SERVER_READY http://127.0.0.1:<port>/`, open the URL and share it in a progress update. Tell the user they can keep answering while you process each card.
+3. Start one `scripts/wait-answer.mjs --dir <session-dir> --after <lastProcessedSeq>` immediately. The **server** always runs in the background. The **waiter** depends on the harness.
 
-Read [references/harness-loop.md](references/harness-loop.md) for the exact background daemon and reactive waiter invocations in Antigravity, Claude Code, Codex, and generic shell harnesses.
+**Codex and any runtime without proven automatic wakeups must keep the current turn active.** Block on the waiter with a finite timeout. If the tool yields a session ID, resume that command until it exits. On timeout, renew the wait immediately at the same cursor. A background process can receive an answer without ever waking the agent. Only yield the turn when this harness actually resumes the agent on task completion and the waiter is armed.
 
-## Step 4: Process browser events (`answer` and `clarify`)
+## Step 4: Process each Submit or Clarify as it arrives
 
-Each time `wait-answer.mjs` completes, it prints `{ "lastSeq": N, "received": [ ... ] }`. Re-read `<session-dir>/state.json` fresh from disk before editing so concurrent browser submissions stay intact, then handle every event in `received`:
+A round groups related questions for display. **Never wait for the rest of a round, a page refresh, or a “done” ping.** The user can answer other cards while you work.
 
-### When `entry.kind === "answer"`
-- Record the user's choice and comment.
-- Set `q.status = "settled"` and write a concise `q.agentResolution` confirming the decision and its immediate effect.
-- Update `state.glossary` entries (`state: "resolved"`) as terminology settles.
-- Recompute the design tree: append newly unblocked follow-up questions (`round: state.round + 1`, `parentQuestionId: q.id`) with their own `/bro` prose, `<details>` deep dive, and option-reactive visuals, and revise or remove questions invalidated by the answer.
-
-### When `entry.kind === "clarify"`
-The user pressed **Clarify** to send comments **without committing to any presented option** because the choices were unclear or the question revealed misaligned assumptions.
-- Keep the question uncommitted: leave `q.userAnswer` unset.
-- Read `entry.comment` (and `entry.previewedChoiceId` if present) carefully, and investigate any new codebase facts or design constraints the user raised.
-- Revise the question: rewrite `plain`, `details`, `options` (including each option's `pros` and `cons`), `recommendation`, and option-reactive `visualSvg`s to address their remark, or restructure the tree if they uncovered a foundational requirement.
-- Set `q.status = "open"`, remove `q.clarificationRequest`, and set `q.revisionNote` to a concise plain-English note explaining how you updated the question based on their comment.
-
-After processing the batch:
-1. Increment `state.version`, update `state.agentMessage`, and set `state.agentStatus` to `"waiting"` (if any question is still `open` or `clarifying`) or `"aligned"` (when the frontier is empty).
-2. Write `state.json` atomically (`tmp` + `rename`). The page's SSE stream notifies the user immediately and their next Submit/Clarify or Refresh reloads the updated state.
-3. If open or clarifying questions remain (or you want to keep listening for revisions before final sign-off), re-arm `wait-answer.mjs --dir <session-dir> --after <lastSeq>` in the background.
-4. Post a concise chat update summarizing what settled, what was revised from Clarify feedback, and any new follow-up questions added.
+1. For every waiter result, handle `received` in increasing `seq` order. Re-read the latest state before each event. If the same card already has a newer submission, acknowledge the obsolete sequence without applying its effects. Use the [per-event update command](references/harness-loop.md#apply-one-event) for each event.
+2. **Submit** (`answer`) records the choice and comment. Send a concise `agentResolution` explaining what changes. The server preserves `userAnswer` and settles the card.
+3. **Clarify** (`clarify`) commits no choice. Investigate the comment. Treat `previewedChoiceId` as context only. Send a `revision` with updated wording, options, pros and cons, recommendation, details, visuals and a short `revisionNote` explaining the change. The server reopens the card, clears the pending request and preserves clarification history.
+4. After **each** event, reconsider dependencies and mark settled glossary terms `state: "resolved"`. Include newly unlocked cards in that same update as `followUps`, with stable unique IDs and the full Step 2 content. Never gate independent branches on unanswered cards. Preserve other submissions, comments, revisions and in-progress drafts. Ask a targeted follow-up when a new choice conflicts with an earlier decision.
+5. Publish immediately through the server. It merges into fresh state, advances `lastProcessedSeq` with the edit and pushes the update to the page. Never replace live `state.json` from a snapshot. Recover failed writes before advancing. The waiter's `lastSeq` is the highest **received**, which can exceed the highest **processed**.
+6. Drain every remaining event and immediately re-arm one waiter after the highest contiguous processed sequence. Submissions during processing are already in the inbox. Keep listening during final review too. Use brief progress updates for meaningful changes without interrupting the user for acknowledgments.
 
 ## Step 5: Confirm alignment, clean up, and write docs
 
-The interview finishes only when:
-- Every branch of the design tree is settled (zero `open`, `submitted`, or `clarifying` questions), and
-- The user explicitly confirms in chat that you have reached shared understanding.
+When every branch is settled, no card is `open`, `submitted` or `clarifying`, and the inbox is fully processed, summarize the decisions and request **explicit confirmation in chat**. Use a nonterminal chat prompt on blocking runtimes. The page shows `awaiting-confirmation`. A final Submit, an empty queue and a timeout each leave the interview active.
+
+Keep accepting revisions until the user confirms or cancels. A revision reopens the interview and requires fresh confirmation. Before accepting sign-off, check the latest state and inbox for new events and verify that the user confirmed the current decisions. On explicit cancellation, stop both processes and skip the documentation step. Preserve the session files.
 
 Once confirmed:
 1. Terminate the background `grill-server.mjs` daemon and any running `wait-answer.mjs` task so no orphan processes stay bound.

@@ -71,11 +71,8 @@ function finishIfReady() {
     cleanup();
     const lastSeq = fresh.reduce((max, item) => Math.max(max, item.seq), afterSeq);
     console.log(JSON.stringify({ lastSeq, received: fresh }, null, 2));
-    process.exit(0);
   }
 }
-
-finishIfReady();
 
 watcher = watch(dir, () => {
   setTimeout(finishIfReady, 40);
@@ -92,6 +89,9 @@ if (timeoutSeconds > 0) {
     process.exit(124);
   }, timeoutSeconds * 1000);
 }
+
+// Arm first so an immediate result can close every handle and flush large batches.
+finishIfReady();
 
 process.on('SIGINT', () => {
   cleanup();

@@ -75,23 +75,71 @@ function writeStateAtomic(state) {
   renameSync(tmp, STATE_PATH);
 }
 
-function nextSeq() {
-  if (!existsSync(INBOX_PATH)) return 1;
+function inbox() {
+  if (!existsSync(INBOX_PATH)) return [];
   const lines = readFileSync(INBOX_PATH, 'utf8')
     .split('\n')
     .map(line => line.trim())
     .filter(Boolean);
-  let max = 0;
-  for (const line of lines) {
-    try {
-      const obj = JSON.parse(line);
-      if (typeof obj.seq === 'number' && obj.seq > max) max = obj.seq;
-    } catch {}
+  return lines.map(line => JSON.parse(line));
+}
+
+function nextSeq() {
+  return (inbox().at(-1)?.seq ?? 0) + 1;
+}
+
+// Browser writes and agent edits run synchronously on the same server after
+// reading the body. A slow agent never writes back a stale copy of the page.
+function processEvent(edit) {
+  const state = readState();
+  const seq = (state.lastProcessedSeq ?? 0) + 1;
+  if (edit.seq !== seq) throw new Error(`Expected seq ${seq}. Read /api/state and resume from lastProcessedSeq.`);
+  const entry = inbox().find(item => item.seq === seq);
+  if (!entry || entry.questionId !== edit.questionId) throw new Error('Check seq and questionId against the inbox.');
+  const q = state.questions.find(item => item.id === entry.questionId);
+  const latest = q.clarificationRequest?.seq ?? q.userAnswer?.seq;
+  if (!Number.isInteger(latest) || latest < seq) throw new Error('Missing submission on this card.');
+  const superseded = latest > seq;
+  if (!superseded) {
+    if (entry.kind === 'answer') {
+      if (!edit.agentResolution?.trim()) throw new Error('Provide agentResolution for the answer.');
+      q.status = 'settled';
+      q.agentResolution = edit.agentResolution;
+    } else {
+      const revision = edit.revision;
+      if (!revision?.revisionNote?.trim()) throw new Error('Provide revision with revisionNote.');
+      for (const key of Object.keys(revision)) {
+        if (['id', 'status', 'userAnswer', 'clarificationRequest', 'clarificationHistory', 'agentResolution'].includes(key)) {
+          throw new Error(`Cannot revise ${key}.`);
+        }
+      }
+      Object.assign(q, revision);
+      q.status = 'open';
+      delete q.clarificationRequest;
+    }
+    for (const child of edit.followUps ?? []) {
+      if (!child.id || state.questions.some(item => item.id === child.id)) throw new Error('Follow-ups need unique IDs.');
+      if (!Array.isArray(child.options) || !child.options.length) throw new Error('Follow-ups need options.');
+      const round = (q.round || 1) + 1;
+      state.questions.push({ ...child, parentQuestionId: q.id, round, status: 'open' });
+      state.round = Math.max(state.round || 1, round);
+    }
+    if (edit.glossary) state.glossary = edit.glossary;
+    if (edit.agentMessage) state.agentMessage = edit.agentMessage;
   }
-  return max + 1;
+
+  state.lastProcessedSeq = seq;
+  state.agentStatus = state.lastSubmittedSeq > seq ? 'processing'
+    : state.questions.every(item => item.status === 'settled') ? 'awaiting-confirmation' : 'waiting';
+  state.version = (state.version || 0) + 1;
+  state.updatedAt = new Date().toISOString();
+  writeStateAtomic(state);
+  broadcastStatePing();
+  return { ok: true, lastProcessedSeq: seq, superseded, agentStatus: state.agentStatus };
 }
 
 function readJsonBody(req, limitBytes = 256 * 1024) {
+  req.setEncoding('utf8');
   return new Promise((resolveBody, rejectBody) => {
     let raw = '';
     let aborted = false;
@@ -237,6 +285,21 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && url.pathname === '/api/process') {
+    // Only the local agent supplies card markup. No browser or CORS callers.
+    if (req.headers.origin || req.headers['x-align-intent'] !== 'agent') {
+      sendJson(res, 403, { ok: false, error: 'Use the local agent command.' });
+      return;
+    }
+    try {
+      const edit = await readJsonBody(req);
+      sendJson(res, 200, processEvent(edit));
+    } catch (err) {
+      sendJson(res, 409, { ok: false, error: err.message });
+    }
+    return;
+  }
+
   if (req.method === 'POST' && url.pathname === '/api/answer') {
     try {
       const body = await readJsonBody(req);
@@ -275,6 +338,7 @@ const server = createServer(async (req, res) => {
         comment
       };
 
+      delete q.agentResolution;
       q.status = 'submitted';
       q.userAnswer = {
         seq,
@@ -341,6 +405,8 @@ const server = createServer(async (req, res) => {
         previewedChoiceId: previewedChoiceId || null
       };
 
+      delete q.userAnswer;
+      delete q.agentResolution;
       q.status = 'clarifying';
       q.clarificationRequest = {
         seq,

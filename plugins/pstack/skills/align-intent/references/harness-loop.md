@@ -1,74 +1,86 @@
-# Harness Loop Reference (Server + Background Waiter)
+# Live interview loop
 
-Canonical script paths (where `SKILL_DIR` is the directory containing `align-intent/SKILL.md`):
-- `SERVER="$SKILL_DIR/scripts/grill-server.mjs"`
-- `WAITER="$SKILL_DIR/scripts/wait-answer.mjs"`
+Run one persistent server and one one-shot waiter at a time. Process each event as soon as it arrives. Never wait for a whole round or ask the user to ping you to collect answers.
 
-Choose an isolated session directory outside git, e.g.:
+## Start the server
+
+Set `SKILL_DIR` to the absolute path of the installed directory containing this skill's `SKILL.md`. Keep the actual paths across shell calls. For a new interview, create a private directory outside the checkout.
+
 ```sh
-SESSION_DIR="${TMPDIR:-/tmp}/align-intent-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$SESSION_DIR"
+SESSION_DIR=$(mktemp -d "${TMPDIR:-/tmp}/align-intent.XXXXXXXX")
+SERVER="$SKILL_DIR/scripts/grill-server.mjs"
+WAITER="$SKILL_DIR/scripts/wait-answer.mjs"
 ```
-Write initial `$SESSION_DIR/state.json` before starting the server.
 
-## 1. Antigravity (AGY)
+Write the initial [state](state-schema.md) with `lastProcessedSeq: 0`. For a resumed interview, reuse its directory, state and cursor. Start the server as a managed daemon or run the following in a POSIX shell.
 
-Antigravity supports daemon commands and reactive background-task wakeups via `run_command` and `manage_task`.
-
-Start the server as a daemon (`IsDaemon: true`, `WaitMsBeforeAsync: 1500`):
 ```sh
-node "$SKILL_DIR/scripts/grill-server.mjs" --dir "$SESSION_DIR"
+nohup node "$SERVER" --dir "$SESSION_DIR" >"$SESSION_DIR/server.log" 2>&1 </dev/null &
+echo $! > "$SESSION_DIR/server.pid"
 ```
-Read the URL and open the browser:
+
+Wait for the server's ready message and read its current `port.txt`. Keep the server bound to loopback.
+
 ```sh
-PORT=$(cat "$SESSION_DIR/port.txt")
-URL="http://127.0.0.1:${PORT}/"
+URL="http://127.0.0.1:$(cat "$SESSION_DIR/port.txt")"
 open "$URL" 2>/dev/null || xdg-open "$URL" 2>/dev/null || true
-echo "$URL"
+printf '%s/\n' "$URL"
 ```
-Arm the one-shot waiter as a background task (`IsDaemon: false`, `WaitMsBeforeAsync: 500`, omit polling):
+
+Share the URL in a progress update. Start the first wait immediately. If a user submitted before the waiter started, it will read the existing inbox first.
+
+## Choose the wait mode
+
+### Codex and any runtime without automatic wakeups
+
+**Stay in the current turn.** Use this mode for Codex, OpenCode, Pi, OMP, generic shells and any uncertain runtime. A command that continues after a tool call yields is insufficient evidence that it can resume a finished turn.
+
 ```sh
-node "$SKILL_DIR/scripts/wait-answer.mjs" --dir "$SESSION_DIR" --after 0
+AFTER=$(node -p 'require(process.argv[1]).lastProcessedSeq ?? 0' "$SESSION_DIR/state.json")
+node "$WAITER" --dir "$SESSION_DIR" --after "$AFTER" --timeout 30
 ```
-End your turn with no more tool calls. When the user clicks **Submit** or **Clarify**, `wait-answer.mjs` exits `0` with `{ lastSeq, received }`, waking you automatically. After updating `state.json` atomically, re-arm `wait-answer.mjs --dir "$SESSION_DIR" --after <lastSeq>` and end your turn again.
 
-When finished, call `manage_task` (`Action: "list"` then `"kill"`) to terminate the server daemon and any waiting task.
+- If Codex returns a running command ID, use `write_stdin` with empty input on that same session until it exits. Keep the turn active through tool yields. Never leave a second waiter competing with the first.
+- Exit **0** means process the returned events immediately. Follow [Apply one event](#apply-one-event), then run the wait command again with the updated cursor.
+- Exit **124** means the wait expired. Check for chat confirmation or cancellation and immediately renew the blocking wait at the same cursor. A short tool limit calls for shorter waits, even repeated one-second waits. A timeout never means completion.
+- If interrupted or the tool reports an error, check whether the waiter is still running. Recover its output or restart from the saved cursor. The inbox retains arrivals between waits. Never poll the file with a sleep loop.
 
-## 2. Claude Code
+### Claude Code and Antigravity with verified wakeups
 
-Claude Code supports background shell tasks via `Bash` with `run_in_background: true` (the harness notifies you when a background task completes).
+Only use background waiting when completion actually schedules a new agent turn in this session. Claude Code can use `Bash` with `run_in_background: true`. Antigravity can use `run_command` with `IsDaemon: true` for the server and `IsDaemon: false` for the waiter. Otherwise use the blocking mode above.
 
-Start the server in the background (`run_in_background: true`):
+Run the same waiter command without `--timeout`. If it returns immediately, process the events now. Only yield the turn after confirming the waiter is running and completion will resume you. On wake, collect its JSON, process events and re-arm before yielding again. If a wakeup fails, resume from the saved cursor and switch to blocking waits.
+
+## Apply one event
+
+The waiter prints `{lastSeq, received}`. Read every event in sequence order. Before each, fetch `GET /api/state` or read the latest `state.json`. Start with the first event after `lastProcessedSeq`. Write **one** response to `$SESSION_DIR/edit.json`. Choose the matching shape below and replace the example content.
+
+For a Submit, explain the decision and any immediate effects.
+
+```json
+{"seq":1,"questionId":"Q1","agentResolution":"Keep the filter when paging through search results."}
+```
+
+For a Clarify, respond to the actual comment. Include all changed fields inside `revision`. Preserve option IDs when their meanings stay the same. Give changed choices new IDs so an old draft cannot silently select a different meaning.
+
+```json
+{"seq":2,"questionId":"Q2","revision":{"plain":"This choice applies to the current workspace only.","revisionNote":"I clarified which workspace this setting affects."}}
+```
+
+Include `followUps` as an array of [complete question objects](state-schema.md#question-object-questions) in the same edit whenever an event unlocks questions. The server assigns their parent, round and open status. Use optional `agentMessage` for a short update and `glossary` for the updated glossary array. For a card already superseded by a later submission, send only its older `seq` and `questionId`. Read both comments when resolving the newer event.
+
 ```sh
-node "$SKILL_DIR/scripts/grill-server.mjs" --dir "$SESSION_DIR"
+curl --silent --show-error --fail-with-body \
+  -H 'Content-Type: application/json' -H 'X-Align-Intent: agent' \
+  --data-binary "@$SESSION_DIR/edit.json" "$URL/api/process"
 ```
-Wait briefly for `$SESSION_DIR/port.txt`, open the browser URL, and start the waiter with `run_in_background: true`:
-```sh
-node "$SKILL_DIR/scripts/wait-answer.mjs" --dir "$SESSION_DIR" --after 0
-```
-End your turn. When the waiter finishes, Claude Code wakes you with its JSON output; update `state.json` atomically, re-arm the waiter with `--after <lastSeq>` (`run_in_background: true`), and reply concisely. Kill the server PID (`kill` / `TaskStop`) on completion.
 
-## 3. Codex, OpenCode, Pi, OMP & generic shell harnesses
+The server serializes this edit with browser submissions. On success, look for `ok: true` and `lastProcessedSeq`. A superseded event advances the cursor without changing the newer card. On rejection or lost output, reload the saved cursor and retry only missing work. Never advance to the waiter's `lastSeq` until every event through that value has been processed. Never overwrite the live state file or truncate the inbox.
 
-For harnesses without reactive background-task wakeups (or where every shell command runs synchronously):
-1. Detach `grill-server.mjs` and record its PID so you can stop it cleanly at the end:
-   ```sh
-   nohup node "$SKILL_DIR/scripts/grill-server.mjs" \
-     --dir "$SESSION_DIR" >"$SESSION_DIR/server.log" 2>&1 </dev/null &
-   echo $! > "$SESSION_DIR/server.pid"
-   ```
-   Wait up to 3 seconds for `$SESSION_DIR/port.txt`, open `http://127.0.0.1:<port>/`, and print the URL in chat.
-2. Choose one of two wait loops depending on whether your shell tool supports long-running commands:
-   - **Blocking waiter (if long commands are allowed):** run `node "$WAITER" --dir "$SESSION_DIR" --after <lastSeq> --timeout 300`. Exit `0` returns `{ lastSeq, received }`; exit `124` means timeout (check with the user or re-run).
-   - **Turn-based fallback (if commands have short timeouts):** tell the user the URL and ask them to submit or clarify in the browser and type a quick ping in chat (or reply directly); on the next turn read all lines in `$SESSION_DIR/inbox.jsonl` with `seq > lastSeq` by running `node "$WAITER" --dir "$SESSION_DIR" --after <lastSeq> --timeout 1`.
-3. On completion, stop the detached server:
-   ```sh
-   kill "$(cat "$SESSION_DIR/server.pid")" 2>/dev/null || true
-   ```
+Publish each edit before working on the next one. After draining the result, re-arm after the highest processed sequence, even if all visible cards look settled. The next waiter immediately returns anything that arrived during processing.
 
-## Safety checks for every harness
+## Final chat sign-off and cleanup
 
-- Always bind only to `127.0.0.1` (default in `grill-server.mjs`).
-- Never use `sleep` loops to poll `inbox.jsonl`; always use `wait-answer.mjs`.
-- Always pass `--after <lastSeq>` using the highest `seq` returned by the previous batch so concurrent submissions are never skipped or replayed.
-- Always stop `grill-server.mjs` and any active `wait-answer.mjs` once alignment is confirmed.
+`awaiting-confirmation` means the cards are settled and the current inbox is drained. Summarize the settled choices and ask for explicit chat confirmation once for that revision. In Codex, use a nonterminal user-input tool and continue renewing the blocking waiter. A chat confirmation request is separate from collecting browser answers.
+
+Before closing, check the current state and inbox again. A newer event takes priority over confirmation of an earlier version. Process revisions and request fresh confirmation once settled. On explicit confirmation of the current decisions or cancellation, stop any active waiter and the server using the recorded task handles (`TaskStop`, `manage_task`, or the recorded process IDs). For a detached server you started, use `kill "$(cat "$SESSION_DIR/server.pid")"`. Keep the session files. Only confirmed decisions proceed to the documentation step.

@@ -1329,13 +1329,13 @@
   </main>
 
   <div class="update-toast" id="update-toast" role="status" aria-live="polite" hidden>
-    <span id="update-toast-text">New updates ready from the agent.</span>
-    <button type="button" class="tool-btn" id="btn-toast-refresh" style="background: var(--success); border-color: var(--success); color: #041122;">Refresh page</button>
+    <span id="update-toast-text">Could not load new answers. Your drafts are safe.</span>
+    <button type="button" class="tool-btn" id="btn-toast-refresh" style="background: var(--success); border-color: var(--success); color: #041122;">Retry</button>
   </div>
 
   <script>
     let loadedVersion = 0;
-    let currentState = null;
+    const sending = new Set();
 
     function escapeHtml(str) {
       return String(str ?? '')
@@ -1684,7 +1684,7 @@
             ${q.userAnswer.comment ? `<div class="user-note-box"><strong>Comment:</strong> ${escapeHtml(q.userAnswer.comment)}</div>` : ''}
             ${q.agentResolution
               ? `<div class="agent-resolution"><strong>${escapeHtml(agentName)}:</strong> ${escapeHtml(q.agentResolution)}</div>`
-              : `<div style="font-size: 12px; color: #fcd34d;">Sent to ${escapeHtml(agentName)} (seq #${q.userAnswer.seq}). Your next submit or a refresh will pick up the settled update and any follow-ups.</div>`
+              : `<div style="font-size: 12px; color: #fcd34d;">Sent to ${escapeHtml(agentName)} (seq #${q.userAnswer.seq}). Decisions and follow-ups appear here automatically.</div>`
             }
           </div>
         `;
@@ -1696,7 +1696,7 @@
               <button type="button" class="tool-btn" data-revise="${escapeHtml(q.id)}">Add note or answer anyway</button>
             </div>
             <div class="user-note-box"><strong>Your note:</strong> ${escapeHtml(q.clarificationRequest.comment)}</div>
-            <div style="font-size: 12px; color: #7dd3fc;">${escapeHtml(agentName)} is reviewing your feedback and will revise this question. Refresh once the green update badge appears.</div>
+            <div style="font-size: 12px; color: #7dd3fc;">${escapeHtml(agentName)} is reviewing your feedback and will revise this question. The revised question will appear here automatically.</div>
           </div>
         `;
       }
@@ -1808,172 +1808,147 @@
       `;
     }
 
-    function bindInteractions(state) {
-      document.querySelectorAll('.q-card').forEach(card => {
-        const qid = card.getAttribute('data-question-id');
-        const q = (state.questions || []).find(item => item.id === qid);
-        if (!q) return;
+    function bindInteractions(card, q) {
+      const qid = q.id;
+      const form = card.querySelector('form.q-form');
+      const textarea = form.querySelector('textarea');
+      const draftKey = `align-intent:draft:${qid}`;
+      const draft = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
+      if (draft) {
+        form.hidden = false;
+        const summary = card.querySelector('[data-summary-for]');
+        if (summary) summary.hidden = true;
+        textarea.value = draft.comment;
+        for (const radio of form.querySelectorAll('input[name="choiceId"]')) {
+          radio.checked = radio.value === draft.choiceId;
+          if (radio.checked) updateVisualStage(card, q, radio.value);
+        }
+      }
+      function saveDraft() {
+        sessionStorage.setItem(draftKey, JSON.stringify({
+          choiceId: form.querySelector('input:checked')?.value,
+          comment: textarea.value
+        }));
+      }
+      textarea.addEventListener('input', saveDraft);
 
-        // Apply unified SVG option hooks on initial render
-        const initialChecked = card.querySelector('input[name="choiceId"]:checked');
-        const initialChoiceId = (initialChecked && initialChecked.value)
-          || q.recommendedOptionId
-          || (q.options && q.options[0] && q.options[0].id)
-          || '';
-        applyUnifiedOptionHooks(card.querySelector('[data-main-viewport]'), initialChoiceId);
+      // Apply unified SVG option hooks on initial render
+      const initialChecked = card.querySelector('input[name="choiceId"]:checked');
+      const initialChoiceId = (initialChecked && initialChecked.value)
+        || q.recommendedOptionId
+        || (q.options && q.options[0] && q.options[0].id)
+        || '';
+      applyUnifiedOptionHooks(card.querySelector('[data-main-viewport]'), initialChoiceId);
 
-        // Option radio changes immediately update the visual preview without submitting
-        card.querySelectorAll('input[name="choiceId"]').forEach(radio => {
-          radio.addEventListener('change', () => {
-            if (radio.checked) {
-              updateVisualStage(card, q, radio.value);
-            }
-          });
+      // Option radio changes immediately update the visual preview without submitting
+      card.querySelectorAll('input[name="choiceId"]').forEach(radio => {
+        radio.addEventListener('change', () => {
+          if (radio.checked) {
+            saveDraft();
+            updateVisualStage(card, q, radio.value);
+          }
         });
-
-        // Selected preview vs Compare all toggle
-        card.querySelectorAll('[data-stage-btn]').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const mode = btn.getAttribute('data-stage-btn');
-            const checked = card.querySelector('input[name="choiceId"]:checked');
-            const activeId = (checked && checked.value)
-              || q.recommendedOptionId
-              || (q.options[0] && q.options[0].id);
-            updateVisualStage(card, q, activeId, mode);
-          });
-        });
-
-        // Clear invalid state when user types in comments box
-        const textarea = card.querySelector('textarea[name="comment"]');
-        const errBox = card.querySelector(`[data-error-for="${CSS.escape(qid)}"]`);
-        if (textarea) {
-          textarea.addEventListener('input', () => {
-            if (textarea.getAttribute('aria-invalid') === 'true' && textarea.value.trim()) {
-              textarea.removeAttribute('aria-invalid');
-              if (errBox) errBox.hidden = true;
-            }
-          });
-        }
-
-        // Re-open form on settled / submitted / clarifying cards
-        const reviseBtn = card.querySelector(`[data-revise="${CSS.escape(qid)}"]`);
-        if (reviseBtn) {
-          reviseBtn.addEventListener('click', () => {
-            const form = card.querySelector(`form[data-form-for="${CSS.escape(qid)}"]`);
-            const summary = card.querySelector(`[data-summary-for="${CSS.escape(qid)}"]`);
-            if (form) form.hidden = false;
-            if (summary) summary.hidden = true;
-          });
-        }
-
-        // Clarify button: sends ONLY comments without committing any option
-        const clarifyBtn = card.querySelector(`[data-clarify-for="${CSS.escape(qid)}"]`);
-        if (clarifyBtn) {
-          clarifyBtn.addEventListener('click', async () => {
-            const comment = textarea ? textarea.value.trim() : '';
-            if (!comment) {
-              if (errBox) {
-                errBox.textContent = 'Add a note in the comments box first so the agent knows what to clarify or rethink.';
-                errBox.hidden = false;
-              }
-              if (textarea) {
-                textarea.setAttribute('aria-invalid', 'true');
-                textarea.focus();
-              }
-              return;
-            }
-
-            if (errBox) errBox.hidden = true;
-            const checked = card.querySelector('input[name="choiceId"]:checked');
-            const submitBtn = card.querySelector('button[type="submit"]');
-            clarifyBtn.disabled = true;
-            if (submitBtn) submitBtn.disabled = true;
-            clarifyBtn.textContent = 'Sending note…';
-
-            try {
-              const resp = await fetch('/api/clarify', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  questionId: qid,
-                  comment,
-                  previewedChoiceId: checked ? checked.value : null
-                })
-              });
-              const data = await resp.json();
-              if (!resp.ok || !data.ok) {
-                throw new Error(data.error || `HTTP ${resp.status}`);
-              }
-              sessionStorage.setItem('alignIntentFocusTarget', `card-${qid}`);
-              window.location.reload();
-            } catch (err) {
-              clarifyBtn.disabled = false;
-              if (submitBtn) submitBtn.disabled = false;
-              clarifyBtn.textContent = 'Clarify';
-              if (errBox) {
-                errBox.textContent = `Could not send clarification: ${err.message}`;
-                errBox.hidden = false;
-              }
-            }
-          });
-        }
-
-        // Submit button: commits selected choiceId + optional comment
-        const form = card.querySelector('form.q-form');
-        if (form) {
-          form.addEventListener('submit', async ev => {
-            ev.preventDefault();
-            const checked = form.querySelector('input[name="choiceId"]:checked');
-            const submitBtn = form.querySelector('button[type="submit"]');
-            if (!checked) {
-              if (errBox) {
-                errBox.textContent = 'Select an option before submitting, or add a comment and click Clarify.';
-                errBox.hidden = false;
-              }
-              return;
-            }
-
-            if (errBox) errBox.hidden = true;
-            submitBtn.disabled = true;
-            if (clarifyBtn) clarifyBtn.disabled = true;
-            submitBtn.textContent = `Submitting ${qid}…`;
-
-            try {
-              const resp = await fetch('/api/answer', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  questionId: qid,
-                  choiceId: checked.value,
-                  comment: textarea ? textarea.value : ''
-                })
-              });
-              const data = await resp.json();
-              if (!resp.ok || !data.ok) {
-                throw new Error(data.error || `HTTP ${resp.status}`);
-              }
-
-              const idx = currentState.questions.findIndex(item => item.id === qid);
-              const nextOpen = currentState.questions.find((item, i) => i > idx && item.status === 'open')
-                || currentState.questions.find(item => item.id !== qid && item.status === 'open');
-              sessionStorage.setItem('alignIntentFocusTarget', `card-${nextOpen ? nextOpen.id : qid}`);
-              window.location.reload();
-            } catch (err) {
-              submitBtn.disabled = false;
-              if (clarifyBtn) clarifyBtn.disabled = false;
-              submitBtn.textContent = `Submit ${qid} Answer`;
-              if (errBox) {
-                errBox.textContent = `Could not submit answer: ${err.message}`;
-                errBox.hidden = false;
-              }
-            }
-          });
-        }
       });
+
+      // Selected preview vs Compare all toggle
+      card.querySelectorAll('[data-stage-btn]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const mode = btn.getAttribute('data-stage-btn');
+          const checked = card.querySelector('input[name="choiceId"]:checked');
+          const activeId = (checked && checked.value)
+            || q.recommendedOptionId
+            || (q.options[0] && q.options[0].id);
+          updateVisualStage(card, q, activeId, mode);
+        });
+      });
+
+      // Clear invalid state when user types in comments box
+      const errBox = card.querySelector(`[data-error-for="${CSS.escape(qid)}"]`);
+      if (textarea) {
+        textarea.addEventListener('input', () => {
+          if (textarea.getAttribute('aria-invalid') === 'true' && textarea.value.trim()) {
+            textarea.removeAttribute('aria-invalid');
+            if (errBox) errBox.hidden = true;
+          }
+        });
+      }
+
+      // Re-open form on settled / submitted / clarifying cards
+      const reviseBtn = card.querySelector(`[data-revise="${CSS.escape(qid)}"]`);
+      if (reviseBtn) {
+        reviseBtn.addEventListener('click', () => {
+          const form = card.querySelector(`form[data-form-for="${CSS.escape(qid)}"]`);
+          const summary = card.querySelector(`[data-summary-for="${CSS.escape(qid)}"]`);
+          saveDraft();
+          if (form) form.hidden = false;
+          if (summary) summary.hidden = true;
+        });
+      }
+
+      const clarifyBtn = form.querySelector('[data-clarify-for]');
+      const submitBtn = form.querySelector('button[type="submit"]');
+      clarifyBtn.addEventListener('click', () => send(true));
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        send(false);
+      });
+
+      async function send(clarify) {
+        if (sending.has(qid)) return;
+        const choiceId = form.querySelector('input:checked')?.value;
+        const comment = textarea.value.trim();
+        if (clarify ? !comment : !choiceId) {
+          errBox.textContent = clarify ? 'Write what needs clarification first.' : 'Select an option before submitting.';
+          errBox.hidden = false;
+          if (clarify) {
+            textarea.setAttribute('aria-invalid', 'true');
+            textarea.focus();
+          }
+          return;
+        }
+
+        errBox.hidden = true;
+        sending.add(qid);
+        for (const input of form.elements) input.disabled = true;
+        const button = clarify ? clarifyBtn : submitBtn;
+        const label = button.textContent;
+        let sent = false;
+        button.textContent = 'Sending…';
+        try {
+          const resp = await fetch(clarify ? '/api/clarify' : '/api/answer', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              questionId: qid, comment,
+              ...(clarify ? { previewedChoiceId: choiceId } : { choiceId })
+            })
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+          sessionStorage.removeItem(draftKey);
+          sent = true;
+        } catch (err) {
+          errBox.textContent = `Could not send: ${err.message}`;
+          errBox.hidden = false;
+        } finally {
+          sending.delete(qid);
+          for (const input of form.elements) input.disabled = false;
+          button.textContent = label;
+          await refreshState();
+          // Only advance on the user's own Submit, never on an agent push.
+          if (sent && !clarify && document.activeElement === document.body) {
+            const cards = [...document.querySelectorAll('.q-card')];
+            const current = cards.findIndex(item => item.dataset.questionId === qid);
+            const open = item => item.querySelector('.q-status-pill.open');
+            const next = cards.slice(current + 1).find(open) || cards.find(open);
+            next?.scrollIntoView({ block: 'start' });
+          }
+        }
+      }
     }
 
     function renderState(state) {
-      currentState = state;
+      if (state.version < loadedVersion) return;
       loadedVersion = state.version || 1;
       const agentName = state.agentName || 'Agent';
 
@@ -1984,7 +1959,9 @@
       const customCssEl = document.getElementById('session-custom-css');
       customCssEl.textContent = state.customCss || '';
 
-      const bannerTitle = state.agentStatus === 'aligned'
+      const bannerTitle = state.agentStatus === 'awaiting-confirmation'
+        ? 'All cards settled · Confirm in chat or revise an answer'
+        : state.agentStatus === 'aligned'
         ? `${agentName} · Fully Aligned`
         : (state.agentStatus === 'processing'
           ? `${agentName} · Reviewing your input…`
@@ -2033,41 +2010,46 @@
       renderDrawer(state);
 
       const container = document.getElementById('questions-list');
-      container.innerHTML = qs.map(q => renderQuestionCard(state, q)).join('');
-      bindInteractions(state);
+      // Leave unchanged forms in place, including their focus and unsent drafts.
+      const oldCards = new Map(Array.from(container.children, card => [card.dataset.questionId, card]));
+      for (const q of qs) {
+        const previous = oldCards.get(q.id);
+        oldCards.delete(q.id);
+        const snapshot = JSON.stringify(q);
+        if (sending.has(q.id) || previous?.snapshot === snapshot) continue;
+        const template = document.createElement('template');
+        template.innerHTML = renderQuestionCard(state, q);
+        const card = template.content.firstElementChild;
+        card.snapshot = snapshot;
+        if (previous) previous.replaceWith(card);
+        else container.append(card);
+        bindInteractions(card, q);
+      }
+      for (const card of oldCards.values()) card.remove();
+    }
 
-      const targetId = sessionStorage.getItem('alignIntentFocusTarget');
-      if (targetId) {
-        sessionStorage.removeItem('alignIntentFocusTarget');
-        const el = document.getElementById(targetId);
-        if (el) {
-          requestAnimationFrame(() => el.scrollIntoView({ behavior: 'auto', block: 'start' }));
-        }
+    async function refreshState() {
+      const toast = document.getElementById('update-toast');
+      try {
+        const resp = await fetch('/api/state', { cache: 'no-store' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        renderState(await resp.json());
+        toast.hidden = true;
+      } catch {
+        toast.hidden = false;
       }
     }
 
     function connectEvents() {
       const es = new EventSource('/api/events');
       es.addEventListener('state', ev => {
-        try {
-          const info = JSON.parse(ev.data);
-          if (typeof info.version === 'number' && info.version > loadedVersion) {
-            const pill = document.getElementById('sync-pill');
-            pill.classList.remove('is-processing');
-            pill.classList.add('has-update');
-            document.getElementById('sync-text').textContent = `Updates ready (v${info.version}) · Refresh`;
-
-            const toast = document.getElementById('update-toast');
-            document.getElementById('update-toast-text').textContent = `Agent updated the page (v${info.version}).`;
-            toast.hidden = false;
-          }
-        } catch {}
+        if (JSON.parse(ev.data).version > loadedVersion) refreshState();
       });
     }
 
-    document.getElementById('sync-pill').addEventListener('click', () => window.location.reload());
-    document.getElementById('btn-refresh').addEventListener('click', () => window.location.reload());
-    document.getElementById('btn-toast-refresh').addEventListener('click', () => window.location.reload());
+    for (const id of ['sync-pill', 'btn-refresh', 'btn-toast-refresh']) {
+      document.getElementById(id).addEventListener('click', refreshState);
+    }
     document.getElementById('btn-toggle-anim').addEventListener('click', ev => {
       const btn = ev.currentTarget;
       const paused = document.body.classList.toggle('animations-paused');
@@ -2076,16 +2058,8 @@
       syncSmilAnimations(paused);
     });
 
-    async function boot() {
-      const resp = await fetch('/api/state', { cache: 'no-store' });
-      const state = await resp.json();
-      renderState(state);
-      connectEvents();
-    }
-
-    boot().catch(err => {
-      document.getElementById('agent-banner-msg').textContent = `Failed to load alignment state: ${err.message}`;
-    });
+    refreshState();
+    connectEvents();
   </script>
 </body>
 </html>

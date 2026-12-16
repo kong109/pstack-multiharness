@@ -1,0 +1,1 @@
+Align Intent processes Submit and Clarify while you keep answering. Revised cards and follow-ups appear automatically without clearing other drafts. On Codex and other tools without automatic wakeups, the agent keeps waiting through timeouts. Final confirmation stays in chat.

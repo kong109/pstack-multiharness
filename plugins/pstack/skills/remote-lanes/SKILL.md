@@ -19,6 +19,15 @@ Check each host in the `hosts` table once before opening lanes, because a lane c
 - Create `~/lanes` on each host with `mkdir -p ~/lanes` for status files.
 - Verify `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml` defines the `hosts` table, `github.author`, `github.reviewer`, and the intended agent profiles. For unattended Claude profiles check `--permission-mode auto` in `args`. Check your own session model as well, because it is separate from the lane profile.
 
+## Optional host supervision
+
+Default to parent monitoring and an on-demand lander. For an unattended wave with several lanes on a host, the controller can instead assign one combined supervisor and lander per host. Choose before writing the briefs. Keep the `coordinators` role, parent map and exact effort. No extra lander runs alongside it.
+
+1. Give each host a fresh run ID, an explicit roster of handles, lane blocks, issues and file ownership, a scoped queue root and a [supervisor brief](templates/host-supervisor.md) with the [lander brief](templates/lander-brief.md). Provide the referenced instructions on the host. Use the same queue root for every participating tackle writer, reader and claim. Set up `~/lanes/<run>` outside the worktrees. Use `~/lanes/<run>-supervisor.status` for the lander status. Select the [repository landing policy](templates/landing-policy.md) only when authorized.
+2. With the first lane, start the supervisor as a separate session in a read-only anchor. Resolve its profile as described under [Open lanes](#open-lanes). Record the launch identity and [bind and start its watchdog](host-watchdog.md) in the same launch step. Verify both and record delegation before handing off local decisions. Update the roster as each remaining lane opens.
+3. The supervisor owns local recovery, in-scope prompt handling and uncontested [file rulings](templates/lane-brief.md#file-ownership-in-supervised-runs). The controller observes, handles cross-host decisions, owner questions and escalations, and retains the controller watchdog and final cleanup. After escalation only the controller rules. The supervisor relays that ruling verbatim and checks the ACK. Never have both layers answer the same request.
+4. For takeover, request pause, verify acknowledgment or confirmed exit, reconcile open grants, questions, GitHub and the landing claim, then record the new decision owner and time in both logs before intervening. If ownership is uncertain, hold affected work. A stale heartbeat alone cannot transfer authority.
+
 ## Write the brief
 
 Start from [templates/lane-brief.md](templates/lane-brief.md). Include these items in every brief.
@@ -55,6 +64,8 @@ node "$lane_map" --session "$parent_harness" add "$handle" --remote "$host" -a "
 
 ## Monitor
 
+Keep the [controller watchdog](../poteto-mode/references/watchdog.md) active. In supervised mode the controller still monitors the run, including the supervisor status and watch block. The supervisor performs the local interventions below. Act on `ALERT` and `ESCALATE` promptly. Track `HELD` through the exact ACK and release, and reconcile any missing ACK with its decision owner. Use the controller for Lane operations unavailable on the host.
+
 Run [scripts/poll.sh](scripts/poll.sh) in the background (`scripts/poll.sh <state-dir> <project-dir> <handle-prefix> 90 300 <ssh-host>...`). It exits on a lane event so the runtime wakes you. Start it again after each wake.
 
 - Watch status files rather than CI runs. Lanes repair their own red CI and review rounds, so waking on every check transition wastes turns.
@@ -74,9 +85,10 @@ Run [scripts/poll.sh](scripts/poll.sh) in the background (`scripts/poll.sh <stat
 
 Each host stores its tackle landing queue under `~/.agents/tackle/<owner>-<repo>`.
 
-- Run one lander lane per host from [templates/lander-brief.md](templates/lander-brief.md), which runs `/tackle land`.
-- Start the lander when a lane writes `LANDING`. When it writes `IDLE`, it has released its claim. Send `/tackle land` again when the next landing PR is ready.
-- Land one PR at a time across all hosts when lanes edit shared files such as a ledger or changelog, because each merge to `main` puts other open landing PRs behind and triggers another CI run.
+- In supervised mode, the existing supervisor runs `/tackle land` only on an approved `LANDING`. Release on idle or blockage and resume monitoring. Keep one claim per queue and never skip a blocked head.
+- Otherwise run one lander lane per host from [templates/lander-brief.md](templates/lander-brief.md), which runs `/tackle land`.
+- In parent-monitored mode, start the lander when a lane writes `LANDING`. When it writes `IDLE`, it has released its claim. Send `/tackle land` again when the next landing PR is ready.
+- Land one PR at a time across all hosts when lanes edit shared files such as a ledger or changelog, because each merge to `main` puts other open landing PRs behind and triggers another CI run. The controller gives the first ready host queue head an exclusive turn through its verified merge or confirmed withdrawal. Never skip an earlier approval within a host queue.
 - To land in parallel instead, brief lanes not to edit shared prose or ledger files, and update those shared files once at the end in a separate PR. An approved, green landing PR without merge conflicts can then merge while behind `main`.
 - When a macOS CI job fails on timing tests, inspect the job's `runner_name` before spending a review round or failure strike. Running `gh run rerun --failed` reuses the original runner selection. Cancel a stuck attempt and run `gh run rerun <id>` to request a fresh runner assignment. Use [scripts/wait-lateness.py](scripts/wait-lateness.py) to measure timer overshoot on a suspect macOS host, because a utility QoS clamp delays timed waits and trips timing tests.
 - If a lander merges `main` into a landing branch and re-approves, its safety check refuses to merge as self-approval. Brief the lander to write `BLOCKED <pr-url> merge-ready at <full sha>`, run `lane worktrees --prune --lanes`, and stop. From the parent coordinator, verify that `github.reviewer` approved that head SHA, every CI check is green, and `gh api repos/<owner>/<repo>/compare/main...<sha>` shows `behind_by` 0. Then merge as `github.author` with `gh pr merge <n> -R <owner>/<repo> --squash --match-head-commit <sha> --delete-branch`, instruct the lander to remove `landing.blocked` from `run.json`, and run `/tackle land` again to record the landing.
@@ -93,6 +105,7 @@ A runaway test or probe can exhaust memory on a Linux or WSL host, causing the O
 
 ## Finish
 
+- In supervised mode, reconcile the evidence behind `FINISHED` or `STOP`, verify the watcher exited and the claim was released, and preserve unresolved work. The controller owns final cleanup.
 - Remove each finished lane workspace with `lane remove <handle> -f` after its landing PR merges and its checkout is clean and not ahead of `origin/main`. Remove lander lanes last.
 - Run repository post-merge chores once at the end.
 - End every run path with `lane worktrees --prune --lanes`, including after a failure, outage, or early stop.

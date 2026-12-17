@@ -91,7 +91,7 @@ The difference matters when you move a task between tools. Suppose you usually w
 | If you need to… | What the fork adds |
 | --- | --- |
 | Simplify a module without changing its behavior | [`reduce`](../plugins/pstack/skills/reduce/SKILL.md) builds on Arena. It gives candidates a common baseline, measures production code, and checks behavior. Try `reduce --audit` for a read-only plan. |
-| Split GitHub issues across machines | [`remote-lanes`](../plugins/pstack/skills/remote-lanes/SKILL.md) coordinates isolated worktrees. [`tackle`](../plugins/pstack/skills/tackle/SKILL.md) handles the order in which changes land. |
+| Split GitHub issues across machines | [`remote-lanes`](../plugins/pstack/skills/remote-lanes/SKILL.md) coordinates isolated worktrees. For unattended waves, request [one host supervisor per machine](../plugins/pstack/skills/remote-lanes/SKILL.md#optional-host-supervision) to handle local blockers and run [`tackle land`](../plugins/pstack/skills/tackle/SKILL.md#landing). |
 | Resolve design questions before agents start coding | [`align-intent`](#align-intent) presents options in a local browser and records decisions. [`bro-status`](#bro-status) summarizes progress and blockers. |
 | Review a codebase beyond the current diff | The [bundled audit skills](../README.md#third-party-skills) examine module boundaries, dependencies, and technical debt. |
 

@@ -31,6 +31,8 @@ The swarm and interrogate skills pick the models for their own lanes and reviewe
 - `R="$HOME/.agents/tackle/<owner>-<repo>"` holds every run of the repo. `node "$T" queue "$R"` lists the approved landings that have no `final`, oldest approval first, and prints the lander's next action.
 - `node "$T" claim "$R" <lander id>` and `node "$T" release "$R" <lander id>` take and drop `$R/lander.lock`. A second lander's claim fails.
 
+For a [supervised remote wave](../remote-lanes/SKILL.md#optional-host-supervision), the controller may specify an isolated absolute repository queue root. Use that same `R` and `D="$R/<run id>"` throughout the run, including all writers, claims, recovery and reporting. Never switch queues to get around a claim or blocked head.
+
 ## Worktrees
 
 All work happens in worktrees under one root, so the human decides which disk pays for the run. Tackle manages its own worktrees with `git` and removes them itself; they are not lanes.
@@ -87,6 +89,8 @@ All work happens in worktrees under one root, so the human decides which disk pa
    - Reply per poteto-mode's Autopilot-full reply. Add the main merge commit or the abort point, the deck link, the noteworthy items, and any worktree left behind with the reason.
 
 ## Landing
+
+A remote host supervisor can serve as the separate lander session. Follow the same preflight and queue, release the claim on every exit from landing, then return to supervision. Only when explicitly enabled for this repo, follow the [merge queue policy](../remote-lanes/templates/landing-policy.md) instead of the direct merge command in step 3. All other gates and the blocked-head stop still apply.
 
 `/tackle land` starts the lander for the repo of the current checkout. It merges approved landing PRs to main strictly one at a time, in approval order. It runs poteto-mode's Shipping playbook on each one as a chain of one, as `$AUTHOR`, and posts its verdicts as `$REVIEWER`. The main checkout is only a git anchor here too.
 

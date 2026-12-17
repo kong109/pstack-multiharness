@@ -10,6 +10,10 @@ Verify that `origin` is configured and fetched in your anchor checkout at `origi
 
 Follow the Landing section of the `tackle` skill, including preflight and the lander claim. Merge approved landing PRs to `main` one at a time in approval order through `poteto-mode`'s Shipping playbook. Initial queued PRs: {QUEUED_PRS}. When the queue is empty, release the claim, run `lane worktrees --prune --lanes`, append `IDLE` to `{STATUS_FILE}`, and stop. The parent coordinator will send `/tackle land` again when a new landing PR is approved.
 
+## When combined with host supervision
+
+Only when the [supervisor brief](host-supervisor.md) is attached, its session performs the lander job. Use its explicit queue root throughout. Replace the instruction to stop the session on `IDLE` or `BLOCKED` with a return to local supervision after releasing the claim. Keep queue order and the blocked-head stop. The controller serializes shared-file landings across hosts. Use the [repository landing policy](landing-policy.md) only if explicitly enabled.
+
 ## Standing rules
 
 - GitHub CI on the PR tip is the merge gate. {HOST_NOTE}

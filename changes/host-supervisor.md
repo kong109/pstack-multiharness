@@ -1,0 +1,1 @@
+Remote lanes can now assign one coordinator per host to supervise local work and land approved changes. File ownership decisions have a single owner and require acknowledgment. The host watchdog alerts the controller when supervision stalls and can send one nudge through a trusted conditional delivery channel. Repositories can opt into a separate merge queue policy.

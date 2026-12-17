@@ -10,6 +10,8 @@ Run this command in the anchor checkout (`{ANCHOR}`). Never edit, build, or swit
 
 Verify that `origin` is configured in `{ANCHOR}` before starting, and add `origin` if missing. Read `github.author` and `github.reviewer` from `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml` (run `lane config path` to locate it). Tackle resolves the lane's issues in merge order, running one `github.author` owner subagent per issue under `poteto-mode`, posting a `github.reviewer` verdict per PR, merging into the run branch, and opening one approved landing PR from the run branch to `main`. A separate lander session merges landing PRs to `main`. You never merge to `main`. Follow the `tackle` skill instructions, including its preflight.
 
+When assigned a host supervisor, use its named queue root for all tackle state and send local questions to that supervisor. Use the ownership protocol below.
+
 ## Standing rules
 
 - GitHub CI on the PR tip is the merge gate, not a full local workspace build. Owners run only the tests and builds for the areas they touch, and push review fixes once per round.
@@ -34,4 +36,20 @@ Append status lines to `{STATUS_FILE}` as you go: `START`, `PR <issue> <pr-url>`
 
 ## Finish
 
-When the landing PR is approved and tackle reports `await-lander`, append `DONE <landing-pr-url>` to `{STATUS_FILE}`, run `lane worktrees --prune --lanes`, reply with the landing PR URL and summary, and stop. Leave no worktree behind beyond what tackle retains for landing.
+When the landing PR is approved and tackle reports `await-lander`, append `LANDING <landing-pr-url>` once for the approved handoff and then `DONE <landing-pr-url>` to `{STATUS_FILE}`, run `lane worktrees --prune --lanes`, reply with the landing PR URL and summary, and stop. Leave no worktree behind beyond what tackle retains for landing.
+
+## File ownership in supervised runs
+
+Use the assigned supervisor and the run's file ownership table. Check the actual write set against other lanes, outstanding grants and open PRs before editing. Stop on overlap or an unassigned path. Append `HELD <id> lane=<handle> issue=<n> paths=<exact-paths> holder=<known-holder-or-unknown>` to the lane status. Use a unique run and lane scoped ID. Continue only independent work while waiting.
+
+Each ruling is one line. Quote paths with spaces. A revision gets a new ID that names the prior ID it supersedes.
+
+```text
+GRANT <id> lane=<handle> issue=<n> paths=<exact-paths> owner=<supervisor> release=<condition>
+WAIT <id> lane=<handle> issue=<n> paths=<exact-paths> owner=<supervisor> holder=<holder> recheck=<condition>
+ESCALATE <id> lane=<handle> issue=<n> paths=<exact-paths> owner=controller reason=<reason>
+```
+
+The supervisor can grant only uncontested local paths within delegated scope. Wait for a known local holder's release and recheck before a fresh grant. Cross-host or unclear claims go to the controller. Only the controller may then issue the final GRANT or WAIT with `owner=controller`. The supervisor relays the exact line unchanged.
+
+Echo `ACK <complete ruling line>` in the lane status before acting. Only a matching GRANT permits edits to its named paths. WAIT, ESCALATE, silence, conflicting answers and timeouts never do. On an overdue ACK, reconcile the same ID with the decision owner. Report release with `RELEASE <id> <evidence>`.

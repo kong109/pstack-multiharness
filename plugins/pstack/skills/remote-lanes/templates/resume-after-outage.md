@@ -1,5 +1,7 @@
 This host experienced an outage or memory exhaustion that restarted the multiplexer service, ending your session and every background subagent and shell you started. Your session has been resumed with its conversation intact. Nobody is reading chat, so continue autonomously under the same brief.
 
+In supervised mode first confirm the current decision owner with the controller. Reconcile outstanding HELD rulings and ACKs. Only the controller may retire and rebind a [host watchdog](../host-watchdog.md) after a replacement. Never assume a prior claim or grant transferred to a new session.
+
 Do these steps now.
 
 1. Assume every subagent and background shell you started before the outage is dead. Do not wait on them.

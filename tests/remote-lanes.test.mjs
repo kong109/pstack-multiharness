@@ -1129,6 +1129,8 @@ describe("privacy and packaging checks", () => {
     const skillText = readFileSync(skillDocPath, "utf8");
     const laneBrief = readFileSync(join(templatesDir, "lane-brief.md"), "utf8");
     const landerBrief = readFileSync(join(templatesDir, "lander-brief.md"), "utf8");
+    const supervisor = readFileSync(join(templatesDir, "host-supervisor.md"), "utf8");
+    const policy = readFileSync(join(templatesDir, "landing-policy.md"), "utf8");
     const resumeTemplate = readFileSync(join(templatesDir, "resume-after-outage.md"), "utf8");
 
     expect(skillText).toMatch(/^---\nname: remote-lanes\ndescription: .+\n---/);
@@ -1136,7 +1138,7 @@ describe("privacy and packaging checks", () => {
     expect(skillText).toContain("github.reviewer");
     expect(skillText).toContain("${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml");
     expect(skillText).toContain("lane config path");
-    for (const fileText of [skillText, laneBrief, landerBrief, resumeTemplate]) {
+    for (const fileText of [skillText, laneBrief, landerBrief, supervisor, policy, resumeTemplate]) {
       for (const [, subcmd] of fileText.matchAll(/\blane config\s+([a-z0-9_-]+)/g)) {
         expect(["edit", "path", "reference", "help"]).toContain(subcmd);
       }
@@ -1161,8 +1163,16 @@ describe("privacy and packaging checks", () => {
     expect(sectionBody(landerBrief, "Standing rules")).toContain("lane worktrees --prune --lanes");
     expect(sectionBody(landerBrief, "Status file")).toContain("lane worktrees --prune --lanes");
     expect(resumeTemplate).toContain("lane worktrees --prune --lanes");
+    expect(supervisor).toContain("[coordinators]");
+    expect(supervisor).toContain("A blocked head prevents later landings");
+    expect(supervisor).toContain("Relay it verbatim");
+    for (const action of ["WAIT", "GRANT", "ESCALATE"]) expect(laneBrief).toContain(action + " <id>");
+    expect(laneBrief).toContain("ACK <complete ruling line>");
+    expect(policy).toContain("expectedHeadOid");
+    expect(policy).toContain("**one** re-enqueue per PR and head");
+    expect(landerBrief).not.toContain("enqueuePullRequest");
 
-    for (const mdFile of [skillDocPath, join(templatesDir, "lane-brief.md"), join(templatesDir, "lander-brief.md"), join(templatesDir, "resume-after-outage.md")]) {
+    for (const mdFile of walkFiles(skillRoot).filter(file => file.endsWith(".md"))) {
       const md = readFileSync(mdFile, "utf8");
       for (const [, target] of md.matchAll(/\]\(([^)]+)\)/g)) {
         if (target.startsWith("#") || /^[a-z]+:/i.test(target)) continue;

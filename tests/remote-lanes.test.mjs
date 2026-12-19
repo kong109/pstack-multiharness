@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -895,21 +896,46 @@ exec "$real" "$@"
     );
   }, 20000);
 
-  test("a watcher that cannot write its state says that it is not watching", () => {
-    const sb = setupPollSandbox({
+  test("a watcher that cannot read or write its snapshot says that it is not watching, and the change is not lost", async () => {
+    const unreadable = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",
     });
-    mkdirSync(join(sb.stateDir, "poll-prev"), { recursive: true });
+    mkdirSync(join(unreadable.stateDir, "poll-prev"), { recursive: true });
 
-    const failed = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
-      env: sb.env,
+    const failed = spawnSync("bash", [pollScript, unreadable.stateDir, unreadable.projDir, "wave-", "1", "1"], {
+      env: unreadable.env,
       encoding: "utf8",
     });
     expect(failed.status).toBe(1);
     expect(failed.stdout).toMatch(
       /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 1 1\n$/,
     );
-  });
+
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const sleepGate = holdSleep(sb, "7");
+    const watcher = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    const blocker = join(sb.stateDir, `poll-prev.tmp.${watcher.child.pid}`);
+    mkdirSync(blocker);
+    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    rmSync(sleepGate);
+    expect(await watcher.exited).toBe(1);
+    expect(watcher.stdout).toMatch(
+      /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 5 7\n$/,
+    );
+    const check = checkWatcher(sb);
+    expect(check.stdout).toMatch(/^STALE: last cycle \d+m ago\. The watcher stopped without exiting\.\n/);
+    expect(check.status).toBe(1);
+
+    rmSync(blocker, { recursive: true });
+    const again = runWatcher(sb, ["1", "1"]);
+    expect(again.stdout).toMatch(/^CHANGED at /);
+    expect(again.stdout).toContain("> local:wave-a.status DONE");
+  }, 60000);
 
   test("--check reports missing heartbeat and stale state after normal exits", () => {
     const sb = setupPollSandbox({
@@ -1289,15 +1315,15 @@ exec "$real" "$@"
       laneStatusOutput: "NAME STATUS AGE\n",
       localFiles: { "wave-a.status": "STARTED\n" },
     });
-    const prevPath = join(sb.stateDir, "poll-prev");
+    const lastSnapshot = () => join(sb.stateDir, `poll-prev.${heartbeatPid(sb)}`);
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
-    const older = readFileSync(prevPath, "utf8");
+    const older = readFileSync(lastSnapshot(), "utf8");
     writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
-    const newer = readFileSync(prevPath, "utf8");
+    const newer = readFileSync(lastSnapshot(), "utf8");
     expect(newer).not.toBe(older);
 
-    writeFileSync(prevPath, older, "utf8");
+    writeFileSync(lastSnapshot(), older, "utf8");
     const lock = join(sb.stateDir, "poll-start");
     writeFileSync(lock, `${Math.floor(Date.now() / 1000) + 1000}\n`, "utf8");
     const sleepGate = holdSleep(sb, "7");
@@ -1308,7 +1334,7 @@ exec "$real" "$@"
       "the watcher to wait for the start lock",
       15000,
     );
-    writeFileSync(prevPath, newer, "utf8");
+    writeFileSync(lastSnapshot(), newer, "utf8");
     rmSync(lock);
     await until(
       () => existsSync(`${sleepGate}.held`) || waiting.child.exitCode !== null,
@@ -1439,6 +1465,118 @@ exec "$real" "$@"
     expect(after.stdout).toContain("The watcher exited after SIGTERM and was not started again.");
     expect(after.status).toBe(1);
   }, 90000);
+
+  test("where ps cannot print a command line, a killed watcher that nothing has reaped is STALE", async () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    writeExecutable(
+      join(sb.binDir, "ps"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v ps)
+for arg in "$@"; do
+  [ "$arg" != "args=" ] || exit 1
+done
+exec "$real" "$@"
+`,
+    );
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+
+    const holder = startWatcher(sb, ["5", "5"], "bash", ["-c", 'bash "$0" "$@" & echo $!; exec sleep 30', pollScript]);
+    await until(() => /^\d+\n/.test(holder.stdout), "the watcher's pid");
+    const watcherPid = Number(holder.stdout.split("\n")[0]);
+    await until(() => heartbeatPid(sb) === watcherPid && !existsSync(join(sb.stateDir, "poll-exit")), "the heartbeat");
+    const live = checkWatcher(sb);
+    expect(live.stdout).toMatch(/^LIVE: /);
+    expect(live.status).toBe(0);
+
+    process.kill(watcherPid, "SIGKILL");
+    await until(
+      () => spawnSync("ps", ["-o", "stat=", "-p", String(watcherPid)], { encoding: "utf8" }).stdout.trim().startsWith("Z"),
+      "the killed watcher to stay unreaped",
+    );
+    const zombie = checkWatcher(sb);
+    expect(zombie.stdout).toMatch(/^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/);
+    expect(zombie.status).toBe(1);
+    expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+  }, 20000);
+
+  test("a snapshot that a replaced watcher writes late does not bring back a change that was already reported", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    const statusFile = join(sb.localHome, "lanes", "wave-a.status");
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const sleepGate = holdSleep(sb, "7");
+    const writeGate = holdWrite(sb);
+    const first = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    writeFileSync(writeGate, `poll-prev.tmp.${first.child.pid}`, "utf8");
+    writeFileSync(statusFile, "STARTED\nDONE\n", "utf8");
+    rmSync(sleepGate);
+    await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its snapshot write", 15000);
+    ageHeartbeat(sb, 1000);
+
+    writeFileSync(statusFile, "STARTED\nDONE\nLANDED\n", "utf8");
+    const second = runWatcher(sb, ["1", "1"]);
+    expect(second.stdout).toMatch(/^CHANGED at /);
+    expect(second.stdout).toContain("> local:wave-a.status DONE");
+    expect(second.stdout).toContain("> local:wave-a.status LANDED");
+
+    rmSync(writeGate);
+    expect(await first.exited).toBe(0);
+    expect(first.stdout).toContain("> local:wave-a.status DONE");
+    expect(first.stdout).not.toContain("LANDED");
+
+    writeFileSync(sleepGate, "", "utf8");
+    rmSync(`${sleepGate}.held`);
+    const third = startWatcher(sb, ["5", "7"]);
+    await until(
+      () => existsSync(`${sleepGate}.held`) || third.child.exitCode !== null,
+      "the third watcher to finish a cycle or to exit",
+      15000,
+    );
+    expect(third.stdout).toBe("");
+    expect(third.child.exitCode).toBeNull();
+    expect(heartbeatPid(sb)).toBe(third.child.pid);
+  }, 90000);
+
+  test("a new watcher takes over the snapshot that an older version left, and removes only the files of watchers that are gone", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const legacy = join(sb.stateDir, "poll-prev");
+    renameSync(join(sb.stateDir, `poll-prev.${heartbeatPid(sb)}`), legacy);
+    const running = spawn("sleep", ["30"], { stdio: "ignore" });
+    pollChildren.push(running);
+    const gone = spawnSync("true").pid;
+    for (const pid of [running.pid, gone]) {
+      for (const kind of ["poll-prev", "poll-cycle", "poll-pr-error"]) {
+        writeFileSync(join(sb.stateDir, `${kind}.${pid}`), "1\n", "utf8");
+      }
+    }
+
+    const sleepGate = holdSleep(sb, "7");
+    const watcher = startWatcher(sb, ["5", "7"]);
+    await until(
+      () => existsSync(`${sleepGate}.held`) || watcher.child.exitCode !== null,
+      "the watcher to finish a cycle or to exit",
+      15000,
+    );
+    expect(watcher.stdout).toBe("");
+    expect(watcher.child.exitCode).toBeNull();
+    const perWatcher = readdirSync(sb.stateDir).filter((name) => /^poll-(prev|cycle|pr-error)(\.|$)/.test(name));
+    expect(perWatcher.sort()).toEqual(
+      [
+        `poll-cycle.${watcher.child.pid}`,
+        `poll-prev.${watcher.child.pid}`,
+        `poll-cycle.${running.pid}`,
+        `poll-prev.${running.pid}`,
+        `poll-pr-error.${running.pid}`,
+      ].sort(),
+    );
+  }, 60000);
 });
 
 describe("remote-rex.sh behavior", () => {

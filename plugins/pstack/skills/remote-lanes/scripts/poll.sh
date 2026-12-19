@@ -28,6 +28,18 @@ process_start() {
   printf '%s\n' "${fields[*]}"
 }
 
+process_defunct() {
+  local stat
+  if [ -r "/proc/$1/stat" ]; then
+    IFS= read -r stat < "/proc/$1/stat" 2>/dev/null || return 1
+    stat="${stat##*) }"
+  else
+    stat=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+    read -r stat <<< "$stat"
+  fi
+  [[ "$stat" == Z* ]]
+}
+
 read_heartbeat() {
   local dir="$1" ts interval pid start cycle
   hb_age=0
@@ -56,6 +68,7 @@ watcher_process() {
     [[ "$args" == *"$script_name"* ]] || return 1
   else
     kill -0 "$pid" 2>/dev/null || return 1
+    ! process_defunct "$pid" || return 1
   fi
   [ "$start" = "$unknown_start" ] || [ "$(process_start "$pid")" = "$start" ]
 }
@@ -158,6 +171,22 @@ write_cycle() {
   printf '%s\n' "$(date +%s)" > "$tmp" && mv "$tmp" "$state_dir/poll-cycle.$$"
 }
 
+write_baseline() {
+  local tmp="$state_dir/poll-prev.tmp.$$"
+  printf '%s\n' "$1" > "$tmp" && mv "$tmp" "$state_dir/poll-prev.$$"
+}
+
+inherit_baseline() {
+  local from="$state_dir/poll-prev.$hb_pid" tmp="$state_dir/poll-prev.tmp.$$"
+  { [ -n "$hb_pid" ] && [ -e "$from" ]; } || from="$state_dir/poll-prev"
+  [ "$from" != "$state_dir/poll-prev.$$" ] || return 0
+  if [ -e "$from" ]; then
+    cat "$from" > "$tmp" && mv "$tmp" "$state_dir/poll-prev.$$"
+  else
+    write_baseline ""
+  fi
+}
+
 write_exit() {
   local reason="$1" tmp="$state_dir/poll-exit.tmp.$$"
   printf '%s %s %s %s\n' "$(date +%s)" "$reason" "$$" "$self_start" > "$tmp" && mv "$tmp" "$state_dir/poll-exit"
@@ -184,14 +213,15 @@ lock_start() {
 }
 
 claim_state() {
-  local result=0 cycle
+  local result=0 other
   lock_start || return 1
   if watcher_live "$state_dir"; then
     result=2
-  elif printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" && rm -f "$state_dir/poll-exit" && write_cycle && write_heartbeat; then
-    for cycle in "$state_dir"/poll-cycle.[0-9]*; do
-      [ "$cycle" = "$state_dir/poll-cycle.$$" ] || rm -f "$cycle"
+  elif inherit_baseline && printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" && rm -f "$state_dir/poll-exit" && write_cycle && write_heartbeat; then
+    for other in "$state_dir"/poll-cycle.[0-9]* "$state_dir"/poll-prev.[0-9]* "$state_dir"/poll-pr-error.[0-9]*; do
+      kill -0 "${other##*.}" 2>/dev/null || rm -f "$other"
     done
+    rm -f "$state_dir/poll-prev"
   else
     result=1
   fi
@@ -217,7 +247,7 @@ yield_if_replaced() {
 write_exit_or_yield() {
   trap '' TERM HUP INT
   yield_if_replaced
-  { [ "$#" -lt 2 ] || printf '%s\n' "$2" > "$state_dir/poll-prev"; } && write_exit "$1" && return
+  { [ "$#" -lt 2 ] || write_baseline "$2"; } && write_exit "$1" && return
   die
 }
 
@@ -320,12 +350,12 @@ EOF
     printf 'PRS UNREADABLE: node and %s are needed to read pull request state\n' "$pr_landing"
     return 0
   fi
-  pr_lines=$(node "$pr_landing" status --carry "$state_dir/poll-prev" "${pr_urls[@]}" 2>"$state_dir/poll-pr-error")
+  pr_lines=$(node "$pr_landing" status --carry "$state_dir/poll-prev.$$" "${pr_urls[@]}" 2>"$state_dir/poll-pr-error.$$")
   pr_code=$?
   if [ "$pr_code" -eq 0 ]; then
     [ -z "$pr_lines" ] || printf '%s\n' "$pr_lines"
   else
-    printf 'PRS UNREADABLE: pr-landing.mjs status exited %s: %s\n' "$pr_code" "$(grep -m 1 . "$state_dir/poll-pr-error" 2>/dev/null)"
+    printf 'PRS UNREADABLE: pr-landing.mjs status exited %s: %s\n' "$pr_code" "$(grep -m 1 . "$state_dir/poll-pr-error.$$" 2>/dev/null)"
   fi
 }
 
@@ -360,10 +390,7 @@ trap 'stop_on_signal TERM 15' TERM
 trap 'stop_on_signal HUP 1' HUP
 trap 'stop_on_signal INT 2' INT
 
-prev_snap=""
-if [ -f "$state_dir/poll-prev" ]; then
-  prev_snap=$(cat "$state_dir/poll-prev") || die
-fi
+prev_snap=$(cat "$state_dir/poll-prev.$$") || die
 
 prev_key=$(printf '%s\n' "$prev_snap" | wake_key)
 

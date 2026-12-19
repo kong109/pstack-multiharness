@@ -179,8 +179,7 @@ export function parseSince(raw, now = new Date()) {
     if (!Number.isFinite(hours) || hours <= 0) {
       throw usageError("--since hours must be greater than zero");
     }
-    const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
-    return new Date(nowMs - hours * 3_600_000);
+    return new Date(now.getTime() - hours * 3_600_000);
   }
   if (ISO_DATE_RE.test(trimmed)) {
     const parsedMs = Date.parse(trimmed);
@@ -213,15 +212,11 @@ export function sameOccurrence(a, b) {
 function sortedTrustedComments(comments) {
   if (!Array.isArray(comments)) return [];
   return comments
-    .filter((comment) => TRUSTED_ASSOCIATIONS.has(comment?.authorAssociation))
-    .slice()
-    .sort((a, b) => {
-      const aMs = Date.parse(a?.createdAt ?? "");
-      const bMs = Date.parse(b?.createdAt ?? "");
-      if (!Number.isFinite(aMs) || !Number.isFinite(bMs)) return 0;
-      return aMs - bMs;
-    });
+    .filter((comment) => TRUSTED_ASSOCIATIONS.has(comment.authorAssociation))
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }
+
+const isClosed = (issue) => issue.state === "CLOSED";
 
 function tryNormalizeTestId(raw) {
   try {
@@ -272,13 +267,8 @@ function summarizeOccurrences(occurrences) {
 }
 
 export function evaluateFlake(issue, now = new Date(), options = {}) {
-  const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
-  const sinceMs =
-    options.since == null
-      ? null
-      : options.since instanceof Date
-        ? options.since.getTime()
-        : Date.parse(options.since);
+  const nowMs = now.getTime();
+  const sinceMs = options.since?.getTime() ?? null;
 
   const test = extractTestId(issue);
   const trusted = sortedTrustedComments(issue?.comments);
@@ -328,7 +318,6 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
       : null;
 
   const fullSummary = summarizeOccurrences(allOccurrences);
-  const isClosed = String(issue?.state || "").toUpperCase() === "CLOSED";
   const staleRefMs = fullSummary.last
     ? Date.parse(fullSummary.last)
     : Date.parse(issue?.createdAt ?? "");
@@ -336,7 +325,7 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
     Number.isFinite(staleRefMs) && nowMs - staleRefMs > THIRTY_DAYS_MS;
 
   let status;
-  if (isClosed) {
+  if (isClosed(issue)) {
     status = "closed";
   } else if (!test) {
     status = "untracked";
@@ -713,23 +702,47 @@ function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
   return lines.join("\n");
 }
 
+function readBackCounted(store, repo, number, carries) {
+  const issue = store.getIssue(repo, number);
+  const carriers = issue.comments.filter((comment) =>
+    parseMarkers(comment.body).some(carries)
+  );
+  if (carriers.length === 0) {
+    throw failureError(
+      `GitHub did not return the comment that was just posted on ${issue.url}. Run the same command again`
+    );
+  }
+  if (
+    !carriers.some((comment) =>
+      TRUSTED_ASSOCIATIONS.has(comment.authorAssociation)
+    )
+  ) {
+    throw failureError(
+      `the comment on ${issue.url} does not count, because the record reads comments only from an owner, a member, or a collaborator of ${repo}`
+    );
+  }
+  return issue;
+}
+
 function adoptExistingIssue(store, repo, issue, testId) {
   store.ensureLabel(repo);
   store.addLabel(repo, issue.number);
-  const commentBody = buildAdoptComment(testId);
-  store.addComment(repo, issue.number, commentBody);
-  return commentBody;
+  store.addComment(repo, issue.number, buildAdoptComment(testId));
+  return readBackCounted(
+    store,
+    repo,
+    issue.number,
+    (marker) => marker.type === "test" && marker.test === testId
+  );
 }
 
 function pickMatchingIssue(issues, testId) {
   const matches = issues.filter((issue) => extractTestId(issue) === testId);
   if (matches.length === 0) return null;
-  matches.sort((a, b) => {
-    const aClosed = String(a.state || "").toUpperCase() === "CLOSED" ? 1 : 0;
-    const bClosed = String(b.state || "").toUpperCase() === "CLOSED" ? 1 : 0;
-    if (aClosed !== bClosed) return aClosed - bClosed;
-    return a.number - b.number;
-  });
+  matches.sort(
+    (a, b) =>
+      Number(isClosed(a)) - Number(isClosed(b)) || a.number - b.number
+  );
   return matches[0];
 }
 
@@ -861,18 +874,7 @@ function handleRecord(rest, store, deps) {
       );
     }
     if (!existingTest) {
-      const adoptBody = adoptExistingIssue(store, repo, issue, testId);
-      issue = {
-        ...issue,
-        comments: [
-          ...(issue.comments || []),
-          {
-            authorAssociation: "OWNER",
-            createdAt: nowDate.toISOString(),
-            body: adoptBody,
-          },
-        ],
-      };
+      issue = adoptExistingIssue(store, repo, issue, testId);
     }
   } else {
     const existing = pickMatchingIssue(store.listIssues(repo), testId);
@@ -887,8 +889,7 @@ function handleRecord(rest, store, deps) {
         .listIssues(repo)
         .filter(
           (candidate) =>
-            String(candidate.state || "").toUpperCase() !== "CLOSED" &&
-            extractTestId(candidate) === testId
+            !isClosed(candidate) && extractTestId(candidate) === testId
         )
         .sort((a, b) => a.number - b.number);
       const lower = openMatches.find(
@@ -902,7 +903,6 @@ function handleRecord(rest, store, deps) {
           `Duplicate of #${lower.number}.`
         );
         issue = store.getIssue(repo, lower.number);
-        created = false;
       } else {
         const listed = openMatches.find(
           (candidate) => candidate.number === createdRef.number
@@ -936,8 +936,7 @@ function handleRecord(rest, store, deps) {
   }
 
   let reopened = false;
-  const isClosed = String(issue.state || "").toUpperCase() === "CLOSED";
-  if (isClosed) {
+  if (isClosed(issue)) {
     const closedMs = issue.closedAt ? Date.parse(issue.closedAt) : NaN;
     const startedMs = startedAt ? Date.parse(startedAt) : NaN;
     const startedBeforeClose =
@@ -951,25 +950,18 @@ function handleRecord(rest, store, deps) {
     }
   }
 
-  const commentBody = buildOccurrenceComment(occurrence, {
-    reopened,
-    jobName,
-    note,
-  });
-  store.addComment(repo, issue.number, commentBody);
-
-  const updatedIssue = {
-    ...issue,
-    state: reopened ? "OPEN" : issue.state,
-    comments: [
-      ...(issue.comments || []),
-      {
-        authorAssociation: "OWNER",
-        createdAt: nowDate.toISOString(),
-        body: commentBody,
-      },
-    ],
-  };
+  store.addComment(
+    repo,
+    issue.number,
+    buildOccurrenceComment(occurrence, { reopened, jobName, note })
+  );
+  const updatedIssue = readBackCounted(
+    store,
+    repo,
+    issue.number,
+    (marker) =>
+      marker.type === "occurrence" && sameOccurrence(marker, occurrence)
+  );
   const afterState = evaluateFlake(updatedIssue, nowDate);
   deps.write(
     JSON.stringify(
@@ -1014,18 +1006,7 @@ function handleAdopt(rest, store, deps) {
     );
   }
 
-  const adoptBody = adoptExistingIssue(store, repo, issue, testId);
-  const updatedIssue = {
-    ...issue,
-    comments: [
-      ...(issue.comments || []),
-      {
-        authorAssociation: "OWNER",
-        createdAt: nowDate.toISOString(),
-        body: adoptBody,
-      },
-    ],
-  };
+  const updatedIssue = adoptExistingIssue(store, repo, issue, testId);
   const state = evaluateFlake(updatedIssue, nowDate);
   deps.write(
     JSON.stringify(
@@ -1064,7 +1045,7 @@ function handleClaim(rest, store, deps) {
   const nowDate = deps.now();
 
   const issue = store.getIssue(repo, issueNumber);
-  if (String(issue.state || "").toUpperCase() === "CLOSED") {
+  if (isClosed(issue)) {
     throw failureError(`issue #${issueNumber} is closed`);
   }
 

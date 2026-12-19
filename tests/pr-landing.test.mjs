@@ -513,6 +513,20 @@ test("wait handles MERGED, DROPPED, transient drop, CLOSED, CHANGED, IDLE, TIMEO
   expect(await main(["wait", "--head", "abc1234", "owner/repo#123"], changed.deps)).toBe(5);
   expect(changed.out).toEqual(["CHANGED owner/repo#123 head=fedcba9"]);
 
+  const otherHeadMerged = makeRunner({
+    graphql: [
+      graphqlOk(
+        makePr({ state: "MERGED", mergeCommit: { oid: "89abcde123" }, headRefOid: "fedcba9876543210" })
+      ),
+    ],
+  });
+  expect(await main(["wait", "--head", "abc1234", "owner/repo#123"], otherHeadMerged.deps)).toBe(5);
+  expect(otherHeadMerged.out).toEqual(["CHANGED owner/repo#123 head=fedcba9 state=merged"]);
+
+  const verifiedHeadMerged = makeRunner({ graphql: [graphqlOk(mergedPr)] });
+  expect(await main(["wait", "--head", "ABC1234", "owner/repo#123"], verifiedHeadMerged.deps)).toBe(0);
+  expect(verifiedHeadMerged.out).toEqual(["MERGED owner/repo#123 commit=89abcde"]);
+
   const idle = makeRunner({ graphql: [graphqlOk(makePr()), graphqlOk(makePr())] });
   expect(await main(["wait", "--interval-seconds", "10", "owner/repo#123"], idle.deps)).toBe(6);
   expect(idle.out).toEqual(["IDLE owner/repo#123"]);

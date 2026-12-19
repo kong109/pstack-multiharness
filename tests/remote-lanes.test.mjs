@@ -761,6 +761,22 @@ HOME="$fake_home" "$@"
     );
   }, 20000);
 
+  test("a watcher that cannot write its state says that it is not watching", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",
+    });
+    mkdirSync(join(sb.stateDir, "poll-prev"), { recursive: true });
+
+    const failed = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).toMatch(
+      /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 1 1\n$/,
+    );
+  });
+
   test("--check reports missing heartbeat and stale state after normal exits", () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",

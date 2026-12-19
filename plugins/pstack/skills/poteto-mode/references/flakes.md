@@ -21,7 +21,8 @@ node /path/to/poteto-mode/scripts/flake.mjs record --test '<test id as the runne
 - Record a known flake before the rerun. Record a new one after its rerun passes.
 - Pass the URL of the failed job. The script reads the runner, the duration, the pull request, and whether the run was a merge-queue run from GitHub.
 - A job URL keeps its failed result after a rerun. A run URL reads as its newest attempt, so `record` refuses it once a rerun passes. When you have no job URL, pass the failed attempt as `<run URL>/attempts/<n>`.
-- When the test belongs to another repository, such as a vendored dependency, pass `--repo` for the repository that owns the test.
+- When the test belongs to another repository that you maintain, such as a sibling project, pass `--repo` for that repository.
+- Record with an account that is an owner, a member, or a collaborator of the repository. The record counts comments from those accounts only, so an outside account cannot add a failure or hold a claim. `record` exits `1` when GitHub does not count its comment.
 - Recording the same failure twice is safe. The second call prints `duplicate`.
 
 The result names what you do next. `"next":"rerun"` means rerun the failed job once and carry on. `"next":"fix"` means the test needs a fix now, so rerun the failed job once and start the fix as the next section says.

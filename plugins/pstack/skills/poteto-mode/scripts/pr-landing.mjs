@@ -67,7 +67,7 @@ export function parsePrRef(input) {
   if (!match) return null;
   const [, owner, repo, numStr] = match;
   const number = Number(numStr);
-  if (!Number.isSafeInteger(number) || number < 1) return null;
+  if (!Number.isSafeInteger(number)) return null;
   return { owner, repo, number, id: `${owner}/${repo}#${number}` };
 }
 
@@ -95,28 +95,12 @@ export function selectFailedRuns(workflowRuns, baseRefName, prNumber) {
   return workflowRuns
     .filter(
       (run) =>
-        run &&
-        typeof run.head_branch === "string" &&
-        run.head_branch.startsWith(prefix) &&
-        FAILED_CONCLUSIONS.has(run.conclusion) &&
-        typeof run.html_url === "string" &&
-        run.html_url.length > 0
+        run.head_branch?.startsWith(prefix) &&
+        FAILED_CONCLUSIONS.has(run.conclusion)
     )
-    .map((run, index) => ({
-      url: run.html_url,
-      created: Date.parse(run.created_at ?? ""),
-      index,
-    }))
-    .sort((a, b) => {
-      const aValid = Number.isFinite(a.created);
-      const bValid = Number.isFinite(b.created);
-      if (aValid && bValid && b.created !== a.created) {
-        return b.created - a.created;
-      }
-      return a.index - b.index;
-    })
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
     .slice(0, 3)
-    .map((entry) => entry.url);
+    .map((run) => run.html_url);
 }
 
 export function classifyPullRequest(pr, failedRuns = []) {
@@ -159,13 +143,11 @@ export function classifyPullRequest(pr, failedRuns = []) {
   }
 
   const state =
-    landing === "merged"
-      ? "merged"
-      : landing === "closed"
-        ? "closed"
-        : pr.isDraft
-          ? "draft"
-          : "open";
+    landing === "merged" || landing === "closed"
+      ? landing
+      : pr.isDraft
+        ? "draft"
+        : "open";
 
   const headOid = pr.headRefOid ?? "";
   const head = headOid ? headOid.slice(0, 7) : "";
@@ -536,14 +518,6 @@ async function runWait(argv, deps) {
       const info = classifyPullRequest(fetched.pr);
       lastPr = fetched.pr;
 
-      if (info.landing === "merged") {
-        const line = info.commit
-          ? `MERGED ${ref.id} commit=${info.commit}`
-          : `MERGED ${ref.id}`;
-        deps.write(line);
-        return 0;
-      }
-
       if (info.landing === "closed") {
         deps.write(`CLOSED ${ref.id}`);
         return 4;
@@ -553,8 +527,21 @@ async function runWait(argv, deps) {
         expectedHead !== undefined &&
         !info.headOid.toLowerCase().startsWith(expectedHead.toLowerCase())
       ) {
-        deps.write(`CHANGED ${ref.id} head=${info.head}`);
+        deps.write(
+          info.landing === "merged"
+            ? `CHANGED ${ref.id} head=${info.head} state=merged`
+            : `CHANGED ${ref.id} head=${info.head}`
+        );
         return 5;
+      }
+
+      if (info.landing === "merged") {
+        deps.write(
+          info.commit
+            ? `MERGED ${ref.id} commit=${info.commit}`
+            : `MERGED ${ref.id}`
+        );
+        return 0;
       }
 
       if (info.landing === "dropped") {

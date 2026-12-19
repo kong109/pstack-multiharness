@@ -7,28 +7,19 @@ usage() {
   exit 2
 }
 
-read_live_pid() {
-  local dir="$1" hb_file exit_file hb_ts hb_interval hb_pid now_ts age threshold
-  hb_file="$dir/poll-heartbeat"
-  exit_file="$dir/poll-exit"
-  [ ! -f "$exit_file" ] || return 1
-  [ -f "$hb_file" ] || return 1
-  read -r hb_ts hb_interval hb_pid < "$hb_file" || return 1
-  if ! [[ "$hb_ts" =~ ^[0-9]+$ ]] || ! [[ "$hb_interval" =~ ^[0-9]+$ ]] || ! [[ "$hb_pid" =~ ^[0-9]+$ ]]; then
-    return 1
-  fi
-  hb_ts=$((10#$hb_ts))
-  hb_interval=$((10#$hb_interval))
-  hb_pid=$((10#$hb_pid))
-  [ "$hb_pid" -gt 0 ] || return 1
-  now_ts=$(date +%s)
-  age=$(( now_ts - hb_ts ))
+# Prints "<age-seconds> <pid>" when the heartbeat file parses. Returns 0 only
+# when that watcher is still running and its last cycle is recent.
+heartbeat() {
+  local dir="$1" ts interval pid age threshold
+  [ -f "$dir/poll-heartbeat" ] || return 1
+  read -r ts interval pid < "$dir/poll-heartbeat" || return 1
+  [[ "$ts" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ && "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  age=$(( $(date +%s) - 10#$ts ))
   [ "$age" -lt 0 ] && age=0
-  threshold=$(( hb_interval * 3 ))
+  threshold=$(( 10#$interval * 3 ))
   [ "$threshold" -lt 180 ] && threshold=180
-  [ "$age" -lt "$threshold" ] || return 1
-  kill -0 "$hb_pid" 2>/dev/null || return 1
-  printf '%s\n' "$hb_pid"
+  printf '%s %s\n' "$age" "$pid"
+  [ ! -f "$dir/poll-exit" ] && [ "$age" -lt "$threshold" ] && kill -0 "$pid" 2>/dev/null
 }
 
 print_audit_order() {
@@ -40,42 +31,18 @@ print_audit_order() {
 }
 
 check_watcher() {
-  local dir="$1" hb_file exit_file hb_ts hb_interval hb_pid now_ts age age_mins threshold exit_reason
-  hb_file="$dir/poll-heartbeat"
-  exit_file="$dir/poll-exit"
-  if [ ! -f "$hb_file" ]; then
+  local dir="$1" beat age age_mins reason=""
+  if beat=$(heartbeat "$dir"); then
+    printf 'LIVE: last cycle %ss ago\n' "${beat%% *}"
+    exit 0
+  fi
+  age=${beat%% *}
+  age_mins=$(( ${age:-0} / 60 ))
+  if [ ! -f "$dir/poll-heartbeat" ]; then
     printf 'STALE: no watcher has run in %s\n' "$dir"
-    print_audit_order "$dir"
-    exit 1
-  fi
-
-  hb_ts=""
-  hb_interval=""
-  hb_pid=""
-  read -r hb_ts hb_interval hb_pid < "$hb_file" || true
-
-  now_ts=$(date +%s)
-  age=0
-  age_mins=0
-  if [[ "$hb_ts" =~ ^[0-9]+$ ]] && [[ "$hb_interval" =~ ^[0-9]+$ ]] && [[ "$hb_pid" =~ ^[0-9]+$ ]]; then
-    hb_ts=$((10#$hb_ts))
-    hb_interval=$((10#$hb_interval))
-    hb_pid=$((10#$hb_pid))
-    age=$(( now_ts - hb_ts ))
-    [ "$age" -lt 0 ] && age=0
-    age_mins=$(( age / 60 ))
-    threshold=$(( hb_interval * 3 ))
-    [ "$threshold" -lt 180 ] && threshold=180
-    if [ ! -f "$exit_file" ] && [ "$age" -lt "$threshold" ] && [ "$hb_pid" -gt 0 ] && kill -0 "$hb_pid" 2>/dev/null; then
-      printf 'LIVE: last cycle %ss ago\n' "$age"
-      exit 0
-    fi
-  fi
-
-  if [ -f "$exit_file" ]; then
-    exit_reason=""
-    read -r _ exit_reason < "$exit_file" || true
-    printf 'STALE: last cycle %sm ago. The watcher exited after %s and was not started again.\n' "$age_mins" "$exit_reason"
+  elif [ -f "$dir/poll-exit" ]; then
+    read -r _ reason < "$dir/poll-exit" || true
+    printf 'STALE: last cycle %sm ago. The watcher exited after %s and was not started again.\n' "$age_mins" "$reason"
   else
     printf 'STALE: last cycle %sm ago. The watcher stopped without exiting.\n' "$age_mins"
   fi
@@ -124,6 +91,11 @@ interval=$((10#$interval))
 print_not_watching() {
   printf 'NOT WATCHING NOW. Start the watcher again before you act on this:\n'
   printf '  %s\n' "$restart_cmd"
+}
+
+die() {
+  print_not_watching
+  exit 1
 }
 
 write_heartbeat() {
@@ -228,33 +200,31 @@ wake_key() {
     -e '/^pr /s/ head=[^ ]+ ci=[^ ]+//'
 }
 
-mkdir -p "$state_dir" || exit 1
+mkdir -p "$state_dir" || die
 
-if live_pid=$(read_live_pid "$state_dir"); then
-  printf 'ALREADY WATCHING pid %s\n' "$live_pid"
+if beat=$(heartbeat "$state_dir"); then
+  printf 'ALREADY WATCHING pid %s\n' "${beat##* }"
   exit 0
 fi
 
 prev_snap=""
 if [ -f "$state_dir/poll-prev" ]; then
-  prev_snap=$(cat "$state_dir/poll-prev") || exit 1
-elif [ -e "$state_dir/poll-prev" ]; then
-  exit 1
+  prev_snap=$(cat "$state_dir/poll-prev") || die
 fi
 
 prev_key=$(printf '%s\n' "$prev_snap" | wake_key)
 
-printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" || exit 1
+printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" || die
 rm -f "$state_dir/poll-exit"
-write_heartbeat || exit 1
+write_heartbeat || die
 
 end_ts=$(( $(date +%s) + max_mins * 60 ))
 while [ "$(date +%s)" -lt "$end_ts" ]; do
-  write_heartbeat || exit 1
+  write_heartbeat || die
   cur_snap=$(snap "$@")
   if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ]; then
-    printf '%s\n' "$cur_snap" > "$state_dir/poll-prev" || exit 1
-    write_exit "CHANGED" || exit 1
+    printf '%s\n' "$cur_snap" > "$state_dir/poll-prev" || die
+    write_exit "CHANGED" || die
     printf 'CHANGED at %s\n' "$(date '+%H:%M')"
     diff <(printf '%s\n' "$prev_snap") <(printf '%s\n' "$cur_snap") | grep '^[<>]' || true
     print_not_watching
@@ -263,6 +233,6 @@ while [ "$(date +%s)" -lt "$end_ts" ]; do
   sleep "$interval"
 done
 
-write_exit "NO-CHANGE" || exit 1
+write_exit "NO-CHANGE" || die
 printf 'NO CHANGE after %sm at %s\n' "$max_mins" "$(date '+%H:%M')"
 print_not_watching

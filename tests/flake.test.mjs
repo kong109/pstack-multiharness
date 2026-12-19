@@ -29,6 +29,7 @@ function createFakeGitHub({
   now = "2026-12-18T12:00:00.000Z",
   issuePageSize = 50,
   commentPageSize = 100,
+  viewerAssociation = "OWNER",
 } = {}) {
   let currentMs = Date.parse(now);
   const repos = new Map();
@@ -229,10 +230,11 @@ function createFakeGitHub({
         }
         hooks.beforeComment?.(repoName, issue);
         issue.comments.push({
-          authorAssociation: "OWNER",
+          authorAssociation: viewerAssociation,
           createdAt: new Date(currentMs).toISOString(),
           body: input,
         });
+        hooks.afterComment?.(issue);
         return { status: 0, stdout: "", stderr: "" };
       }
 
@@ -331,7 +333,7 @@ function createFakeGitHub({
   };
 }
 
-test("1 & 2: first record creates a watch issue, second record moves it to fix-due", () => {
+test("first record creates a watch issue, second record moves it to fix-due", () => {
   const fx = createFakeGitHub();
   fx.addRun("acme/app", "1001", {
     event: "pull_request",
@@ -407,7 +409,7 @@ test("1 & 2: first record creates a watch issue, second record moves it to fix-d
   expect(fx.issues()[0].comments[1].body).toContain("socket reset on retry");
 });
 
-test("3: duplicate failures and run-vs-job URLs of the same run add no comment", () => {
+test("duplicate failures and run-vs-job URLs of the same run add no comment", () => {
   const fx = createFakeGitHub();
   fx.addRun("acme/app", "2001", {
     event: "pull_request",
@@ -463,7 +465,7 @@ test("3: duplicate failures and run-vs-job URLs of the same run add no comment",
   expect(fx.issues()[0].comments).toHaveLength(1);
 });
 
-test("4: merge_group run records as queue-drop with PR from branch name and is fix-due immediately", () => {
+test("merge_group run records as queue-drop with PR from branch name and is fix-due immediately", () => {
   const fx = createFakeGitHub();
   fx.addRun("acme/app", "3001", {
     event: "merge_group",
@@ -510,7 +512,7 @@ test("4: merge_group run records as queue-drop with PR from branch name and is f
   });
 });
 
-test("5: closed issue stays closed for failure started before close and reopens with recurrence after close", () => {
+test("closed issue stays closed for failure started before close and reopens with recurrence after close", () => {
   const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
   fx.seedIssue("acme/app", {
     number: 5,
@@ -582,7 +584,7 @@ test("5: closed issue stays closed for failure started before close and reopens 
   expect(parseMarkers(fx.issues()[0].comments[1].body)[0].recurrence).toBe(true);
 });
 
-test("6: claim lifecycle, contention, expiry, release, and concurrent claim loss", () => {
+test("claim lifecycle, contention, expiry, release, and concurrent claim loss", () => {
   const fx = createFakeGitHub({ now: "2026-12-18T00:00:00.000Z" });
   fx.seedIssue("acme/app", {
     number: 10,
@@ -717,7 +719,7 @@ test("6: claim lifecycle, contention, expiry, release, and concurrent claim loss
   });
 });
 
-test("7: record on an issue with a live claim prints status fixing and next rerun", () => {
+test("record on an issue with a live claim prints status fixing and next rerun", () => {
   const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
   fx.seedIssue("acme/app", {
     number: 15,
@@ -781,7 +783,7 @@ test("7: record on an issue with a live claim prints status fixing and next reru
   });
 });
 
-test("8: list ordering, --gate exit codes and guidance, --since window including closed, and --json", () => {
+test("list ordering, --gate exit codes and guidance, --since window including closed, and --json", () => {
   const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
   const occ = (run, kind, minutes, at) => ({
     createdAt: at,
@@ -937,7 +939,7 @@ test("8: list ordering, --gate exit codes and guidance, --since window including
   expect(cleanGate.stdout.join("\n")).not.toContain("GATE FAILED");
 });
 
-test("9: adopt adds flake label and marker, is idempotent, and refuses another test", () => {
+test("adopt adds flake label and marker, is idempotent, and refuses another test", () => {
   const fx = createFakeGitHub();
   fx.seedIssue("acme/app", {
     number: 33,
@@ -994,7 +996,7 @@ test("9: adopt adds flake label and marker, is idempotent, and refuses another t
   expect(wrongTest.stderr[0]).toStartWith("flake: ");
 });
 
-test("10: passing run or passing job is refused with exit 1", () => {
+test("passing run or passing job is refused with exit 1", () => {
   const fx = createFakeGitHub();
   fx.addRun("acme/app", "7001", {
     event: "pull_request",
@@ -1040,7 +1042,7 @@ test("10: passing run or passing job is refused with exit 1", () => {
   expect(fx.issues()).toHaveLength(0);
 });
 
-test("11: test id with >, -->, backticks and quotes survives marker round trip and CRLF", () => {
+test("test id with >, -->, backticks and quotes survives marker round trip and CRLF", () => {
   const tricky = 'suite > case --> "quoted" `tick` <tag>';
   const marker = formatMarker({ v: 1, type: "test", test: tricky });
   expect(marker.slice(4, -3)).not.toContain("-->");
@@ -1078,7 +1080,7 @@ test("11: test id with >, -->, backticks and quotes survives marker round trip a
   expect(state.count).toBe(1);
 });
 
-test("12: untrusted comments (authorAssociation NONE) are ignored", () => {
+test("untrusted comments (authorAssociation NONE) are ignored", () => {
   const issue = {
     number: 40,
     url: "https://github.com/acme/app/issues/40",
@@ -1126,7 +1128,88 @@ test("12: untrusted comments (authorAssociation NONE) are ignored", () => {
   expect(state.status).toBe("watch");
 });
 
-test("13: concurrent issue creation closes the higher duplicate and records on the lower open issue", () => {
+function failedPullRequestRun() {
+  return {
+    event: "pull_request",
+    head_branch: "feat/x",
+    run_started_at: "2026-12-18T11:40:00Z",
+    updated_at: "2026-12-18T11:50:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [{ number: 7 }],
+  };
+}
+
+test("record and adopt fail when GitHub does not count this account's comments", () => {
+  const fx = createFakeGitHub({ viewerAssociation: "NONE" });
+  fx.addRun("acme/app", "9101", failedPullRequestRun());
+
+  const recorded = fx.runCli([
+    "record",
+    "--test",
+    "trust::record",
+    "--url",
+    "https://github.com/acme/app/actions/runs/9101",
+  ]);
+  expect(recorded.code).toBe(1);
+  expect(recorded.stdout).toEqual([]);
+  expect(recorded.stderr[0]).toContain(
+    "the comment on https://github.com/acme/app/issues/1 does not count"
+  );
+
+  fx.seedIssue("acme/app", { number: 50, title: "Flaky upload", body: "Seen once." });
+  const adopted = fx.runCli([
+    "adopt",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "50",
+    "--test",
+    "upload::retry",
+  ]);
+  expect(adopted.code).toBe(1);
+  expect(adopted.stdout).toEqual([]);
+  expect(adopted.stderr[0]).toContain(
+    "the comment on https://github.com/acme/app/issues/50 does not count"
+  );
+});
+
+test("record fails when GitHub does not return the comment it just posted, and the next call counts it once", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "9201", failedPullRequestRun());
+  const args = [
+    "record",
+    "--test",
+    "lag::record",
+    "--url",
+    "https://github.com/acme/app/actions/runs/9201",
+  ];
+
+  let hidden;
+  fx.hooks.afterComment = (issue) => {
+    hidden = { issue, comment: issue.comments.pop() };
+    fx.hooks.afterComment = undefined;
+  };
+  const first = fx.runCli(args);
+  expect(first.code).toBe(1);
+  expect(first.stdout).toEqual([]);
+  expect(first.stderr[0]).toContain(
+    "GitHub did not return the comment that was just posted on https://github.com/acme/app/issues/1"
+  );
+
+  hidden.issue.comments.push(hidden.comment);
+  const second = fx.runJson(args);
+  expect(second.code).toBe(0);
+  expect(second.json).toMatchObject({
+    result: "duplicate",
+    occurrences: 1,
+    status: "watch",
+    next: "rerun",
+  });
+  expect(fx.issues()[0].comments).toHaveLength(1);
+});
+
+test("concurrent issue creation closes the higher duplicate and records on the lower open issue", () => {
   const fx = createFakeGitHub();
   fx.addRun("acme/app", "9101", {
     event: "pull_request",
@@ -1170,7 +1253,7 @@ test("13: concurrent issue creation closes the higher duplicate and records on t
   expect(closedIssues[0].comments[0].body).toContain("Duplicate of #1.");
 });
 
-test("14: non-Actions URL requires --kind and deduplicates by URL when provided", () => {
+test("non-Actions URL requires --kind and deduplicates by URL when provided", () => {
   const fx = createFakeGitHub();
   const missingKind = fx.runCli([
     "record",

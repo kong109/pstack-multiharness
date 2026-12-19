@@ -1583,6 +1583,83 @@ test("record finds an adopted issue whose marker comment is past the first comme
   expect(fx.issues()).toHaveLength(1);
 });
 
+test("a failure that a CI retry hid is recorded from a job that passed and counts toward a due fix", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "4001", {
+    event: "merge_group",
+    head_branch: "gh-readonly-queue/main/pr-12-abc",
+    run_started_at: "2026-12-18T10:00:00Z",
+    updated_at: "2026-12-18T10:40:00Z",
+    conclusion: "success",
+    run_attempt: 1,
+  });
+  fx.addJob("acme/app", "4091", {
+    name: "gate",
+    conclusion: "success",
+    started_at: "2026-12-18T10:00:00Z",
+    completed_at: "2026-12-18T10:40:00Z",
+    run_attempt: 1,
+    runner_name: "runner-b",
+  });
+  fx.addRun("acme/app", "4002", {
+    event: "pull_request",
+    head_branch: "feat/y",
+    run_started_at: "2026-12-18T11:00:00Z",
+    updated_at: "2026-12-18T11:40:00Z",
+    conclusion: "success",
+    run_attempt: 1,
+    pull_requests: [{ number: 12 }],
+  });
+  const passedJob = "https://github.com/acme/app/actions/runs/4001/job/4091";
+
+  const refused = fx.runJson(["record", "--test", "ui::resize", "--url", passedJob]);
+  expect(refused.code).toBe(1);
+  expect(refused.stderr[0]).toContain("--kind retried");
+  expect(fx.issues()).toHaveLength(0);
+
+  const first = fx.runJson([
+    "record",
+    "--test",
+    "ui::resize",
+    "--url",
+    passedJob,
+    "--kind",
+    "retried",
+  ]);
+  expect(first.code).toBe(0);
+  expect(first.json).toMatchObject({
+    result: "recorded",
+    occurrences: 1,
+    queueDrops: 0,
+    minutes: 0,
+    status: "watch",
+    next: "none",
+  });
+  const comment = fx.issues()[0].comments[0].body;
+  expect(comment).toContain("Failure hidden by a CI retry in [run 4001]");
+  expect(comment).toContain("runner runner-b");
+  expect(comment).not.toContain(" min");
+
+  const second = fx.runJson([
+    "record",
+    "--test",
+    "ui::resize",
+    "--url",
+    "https://github.com/acme/app/actions/runs/4002",
+    "--kind",
+    "retried",
+  ]);
+  expect(second.code).toBe(0);
+  expect(second.json).toMatchObject({
+    result: "recorded",
+    occurrences: 2,
+    queueDrops: 0,
+    minutes: 0,
+    status: "fix-due",
+    next: "fix",
+  });
+});
+
 test("record refuses a run or job that has not failed and accepts the failed attempt of a rerun that passed", () => {
   const fx = createFakeGitHub();
   const timing = {

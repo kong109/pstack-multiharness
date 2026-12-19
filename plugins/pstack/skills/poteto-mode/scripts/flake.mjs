@@ -37,12 +37,14 @@ const LIST_ISSUES_QUERY = `query($owner: String!, $name: String!, $label: String
     }
   }
 }`;
-const VALID_KINDS = new Set(["queue-drop", "pr-ci", "branch", "local"]);
+const RETRIED = "retried";
+const VALID_KINDS = new Set(["queue-drop", "pr-ci", "branch", "local", RETRIED]);
 const KIND_WORDS = {
   "queue-drop": "Merge queue drop",
   "pr-ci": "PR CI failure",
   branch: "Branch CI failure",
   local: "Local failure",
+  [RETRIED]: "Failure hidden by a CI retry",
 };
 const OPEN_STATUS_ORDER = ["fix-due", "untracked", "stale", "fixing", "watch"];
 const ALL_STATUS_ORDER = [...OPEN_STATUS_ORDER, "closed"];
@@ -659,7 +661,8 @@ function formatRecordResult(result, repo, issue, testId, state, extra = {}) {
     minutes: state.minutes,
     status: state.status,
     holder: state.claim?.holder ?? null,
-    next: state.status === "fix-due" ? "fix" : "rerun",
+    next:
+      state.status === "fix-due" ? "fix" : extra.retried ? "none" : "rerun",
   };
 }
 
@@ -771,6 +774,7 @@ function handleRecord(rest, store, deps) {
   const testId = normalizeTestId(values.test);
   const parsedUrl = parseActionsUrl(values.url);
   const flagKind = values.kind !== undefined ? validateKind(values.kind) : null;
+  const retried = flagKind === RETRIED;
   const flagPr =
     values.pr !== undefined ? parsePositiveInt(values.pr, "--pr") : null;
   const flagMinutes =
@@ -809,22 +813,22 @@ function handleRecord(rest, store, deps) {
     const conclusion = (job ?? run)?.conclusion ?? null;
     if (conclusion === null) {
       throw failureError(
-        `the ${subject} has not finished, so record it after it fails`
+        `the ${subject} has not finished, so record it after it ends`
       );
     }
-    if (!FAILED_CONCLUSIONS.has(conclusion)) {
+    if (!retried && !FAILED_CONCLUSIONS.has(conclusion)) {
       throw failureError(
-        `the ${subject} concluded "${conclusion}", which is not a failure. Pass the URL of the failed job, or of the failed attempt as .../actions/runs/<run>/attempts/<n>`
+        `the ${subject} concluded "${conclusion}", which is not a failure. Pass the URL of the failed job, or of the failed attempt as .../actions/runs/<run>/attempts/<n>. When CI retried the test inside this ${subject} and the retry passed, add --kind ${RETRIED}`
       );
     }
 
     const kind = flagKind ?? inferKindFromEvent(run?.event);
     const pr = flagPr ?? inferPrFromRun(run, parsedUrl.pr);
-    const minutes =
-      flagMinutes ??
-      (job
+    const lostMinutes = () =>
+      job
         ? computeMinutes(job.started_at, job.completed_at)
-        : computeMinutes(run?.run_started_at, run?.updated_at));
+        : computeMinutes(run?.run_started_at, run?.updated_at);
+    const minutes = flagMinutes ?? (retried ? null : lostMinutes());
     const runner = flagRunner || job?.runner_name || null;
     const attempt =
       parsedUrl.attempt ??
@@ -933,6 +937,7 @@ function handleRecord(rest, store, deps) {
         formatRecordResult("duplicate", repo, issue, testId, beforeState, {
           created,
           reopened: false,
+          retried,
         })
       )
     );
@@ -972,6 +977,7 @@ function handleRecord(rest, store, deps) {
       formatRecordResult("recorded", repo, updatedIssue, testId, afterState, {
         created,
         reopened,
+        retried,
       })
     )
   );

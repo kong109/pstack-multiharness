@@ -8,6 +8,7 @@ A flaky test passes on one run and fails on the next with no change to the code.
 
 - A failed check is flaky when the same job passes on a rerun at the same commit.
 - A failed check is a known flake when its failing test already has an open issue in `flake.mjs list`.
+- A test is flaky when CI retried it inside the job and the retry passed. Some CI scripts do that and print a warning that names the test. The job passes, and the failure still counts.
 - "My diff cannot reach that test" is a reason to spend the one rerun. It is not proof. When the test has no flake issue and the rerun fails the same way, the failure is real, so investigate it.
 
 Each flaky test earns one rerun per head. When the rerun fails on the same test, record that failure too, and the pull request waits for that test's fix.
@@ -21,11 +22,12 @@ node /path/to/poteto-mode/scripts/flake.mjs record --test '<test id as the runne
 - Record a known flake before the rerun. Record a new one after its rerun passes.
 - Pass the URL of the failed job. The script reads the runner, the duration, the pull request, and whether the run was a merge-queue run from GitHub.
 - A job URL keeps its failed result after a rerun. A run URL reads as its newest attempt, so `record` refuses it once a rerun passes. When you have no job URL, pass the failed attempt as `<run URL>/attempts/<n>`.
+- When CI retried the test inside the job and the retry passed, pass the URL of that job and add `--kind retried`. The job did not fail, so the record adds no failed-run minutes.
 - When the test belongs to another repository that you maintain, such as a sibling project, pass `--repo` for that repository.
 - Record with an account that is an owner, a member, or a collaborator of the repository. The record counts comments from those accounts only, so an outside account cannot add a failure or hold a claim. `record` exits `1` when GitHub does not count its comment.
 - Recording the same failure twice is safe. The second call prints `duplicate`.
 
-The result names what you do next. `"next":"rerun"` means rerun the failed job once and carry on. `"next":"fix"` means the test needs a fix now, so rerun the failed job once and start the fix as the next section says.
+The result names what you do next. `"next":"rerun"` means rerun the failed job once and carry on. `"next":"fix"` means the test needs a fix now, so rerun the job once if it failed, and start the fix as the next section says. `"next":"none"` follows a failure that a retry hid and whose fix is not due, so carry on.
 
 ## Start the fix when it is due
 

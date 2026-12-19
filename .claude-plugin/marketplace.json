@@ -10,7 +10,7 @@
       "name": "pstack",
       "source": "./plugins/pstack",
       "description": "Run parallel coding agents in Git worktrees, choose models by role, and verify fixes with tests and independent code review. Original pstack by Lauren Tan (poteto).",
-      "version": "0.9.184"
+      "version": "0.9.185"
     }
   ]
 }

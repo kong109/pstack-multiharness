@@ -1,6 +1,6 @@
 {
   "name": "open-pstack",
-  "version": "0.9.184",
+  "version": "0.9.185",
   "description": "Install pstack-multiharness agent skills for Claude Code, Codex, Pi, OpenCode, GitHub Copilot, and other AI coding tools.",
   "type": "module",
   "bin": {

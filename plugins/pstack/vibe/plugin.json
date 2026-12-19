@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "pstack",
-  "version": "0.9.184",
+  "version": "0.9.185",
   "description": "Agent skills for Vibe. Run parallel coding agents in Git worktrees, route tasks by model and reasoning effort, and verify fixes with tests and independent code review. Ported from cursor/plugins/pstack to Vibe. Original pstack by Lauren Tan (poteto).",
   "author": {
     "name": "Michael Denyer",

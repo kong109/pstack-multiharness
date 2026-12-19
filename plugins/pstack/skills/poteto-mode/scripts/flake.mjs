@@ -104,10 +104,15 @@ export function normalizeTestId(raw) {
   if (normalized.length > MAX_TEST_ID) {
     throw failureError(`test id exceeds ${MAX_TEST_ID} characters`);
   }
-  if (CONTROL_CHARACTER_RE.test(normalized)) {
+  return normalized;
+}
+
+function newTestId(raw) {
+  const testId = normalizeTestId(raw);
+  if (CONTROL_CHARACTER_RE.test(testId)) {
     throw failureError("test id has a control character");
   }
-  return normalized;
+  return testId;
 }
 
 export function issueTitle(testId) {
@@ -1160,7 +1165,7 @@ function handleRecord(rest, store, deps) {
   if (values.test === undefined) throw usageError("--test is required");
   if (values.url === undefined) throw usageError("--url is required");
 
-  const testId = normalizeTestId(values.test);
+  const testId = newTestId(values.test);
   const parsedUrl = parseActionsUrl(values.url);
   const source = {
     parsedUrl,
@@ -1278,7 +1283,7 @@ function handleRetried(rest, store, deps) {
         deps.error(`flake: ${ref.id} ${entry.url}: ${entry.error}`);
       };
       try {
-        entry.test = normalizeTestId(item.test);
+        entry.test = newTestId(item.test);
       } catch (err) {
         entry.state = "unusable";
         report(err);
@@ -1344,7 +1349,7 @@ function handleAdopt(rest, store, deps) {
   if (values.test === undefined) throw usageError("--test is required");
 
   const issueNumber = parsePositiveInt(values.issue, "--issue");
-  const testId = normalizeTestId(values.test);
+  const testId = newTestId(values.test);
   const repo =
     values.repo !== undefined ? validateRepo(values.repo) : store.currentRepo();
   const nowDate = deps.now();

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -98,13 +99,26 @@ const oneLine = (text) =>
     .replace(/\s+/g, " ")
     .trim();
 
+const retriedId = (test, url) =>
+  createHash("sha256")
+    .update(JSON.stringify([test, url]))
+    .digest("hex")
+    .slice(0, 8);
+
 function retriedIn(rollup) {
   return (rollup?.contexts?.nodes ?? []).flatMap((check) =>
     (check?.annotations?.nodes ?? []).flatMap((annotation) => {
       const titled = RETRIED_TITLE_RE.exec(oneLine(annotation?.title));
       const url = oneLine(check.detailsUrl);
       return annotation?.annotationLevel === "WARNING" && titled && url
-        ? [{ test: titled[1], url, text: oneLine(annotation.message) }]
+        ? [
+            {
+              id: retriedId(titled[1], url),
+              test: titled[1],
+              url,
+              text: oneLine(annotation.message),
+            },
+          ]
         : [];
     })
   );
@@ -119,8 +133,7 @@ export function retriedTests(pr) {
   ];
   const first = new Map();
   for (const item of found) {
-    const key = JSON.stringify([item.test, item.url]);
-    if (!first.has(key)) first.set(key, item);
+    if (!first.has(item.id)) first.set(item.id, item);
   }
   return [...first.values()];
 }
@@ -214,7 +227,15 @@ export function classifyPullRequest(pr, failedRuns = []) {
 }
 
 const retriedField = (info) =>
-  info.retried.length > 0 ? [`retried=${info.retried.length}`] : [];
+  info.retried.length > 0
+    ? [
+        `retried=${info.retried.length}`,
+        `retried-ids=${info.retried
+          .map((item) => item.id)
+          .sort()
+          .join(",")}`,
+      ]
+    : [];
 
 const mergedFields = (info) => [
   ...(info.commit ? [`commit=${info.commit}`] : []),
@@ -347,6 +368,7 @@ function isCarriedMerged(line) {
 function carriedToJson(ref, line, error) {
   const tokens = line.split(" ");
   const commitToken = tokens.find((t) => t.startsWith("commit="));
+  const idsToken = tokens.find((t) => t.startsWith("retried-ids="));
   const merged = tokens.includes("state=merged");
   const entry = {
     ref: ref.id,
@@ -356,6 +378,7 @@ function carriedToJson(ref, line, error) {
     state: merged ? "merged" : "carried",
     landing: merged ? "merged" : null,
     commit: commitToken ? commitToken.slice(7) : null,
+    retriedIds: idsToken ? idsToken.slice(12).split(",") : [],
     carried: true,
     line,
   };

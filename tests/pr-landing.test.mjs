@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -637,6 +638,9 @@ const warning = (title, message = "failed, then passed alone") => ({
   message,
 });
 
+const retriedId = (test, url) => createHash("sha256").update(JSON.stringify([test, url])).digest("hex").slice(0, 8);
+const retriedIds = (...pairs) => pairs.map(([test, url]) => retriedId(test, url)).sort().join(",");
+
 test("a warning that CI titles FLAKY shows as retried on the line and in the JSON of an open pull request", async () => {
   const pr = makePr({
     commits: {
@@ -667,18 +671,19 @@ test("a warning that CI titles FLAKY shows as retried on the line and in the JSO
   });
   const expected = [
     {
+      id: retriedId("ui::resize", jobUrl(1)),
       test: "ui::resize",
       url: jobUrl(1),
       text: "resize_keeps_ratio failed (exit 101), then passed rerun alone.",
     },
-    { test: "net::retry twice", url: jobUrl(3), text: "failed, then passed alone" },
+    { id: retriedId("net::retry twice", jobUrl(3)), test: "net::retry twice", url: jobUrl(3), text: "failed, then passed alone" },
   ];
   expect(classifyPullRequest(pr).retried).toEqual(expected);
 
   const text = makeRunner({ graphql: [graphqlOk(pr)] });
   expect(await main(["status", "owner/repo#123"], text.deps)).toBe(0);
   expect(text.out).toEqual([
-    "pr owner/repo#123 state=open head=abc1234 ci=success review=approved queue=none retried=2",
+    `pr owner/repo#123 state=open head=abc1234 ci=success review=approved queue=none retried=2 retried-ids=${retriedIds(["ui::resize", jobUrl(1)], ["net::retry twice", jobUrl(3)])}`,
   ]);
 
   const json = makeRunner({ graphql: [graphqlOk(pr)] });
@@ -733,22 +738,28 @@ test("a merged pull request counts the warnings of its head and of its merge com
     ["feed::resync", jobUrl(8)],
   ]);
 
+  const ids = retriedIds(["ui::resize", jobUrl(1)], ["ui::resize", jobUrl(7)], ["feed::resync", jobUrl(8)]);
+  const mergedLine = `pr owner/repo#123 state=merged commit=89abcde retried=3 retried-ids=${ids}`;
   const status = makeRunner({ graphql: [graphqlOk(merged)] });
   expect(await main(["status", "owner/repo#123"], status.deps)).toBe(0);
-  expect(status.out).toEqual(["pr owner/repo#123 state=merged commit=89abcde retried=3"]);
+  expect(status.out).toEqual([mergedLine]);
 
   const waited = makeRunner({ graphql: [graphqlOk(merged)] });
   expect(await main(["wait", "owner/repo#123"], waited.deps)).toBe(0);
-  expect(waited.out).toEqual(["MERGED owner/repo#123 commit=89abcde retried=3"]);
+  expect(waited.out).toEqual([`MERGED owner/repo#123 commit=89abcde retried=3 retried-ids=${ids}`]);
 
   const open = makePr({ mergeCommit: merged.mergeCommit, commits: merged.commits });
   expect(classifyPullRequest(open).retried.map(({ url }) => url)).toEqual([jobUrl(1), jobUrl(7)]);
 
   const dir = makeTempDir();
   const carryFile = join(dir, "poll-prev");
-  writeFileSync(carryFile, "pr owner/repo#123 state=merged commit=89abcde retried=3\n", "utf8");
+  writeFileSync(carryFile, `${mergedLine}\n`, "utf8");
   const carried = makeRunner({ graphql: [] });
   expect(await main(["status", "--carry", carryFile, "owner/repo#123"], carried.deps)).toBe(0);
   expect(carried.calls).toHaveLength(0);
-  expect(carried.out).toEqual(["pr owner/repo#123 state=merged commit=89abcde retried=3"]);
+  expect(carried.out).toEqual([mergedLine]);
+
+  const carriedJson = makeRunner({ graphql: [] });
+  expect(await main(["status", "--carry", carryFile, "--json", "owner/repo#123"], carriedJson.deps)).toBe(0);
+  expect(JSON.parse(carriedJson.out.join("\n"))[0].retriedIds).toEqual(ids.split(","));
 });

@@ -3113,3 +3113,17 @@ test("retried exits 1 when it cannot read a pull request or GitHub refuses a wri
   expect(fx.runCli(["retried", "acme/app"]).code).toBe(2);
   expect(fx.runCli(["retried", "--bogus", "acme/app#12"]).code).toBe(2);
 });
+
+test("an issue adopted before the control-character rule keeps its test id, and the gate still passes", () => {
+  const fx = createFakeGitHub({ now: "2026-12-19T12:00:00.000Z" });
+  const id = "suite::a\u0007b";
+  fx.seedIssue("acme/app", {
+    title: "flake: x",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: id }),
+  });
+  const listed = fx.runCli(["list", "--json", "--repo", "acme/app"]);
+  expect(listed.code).toBe(0);
+  expect(JSON.parse(listed.stdout.join("\n"))[0].test).toBe(id);
+  expect(fx.runCli(["list", "--gate", "--repo", "acme/app"]).code).toBe(0);
+});

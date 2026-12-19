@@ -896,7 +896,7 @@ exec "$real" "$@"
     );
   }, 20000);
 
-  test("a failure that a CI retry hid wakes the watcher when it appears or grows on a head, and a new head without one does not", async () => {
+  test("a failure that a CI retry hid wakes the watcher when a new one shows on a pull request, and a new head without one or a shorter list does not", async () => {
     const retriedCheck = (job, ...tests) => ({
       __typename: "CheckRun",
       detailsUrl: `https://github.com/org/app/actions/runs/7/job/${job}`,
@@ -942,7 +942,18 @@ exec "$real" "$@"
     expect(grew.status).toBe(0);
     expect(grew.stdout).toContain("CHANGED at ");
     expect(grew.stdout).toContain(`> ${line("def5678", " retried=3")}`);
-  }, 30000);
+
+    setPr(sb, pending("def5678", retriedCheck(3, "feed::resync"), retriedCheck(4, "net::retry")));
+    const shrank = startWatcher(sb, ["5", "1"]);
+    await pause(3500);
+    expect(shrank.stdout).toBe("");
+    expect(shrank.child.exitCode).toBeNull();
+
+    setPr(sb, pending("def5678", retriedCheck(3, "feed::resync"), retriedCheck(9, "net::retry")));
+    expect(await shrank.exited).toBe(0);
+    expect(shrank.stdout).toContain("CHANGED at ");
+    expect(shrank.stdout).toContain(`> ${line("def5678", " retried=2")}`);
+  }, 40000);
 
   test("a watcher that cannot read or write its snapshot says that it is not watching, and the change is not lost", async () => {
     const unreadable = setupPollSandbox({

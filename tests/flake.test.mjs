@@ -1168,6 +1168,17 @@ test("untrusted comments (authorAssociation NONE) are ignored", () => {
   expect(state.status).toBe("watch");
 });
 
+function commentLayout(body) {
+  const blocks = body.split("\n\n");
+  const marker = blocks.pop();
+  const isLiteral = (block) => block.startsWith("```text\n") && block.endsWith("\n```");
+  const literal = blocks.filter(isLiteral).map((block) => block.split("\n").slice(1, -1));
+  const paragraphs = blocks.filter((block) => !isLiteral(block));
+  for (const row of literal.flat()) expect(row).toMatch(/^(test|holder|url|job|runner): \S/);
+  for (const paragraph of paragraphs) expect(paragraph).not.toContain("\n");
+  return { paragraphs, literal, marker };
+}
+
 function failedPullRequestRun() {
   return {
     event: "pull_request",
@@ -1371,6 +1382,16 @@ test("normalization, truncation, malformed markers, and CLI usage exit code", ()
     attempt: 2,
     job: "77",
     pr: 9,
+  });
+
+  expect(parseActionsUrl("https://github.com/a)b/c|d/actions/runs/55")).toEqual({
+    isActions: false,
+    url: "https://github.com/a)b/c|d/actions/runs/55",
+    repo: "a)b/c|d",
+    run: null,
+    attempt: null,
+    job: null,
+    pr: null,
   });
 
   const out = spawnSync(process.execPath, [script], { encoding: "utf8" });
@@ -1661,7 +1682,7 @@ test("a failure that a CI retry hid is recorded from a job that passed and count
   });
   const comment = fx.issues()[0].comments[0].body;
   expect(comment).toContain("Failure hidden by a CI retry in [run 4001]");
-  expect(comment).toContain("runner `runner-b`");
+  expect(comment).toContain("\nrunner: runner-b\n");
   expect(comment).not.toContain(" min");
 
   const second = fx.runJson([
@@ -2635,13 +2656,30 @@ test("a marker inside a job name, a runner name, a note, a test id or a holder's
   ]);
   expect(adoptedIssue.comments.map((comment) => parseMarkers(comment.body).map((marker) => marker.type))).toEqual([["test"]]);
   for (const comment of [...recorded.comments, ...adoptedIssue.comments]) {
-    const lines = comment.body.split("\n");
-    expect(lines.slice(0, -1).join("\n")).not.toContain("<");
-    expect(lines.at(-1)).toStartWith("<!-- pstack-flake {");
+    const { paragraphs, literal, marker } = commentLayout(comment.body);
+    expect(paragraphs.join("\n")).not.toContain("<");
+    expect(literal).toHaveLength(1);
+    expect(marker).toStartWith("<!-- pstack-flake {");
   }
-  expect(recorded.comments[0].body.split("\n")[0]).toBe(
-    "PR CI failure in [run 2](https://github.com/acme/app/actions/runs/2/job/77), job `test 'x' @octo-org/owners &lt;!-- pstack-flake {\"v\":1,\"type\":\"claim\",\"holder\":\"nobody\"} -->`, runner `gh-1`, PR #7, 10 min."
-  );
+  expect(recorded.comments.map((comment) => commentLayout(comment.body))).toMatchObject([
+    {
+      paragraphs: [
+        "PR CI failure in [run 2](https://github.com/acme/app/actions/runs/2/job/77), PR #7, 10 min.",
+        `see the log ${withdraw.replace("<", "&lt;")}`,
+      ],
+      literal: [[`job: test \`x\` @octo-org/owners ${claim}`, "runner: gh-1"]],
+    },
+    {
+      paragraphs: ["PR CI failure in [run 3](https://github.com/acme/app/actions/runs/3/job/78), PR #7, 10 min."],
+      literal: [[`job: test ${claim}`, `runner: mac ${withdraw}`]],
+    },
+    { paragraphs: ["Claimed for 12 hours."], literal: [[`holder: lane-a ${withdraw}`]] },
+    { paragraphs: ["Claim released."], literal: [[`holder: lane-a ${withdraw}`]] },
+  ]);
+  expect(commentLayout(adoptedIssue.comments[0].body)).toMatchObject({
+    paragraphs: ["pstack tracks this issue as the flake record for this test."],
+    literal: [[`test: cache::fill ${claim}`]],
+  });
 });
 
 test("a closed issue that waits for its reopen stays fix-due and keeps the record however long it waits", () => {
@@ -2736,18 +2774,39 @@ test("claim fails when the issue closes while the command runs", () => {
   expect(issue.state).toBe("CLOSED");
 });
 
-test("a backtick in the URL of a local failure cannot end the code font around the runner name", () => {
+test("a job name, a runner name and a URL that is not an Actions run show only on labeled lines of a code block", () => {
   const fx = createFakeGitHub({ now: "2026-12-19T12:00:00.000Z" });
-  const url = "https://ci.example/build/1?ref=a``b`";
-  const runner = "@octocat [click](https://evil.example)";
-  const recordArgs = ["record", "--repo", "acme/app", "--test", "auth::login", "--kind", "local", "--url", url, "--runner", runner];
+  const hostile = "@octocat [click](https://evil.example)";
+  const jobUrl = "https://github.com/acme/app/actions/runs/2/job/77";
+  fx.addRun("acme/app", "2", failedPullRequestRun());
+  fx.addJob("acme/app", "77", {
+    name: `unit | ${hostile} |`,
+    runner_name: `box | ${hostile} |`,
+    conclusion: "failure",
+    started_at: "2026-12-18T11:40:00Z",
+    completed_at: "2026-12-18T11:50:00Z",
+    run_attempt: 1,
+  });
 
-  expect(fx.runJson(recordArgs).json).toMatchObject({ result: "recorded", created: true, occurrences: 1 });
+  const tableRow = "|---|---|---|";
+  expect(fx.runJson(["record", "--repo", "acme/app", "--test", "auth::login", "--url", jobUrl, "--note", tableRow]).json).toMatchObject({ result: "recorded", created: true });
+  expect(fx.issues()[0].comments[0].body.split("\n\n").slice(0, -1)).toEqual([
+    `PR CI failure in [run 2](${jobUrl}), PR #7, 10 min.`,
+    ["```text", `job: unit | ${hostile} |`, `runner: box | ${hostile} |`, "```"].join("\n"),
+    tableRow,
+  ]);
 
-  const [line, marker] = fx.issues()[0].comments[0].body.split("\n");
-  expect(line).toBe(
-    "Local failure in [https://ci.example/build/1?ref=a%60%60b%60](https://ci.example/build/1?ref=a%60%60b%60), runner `@octocat [click](https://evil.example)`."
-  );
-  expect(parseMarkers(marker)).toMatchObject([{ type: "occurrence", url, runner }]);
-  expect(fx.runJson(recordArgs).json).toMatchObject({ result: "duplicate", occurrences: 1 });
+  const localFailures = [
+    ["https://ci.example/build/1?ref=a``b`", hostile],
+    ['https://ci.example/1 "x', `") ${hostile}`],
+    ["not a url ``` at all", "```"],
+  ];
+  for (const [url, runner] of localFailures) {
+    const recordArgs = ["record", "--repo", "acme/app", "--test", "auth::login", "--kind", "local", "--url", url, "--runner", runner];
+    expect(fx.runJson(recordArgs).json).toMatchObject({ result: "recorded", created: false });
+    const body = fx.issues()[0].comments.at(-1).body;
+    expect(body.split("\n\n").slice(0, -1)).toEqual(["Local failure.", ["```text", `url: ${url}`, `runner: ${runner}`, "```"].join("\n")]);
+    expect(parseMarkers(body)).toMatchObject([{ type: "occurrence", url, runner }]);
+    expect(fx.runJson(recordArgs).json).toMatchObject({ result: "duplicate" });
+  }
 });

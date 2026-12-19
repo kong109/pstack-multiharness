@@ -69,7 +69,7 @@ const GATE_MESSAGES = {
 
 const MARKER_LINE_RE = /^<!--\s*pstack-flake\s+(\{[^\r\n]*\})\s*-->$/;
 const ACTIONS_PATH_RE =
-  /^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?(?:\/job\/(\d+))?\/?$/;
+  /^\/([\w.-]+)\/([\w.-]+)\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?(?:\/job\/(\d+))?\/?$/;
 const GITHUB_REPO_PATH_RE = /^\/([^/]+)\/([^/]+)(?:\/|$)/;
 const MERGE_QUEUE_PR_RE = /^gh-readonly-queue\/.+\/pr-(\d+)(?:-|$)/;
 const REPO_RE = /^[^/\s]+\/[^/\s]+$/;
@@ -718,20 +718,36 @@ function buildIssueBody(testId) {
 }
 
 // GitHub credits a comment to the account that posts it, so a marker that arrives inside a job
-// name or a note would count as that account's own. GitHub reads no mention or link in a code span.
-// A backtick earlier in the paragraph can end a code span before its text.
-const plainLine = (text) =>
-  String(text).replace(/\s+/g, " ").trim().replace(/</g, "&lt;");
+// name or a note would count as that account's own. GitHub reads the lines of a fenced code block
+// as literal text. Inline code font does not hold, because a table row, a link title, or an
+// earlier backtick can end it.
+const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
-const asCode = (text) => `\`${text.replace(/`/g, "'")}\``;
+const paragraph = (text) => oneLine(text).replace(/</g, "&lt;");
 
-const buildComment = (lines, marker) =>
-  [...lines.map(plainLine).filter(Boolean), formatMarker(marker)].join("\n");
+const literalBlock = (fields) => {
+  const rows = Object.entries(fields)
+    .map(([label, value]) => [label, oneLine(value)])
+    .filter(([, value]) => value)
+    .map(([label, value]) => `${label}: ${value}`);
+  return rows.length > 0 ? ["```text", ...rows, "```"].join("\n") : "";
+};
+
+const buildComment = (blocks, marker) =>
+  [
+    ...blocks
+      .map((block) =>
+        typeof block === "string" ? paragraph(block) : literalBlock(block)
+      )
+      .filter(Boolean),
+    formatMarker(marker),
+  ].join("\n\n");
 
 function buildAdoptComment(testId, at) {
   return buildComment(
     [
-      `pstack tracks this issue as the flake record for ${JSON.stringify(testId)}.`,
+      "pstack tracks this issue as the flake record for this test.",
+      { test: testId },
     ],
     { v: 1, type: "test", test: testId, at }
   );
@@ -740,33 +756,36 @@ function buildAdoptComment(testId, at) {
 function buildWithdrawComment(testId, otherNumber) {
   return buildComment(
     [
-      `pstack no longer tracks this issue as the flake record for ${JSON.stringify(testId)}, because #${otherNumber} was named for the same test at the same moment.`,
+      `pstack no longer tracks this issue as the flake record for this test, because #${otherNumber} was named for the same test at the same moment.`,
+      { test: testId },
     ],
     { v: 1, type: "withdraw", test: testId }
   );
 }
 
 function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
-  const lines = [];
-  if (reopened) {
-    lines.push("This test failed again after the issue was closed.");
-  }
   const kindLabel = KIND_WORDS[occurrence.kind] || occurrence.kind;
-  const url = occurrence.url.replace(/`/g, "%60");
-  const link =
-    occurrence.run != null
-      ? `[run ${occurrence.run}](${url})`
-      : `[${url}](${url})`;
-  const job = plainLine(jobName ?? "") || plainLine(occurrence.job ?? "");
-  const runner = plainLine(occurrence.runner ?? "");
-  const parts = [`${kindLabel} in ${link}`];
-  if (job) parts.push(`job ${asCode(job)}`);
-  if (runner) parts.push(`runner ${asCode(runner)}`);
+  const isRun = occurrence.run != null;
+  const parts = [
+    isRun
+      ? `${kindLabel} in [run ${occurrence.run}](${occurrence.url})`
+      : kindLabel,
+  ];
   if (occurrence.pr != null) parts.push(`PR #${occurrence.pr}`);
   if (occurrence.minutes != null) parts.push(`${occurrence.minutes} min`);
-  lines.push(`${parts.join(", ")}.`);
-  if (note) lines.push(note);
-  return buildComment(lines, occurrence);
+  return buildComment(
+    [
+      reopened ? "This test failed again after the issue was closed." : "",
+      `${parts.join(", ")}.`,
+      {
+        url: isRun ? "" : occurrence.url,
+        job: oneLine(jobName) || occurrence.job,
+        runner: occurrence.runner,
+      },
+      note,
+    ],
+    occurrence
+  );
 }
 
 function readBackCounted(store, repo, number, carries) {
@@ -1214,7 +1233,7 @@ function handleClaim(rest, store, deps) {
     store.addComment(
       repo,
       issueNumber,
-      buildComment([`Claim released by ${holder}.`], {
+      buildComment(["Claim released.", { holder }], {
         v: 1,
         type: "release",
         holder,
@@ -1249,7 +1268,7 @@ function handleClaim(rest, store, deps) {
   store.addComment(
     repo,
     issueNumber,
-    buildComment([`Claimed by ${holder} for ${CLAIM_HOURS} hours.`], {
+    buildComment([`Claimed for ${CLAIM_HOURS} hours.`, { holder }], {
       v: 1,
       type: "claim",
       holder,

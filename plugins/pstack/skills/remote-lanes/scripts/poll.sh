@@ -7,19 +7,24 @@ usage() {
   exit 2
 }
 
-# Prints "<age-seconds> <pid>" when the heartbeat file parses. Returns 0 only
-# when that watcher is still running and its last cycle is recent.
-heartbeat() {
-  local dir="$1" ts interval pid age threshold
+read_heartbeat() {
+  local dir="$1" ts interval pid
+  hb_age=0
+  hb_limit=0
+  hb_pid=""
   [ -f "$dir/poll-heartbeat" ] || return 1
   read -r ts interval pid < "$dir/poll-heartbeat" || return 1
   [[ "$ts" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ && "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  age=$(( $(date +%s) - 10#$ts ))
-  [ "$age" -lt 0 ] && age=0
-  threshold=$(( 10#$interval * 3 ))
-  [ "$threshold" -lt 180 ] && threshold=180
-  printf '%s %s\n' "$age" "$pid"
-  [ ! -f "$dir/poll-exit" ] && [ "$age" -lt "$threshold" ] && kill -0 "$pid" 2>/dev/null
+  hb_age=$(( $(date +%s) - 10#$ts ))
+  [ "$hb_age" -lt 0 ] && hb_age=0
+  hb_limit=$(( 10#$interval * 3 ))
+  [ "$hb_limit" -lt 180 ] && hb_limit=180
+  hb_pid="$pid"
+}
+
+watcher_live() {
+  local dir="$1"
+  read_heartbeat "$dir" && [ ! -f "$dir/poll-exit" ] && [ "$hb_age" -lt "$hb_limit" ] && kill -0 "$hb_pid" 2>/dev/null
 }
 
 print_audit_order() {
@@ -31,13 +36,12 @@ print_audit_order() {
 }
 
 check_watcher() {
-  local dir="$1" beat age age_mins reason=""
-  if beat=$(heartbeat "$dir"); then
-    printf 'LIVE: last cycle %ss ago\n' "${beat%% *}"
+  local dir="$1" age_mins reason=""
+  if watcher_live "$dir"; then
+    printf 'LIVE: last cycle %ss ago\n' "$hb_age"
     exit 0
   fi
-  age=${beat%% *}
-  age_mins=$(( ${age:-0} / 60 ))
+  age_mins=$(( hb_age / 60 ))
   if [ ! -f "$dir/poll-heartbeat" ]; then
     printf 'STALE: no watcher has run in %s\n' "$dir"
   elif [ -f "$dir/poll-exit" ]; then
@@ -202,8 +206,8 @@ wake_key() {
 
 mkdir -p "$state_dir" || die
 
-if beat=$(heartbeat "$state_dir"); then
-  printf 'ALREADY WATCHING pid %s\n' "${beat##* }"
+if watcher_live "$state_dir"; then
+  printf 'ALREADY WATCHING pid %s\n' "$hb_pid"
   exit 0
 fi
 

@@ -719,6 +719,7 @@ function buildIssueBody(testId) {
 
 // GitHub credits a comment to the account that posts it, so a marker that arrives inside a job
 // name or a note would count as that account's own. GitHub reads no mention or link in a code span.
+// A backtick earlier in the paragraph can end a code span before its text.
 const plainLine = (text) =>
   String(text).replace(/\s+/g, " ").trim().replace(/</g, "&lt;");
 
@@ -751,10 +752,11 @@ function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
     lines.push("This test failed again after the issue was closed.");
   }
   const kindLabel = KIND_WORDS[occurrence.kind] || occurrence.kind;
+  const url = occurrence.url.replace(/`/g, "%60");
   const link =
     occurrence.run != null
-      ? `[run ${occurrence.run}](${occurrence.url})`
-      : `[${occurrence.url}](${occurrence.url})`;
+      ? `[run ${occurrence.run}](${url})`
+      : `[${url}](${url})`;
   const job = plainLine(jobName ?? "") || plainLine(occurrence.job ?? "");
   const runner = plainLine(occurrence.runner ?? "");
   const parts = [`${kindLabel} in ${link}`];

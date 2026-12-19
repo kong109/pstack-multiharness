@@ -2735,3 +2735,19 @@ test("claim fails when the issue closes while the command runs", () => {
   expect(claimed.stderr[0]).toBe("flake: issue #7 was closed while this command ran, so the claim by lane-a holds no fix");
   expect(issue.state).toBe("CLOSED");
 });
+
+test("a backtick in the URL of a local failure cannot end the code font around the runner name", () => {
+  const fx = createFakeGitHub({ now: "2026-12-19T12:00:00.000Z" });
+  const url = "https://ci.example/build/1?ref=a``b`";
+  const runner = "@octocat [click](https://evil.example)";
+  const recordArgs = ["record", "--repo", "acme/app", "--test", "auth::login", "--kind", "local", "--url", url, "--runner", runner];
+
+  expect(fx.runJson(recordArgs).json).toMatchObject({ result: "recorded", created: true, occurrences: 1 });
+
+  const [line, marker] = fx.issues()[0].comments[0].body.split("\n");
+  expect(line).toBe(
+    "Local failure in [https://ci.example/build/1?ref=a%60%60b%60](https://ci.example/build/1?ref=a%60%60b%60), runner `@octocat [click](https://evil.example)`."
+  );
+  expect(parseMarkers(marker)).toMatchObject([{ type: "occurrence", url, runner }]);
+  expect(fx.runJson(recordArgs).json).toMatchObject({ result: "duplicate", occurrences: 1 });
+});

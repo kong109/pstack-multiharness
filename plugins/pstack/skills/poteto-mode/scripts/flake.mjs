@@ -1263,6 +1263,7 @@ function handleRetried(rest, store, deps) {
   };
 
   const entries = [];
+  const written = [];
   for (const [ref, pull] of pulls) {
     const named = parsePrRef(pull.url) ?? ref;
     const prRepo = `${named.owner}/${named.repo}`;
@@ -1291,7 +1292,7 @@ function handleRetried(rest, store, deps) {
       }
       const failure = {
         testId: entry.test,
-        repo: storeRepo ?? parsedUrl.repo ?? prRepo,
+        repo: storeRepo ?? prRepo,
         issueNumber: null,
         note: "",
         warning: item.text,
@@ -1311,10 +1312,20 @@ function handleRetried(rest, store, deps) {
         entry.state = state ? "recorded" : "unrecorded";
         entry.issue = state?.number ?? null;
         entry.status = state?.status ?? null;
+        if (values.record) written.push([entry, failure]);
       } catch (err) {
         report(err);
       }
     }
+  }
+  for (const [entry, failure] of written) {
+    const state = findRecorded(
+      failure,
+      issuesIn(failure.repo),
+      store,
+      nowDate
+    );
+    if (state) entry.status = state.status;
   }
 
   if (values.json) {

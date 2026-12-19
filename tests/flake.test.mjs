@@ -3127,3 +3127,37 @@ test("an issue adopted before the control-character rule keeps its test id, and 
   expect(JSON.parse(listed.stdout.join("\n"))[0].test).toBe(id);
   expect(fx.runCli(["list", "--gate", "--repo", "acme/app"]).code).toBe(0);
 });
+
+test("retried prints the same lines on a second run when one run records two failures of one test", () => {
+  const { fx, job } = retriedFixture();
+  fx.addPull(
+    "acme/app",
+    14,
+    [job(4001, 4091), flakyWarning("FLAKY: ui::resize")],
+    [job(4001, 4092), flakyWarning("FLAKY: ui::resize")]
+  );
+  const first = fx.runCli(["retried", "--record", "acme/app#14"]);
+  expect(first.code).toBe(0);
+  expect(first.stdout).toEqual([
+    `recorded acme/app#14 #1 fix-due ${job(4001, 4091)} ui::resize`,
+    `recorded acme/app#14 #1 fix-due ${job(4001, 4092)} ui::resize`,
+  ]);
+  expect(fx.runCli(["retried", "--record", "acme/app#14"]).stdout).toEqual(first.stdout);
+});
+
+test("retried keeps the record in the repository of the pull request, whatever repository the URL of the check names", () => {
+  const { fx } = retriedFixture();
+  const oldJob = "https://github.com/oldname/app/actions/runs/5001/job/5091";
+  fx.addRun("oldname/app", "5001", { event: "pull_request", head_branch: "f", run_started_at: "2026-12-19T10:00:00Z", updated_at: "2026-12-19T10:40:00Z", conclusion: "success", run_attempt: 1, pull_requests: [{ number: 15 }] });
+  fx.addJob("oldname/app", "5091", { conclusion: "success", name: "gate", started_at: "2026-12-19T10:00:00Z", completed_at: "2026-12-19T10:40:00Z", run_attempt: 1 });
+  fx.addPull("acme/app", 15, [oldJob, flakyWarning("FLAKY: ui::resize")], ["https://github.com/apps/my-ci", flakyWarning("FLAKY: feed::resync")]);
+
+  const recorded = fx.runCli(["retried", "--record", "acme/app#15"]);
+  expect(recorded.code).toBe(0);
+  expect(recorded.stdout).toEqual([
+    `recorded acme/app#15 #1 watch ${oldJob} ui::resize`,
+    "recorded acme/app#15 #2 watch https://github.com/apps/my-ci feed::resync",
+  ]);
+  expect(fx.issues("acme/app")).toHaveLength(2);
+  expect(fx.issues("oldname/app")).toHaveLength(0);
+});

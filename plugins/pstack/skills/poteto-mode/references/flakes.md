@@ -50,7 +50,7 @@ node /path/to/poteto-mode/scripts/flake.mjs retried --record <owner>/<repo>#<num
 - `--json` prints the same entries as a JSON array, with the text of each warning.
 - Run `retried --record` when a line from the [lane watcher](../../remote-lanes/SKILL.md#monitor) or from `pr-landing.mjs` shows `retried=<n>`. Without a watcher, run it when the checks of your pull request turn green and again after the merge.
 - At the end of a run, run it once more with every pull request of the run. The run on the base branch finishes after the merge, and the watcher reads a merged pull request only once.
-- Pass `--repo <owner/name>` when the flake issues live in another repository than the pull request. The comment then names the pull request with its repository.
+- The record goes to the repository of the pull request. Pass `--repo <owner/name>` when the flake issues live in another repository. The comment then names the pull request with its repository.
 - A warning is text that the pull request's own CI run printed, so anyone who can change what that run prints can write one. Run `retried --record` for the pull requests of your own run. Do not run it for a pull request from an author who may not record a failure. The command shows the text of a warning only on a labeled line of a code block.
 - `retried` reads the first 100 checks of a commit and the first 50 annotations of a check. It reads the current head only, so a warning on a head that a push replaced is gone.
 

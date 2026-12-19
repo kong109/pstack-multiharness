@@ -1,0 +1,86 @@
+# Flaky tests
+
+A flaky test passes on one run and fails on the next with no change to the code. Left alone, it fails one landing after another, and every agent that meets it reruns the check and moves on. pstack records each flaky failure on one issue per test, starts the fix when the test has cost enough, and stops a landing run while a flaky test that needs a fix has no owner.
+
+[flake.mjs](../scripts/flake.mjs) keeps the record in GitHub issues that carry the label `flake`, so every agent on every host reads the same counts. On another forge, keep the same record by hand in that forge's issues and apply the rules below.
+
+## Decide with evidence
+
+- A failed check is flaky when the same job passes on a rerun at the same commit.
+- A failed check is a known flake when its failing test already has an open issue in `flake.mjs list`.
+- "My diff cannot reach that test" is a reason to spend the one rerun. It is not proof. When the test has no flake issue and the rerun fails the same way, the failure is real, so investigate it.
+
+One rerun per head is the limit. When the rerun fails on the same flaky test, record that failure too, and the pull request waits for the fix.
+
+## Record every flaky failure
+
+```sh
+node /path/to/poteto-mode/scripts/flake.mjs record --test '<test id as the runner prints it>' --url <URL of the failed job or run>
+```
+
+- Record a known flake before the rerun. Record a new one after its rerun passes.
+- Pass the job URL when you have it. The script reads the runner, the duration, the pull request, and whether the run was a merge-queue run from GitHub.
+- When the test belongs to another repository, such as a vendored dependency, pass `--repo` for the repository that owns the test.
+- Recording the same failure twice is safe. The second call prints `duplicate`.
+
+The result names what you do next. `"next":"rerun"` means rerun the failed job once and carry on. `"next":"fix"` means the test needs a fix now, so rerun the failed job once and start the fix as the next section says.
+
+## Start the fix when it is due
+
+A fix is due at the second recorded failure, at the first failure that dropped a pull request from a merge queue, and at any failure after the test's issue was closed. One failure can be a runner fault. Two are a pattern, and a queue drop has already cost a full run.
+
+- **A session that can start a lane or a subagent.** Claim the test, then start the fix in its own worktree under the Bug fix playbook. Do both before you go back to your own work.
+
+  ```sh
+  node /path/to/poteto-mode/scripts/flake.mjs claim --issue <n> --holder <lane handle or session name>
+  ```
+
+  `held` means another agent already has the fix, so start nothing. A claim lapses after 12 hours. Claim again to renew it, and pass `--release` when you drop the fix.
+- **A lane or an owner that reports to a coordinator.** Append `FLAKE <issue-url>` to your status file, or name the issue in your report, and carry on. The coordinator starts the fix.
+- **A session that can start neither.** The fix is your next task. Say so in your reply.
+
+## What a fix has to show
+
+1. Reproduce the failure. Run the test in a loop on the kind of runner where it failed, and write down how often it fails.
+2. Find the cause. Look for state that tests share, an order the test assumes, a time limit, and a machine that other jobs load.
+3. Fix the cause. A retry, a longer sleep, a skip, and a wider time limit hide the failure and are not fixes. Change a time limit only when you measured the operation and the old limit was wrong, and put the measurement in the pull request.
+4. Prove the fix with the same loop. Run three passes for each one-in-N of the old failure rate, so a test that failed 1 run in 20 needs 60 passes in a row. A test that still failed at the old rate would fail in a loop that long 19 times out of 20. Run 100 passes when you could not measure the rate. Put both counts in the pull request.
+5. Close the flake issue from the pull request with `Closes #<n>`, and land the fix before feature pull requests.
+
+If the test fails again after the fix lands, `record` reopens the issue and a new fix is due at once.
+
+Never skip, ignore, retry, or loosen a test on your own to get past a flaky failure. When the cause resists a fix, bring the human the record and the cost from `flake.mjs list`. A project that allows quarantine says how in its house rules. Follow that rule exactly, and keep the flake issue open while the test is out of the gate.
+
+## Gate each landing run
+
+Run the gate before a run that lands pull requests starts, and again before each landing. Pass `--repo` once for each repository that holds flake issues for the project.
+
+```sh
+node /path/to/poteto-mode/scripts/flake.mjs list --gate --repo <owner/name>
+```
+
+Exit code `3` means at least one flaky test needs an action. Act on every line before the next landing.
+
+| status | meaning | you do |
+| --- | --- | --- |
+| `fix-due` | a fix is due and nobody holds it | Claim it and start the fix now. |
+| `untracked` | an issue has the `flake` label and no test id | Adopt it with `flake.mjs adopt --issue <n> --test <id>`, then record each failed run that the issue cites. Close it when it names no test. |
+| `stale` | no failure for 30 days | Close it. A new failure reopens it. |
+| `fixing` | a holder has claimed the fix | At the start of a run, check that the holder is still at work. Release a dead holder's claim and start the fix again. |
+| `watch` | one failure in the last 30 days | Nothing. |
+
+A pull request that has not failed does not wait for a fix that is not ready. When both are ready, the fix lands first.
+
+## Report what flaky tests cost
+
+At the end of a run, put the output of this command in the run report.
+
+```sh
+node /path/to/poteto-mode/scripts/flake.mjs list --since <time the run started> --repo <owner/name>
+```
+
+It lists each flaky test that failed during the run, its failures, the minutes of the runs that failed, and whether its fix landed, is in progress, or is due. The minutes are a lower bound, because reruns, queue re-entry, and waiting are not counted. Say so in the report.
+
+## When the runner is the cause
+
+The record keeps the runner of each failure. When a test fails only on runners that share a machine with agent lanes or with other jobs, write that on the issue and take it to whoever runs the runners. The test still needs a fix that holds on a loaded machine.

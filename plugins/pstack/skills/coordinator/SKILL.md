@@ -348,6 +348,16 @@ exit "$run_exit"
 
 After each `--any` wait, check the `STATUS` column of `lane status` and merge only lanes whose status is `done`. Leave `working`, `waiting`, `stalled`, and `-` lanes in the wait set. Capture and merge each `done` lane one at a time with `lane merge`, and drop finished handles from later wait commands. If a merge fails, skip later merges, keep watching the remaining lanes, and finish with `lane worktrees --prune --lanes`.
 
+### Lanes that open pull requests
+
+When each lane ends in a pull request that you review and land, `lane wait` is not enough. It reports the driver status. It never reports a status line, a failed check, or a pull request that a merge queue dropped.
+
+- Write each brief from [templates/pr-lane-brief.md](templates/pr-lane-brief.md) and fill every `{NAME}` placeholder. Set `{STATUS_FILE}` to `~/lanes/<handle>.status`. The lane writes that file on its own host, so local and remote lanes report the same way.
+- Never brief a lane to wait for another pull request to merge. The template has the lane branch from the open pull request's head. When a wait is required, state the reason in `{WAIT_NOTE}`.
+- Watch the status files and the pull requests with the [remote-lanes watcher](../remote-lanes/SKILL.md#monitor). Pass no SSH host when every lane is local.
+- Start the independent review of a pull request when its lane writes `CODE-READY`, while CI still runs. When a later `CODE-READY` names a new head, review only the new commits.
+- When a lane writes `FLAKE`, start the fix as the [flaky-test rules](../poteto-mode/references/flakes.md) say. Run their gate before each landing.
+
 ## Rules
 
 Follow these rules on every coordinated run:

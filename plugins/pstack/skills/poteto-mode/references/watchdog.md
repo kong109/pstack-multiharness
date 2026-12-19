@@ -50,6 +50,16 @@ A lane is managed from the machine that created it; another host treats its reco
 
 Check `lane list` and `lane worktrees` for stale worktrees, and end a run with `lane worktrees --prune --lanes` to prune finished lane worktrees that pass every safety check. Because `lane worktrees --prune --lanes` spans every configured host and does not check ignored files, `hidden` edits, `autostash`, `reflog` commits, or pinned chats, mark every held, pinned, or in-use lane worktree with `lane worktrees --keep <handle or path>` (per [worktree-cleanup.md](../playbooks/worktree-cleanup.md)) before pruning, and skip the prune if any lane worktree in its scope was not audited. On Rex, check remote host tabs with `rex -S <remote-server> window ls --all`. If an out-of-band deletion or unreachable `--force` left orphan lane worktrees or forgotten pointers on a host, run `lane remote gc <host> --dry-run` to list candidates (plain `lane remote gc <host>` needs an interactive terminal to confirm).
 
+## Watch status files and pull requests
+
+`lane wait` reports only the status that the lane driver shows. It never reports a line that a lane wrote to its status file, a failed check, or a pull request that a merge queue dropped. When lanes report through status files or open pull requests, also run the [lane watcher](../../remote-lanes/scripts/poll.sh) in the background. [Monitor](../../remote-lanes/SKILL.md#monitor) gives its arguments and its output.
+
+The watcher is a background process, and a background process can stop without waking you. Never read a quiet hour as an hour in which nothing happened.
+
+- At the start of every turn and every tick, run `poll.sh --check <state-dir>`.
+- `LIVE` means that the watcher finished a cycle in the last few minutes.
+- `STALE` means that nothing has watched since the time that the line names. Read every lane's status file and the state of every open pull request now, and act on what you find. Then start the watcher again in the background with the command that the output prints.
+
 ## Arm it
 
 1. Inside T3 Code, where `schedule_task` is available, print the task's arguments and pass the fields to `schedule_task` unchanged. Record the returned `scheduledTaskId` in the decision trail.
@@ -59,8 +69,10 @@ Check `lane list` and `lane worktrees` for stale worktrees, and end a run with `
    ```
 
    The task posts a tick into this thread every 20 minutes (`--every <minutes>` changes it) and keeps firing across a Claude Code restart.
+
+   Add `--watcher <state-dir>` when the run uses the lane watcher. Add `--flake-repo <owner/name>` once for each repository when the run lands pull requests. The tick then checks the watcher and runs the [flake gate](flakes.md#gate-each-landing-run), so both happen in a session that would otherwise take no turn.
 2. Outside T3 Code on Claude Code, arm a heartbeat every 15 to 20 minutes with the `loop` skill, using the printed `prompt`. It runs inside Claude Code, so it catches a subagent that waits on its own child, a missed `lane wait` re-arm, or a CI wait, but it dies in a restart.
-3. On Antigravity, arm a recurring cron every 15 to 20 minutes with `schedule` (`CronExpression: "*/15 * * * *"` or `"*/20 * * * *"`, `IsDaemon: false`, and a `Prompt` that checks `lane status`, open PR checks, and the run checklist). Record the returned task ID so you can cancel it when the run finishes.
+3. On Antigravity, arm a recurring cron every 15 to 20 minutes with `schedule` (`CronExpression: "*/15 * * * *"` or `"*/20 * * * *"`, `IsDaemon: false`, and a `Prompt` that checks `lane status`, open PR checks, the run checklist, `poll.sh --check <state-dir>`, and the flake gate). Record the returned task ID so you can cancel it when the run finishes.
 
 ## Keep the registry
 
@@ -78,6 +90,8 @@ The tick runs `liveness.mjs check <run-dir>` and acts on each line.
 | `ENDED` | the agent's last message is final text with no tool call, unchanged for 3 minutes, and nothing runs in its worktree. It finished, or it waits on something that will not wake it | Read the final message. Unless it waits on work still running elsewhere, audit the work or take over the steps it left. Run `done`. |
 | `STALLED` | no transcript write for 15 minutes and nothing running in the worktree | Read the end of the transcript, then resume the agent with `SendMessage`. Say what stopped it and what is on disk, and paste the run's standing orders if it has them. |
 | `PENDING` | a queued `delegate_task` call | Launch it as [Launch T3 Code tasks from a tick](#launch-t3-code-tasks-from-a-tick) says. |
+
+A tick armed with `--watcher` also prints the result of `poll.sh --check`, and a tick armed with `--flake-repo` runs the flake gate. Act on `STALE` as [Watch status files and pull requests](#watch-status-files-and-pull-requests) says, and on a gate exit code of `3` as the [flaky-test rules](flakes.md#gate-each-landing-run) say.
 
 A verdict is a reason to look, not proof. A process the agent left behind, such as a dev server, keeps it `OK`. A tool that works outside the worktree, or any tool where `lsof` is missing, as on Windows, reads `STALLED` after 15 minutes. Read the transcript before you resume anything.
 

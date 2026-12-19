@@ -10,7 +10,7 @@ A flaky test passes on one run and fails on the next with no change to the code.
 - A failed check is a known flake when its failing test already has an open issue in `flake.mjs list`.
 - "My diff cannot reach that test" is a reason to spend the one rerun. It is not proof. When the test has no flake issue and the rerun fails the same way, the failure is real, so investigate it.
 
-One rerun per head is the limit. When the rerun fails on the same flaky test, record that failure too, and the pull request waits for the fix.
+Each flaky test earns one rerun per head. When the rerun fails on the same test, record that failure too, and the pull request waits for that test's fix.
 
 ## Record every flaky failure
 
@@ -19,7 +19,8 @@ node /path/to/poteto-mode/scripts/flake.mjs record --test '<test id as the runne
 ```
 
 - Record a known flake before the rerun. Record a new one after its rerun passes.
-- Pass the job URL when you have it. The script reads the runner, the duration, the pull request, and whether the run was a merge-queue run from GitHub.
+- Pass the URL of the failed job. The script reads the runner, the duration, the pull request, and whether the run was a merge-queue run from GitHub.
+- A job URL keeps its failed result after a rerun. A run URL reads as its newest attempt, so `record` refuses it once a rerun passes. When you have no job URL, pass the failed attempt as `<run URL>/attempts/<n>`.
 - When the test belongs to another repository, such as a vendored dependency, pass `--repo` for the repository that owns the test.
 - Recording the same failure twice is safe. The second call prints `duplicate`.
 
@@ -29,15 +30,17 @@ The result names what you do next. `"next":"rerun"` means rerun the failed job o
 
 A fix is due at the second recorded failure, at the first failure that dropped a pull request from a merge queue, and at any failure after the test's issue was closed. One failure can be a runner fault. Two are a pattern, and a queue drop has already cost a full run.
 
-- **A session that can start a lane or a subagent.** Claim the test, then start the fix in its own worktree under the Bug fix playbook. Do both before you go back to your own work.
+Who starts the fix depends on whom you report to.
+
+- **You report to a coordinator.** A lane, an owner, a verifier, and a lander all do. Append `FLAKE <issue-url>` to your status file, or name the issue in your report, and carry on. The coordinator starts the fix.
+- **You report to the human, and you can start a lane or a subagent.** Claim the test, then start the fix in its own worktree under the Bug fix playbook. Do both before you go back to your own work.
 
   ```sh
   node /path/to/poteto-mode/scripts/flake.mjs claim --issue <n> --holder <lane handle or session name>
   ```
 
   `held` means another agent already has the fix, so start nothing. A claim lapses after 12 hours. Claim again to renew it, and pass `--release` when you drop the fix.
-- **A lane or an owner that reports to a coordinator.** Append `FLAKE <issue-url>` to your status file, or name the issue in your report, and carry on. The coordinator starts the fix.
-- **A session that can start neither.** The fix is your next task. Say so in your reply.
+- **You report to the human, and you can start neither.** The fix is your next task. Say so in your reply.
 
 ## What a fix has to show
 
@@ -53,13 +56,13 @@ Never skip, ignore, retry, or loosen a test on your own to get past a flaky fail
 
 ## Gate each landing run
 
-Run the gate before a run that lands pull requests starts, and again before each landing. Pass `--repo` once for each repository that holds flake issues for the project.
+The session that reports to the human runs the gate. Run it before a run that lands pull requests starts, before each landing that you perform or authorize, and at each watchdog tick of an unattended run. Pass `--repo` once for each repository that holds flake issues for the project.
 
 ```sh
 node /path/to/poteto-mode/scripts/flake.mjs list --gate --repo <owner/name>
 ```
 
-Exit code `3` means at least one flaky test needs an action. Act on every line before the next landing.
+Exit code `3` means at least one flaky test needs an action. Act on every line before the next landing. Arm the [watchdog](watchdog.md#arm-it) with `--flake-repo` so that each tick of an unattended run runs the gate.
 
 | status | meaning | you do |
 | --- | --- | --- |

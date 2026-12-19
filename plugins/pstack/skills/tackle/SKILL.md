@@ -52,6 +52,7 @@ All work happens in worktrees under one root, so the human decides which disk pa
    - `gh auth status` shows `$AUTHOR` active. If not, run `gh auth switch --user "$AUTHOR"`. `gh auth token --user "$REVIEWER"` prints a token.
    - Every issue belongs to this repo and is open. Read each one with `gh issue view <n> --comments`.
    - Resolve the worktree root and report its free space, with `df -h <root>` in Bash or `Get-PSDrive` in PowerShell.
+   - When you report to the human, run the [flake gate](../poteto-mode/references/flakes.md#gate-each-landing-run) and act on every line that it prints. A coordinator that a parent launched leaves the gate to that parent.
    - If `$D` exists, resume it at step 3. If it has `abort` and the human says to continue, delete `abort` and append that issue's last round number to its `resets`, which gives it three fresh rounds.
 2. **Set up.** Write `run.json`. Run `git fetch origin`, then create the run branch without a checkout: `git push origin origin/<default branch>:refs/heads/<run branch>`.
 3. **Loop on `status`.** Briefs are in [briefs.md](briefs.md). Autopilot-full step 3 runs sequenced work merge-then-branch, so one issue is in flight at a time.
@@ -65,6 +66,7 @@ All work happens in worktrees under one root, so the human decides which disk pa
      - Post the verdict as `$REVIEWER`, with the verdict word first in the body. Use `--approve` for PASS or PASS+NOTES and `--request-changes` for FAIL. Pass the token on that one command and never run `gh auth switch` to `$REVIEWER`.
        `GH_TOKEN=$(gh auth token --user "$REVIEWER") gh pr review <pr> --approve --body-file <file>`. In PowerShell, `$env:GH_TOKEN = gh auth token --user $REVIEWER; gh pr review <pr> --approve --body-file <file>; Remove-Item Env:GH_TOKEN`.
      - Write `$D/<n>/review-<k>.json` with the review URL from `gh api repos/<owner>/<repo>/pulls/<pr>/reviews --jq '.[-1].html_url'`.
+     - When the hand-in has a `flake` entry whose fix is due, follow [Start the fix when it is due](../poteto-mode/references/flakes.md#start-the-fix-when-it-is-due). A coordinator with a parent appends `FLAKE <issue-url>` to its status file. The issue in flight carries on.
    - `rework`: send the same owner the fix-forward brief. If that owner is gone, as after a resume, spawn a new one with the owner brief followed by the fix-forward brief.
    - `merge`: land the PR into the run branch through the Shipping playbook, as a chain of one.
      - Save its landing record with `ship-pr inspect`, from the installed plugin's `skills/poteto-mode/scripts/watch-pr/`.
@@ -86,7 +88,7 @@ All work happens in worktrees under one root, so the human decides which disk pa
    - On abort, record `abort` in `run.json`. Start no later issue. Leave the failing PR open with its verdicts, the run branch unmerged, and the owner worktree in place for the human. Remove the lane worktrees, then run `lane worktrees --prune --lanes`.
    - Run `node "$T" render "$D"` and publish `$D/presentation.html` as an artifact, to the same URL when you resume a run. Where the runtime cannot publish one, run `render "$D" --standalone` and give the file path.
    - Notify the human. Lead with what they act on, such as `tackle: #962 #963 merged to main, deck ready` or `tackle stopped at #963 after 3 FAIL verdicts, needs you`.
-   - Reply per poteto-mode's Autopilot-full reply. Add the main merge commit or the abort point, the deck link, the noteworthy items, and any worktree left behind with the reason.
+   - Reply per poteto-mode's Autopilot-full reply. Add the main merge commit or the abort point, the deck link, the noteworthy items, and any worktree left behind with the reason. When a flaky test failed during the run, add the output of `flake.mjs list --since <run start>`, as [Report what flaky tests cost](../poteto-mode/references/flakes.md#report-what-flaky-tests-cost) says.
 
 ## Landing
 
@@ -107,6 +109,7 @@ A remote host supervisor can serve as the separate lander session. Follow the sa
    - Wait for CI on that exact head. Merge only when every check is green, never on red or pending. Send red CI back to the subagent.
    - When the head changed, post PASS as `$REVIEWER` with `--approve` on the new head.
    - Three FAIL verdicts or red CI runs in a row on one landing stop it. Write `landing.blocked` with the reason and run `queue` again, which prints `stopped`.
+   - A red run on a test that the landing's diff cannot reach still counts toward those three. Record it under the [flaky-test rules](../poteto-mode/references/flakes.md) before the one rerun that those rules allow.
    - Remove the landing worktree from `queue.worktree`, so gh can delete the run branch. Merge per Shipping step 7 with `gh pr merge <pr> --repo <owner/repo> --squash --match-head-commit <head> --delete-branch`. Confirm per step 10 and record `final` in that run's `run.json`.
    - Clean up the run. Confirm every issue closed, and close any that stayed open with a comment that links the PR. Remove every worktree under `$W`, then delete `$W` by its exact path and run `git worktree prune`, `git fetch origin`, and `lane worktrees --prune --lanes`.
    - Run step 5 for that run.
@@ -114,7 +117,7 @@ A remote host supervisor can serve as the separate lander session. Follow the sa
 
 ## Noteworthy
 
-The deck's "Up the chain" slide collects three sources. These are the `noteworthy` entries in `run.json`, the entries in each owner's latest hand-in, and the consider findings from each passing verdict. Add your own entry for anything a manager or the next engineer should hear. Examples include a reversible default you chose, a countersign, a flake you logged, a follow-up issue you filed, or a conflict with main.
+The deck's "Up the chain" slide collects three sources. These are the `noteworthy` entries in `run.json`, the entries in each owner's latest hand-in, and the consider findings from each passing verdict. Add your own entry for anything a manager or the next engineer should hear. Examples include a reversible default you chose, a countersign, a flaky test you recorded with its flake issue, a follow-up issue you filed, or a conflict with main.
 
 ## Runtimes
 

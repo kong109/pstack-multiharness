@@ -18,6 +18,7 @@ Check each host in the `hosts` table once before opening lanes, because a lane c
 - Confirm the owner's pstack model sheet is present in the user config on each host. The launcher installs the controller’s role map in the remote checkout before the child starts. Independently opened workspaces use their own defaults.
 - Create `~/lanes` on each host with `mkdir -p ~/lanes` for status files.
 - Verify `${XDG_CONFIG_HOME:-~/.config}/lane/config.yaml` defines the `hosts` table, `github.author`, `github.reviewer`, and the intended agent profiles. For unattended Claude profiles check `--permission-mode auto` in `args`. Check your own session model as well, because it is separate from the lane profile.
+- Run the [flake gate](../poteto-mode/references/flakes.md#gate-each-landing-run) for each repository that the wave lands in. Act on every line that it prints before you open a lane, so that no lane starts behind a flaky test that nobody is fixing.
 
 ## Optional host supervision
 
@@ -40,7 +41,9 @@ Start from [templates/lane-brief.md](templates/lane-brief.md). Include these ite
 - Any owner rulings for the lane's issues, quoted with links to where they are posted.
 - The rule never to run `rm -rf "$VAR/..."`, which triggers an unanswered permission prompt. Use a literal path or `"${VAR:?}"`.
 - The rule to rerun a timing test alone when it fails on a busy host before trusting the failure.
-- The status file path under `~/lanes/` and its line vocabulary (`START`, `PR`, `MERGED`, `LANDING`, `DONE`, `STOPPED`).
+- The status file path, `~/lanes/<handle>.status` on the lane's own host, and its line vocabulary (`START`, `PR`, `MERGED`, `LANDING`, `DONE`, `STOPPED`, `QUESTION`, `BLOCKED`, `FLAKE`). Name the file after the handle, because the watcher reads only the files whose names start with the handle prefix.
+- The [flaky-test rules](../poteto-mode/references/flakes.md). The lane records each flaky failure and reports `FLAKE <issue-url>` when a fix is due. You start the fix.
+- No wait for a merge. A lane that needs work from an open pull request in another lane writes `QUESTION`, and you decide the order. For a lane that opens its own pull request without tackle, start from the [pull request lane brief](../coordinator/templates/pr-lane-brief.md) instead. That brief stacks dependent work on the open pull request and reports `CODE-READY` before CI finishes.
 
 ## Open lanes
 
@@ -61,22 +64,27 @@ node "$lane_map" --session "$parent_harness" add "$handle" --remote "$host" -a "
 - Open one lane per host first and inspect its screen with `lane capture <handle> -n 40` until it passes its initial prompts, then open the remaining lanes.
 - Split a wave across hosts by component or module boundary. Lanes that modify the same module conflict with each other, so run those sequentially in one lane.
 - Size concurrency to each host's memory, CPU, and CI load. A 16-core, 32 GB Linux host that also runs CI holds about four lanes under the memory and build limits below. A smaller macOS host holds at least two lanes. Plan for 60 to 90 minutes per issue.
+- Before you place each lane, count the lanes on each host with `lane status --all`. List the busy self-hosted runners with `gh api orgs/<org>/actions/runners --jq '.runners[] | select(.busy) | .name'`. When the runners belong to the repository, query `repos/<owner>/<repo>/actions/runners` instead. Place the lane on the host with the fewest lanes and busy runners, and state each host's lane cap and its basis in the run plan. A timing test can fail on a runner whose machine also runs lanes, so record such a failure under [When the runner is the cause](../poteto-mode/references/flakes.md#when-the-runner-is-the-cause).
 
 ## Monitor
 
 Keep the [controller watchdog](../poteto-mode/references/watchdog.md) active. In supervised mode the controller still monitors the run, including the supervisor status and watch block. The supervisor performs the local interventions below. Act on `ALERT` and `ESCALATE` promptly. Track `HELD` through the exact ACK and release, and reconcile any missing ACK with its decision owner. Use the controller for Lane operations unavailable on the host.
 
-Run [scripts/poll.sh](scripts/poll.sh) in the background (`scripts/poll.sh <state-dir> <project-dir> <handle-prefix> 90 300 <ssh-host>...`). It exits on a lane event so the runtime wakes you. Start it again after each wake.
+Run [scripts/poll.sh](scripts/poll.sh) in the background (`scripts/poll.sh <state-dir> <project-dir> <handle-prefix> 90 300 <ssh-host>...`). It reads the status files whose names start with the handle prefix, in `~/lanes` on this machine and on each SSH host. Pass no host when every lane is local. It also reads from GitHub the state of every pull request whose URL appears in those files. It exits on an event so the runtime wakes you, and it ends its output with the command that starts it again.
 
-- Watch status files rather than CI runs. Lanes repair their own red CI and review rounds, so waking on every check transition wastes turns.
-- Ignore progress-only wakes (`PR <n>`, `MERGED <n>`). Act only on `DONE`, `LANDING`, `BLOCKED`, `IDLE`, a waiting prompt, or a dialog. On a progress-only wake, restart the poller without taking action.
+- Start the watcher again before you act on a wake. Nothing watches while it is stopped. A second copy on the same state directory prints `ALREADY WATCHING` and exits.
+- Run `scripts/poll.sh --check <state-dir>` at the start of every turn. `STALE` means that the watcher is not running. Read every status file and the state of every open pull request now, then start the watcher again. Arm the watchdog with `--watcher <state-dir>` so that each tick runs the same check when no turn does.
+- Read each pull request line as `pr <owner>/<repo>#<n> state=<state> head=<sha> ci=<result> review=<decision> queue=<queue>`. The watcher wakes you when `state` or `queue` changes and when CI turns green on a head. A review, a new head, or a failed check alone does not wake it, because lanes repair their own red CI and review rounds.
+- Act on `queue=dropped` at once. The line gives the reason, the time, and the failed merge-queue run. Classify that run under the [flaky-test rules](../poteto-mode/references/flakes.md) before anyone requests the merge again.
+- Ignore progress-only wakes (`PR <n>`, `MERGED <n>`, and a green check on a pull request that its lane still drives). Act on `DONE`, `LANDING`, `BLOCKED`, `QUESTION`, `FLAKE`, `IDLE`, `UNREACHABLE`, a dropped pull request, a waiting prompt, or a dialog. On a progress-only wake, restart the poller without taking action.
+- Start the fix for a `FLAKE` line as the flaky-test rules say. Answer a `QUESTION` in the lane's pane with `lane send`.
 - Keep the state directory, briefs, and helper scripts outside the session scratchpad. A session restart clears a scratchpad and breaks the poller with exit code `127`.
 - Wait on a single CI run in the background with `gh run watch <id> --interval 60 --exit-status`.
 - Read `lane status` accurately. Valid status values are `working`, `waiting`, `done`, `stalled`, and `-`. A `-` means the lane has no reported status, which is neither an error nor finished. Treat a lane as finished only when its status column is `done`, and keep in mind that `done` on a coordinator lane means only that the coordinator is idle while a background owner may still be working.
 - Answer prompts and dialogs through the right channel. `lane send` refuses an agent whose status is `waiting` and exits with code `3` (`agent_waiting`). Permission prompts show `waiting` in `lane status` and must be answered through the host's multiplexer, for example `scripts/remote-rex.sh <ssh-host> send <handle> "<option number>"` on a Rex host. Tip dialogs do not show `waiting` in `lane status`. The poller detects them from `lane capture <handle> -n 25`, and you answer them with `lane send <handle> "<option number>"`.
 - Expect common startup prompts such as directory read approval (allow all) and auto-mode environment prompts (dismiss). Autocompact suggestions need no reply. Full-screen views such as a usage screen need `Escape` sent via the multiplexer (on Rex, inspect with `rex -S <host> session inspect <session>` and send `escape` with `rex -S <host> send-key -s <session> -b <block> escape`).
 - Capture the screen with `lane capture <handle> -n 40` before every send. A session may have exited to its shell, and a resumed session can hold multiple panes (agent, editor, shell). Text sent to the wrong pane types into a shell or editor buffer. The agent pane shows `auto mode on` or `esc to interrupt`, and [scripts/remote-rex.sh](scripts/remote-rex.sh) selects it on a Rex host. Restart an exited agent in its worktree with the profile's continue command.
-- Filter `~/lanes` status files by handle prefix and leave other sessions' files alone.
+- Leave other sessions' status files alone. The watcher skips every file whose name does not start with the handle prefix.
 - Never brief a "wait while load exceeds N" rule on a Linux or WSL host. Background polling holds WSL load averages high even when the CPU is mostly idle, stalling lanes indefinitely. Cap concurrency with build flags (`-j`), build slots, and memory limits instead.
 - Handle pane-agent questions directly. A pane agent writes `[pane-agent NAME] question ID: .../question.md` to the lead's prompt instead of waking a background subagent. Brief the lead to answer with `pane-agent.mjs send --name NAME --text ... --answer ID`. When a lane goes quiet, check `/tmp/pstack-panes/*/` for any `question.md` that has no newer `result.md`.
 - Wait for a GitHub Actions run to finish before reading failure logs. GitHub serves no job log while a run is in progress and cancels superseded runs.
@@ -85,6 +93,7 @@ Run [scripts/poll.sh](scripts/poll.sh) in the background (`scripts/poll.sh <stat
 
 Each host stores its tackle landing queue under `~/.agents/tackle/<owner>-<repo>`.
 
+- Run the [flake gate](../poteto-mode/references/flakes.md#gate-each-landing-run) before each landing turn that you start or authorize. Start the fix for every `fix-due` test first.
 - In supervised mode, the existing supervisor runs `/tackle land` only on an approved `LANDING`. Release on idle or blockage and resume monitoring. Keep one claim per queue and never skip a blocked head.
 - Otherwise run one lander lane per host from [templates/lander-brief.md](templates/lander-brief.md), which runs `/tackle land`.
 - In parent-monitored mode, start the lander when a lane writes `LANDING`. When it writes `IDLE`, it has released its claim. Send `/tackle land` again when the next landing PR is ready.
@@ -109,4 +118,4 @@ A runaway test or probe can exhaust memory on a Linux or WSL host, causing the O
 - Remove each finished lane workspace with `lane remove <handle> -f` after its landing PR merges and its checkout is clean and not ahead of `origin/main`. Remove lander lanes last.
 - Run repository post-merge chores once at the end.
 - End every run path with `lane worktrees --prune --lanes`, including after a failure, outage, or early stop.
-- Report per lane which issues landed, which issues stopped and why, and what remains running.
+- Report per lane which issues landed, which issues stopped and why, and what remains running. Add the output of `flake.mjs list --since <run start> --repo <owner/name>`, as [Report what flaky tests cost](../poteto-mode/references/flakes.md#report-what-flaky-tests-cost) says.

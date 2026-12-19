@@ -45,14 +45,23 @@ const KIND_WORDS = {
   local: "Local failure",
   [RETRIED]: "Failure hidden by a CI retry",
 };
-const OPEN_STATUS_ORDER = ["fix-due", "untracked", "stale", "fixing", "watch"];
+const OPEN_STATUS_ORDER = [
+  "fix-due",
+  "untracked",
+  "duplicate",
+  "stale",
+  "fixing",
+  "watch",
+];
 const ALL_STATUS_ORDER = [...OPEN_STATUS_ORDER, "closed"];
-const GATE_STATUSES = ["fix-due", "untracked", "stale"];
+const GATE_STATUSES = ["fix-due", "untracked", "duplicate", "stale"];
 const GATE_MESSAGES = {
   "fix-due":
     "fix-due: start the fix now and claim it with flake.mjs claim --issue <n> --holder <who>",
   untracked:
     "untracked: adopt it with flake.mjs adopt --issue <n> --test <id>, or close it",
+  duplicate:
+    "duplicate: close it, then record its failed runs on the issue that its line names",
   stale: "stale: close it. A new failure reopens it",
 };
 
@@ -219,6 +228,16 @@ function sortedTrustedComments(comments) {
 
 const isClosed = (issue) => issue.state === "CLOSED";
 
+function startedBeforeClose(issue, startedAt) {
+  const closedMs = Date.parse(issue.closedAt ?? "");
+  const startedMs = Date.parse(startedAt ?? "");
+  return (
+    Number.isFinite(startedMs) &&
+    Number.isFinite(closedMs) &&
+    startedMs < closedMs
+  );
+}
+
 function tryNormalizeTestId(raw) {
   try {
     return normalizeTestId(raw);
@@ -232,15 +251,17 @@ export function extractTestId(issue) {
     ...(TRUSTED_ASSOCIATIONS.has(issue?.authorAssociation) ? [issue.body] : []),
     ...sortedTrustedComments(issue?.comments).map((comment) => comment.body),
   ];
+  let named = null;
   for (const text of trustedTexts) {
     for (const marker of parseMarkers(text)) {
-      if (marker.type === "test") {
-        const id = tryNormalizeTestId(marker.test);
-        if (id) return id;
-      }
+      if (marker.type !== "test" && marker.type !== "withdraw") continue;
+      const id = tryNormalizeTestId(marker.test);
+      if (!id) continue;
+      if (marker.type === "test") named ??= id;
+      else if (named === id) named = null;
     }
   }
-  return null;
+  return named;
 }
 
 function summarizeOccurrences(occurrences) {
@@ -273,6 +294,7 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
   const trusted = sortedTrustedComments(issue?.comments);
   const allOccurrences = [];
   let currentClaim = null;
+  let recurredMs = -Infinity;
 
   for (const comment of trusted) {
     const commentMs = Date.parse(comment.createdAt ?? "");
@@ -282,7 +304,10 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
           !allOccurrences.some((existing) => sameOccurrence(existing, marker))
         ) {
           allOccurrences.push(marker);
-          if (marker.recurrence === true) currentClaim = null;
+          if (marker.recurrence === true) {
+            currentClaim = null;
+            if (commentMs > recurredMs) recurredMs = commentMs;
+          }
         }
       } else if (
         marker.type === "claim" &&
@@ -294,9 +319,12 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
         const currentUntilMs = currentClaim
           ? Date.parse(currentClaim.until)
           : -Infinity;
+        const declaredMs =
+          typeof marker.at === "string" ? Date.parse(marker.at) : NaN;
+        const startMs = Number.isFinite(declaredMs) ? declaredMs : commentMs;
         if (
           !currentClaim ||
-          (Number.isFinite(commentMs) && currentUntilMs <= commentMs) ||
+          (Number.isFinite(startMs) && currentUntilMs <= startMs) ||
           currentClaim.holder === marker.holder
         ) {
           currentClaim = { holder: marker.holder, until: marker.until };
@@ -324,8 +352,15 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
   const isStale =
     Number.isFinite(staleRefMs) && nowMs - staleRefMs > THIRTY_DAYS_MS;
 
+  const reopenDue =
+    isClosed(issue) &&
+    !isStale &&
+    recurredMs > Date.parse(issue.closedAt ?? "");
+
   let status;
-  if (isClosed(issue)) {
+  if (reopenDue) {
+    status = "fix-due";
+  } else if (isClosed(issue)) {
     status = "closed";
   } else if (!test) {
     status = "untracked";
@@ -368,6 +403,7 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
     last: summary.last,
     claim,
     status,
+    reopenDue,
   };
 }
 
@@ -686,6 +722,13 @@ function buildAdoptComment(testId) {
   ].join("\n");
 }
 
+function buildWithdrawComment(testId, otherNumber) {
+  return [
+    `pstack no longer tracks this issue as the flake record for ${JSON.stringify(testId)}, because #${otherNumber} was named for the same test at the same moment.`,
+    formatMarker({ v: 1, type: "withdraw", test: testId }),
+  ].join("\n");
+}
+
 function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
   const lines = [];
   if (reopened) {
@@ -735,6 +778,9 @@ function readBackCounted(store, repo, number, carries) {
 const hasFlakeLabel = (issue) =>
   (issue.labels ?? []).some((label) => label.name.toLowerCase() === LABEL_NAME);
 
+const isTracked = (issue, testId) =>
+  hasFlakeLabel(issue) && extractTestId(issue) === testId;
+
 function adoptExistingIssue(store, repo, issue, testId) {
   const labeled = hasFlakeLabel(issue);
   const named = extractTestId(issue) === testId;
@@ -762,8 +808,8 @@ function adoptExistingIssue(store, repo, issue, testId) {
   return updated;
 }
 
-function refuseSecondIssue(store, repo, number, testId) {
-  const other = store
+function otherOpenIssue(store, repo, number, testId) {
+  return store
     .listIssues(repo)
     .find(
       (candidate) =>
@@ -771,11 +817,44 @@ function refuseSecondIssue(store, repo, number, testId) {
         !isClosed(candidate) &&
         extractTestId(candidate) === testId
     );
-  if (other) {
+}
+
+const closeOne = (number, other) =>
+  `Close #${number} or #${other}, then record the failed runs of the closed issue on the open one with record --issue`;
+
+// GitHub has no write that fails when another issue already names the test, so two commands can
+// each name one at the same moment. The command that sees the other issue after its own write
+// takes its own name back, which leaves at most one named issue however the two interleave.
+function adoptOnlyIssue(store, repo, issue, testId) {
+  const { number } = issue;
+  const quoted = JSON.stringify(testId);
+  const holder = otherOpenIssue(store, repo, number, testId);
+  if (holder) {
     throw failureError(
-      `issue #${other.number} already holds the record for ${JSON.stringify(testId)}, and one open issue holds the record for a test. Close #${number} or #${other.number}, then record the failed runs of the closed issue on the open one`
+      `issue #${holder.number} already holds the record for ${quoted}, and one open issue holds the record for a test. ${closeOne(number, holder.number)}`
     );
   }
+  if (isTracked(issue, testId)) return issue;
+
+  const adopted = adoptExistingIssue(store, repo, issue, testId);
+  const rival = otherOpenIssue(store, repo, number, testId);
+  if (!rival) return adopted;
+
+  store.addComment(repo, number, buildWithdrawComment(testId, rival.number));
+  if (extractTestId(store.getIssue(repo, number)) === testId) {
+    throw failureError(
+      `issue #${rival.number} was named for ${quoted} while this command ran, and GitHub did not take the comment that withdraws #${number}, so two open issues name the test. ${closeOne(number, rival.number)}`
+    );
+  }
+  const stillHeld = otherOpenIssue(store, repo, number, testId);
+  if (!stillHeld) {
+    throw failureError(
+      `issue #${rival.number} was named for ${quoted} while this command ran, and both adoptions are withdrawn. Run the same command again`
+    );
+  }
+  throw failureError(
+    `issue #${stillHeld.number} was named for ${quoted} while this command ran, so the adoption of #${number} is withdrawn. ${closeOne(number, stillHeld.number)}`
+  );
 }
 
 function pickMatchingIssue(issues, testId) {
@@ -916,8 +995,7 @@ function handleRecord(rest, store, deps) {
         `issue #${flagIssue} already tracks another test: ${existingTest}`
       );
     }
-    refuseSecondIssue(store, repo, flagIssue, testId);
-    issue = adoptExistingIssue(store, repo, issue, testId);
+    issue = adoptOnlyIssue(store, repo, issue, testId);
   } else {
     const existing = pickMatchingIssue(store.listIssues(repo), testId);
     if (existing) {
@@ -945,6 +1023,11 @@ function handleRecord(rest, store, deps) {
           "not planned",
           `Duplicate of #${lower.number}.`
         );
+        if (!isClosed(store.getIssue(repo, createdRef.number))) {
+          throw failureError(
+            `GitHub did not close #${createdRef.number}, which this command opened at the same moment as #${lower.number} for the same test. Close #${createdRef.number}, then run the same command again`
+          );
+        }
         issue = store.getIssue(repo, lower.number);
       } else {
         issue = adoptExistingIssue(
@@ -958,60 +1041,51 @@ function handleRecord(rest, store, deps) {
     }
   }
 
-  const beforeState = evaluateFlake(issue, nowDate);
-  if (beforeState.occurrences.some((o) => sameOccurrence(o, occurrence))) {
-    deps.write(
-      JSON.stringify(
-        formatRecordResult("duplicate", repo, issue, testId, beforeState, {
-          created,
-          reopened: false,
-          retried,
-        })
-      )
-    );
-    return 0;
-  }
+  const known = evaluateFlake(issue, nowDate).occurrences.find((o) =>
+    sameOccurrence(o, occurrence)
+  );
+  const afterClose =
+    isClosed(issue) && !startedBeforeClose(issue, startedAt ?? known?.at);
+  const reopened = known ? afterClose && known.recurrence === true : afterClose;
 
-  let reopened = false;
-  if (isClosed(issue)) {
-    const closedMs = issue.closedAt ? Date.parse(issue.closedAt) : NaN;
-    const startedMs = startedAt ? Date.parse(startedAt) : NaN;
-    const startedBeforeClose =
-      Number.isFinite(startedMs) &&
-      Number.isFinite(closedMs) &&
-      startedMs < closedMs;
-    if (!startedBeforeClose) {
-      store.reopenIssue(repo, issue.number);
-      if (isClosed(store.getIssue(repo, issue.number))) {
-        throw failureError(
-          `GitHub did not reopen ${issue.url}. Run the same command again`
-        );
-      }
-      reopened = true;
-      occurrence = { ...occurrence, recurrence: true };
+  // GitHub drops the close time when an issue reopens, so only the comment can carry the fact that
+  // the failure came after a close. It goes first, and the same command run again finishes a reopen
+  // that did not happen.
+  if (!known) {
+    occurrence = { ...occurrence, recurrence: reopened };
+    store.addComment(
+      repo,
+      issue.number,
+      buildOccurrenceComment(occurrence, { reopened, jobName, note })
+    );
+    issue = readBackCounted(
+      store,
+      repo,
+      issue.number,
+      (marker) =>
+        marker.type === "occurrence" && sameOccurrence(marker, occurrence)
+    );
+  }
+  if (reopened) {
+    store.reopenIssue(repo, issue.number);
+    issue = store.getIssue(repo, issue.number);
+    if (isClosed(issue)) {
+      throw failureError(
+        `GitHub did not reopen ${issue.url}. Run the same command again`
+      );
     }
   }
 
-  store.addComment(
-    repo,
-    issue.number,
-    buildOccurrenceComment(occurrence, { reopened, jobName, note })
-  );
-  const updatedIssue = readBackCounted(
-    store,
-    repo,
-    issue.number,
-    (marker) =>
-      marker.type === "occurrence" && sameOccurrence(marker, occurrence)
-  );
-  const afterState = evaluateFlake(updatedIssue, nowDate);
   deps.write(
     JSON.stringify(
-      formatRecordResult("recorded", repo, updatedIssue, testId, afterState, {
-        created,
-        reopened,
-        retried,
-      })
+      formatRecordResult(
+        known ? "duplicate" : "recorded",
+        repo,
+        issue,
+        testId,
+        evaluateFlake(issue, nowDate),
+        { created, reopened, retried }
+      )
     )
   );
   return 0;
@@ -1041,11 +1115,9 @@ function handleAdopt(rest, store, deps) {
       `issue #${issueNumber} already tracks another test: ${existingTest}`
     );
   }
-  refuseSecondIssue(store, repo, issueNumber, testId);
 
-  const result =
-    existingTest === testId && hasFlakeLabel(issue) ? "tracked" : "adopted";
-  const updatedIssue = adoptExistingIssue(store, repo, issue, testId);
+  const result = isTracked(issue, testId) ? "tracked" : "adopted";
+  const updatedIssue = adoptOnlyIssue(store, repo, issue, testId);
   const state = evaluateFlake(updatedIssue, nowDate);
   deps.write(
     JSON.stringify(
@@ -1122,7 +1194,13 @@ function handleClaim(rest, store, deps) {
   ).toISOString();
   const claimBody = [
     `Claimed by ${holder} until ${until}.`,
-    formatMarker({ v: 1, type: "claim", holder, until }),
+    formatMarker({
+      v: 1,
+      type: "claim",
+      holder,
+      until,
+      at: nowDate.toISOString(),
+    }),
   ].join("\n");
   store.addComment(repo, issueNumber, claimBody);
 
@@ -1189,7 +1267,26 @@ function formatListLine(entry, refWidth) {
   if (entry.status === "fixing" && entry.claim) {
     line += `  (${entry.claim.holder} until ${formatMinuteUtc(entry.claim.until)})`;
   }
+  if (entry.status === "duplicate") {
+    line += `  (same test as #${entry.duplicateOf})`;
+  }
+  if (entry.reopenDue) line += "  (closed on GitHub, reopen it)";
   return line;
+}
+
+function markDuplicates(states) {
+  const holders = new Map();
+  for (const state of [...states].sort((a, b) => a.number - b.number)) {
+    if (isClosed(state) || !state.test) continue;
+    const holder = holders.get(state.test);
+    if (holder === undefined) {
+      holders.set(state.test, state.number);
+    } else {
+      state.status = "duplicate";
+      state.duplicateOf = holder;
+    }
+  }
+  return states;
 }
 
 function handleList(rest, store, deps) {
@@ -1214,8 +1311,10 @@ function handleList(rest, store, deps) {
 
   const entries = [];
   for (const repo of repos) {
-    for (const issue of store.listIssues(repo)) {
-      const state = evaluateFlake(issue, nowDate, { since: sinceDate });
+    const states = store
+      .listIssues(repo)
+      .map((issue) => evaluateFlake(issue, nowDate, { since: sinceDate }));
+    for (const state of markDuplicates(states)) {
       if (sinceDate != null) {
         if (state.count > 0) entries.push({ repo, ...state });
       } else if (state.status !== "closed") {

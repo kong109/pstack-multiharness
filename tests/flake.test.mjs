@@ -38,6 +38,8 @@ function createFakeGitHub({
   const hooks = {};
   const calls = [];
 
+  const stamp = () => `${new Date(currentMs).toISOString().slice(0, 19)}Z`;
+
   function repoState(name) {
     if (!repos.has(name)) {
       repos.set(name, { nextNumber: 1, labels: new Set(), issues: [] });
@@ -64,11 +66,11 @@ function createFakeGitHub({
       body: partial.body ?? "",
       comments: (partial.comments ?? []).map((comment) => ({
         authorAssociation: comment.authorAssociation ?? "OWNER",
-        createdAt: comment.createdAt ?? new Date(currentMs).toISOString(),
+        createdAt: comment.createdAt ?? stamp(),
         body: comment.body ?? "",
       })),
       url: `https://github.com/${repoName}/issues/${number}`,
-      createdAt: partial.createdAt ?? new Date(currentMs).toISOString(),
+      createdAt: partial.createdAt ?? stamp(),
       closedAt: partial.closedAt ?? null,
       labels,
     };
@@ -240,10 +242,13 @@ function createFakeGitHub({
         if (!issue) {
           return { status: 1, stdout: "", stderr: `issue #${number} not found` };
         }
+        if (hooks.failComment) {
+          return { status: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" };
+        }
         hooks.beforeComment?.(repoName, issue);
         issue.comments.push({
           authorAssociation: viewerAssociation,
-          createdAt: new Date(currentMs).toISOString(),
+          createdAt: stamp(),
           body: input,
         });
         hooks.afterComment?.(issue);
@@ -283,13 +288,14 @@ function createFakeGitHub({
         if (!issue) {
           return { status: 1, stdout: "", stderr: `issue #${number} not found` };
         }
+        if (hooks.skipClose) return { status: 0, stdout: "", stderr: "" };
         issue.state = "CLOSED";
-        issue.closedAt = new Date(currentMs).toISOString();
+        issue.closedAt = stamp();
         const comment = flagValue(args, "--comment");
         if (comment) {
           issue.comments.push({
             authorAssociation: "OWNER",
-            createdAt: new Date(currentMs).toISOString(),
+            createdAt: stamp(),
             body: comment,
           });
         }
@@ -1967,7 +1973,7 @@ test("a failure after a close voids a claim made before the close", () => {
   expect(gate.stdout[0]).toStartWith("fixing");
 });
 
-test("adopt fails when GitHub does not apply the label, and record fails when GitHub does not reopen the issue", () => {
+test("adopt fails when GitHub does not apply the label, and record finishes a reopen that GitHub did not apply", () => {
   const fx = createFakeGitHub();
   fx.seedIssue("acme/app", { number: 50, title: "Flaky upload", body: "Seen once." });
   const adoptArgs = ["adopt", "--repo", "acme/app", "--issue", "50", "--test", "upload::retry"];
@@ -2023,19 +2029,30 @@ test("adopt fails when GitHub does not apply the label, and record fails when Gi
   expect(stillClosed.stderr[0]).toContain(
     "GitHub did not reopen https://github.com/acme/app/issues/60"
   );
-  expect(closedIssue.comments).toHaveLength(1);
+  expect(closedIssue.state).toBe("CLOSED");
+  expect(closedIssue.comments).toHaveLength(2);
+
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout[0]).toMatch(/^fix-due\s+acme\/app#60\s.+\(closed on GitHub, reopen it\)$/);
 
   fx.hooks.skipReopen = false;
   const reopened = fx.runJson(recordArgs);
   expect(reopened.code).toBe(0);
   expect(reopened.json).toMatchObject({
-    result: "recorded",
+    result: "duplicate",
     number: 60,
     reopened: true,
     occurrences: 2,
     status: "fix-due",
+    next: "fix",
   });
   expect(closedIssue.state).toBe("OPEN");
+  expect(closedIssue.comments).toHaveLength(2);
+
+  const again = fx.runJson(recordArgs);
+  expect(again.json).toMatchObject({ result: "duplicate", reopened: false, occurrences: 2 });
+  expect(fx.runCli(["list", "--repo", "acme/app"]).stdout[0]).not.toContain("closed on GitHub");
 });
 
 test("adopt and record --issue refuse a second open issue for a test that already has one", () => {
@@ -2076,4 +2093,271 @@ test("adopt and record --issue refuse a second open issue for a test that alread
   const afterClose = fx.runJson(["adopt", "--repo", "acme/app", "--issue", "2", "--test", "dup::test"]);
   expect(afterClose.code).toBe(0);
   expect(afterClose.json).toMatchObject({ result: "adopted", number: 2, test: "dup::test" });
+});
+
+test("a failure after a close stays one when the first attempt stops before its comment", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T13:00:00.000Z" });
+  fx.seedIssue("acme/app", {
+    number: 10,
+    title: "flake: suite/flaky",
+    state: "CLOSED",
+    closedAt: "2026-12-18T11:00:00.000Z",
+    createdAt: "2026-12-18T08:00:00.000Z",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: "suite/flaky" }),
+    comments: [
+      { createdAt: "2026-12-18T08:00:00.000Z", body: seededOccurrence(1, "2026-12-18T08:00:00.000Z") },
+      {
+        createdAt: "2026-12-18T09:30:00.000Z",
+        body: formatMarker({ v: 1, type: "claim", holder: "fix-lane-1", until: "2026-12-18T21:30:00.000Z" }),
+      },
+    ],
+  });
+  fx.addRun("acme/app", "3", {
+    event: "pull_request",
+    head_branch: "feat/y",
+    run_started_at: "2026-12-18T12:50:00Z",
+    updated_at: "2026-12-18T12:55:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [{ number: 99 }],
+  });
+  const recordArgs = ["record", "--test", "suite/flaky", "--url", "https://github.com/acme/app/actions/runs/3"];
+  const issue = fx.issues()[0];
+
+  fx.hooks.failComment = true;
+  const failed = fx.runCli(recordArgs);
+  expect(failed.code).toBe(1);
+  expect(failed.stderr[0]).toContain("HTTP 502");
+  expect(issue.state).toBe("CLOSED");
+  expect(issue.comments).toHaveLength(2);
+
+  fx.hooks.failComment = false;
+  const retried = fx.runJson(recordArgs);
+  expect(retried.code).toBe(0);
+  expect(retried.json).toMatchObject({
+    result: "recorded",
+    reopened: true,
+    occurrences: 2,
+    status: "fix-due",
+    holder: null,
+    next: "fix",
+  });
+  expect(issue.state).toBe("OPEN");
+  expect(fx.runCli(["list", "--gate", "--repo", "acme/app"]).code).toBe(3);
+});
+
+test("a claim made right after another holder's claim lapsed holds, though GitHub stamps the comment in whole seconds", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T10:00:00.500Z" });
+  fx.seedIssue("acme/app", {
+    number: 5,
+    title: "flake: lapse::edge",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: "lapse::edge" }),
+  });
+  const claim = (holder) => fx.runJson(["claim", "--repo", "acme/app", "--issue", "5", "--holder", holder]);
+
+  expect(claim("lane-a").json).toEqual({ result: "claimed", holder: "lane-a", until: "2026-12-18T22:00:00.500Z" });
+
+  fx.setNow("2026-12-18T22:00:00.400Z");
+  const early = claim("lane-b");
+  expect(early.code).toBe(3);
+  expect(early.json).toMatchObject({ result: "held", holder: "lane-a" });
+
+  fx.setNow("2026-12-18T22:00:00.700Z");
+  const late = claim("lane-b");
+  expect(late.code).toBe(0);
+  expect(late.json).toEqual({ result: "claimed", holder: "lane-b", until: "2026-12-19T10:00:00.700Z" });
+  expect(fx.issues()[0].comments.at(-1).createdAt).toBe("2026-12-18T22:00:00Z");
+  expect(fx.runCli(["list", "--repo", "acme/app"]).stdout[0]).toContain("(lane-b until 2026-12-19T10:00Z)");
+});
+
+test("two adoptions of two issues for one test at the same moment leave one issue named", () => {
+  const fx = createFakeGitHub();
+  fx.seedIssue("acme/app", { number: 5, title: "Flaky login" });
+  fx.seedIssue("acme/app", { number: 6, title: "Login fails sometimes" });
+  const adopt = (number) => ["adopt", "--repo", "acme/app", "--issue", String(number), "--test", "auth::login"];
+  const named = () => fx.issues().map((issue) => evaluateFlake(issue).test);
+
+  let other;
+  fx.hooks.beforeComment = () => {
+    delete fx.hooks.beforeComment;
+    other = fx.runJson(adopt(6));
+  };
+  const first = fx.runCli(adopt(5));
+  expect(other.json).toMatchObject({ result: "adopted", number: 6 });
+  expect(first.code).toBe(1);
+  expect(first.stdout).toEqual([]);
+  expect(first.stderr[0]).toContain(
+    'issue #6 was named for "auth::login" while this command ran, so the adoption of #5 is withdrawn. Close #5 or #6, then record the failed runs of the closed issue on the open one with record --issue'
+  );
+  expect(named()).toEqual([null, "auth::login"]);
+
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout[0]).toMatch(/^untracked\s+acme\/app#5\s/);
+
+  const refused = fx.runCli(adopt(5));
+  expect(refused.code).toBe(1);
+  expect(refused.stderr[0]).toContain('issue #6 already holds the record for "auth::login"');
+  expect(named()).toEqual([null, "auth::login"]);
+
+  fx.issues()[1].state = "CLOSED";
+  expect(fx.runJson(adopt(5)).json).toMatchObject({ result: "adopted", number: 5, test: "auth::login" });
+  expect(named()).toEqual(["auth::login", "auth::login"]);
+  expect(fx.runCli(["list", "--gate", "--repo", "acme/app"]).code).toBe(0);
+});
+
+test("two adoptions that each see the other are both withdrawn, and the next adoption holds", () => {
+  const fx = createFakeGitHub();
+  fx.seedIssue("acme/app", { number: 5, title: "Flaky login" });
+  fx.seedIssue("acme/app", { number: 6, title: "Login fails sometimes" });
+  const rival = fx.issues()[1];
+  const rivalWrites = (type) =>
+    rival.comments.push({
+      authorAssociation: "OWNER",
+      createdAt: "2026-12-18T12:00:00Z",
+      body: formatMarker({ v: 1, type, test: "auth::login" }),
+    });
+  fx.hooks.beforeComment = () => {
+    rival.labels.add("flake");
+    rivalWrites("test");
+    fx.hooks.beforeComment = () => {
+      delete fx.hooks.beforeComment;
+      rivalWrites("withdraw");
+    };
+  };
+  const adoptArgs = ["adopt", "--repo", "acme/app", "--issue", "5", "--test", "auth::login"];
+
+  const both = fx.runCli(adoptArgs);
+  expect(both.code).toBe(1);
+  expect(both.stdout).toEqual([]);
+  expect(both.stderr[0]).toContain(
+    'issue #6 was named for "auth::login" while this command ran, and both adoptions are withdrawn. Run the same command again'
+  );
+  expect(fx.issues().map((issue) => evaluateFlake(issue).test)).toEqual([null, null]);
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout).toContain("2 untracked");
+
+  expect(fx.runJson(adoptArgs).json).toMatchObject({ result: "adopted", number: 5, test: "auth::login" });
+  expect(fx.issues().map((issue) => evaluateFlake(issue).test)).toEqual(["auth::login", null]);
+});
+
+test("an adoption that GitHub does not let it take back fails, and the gate stops on the second issue", () => {
+  const fx = createFakeGitHub();
+  fx.seedIssue("acme/app", { number: 5, title: "Flaky login" });
+  fx.seedIssue("acme/app", { number: 6, title: "Login fails sometimes" });
+  const adopt = (number) => ["adopt", "--repo", "acme/app", "--issue", String(number), "--test", "auth::login"];
+  fx.hooks.beforeComment = () => {
+    delete fx.hooks.beforeComment;
+    fx.runJson(adopt(6));
+  };
+  fx.hooks.afterComment = (issue) => {
+    if (issue.comments.at(-1).body.includes('"type":"withdraw"')) issue.comments.pop();
+  };
+
+  const kept = fx.runCli(adopt(5));
+  expect(kept.code).toBe(1);
+  expect(kept.stdout).toEqual([]);
+  expect(kept.stderr[0]).toContain(
+    'issue #6 was named for "auth::login" while this command ran, and GitHub did not take the comment that withdraws #5, so two open issues name the test. Close #5 or #6'
+  );
+
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout[0]).toMatch(/^duplicate\s+acme\/app#6\s.+auth::login\s+\(same test as #5\)$/);
+  expect(gate.stdout).toContain("duplicate: close it, then record its failed runs on the issue that its line names");
+});
+
+test("record --issue takes back its adoption and records nothing when another issue is named at the same moment", () => {
+  const fx = createFakeGitHub();
+  fx.seedIssue("acme/app", { number: 5, title: "Flaky login" });
+  fx.seedIssue("acme/app", { number: 6, title: "Login fails sometimes" });
+  fx.addRun("acme/app", "9601", failedPullRequestRun());
+  fx.hooks.beforeComment = () => {
+    delete fx.hooks.beforeComment;
+    fx.runJson(["adopt", "--repo", "acme/app", "--issue", "6", "--test", "auth::login"]);
+  };
+
+  const recorded = fx.runCli([
+    "record",
+    "--issue",
+    "5",
+    "--test",
+    "auth::login",
+    "--url",
+    "https://github.com/acme/app/actions/runs/9601",
+  ]);
+  expect(recorded.code).toBe(1);
+  expect(recorded.stdout).toEqual([]);
+  expect(recorded.stderr[0]).toContain("so the adoption of #5 is withdrawn");
+  const [first, second] = fx.issues();
+  expect(evaluateFlake(first)).toMatchObject({ test: null, count: 0, status: "untracked" });
+  expect(evaluateFlake(second)).toMatchObject({ test: "auth::login", count: 0, status: "watch" });
+});
+
+test("record fails when GitHub does not close the duplicate issue that it opened", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "9101", failedPullRequestRun());
+  fx.hooks.beforeCreate = (repoName) => {
+    delete fx.hooks.beforeCreate;
+    fx.seedIssue(repoName, {
+      title: "flake: race::create",
+      labels: ["flake"],
+      body: formatMarker({ v: 1, type: "test", test: "race::create" }),
+    });
+  };
+  const recordArgs = ["record", "--test", "race::create", "--url", "https://github.com/acme/app/actions/runs/9101"];
+
+  fx.hooks.skipClose = true;
+  const unclosed = fx.runCli(recordArgs);
+  expect(unclosed.code).toBe(1);
+  expect(unclosed.stdout).toEqual([]);
+  expect(unclosed.stderr[0]).toContain(
+    "GitHub did not close #2, which this command opened at the same moment as #1 for the same test. Close #2, then run the same command again"
+  );
+  expect(fx.issues().map((issue) => [issue.state, issue.comments.length])).toEqual([
+    ["OPEN", 0],
+    ["OPEN", 0],
+  ]);
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout[0]).toMatch(/^duplicate\s+acme\/app#2\s.+\(same test as #1\)$/);
+
+  fx.issues()[1].state = "CLOSED";
+  expect(fx.runJson(recordArgs).json).toMatchObject({ result: "recorded", number: 1, created: false, occurrences: 1 });
+  expect(fx.runCli(["list", "--gate", "--repo", "acme/app"]).code).toBe(0);
+});
+
+test("list marks a second open issue for a test as a duplicate, in its own repository only", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
+  const named = (number, extra = {}) => ({
+    number,
+    title: `flake: dup::case ${number}`,
+    labels: ["flake"],
+    createdAt: "2026-12-18T08:00:00.000Z",
+    body: formatMarker({ v: 1, type: "test", test: "dup::case" }),
+    ...extra,
+  });
+  fx.seedIssue("acme/app", named(3, { state: "CLOSED", closedAt: "2026-12-18T09:00:00.000Z" }));
+  fx.seedIssue("acme/app", named(4));
+  fx.seedIssue("acme/app", named(9));
+  fx.seedIssue("acme/other", named(1));
+
+  const listed = fx.runJson(["list", "--json", "--gate", "--repo", "acme/app", "--repo", "acme/other"]);
+  expect(listed.code).toBe(3);
+  expect(listed.json.map((entry) => [entry.repo, entry.number, entry.status, entry.duplicateOf ?? null])).toEqual([
+    ["acme/app", 9, "duplicate", 4],
+    ["acme/app", 4, "watch", null],
+    ["acme/other", 1, "watch", null],
+  ]);
+
+  const text = fx.runCli(["list", "--repo", "acme/app", "--repo", "acme/other"]);
+  expect(text.code).toBe(0);
+  expect(text.stdout[0]).toMatch(/^duplicate\s+acme\/app#9\s+0 failures, 0 queue drops, 0 min, last never\s+dup::case\s+\(same test as #4\)$/);
+  expect(text.stdout.at(-1)).toBe("1 duplicate, 2 watch");
+
+  fx.issues().find((issue) => issue.number === 9).state = "CLOSED";
+  expect(fx.runCli(["list", "--gate", "--repo", "acme/app", "--repo", "acme/other"]).code).toBe(0);
 });

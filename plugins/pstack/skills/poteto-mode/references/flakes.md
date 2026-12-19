@@ -25,8 +25,8 @@ node /path/to/poteto-mode/scripts/flake.mjs record --test '<test id as the runne
 - When CI retried the test inside the job and the retry passed, pass the URL of that job and add `--kind retried`. The job did not fail, so the record adds no failed-run minutes.
 - When the test belongs to another repository that you maintain, such as a sibling project, pass `--repo` for that repository.
 - Record with an account that is an owner, a member, or a collaborator of the repository. The record reads issue text and comments from those accounts only, so an outside account cannot name a test, add a failure, or hold a claim. `record`, `adopt`, and `claim` exit `1` when GitHub does not count what they wrote.
-- Recording the same failure twice is safe. The second call prints `duplicate`.
-- One open issue holds the record for a test. `record --issue` and `adopt` refuse an issue when another open issue already names the test, and the message names that issue.
+- Recording the same failure twice is safe. The second call prints `duplicate`. When `record` exits `1` because GitHub refused a write, run the same command again. The second run finishes what the first left undone.
+- One open issue holds the record for a test. `record --issue` and `adopt` refuse an issue when another open issue already names the test, and the message names that issue. When two agents adopt two issues for one test at the same moment, the command that sees the other issue takes its own adoption back and exits `1`. Both commands can take theirs back, and then one agent runs its command again. An issue whose adoption was taken back lists as `untracked`.
 
 The result names what you do next. `"next":"rerun"` means rerun the failed job once and carry on. `"next":"fix"` means the test needs a fix now, so rerun the job once if it failed, and start the fix as the next section says. `"next":"none"` follows a failure that a retry hid and whose fix is not due, so carry on.
 
@@ -54,7 +54,7 @@ Who starts the fix depends on whom you report to.
 4. Prove the fix with the same loop. Run three passes for each one-in-N of the old failure rate, so a test that failed 1 run in 20 needs 60 passes in a row. A test that still failed at the old rate would fail in a loop that long 19 times out of 20. Run 100 passes when you could not measure the rate. Put both counts in the pull request.
 5. Close the flake issue from the pull request with `Closes #<n>`, and land the fix before feature pull requests.
 
-If the test fails again after the fix lands, `record` reopens the issue and a new fix is due at once. A claim from before the close no longer holds, so the new fix needs a new claim.
+If the test fails again after the fix lands, `record` reopens the issue and a new fix is due at once. A claim from before the close no longer holds, so the new fix needs a new claim. When GitHub does not reopen the issue, `record` exits `1`, and the issue lists as `fix-due` with the note `closed on GitHub` until the same command runs again or you reopen the issue. On an issue that a person reopened by hand, a claim that has not lapsed still holds.
 
 Never skip, ignore, retry, or loosen a test on your own to get past a flaky failure. When the cause resists a fix, bring the human the record and the cost from `flake.mjs list`. A project that allows quarantine says how in its house rules. Follow that rule exactly, and keep the flake issue open while the test is out of the gate.
 
@@ -70,8 +70,9 @@ Exit code `3` means at least one flaky test needs an action. Act on every line b
 
 | status | meaning | you do |
 | --- | --- | --- |
-| `fix-due` | a fix is due and nobody holds it | Claim it and start the fix now. |
+| `fix-due` | a fix is due and nobody holds it | Claim it and start the fix now. When the line says `closed on GitHub`, reopen the issue first. |
 | `untracked` | an issue has the `flake` label and no test id that counts | Adopt it with `flake.mjs adopt --issue <n> --test <id>`, then record each failed run that the issue cites. When `adopt` says that another open issue holds the test, close this issue and record its failed runs on that one. Close it when it names no test. |
+| `duplicate` | a second open issue names a test that a lower-numbered open issue holds | Close it, and record on the other issue each failed run that it cites. The commands leave a second issue open only when GitHub refuses a write or one of them stops part way. |
 | `stale` | no failure for 30 days | Close it. A new failure reopens it. |
 | `fixing` | a holder has claimed the fix | At the start of a run, check that the holder is still at work. Release a dead holder's claim and start the fix again. |
 | `watch` | one failure in the last 30 days | Nothing. |

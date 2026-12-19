@@ -357,6 +357,7 @@ When each lane ends in a pull request that you review and land, `lane wait` is n
 - Watch the status files and the pull requests with the [remote-lanes watcher](../remote-lanes/SKILL.md#monitor). Pass no SSH host when every lane is local.
 - Start the independent review of a pull request when its lane writes `CODE-READY`, while CI still runs. When a later `CODE-READY` names a new head, review only the new commits.
 - When a lane writes `FLAKE`, start the fix as the [flaky-test rules](../poteto-mode/references/flakes.md) say. Run their gate before each landing.
+- When a pull request line shows `retried=<n>`, record those failures with `flake.mjs retried --record <pr>` before anything else. CI reran those tests and passed, so no lane reports them.
 
 ## Rules
 

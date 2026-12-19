@@ -12,8 +12,7 @@ const MAX_TEST_ID = 300;
 const MAX_TITLE = 200;
 const MAX_UNTRACKED_TITLE = 80;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const DEFAULT_CLAIM_HOURS = 12;
-const MAX_CLAIM_HOURS = 168;
+const CLAIM_HOURS = 12;
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const GH_OUTPUT_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -28,7 +27,7 @@ const LIST_ISSUES_QUERY = `query($owner: String!, $name: String!, $label: String
     issues(first: 50, after: $after, labels: [$label], states: [OPEN, CLOSED], orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title state body url createdAt closedAt
+        number title state body url createdAt closedAt authorAssociation
         comments(first: 100) {
           pageInfo { hasNextPage }
           nodes { body createdAt authorAssociation }
@@ -229,14 +228,12 @@ function tryNormalizeTestId(raw) {
 }
 
 export function extractTestId(issue) {
-  for (const marker of parseMarkers(issue?.body || "")) {
-    if (marker.type === "test") {
-      const id = tryNormalizeTestId(marker.test);
-      if (id) return id;
-    }
-  }
-  for (const comment of sortedTrustedComments(issue?.comments)) {
-    for (const marker of parseMarkers(comment.body || "")) {
+  const trustedTexts = [
+    ...(TRUSTED_ASSOCIATIONS.has(issue?.authorAssociation) ? [issue.body] : []),
+    ...sortedTrustedComments(issue?.comments).map((comment) => comment.body),
+  ];
+  for (const text of trustedTexts) {
+    for (const marker of parseMarkers(text)) {
       if (marker.type === "test") {
         const id = tryNormalizeTestId(marker.test);
         if (id) return id;
@@ -285,6 +282,7 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
           !allOccurrences.some((existing) => sameOccurrence(existing, marker))
         ) {
           allOccurrences.push(marker);
+          if (marker.recurrence === true) currentClaim = null;
         }
       } else if (
         marker.type === "claim" &&
@@ -395,7 +393,7 @@ function createGitHubStore(gh) {
   }
 
   function getIssue(repo, number) {
-    return execJson([
+    const issue = execJson([
       "issue",
       "view",
       String(number),
@@ -404,6 +402,13 @@ function createGitHubStore(gh) {
       "--json",
       "number,title,state,body,comments,url,createdAt,closedAt,labels",
     ]);
+    const authorAssociation = exec([
+      "api",
+      `repos/${repo}/issues/${number}`,
+      "--jq",
+      ".author_association",
+    ]).trim();
+    return { ...issue, authorAssociation };
   }
 
   return {
@@ -731,18 +736,46 @@ const hasFlakeLabel = (issue) =>
   (issue.labels ?? []).some((label) => label.name.toLowerCase() === LABEL_NAME);
 
 function adoptExistingIssue(store, repo, issue, testId) {
-  if (!hasFlakeLabel(issue)) {
+  const labeled = hasFlakeLabel(issue);
+  const named = extractTestId(issue) === testId;
+  if (labeled && named) return issue;
+  if (!labeled) {
     store.ensureLabel(repo);
     store.addLabel(repo, issue.number);
   }
-  if (extractTestId(issue) === testId) return issue;
-  store.addComment(repo, issue.number, buildAdoptComment(testId));
-  return readBackCounted(
-    store,
-    repo,
-    issue.number,
-    (marker) => marker.type === "test" && marker.test === testId
-  );
+  if (!named) {
+    store.addComment(repo, issue.number, buildAdoptComment(testId));
+  }
+  const updated = named
+    ? store.getIssue(repo, issue.number)
+    : readBackCounted(
+        store,
+        repo,
+        issue.number,
+        (marker) => marker.type === "test" && marker.test === testId
+      );
+  if (!hasFlakeLabel(updated)) {
+    throw failureError(
+      `GitHub did not add the ${LABEL_NAME} label to ${updated.url}, and the record lists only labeled issues. Run the same command again`
+    );
+  }
+  return updated;
+}
+
+function refuseSecondIssue(store, repo, number, testId) {
+  const other = store
+    .listIssues(repo)
+    .find(
+      (candidate) =>
+        candidate.number !== number &&
+        !isClosed(candidate) &&
+        extractTestId(candidate) === testId
+    );
+  if (other) {
+    throw failureError(
+      `issue #${other.number} already holds the record for ${JSON.stringify(testId)}, and one open issue holds the record for a test. Close #${number} or #${other.number}, then record the failed runs of the closed issue on the open one`
+    );
+  }
 }
 
 function pickMatchingIssue(issues, testId) {
@@ -883,6 +916,7 @@ function handleRecord(rest, store, deps) {
         `issue #${flagIssue} already tracks another test: ${existingTest}`
       );
     }
+    refuseSecondIssue(store, repo, flagIssue, testId);
     issue = adoptExistingIssue(store, repo, issue, testId);
   } else {
     const existing = pickMatchingIssue(store.listIssues(repo), testId);
@@ -890,19 +924,20 @@ function handleRecord(rest, store, deps) {
       issue = store.getIssue(repo, existing.number);
     } else {
       store.ensureLabel(repo);
-      const title = issueTitle(testId);
-      const body = buildIssueBody(testId);
-      const createdRef = store.createIssue(repo, title, body);
-      const openMatches = store
+      const createdRef = store.createIssue(
+        repo,
+        issueTitle(testId),
+        buildIssueBody(testId)
+      );
+      const lower = store
         .listIssues(repo)
         .filter(
           (candidate) =>
-            !isClosed(candidate) && extractTestId(candidate) === testId
+            candidate.number < createdRef.number &&
+            !isClosed(candidate) &&
+            extractTestId(candidate) === testId
         )
-        .sort((a, b) => a.number - b.number);
-      const lower = openMatches.find(
-        (candidate) => candidate.number < createdRef.number
-      );
+        .sort((a, b) => a.number - b.number)[0];
       if (lower) {
         store.closeIssue(
           repo,
@@ -912,19 +947,12 @@ function handleRecord(rest, store, deps) {
         );
         issue = store.getIssue(repo, lower.number);
       } else {
-        const listed = openMatches.find(
-          (candidate) => candidate.number === createdRef.number
+        issue = adoptExistingIssue(
+          store,
+          repo,
+          store.getIssue(repo, createdRef.number),
+          testId
         );
-        issue = listed || {
-          number: createdRef.number,
-          url: createdRef.url,
-          title,
-          state: "OPEN",
-          createdAt: nowDate.toISOString(),
-          closedAt: null,
-          body,
-          comments: [],
-        };
         created = true;
       }
     }
@@ -954,6 +982,11 @@ function handleRecord(rest, store, deps) {
       startedMs < closedMs;
     if (!startedBeforeClose) {
       store.reopenIssue(repo, issue.number);
+      if (isClosed(store.getIssue(repo, issue.number))) {
+        throw failureError(
+          `GitHub did not reopen ${issue.url}. Run the same command again`
+        );
+      }
       reopened = true;
       occurrence = { ...occurrence, recurrence: true };
     }
@@ -1008,6 +1041,7 @@ function handleAdopt(rest, store, deps) {
       `issue #${issueNumber} already tracks another test: ${existingTest}`
     );
   }
+  refuseSecondIssue(store, repo, issueNumber, testId);
 
   const result =
     existingTest === testId && hasFlakeLabel(issue) ? "tracked" : "adopted";
@@ -1025,7 +1059,6 @@ function handleClaim(rest, store, deps) {
   const values = parseCommandArgs(rest, {
     issue: { type: "string" },
     holder: { type: "string" },
-    hours: { type: "string" },
     release: { type: "boolean", default: false },
     repo: { type: "string" },
   });
@@ -1036,14 +1069,6 @@ function handleClaim(rest, store, deps) {
   const issueNumber = parsePositiveInt(values.issue, "--issue");
   const holder = values.holder.trim();
   if (!holder) throw usageError("--holder must not be empty");
-
-  let hours = DEFAULT_CLAIM_HOURS;
-  if (values.hours !== undefined) {
-    hours = parsePositiveInt(values.hours, "--hours");
-    if (hours > MAX_CLAIM_HOURS) {
-      throw usageError(`--hours must be between 1 and ${MAX_CLAIM_HOURS}`);
-    }
-  }
 
   const repo =
     values.repo !== undefined ? validateRepo(values.repo) : store.currentRepo();
@@ -1057,16 +1082,27 @@ function handleClaim(rest, store, deps) {
   const state = evaluateFlake(issue, nowDate);
 
   if (values.release) {
-    if (state.claim && state.claim.holder === holder) {
-      const body = [
-        `Claim released by ${holder}.`,
-        formatMarker({ v: 1, type: "release", holder }),
-      ].join("\n");
-      store.addComment(repo, issueNumber, body);
-      deps.write(JSON.stringify({ result: "released" }));
+    if (state.claim?.holder !== holder) {
+      deps.write(JSON.stringify({ result: "not-held" }));
       return 0;
     }
-    deps.write(JSON.stringify({ result: "not-held" }));
+    const at = nowDate.toISOString();
+    store.addComment(
+      repo,
+      issueNumber,
+      [
+        `Claim released by ${holder}.`,
+        formatMarker({ v: 1, type: "release", holder, at }),
+      ].join("\n")
+    );
+    readBackCounted(
+      store,
+      repo,
+      issueNumber,
+      (marker) =>
+        marker.type === "release" && marker.holder === holder && marker.at === at
+    );
+    deps.write(JSON.stringify({ result: "released" }));
     return 0;
   }
 
@@ -1081,16 +1117,31 @@ function handleClaim(rest, store, deps) {
     return 3;
   }
 
-  const until = new Date(nowDate.getTime() + hours * 3_600_000).toISOString();
+  const until = new Date(
+    nowDate.getTime() + CLAIM_HOURS * 3_600_000
+  ).toISOString();
   const claimBody = [
     `Claimed by ${holder} until ${until}.`,
     formatMarker({ v: 1, type: "claim", holder, until }),
   ].join("\n");
   store.addComment(repo, issueNumber, claimBody);
 
-  const refreshed = store.getIssue(repo, issueNumber);
+  const refreshed = readBackCounted(
+    store,
+    repo,
+    issueNumber,
+    (marker) =>
+      marker.type === "claim" &&
+      marker.holder === holder &&
+      marker.until === until
+  );
   const after = evaluateFlake(refreshed, deps.now());
-  if (after.claim && after.claim.holder !== holder) {
+  if (!after.claim) {
+    throw failureError(
+      `the claim by ${holder} on ${refreshed.url} is not in effect, because a failure after a close came in. Run the same command again`
+    );
+  }
+  if (after.claim.holder !== holder) {
     deps.write(
       JSON.stringify({
         result: "held",
@@ -1102,11 +1153,7 @@ function handleClaim(rest, store, deps) {
   }
 
   deps.write(
-    JSON.stringify({
-      result: "claimed",
-      holder,
-      until: after.claim?.until ?? until,
-    })
+    JSON.stringify({ result: "claimed", holder, until: after.claim.until })
   );
   return 0;
 }

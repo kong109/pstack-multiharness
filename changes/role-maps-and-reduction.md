@@ -1,1 +1,0 @@
-The effort map now saves and applies user and project presets directly. Delegated coordinators have their own model and effort, independent of prose and escalation. The new `/reduce` skill compares simplifications through Arena using a separate runner panel and checks that behavior stays intact. New worktree names identify the project and, when applicable, the issue or PR.

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "pstack",
   "displayName": "pstack (Muse port)",
-  "version": "0.9.183",
+  "version": "0.9.184",
   "description": "Agent skills for Muse. Run parallel coding agents in Git worktrees, route tasks by model and reasoning effort, and verify fixes with tests and independent code review. Original pstack by Lauren Tan (poteto).",
   "compat": {
     "source": "native",

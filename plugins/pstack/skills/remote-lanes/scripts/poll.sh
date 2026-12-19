@@ -29,7 +29,7 @@ process_start() {
 }
 
 read_heartbeat() {
-  local dir="$1" ts interval pid start
+  local dir="$1" ts interval pid start cycle
   hb_age=0
   hb_limit=0
   hb_pid=""
@@ -37,6 +37,9 @@ read_heartbeat() {
   [ -f "$dir/poll-heartbeat" ] || return 1
   read -r ts interval pid start < "$dir/poll-heartbeat" || return 1
   [[ "$ts" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ && "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  if { read -r cycle < "$dir/poll-cycle.$pid"; } 2>/dev/null && [[ "$cycle" =~ ^[0-9]+$ ]]; then
+    ts="$cycle"
+  fi
   hb_age=$(( $(date +%s) - 10#$ts ))
   [ "$hb_age" -lt 0 ] && hb_age=0
   hb_limit=$(( 10#$interval * 3 ))
@@ -47,19 +50,26 @@ read_heartbeat() {
 
 watcher_process() {
   local pid="$1" start="$2" args
-  if ! ps -o args= -p "$$" >/dev/null 2>&1; then
-    kill -0 "$pid" 2>/dev/null
-    return
-  fi
-  args=$(ps -o args= -p "$pid" 2>/dev/null) || return 1
-  [[ "$args" == *"$script_name"* ]] || return 1
   [ -n "$start" ] || return 1
+  if ps -o args= -p "$$" >/dev/null 2>&1; then
+    args=$(ps -o args= -p "$pid" 2>/dev/null) || return 1
+    [[ "$args" == *"$script_name"* ]] || return 1
+  else
+    kill -0 "$pid" 2>/dev/null || return 1
+  fi
   [ "$start" = "$unknown_start" ] || [ "$(process_start "$pid")" = "$start" ]
+}
+
+exit_recorded() {
+  local dir="$1" pid start
+  exit_reason=""
+  { read -r _ exit_reason pid start < "$dir/poll-exit"; } 2>/dev/null || return 1
+  [ -n "$hb_pid" ] && [ "$pid" = "$hb_pid" ] && [ "$start" = "$hb_start" ]
 }
 
 watcher_live() {
   local dir="$1"
-  read_heartbeat "$dir" && [ ! -f "$dir/poll-exit" ] && [ "$hb_age" -lt "$hb_limit" ] && watcher_process "$hb_pid" "$hb_start"
+  read_heartbeat "$dir" && ! exit_recorded "$dir" && [ "$hb_age" -lt "$hb_limit" ] && watcher_process "$hb_pid" "$hb_start"
 }
 
 print_audit_order() {
@@ -71,7 +81,7 @@ print_audit_order() {
 }
 
 check_watcher() {
-  local dir="$1" age_mins reason=""
+  local dir="$1" age_mins
   if watcher_live "$dir"; then
     printf 'LIVE: last cycle %ss ago\n' "$hb_age"
     exit 0
@@ -79,9 +89,8 @@ check_watcher() {
   age_mins=$(( hb_age / 60 ))
   if [ ! -f "$dir/poll-heartbeat" ]; then
     printf 'STALE: no watcher has run in %s\n' "$dir"
-  elif [ -f "$dir/poll-exit" ]; then
-    read -r _ reason < "$dir/poll-exit" || true
-    printf 'STALE: last cycle %sm ago. The watcher exited after %s and was not started again.\n' "$age_mins" "$reason"
+  elif exit_recorded "$dir"; then
+    printf 'STALE: last cycle %sm ago. The watcher exited after %s and was not started again.\n' "$age_mins" "$exit_reason"
   else
     printf 'STALE: last cycle %sm ago. The watcher stopped without exiting.\n' "$age_mins"
   fi
@@ -144,9 +153,14 @@ write_heartbeat() {
   printf '%s %s %s %s\n' "$(date +%s)" "$interval" "$$" "$self_start" > "$tmp" && mv "$tmp" "$state_dir/poll-heartbeat"
 }
 
+write_cycle() {
+  local tmp="$state_dir/poll-cycle.tmp.$$"
+  printf '%s\n' "$(date +%s)" > "$tmp" && mv "$tmp" "$state_dir/poll-cycle.$$"
+}
+
 write_exit() {
   local reason="$1" tmp="$state_dir/poll-exit.tmp.$$"
-  printf '%s %s\n' "$(date +%s)" "$reason" > "$tmp" && mv "$tmp" "$state_dir/poll-exit"
+  printf '%s %s %s %s\n' "$(date +%s)" "$reason" "$$" "$self_start" > "$tmp" && mv "$tmp" "$state_dir/poll-exit"
 }
 
 lock_start() {
@@ -170,11 +184,15 @@ lock_start() {
 }
 
 claim_state() {
-  local result=0
+  local result=0 cycle
   lock_start || return 1
   if watcher_live "$state_dir"; then
     result=2
-  elif ! { printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" && rm -f "$state_dir/poll-exit" && write_heartbeat; }; then
+  elif printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" && rm -f "$state_dir/poll-exit" && write_cycle && write_heartbeat; then
+    for cycle in "$state_dir"/poll-cycle.[0-9]*; do
+      [ "$cycle" = "$state_dir/poll-cycle.$$" ] || rm -f "$cycle"
+    done
+  else
     result=1
   fi
   rm -f "$state_dir/poll-start"
@@ -197,32 +215,19 @@ yield_if_replaced() {
 }
 
 write_exit_or_yield() {
-  local reason="$1" written
   trap '' TERM HUP INT
-  lock_start || die
-  if replaced; then
-    rm -f "$state_dir/poll-start"
-    yield
-  fi
-  { [ "$#" -lt 2 ] || printf '%s\n' "$2" > "$state_dir/poll-prev"; } && write_exit "$reason"
-  written=$?
-  rm -f "$state_dir/poll-start"
-  [ "$written" -eq 0 ] || die
+  yield_if_replaced
+  { [ "$#" -lt 2 ] || printf '%s\n' "$2" > "$state_dir/poll-prev"; } && write_exit "$1" && return
+  die
 }
 
 stop_on_signal() {
-  local taken_over=0
   trap '' TERM HUP INT
   [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
-  if lock_start; then
-    if ! replaced; then
-      write_exit "SIG$1"
-    elif watcher_live "$state_dir"; then
-      taken_over=1
-    fi
-    rm -f "$state_dir/poll-start"
-  fi
-  if [ "$taken_over" -eq 1 ]; then
+  if ! replaced; then
+    write_exit "SIG$1"
+    print_not_watching
+  elif watcher_live "$state_dir"; then
     printf 'ALREADY WATCHING pid %s\n' "$hb_pid"
   else
     print_not_watching
@@ -365,7 +370,7 @@ prev_key=$(printf '%s\n' "$prev_snap" | wake_key)
 end_ts=$(( $(date +%s) + max_mins * 60 ))
 while [ "$(date +%s)" -lt "$end_ts" ]; do
   yield_if_replaced
-  write_heartbeat || die
+  write_cycle || die
   cur_snap=$(snap "$@")
   yield_if_replaced
   if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ] || [ -n "$(turned_green)" ]; then

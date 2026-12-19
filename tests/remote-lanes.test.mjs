@@ -336,8 +336,10 @@ HOME="$fake_home" "$@"
 
   function ageHeartbeat(sb, seconds) {
     const hbPath = join(sb.stateDir, "poll-heartbeat");
-    const [ts, ...rest] = readFileSync(hbPath, "utf8").trim().split(/\s+/);
-    writeFileSync(hbPath, `${Number(ts) - seconds} ${rest.join(" ")}\n`, "utf8");
+    const [ts, interval, pid, ...rest] = readFileSync(hbPath, "utf8").trim().split(/\s+/);
+    const aged = Number(ts) - seconds;
+    writeFileSync(hbPath, `${[aged, interval, pid, ...rest].join(" ")}\n`, "utf8");
+    writeFileSync(join(sb.stateDir, `poll-cycle.${pid}`), `${aged}\n`, "utf8");
   }
 
   function holdSleep(sb, interval) {
@@ -373,6 +375,23 @@ exec "$real" "$@"
 `,
     );
     return offset;
+  }
+
+  function holdWrite(sb) {
+    const gate = join(sb.root, "write-gate");
+    writeExecutable(
+      join(sb.binDir, "mv"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v mv)
+pause=$(PATH="\${PATH#*:}" command -v sleep)
+if [ "\${1##*/}" = "$(cat ${JSON.stringify(gate)} 2>/dev/null)" ]; then
+  : > ${JSON.stringify(`${gate}.held`)}
+  while [ -e ${JSON.stringify(gate)} ]; do "$pause" 0.05; done
+fi
+exec "$real" "$@"
+`,
+    );
+    return gate;
   }
 
   test("detects new lines in remote ~/lanes/*.status files and prints diff", () => {
@@ -1226,7 +1245,9 @@ exec "$real" "$@"
     expect(ended.stuck.stdout).toMatch(
       /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 5 1\n$/,
     );
-    expect(readFileSync(join(ended.sb.stateDir, "poll-exit"), "utf8")).toMatch(/^\d+ NO-CHANGE\n$/);
+    expect(readFileSync(join(ended.sb.stateDir, "poll-exit"), "utf8")).toMatch(
+      new RegExp(`^\\d+ NO-CHANGE ${short.pid} \\S+\\n$`),
+    );
   }, 30000);
 
   test("a watcher that another one replaced while it slept writes no exit record at a signal or at its time limit", async () => {
@@ -1337,6 +1358,87 @@ exec "$real" "$@"
     expect(own.stdout).toMatch(/^LIVE: /);
     expect(own.status).toBe(0);
   }, 60000);
+
+  test("where ps cannot print a command line, a heartbeat without the start of its process, or with another start, is STALE", () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    writeExecutable(join(sb.binDir, "ps"), "#!/usr/bin/env bash\nexit 1\n");
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+
+    const other = spawn("sleep", ["30"], { stdio: "ignore" });
+    pollChildren.push(other);
+    for (const identity of [`${other.pid}`, `${other.pid} tick1`]) {
+      writeFileSync(join(sb.stateDir, "poll-heartbeat"), `${Math.floor(Date.now() / 1000)} 60 ${identity}\n`, "utf8");
+      rmSync(join(sb.stateDir, "poll-exit"));
+      const check = checkWatcher(sb);
+      expect(check.stdout).toMatch(/^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/);
+      expect(check.status).toBe(1);
+      expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+    }
+  }, 20000);
+
+  test("a watcher that another one replaces between its check and its cycle write leaves the state to the new one", async () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+    const sleepGate = holdSleep(sb, "7");
+    const writeGate = holdWrite(sb);
+    const first = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    ageHeartbeat(sb, 1000);
+    writeFileSync(writeGate, `poll-cycle.tmp.${first.child.pid}`, "utf8");
+    rmSync(sleepGate);
+    await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its cycle write", 15000);
+
+    const second = startWatcher(sb, ["5", "30"]);
+    await until(() => heartbeatPid(sb) === second.child.pid, "the second watcher to take the state", 15000);
+    rmSync(writeGate);
+    expect(await Promise.race([first.exited, pause(8000).then(() => "still running")])).toBe(0);
+    expect(first.stdout).toBe(`ALREADY WATCHING pid ${second.child.pid}\n`);
+    expect(heartbeatPid(sb)).toBe(second.child.pid);
+    expect(second.child.exitCode).toBeNull();
+    expect(existsSync(join(sb.stateDir, "poll-exit"))).toBe(false);
+    const check = checkWatcher(sb);
+    expect(check.stdout).toMatch(/^LIVE: last cycle \d+s ago\n$/);
+    expect(check.status).toBe(0);
+  }, 60000);
+
+  test("an exit record that a replaced watcher writes late does not hide the watcher that runs", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const sleepGate = holdSleep(sb, "7");
+    const writeGate = holdWrite(sb);
+    const first = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    writeFileSync(writeGate, `poll-exit.tmp.${first.child.pid}`, "utf8");
+    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    rmSync(sleepGate);
+    await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its exit record", 15000);
+    ageHeartbeat(sb, 1000);
+
+    const second = startWatcher(sb, ["5", "30"]);
+    await until(() => heartbeatPid(sb) === second.child.pid, "the second watcher to take the state", 25000);
+    rmSync(writeGate);
+    expect(await first.exited).toBe(0);
+    expect(first.stdout).toMatch(/^CHANGED at /);
+    expect(first.stdout).toContain("NOT WATCHING NOW. Start the watcher again before you act on this:");
+
+    const check = checkWatcher(sb);
+    expect(check.stdout).toMatch(/^LIVE: last cycle \d+s ago\n$/);
+    expect(check.status).toBe(0);
+    expect(runWatcher(sb, ["5", "30"]).stdout).toBe(`ALREADY WATCHING pid ${second.child.pid}\n`);
+    expect(second.child.exitCode).toBeNull();
+    expect(readFileSync(join(sb.stateDir, "poll-exit"), "utf8")).toMatch(
+      new RegExp(`^\\d+ CHANGED ${first.child.pid} \\S+\\n$`),
+    );
+
+    second.child.kill("SIGTERM");
+    expect(await second.exited).toBe(143);
+    const after = checkWatcher(sb);
+    expect(after.stdout).toContain("The watcher exited after SIGTERM and was not started again.");
+    expect(after.status).toBe(1);
+  }, 90000);
 });
 
 describe("remote-rex.sh behavior", () => {

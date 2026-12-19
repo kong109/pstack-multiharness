@@ -127,6 +127,54 @@ test("schedule prints schedule_task arguments that run this script on this run",
   expect(() => schedule(run, { every: "0" })).toThrow("--every");
 });
 
+const pollScript = fileURLToPath(new URL("../plugins/pstack/skills/remote-lanes/scripts/poll.sh", import.meta.url));
+const flakeScript = fileURLToPath(new URL("../plugins/pstack/skills/poteto-mode/scripts/flake.mjs", import.meta.url));
+const flakesDoc = fileURLToPath(new URL("../plugins/pstack/skills/poteto-mode/references/flakes.md", import.meta.url));
+
+test("the tick checks the watcher and runs the flake gate only when schedule is given them", () => {
+  const plain = schedule(run).prompt.split("\n");
+  expect(plain).toHaveLength(6);
+  expect(plain[5]).toBe(
+    "5. Record each action in the run's decision trail. If every line is OK and none is PENDING, reply in one line and end the turn.",
+  );
+  expect(plain.join("\n")).not.toContain("poll.sh");
+  expect(plain.join("\n")).not.toContain("flake.mjs");
+
+  const watch = join(root, "watch state");
+  const full = schedule(run, { watcher: watch, "flake-repo": ["owner/app", "owner/lib"] }).prompt.split("\n");
+  expect(full).toHaveLength(8);
+  expect(full[5]).toStartWith(`5. Run \`bash '${pollScript}' --check '${watch}'\`. On STALE, `);
+  expect(full[6]).toStartWith(
+    `6. Run \`node '${flakeScript}' list --gate --repo owner/app --repo owner/lib\`. On exit code 3, `,
+  );
+  expect(full[6]).toContain(`'${flakesDoc}'`);
+  expect(full[7]).toBe(
+    "7. Record each action in the run's decision trail. If every line is OK, none is PENDING, the watcher is LIVE, and the flake gate exits 0, reply in one line and end the turn.",
+  );
+  for (const path of [pollScript, flakeScript, flakesDoc]) expect(existsSync(path)).toBe(true);
+
+  const watcherOnly = schedule(run, { watcher: watch }).prompt.split("\n");
+  expect(watcherOnly).toHaveLength(7);
+  expect(watcherOnly[6]).toContain("If every line is OK, none is PENDING, and the watcher is LIVE, reply");
+
+  expect(() => schedule(run, { "flake-repo": ["owner app"] })).toThrow("--flake-repo");
+  expect(() => schedule(run, { "flake-repo": ["owner/app; rm"] })).toThrow("--flake-repo");
+});
+
+test.skipIf(process.platform === "win32")("the watcher command that the tick prints runs and reports a watcher that never started", () => {
+  const watch = join(root, "watch state");
+  const out = spawnSync("node", [script, "schedule", run, "--watcher", watch, "--flake-repo", "owner/app"], {
+    encoding: "utf8",
+    env: process.env,
+  });
+  expect(out.status).toBe(0);
+  const step = JSON.parse(out.stdout).prompt.split("\n")[5];
+  const command = step.slice(step.indexOf("`") + 1, step.indexOf("`", step.indexOf("`") + 1));
+  const checked = spawnSync("bash", ["-c", command], { encoding: "utf8" });
+  expect(checked.status).toBe(1);
+  expect(checked.stdout).toContain(`STALE: no watcher has run in ${watch}`);
+});
+
 test("the tick prompt keeps a $ in the run directory literal and refuses a single quote", () => {
   const dollar = join(root, "watch $UNSET run");
   expect(schedule(dollar).prompt).toContain(` check '${dollar}'`);

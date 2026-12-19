@@ -106,5 +106,5 @@ The record of the verdict that the reviewer account posted on the PR.
 - `decision`: a call the human should confirm or reverse.
 - `risk`: something that could break later.
 - `follow-up`: work left for another PR or issue.
-- `flake`: a test that failed only under load.
+- `flake`: a flaky test that failed in this round. Set `link` to its flake issue, and say in `text` when the record answered `"next":"fix"`.
 - `deferred`: a finding left unfixed on purpose. The deck adds every `consider` finding from a passing verdict here on its own.

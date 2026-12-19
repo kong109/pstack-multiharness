@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -110,14 +111,91 @@ function makeTempDir(prefix) {
 }
 
 describe("poll.sh behavior", () => {
-  function setupPollSandbox({ laneStatusOutput, captureByHandle = {}, sshHosts = {}, failSshHosts = new Set() }) {
+  const pollChildren = [];
+  afterEach(() => {
+    for (const child of pollChildren.splice(0)) {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }
+  });
+
+  function setupPollSandbox({
+    laneStatusOutput,
+    captureByHandle = {},
+    localFiles = {},
+    sshHosts = {},
+    failSshHosts = new Set(),
+    ghState = null,
+    stateDirName = "state",
+  }) {
     const root = makeTempDir("remote-lanes-poll-");
     const binDir = join(root, "bin");
-    const stateDir = join(root, "state");
+    const stateDir = join(root, stateDirName);
     const projDir = join(root, "proj");
+    const localHome = join(root, "home");
     const captureLog = join(root, "capture.log");
+    const laneGate = join(root, "lane-gate");
+    const ghLog = join(root, "gh.log");
+    const ghStatePath = join(root, "gh-state.json");
     mkdirSync(binDir, { recursive: true });
     mkdirSync(projDir, { recursive: true });
+    mkdirSync(localHome, { recursive: true });
+
+    if (Object.keys(localFiles).length > 0) {
+      const localLanesDir = join(localHome, "lanes");
+      mkdirSync(localLanesDir, { recursive: true });
+      for (const [name, body] of Object.entries(localFiles)) {
+        writeFileSync(join(localLanesDir, name), body, "utf8");
+      }
+    }
+
+    if (ghState !== null) {
+      writeFileSync(ghStatePath, JSON.stringify(ghState), "utf8");
+    }
+
+    writeExecutable(
+      join(binDir, "gh"),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(ghLog)}, JSON.stringify(args) + "\\n");
+if (!fs.existsSync(${JSON.stringify(ghStatePath)})) {
+  process.stderr.write("no gh fixture\\n");
+  process.exit(1);
+}
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(ghStatePath)}, "utf8"));
+if (args[0] === "api" && args[1] === "graphql") {
+  let owner = "";
+  let repo = "";
+  let pr = "";
+  for (let i = 2; i < args.length; i++) {
+    if ((args[i] === "-f" || args[i] === "-F") && args[i + 1]) {
+      const pair = args[++i];
+      if (pair.startsWith("owner=")) owner = pair.slice(6);
+      else if (pair.startsWith("repo=")) repo = pair.slice(5);
+      else if (pair.startsWith("pr=")) pr = pair.slice(3);
+    }
+  }
+  const key = owner + "/" + repo + "#" + pr;
+  const pullRequest = state.graphqlByKey && state.graphqlByKey[key];
+  if (!pullRequest) {
+    process.stderr.write("not found: " + key + "\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ data: { repository: { pullRequest } } }));
+  process.exit(0);
+}
+if (args[0] === "api" && typeof args[1] === "string" && args[1].startsWith("repos/")) {
+  const parts = args[1].split("/");
+  const repoKey = parts[1] + "/" + parts[2];
+  const runs = state.runsByRepo && state.runsByRepo[repoKey];
+  process.stdout.write(JSON.stringify(runs || { workflow_runs: [] }));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    );
 
     const captureMapPath = join(root, "captures.json");
     writeFileSync(captureMapPath, JSON.stringify(captureByHandle), "utf8");
@@ -130,6 +208,10 @@ describe("poll.sh behavior", () => {
 cmd="$1"
 shift
 if [ "$cmd" = "status" ]; then
+  if [ -e ${JSON.stringify(laneGate)} ]; then
+    : > ${JSON.stringify(`${laneGate}.held`)}
+    while [ -e ${JSON.stringify(laneGate)} ]; do sleep 0.1; done
+  fi
   cat ${JSON.stringify(statusPath)}
   exit 0
 fi
@@ -180,8 +262,137 @@ HOME="$fake_home" "$@"
 `,
     );
 
-    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
-    return { root, stateDir, projDir, captureLog, homesDir, env };
+    const env = { ...process.env, HOME: localHome, PATH: `${binDir}:${process.env.PATH}` };
+    return { root, binDir, stateDir, projDir, localHome, captureLog, laneGate, ghLog, ghStatePath, homesDir, env };
+  }
+
+  function openPr(overrides = {}) {
+    return {
+      number: 42,
+      url: "https://github.com/org/app/pull/42",
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: "abc1234000000000000000000000000000000000",
+      baseRefName: "main",
+      reviewDecision: "APPROVED",
+      mergeCommit: null,
+      autoMergeRequest: null,
+      mergeQueueEntry: null,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+      timelineItems: { nodes: [] },
+      ...overrides,
+    };
+  }
+
+  function setPr(sb, value) {
+    writeFileSync(sb.ghStatePath, JSON.stringify({ graphqlByKey: { "org/app#42": value } }), "utf8");
+  }
+
+  function checkState(overrides) {
+    return { commits: { nodes: [{ commit: { statusCheckRollup: { state: overrides } } }] } };
+  }
+
+  function startWatcher(sb, args, command = "bash", commandArgs = [pollScript]) {
+    const child = spawn(command, [...commandArgs, sb.stateDir, sb.projDir, "wave-", ...args], {
+      env: sb.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    pollChildren.push(child);
+    const run = { child, stdout: "" };
+    child.stdout.on("data", (chunk) => {
+      run.stdout += chunk;
+    });
+    run.exited = new Promise((done) => child.once("exit", (code) => done(code)));
+    return run;
+  }
+
+  function runWatcher(sb, args) {
+    return spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", ...args], {
+      env: sb.env,
+      encoding: "utf8",
+      timeout: 15000,
+    });
+  }
+
+  function checkWatcher(sb) {
+    return spawnSync("bash", [pollScript, "--check", sb.stateDir], { env: sb.env, encoding: "utf8" });
+  }
+
+  function heartbeatPid(sb) {
+    const hbPath = join(sb.stateDir, "poll-heartbeat");
+    if (!existsSync(hbPath)) return null;
+    return Number(readFileSync(hbPath, "utf8").trim().split(/\s+/)[2]);
+  }
+
+  async function until(condition, what, timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (condition()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  }
+
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function ageHeartbeat(sb, seconds) {
+    const hbPath = join(sb.stateDir, "poll-heartbeat");
+    const [ts, interval, pid, ...rest] = readFileSync(hbPath, "utf8").trim().split(/\s+/);
+    const aged = Number(ts) - seconds;
+    writeFileSync(hbPath, `${[aged, interval, pid, ...rest].join(" ")}\n`, "utf8");
+    writeFileSync(join(sb.stateDir, `poll-cycle.${pid}`), `${aged}\n`, "utf8");
+  }
+
+  function holdSleep(sb, interval) {
+    const gate = join(sb.root, "sleep-gate");
+    writeFileSync(gate, "", "utf8");
+    writeExecutable(
+      join(sb.binDir, "sleep"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v sleep)
+printf '%s\\n' "$1" >> ${JSON.stringify(`${gate}.log`)}
+if [ "$1" = ${JSON.stringify(interval)} ] && [ -e ${JSON.stringify(gate)} ]; then
+  : > ${JSON.stringify(`${gate}.held`)}
+  while [ -e ${JSON.stringify(gate)} ]; do "$real" 0.05; done
+  exit 0
+fi
+exec "$real" "$@"
+`,
+    );
+    return gate;
+  }
+
+  function shiftClock(sb) {
+    const offset = join(sb.root, "clock-offset");
+    writeExecutable(
+      join(sb.binDir, "date"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v date)
+if [ "\${1:-}" = "+%s" ] && [ -f ${JSON.stringify(offset)} ]; then
+  printf '%s\\n' "$(( $("$real" +%s) + $(cat ${JSON.stringify(offset)}) ))"
+  exit 0
+fi
+exec "$real" "$@"
+`,
+    );
+    return offset;
+  }
+
+  function holdWrite(sb) {
+    const gate = join(sb.root, "write-gate");
+    writeExecutable(
+      join(sb.binDir, "mv"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v mv)
+pause=$(PATH="\${PATH#*:}" command -v sleep)
+if [ "\${1##*/}" = "$(cat ${JSON.stringify(gate)} 2>/dev/null)" ]; then
+  : > ${JSON.stringify(`${gate}.held`)}
+  while [ -e ${JSON.stringify(gate)} ]; do "$pause" 0.05; done
+fi
+exec "$real" "$@"
+`,
+    );
+    return gate;
   }
 
   test("detects new lines in remote ~/lanes/*.status files and prints diff", () => {
@@ -277,7 +488,7 @@ HOME="$fake_home" "$@"
     });
     expect(zero.status).toBe(0);
     expect(zero.stderr).toBe("");
-    expect(zero.stdout).toMatch(/^NO CHANGE after 0m at \d{2}:\d{2}\n$/);
+    expect(zero.stdout).toMatch(/^NO CHANGE after 0m at \d{2}:\d{2}\nNOT WATCHING NOW\./);
   });
 
   test("reports WAITING only for exact waiting status and ignores working, done, stalled, and -", () => {
@@ -385,18 +596,987 @@ HOME="$fake_home" "$@"
   });
 
   test("exits 2 on missing arguments and exits 0 with NO CHANGE when MAX=0", () => {
-    const bad = spawnSync("bash", [pollScript, "/tmp/state", "/tmp/proj"], { encoding: "utf8" });
+    const sb = setupPollSandbox({ laneStatusOutput: "" });
+    const bad = spawnSync("bash", [pollScript, "/tmp/state", "/tmp/proj"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
     expect(bad.status).toBe(2);
     expect(bad.stderr).toContain("Usage:");
 
-    const sb = setupPollSandbox({ laneStatusOutput: "" });
     const zero = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "0", "1"], {
       env: sb.env,
       encoding: "utf8",
     });
     expect(zero.status).toBe(0);
-    expect(zero.stdout).toMatch(/^NO CHANGE after 0m at \d{2}:\d{2}\n$/);
+    expect(zero.stdout).toMatch(/^NO CHANGE after 0m at \d{2}:\d{2}\nNOT WATCHING NOW\./);
   });
+
+  test("reads local ~/lanes/*.status files without an SSH host and wakes on new lines", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-local.status": "START\n" },
+    });
+
+    const first = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain("> local:wave-local.status START");
+
+    writeFileSync(
+      join(sb.localHome, "lanes", "wave-local.status"),
+      "START\nDONE\n",
+      "utf8",
+    );
+    const second = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toContain("> local:wave-local.status DONE");
+    expect(second.stdout).not.toContain("> local:wave-local.status START");
+  });
+
+  test("collects PR URLs under PRS: and wakes when a PR transitions from queued to dropped", () => {
+    const queuedPr = {
+      number: 42,
+      url: "https://github.com/org/app/pull/42",
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: "abc1234000000000000000000000000000000000",
+      baseRefName: "main",
+      reviewDecision: "APPROVED",
+      mergeCommit: null,
+      autoMergeRequest: null,
+      mergeQueueEntry: { position: 1, state: "QUEUED" },
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+      timelineItems: { nodes: [] },
+    };
+    const droppedPr = {
+      ...queuedPr,
+      mergeQueueEntry: null,
+      timelineItems: {
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-18T03:00:00Z" },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-18T03:05:00Z", reason: "failed_checks" },
+        ],
+      },
+    };
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: {
+        "wave-1.status":
+          "PR https://github.com/org/app/pull/42\nLANDING https://github.com/org/app/pull/42\n",
+      },
+      ghState: {
+        graphqlByKey: { "org/app#42": queuedPr },
+        runsByRepo: {
+          "org/app": {
+            workflow_runs: [
+              {
+                head_branch: "gh-readonly-queue/main/pr-42-xyz",
+                conclusion: "failure",
+                created_at: "2026-12-18T03:03:00Z",
+                html_url: "https://github.com/org/app/actions/runs/901",
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const first = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain("> PRS:");
+    expect(first.stdout).toContain(
+      "> pr org/app#42 state=open head=abc1234 ci=success review=approved queue=queued",
+    );
+    expect(readFileSync(sb.ghLog, "utf8").trim().split("\n")).toHaveLength(1);
+
+    writeFileSync(
+      sb.ghStatePath,
+      JSON.stringify({
+        graphqlByKey: { "org/app#42": droppedPr },
+        runsByRepo: {
+          "org/app": {
+            workflow_runs: [
+              {
+                head_branch: "gh-readonly-queue/main/pr-42-xyz",
+                conclusion: "failure",
+                created_at: "2026-12-18T03:03:00Z",
+                html_url: "https://github.com/org/app/actions/runs/901",
+              },
+            ],
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const second = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toContain(
+      "< pr org/app#42 state=open head=abc1234 ci=success review=approved queue=queued",
+    );
+    expect(second.stdout).toContain(
+      "> pr org/app#42 state=open head=abc1234 ci=success review=approved queue=dropped reason=failed_checks at=2026-12-18T03:05:00Z run=https://github.com/org/app/actions/runs/901",
+    );
+  });
+
+  test("never invokes gh when status lines contain no pull request URL", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",
+      localFiles: { "wave-1.status": "START\nDONE\n" },
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(existsSync(sb.ghLog)).toBe(false);
+  });
+
+  test("reads only status files that start with the handle prefix, on this machine and over SSH", () => {
+    const openPr = (number) => ({
+      number,
+      url: `https://github.com/org/app/pull/${number}`,
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: "abc1234000000000000000000000000000000000",
+      baseRefName: "main",
+      reviewDecision: null,
+      mergeCommit: null,
+      autoMergeRequest: null,
+      mergeQueueEntry: null,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+      timelineItems: { nodes: [] },
+    });
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: {
+        "wave-1.status": "PR https://github.com/org/app/pull/1\n",
+        "other-1.status": "PR https://github.com/org/app/pull/2\n",
+      },
+      sshHosts: {
+        "host-a": {
+          "wave-2.status": "PR https://github.com/org/app/pull/3\n",
+          "other-2.status": "PR https://github.com/org/app/pull/4\n",
+        },
+      },
+      ghState: {
+        graphqlByKey: {
+          "org/app#1": openPr(1),
+          "org/app#2": openPr(2),
+          "org/app#3": openPr(3),
+          "org/app#4": openPr(4),
+        },
+      },
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-a"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> local:wave-1.status PR https://github.com/org/app/pull/1");
+    expect(res.stdout).toContain("> host-a:wave-2.status PR https://github.com/org/app/pull/3");
+    expect(res.stdout).not.toContain("other-");
+    expect(res.stdout).toContain("> pr org/app#1 ");
+    expect(res.stdout).toContain("> pr org/app#3 ");
+    expect(res.stdout).not.toContain("org/app#2");
+    expect(res.stdout).not.toContain("org/app#4");
+    expect(readFileSync(sb.ghLog, "utf8").trim().split("\n")).toHaveLength(2);
+
+    const badPrefix = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave *", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(badPrefix.status).toBe(2);
+    expect(badPrefix.stderr).toContain("handle prefix");
+  });
+
+  test("a review, a new head or a failed check alone does not wake the watcher, and a green check does", async () => {
+    const pr = (overrides) => ({
+      number: 42,
+      url: "https://github.com/org/app/pull/42",
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: "abc1234000000000000000000000000000000000",
+      baseRefName: "main",
+      reviewDecision: "REVIEW_REQUIRED",
+      mergeCommit: null,
+      autoMergeRequest: null,
+      mergeQueueEntry: null,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+      timelineItems: { nodes: [] },
+      ...overrides,
+    });
+    const setPr = (sb, value) =>
+      writeFileSync(sb.ghStatePath, JSON.stringify({ graphqlByKey: { "org/app#42": value } }), "utf8");
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-1.status": "CODE-READY https://github.com/org/app/pull/42 abc1234\n" },
+      ghState: { graphqlByKey: { "org/app#42": pr({}) } },
+    });
+
+    const seed = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(seed.status).toBe(0);
+    expect(seed.stdout).toContain(
+      "> pr org/app#42 state=open head=abc1234 ci=pending review=required queue=none",
+    );
+
+    setPr(
+      sb,
+      pr({
+        reviewDecision: "APPROVED",
+        headRefOid: "def5678000000000000000000000000000000000",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] },
+      }),
+    );
+    const child = spawn("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "5", "1"], {
+      env: sb.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    pollChildren.push(child);
+    let stdout = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    const exited = new Promise((done) => child.once("exit", done));
+
+    await new Promise((r) => setTimeout(r, 3500));
+    expect(stdout).toBe("");
+    expect(child.exitCode).toBeNull();
+
+    setPr(
+      sb,
+      pr({
+        reviewDecision: "APPROVED",
+        headRefOid: "def5678000000000000000000000000000000000",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+      }),
+    );
+    expect(await exited).toBe(0);
+    expect(stdout).toContain("CHANGED at ");
+    expect(stdout).toContain(
+      "< pr org/app#42 state=open head=abc1234 ci=pending review=required queue=none",
+    );
+    expect(stdout).toContain(
+      "> pr org/app#42 state=open head=def5678 ci=success review=approved queue=none",
+    );
+
+    setPr(
+      sb,
+      pr({
+        reviewDecision: "APPROVED",
+        headRefOid: "def5678000000000000000000000000000000000",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        mergeQueueEntry: { state: "QUEUED" },
+      }),
+    );
+    const queued = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(queued.status).toBe(0);
+    expect(queued.stdout).toContain(
+      "> pr org/app#42 state=open head=def5678 ci=success review=approved queue=queued",
+    );
+  }, 20000);
+
+  test("a watcher that cannot read or write its snapshot says that it is not watching, and the change is not lost", async () => {
+    const unreadable = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",
+    });
+    mkdirSync(join(unreadable.stateDir, "poll-prev"), { recursive: true });
+
+    const failed = spawnSync("bash", [pollScript, unreadable.stateDir, unreadable.projDir, "wave-", "1", "1"], {
+      env: unreadable.env,
+      encoding: "utf8",
+    });
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).toMatch(
+      /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 1 1\n$/,
+    );
+
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const sleepGate = holdSleep(sb, "7");
+    const watcher = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    const blocker = join(sb.stateDir, `poll-prev.tmp.${watcher.child.pid}`);
+    mkdirSync(blocker);
+    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    rmSync(sleepGate);
+    expect(await watcher.exited).toBe(1);
+    expect(watcher.stdout).toMatch(
+      /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 5 7\n$/,
+    );
+    const check = checkWatcher(sb);
+    expect(check.stdout).toMatch(/^STALE: last cycle \d+m ago\. The watcher stopped without exiting\.\n/);
+    expect(check.status).toBe(1);
+
+    rmSync(blocker, { recursive: true });
+    const again = runWatcher(sb, ["1", "1"]);
+    expect(again.stdout).toMatch(/^CHANGED at /);
+    expect(again.stdout).toContain("> local:wave-a.status DONE");
+  }, 60000);
+
+  test("--check reports missing heartbeat and stale state after normal exits", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",
+    });
+
+    const missing = spawnSync("bash", [pollScript, "--check", sb.stateDir], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).toContain(`STALE: no watcher has run in ${sb.stateDir}`);
+    expect(missing.stdout).toContain(
+      "Audit every lane and every open pull request now, then start the watcher again.",
+    );
+
+    const changed = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(changed.status).toBe(0);
+
+    const afterChanged = spawnSync("bash", [pollScript, "--check", sb.stateDir], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(afterChanged.status).toBe(1);
+    expect(afterChanged.stdout).toMatch(
+      /^STALE: last cycle \d+m ago\. The watcher exited after CHANGED and was not started again\.\nAudit every lane and every open pull request now, then start the watcher again\.\n  bash .+\n$/,
+    );
+    const restartLine = (out) => out.split("\n").find((line) => line.startsWith("  bash "));
+    expect(restartLine(afterChanged.stdout)).toBe(restartLine(changed.stdout));
+    expect(restartLine(afterChanged.stdout)).toContain(` ${sb.projDir} wave- 1 1`);
+
+    const noChange = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "0", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(noChange.status).toBe(0);
+
+    const afterNoChange = spawnSync("bash", [pollScript, "--check", sb.stateDir], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(afterNoChange.status).toBe(1);
+    expect(afterNoChange.stdout).toMatch(
+      /^STALE: last cycle \d+m ago\. The watcher exited after NO-CHANGE and was not started again\.\nAudit every lane and every open pull request now, then start the watcher again\.\n  bash .+\n$/,
+    );
+    expect(restartLine(afterNoChange.stdout)).toBe(restartLine(noChange.stdout));
+    expect(restartLine(afterNoChange.stdout)).toContain(` ${sb.projDir} wave- 0 1`);
+  });
+
+  test("while a watcher runs, --check reports LIVE and a second watcher prints ALREADY WATCHING", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-1.status": "START\n" },
+    });
+
+    const seed = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(seed.status).toBe(0);
+
+    const child = spawn("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "5", "5"], {
+      env: sb.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    pollChildren.push(child);
+
+    const hbPath = join(sb.stateDir, "poll-heartbeat");
+    const exitPath = join(sb.stateDir, "poll-exit");
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (!existsSync(exitPath) && existsSync(hbPath)) {
+        const parts = readFileSync(hbPath, "utf8").trim().split(/\s+/);
+        if (Number(parts[2]) === child.pid) break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const live = spawnSync("bash", [pollScript, "--check", sb.stateDir], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(live.status).toBe(0);
+    expect(live.stdout).toMatch(/^LIVE: last cycle \d+s ago\n$/);
+
+    const second = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "5", "5"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toBe(`ALREADY WATCHING pid ${child.pid}\n`);
+
+    child.kill("SIGKILL");
+    await new Promise((r) => child.once("exit", r));
+
+    const stopped = spawnSync("bash", [pollScript, "--check", sb.stateDir], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(stopped.status).toBe(1);
+    expect(stopped.stdout).toMatch(
+      /^STALE: last cycle \d+m ago\. The watcher stopped without exiting\.\nAudit every lane and every open pull request now, then start the watcher again\.\n  bash .+ wave- 5 5\n$/,
+    );
+  });
+
+  test("both CHANGED and NO CHANGE exits print NOT WATCHING NOW with a shell-quoted restart command", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",
+      stateDirName: "state dir",
+    });
+
+    const changed = spawnSync(
+      "bash",
+      [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "30"],
+      { env: sb.env, encoding: "utf8" },
+    );
+    expect(changed.status).toBe(0);
+    expect(changed.stdout).toContain(
+      "NOT WATCHING NOW. Start the watcher again before you act on this:\n  bash ",
+    );
+    const changedCmd = changed.stdout
+      .split("\n")
+      .find((line) => line.startsWith("  bash "))
+      ?.trim();
+    expect(changedCmd).toBeDefined();
+    expect(changedCmd).toContain("state\\ dir");
+
+    const noChange = spawnSync(
+      "bash",
+      [pollScript, sb.stateDir, sb.projDir, "wave-", "0", "30"],
+      { env: sb.env, encoding: "utf8" },
+    );
+    expect(noChange.status).toBe(0);
+    expect(noChange.stdout).toContain(
+      "NOT WATCHING NOW. Start the watcher again before you act on this:\n  bash ",
+    );
+    const noChangeCmd = noChange.stdout
+      .split("\n")
+      .find((line) => line.startsWith("  bash "))
+      ?.trim();
+    expect(noChangeCmd).toBeDefined();
+    expect(noChangeCmd).toContain("state\\ dir");
+  });
+
+  test("a green head that gets a new head, a pending check or a failed check does not wake the watcher", async () => {
+    const newHead = { headRefOid: "def5678000000000000000000000000000000000" };
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-1.status": "CODE-READY https://github.com/org/app/pull/42 abc1234\n" },
+      ghState: { graphqlByKey: { "org/app#42": openPr() } },
+    });
+
+    const seed = runWatcher(sb, ["1", "1"]);
+    expect(seed.status).toBe(0);
+    expect(seed.stdout).toContain("> pr org/app#42 state=open head=abc1234 ci=success review=approved queue=none");
+
+    setPr(sb, openPr({ ...newHead, ...checkState("PENDING") }));
+    const watcher = startWatcher(sb, ["5", "1"]);
+    await pause(2500);
+    setPr(sb, openPr({ ...newHead, ...checkState("FAILURE") }));
+    await pause(2500);
+    setPr(sb, openPr(checkState("FAILURE")));
+    await pause(2500);
+    setPr(sb, openPr());
+    await pause(2500);
+    expect(watcher.stdout).toBe("");
+    expect(watcher.child.exitCode).toBeNull();
+
+    setPr(sb, openPr(newHead));
+    expect(await watcher.exited).toBe(0);
+    expect(watcher.stdout).toContain("CHANGED at ");
+    expect(watcher.stdout).toContain("> pr org/app#42 state=open head=def5678 ci=success review=approved queue=none");
+  }, 30000);
+
+  test("a heartbeat that names a process that is not a watcher is STALE, and a new watcher starts", async () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+    const staleLine = /^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/;
+
+    const other = spawn("sleep", ["30"], { stdio: "ignore" });
+    pollChildren.push(other);
+    writeFileSync(join(sb.stateDir, "poll-heartbeat"), `${Math.floor(Date.now() / 1000)} 60 ${other.pid}\n`, "utf8");
+    rmSync(join(sb.stateDir, "poll-exit"));
+    const reused = checkWatcher(sb);
+    expect(reused.status).toBe(1);
+    expect(reused.stdout).toMatch(staleLine);
+    expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+
+    const holder = startWatcher(sb, ["5", "5"], "bash", ["-c", 'bash "$0" "$@" & echo $!; exec sleep 30', pollScript]);
+    await until(() => /^\d+\n/.test(holder.stdout), "the watcher's pid");
+    const watcherPid = Number(holder.stdout.split("\n")[0]);
+    await until(() => heartbeatPid(sb) === watcherPid && !existsSync(join(sb.stateDir, "poll-exit")), "the heartbeat");
+    process.kill(watcherPid, "SIGKILL");
+    await until(
+      () => spawnSync("ps", ["-o", "stat=", "-p", String(watcherPid)], { encoding: "utf8" }).stdout.trim().startsWith("Z"),
+      "the killed watcher to stay unreaped",
+    );
+    const zombie = checkWatcher(sb);
+    expect(zombie.status).toBe(1);
+    expect(zombie.stdout).toMatch(staleLine);
+    expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+  }, 20000);
+
+  test("where ps cannot print a command line, a running watcher still counts as live", async () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    writeExecutable(join(sb.binDir, "ps"), "#!/usr/bin/env bash\nexit 1\n");
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+
+    const watcher = startWatcher(sb, ["5", "5"]);
+    await until(() => heartbeatPid(sb) === watcher.child.pid && !existsSync(join(sb.stateDir, "poll-exit")), "the heartbeat");
+    const live = checkWatcher(sb);
+    expect(live.status).toBe(0);
+    expect(live.stdout).toMatch(/^LIVE: /);
+    expect(runWatcher(sb, ["5", "5"]).stdout).toBe(`ALREADY WATCHING pid ${watcher.child.pid}\n`);
+  }, 20000);
+
+  test("two watchers started at the same moment leave one running", async () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+
+    for (let round = 0; round < 8; round++) {
+      const pair = [startWatcher(sb, ["5", "5"]), startWatcher(sb, ["5", "5"])];
+      const first = await Promise.race(pair.map((run, index) => run.exited.then((code) => ({ code, index }))));
+      const stopped = pair[first.index];
+      const running = pair[1 - first.index];
+      expect(first.code).toBe(0);
+      expect(stopped.stdout).toBe(`ALREADY WATCHING pid ${running.child.pid}\n`);
+      await pause(300);
+      expect(running.child.exitCode).toBeNull();
+      expect(running.stdout).toBe("");
+      expect(heartbeatPid(sb)).toBe(running.child.pid);
+      running.child.kill("SIGKILL");
+      await running.exited;
+    }
+  }, 60000);
+
+  test("a start lock left by a starter that died does not block the next start", () => {
+    for (const leftover of ["1\n", ""]) {
+      const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n" });
+      mkdirSync(sb.stateDir, { recursive: true });
+      writeFileSync(join(sb.stateDir, "poll-start"), leftover);
+
+      const started = runWatcher(sb, ["1", "1"]);
+      expect(started.status).toBe(0);
+      expect(started.stdout).toContain("CHANGED at ");
+      expect(readdirSync(sb.stateDir)).not.toContain("poll-start");
+    }
+  }, 30000);
+
+  test("a watcher stopped by a signal records the exit and prints the restart command", async () => {
+    for (const [signal, code] of [["SIGTERM", 143], ["SIGHUP", 129]]) {
+      const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+      expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+
+      const watcher = startWatcher(sb, ["5", "30"]);
+      await until(() => heartbeatPid(sb) === watcher.child.pid && !existsSync(join(sb.stateDir, "poll-exit")), "the heartbeat");
+      await pause(500);
+      const signalled = Date.now();
+      watcher.child.kill(signal);
+      expect(await watcher.exited).toBe(code);
+      expect(Date.now() - signalled).toBeLessThan(5000);
+      expect(watcher.stdout).toMatch(
+        /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 5 30\n$/,
+      );
+
+      const after = checkWatcher(sb);
+      expect(after.status).toBe(1);
+      expect(after.stdout).toContain(`The watcher exited after ${signal} and was not started again.`);
+    }
+  }, 30000);
+
+  test("a pull request URL with number 0 or a leading zero does not hide the other pull requests", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: {
+        "wave-1.status": "PR https://github.com/org/app/pull/42\n",
+        "wave-2.status":
+          "QUESTION is https://github.com/org/app/pull/0 a placeholder?\nPR https://github.com/org/app/pull/007\n",
+      },
+      ghState: { graphqlByKey: { "org/app#42": openPr() } },
+    });
+
+    const res = runWatcher(sb, ["1", "1"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> pr org/app#42 state=open head=abc1234 ci=success review=approved queue=none");
+    expect(res.stdout).not.toContain("UNREADABLE");
+    expect(readFileSync(sb.ghLog, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  test("a failed read of pull request state shows in the snapshot", () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-1.status": "PR https://github.com/org/app/pull/42\n" },
+      ghState: { graphqlByKey: { "org/app#42": openPr() } },
+    });
+    writeExecutable(join(sb.binDir, "node"), "#!/usr/bin/env bash\nprintf 'boom\\n' >&2\nexit 3\n");
+
+    const res = runWatcher(sb, ["1", "1"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> PRS UNREADABLE: pr-landing.mjs status exited 3: boom");
+  });
+
+  test("a watcher that another watcher replaced while it was stuck stops and leaves the state alone", async () => {
+    const stuckWatcher = async () => {
+      const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+      expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+      writeFileSync(sb.laneGate, "", "utf8");
+      const stuck = startWatcher(sb, ["5", "1"]);
+      await until(() => existsSync(`${sb.laneGate}.held`), "the watcher to block in its snapshot");
+      ageHeartbeat(sb, 1000);
+      return { sb, stuck };
+    };
+
+    const live = await stuckWatcher();
+    const replacement = startWatcher(live.sb, ["5", "1"]);
+    await until(() => heartbeatPid(live.sb) === replacement.child.pid, "the replacement's heartbeat");
+    rmSync(live.sb.laneGate);
+    expect(await live.stuck.exited).toBe(0);
+    expect(live.stuck.stdout).toBe(`ALREADY WATCHING pid ${replacement.child.pid}\n`);
+    await pause(1500);
+    expect(replacement.child.exitCode).toBeNull();
+    expect(replacement.stdout).toBe("");
+    expect(existsSync(join(live.sb.stateDir, "poll-exit"))).toBe(false);
+
+    const ended = await stuckWatcher();
+    const short = runWatcher(ended.sb, ["0", "1"]);
+    expect(short.stdout).toMatch(/^NO CHANGE after 0m/);
+    rmSync(ended.sb.laneGate);
+    expect(await ended.stuck.exited).toBe(1);
+    expect(ended.stuck.stdout).toMatch(
+      /^NOT WATCHING NOW\. Start the watcher again before you act on this:\n  bash .+ wave- 5 1\n$/,
+    );
+    expect(readFileSync(join(ended.sb.stateDir, "poll-exit"), "utf8")).toMatch(
+      new RegExp(`^\\d+ NO-CHANGE ${short.pid} \\S+\\n$`),
+    );
+  }, 30000);
+
+  test("a watcher that another one replaced while it slept writes no exit record at a signal or at its time limit", async () => {
+    const replacedWhileAsleep = async (maxMinutes) => {
+      const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+      const clockOffset = shiftClock(sb);
+      expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+      const sleepGate = holdSleep(sb, "7");
+      const replaced = startWatcher(sb, [maxMinutes, "7"]);
+      await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+      ageHeartbeat(sb, 1000);
+      writeFileSync(clockOffset, "100\n", "utf8");
+      const replacement = startWatcher(sb, ["5", "30"]);
+      await until(() => heartbeatPid(sb) === replacement.child.pid, "the replacement's heartbeat", 15000);
+      return { sb, sleepGate, replaced, replacement };
+    };
+    const expectUntouched = async ({ sb, replaced, replacement }, exitCode) => {
+      expect(await replaced.exited).toBe(exitCode);
+      expect(replaced.stdout).toBe(`ALREADY WATCHING pid ${replacement.child.pid}\n`);
+      expect(existsSync(join(sb.stateDir, "poll-exit"))).toBe(false);
+      expect(heartbeatPid(sb)).toBe(replacement.child.pid);
+      expect(replacement.child.exitCode).toBeNull();
+      const check = checkWatcher(sb);
+      expect(check.stdout).toMatch(/^LIVE: last cycle \d+s ago\n$/);
+      expect(check.status).toBe(0);
+    };
+
+    const signalled = await replacedWhileAsleep("5");
+    signalled.replaced.child.kill("SIGTERM");
+    await expectUntouched(signalled, 143);
+
+    const timedOut = await replacedWhileAsleep("1");
+    rmSync(timedOut.sleepGate);
+    await expectUntouched(timedOut, 0);
+  }, 60000);
+
+  test("a watcher that waits for the start lock compares against the snapshot that was written while it waited", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    const lastSnapshot = () => join(sb.stateDir, `poll-prev.${heartbeatPid(sb)}`);
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const older = readFileSync(lastSnapshot(), "utf8");
+    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const newer = readFileSync(lastSnapshot(), "utf8");
+    expect(newer).not.toBe(older);
+
+    writeFileSync(lastSnapshot(), older, "utf8");
+    const lock = join(sb.stateDir, "poll-start");
+    writeFileSync(lock, `${Math.floor(Date.now() / 1000) + 1000}\n`, "utf8");
+    const sleepGate = holdSleep(sb, "7");
+    const sleepLog = `${sleepGate}.log`;
+    const waiting = startWatcher(sb, ["5", "7"]);
+    await until(
+      () => existsSync(sleepLog) && readFileSync(sleepLog, "utf8").split("\n").includes("0.2"),
+      "the watcher to wait for the start lock",
+      15000,
+    );
+    writeFileSync(lastSnapshot(), newer, "utf8");
+    rmSync(lock);
+    await until(
+      () => existsSync(`${sleepGate}.held`) || waiting.child.exitCode !== null,
+      "the watcher to finish a cycle or to exit",
+      15000,
+    );
+
+    expect(waiting.stdout).toBe("");
+    expect(waiting.child.exitCode).toBeNull();
+    expect(heartbeatPid(sb)).toBe(waiting.child.pid);
+  }, 60000);
+
+  test("a heartbeat that holds the process id of another watcher or of another program is STALE", async () => {
+    const elsewhere = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(elsewhere, ["1", "1"]).status).toBe(0);
+    const watcher = startWatcher(elsewhere, ["5", "30"]);
+    await until(
+      () => heartbeatPid(elsewhere) === watcher.child.pid && !existsSync(join(elsewhere.stateDir, "poll-exit")),
+      "the other watcher's heartbeat",
+      15000,
+    );
+    const decoy = spawn("bash", ["-c", "sleep 30; : poll.sh"], { stdio: "ignore" });
+    pollChildren.push(decoy);
+    await until(
+      () => spawnSync("ps", ["-o", "args=", "-p", String(decoy.pid)], { encoding: "utf8" }).stdout.includes("poll.sh"),
+      "the decoy's command line",
+    );
+
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+    const identities = [
+      `${watcher.child.pid}`,
+      `${watcher.child.pid} tick1`,
+      `${watcher.child.pid} Thu_Jan_1_00:00:00_1970`,
+      `${decoy.pid}`,
+    ];
+    for (const identity of identities) {
+      writeFileSync(join(sb.stateDir, "poll-heartbeat"), `${Math.floor(Date.now() / 1000)} 60 ${identity}\n`, "utf8");
+      rmSync(join(sb.stateDir, "poll-exit"), { force: true });
+      const check = checkWatcher(sb);
+      expect(check.stdout).toMatch(/^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/);
+      expect(check.status).toBe(1);
+      expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+    }
+
+    const own = checkWatcher(elsewhere);
+    expect(own.stdout).toMatch(/^LIVE: /);
+    expect(own.status).toBe(0);
+  }, 60000);
+
+  test("where ps cannot print a command line, a heartbeat without the start of its process, or with another start, is STALE", () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    writeExecutable(join(sb.binDir, "ps"), "#!/usr/bin/env bash\nexit 1\n");
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+
+    const other = spawn("sleep", ["30"], { stdio: "ignore" });
+    pollChildren.push(other);
+    for (const identity of [`${other.pid}`, `${other.pid} tick1`]) {
+      writeFileSync(join(sb.stateDir, "poll-heartbeat"), `${Math.floor(Date.now() / 1000)} 60 ${identity}\n`, "utf8");
+      rmSync(join(sb.stateDir, "poll-exit"));
+      const check = checkWatcher(sb);
+      expect(check.stdout).toMatch(/^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/);
+      expect(check.status).toBe(1);
+      expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+    }
+  }, 20000);
+
+  test("a watcher that another one replaces between its check and its cycle write leaves the state to the new one", async () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+    const sleepGate = holdSleep(sb, "7");
+    const writeGate = holdWrite(sb);
+    const first = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    ageHeartbeat(sb, 1000);
+    writeFileSync(writeGate, `poll-cycle.tmp.${first.child.pid}`, "utf8");
+    rmSync(sleepGate);
+    await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its cycle write", 15000);
+
+    const second = startWatcher(sb, ["5", "30"]);
+    await until(() => heartbeatPid(sb) === second.child.pid, "the second watcher to take the state", 15000);
+    rmSync(writeGate);
+    expect(await Promise.race([first.exited, pause(8000).then(() => "still running")])).toBe(0);
+    expect(first.stdout).toBe(`ALREADY WATCHING pid ${second.child.pid}\n`);
+    expect(heartbeatPid(sb)).toBe(second.child.pid);
+    expect(second.child.exitCode).toBeNull();
+    expect(existsSync(join(sb.stateDir, "poll-exit"))).toBe(false);
+    const check = checkWatcher(sb);
+    expect(check.stdout).toMatch(/^LIVE: last cycle \d+s ago\n$/);
+    expect(check.status).toBe(0);
+  }, 60000);
+
+  test("an exit record that a replaced watcher writes late does not hide the watcher that runs", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const sleepGate = holdSleep(sb, "7");
+    const writeGate = holdWrite(sb);
+    const first = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    writeFileSync(writeGate, `poll-exit.tmp.${first.child.pid}`, "utf8");
+    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    rmSync(sleepGate);
+    await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its exit record", 15000);
+    ageHeartbeat(sb, 1000);
+
+    const second = startWatcher(sb, ["5", "30"]);
+    await until(() => heartbeatPid(sb) === second.child.pid, "the second watcher to take the state", 25000);
+    rmSync(writeGate);
+    expect(await first.exited).toBe(0);
+    expect(first.stdout).toMatch(/^CHANGED at /);
+    expect(first.stdout).toContain("NOT WATCHING NOW. Start the watcher again before you act on this:");
+
+    const check = checkWatcher(sb);
+    expect(check.stdout).toMatch(/^LIVE: last cycle \d+s ago\n$/);
+    expect(check.status).toBe(0);
+    expect(runWatcher(sb, ["5", "30"]).stdout).toBe(`ALREADY WATCHING pid ${second.child.pid}\n`);
+    expect(second.child.exitCode).toBeNull();
+    expect(readFileSync(join(sb.stateDir, "poll-exit"), "utf8")).toMatch(
+      new RegExp(`^\\d+ CHANGED ${first.child.pid} \\S+\\n$`),
+    );
+
+    second.child.kill("SIGTERM");
+    expect(await second.exited).toBe(143);
+    const after = checkWatcher(sb);
+    expect(after.stdout).toContain("The watcher exited after SIGTERM and was not started again.");
+    expect(after.status).toBe(1);
+  }, 90000);
+
+  test("where ps cannot print a command line, a killed watcher that nothing has reaped is STALE", async () => {
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    writeExecutable(
+      join(sb.binDir, "ps"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v ps)
+for arg in "$@"; do
+  [ "$arg" != "args=" ] || exit 1
+done
+exec "$real" "$@"
+`,
+    );
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+
+    const holder = startWatcher(sb, ["5", "5"], "bash", ["-c", 'bash "$0" "$@" & echo $!; exec sleep 30', pollScript]);
+    await until(() => /^\d+\n/.test(holder.stdout), "the watcher's pid");
+    const watcherPid = Number(holder.stdout.split("\n")[0]);
+    await until(() => heartbeatPid(sb) === watcherPid && !existsSync(join(sb.stateDir, "poll-exit")), "the heartbeat");
+    const live = checkWatcher(sb);
+    expect(live.stdout).toMatch(/^LIVE: /);
+    expect(live.status).toBe(0);
+
+    process.kill(watcherPid, "SIGKILL");
+    await until(
+      () => spawnSync("ps", ["-o", "stat=", "-p", String(watcherPid)], { encoding: "utf8" }).stdout.trim().startsWith("Z"),
+      "the killed watcher to stay unreaped",
+    );
+    const zombie = checkWatcher(sb);
+    expect(zombie.stdout).toMatch(/^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/);
+    expect(zombie.status).toBe(1);
+    expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+  }, 20000);
+
+  test("a snapshot that a replaced watcher writes late does not bring back a change that was already reported", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    const statusFile = join(sb.localHome, "lanes", "wave-a.status");
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const sleepGate = holdSleep(sb, "7");
+    const writeGate = holdWrite(sb);
+    const first = startWatcher(sb, ["5", "7"]);
+    await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+    writeFileSync(writeGate, `poll-prev.tmp.${first.child.pid}`, "utf8");
+    writeFileSync(statusFile, "STARTED\nDONE\n", "utf8");
+    rmSync(sleepGate);
+    await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its snapshot write", 15000);
+    ageHeartbeat(sb, 1000);
+
+    writeFileSync(statusFile, "STARTED\nDONE\nLANDED\n", "utf8");
+    const second = runWatcher(sb, ["1", "1"]);
+    expect(second.stdout).toMatch(/^CHANGED at /);
+    expect(second.stdout).toContain("> local:wave-a.status DONE");
+    expect(second.stdout).toContain("> local:wave-a.status LANDED");
+
+    rmSync(writeGate);
+    expect(await first.exited).toBe(0);
+    expect(first.stdout).toContain("> local:wave-a.status DONE");
+    expect(first.stdout).not.toContain("LANDED");
+
+    writeFileSync(sleepGate, "", "utf8");
+    rmSync(`${sleepGate}.held`);
+    const third = startWatcher(sb, ["5", "7"]);
+    await until(
+      () => existsSync(`${sleepGate}.held`) || third.child.exitCode !== null,
+      "the third watcher to finish a cycle or to exit",
+      15000,
+    );
+    expect(third.stdout).toBe("");
+    expect(third.child.exitCode).toBeNull();
+    expect(heartbeatPid(sb)).toBe(third.child.pid);
+  }, 90000);
+
+  test("a new watcher takes over the snapshot that an older version left, and removes only the files of watchers that are gone", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const legacy = join(sb.stateDir, "poll-prev");
+    renameSync(join(sb.stateDir, `poll-prev.${heartbeatPid(sb)}`), legacy);
+    const running = spawn("sleep", ["30"], { stdio: "ignore" });
+    pollChildren.push(running);
+    const gone = spawnSync("true").pid;
+    for (const pid of [running.pid, gone]) {
+      for (const kind of ["poll-prev", "poll-cycle", "poll-pr-error"]) {
+        writeFileSync(join(sb.stateDir, `${kind}.${pid}`), "1\n", "utf8");
+      }
+    }
+
+    const sleepGate = holdSleep(sb, "7");
+    const watcher = startWatcher(sb, ["5", "7"]);
+    await until(
+      () => existsSync(`${sleepGate}.held`) || watcher.child.exitCode !== null,
+      "the watcher to finish a cycle or to exit",
+      15000,
+    );
+    expect(watcher.stdout).toBe("");
+    expect(watcher.child.exitCode).toBeNull();
+    const perWatcher = readdirSync(sb.stateDir).filter((name) => /^poll-(prev|cycle|pr-error)(\.|$)/.test(name));
+    expect(perWatcher.sort()).toEqual(
+      [
+        `poll-cycle.${watcher.child.pid}`,
+        `poll-prev.${watcher.child.pid}`,
+        `poll-cycle.${running.pid}`,
+        `poll-prev.${running.pid}`,
+        `poll-pr-error.${running.pid}`,
+      ].sort(),
+    );
+  }, 60000);
 });
 
 describe("remote-rex.sh behavior", () => {
@@ -634,87 +1814,85 @@ exec "$@"
     ]);
   });
 
-  test("matches status-icon and wr- prefixed labels while rejecting alphanumeric prefixes", () => {
-    const matchCases = [
-      "wave-1",
-      "wr-wave-1",
-      "🤖\u2002wave-1",
-      "🤖\u2002wr-wave-1",
-      "⏳ wave-1",
-      "💬 wave-1",
-      "\uf120 wave-1",
-    ];
-    for (const label of matchCases) {
-      const sb = setupRemoteRexSandbox({
-        sessionsJson: JSON.stringify({
-          sessions: [{ session_id: "session:icon", label: "work" }],
+  test.each([
+    "wave-1",
+    "wr-wave-1",
+    "🤖\u2002wave-1",
+    "🤖\u2002wr-wave-1",
+    "⏳ wave-1",
+    "💬 wave-1",
+    "\uf120 wave-1",
+  ])("matches a status-icon or wr- prefixed label: %j", (label) => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:icon", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:icon": JSON.stringify({
+          session_id: "session:icon",
+          label: "work",
+          windows: [
+            {
+              window_id: "window:other",
+              label: "🤖\u2002old-wave-1",
+              layers: [{ blocks: [{ block_id: "block:wrong" }] }],
+            },
+            {
+              window_id: "window:target",
+              label,
+              layers: [{ blocks: [{ block_id: "block:right" }] }],
+            },
+          ],
         }),
-        inspectBySession: {
-          "session:icon": JSON.stringify({
-            session_id: "session:icon",
-            label: "work",
-            windows: [
-              {
-                window_id: "window:other",
-                label: "🤖\u2002old-wave-1",
-                layers: [{ blocks: [{ block_id: "block:wrong" }] }],
-              },
-              {
-                window_id: "window:target",
-                label,
-                layers: [{ blocks: [{ block_id: "block:right" }] }],
-              },
-            ],
-          }),
-        },
-        captureByBlock: {
-          "block:wrong": "wrong window\nauto mode on\n",
-          "block:right": `matched ${label}\nauto mode on\n`,
-        },
-      });
-      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
-        env: sb.env,
-        encoding: "utf8",
-      });
-      expect(res.status, `expected match for label ${JSON.stringify(label)}, stderr: ${res.stderr}`).toBe(0);
-      expect(res.stdout).toBe(`matched ${label}\nauto mode on\n`);
-    }
+      },
+      captureByBlock: {
+        "block:wrong": "wrong window\nauto mode on\n",
+        "block:right": `matched ${label}\nauto mode on\n`,
+      },
+    });
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status, `expected match for label ${JSON.stringify(label)}, stderr: ${res.stderr}`).toBe(0);
+    expect(res.stdout).toBe(`matched ${label}\nauto mode on\n`);
+  });
 
-    const rejectCases = [
-      "old-wave-1",
-      "🤖\u2002old-wave-1",
-      "wr-old-wave-1",
-      "project wave-1",
-      "release-wave-1",
-    ];
-    for (const label of rejectCases) {
-      const sb = setupRemoteRexSandbox({
-        sessionsJson: JSON.stringify({
-          sessions: [{ session_id: "session:rej", label: "work" }],
+  test.each([
+    "old-wave-1",
+    "🤖\u2002old-wave-1",
+    "wr-old-wave-1",
+    "project wave-1",
+    "release-wave-1",
+  ])("rejects an alphanumeric prefix: %j", (label) => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:rej", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:rej": JSON.stringify({
+          session_id: "session:rej",
+          label: "work",
+          windows: [
+            {
+              window_id: "window:rej",
+              label,
+              layers: [{ blocks: [{ block_id: "block:rej" }] }],
+            },
+          ],
         }),
-        inspectBySession: {
-          "session:rej": JSON.stringify({
-            session_id: "session:rej",
-            label: "work",
-            windows: [
-              {
-                window_id: "window:rej",
-                label,
-                layers: [{ blocks: [{ block_id: "block:rej" }] }],
-              },
-            ],
-          }),
-        },
-        captureByBlock: { "block:rej": "should not match\nauto mode on\n" },
-      });
-      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
-        env: sb.env,
-        encoding: "utf8",
-      });
-      expect(res.status, `expected rejection for label ${JSON.stringify(label)}`).toBe(1);
-      expect(res.stderr).toContain("no session for wave-1");
-    }
+      },
+      captureByBlock: { "block:rej": "should not match\nauto mode on\n" },
+    });
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status, `expected rejection for label ${JSON.stringify(label)}`).toBe(1);
+    expect(res.stderr).toContain("no session for wave-1");
+  });
 
+  test("refuses two tabs that match one lane", () => {
     const ambig = setupRemoteRexSandbox({
       sessionsJson: JSON.stringify({
         sessions: [{ session_id: "session:ambig", label: "work" }],

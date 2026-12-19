@@ -21,6 +21,8 @@ When assigned a host supervisor, use its named queue root for all tackle state a
 - Never run `git stash` and never work on `main`. Keep worktrees under `{WT_ROOT}` with build output inside each worktree, and remove worktrees when finished.
 - Never run `rm -rf "$VAR/..."`, because it triggers an unanswered permission prompt. Use a literal path or `"${VAR:?}"`.
 - If a timing test fails while the host is busy, rerun it alone before trusting the failure.
+- When a check fails on a test the diff cannot reach, follow `references/flakes.md` in the `poteto-mode` skill. Record the failure with `scripts/flake.mjs record`, and append `FLAKE <issue-url>` to `{STATUS_FILE}` when the result says `"next":"fix"`. The parent coordinator starts the fix. Pass this rule to every owner.
+- Never hold an issue until another pull request merges. Tackle branches each issue from the run branch, so work that depends on an open pull request in another lane goes to the parent coordinator as `QUESTION`.
 - Follow the repository's line-ending and house rules. Do not override pstack model routing.
 
 ## When something stops you
@@ -32,7 +34,7 @@ Three failing verdicts on one issue stop the run under tackle's rules. Do not wa
 3. Run `lane worktrees --prune --lanes`.
 4. If other issues in the lane are independent of the stuck issue, start a fresh tackle run with those remaining issues.
 
-Append status lines to `{STATUS_FILE}` as you go: `START`, `PR <issue> <pr-url>`, `MERGED <issue>`, `LANDING <pr-url>`, `DONE <landing-pr-url>`, and `STOPPED <issue> <reason>`. The parent coordinator monitors that file.
+Append status lines to `{STATUS_FILE}` as you go: `START`, `PR <issue> <pr-url>`, `MERGED <issue>`, `LANDING <pr-url>`, `DONE <landing-pr-url>`, and `STOPPED <issue> <reason>`. Append `QUESTION <text>` when you need a decision from the parent coordinator, `BLOCKED <reason>` when nothing can move without it, and `FLAKE <issue-url>` as the standing rules say. The parent coordinator monitors that file and answers in this pane. It reads each pull request's CI, review and merge-queue state from GitHub itself, so never report those.
 
 ## Finish
 

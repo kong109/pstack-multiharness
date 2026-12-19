@@ -592,7 +592,7 @@ HOME="$fake_home" "$@"
       "< pr org/app#42 state=open head=abc1234 ci=success review=approved queue=queued",
     );
     expect(second.stdout).toContain(
-      "> pr org/app#42 state=open head=abc1234 ci=success review=approved queue=dropped reason=failed_checks run=https://github.com/org/app/actions/runs/901",
+      "> pr org/app#42 state=open head=abc1234 ci=success review=approved queue=dropped reason=failed_checks at=2026-12-18T03:05:00Z run=https://github.com/org/app/actions/runs/901",
     );
   });
 
@@ -609,6 +609,157 @@ HOME="$fake_home" "$@"
     expect(res.status).toBe(0);
     expect(existsSync(sb.ghLog)).toBe(false);
   });
+
+  test("reads only status files that start with the handle prefix, on this machine and over SSH", () => {
+    const openPr = (number) => ({
+      number,
+      url: `https://github.com/org/app/pull/${number}`,
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: "abc1234000000000000000000000000000000000",
+      baseRefName: "main",
+      reviewDecision: null,
+      mergeCommit: null,
+      autoMergeRequest: null,
+      mergeQueueEntry: null,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+      timelineItems: { nodes: [] },
+    });
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: {
+        "wave-1.status": "PR https://github.com/org/app/pull/1\n",
+        "other-1.status": "PR https://github.com/org/app/pull/2\n",
+      },
+      sshHosts: {
+        "host-a": {
+          "wave-2.status": "PR https://github.com/org/app/pull/3\n",
+          "other-2.status": "PR https://github.com/org/app/pull/4\n",
+        },
+      },
+      ghState: {
+        graphqlByKey: {
+          "org/app#1": openPr(1),
+          "org/app#2": openPr(2),
+          "org/app#3": openPr(3),
+          "org/app#4": openPr(4),
+        },
+      },
+    });
+
+    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-a"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("> local:wave-1.status PR https://github.com/org/app/pull/1");
+    expect(res.stdout).toContain("> host-a:wave-2.status PR https://github.com/org/app/pull/3");
+    expect(res.stdout).not.toContain("other-");
+    expect(res.stdout).toContain("> pr org/app#1 ");
+    expect(res.stdout).toContain("> pr org/app#3 ");
+    expect(res.stdout).not.toContain("org/app#2");
+    expect(res.stdout).not.toContain("org/app#4");
+    expect(readFileSync(sb.ghLog, "utf8").trim().split("\n")).toHaveLength(2);
+
+    const badPrefix = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave *", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(badPrefix.status).toBe(2);
+    expect(badPrefix.stderr).toContain("handle prefix");
+  });
+
+  test("a review, a new head or a failed check alone does not wake the watcher, and a green check does", async () => {
+    const pr = (overrides) => ({
+      number: 42,
+      url: "https://github.com/org/app/pull/42",
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: "abc1234000000000000000000000000000000000",
+      baseRefName: "main",
+      reviewDecision: "REVIEW_REQUIRED",
+      mergeCommit: null,
+      autoMergeRequest: null,
+      mergeQueueEntry: null,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+      timelineItems: { nodes: [] },
+      ...overrides,
+    });
+    const setPr = (sb, value) =>
+      writeFileSync(sb.ghStatePath, JSON.stringify({ graphqlByKey: { "org/app#42": value } }), "utf8");
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-1.status": "CODE-READY https://github.com/org/app/pull/42 abc1234\n" },
+      ghState: { graphqlByKey: { "org/app#42": pr({}) } },
+    });
+
+    const seed = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(seed.status).toBe(0);
+    expect(seed.stdout).toContain(
+      "> pr org/app#42 state=open head=abc1234 ci=pending review=required queue=none",
+    );
+
+    setPr(
+      sb,
+      pr({
+        reviewDecision: "APPROVED",
+        headRefOid: "def5678000000000000000000000000000000000",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] },
+      }),
+    );
+    const child = spawn("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "5", "1"], {
+      env: sb.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    pollChildren.push(child);
+    let stdout = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    const exited = new Promise((done) => child.once("exit", done));
+
+    await new Promise((r) => setTimeout(r, 3500));
+    expect(stdout).toBe("");
+    expect(child.exitCode).toBeNull();
+
+    setPr(
+      sb,
+      pr({
+        reviewDecision: "APPROVED",
+        headRefOid: "def5678000000000000000000000000000000000",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+      }),
+    );
+    expect(await exited).toBe(0);
+    expect(stdout).toContain("CHANGED at ");
+    expect(stdout).toContain(
+      "< pr org/app#42 state=open head=abc1234 ci=pending review=required queue=none",
+    );
+    expect(stdout).toContain(
+      "> pr org/app#42 state=open head=def5678 ci=success review=approved queue=none",
+    );
+
+    setPr(
+      sb,
+      pr({
+        reviewDecision: "APPROVED",
+        headRefOid: "def5678000000000000000000000000000000000",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        mergeQueueEntry: { state: "QUEUED" },
+      }),
+    );
+    const queued = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(queued.status).toBe(0);
+    expect(queued.stdout).toContain(
+      "> pr org/app#42 state=open head=def5678 ci=success review=approved queue=queued",
+    );
+  }, 20000);
 
   test("--check reports missing heartbeat and stale state after normal exits", () => {
     const sb = setupPollSandbox({
@@ -637,8 +788,11 @@ HOME="$fake_home" "$@"
     });
     expect(afterChanged.status).toBe(1);
     expect(afterChanged.stdout).toMatch(
-      /^STALE: last cycle \d+m ago\. The watcher exited after CHANGED and was not started again\.\nAudit every lane and every open pull request now, then start the watcher again\.\n$/,
+      /^STALE: last cycle \d+m ago\. The watcher exited after CHANGED and was not started again\.\nAudit every lane and every open pull request now, then start the watcher again\.\n  bash .+\n$/,
     );
+    const restartLine = (out) => out.split("\n").find((line) => line.startsWith("  bash "));
+    expect(restartLine(afterChanged.stdout)).toBe(restartLine(changed.stdout));
+    expect(restartLine(afterChanged.stdout)).toContain(` ${sb.projDir} wave- 1 1`);
 
     const noChange = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "0", "1"], {
       env: sb.env,
@@ -652,8 +806,10 @@ HOME="$fake_home" "$@"
     });
     expect(afterNoChange.status).toBe(1);
     expect(afterNoChange.stdout).toMatch(
-      /^STALE: last cycle \d+m ago\. The watcher exited after NO-CHANGE and was not started again\.\nAudit every lane and every open pull request now, then start the watcher again\.\n$/,
+      /^STALE: last cycle \d+m ago\. The watcher exited after NO-CHANGE and was not started again\.\nAudit every lane and every open pull request now, then start the watcher again\.\n  bash .+\n$/,
     );
+    expect(restartLine(afterNoChange.stdout)).toBe(restartLine(noChange.stdout));
+    expect(restartLine(afterNoChange.stdout)).toContain(` ${sb.projDir} wave- 0 1`);
   });
 
   test("while a watcher runs, --check reports LIVE and a second watcher prints ALREADY WATCHING", async () => {
@@ -708,7 +864,7 @@ HOME="$fake_home" "$@"
     });
     expect(stopped.status).toBe(1);
     expect(stopped.stdout).toMatch(
-      /^STALE: last cycle \d+m ago\. The watcher stopped without exiting\.\nAudit every lane and every open pull request now, then start the watcher again\.\n$/,
+      /^STALE: last cycle \d+m ago\. The watcher stopped without exiting\.\nAudit every lane and every open pull request now, then start the watcher again\.\n  bash .+ wave- 5 5\n$/,
     );
   });
 

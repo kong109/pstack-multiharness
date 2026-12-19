@@ -31,13 +31,21 @@ read_live_pid() {
   printf '%s\n' "$hb_pid"
 }
 
+print_audit_order() {
+  local dir="$1" restart_cmd
+  printf 'Audit every lane and every open pull request now, then start the watcher again.\n'
+  if [ -f "$dir/poll-command" ] && IFS= read -r restart_cmd < "$dir/poll-command" && [ -n "$restart_cmd" ]; then
+    printf '  %s\n' "$restart_cmd"
+  fi
+}
+
 check_watcher() {
   local dir="$1" hb_file exit_file hb_ts hb_interval hb_pid now_ts age age_mins threshold exit_reason
   hb_file="$dir/poll-heartbeat"
   exit_file="$dir/poll-exit"
   if [ ! -f "$hb_file" ]; then
     printf 'STALE: no watcher has run in %s\n' "$dir"
-    printf 'Audit every lane and every open pull request now, then start the watcher again.\n'
+    print_audit_order "$dir"
     exit 1
   fi
 
@@ -71,7 +79,7 @@ check_watcher() {
   else
     printf 'STALE: last cycle %sm ago. The watcher stopped without exiting.\n' "$age_mins"
   fi
-  printf 'Audit every lane and every open pull request now, then start the watcher again.\n'
+  print_audit_order "$dir"
   exit 1
 }
 
@@ -86,10 +94,12 @@ if [ "$#" -lt 5 ]; then
   usage
 fi
 
-script_path="$0"
-orig_args=("$@")
 script_dir=$(cd "$(dirname "$0")" && pwd)
 pr_landing="$script_dir/../../poteto-mode/scripts/pr-landing.mjs"
+printf -v restart_cmd 'bash %q' "$script_dir/$(basename "$0")"
+for arg in "$@"; do
+  printf -v restart_cmd '%s %q' "$restart_cmd" "$arg"
+done
 
 state_dir="$1"
 proj_dir="$2"
@@ -104,17 +114,16 @@ fi
 if ! [[ "$max_mins" =~ ^[0-9]+$ ]] || ! [[ "$interval" =~ ^[0-9]+$ ]]; then
   usage
 fi
+if ! [[ "$prefix" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  printf 'The handle prefix may hold only letters, digits, dots, underscores and hyphens.\n' >&2
+  usage
+fi
 max_mins=$((10#$max_mins))
 interval=$((10#$interval))
 
 print_not_watching() {
-  local arg quoted_cmd
-  printf -v quoted_cmd '%q' "$script_path"
-  for arg in "${orig_args[@]}"; do
-    printf -v quoted_cmd '%s %q' "$quoted_cmd" "$arg"
-  done
   printf 'NOT WATCHING NOW. Start the watcher again before you act on this:\n'
-  printf '  bash %s\n' "$quoted_cmd"
+  printf '  %s\n' "$restart_cmd"
 }
 
 write_heartbeat() {
@@ -132,7 +141,7 @@ snap() {
   local pr_urls=()
 
   status_lines=$(
-    for f in "$HOME"/lanes/*.status; do
+    for f in "$HOME"/lanes/"$prefix"*.status; do
       if [ -f "$f" ]; then
         b=$(basename "$f")
         while IFS= read -r line || [ -n "$line" ]; do
@@ -142,9 +151,10 @@ snap() {
     done
 
     for host in "$@"; do
-      ssh -o BatchMode=yes -o ConnectTimeout=15 "$host" sh -s -- "$host" <<'EOF' 2>/dev/null || printf 'UNREACHABLE %s\n' "$host"
+      ssh -o BatchMode=yes -o ConnectTimeout=15 "$host" sh -s -- "$host" "$prefix" <<'EOF' 2>/dev/null || printf 'UNREACHABLE %s\n' "$host"
 h="$1"
-for f in "$HOME"/lanes/*.status; do
+p="$2"
+for f in "$HOME"/lanes/"$p"*.status; do
   if [ -f "$f" ]; then
     b=$(basename "$f")
     while IFS= read -r line || [ -n "$line" ]; do
@@ -211,6 +221,13 @@ EOF
   fi
 }
 
+wake_key() {
+  sed -E \
+    -e '/^pr /s/ review=[^ ]+//' \
+    -e '/^pr /s/ head=([^ ]+) ci=success/ ci=success@\1/' \
+    -e '/^pr /s/ head=[^ ]+ ci=[^ ]+//'
+}
+
 mkdir -p "$state_dir" || exit 1
 
 if live_pid=$(read_live_pid "$state_dir"); then
@@ -225,6 +242,9 @@ elif [ -e "$state_dir/poll-prev" ]; then
   exit 1
 fi
 
+prev_key=$(printf '%s\n' "$prev_snap" | wake_key)
+
+printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" || exit 1
 rm -f "$state_dir/poll-exit"
 write_heartbeat || exit 1
 
@@ -232,7 +252,7 @@ end_ts=$(( $(date +%s) + max_mins * 60 ))
 while [ "$(date +%s)" -lt "$end_ts" ]; do
   write_heartbeat || exit 1
   cur_snap=$(snap "$@")
-  if [ "$cur_snap" != "$prev_snap" ]; then
+  if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ]; then
     printf '%s\n' "$cur_snap" > "$state_dir/poll-prev" || exit 1
     write_exit "CHANGED" || exit 1
     printf 'CHANGED at %s\n' "$(date '+%H:%M')"

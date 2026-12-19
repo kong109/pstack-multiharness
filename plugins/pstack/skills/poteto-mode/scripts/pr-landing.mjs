@@ -37,9 +37,14 @@ const REVIEW_MAP = {
   REVIEW_REQUIRED: "required",
 };
 
+const GH_OUTPUT_LIMIT_BYTES = 256 * 1024 * 1024;
+
 const defaultDeps = {
   gh(args) {
-    return spawnSync("gh", args, { encoding: "utf8" });
+    return spawnSync("gh", args, {
+      encoding: "utf8",
+      maxBuffer: GH_OUTPUT_LIMIT_BYTES,
+    });
   },
   sleep(ms) {
     return new Promise((done) => setTimeout(done, ms));
@@ -122,22 +127,31 @@ export function classifyPullRequest(pr, failedRuns = []) {
     .find((node) => node.__typename === "AddedToMergeQueueEvent");
   const addedAt = newestAdded?.createdAt ?? null;
 
+  const removal =
+    newest?.__typename === "RemovedFromMergeQueueEvent" &&
+    String(newest.reason ?? "")
+      .trim()
+      .toLowerCase() !== "merged"
+      ? newest
+      : null;
+  const requestedAgain =
+    removal != null &&
+    Date.parse(pr.autoMergeRequest?.enabledAt ?? "") >
+      Date.parse(removal.createdAt ?? "");
+
   let landing;
   let reason = null;
+  let removedAt = null;
   if (pr.state === "MERGED") {
     landing = "merged";
   } else if (pr.state === "CLOSED") {
     landing = "closed";
   } else if (pr.mergeQueueEntry != null) {
     landing = "queued";
-  } else if (
-    newest?.__typename === "RemovedFromMergeQueueEvent" &&
-    String(newest.reason ?? "")
-      .trim()
-      .toLowerCase() !== "merged"
-  ) {
+  } else if (removal && !requestedAgain) {
     landing = "dropped";
-    reason = sanitizeReason(newest.reason);
+    reason = sanitizeReason(removal.reason);
+    removedAt = removal.createdAt ?? null;
   } else if (pr.autoMergeRequest != null) {
     landing = "auto";
   } else {
@@ -173,6 +187,7 @@ export function classifyPullRequest(pr, failedRuns = []) {
     reason,
     runs,
     addedAt,
+    removedAt,
     baseRefName: pr.baseRefName ?? null,
     number: pr.number,
     url: pr.url ?? null,
@@ -197,13 +212,16 @@ export function formatStatusLine(refId, info) {
     `review=${info.review}`,
     `queue=${info.landing}`,
   ];
-  if (info.landing === "dropped") {
-    parts.push(`reason=${info.reason}`);
-    for (const url of info.runs) {
-      parts.push(`run=${url}`);
-    }
-  }
+  if (info.landing === "dropped") parts.push(...dropDetails(info));
   return parts.join(" ");
+}
+
+function dropDetails(info) {
+  return [
+    `reason=${info.reason}`,
+    ...(info.removedAt ? [`at=${info.removedAt}`] : []),
+    ...info.runs.map((url) => `run=${url}`),
+  ];
 }
 
 function summarizeError(res, fallback) {
@@ -250,7 +268,10 @@ function fetchPullRequest(ref, deps) {
 
 function fetchFailedRuns(ref, info, deps) {
   if (!info.addedAt || !info.baseRefName) return [];
-  const endpoint = `repos/${ref.owner}/${ref.repo}/actions/runs?event=merge_group&per_page=50&created=>=${info.addedAt}`;
+  const created = info.removedAt
+    ? `${info.addedAt}..${info.removedAt}`
+    : `>=${info.addedAt}`;
+  const endpoint = `repos/${ref.owner}/${ref.repo}/actions/runs?event=merge_group&per_page=100&created=${created}`;
   const res = deps.gh(["api", endpoint]);
   if (res.error || res.status !== 0) return [];
   try {
@@ -263,6 +284,13 @@ function fetchFailedRuns(ref, info, deps) {
   } catch {
     return [];
   }
+}
+
+function classifyWithRuns(ref, pr, deps) {
+  const info = classifyPullRequest(pr);
+  return info.landing === "dropped"
+    ? classifyPullRequest(pr, fetchFailedRuns(ref, info, deps))
+    : info;
 }
 
 function readCarryMap(path) {
@@ -402,11 +430,7 @@ function runStatus(argv, deps) {
       continue;
     }
 
-    let info = classifyPullRequest(fetched.pr);
-    if (info.landing === "dropped") {
-      const runs = fetchFailedRuns(ref, info, deps);
-      info = classifyPullRequest(fetched.pr, runs);
-    }
+    const info = classifyWithRuns(ref, fetched.pr, deps);
     const line = formatStatusLine(ref.id, info);
     if (parsed.values.json) {
       results.push(infoToJson(ref, info, line));
@@ -430,14 +454,6 @@ function parseNonNegativeNumber(raw, flag) {
     return { ok: false, error: `${flag} must be a non-negative number` };
   }
   return { ok: true, value: n };
-}
-
-function formatDroppedLine(refId, info) {
-  const parts = ["DROPPED", refId, `reason=${info.reason}`];
-  for (const url of info.runs) {
-    parts.push(`run=${url}`);
-  }
-  return parts.join(" ");
 }
 
 async function runWait(argv, deps) {
@@ -501,7 +517,6 @@ async function runWait(argv, deps) {
   let consecutiveDropped = 0;
   let consecutiveIdle = 0;
   let consecutiveErrors = 0;
-  let lastInfo = null;
   let lastPr = null;
 
   while (true) {
@@ -519,7 +534,6 @@ async function runWait(argv, deps) {
     } else {
       consecutiveErrors = 0;
       const info = classifyPullRequest(fetched.pr);
-      lastInfo = info;
       lastPr = fetched.pr;
 
       if (info.landing === "merged") {
@@ -547,9 +561,8 @@ async function runWait(argv, deps) {
         consecutiveDropped += 1;
         consecutiveIdle = 0;
         if (consecutiveDropped >= 2) {
-          const runs = fetchFailedRuns(ref, info, deps);
-          const withRuns = classifyPullRequest(fetched.pr, runs);
-          deps.write(formatDroppedLine(ref.id, withRuns));
+          const withRuns = classifyWithRuns(ref, fetched.pr, deps);
+          deps.write(["DROPPED", ref.id, ...dropDetails(withRuns)].join(" "));
           return 3;
         }
         waitMs = Math.min(intervalMs, 15_000);
@@ -566,34 +579,16 @@ async function runWait(argv, deps) {
       }
     }
 
-    const remainingBefore = deadlineMs - deps.now();
-    if (remainingBefore <= 0) {
-      let statusLine = `pr ${ref.id} unavailable`;
-      if (lastInfo) {
-        const finalInfo =
-          lastInfo.landing === "dropped" && lastPr
-            ? classifyPullRequest(lastPr, fetchFailedRuns(ref, lastInfo, deps))
-            : lastInfo;
-        statusLine = formatStatusLine(ref.id, finalInfo);
-      }
+    const remaining = deadlineMs - deps.now();
+    if (remaining <= 0) {
+      const statusLine = lastPr
+        ? formatStatusLine(ref.id, classifyWithRuns(ref, lastPr, deps))
+        : `pr ${ref.id} unavailable`;
       deps.write(`TIMEOUT ${ref.id} ${statusLine}`);
-      return 2;
+      return 7;
     }
 
-    await deps.sleep(Math.min(waitMs, remainingBefore));
-
-    if (deps.now() >= deadlineMs) {
-      let statusLine = `pr ${ref.id} unavailable`;
-      if (lastInfo) {
-        const finalInfo =
-          lastInfo.landing === "dropped" && lastPr
-            ? classifyPullRequest(lastPr, fetchFailedRuns(ref, lastInfo, deps))
-            : lastInfo;
-        statusLine = formatStatusLine(ref.id, finalInfo);
-      }
-      deps.write(`TIMEOUT ${ref.id} ${statusLine}`);
-      return 2;
-    }
+    await deps.sleep(Math.min(waitMs, remaining));
   }
 }
 

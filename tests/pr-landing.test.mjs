@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   classifyPullRequest,
-  formatStatusLine,
   main,
   parsePrRef,
 } from "../plugins/pstack/skills/poteto-mode/scripts/pr-landing.mjs";
@@ -123,6 +122,21 @@ test("classifies every landing state including merged after prior queue drops", 
   expect(dropped.landing).toBe("dropped");
   expect(dropped.reason).toBe("failed_checks");
   expect(dropped.addedAt).toBe("2026-12-18T01:00:00Z");
+  expect(dropped.removedAt).toBe("2026-12-18T01:10:00Z");
+
+  const requestedAgain = classifyPullRequest(
+    makePr({
+      autoMergeRequest: { enabledAt: "2026-12-18T01:20:00Z" },
+      timelineItems: {
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-18T01:00:00Z" },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-18T01:10:00Z", reason: "failed_checks" },
+        ],
+      },
+    })
+  );
+  expect(requestedAgain.landing).toBe("auto");
+  expect(requestedAgain.removedAt).toBeNull();
 
   const mergedAfterRemoval = classifyPullRequest(
     makePr({
@@ -139,6 +153,18 @@ test("classifies every landing state including merged after prior queue drops", 
   expect(mergedAfterRemoval.landing).toBe("merged");
   expect(mergedAfterRemoval.state).toBe("merged");
   expect(mergedAfterRemoval.commit).toBe("89abcde");
+
+  const removedAsMergedWhileStillOpen = classifyPullRequest(
+    makePr({
+      timelineItems: {
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-18T02:00:00Z" },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-18T02:05:00Z", reason: "merged" },
+        ],
+      },
+    })
+  );
+  expect(removedAsMergedWhileStillOpen.landing).toBe("none");
 
   const closed = classifyPullRequest(makePr({ state: "CLOSED" }));
   expect(closed.landing).toBe("closed");
@@ -212,13 +238,14 @@ test("drop reports failed merge-queue runs for that PR, newest first, up to thre
   expect(code).toBe(0);
   expect(runner.out).toEqual([
     "pr owner/repo#125 state=open head=0a1b2c3 ci=success review=approved queue=dropped reason=failed_checks " +
+      "at=2026-12-18T03:05:00Z " +
       "run=https://github.com/owner/repo/actions/runs/777 " +
       "run=https://github.com/owner/repo/actions/runs/776 " +
       "run=https://github.com/owner/repo/actions/runs/775",
   ]);
   expect(runner.calls[1]).toEqual([
     "api",
-    "repos/owner/repo/actions/runs?event=merge_group&per_page=50&created=>=2026-12-18T03:00:00Z",
+    "repos/owner/repo/actions/runs?event=merge_group&per_page=100&created=2026-12-18T03:00:00Z..2026-12-18T03:05:00Z",
   ]);
 
   const failRuns = makeRunner({
@@ -227,7 +254,7 @@ test("drop reports failed merge-queue runs for that PR, newest first, up to thre
   });
   expect(await main(["status", "owner/repo#125"], failRuns.deps)).toBe(0);
   expect(failRuns.out).toEqual([
-    "pr owner/repo#125 state=open head=0a1b2c3 ci=success review=approved queue=dropped reason=failed_checks",
+    "pr owner/repo#125 state=open head=0a1b2c3 ci=success review=approved queue=dropped reason=failed_checks at=2026-12-18T03:05:00Z",
   ]);
 });
 
@@ -304,7 +331,7 @@ test("status prints exact lines and stays stable when merge queue position chang
   expect(runner.out).toEqual([
     "pr owner/repo#123 state=open head=abc1234 ci=success review=approved queue=none",
     "pr owner/repo#124 state=open head=def5678 ci=pending review=required queue=queued",
-    "pr owner/repo#125 state=open head=0a1b2c3 ci=success review=approved queue=dropped reason=failed_checks run=https://github.com/owner/repo/actions/runs/777",
+    "pr owner/repo#125 state=open head=0a1b2c3 ci=success review=approved queue=dropped reason=failed_checks at=2026-12-18T03:05:00Z run=https://github.com/owner/repo/actions/runs/777",
     "pr owner/repo#126 state=draft head=4d5e6f7 ci=failure review=none queue=none",
     "pr owner/repo#127 state=merged commit=89abcde",
     "pr owner/repo#128 state=closed",
@@ -472,7 +499,7 @@ test("wait handles MERGED, DROPPED, transient drop, CLOSED, CHANGED, IDLE, TIMEO
     await main(["wait", "--interval-seconds", "60", "owner/repo#123"], confirmedDrop.deps)
   ).toBe(3);
   expect(confirmedDrop.out).toEqual([
-    "DROPPED owner/repo#123 reason=failed_checks run=https://github.com/owner/repo/actions/runs/777",
+    "DROPPED owner/repo#123 reason=failed_checks at=2026-12-18T03:05:00Z run=https://github.com/owner/repo/actions/runs/777",
   ]);
   expect(confirmedDrop.sleeps).toEqual([15_000]);
 
@@ -496,10 +523,29 @@ test("wait handles MERGED, DROPPED, transient drop, CLOSED, CHANGED, IDLE, TIMEO
       ["wait", "--timeout-minutes", "1", "--interval-seconds", "60", "owner/repo#123"],
       timedOut.deps
     )
-  ).toBe(2);
+  ).toBe(7);
   expect(timedOut.out).toEqual([
-    `TIMEOUT owner/repo#123 ${formatStatusLine("owner/repo#123", classifyPullRequest(queuedPr))}`,
+    "TIMEOUT owner/repo#123 pr owner/repo#123 state=open head=abc1234 ci=success review=approved queue=queued",
   ]);
+  expect(timedOut.calls).toHaveLength(2);
+
+  const mergedAtDeadline = makeRunner({ graphql: [graphqlOk(queuedPr), graphqlOk(mergedPr)] });
+  expect(
+    await main(
+      ["wait", "--timeout-minutes", "1", "--interval-seconds", "60", "owner/repo#123"],
+      mergedAtDeadline.deps
+    )
+  ).toBe(0);
+  expect(mergedAtDeadline.out).toEqual(["MERGED owner/repo#123 commit=89abcde"]);
+
+  const neverRead = makeRunner({ graphql: [{ status: 1, stdout: "", stderr: "api down" }] });
+  expect(
+    await main(
+      ["wait", "--timeout-minutes", "0", "owner/repo#123"],
+      neverRead.deps
+    )
+  ).toBe(7);
+  expect(neverRead.out).toEqual(["TIMEOUT owner/repo#123 pr owner/repo#123 unavailable"]);
 
   const unavailable = makeRunner({
     graphql: [{ status: 1, stdout: "", stderr: "api down" }],

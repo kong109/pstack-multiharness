@@ -16,6 +16,27 @@ const DEFAULT_CLAIM_HOURS = 12;
 const MAX_CLAIM_HOURS = 168;
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const GH_OUTPUT_LIMIT_BYTES = 256 * 1024 * 1024;
+const FAILED_CONCLUSIONS = new Set([
+  "failure",
+  "timed_out",
+  "cancelled",
+  "startup_failure",
+]);
+const LIST_ISSUES_QUERY = `query($owner: String!, $name: String!, $label: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 50, after: $after, labels: [$label], states: [OPEN, CLOSED], orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title state body url createdAt closedAt
+        comments(first: 100) {
+          pageInfo { hasNextPage }
+          nodes { body createdAt authorAssociation }
+        }
+      }
+    }
+  }
+}`;
 const VALID_KINDS = new Set(["queue-drop", "pr-ci", "branch", "local"]);
 const KIND_WORDS = {
   "queue-drop": "Merge queue drop",
@@ -109,19 +130,20 @@ export function parseActionsUrl(rawUrl) {
     throw usageError("--url is required");
   }
   const trimmed = rawUrl.trim();
+  const notActions = (repo = null) => ({
+    isActions: false,
+    url: trimmed,
+    repo,
+    run: null,
+    attempt: null,
+    job: null,
+    pr: null,
+  });
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return {
-      isActions: false,
-      url: trimmed,
-      repo: null,
-      run: null,
-      attempt: null,
-      job: null,
-      pr: null,
-    };
+    return notActions();
   }
   if (parsed.protocol === "https:" && parsed.hostname === "github.com") {
     const actionsMatch = parsed.pathname.match(ACTIONS_PATH_RE);
@@ -141,27 +163,9 @@ export function parseActionsUrl(rawUrl) {
       };
     }
     const repoMatch = parsed.pathname.match(GITHUB_REPO_PATH_RE);
-    if (repoMatch) {
-      return {
-        isActions: false,
-        url: trimmed,
-        repo: `${repoMatch[1]}/${repoMatch[2]}`,
-        run: null,
-        attempt: null,
-        job: null,
-        pr: null,
-      };
-    }
+    if (repoMatch) return notActions(`${repoMatch[1]}/${repoMatch[2]}`);
   }
-  return {
-    isActions: false,
-    url: trimmed,
-    repo: null,
-    run: null,
-    attempt: null,
-    job: null,
-    pr: null,
-  };
+  return notActions();
 }
 
 export function parseSince(raw, now = new Date()) {
@@ -399,6 +403,18 @@ function createGitHubStore(gh) {
     }
   }
 
+  function getIssue(repo, number) {
+    return execJson([
+      "issue",
+      "view",
+      String(number),
+      "--repo",
+      repo,
+      "--json",
+      "number,title,state,body,comments,url,createdAt,closedAt,labels",
+    ]);
+  }
+
   return {
     currentRepo() {
       const repo = exec([
@@ -416,37 +432,46 @@ function createGitHubStore(gh) {
     },
 
     listIssues(repo) {
-      const data = execJson([
-        "issue",
-        "list",
-        "--repo",
-        repo,
-        "--label",
-        LABEL_NAME,
-        "--state",
-        "all",
-        "--limit",
-        "500",
-        "--json",
-        "number,title,state,body,comments,url,createdAt,closedAt",
-      ]);
-      if (!Array.isArray(data)) {
-        throw failureError("expected array from gh issue list");
+      const [owner, name] = repo.split("/");
+      const issues = [];
+      let after = null;
+      for (;;) {
+        const args = [
+          "api",
+          "graphql",
+          "-f",
+          `query=${LIST_ISSUES_QUERY}`,
+          "-f",
+          `owner=${owner}`,
+          "-f",
+          `name=${name}`,
+          "-f",
+          `label=${LABEL_NAME}`,
+        ];
+        if (after) args.push("-f", `after=${after}`);
+        const page = execJson(args)?.data?.repository?.issues;
+        if (!Array.isArray(page?.nodes)) {
+          throw failureError(`unable to list ${LABEL_NAME} issues in ${repo}`);
+        }
+        for (const node of page.nodes) {
+          issues.push(
+            node.comments.pageInfo.hasNextPage
+              ? getIssue(repo, node.number)
+              : { ...node, comments: node.comments.nodes }
+          );
+        }
+        if (!page.pageInfo?.hasNextPage) return issues;
+        const next = page.pageInfo.endCursor;
+        if (!next || next === after) {
+          throw failureError(
+            `the list of ${LABEL_NAME} issues in ${repo} stopped before its last page`
+          );
+        }
+        after = next;
       }
-      return data;
     },
 
-    getIssue(repo, number) {
-      return execJson([
-        "issue",
-        "view",
-        String(number),
-        "--repo",
-        repo,
-        "--json",
-        "number,title,state,body,comments,url,createdAt,closedAt,labels",
-      ]);
-    },
+    getIssue,
 
     ensureLabel(repo) {
       const result = gh([
@@ -761,12 +786,17 @@ function handleRecord(rest, store, deps) {
       : null;
     const run = store.getRun(parsedUrl.repo, parsedUrl.run, parsedUrl.attempt);
 
-    if (job) {
-      if (job.conclusion === "success") {
-        throw failureError("refusing to record a passing job");
-      }
-    } else if (run?.conclusion === "success") {
-      throw failureError("refusing to record a passing run");
+    const subject = job ? "job" : "run";
+    const conclusion = (job ?? run)?.conclusion ?? null;
+    if (conclusion === null) {
+      throw failureError(
+        `the ${subject} has not finished, so record it after it fails`
+      );
+    }
+    if (!FAILED_CONCLUSIONS.has(conclusion)) {
+      throw failureError(
+        `the ${subject} concluded "${conclusion}", which is not a failure. Pass the URL of the failed job, or of the failed attempt as .../actions/runs/<run>/attempts/<n>`
+      );
     }
 
     const kind = flagKind ?? inferKindFromEvent(run?.event);
@@ -1197,8 +1227,9 @@ function handleList(rest, store, deps) {
     }
     const totalFailures = entries.reduce((sum, entry) => sum + entry.count, 0);
     const totalMinutes = entries.reduce((sum, entry) => sum + entry.minutes, 0);
+    const counted = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
     deps.write(
-      `since ${sinceDate.toISOString()}: ${entries.length} flaky tests failed ${totalFailures} times and cost ${totalMinutes} failed-run minutes. This is a lower bound, because reruns, queue re-entry and idle time are not counted.`
+      `since ${sinceDate.toISOString()}: ${counted(entries.length, "flaky test")} failed ${counted(totalFailures, "time")} and cost ${counted(totalMinutes, "failed-run minute")}. This is a lower bound, because reruns, queue re-entry and idle time are not counted.`
     );
     return 0;
   }
@@ -1235,7 +1266,11 @@ function handleList(rest, store, deps) {
 }
 
 function defaultGh(args, input) {
-  const result = spawnSync("gh", args, { input, encoding: "utf8" });
+  const result = spawnSync("gh", args, {
+    input,
+    encoding: "utf8",
+    maxBuffer: GH_OUTPUT_LIMIT_BYTES,
+  });
   return {
     status: result.status ?? 1,
     stdout: result.stdout ?? "",

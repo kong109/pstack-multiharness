@@ -27,12 +27,15 @@ const script = join(
 function createFakeGitHub({
   defaultRepo = "acme/app",
   now = "2026-12-18T12:00:00.000Z",
+  issuePageSize = 50,
+  commentPageSize = 100,
 } = {}) {
   let currentMs = Date.parse(now);
   const repos = new Map();
   const runs = new Map();
   const jobs = new Map();
   const hooks = {};
+  const calls = [];
 
   function repoState(name) {
     if (!repos.has(name)) {
@@ -83,8 +86,8 @@ function createFakeGitHub({
     jobs.set(`repos/${repoName}/actions/jobs/${jobId}`, data);
   }
 
-  function serializeIssue(issue, includeLabels) {
-    const out = {
+  function serializeIssue(issue) {
+    return {
       number: issue.number,
       title: issue.title,
       state: issue.state,
@@ -93,19 +96,67 @@ function createFakeGitHub({
       url: issue.url,
       createdAt: issue.createdAt,
       closedAt: issue.closedAt,
+      labels: [...issue.labels].map((name) => ({ name })),
     };
-    if (includeLabels) {
-      out.labels = [...issue.labels].map((name) => ({ name }));
+  }
+
+  function listPage(args) {
+    const fields = new Map();
+    for (let i = 2; i < args.length - 1; i += 1) {
+      if (args[i] !== "-f") continue;
+      const pair = args[i + 1];
+      const eq = pair.indexOf("=");
+      fields.set(pair.slice(0, eq), pair.slice(eq + 1));
+      i += 1;
     }
-    return out;
+    const repoName = `${fields.get("owner")}/${fields.get("name")}`;
+    const matching = repoState(repoName)
+      .issues.filter((issue) => issue.labels.has(fields.get("label")))
+      .sort((a, b) => a.number - b.number);
+    const start = Number(fields.get("after") ?? 0);
+    const end = Math.min(start + issuePageSize, matching.length);
+    const hasNextPage = end < matching.length;
+    return {
+      status: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            issues: {
+              pageInfo: { hasNextPage, endCursor: hasNextPage ? String(end) : null },
+              nodes: matching.slice(start, end).map((issue) => ({
+                number: issue.number,
+                title: issue.title,
+                state: issue.state,
+                body: issue.body,
+                url: issue.url,
+                createdAt: issue.createdAt,
+                closedAt: issue.closedAt,
+                comments: {
+                  pageInfo: {
+                    hasNextPage: issue.comments.length > commentPageSize,
+                  },
+                  nodes: issue.comments
+                    .slice(0, commentPageSize)
+                    .map((comment) => ({ ...comment })),
+                },
+              })),
+            },
+          },
+        },
+      }),
+      stderr: "",
+    };
   }
 
   function gh(args, input = "") {
     const [group, sub] = args;
+    calls.push(args);
 
     if (group === "repo" && sub === "view") {
       return { status: 0, stdout: `${defaultRepo}\n`, stderr: "" };
     }
+
+    if (group === "api" && sub === "graphql") return listPage(args);
 
     if (group === "api") {
       const endpoint = args[1];
@@ -145,24 +196,6 @@ function createFakeGitHub({
       const repoName = flagValue(args, "--repo") ?? defaultRepo;
       const state = repoState(repoName);
 
-      if (sub === "list") {
-        const label = flagValue(args, "--label");
-        const wantedState = (flagValue(args, "--state") ?? "open").toLowerCase();
-        const filtered = state.issues.filter((issue) => {
-          if (label && !issue.labels.has(label)) return false;
-          if (wantedState === "open" && issue.state !== "OPEN") return false;
-          if (wantedState === "closed" && issue.state !== "CLOSED") return false;
-          return true;
-        });
-        return {
-          status: 0,
-          stdout: JSON.stringify(
-            filtered.map((issue) => serializeIssue(issue, false))
-          ),
-          stderr: "",
-        };
-      }
-
       if (sub === "view") {
         const number = Number(args[2]);
         const issue = state.issues.find((item) => item.number === number);
@@ -171,7 +204,7 @@ function createFakeGitHub({
         }
         return {
           status: 0,
-          stdout: JSON.stringify(serializeIssue(issue, true)),
+          stdout: JSON.stringify(serializeIssue(issue)),
           stderr: "",
         };
       }
@@ -278,6 +311,7 @@ function createFakeGitHub({
   return {
     gh,
     hooks,
+    calls,
     seedIssue,
     addRun,
     addJob,
@@ -866,6 +900,12 @@ test("8: list ordering, --gate exit codes and guidance, --since window including
     "since 2026-12-17T12:00:00.000Z: 4 flaky tests failed 5 times and cost 90 failed-run minutes. This is a lower bound, because reruns, queue re-entry and idle time are not counted."
   );
 
+  const oneSince = fx.runCli(["list", "--repo", "acme/app", "--since", "2026-12-18T09:30:00Z"]);
+  expect(oneSince.code).toBe(0);
+  expect(oneSince.stdout[oneSince.stdout.length - 1]).toStartWith(
+    "since 2026-12-18T09:30:00.000Z: 1 flaky test failed 1 time and cost 30 failed-run minutes."
+  );
+
   const jsonOut = fx.runJson(["list", "--repo", "acme/app", "--json"]);
   expect(jsonOut.code).toBe(0);
   expect(jsonOut.json.map((e) => [e.repo, e.number, e.status])).toEqual([
@@ -1292,4 +1332,192 @@ test("list prints no open flakes when empty and claim refuses a closed issue", (
   ]);
   expect(closedClaim.code).toBe(1);
   expect(closedClaim.stderr[0]).toStartWith("flake: ");
+});
+
+function seededOccurrence(run, at) {
+  return formatMarker({
+    v: 1,
+    type: "occurrence",
+    url: `https://github.com/acme/app/actions/runs/${run}`,
+    repo: "acme/app",
+    run: String(run),
+    attempt: 1,
+    job: null,
+    kind: "pr-ci",
+    pr: 7,
+    runner: null,
+    minutes: 10,
+    at,
+    recurrence: false,
+  });
+}
+
+test("list reads every page of flake issues and every comment of a long issue", () => {
+  const fx = createFakeGitHub({ issuePageSize: 2, commentPageSize: 2 });
+  for (const number of [1, 2, 3]) {
+    fx.seedIssue("acme/app", {
+      number,
+      title: `flake: paged::case_${number}`,
+      labels: ["flake"],
+      body: formatMarker({ v: 1, type: "test", test: `paged::case_${number}` }),
+      comments: [
+        {
+          createdAt: "2026-12-18T09:00:00Z",
+          body: seededOccurrence(number * 10, "2026-12-18T09:00:00Z"),
+        },
+        {
+          createdAt: "2026-12-18T10:00:00Z",
+          body: seededOccurrence(number * 10 + 1, "2026-12-18T10:00:00Z"),
+        },
+      ],
+    });
+  }
+  fx.issues()[2].comments.push({
+    authorAssociation: "OWNER",
+    createdAt: "2026-12-18T11:00:00Z",
+    body: formatMarker({
+      v: 1,
+      type: "claim",
+      holder: "lane-c",
+      until: "2026-12-18T23:00:00.000Z",
+    }),
+  });
+
+  const listed = fx.runJson(["list", "--repo", "acme/app", "--json", "--gate"]);
+  expect(listed.code).toBe(3);
+  expect(
+    listed.json.map((e) => [e.number, e.status, e.claim?.holder ?? null])
+  ).toEqual([
+    [1, "fix-due", null],
+    [2, "fix-due", null],
+    [3, "fixing", "lane-c"],
+  ]);
+  expect(
+    fx.calls.filter(([group, sub]) => group === "api" && sub === "graphql")
+  ).toHaveLength(2);
+  expect(
+    fx.calls.filter(([group, sub]) => group === "issue" && sub === "view")
+  ).toEqual([
+    [
+      "issue",
+      "view",
+      "3",
+      "--repo",
+      "acme/app",
+      "--json",
+      "number,title,state,body,comments,url,createdAt,closedAt,labels",
+    ],
+  ]);
+  expect(
+    fx.calls.some(([group, sub]) => group === "issue" && sub === "list")
+  ).toBe(false);
+});
+
+test("record finds an adopted issue whose marker comment is past the first comment page", () => {
+  const fx = createFakeGitHub({ commentPageSize: 2 });
+  fx.seedIssue("acme/app", {
+    number: 21,
+    title: "Scheduler test times out on slow runners",
+    comments: [
+      { body: "Seen again today." },
+      { body: "And again." },
+      { body: "Still failing now and then." },
+    ],
+  });
+  const adopted = fx.runJson([
+    "adopt",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "21",
+    "--test",
+    "sched::slow_runner",
+  ]);
+  expect(adopted.code).toBe(0);
+  fx.addRun("acme/app", "2101", {
+    event: "pull_request",
+    head_branch: "feat/y",
+    run_started_at: "2026-12-18T11:00:00Z",
+    updated_at: "2026-12-18T11:08:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [{ number: 8 }],
+  });
+
+  const recorded = fx.runJson([
+    "record",
+    "--test",
+    "sched::slow_runner",
+    "--url",
+    "https://github.com/acme/app/actions/runs/2101",
+  ]);
+  expect(recorded.code).toBe(0);
+  expect(recorded.json).toMatchObject({
+    result: "recorded",
+    number: 21,
+    created: false,
+    occurrences: 1,
+  });
+  expect(fx.issues()).toHaveLength(1);
+});
+
+test("record refuses a run or job that has not failed and accepts the failed attempt of a rerun that passed", () => {
+  const fx = createFakeGitHub();
+  const timing = {
+    event: "pull_request",
+    head_branch: "feat/z",
+    run_started_at: "2026-12-18T10:00:00Z",
+    updated_at: "2026-12-18T10:06:00Z",
+    pull_requests: [{ number: 9 }],
+  };
+  fx.addRun("acme/app", "3001", { ...timing, conclusion: "success", run_attempt: 2 });
+  fx.addRun("acme/app", "3001", { ...timing, conclusion: "failure", run_attempt: 1 }, 1);
+  fx.addRun("acme/app", "3002", { ...timing, conclusion: null, run_attempt: 1 });
+  fx.addRun("acme/app", "3003", { ...timing, conclusion: "failure", run_attempt: 1 });
+  fx.addJob("acme/app", "3091", {
+    name: "docs",
+    conclusion: "skipped",
+    started_at: "2026-12-18T10:00:00Z",
+    completed_at: "2026-12-18T10:00:00Z",
+    run_attempt: 1,
+  });
+  fx.addJob("acme/app", "3092", {
+    name: "test (linux)",
+    conclusion: "cancelled",
+    started_at: "2026-12-18T10:00:00Z",
+    completed_at: "2026-12-18T10:30:00Z",
+    run_attempt: 1,
+    runner_name: "runner-a",
+  });
+  const record = (url) =>
+    fx.runJson(["record", "--test", "net::retry_storm", "--url", url]);
+
+  const passedAfterRerun = record("https://github.com/acme/app/actions/runs/3001");
+  expect(passedAfterRerun.code).toBe(1);
+  expect(passedAfterRerun.stderr[0]).toContain('concluded "success"');
+  expect(passedAfterRerun.stderr[0]).toContain("/attempts/<n>");
+
+  const unfinished = record("https://github.com/acme/app/actions/runs/3002");
+  expect(unfinished.code).toBe(1);
+  expect(unfinished.stderr[0]).toContain("has not finished");
+
+  const skipped = record("https://github.com/acme/app/actions/runs/3003/job/3091");
+  expect(skipped.code).toBe(1);
+  expect(skipped.stderr[0]).toContain('concluded "skipped"');
+  expect(fx.issues()).toHaveLength(0);
+
+  const failedAttempt = record(
+    "https://github.com/acme/app/actions/runs/3001/attempts/1"
+  );
+  expect(failedAttempt.code).toBe(0);
+  expect(failedAttempt.json).toMatchObject({ result: "recorded", occurrences: 1 });
+
+  const cancelled = record("https://github.com/acme/app/actions/runs/3003/job/3092");
+  expect(cancelled.code).toBe(0);
+  expect(cancelled.json).toMatchObject({
+    result: "recorded",
+    occurrences: 2,
+    minutes: 36,
+    status: "fix-due",
+  });
 });

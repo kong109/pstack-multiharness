@@ -2,6 +2,7 @@
 set -u
 
 script_name=$(basename "$0")
+unknown_start="-"
 
 usage() {
   printf 'Usage: %s <state-dir> <project-dir> <handle-prefix> <max-minutes> <interval-seconds> [ssh-host...]\n' "$0" >&2
@@ -9,33 +10,56 @@ usage() {
   exit 2
 }
 
+# Linux keeps the start of a process as a tick count that never changes. Its ps derives a date from
+# that count and the boot time, and the date moves when the clock is set, so read the count there.
+process_start() {
+  local stat out fields
+  if [ -r "/proc/$1/stat" ]; then
+    IFS= read -r stat < "/proc/$1/stat" 2>/dev/null || return 1
+    read -r -a fields <<< "${stat##*) }"
+    [ -n "${fields[19]:-}" ] || return 1
+    printf 'tick%s\n' "${fields[19]}"
+    return 0
+  fi
+  out=$(LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null) || return 1
+  read -r -a fields <<< "$out"
+  [ "${#fields[@]}" -gt 0 ] || return 1
+  local IFS=_
+  printf '%s\n' "${fields[*]}"
+}
+
 read_heartbeat() {
-  local dir="$1" ts interval pid
+  local dir="$1" ts interval pid start
   hb_age=0
   hb_limit=0
   hb_pid=""
+  hb_start=""
   [ -f "$dir/poll-heartbeat" ] || return 1
-  read -r ts interval pid < "$dir/poll-heartbeat" || return 1
+  read -r ts interval pid start < "$dir/poll-heartbeat" || return 1
   [[ "$ts" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ && "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   hb_age=$(( $(date +%s) - 10#$ts ))
   [ "$hb_age" -lt 0 ] && hb_age=0
   hb_limit=$(( 10#$interval * 3 ))
   [ "$hb_limit" -lt 180 ] && hb_limit=180
   hb_pid="$pid"
+  hb_start="$start"
 }
 
 watcher_process() {
-  local args
+  local pid="$1" start="$2" args
   if ! ps -o args= -p "$$" >/dev/null 2>&1; then
-    kill -0 "$1" 2>/dev/null
+    kill -0 "$pid" 2>/dev/null
     return
   fi
-  args=$(ps -o args= -p "$1" 2>/dev/null) && [[ "$args" == *"$script_name"* ]]
+  args=$(ps -o args= -p "$pid" 2>/dev/null) || return 1
+  [[ "$args" == *"$script_name"* ]] || return 1
+  [ -n "$start" ] || return 1
+  [ "$start" = "$unknown_start" ] || [ "$(process_start "$pid")" = "$start" ]
 }
 
 watcher_live() {
   local dir="$1"
-  read_heartbeat "$dir" && [ ! -f "$dir/poll-exit" ] && [ "$hb_age" -lt "$hb_limit" ] && watcher_process "$hb_pid"
+  read_heartbeat "$dir" && [ ! -f "$dir/poll-exit" ] && [ "$hb_age" -lt "$hb_limit" ] && watcher_process "$hb_pid" "$hb_start"
 }
 
 print_audit_order() {
@@ -113,9 +137,11 @@ die() {
   exit 1
 }
 
+self_start=$(process_start "$$") || self_start="$unknown_start"
+
 write_heartbeat() {
   local tmp="$state_dir/poll-heartbeat.tmp.$$"
-  printf '%s %s %s\n' "$(date +%s)" "$interval" "$$" > "$tmp" && mv "$tmp" "$state_dir/poll-heartbeat"
+  printf '%s %s %s %s\n' "$(date +%s)" "$interval" "$$" "$self_start" > "$tmp" && mv "$tmp" "$state_dir/poll-heartbeat"
 }
 
 write_exit() {
@@ -155,18 +181,52 @@ claim_state() {
   return "$result"
 }
 
-yield_if_replaced() {
-  read_heartbeat "$state_dir" || return 0
-  [ "$hb_pid" != "$$" ] || return 0
+replaced() {
+  read_heartbeat "$state_dir" && [ "$hb_pid" != "$$" ]
+}
+
+yield() {
   watcher_live "$state_dir" || die
   printf 'ALREADY WATCHING pid %s\n' "$hb_pid"
   exit 0
 }
 
+yield_if_replaced() {
+  replaced || return 0
+  yield
+}
+
+write_exit_or_yield() {
+  local reason="$1" written
+  trap '' TERM HUP INT
+  lock_start || die
+  if replaced; then
+    rm -f "$state_dir/poll-start"
+    yield
+  fi
+  { [ "$#" -lt 2 ] || printf '%s\n' "$2" > "$state_dir/poll-prev"; } && write_exit "$reason"
+  written=$?
+  rm -f "$state_dir/poll-start"
+  [ "$written" -eq 0 ] || die
+}
+
 stop_on_signal() {
+  local taken_over=0
+  trap '' TERM HUP INT
   [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
-  write_exit "SIG$1"
-  print_not_watching
+  if lock_start; then
+    if ! replaced; then
+      write_exit "SIG$1"
+    elif watcher_live "$state_dir"; then
+      taken_over=1
+    fi
+    rm -f "$state_dir/poll-start"
+  fi
+  if [ "$taken_over" -eq 1 ]; then
+    printf 'ALREADY WATCHING pid %s\n' "$hb_pid"
+  else
+    print_not_watching
+  fi
   exit $((128 + $2))
 }
 
@@ -280,13 +340,6 @@ turned_green() {
 
 mkdir -p "$state_dir" || die
 
-prev_snap=""
-if [ -f "$state_dir/poll-prev" ]; then
-  prev_snap=$(cat "$state_dir/poll-prev") || die
-fi
-
-prev_key=$(printf '%s\n' "$prev_snap" | wake_key)
-
 claim_state
 case "$?" in
   0) ;;
@@ -302,6 +355,13 @@ trap 'stop_on_signal TERM 15' TERM
 trap 'stop_on_signal HUP 1' HUP
 trap 'stop_on_signal INT 2' INT
 
+prev_snap=""
+if [ -f "$state_dir/poll-prev" ]; then
+  prev_snap=$(cat "$state_dir/poll-prev") || die
+fi
+
+prev_key=$(printf '%s\n' "$prev_snap" | wake_key)
+
 end_ts=$(( $(date +%s) + max_mins * 60 ))
 while [ "$(date +%s)" -lt "$end_ts" ]; do
   yield_if_replaced
@@ -309,8 +369,7 @@ while [ "$(date +%s)" -lt "$end_ts" ]; do
   cur_snap=$(snap "$@")
   yield_if_replaced
   if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ] || [ -n "$(turned_green)" ]; then
-    printf '%s\n' "$cur_snap" > "$state_dir/poll-prev" || die
-    write_exit "CHANGED" || die
+    write_exit_or_yield "CHANGED" "$cur_snap"
     printf 'CHANGED at %s\n' "$(date '+%H:%M')"
     diff <(printf '%s\n' "$prev_snap") <(printf '%s\n' "$cur_snap") | grep '^[<>]' || true
     print_not_watching
@@ -322,6 +381,6 @@ while [ "$(date +%s)" -lt "$end_ts" ]; do
   sleep_pid=""
 done
 
-write_exit "NO-CHANGE" || die
+write_exit_or_yield "NO-CHANGE"
 printf 'NO CHANGE after %sm at %s\n' "$max_mins" "$(date '+%H:%M')"
 print_not_watching

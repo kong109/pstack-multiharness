@@ -334,6 +334,47 @@ HOME="$fake_home" "$@"
 
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  function ageHeartbeat(sb, seconds) {
+    const hbPath = join(sb.stateDir, "poll-heartbeat");
+    const [ts, ...rest] = readFileSync(hbPath, "utf8").trim().split(/\s+/);
+    writeFileSync(hbPath, `${Number(ts) - seconds} ${rest.join(" ")}\n`, "utf8");
+  }
+
+  function holdSleep(sb, interval) {
+    const gate = join(sb.root, "sleep-gate");
+    writeFileSync(gate, "", "utf8");
+    writeExecutable(
+      join(sb.binDir, "sleep"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v sleep)
+printf '%s\\n' "$1" >> ${JSON.stringify(`${gate}.log`)}
+if [ "$1" = ${JSON.stringify(interval)} ] && [ -e ${JSON.stringify(gate)} ]; then
+  : > ${JSON.stringify(`${gate}.held`)}
+  while [ -e ${JSON.stringify(gate)} ]; do "$real" 0.05; done
+  exit 0
+fi
+exec "$real" "$@"
+`,
+    );
+    return gate;
+  }
+
+  function shiftClock(sb) {
+    const offset = join(sb.root, "clock-offset");
+    writeExecutable(
+      join(sb.binDir, "date"),
+      `#!/usr/bin/env bash
+real=$(PATH="\${PATH#*:}" command -v date)
+if [ "\${1:-}" = "+%s" ] && [ -f ${JSON.stringify(offset)} ]; then
+  printf '%s\\n' "$(( $("$real" +%s) + $(cat ${JSON.stringify(offset)}) ))"
+  exit 0
+fi
+exec "$real" "$@"
+`,
+    );
+    return offset;
+  }
+
   test("detects new lines in remote ~/lanes/*.status files and prints diff", () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\nwave-1@host-a working 1m\n",
@@ -1162,11 +1203,7 @@ HOME="$fake_home" "$@"
       writeFileSync(sb.laneGate, "", "utf8");
       const stuck = startWatcher(sb, ["5", "1"]);
       await until(() => existsSync(`${sb.laneGate}.held`), "the watcher to block in its snapshot");
-      writeFileSync(
-        join(sb.stateDir, "poll-heartbeat"),
-        `${Math.floor(Date.now() / 1000) - 1000} 1 ${stuck.child.pid}\n`,
-        "utf8",
-      );
+      ageHeartbeat(sb, 1000);
       return { sb, stuck };
     };
 
@@ -1191,6 +1228,115 @@ HOME="$fake_home" "$@"
     );
     expect(readFileSync(join(ended.sb.stateDir, "poll-exit"), "utf8")).toMatch(/^\d+ NO-CHANGE\n$/);
   }, 30000);
+
+  test("a watcher that another one replaced while it slept writes no exit record at a signal or at its time limit", async () => {
+    const replacedWhileAsleep = async (maxMinutes) => {
+      const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+      const clockOffset = shiftClock(sb);
+      expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+      const sleepGate = holdSleep(sb, "7");
+      const replaced = startWatcher(sb, [maxMinutes, "7"]);
+      await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
+      ageHeartbeat(sb, 1000);
+      writeFileSync(clockOffset, "100\n", "utf8");
+      const replacement = startWatcher(sb, ["5", "30"]);
+      await until(() => heartbeatPid(sb) === replacement.child.pid, "the replacement's heartbeat", 15000);
+      return { sb, sleepGate, replaced, replacement };
+    };
+    const expectUntouched = async ({ sb, replaced, replacement }, exitCode) => {
+      expect(await replaced.exited).toBe(exitCode);
+      expect(replaced.stdout).toBe(`ALREADY WATCHING pid ${replacement.child.pid}\n`);
+      expect(existsSync(join(sb.stateDir, "poll-exit"))).toBe(false);
+      expect(heartbeatPid(sb)).toBe(replacement.child.pid);
+      expect(replacement.child.exitCode).toBeNull();
+      const check = checkWatcher(sb);
+      expect(check.stdout).toMatch(/^LIVE: last cycle \d+s ago\n$/);
+      expect(check.status).toBe(0);
+    };
+
+    const signalled = await replacedWhileAsleep("5");
+    signalled.replaced.child.kill("SIGTERM");
+    await expectUntouched(signalled, 143);
+
+    const timedOut = await replacedWhileAsleep("1");
+    rmSync(timedOut.sleepGate);
+    await expectUntouched(timedOut, 0);
+  }, 60000);
+
+  test("a watcher that waits for the start lock compares against the snapshot that was written while it waited", async () => {
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-a.status": "STARTED\n" },
+    });
+    const prevPath = join(sb.stateDir, "poll-prev");
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const older = readFileSync(prevPath, "utf8");
+    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
+    const newer = readFileSync(prevPath, "utf8");
+    expect(newer).not.toBe(older);
+
+    writeFileSync(prevPath, older, "utf8");
+    const lock = join(sb.stateDir, "poll-start");
+    writeFileSync(lock, `${Math.floor(Date.now() / 1000) + 1000}\n`, "utf8");
+    const sleepGate = holdSleep(sb, "7");
+    const sleepLog = `${sleepGate}.log`;
+    const waiting = startWatcher(sb, ["5", "7"]);
+    await until(
+      () => existsSync(sleepLog) && readFileSync(sleepLog, "utf8").split("\n").includes("0.2"),
+      "the watcher to wait for the start lock",
+      15000,
+    );
+    writeFileSync(prevPath, newer, "utf8");
+    rmSync(lock);
+    await until(
+      () => existsSync(`${sleepGate}.held`) || waiting.child.exitCode !== null,
+      "the watcher to finish a cycle or to exit",
+      15000,
+    );
+
+    expect(waiting.stdout).toBe("");
+    expect(waiting.child.exitCode).toBeNull();
+    expect(heartbeatPid(sb)).toBe(waiting.child.pid);
+  }, 60000);
+
+  test("a heartbeat that holds the process id of another watcher or of another program is STALE", async () => {
+    const elsewhere = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(elsewhere, ["1", "1"]).status).toBe(0);
+    const watcher = startWatcher(elsewhere, ["5", "30"]);
+    await until(
+      () => heartbeatPid(elsewhere) === watcher.child.pid && !existsSync(join(elsewhere.stateDir, "poll-exit")),
+      "the other watcher's heartbeat",
+      15000,
+    );
+    const decoy = spawn("bash", ["-c", "sleep 30; : poll.sh"], { stdio: "ignore" });
+    pollChildren.push(decoy);
+    await until(
+      () => spawnSync("ps", ["-o", "args=", "-p", String(decoy.pid)], { encoding: "utf8" }).stdout.includes("poll.sh"),
+      "the decoy's command line",
+    );
+
+    const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
+    expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
+    const identities = [
+      `${watcher.child.pid}`,
+      `${watcher.child.pid} tick1`,
+      `${watcher.child.pid} Thu_Jan_1_00:00:00_1970`,
+      `${decoy.pid}`,
+    ];
+    for (const identity of identities) {
+      writeFileSync(join(sb.stateDir, "poll-heartbeat"), `${Math.floor(Date.now() / 1000)} 60 ${identity}\n`, "utf8");
+      rmSync(join(sb.stateDir, "poll-exit"), { force: true });
+      const check = checkWatcher(sb);
+      expect(check.stdout).toMatch(/^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/);
+      expect(check.status).toBe(1);
+      expect(runWatcher(sb, ["0", "1"]).stdout).toMatch(/^NO CHANGE after 0m/);
+    }
+
+    const own = checkWatcher(elsewhere);
+    expect(own.stdout).toMatch(/^LIVE: /);
+    expect(own.status).toBe(0);
+  }, 60000);
 });
 
 describe("remote-rex.sh behavior", () => {

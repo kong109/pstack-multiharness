@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -u
 
+script_name=$(basename "$0")
+
 usage() {
   printf 'Usage: %s <state-dir> <project-dir> <handle-prefix> <max-minutes> <interval-seconds> [ssh-host...]\n' "$0" >&2
   printf '       %s --check <state-dir>\n' "$0" >&2
@@ -22,9 +24,18 @@ read_heartbeat() {
   hb_pid="$pid"
 }
 
+watcher_process() {
+  local args
+  if ! ps -o args= -p "$$" >/dev/null 2>&1; then
+    kill -0 "$1" 2>/dev/null
+    return
+  fi
+  args=$(ps -o args= -p "$1" 2>/dev/null) && [[ "$args" == *"$script_name"* ]]
+}
+
 watcher_live() {
   local dir="$1"
-  read_heartbeat "$dir" && [ ! -f "$dir/poll-exit" ] && [ "$hb_age" -lt "$hb_limit" ] && kill -0 "$hb_pid" 2>/dev/null
+  read_heartbeat "$dir" && [ ! -f "$dir/poll-exit" ] && [ "$hb_age" -lt "$hb_limit" ] && watcher_process "$hb_pid"
 }
 
 print_audit_order() {
@@ -67,7 +78,7 @@ fi
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 pr_landing="$script_dir/../../poteto-mode/scripts/pr-landing.mjs"
-printf -v restart_cmd 'bash %q' "$script_dir/$(basename "$0")"
+printf -v restart_cmd 'bash %q' "$script_dir/$script_name"
 for arg in "$@"; do
   printf -v restart_cmd '%s %q' "$restart_cmd" "$arg"
 done
@@ -112,8 +123,55 @@ write_exit() {
   printf '%s %s\n' "$(date +%s)" "$reason" > "$tmp" && mv "$tmp" "$state_dir/poll-exit"
 }
 
+lock_start() {
+  local lock="$state_dir/poll-start" abandoned_after=10 tries=0 held
+  until ( set -o noclobber; printf '%s\n' "$(date +%s)" > "$lock" ) 2>/dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 100 ] || return 1
+    held=""
+    IFS= read -r held < "$lock" 2>/dev/null || true
+    if [[ "$held" =~ ^[0-9]+$ ]]; then
+      if [ $(( $(date +%s) - 10#$held )) -gt "$abandoned_after" ]; then
+        rm -f "$lock"
+        continue
+      fi
+    elif [ "$tries" -ge 10 ]; then
+      rm -f "$lock"
+      continue
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+}
+
+claim_state() {
+  local result=0
+  lock_start || return 1
+  if watcher_live "$state_dir"; then
+    result=2
+  elif ! { printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" && rm -f "$state_dir/poll-exit" && write_heartbeat; }; then
+    result=1
+  fi
+  rm -f "$state_dir/poll-start"
+  return "$result"
+}
+
+yield_if_replaced() {
+  read_heartbeat "$state_dir" || return 0
+  [ "$hb_pid" != "$$" ] || return 0
+  watcher_live "$state_dir" || die
+  printf 'ALREADY WATCHING pid %s\n' "$hb_pid"
+  exit 0
+}
+
+stop_on_signal() {
+  [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
+  write_exit "SIG$1"
+  print_not_watching
+  exit $((128 + $2))
+}
+
 snap() {
-  local host handle f b line status_lines url
+  local host handle f b line status_lines url pr_lines pr_code
   local pr_urls=()
 
   status_lines=$(
@@ -188,28 +246,39 @@ EOF
       [ -n "$url" ] && pr_urls+=("$url")
     done < <(
       printf '%s\n' "$status_lines" \
-        | grep -oE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+' \
+        | grep -oE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,14}' \
         | LC_ALL=C sort -u
     )
   fi
-  if [ "${#pr_urls[@]}" -gt 0 ] && command -v node >/dev/null 2>&1 && [ -f "$pr_landing" ]; then
-    node "$pr_landing" status --carry "$state_dir/poll-prev" "${pr_urls[@]}" 2>/dev/null || true
+  [ "${#pr_urls[@]}" -gt 0 ] || return 0
+  if ! command -v node >/dev/null 2>&1 || [ ! -f "$pr_landing" ]; then
+    printf 'PRS UNREADABLE: node and %s are needed to read pull request state\n' "$pr_landing"
+    return 0
+  fi
+  pr_lines=$(node "$pr_landing" status --carry "$state_dir/poll-prev" "${pr_urls[@]}" 2>"$state_dir/poll-pr-error")
+  pr_code=$?
+  if [ "$pr_code" -eq 0 ]; then
+    [ -z "$pr_lines" ] || printf '%s\n' "$pr_lines"
+  else
+    printf 'PRS UNREADABLE: pr-landing.mjs status exited %s: %s\n' "$pr_code" "$(grep -m 1 . "$state_dir/poll-pr-error" 2>/dev/null)"
   fi
 }
 
 wake_key() {
   sed -E \
     -e '/^pr /s/ review=[^ ]+//' \
-    -e '/^pr /s/ head=([^ ]+) ci=success/ ci=success@\1/' \
     -e '/^pr /s/ head=[^ ]+ ci=[^ ]+//'
 }
 
-mkdir -p "$state_dir" || die
+green_heads() {
+  sed -n -E 's/^pr ([^ ]+) .* head=([^ ]+) ci=success( .*)?$/\1 \2/p' | LC_ALL=C sort -u
+}
 
-if watcher_live "$state_dir"; then
-  printf 'ALREADY WATCHING pid %s\n' "$hb_pid"
-  exit 0
-fi
+turned_green() {
+  LC_ALL=C comm -13 <(printf '%s\n' "$prev_snap" | green_heads) <(printf '%s\n' "$cur_snap" | green_heads)
+}
+
+mkdir -p "$state_dir" || die
 
 prev_snap=""
 if [ -f "$state_dir/poll-prev" ]; then
@@ -218,15 +287,28 @@ fi
 
 prev_key=$(printf '%s\n' "$prev_snap" | wake_key)
 
-printf '%s\n' "$restart_cmd" > "$state_dir/poll-command" || die
-rm -f "$state_dir/poll-exit"
-write_heartbeat || die
+claim_state
+case "$?" in
+  0) ;;
+  2)
+    printf 'ALREADY WATCHING pid %s\n' "$hb_pid"
+    exit 0
+    ;;
+  *) die ;;
+esac
+
+sleep_pid=""
+trap 'stop_on_signal TERM 15' TERM
+trap 'stop_on_signal HUP 1' HUP
+trap 'stop_on_signal INT 2' INT
 
 end_ts=$(( $(date +%s) + max_mins * 60 ))
 while [ "$(date +%s)" -lt "$end_ts" ]; do
+  yield_if_replaced
   write_heartbeat || die
   cur_snap=$(snap "$@")
-  if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ]; then
+  yield_if_replaced
+  if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ] || [ -n "$(turned_green)" ]; then
     printf '%s\n' "$cur_snap" > "$state_dir/poll-prev" || die
     write_exit "CHANGED" || die
     printf 'CHANGED at %s\n' "$(date '+%H:%M')"
@@ -234,7 +316,10 @@ while [ "$(date +%s)" -lt "$end_ts" ]; do
     print_not_watching
     exit 0
   fi
-  sleep "$interval"
+  sleep "$interval" &
+  sleep_pid=$!
+  wait "$sleep_pid"
+  sleep_pid=""
 done
 
 write_exit "NO-CHANGE" || die

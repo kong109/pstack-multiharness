@@ -1,6 +1,6 @@
 {
   "name": "pstack",
-  "version": "0.9.184",
+  "version": "0.9.185",
   "description": "Agent skills for Antigravity. Run parallel coding agents in Git worktrees, route tasks by model and reasoning effort, and verify fixes with tests and independent code review. Original pstack by Lauren Tan (poteto).",
   "author": "Michael Denyer",
   "logo": "assets/pstack-icon.png",

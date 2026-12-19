@@ -1428,87 +1428,85 @@ exec "$@"
     ]);
   });
 
-  test("matches status-icon and wr- prefixed labels while rejecting alphanumeric prefixes", () => {
-    const matchCases = [
-      "wave-1",
-      "wr-wave-1",
-      "🤖\u2002wave-1",
-      "🤖\u2002wr-wave-1",
-      "⏳ wave-1",
-      "💬 wave-1",
-      "\uf120 wave-1",
-    ];
-    for (const label of matchCases) {
-      const sb = setupRemoteRexSandbox({
-        sessionsJson: JSON.stringify({
-          sessions: [{ session_id: "session:icon", label: "work" }],
+  test.each([
+    "wave-1",
+    "wr-wave-1",
+    "🤖\u2002wave-1",
+    "🤖\u2002wr-wave-1",
+    "⏳ wave-1",
+    "💬 wave-1",
+    "\uf120 wave-1",
+  ])("matches a status-icon or wr- prefixed label: %j", (label) => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:icon", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:icon": JSON.stringify({
+          session_id: "session:icon",
+          label: "work",
+          windows: [
+            {
+              window_id: "window:other",
+              label: "🤖\u2002old-wave-1",
+              layers: [{ blocks: [{ block_id: "block:wrong" }] }],
+            },
+            {
+              window_id: "window:target",
+              label,
+              layers: [{ blocks: [{ block_id: "block:right" }] }],
+            },
+          ],
         }),
-        inspectBySession: {
-          "session:icon": JSON.stringify({
-            session_id: "session:icon",
-            label: "work",
-            windows: [
-              {
-                window_id: "window:other",
-                label: "🤖\u2002old-wave-1",
-                layers: [{ blocks: [{ block_id: "block:wrong" }] }],
-              },
-              {
-                window_id: "window:target",
-                label,
-                layers: [{ blocks: [{ block_id: "block:right" }] }],
-              },
-            ],
-          }),
-        },
-        captureByBlock: {
-          "block:wrong": "wrong window\nauto mode on\n",
-          "block:right": `matched ${label}\nauto mode on\n`,
-        },
-      });
-      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
-        env: sb.env,
-        encoding: "utf8",
-      });
-      expect(res.status, `expected match for label ${JSON.stringify(label)}, stderr: ${res.stderr}`).toBe(0);
-      expect(res.stdout).toBe(`matched ${label}\nauto mode on\n`);
-    }
+      },
+      captureByBlock: {
+        "block:wrong": "wrong window\nauto mode on\n",
+        "block:right": `matched ${label}\nauto mode on\n`,
+      },
+    });
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status, `expected match for label ${JSON.stringify(label)}, stderr: ${res.stderr}`).toBe(0);
+    expect(res.stdout).toBe(`matched ${label}\nauto mode on\n`);
+  });
 
-    const rejectCases = [
-      "old-wave-1",
-      "🤖\u2002old-wave-1",
-      "wr-old-wave-1",
-      "project wave-1",
-      "release-wave-1",
-    ];
-    for (const label of rejectCases) {
-      const sb = setupRemoteRexSandbox({
-        sessionsJson: JSON.stringify({
-          sessions: [{ session_id: "session:rej", label: "work" }],
+  test.each([
+    "old-wave-1",
+    "🤖\u2002old-wave-1",
+    "wr-old-wave-1",
+    "project wave-1",
+    "release-wave-1",
+  ])("rejects an alphanumeric prefix: %j", (label) => {
+    const sb = setupRemoteRexSandbox({
+      sessionsJson: JSON.stringify({
+        sessions: [{ session_id: "session:rej", label: "work" }],
+      }),
+      inspectBySession: {
+        "session:rej": JSON.stringify({
+          session_id: "session:rej",
+          label: "work",
+          windows: [
+            {
+              window_id: "window:rej",
+              label,
+              layers: [{ blocks: [{ block_id: "block:rej" }] }],
+            },
+          ],
         }),
-        inspectBySession: {
-          "session:rej": JSON.stringify({
-            session_id: "session:rej",
-            label: "work",
-            windows: [
-              {
-                window_id: "window:rej",
-                label,
-                layers: [{ blocks: [{ block_id: "block:rej" }] }],
-              },
-            ],
-          }),
-        },
-        captureByBlock: { "block:rej": "should not match\nauto mode on\n" },
-      });
-      const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
-        env: sb.env,
-        encoding: "utf8",
-      });
-      expect(res.status, `expected rejection for label ${JSON.stringify(label)}`).toBe(1);
-      expect(res.stderr).toContain("no session for wave-1");
-    }
+      },
+      captureByBlock: { "block:rej": "should not match\nauto mode on\n" },
+    });
+    const res = spawnSync("bash", [remoteRexScript, "linux-host", "capture", "wave-1", "2"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    expect(res.status, `expected rejection for label ${JSON.stringify(label)}`).toBe(1);
+    expect(res.stderr).toContain("no session for wave-1");
+  });
 
+  test("refuses two tabs that match one lane", () => {
     const ambig = setupRemoteRexSandbox({
       sessionsJson: JSON.stringify({
         sessions: [{ session_id: "session:ambig", label: "work" }],

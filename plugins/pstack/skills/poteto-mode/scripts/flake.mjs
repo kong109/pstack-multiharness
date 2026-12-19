@@ -1264,8 +1264,11 @@ function handleRetried(rest, store, deps) {
 
   const entries = [];
   const written = [];
+  const seen = new Set();
   for (const [ref, pull] of pulls) {
     const named = parsePrRef(pull.url) ?? ref;
+    if (seen.has(named.id.toLowerCase())) continue;
+    seen.add(named.id.toLowerCase());
     const prRepo = `${named.owner}/${named.repo}`;
     for (const item of retriedTests(pull)) {
       const parsedUrl = parseActionsUrl(item.url);

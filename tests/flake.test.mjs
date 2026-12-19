@@ -3161,3 +3161,13 @@ test("retried keeps the record in the repository of the pull request, whatever r
   expect(fx.issues("acme/app")).toHaveLength(2);
   expect(fx.issues("oldname/app")).toHaveLength(0);
 });
+
+test("retried reads a pull request once when it is named twice, under an old name and under its own", () => {
+  const { fx, job } = retriedFixture();
+  fx.addPull("oldname/app", 16, [job(5001, 5091), flakyWarning("FLAKY: ui::resize")]);
+  fx.movePull("oldname/app", 16, "acme/app");
+  fx.addPull("acme/app", 16, [job(5001, 5091), flakyWarning("FLAKY: ui::resize")]);
+  const listed = fx.runCli(["retried", "--gate", "oldname/app#16", "acme/app#16"]);
+  expect(listed.code).toBe(3);
+  expect(listed.stdout).toEqual([`unrecorded oldname/app#16 - - ${job(5001, 5091)} ui::resize`]);
+});

@@ -1661,7 +1661,7 @@ test("a failure that a CI retry hid is recorded from a job that passed and count
   });
   const comment = fx.issues()[0].comments[0].body;
   expect(comment).toContain("Failure hidden by a CI retry in [run 4001]");
-  expect(comment).toContain("runner runner-b");
+  expect(comment).toContain("runner `runner-b`");
   expect(comment).not.toContain(" min");
 
   const second = fx.runJson([
@@ -2323,7 +2323,7 @@ test("an adoption that GitHub does not let it take back fails, and the gate stop
   expect(kept.code).toBe(1);
   expect(kept.stdout).toEqual([]);
   expect(kept.stderr[0]).toContain(
-    'issue #6 was named for "auth::login" while this command ran, and GitHub did not take the comment that withdraws #5, so two open issues name the test. Close #5 or #6'
+    'issue #6 was named for "auth::login" while this command ran, and GitHub did not take the comment that withdraws #5, so two issues name the test. Close #5 or #6'
   );
 
   const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
@@ -2504,7 +2504,7 @@ test("a reopen after another issue took the name is not reported as success, and
   expect(recorded.code).toBe(1);
   expect(recorded.stdout).toEqual([]);
   expect(recorded.stderr[0]).toContain(
-    'issue #5 was named for "auth::login" while this command ran, so two open issues name the test. Close #2 or #5, then record the failed runs of the closed issue on the open one with record --issue'
+    'issue #5 was named for "auth::login" while this command ran, so two issues name the test. Close #2 or #5, then record the failed runs of the closed issue on the open one with record --issue'
   );
   expect([reopenedIssue.state, rival.state]).toEqual(["OPEN", "OPEN"]);
 
@@ -2572,8 +2572,109 @@ test("the same record command finishes its own reopen when a lower-numbered issu
   const rerun = fx.runCli(recordArgs);
   expect(rerun.code).toBe(1);
   expect(rerun.stderr[0]).toContain(
-    'issue #5 was named for "auth::login" while this command ran, so two open issues name the test. Close #9 or #5'
+    'issue #5 was named for "auth::login" while this command ran, so two issues name the test. Close #9 or #5'
   );
   expect(waiting.state).toBe("OPEN");
   expect([holder.comments.length, waiting.comments.length]).toEqual([0, 1]);
+});
+
+test("a marker counts only on a line of its own", () => {
+  const claim = formatMarker({ v: 1, type: "claim", holder: "lane-a", at: "2026-12-18T12:00:00.000Z" });
+  const parsed = [{ v: 1, type: "claim", holder: "lane-a", at: "2026-12-18T12:00:00.000Z" }];
+
+  expect(parseMarkers(`Claimed by lane-a.\r\n  ${claim}  \r\nthanks`)).toEqual(parsed);
+  expect(parseMarkers(`The record reads ${claim} from a comment.`)).toEqual([]);
+  expect(parseMarkers(`job test ${claim}`)).toEqual([]);
+  expect(parseMarkers(`${claim} ${claim}`)).toEqual([]);
+});
+
+test("a marker inside a job name, a runner name, a note, a test id or a holder's name is shown as text and counts for nothing", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
+  const claim = '<!-- pstack-flake {"v":1,"type":"claim","holder":"nobody"} -->';
+  const withdraw = '<!-- pstack-flake {"v":1,"type":"withdraw","test":"cache::evict"} -->';
+  const jobUrl = (run, job) => `https://github.com/acme/app/actions/runs/${run}/job/${job}`;
+  const failedJob = (extra) => ({
+    conclusion: "failure",
+    started_at: "2026-12-18T11:40:00Z",
+    completed_at: "2026-12-18T11:50:00Z",
+    run_attempt: 1,
+    ...extra,
+  });
+  fx.addRun("acme/app", "2", failedPullRequestRun());
+  fx.addJob("acme/app", "77", failedJob({ name: `test \`x\` @octo-org/owners ${claim}`, runner_name: "gh-1" }));
+  fx.addRun("acme/app", "3", failedPullRequestRun());
+  fx.addJob("acme/app", "78", failedJob({ name: `test\n${claim}`, runner_name: `box\r\n${withdraw}` }));
+
+  const first = fx.runJson(["record", "--test", "cache::evict", "--url", jobUrl(2, 77), "--note", `see the log\n${withdraw}`]);
+  expect(first.json).toMatchObject({ result: "recorded", number: 1, occurrences: 1, status: "watch", holder: null });
+  const second = fx.runJson(["record", "--test", "cache::evict", "--url", jobUrl(3, 78), "--runner", `mac ${withdraw}`]);
+  expect(second.json).toMatchObject({ result: "recorded", number: 1, occurrences: 2, status: "fix-due", holder: null, next: "fix" });
+
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout[0]).toMatch(/^fix-due\s+acme\/app#1\s+2 failures,.+cache::evict$/);
+
+  const at = new Date("2026-12-18T12:00:00.000Z");
+  const holder = `lane-a\n${withdraw}`;
+  expect(fx.runJson(["claim", "--repo", "acme/app", "--issue", "1", "--holder", holder]).json).toMatchObject({ result: "claimed", holder });
+  expect(evaluateFlake(fx.issues()[0], at)).toMatchObject({ test: "cache::evict", status: "fixing", count: 2 });
+  expect(fx.runJson(["claim", "--repo", "acme/app", "--issue", "1", "--holder", holder, "--release"]).json).toMatchObject({ result: "released" });
+  expect(evaluateFlake(fx.issues()[0], at)).toMatchObject({ test: "cache::evict", status: "fix-due", claim: null });
+
+  fx.seedIssue("acme/app", { number: 9, title: "Eviction test fails sometimes", labels: ["flake"] });
+  const hostileTest = `cache::fill ${claim}`;
+  const adopted = fx.runJson(["adopt", "--repo", "acme/app", "--issue", "9", "--test", hostileTest]);
+  expect(adopted.json).toMatchObject({ result: "adopted", number: 9, test: hostileTest, status: "watch", holder: null });
+
+  const [recorded, adoptedIssue] = fx.issues();
+  expect(recorded.comments.map((comment) => parseMarkers(comment.body).map((marker) => marker.type))).toEqual([
+    ["occurrence"],
+    ["occurrence"],
+    ["claim"],
+    ["release"],
+  ]);
+  expect(adoptedIssue.comments.map((comment) => parseMarkers(comment.body).map((marker) => marker.type))).toEqual([["test"]]);
+  for (const comment of [...recorded.comments, ...adoptedIssue.comments]) {
+    const lines = comment.body.split("\n");
+    expect(lines.slice(0, -1).join("\n")).not.toContain("<");
+    expect(lines.at(-1)).toStartWith("<!-- pstack-flake {");
+  }
+  expect(recorded.comments[0].body.split("\n")[0]).toBe(
+    "PR CI failure in [run 2](https://github.com/acme/app/actions/runs/2/job/77), job `test 'x' @octo-org/owners &lt;!-- pstack-flake {\"v\":1,\"type\":\"claim\",\"holder\":\"nobody\"} -->`, runner `gh-1`, PR #7, 10 min."
+  );
+});
+
+test("a closed issue that waits for its reopen stays fix-due and keeps the record however long it waits", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
+  const waiting = fx.seedIssue("acme/app", {
+    number: 5,
+    title: "flake: cache::evict",
+    state: "CLOSED",
+    createdAt: "2026-12-01T00:00:00Z",
+    closedAt: "2026-12-18T10:00:00Z",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: "cache::evict" }),
+  });
+  const recordArgs = ["record", "--repo", "acme/app", "--test", "cache::evict", "--url", "local://run-20", "--kind", "local"];
+
+  fx.hooks.skipReopen = true;
+  expect(fx.runCli(recordArgs).stderr[0]).toContain("GitHub did not reopen https://github.com/acme/app/issues/5");
+  fx.hooks.skipReopen = false;
+  fx.advanceDays(45);
+
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout[0]).toMatch(/^fix-due\s+acme\/app#5\s+1 failure,.+\(closed on GitHub, reopen it\)$/);
+
+  fx.seedIssue("acme/app", { number: 9, title: "Eviction test fails sometimes", labels: ["flake"] });
+  const refused = fx.runCli(["adopt", "--repo", "acme/app", "--issue", "9", "--test", "cache::evict"]);
+  expect(refused.code).toBe(1);
+  expect(refused.stderr[0]).toContain(
+    'issue #5 already holds the record for "cache::evict", and one issue holds the record for a test. Reopen #5, which has a failure recorded after its close'
+  );
+  expect(evaluateFlake(fx.issues()[1]).test).toBeNull();
+
+  const finished = fx.runJson(recordArgs);
+  expect(finished.json).toMatchObject({ result: "duplicate", number: 5, reopened: true, occurrences: 1, status: "stale" });
+  expect(waiting.state).toBe("OPEN");
 });

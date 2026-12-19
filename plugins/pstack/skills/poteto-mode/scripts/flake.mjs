@@ -66,7 +66,7 @@ const GATE_MESSAGES = {
   stale: "stale: close it. A new failure reopens it",
 };
 
-const MARKER_RE = /<!--\s*pstack-flake\s+(\{[^\r\n]*?\})\s*-->/g;
+const MARKER_LINE_RE = /^<!--\s*pstack-flake\s+(\{[^\r\n]*\})\s*-->$/;
 const ACTIONS_PATH_RE =
   /^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?(?:\/job\/(\d+))?\/?$/;
 const GITHUB_REPO_PATH_RE = /^\/([^/]+)\/([^/]+)(?:\/|$)/;
@@ -115,9 +115,9 @@ export function formatMarker(payload) {
 export function parseMarkers(text) {
   if (typeof text !== "string" || !text) return [];
   const markers = [];
-  MARKER_RE.lastIndex = 0;
-  let match;
-  while ((match = MARKER_RE.exec(text)) !== null) {
+  for (const line of text.split(/\r?\n/)) {
+    const match = MARKER_LINE_RE.exec(line.trim());
+    if (!match) continue;
     try {
       const parsed = JSON.parse(match[1]);
       if (
@@ -356,7 +356,6 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
 
   const reopenDue =
     isClosed(issue) &&
-    !isStale &&
     allOccurrences.some((occurrence) => followsClose(occurrence, issue));
 
   let status;
@@ -717,18 +716,32 @@ function buildIssueBody(testId) {
   ].join("\n");
 }
 
+// GitHub credits a comment to the account that posts it, so a marker that arrives inside a job
+// name or a note would count as that account's own. GitHub reads no mention or link in a code span.
+const plainLine = (text) =>
+  String(text).replace(/\s+/g, " ").trim().replace(/</g, "&lt;");
+
+const asCode = (text) => `\`${text.replace(/`/g, "'")}\``;
+
+const buildComment = (lines, marker) =>
+  [...lines.map(plainLine).filter(Boolean), formatMarker(marker)].join("\n");
+
 function buildAdoptComment(testId, at) {
-  return [
-    `pstack tracks this issue as the flake record for ${JSON.stringify(testId)}.`,
-    formatMarker({ v: 1, type: "test", test: testId, at }),
-  ].join("\n");
+  return buildComment(
+    [
+      `pstack tracks this issue as the flake record for ${JSON.stringify(testId)}.`,
+    ],
+    { v: 1, type: "test", test: testId, at }
+  );
 }
 
 function buildWithdrawComment(testId, otherNumber) {
-  return [
-    `pstack no longer tracks this issue as the flake record for ${JSON.stringify(testId)}, because #${otherNumber} was named for the same test at the same moment.`,
-    formatMarker({ v: 1, type: "withdraw", test: testId }),
-  ].join("\n");
+  return buildComment(
+    [
+      `pstack no longer tracks this issue as the flake record for ${JSON.stringify(testId)}, because #${otherNumber} was named for the same test at the same moment.`,
+    ],
+    { v: 1, type: "withdraw", test: testId }
+  );
 }
 
 function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
@@ -741,18 +754,16 @@ function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
     occurrence.run != null
       ? `[run ${occurrence.run}](${occurrence.url})`
       : `[${occurrence.url}](${occurrence.url})`;
+  const job = plainLine(jobName ?? "") || plainLine(occurrence.job ?? "");
+  const runner = plainLine(occurrence.runner ?? "");
   const parts = [`${kindLabel} in ${link}`];
-  if (jobName) parts.push(`job ${jobName}`);
-  else if (occurrence.job != null) parts.push(`job ${occurrence.job}`);
-  if (occurrence.runner) parts.push(`runner ${occurrence.runner}`);
+  if (job) parts.push(`job ${asCode(job)}`);
+  if (runner) parts.push(`runner ${asCode(runner)}`);
   if (occurrence.pr != null) parts.push(`PR #${occurrence.pr}`);
   if (occurrence.minutes != null) parts.push(`${occurrence.minutes} min`);
   lines.push(`${parts.join(", ")}.`);
-  if (note) {
-    lines.push(note.replace(/\r?\n/g, " ").trim());
-  }
-  lines.push(formatMarker(occurrence));
-  return lines.join("\n");
+  if (note) lines.push(note);
+  return buildComment(lines, occurrence);
 }
 
 function readBackCounted(store, repo, number, carries) {
@@ -862,7 +873,7 @@ function adoptOnlyIssue(store, repo, issue, testId, now) {
   store.addComment(repo, number, buildWithdrawComment(testId, rival.number));
   if (extractTestId(store.getIssue(repo, number)) === testId) {
     throw failureError(
-      `issue #${rival.number} was named for ${quoted} while this command ran, and GitHub did not take the comment that withdraws #${number}, so two open issues name the test. ${settle(number, rival)}`
+      `issue #${rival.number} was named for ${quoted} while this command ran, and GitHub did not take the comment that withdraws #${number}, so two issues name the test. ${settle(number, rival)}`
     );
   }
   const stillHeld = otherHolder(store, repo, number, testId, now);
@@ -1108,7 +1119,7 @@ function handleRecord(rest, store, deps) {
     const rival = otherHolder(store, repo, issue.number, testId, nowDate);
     if (rival) {
       throw failureError(
-        `issue #${rival.number} was named for ${JSON.stringify(testId)} while this command ran, so two open issues name the test. ${settle(issue.number, rival)}`
+        `issue #${rival.number} was named for ${JSON.stringify(testId)} while this command ran, so two issues name the test. ${settle(issue.number, rival)}`
       );
     }
   }
@@ -1199,10 +1210,12 @@ function handleClaim(rest, store, deps) {
     store.addComment(
       repo,
       issueNumber,
-      [
-        `Claim released by ${holder}.`,
-        formatMarker({ v: 1, type: "release", holder, at }),
-      ].join("\n")
+      buildComment([`Claim released by ${holder}.`], {
+        v: 1,
+        type: "release",
+        holder,
+        at,
+      })
     );
     readBackCounted(
       store,
@@ -1232,10 +1245,12 @@ function handleClaim(rest, store, deps) {
   store.addComment(
     repo,
     issueNumber,
-    [
-      `Claimed by ${holder} for ${CLAIM_HOURS} hours.`,
-      formatMarker({ v: 1, type: "claim", holder, at }),
-    ].join("\n")
+    buildComment([`Claimed by ${holder} for ${CLAIM_HOURS} hours.`], {
+      v: 1,
+      type: "claim",
+      holder,
+      at,
+    })
   );
 
   const refreshed = readBackCounted(store, repo, issueNumber, isThisClaim);

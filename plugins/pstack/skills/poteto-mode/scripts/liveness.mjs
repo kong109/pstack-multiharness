@@ -10,6 +10,8 @@ const STALL_MINUTES = 15;
 const SETTLE_MINUTES = 3;
 const NOT_AGENT_WORK = new Set(["sh", "bash", "zsh", "fish", "dash", "lsof"]);
 const script = fileURLToPath(import.meta.url);
+const sibling = (path) => fileURLToPath(new URL(path, import.meta.url));
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const registry = (dir) => join(dir, "inflight.tsv");
 const wake = (dir) => join(dir, "wake");
@@ -118,20 +120,43 @@ export function check(dir) {
   return [...lines, ...pending.map((name) => `PENDING ${join(wake(dir), name)}`)];
 }
 
-export function schedule(dir, { title = `${basename(dir)} watchdog`, every = "20" } = {}) {
+function sentenceList(items) {
+  return items.length < 3 ? items.join(" and ") : `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
+}
+
+export function schedule(dir, { title = `${basename(dir)} watchdog`, every = "20", watcher, "flake-repo": flakeRepos = [] } = {}) {
   const minutes = Number(every);
   if (!Number.isInteger(minutes) || minutes < 1) throw new Error("--every is a whole number of minutes, at least 1");
+  for (const repo of flakeRepos) {
+    if (!REPO_RE.test(repo)) throw new Error(`--flake-repo takes owner/name, not ${repo}`);
+  }
   mkdirSync(wake(dir), { recursive: true });
   const run = `node ${quote(script)}`;
+  const steps = [
+    `Run \`${run} check ${quote(dir)}\`.`,
+    `For each ENDED line, the agent ended its turn, nothing runs in its worktree, and its notice may be lost. Read its final message. Unless it waits on work still running elsewhere, audit its work or take over the steps it left, then run \`${run} done ${quote(dir)} <agent id>\`.`,
+    `For each STALLED line, the agent has written nothing for ${STALL_MINUTES} minutes and nothing runs in its worktree. Read the end of its transcript, then resume it with SendMessage, saying what stopped it and what is on disk. Paste the run's standing orders into that message if it has them.`,
+    "For each PENDING line, pass that file's JSON fields to delegate_task unchanged, then delete the file once T3 Code accepts the task.",
+  ];
+  const quiet = ["every line is OK", "none is PENDING"];
+  if (watcher) {
+    steps.push(
+      `Run \`bash ${quote(sibling("../../remote-lanes/scripts/poll.sh"))} --check ${quote(resolve(watcher))}\`. On STALE, the watcher of lanes and pull requests is not running, so nothing since its last cycle woke you. Read every lane's status file and the state of every open pull request now, and act on what you find. Then start the watcher again in the background with the command that the output prints.`,
+    );
+    quiet.push("the watcher is LIVE");
+  }
+  if (flakeRepos.length > 0) {
+    const repos = flakeRepos.map((repo) => `--repo ${repo}`).join(" ");
+    steps.push(
+      `Run \`node ${quote(sibling("./flake.mjs"))} list --gate ${repos}\`. On exit code 3, act on every line that it prints before the next landing, as the table in ${quote(sibling("../references/flakes.md"))} says.`,
+    );
+    quiet.push("the flake gate exits 0");
+  }
+  steps.push(`Record each action in the run's decision trail. If ${sentenceList(quiet)}, reply in one line and end the turn.`);
   return {
     title,
     schedule: { type: "interval", everyMs: minutes * 60_000 },
-    prompt: `Watchdog tick: ${title}.
-1. Run \`${run} check ${quote(dir)}\`.
-2. For each ENDED line, the agent ended its turn, nothing runs in its worktree, and its notice may be lost. Read its final message. Unless it waits on work still running elsewhere, audit its work or take over the steps it left, then run \`${run} done ${quote(dir)} <agent id>\`.
-3. For each STALLED line, the agent has written nothing for ${STALL_MINUTES} minutes and nothing runs in its worktree. Read the end of its transcript, then resume it with SendMessage, saying what stopped it and what is on disk. Paste the run's standing orders into that message if it has them.
-4. For each PENDING line, pass that file's JSON fields to delegate_task unchanged, then delete the file once T3 Code accepts the task.
-5. Record each action in the run's decision trail. If every line is OK and none is PENDING, reply in one line and end the turn.`,
+    prompt: [`Watchdog tick: ${title}.`, ...steps.map((step, index) => `${index + 1}. ${step}`)].join("\n"),
   };
 }
 
@@ -139,7 +164,12 @@ export function main(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { title: { type: "string" }, every: { type: "string" } },
+    options: {
+      title: { type: "string" },
+      every: { type: "string" },
+      watcher: { type: "string" },
+      "flake-repo": { type: "string", multiple: true },
+    },
   });
   const [command, dir, ...rest] = positionals;
   if (!dir) throw new Error("usage: liveness.mjs start|done|check|schedule <run dir> ...");

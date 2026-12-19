@@ -22,7 +22,7 @@ node /path/to/poteto-mode/scripts/flake.mjs record --test '<test id as the runne
 - Record a known flake before the rerun. Record a new one after its rerun passes.
 - Pass the URL of the failed job. The script reads the runner, the duration, the pull request, and whether the run was a merge-queue run from GitHub.
 - A job URL keeps its failed result after a rerun. A run URL reads as its newest attempt, so `record` refuses it once a rerun passes. When you have no job URL, pass the failed attempt as `<run URL>/attempts/<n>`.
-- When CI retried the test inside the job and the retry passed, pass the URL of that job and add `--kind retried`. The job did not fail, so the record adds no failed-run minutes.
+- When CI retried the test inside the job and the retry passed, pass the URL of that job and add `--kind retried`. The job did not fail, so the record adds no failed-run minutes. [`flake.mjs retried`](#record-the-failures-that-a-ci-retry-hid) does this for every such failure on a pull request.
 - When the test belongs to another repository that you maintain, such as a sibling project, pass `--repo` for that repository.
 - Record with an account that is an owner, a member, or a collaborator of the repository. The record reads issue text and comments from those accounts only, so an outside account cannot name a test, add a failure, or hold a claim. `record`, `adopt`, and `claim` exit `1` when GitHub does not count what they wrote.
 - `record`, `adopt`, and `claim` show each value that they copy on a labeled line of a code block. The values are the test id, the holder, the job name and the runner name of the failed run, and a `--url` that is not a GitHub Actions run. GitHub reads a code block as literal text. It turns nothing there into a mention, a link, or a table, so a workflow from an outside pull request gains nothing through a name that it chose. The record does not read that text either. A `--url` that is not an Actions run shows as text and is not a link. GitHub reads `--note` as Markdown, so write the note in your own words and paste no text from a failed run into it.
@@ -30,6 +30,29 @@ node /path/to/poteto-mode/scripts/flake.mjs record --test '<test id as the runne
 - One issue holds the record for a test. It is the open issue that names the test, or a closed issue with a failure that was recorded after its close and that still waits for its reopen. `record --issue` and `adopt` refuse an issue when another issue already holds the record, and the message names that issue. When two agents adopt two issues for one test at the same moment, the command that sees the other issue takes its own adoption back and exits `1`. Both commands can take theirs back, and then one agent runs its command again. An issue whose adoption was taken back lists as `untracked`. When `record` reopens a closed issue at the moment that another issue takes the test's name, `record` exits `1`, names both issues, and leaves both open.
 
 The result names what you do next. `"next":"rerun"` means rerun the failed job once and carry on. `"next":"fix"` means the test needs a fix now, so rerun the job once if it failed, and start the fix as the next section says. `"next":"none"` follows a failure that a retry hid and whose fix is not due, so carry on.
+
+## Record the failures that a CI retry hid
+
+Some CI scripts rerun a failed test and pass the job when the rerun passes. The check stays green, so an agent that waits for a failed check never sees the failure. `flake.mjs retried` reads those failures from the checks of a pull request and records them.
+
+```sh
+node /path/to/poteto-mode/scripts/flake.mjs retried --record <owner>/<repo>#<number>...
+```
+
+- Have the CI script write a warning annotation titled `FLAKY: <test id>` for each failure that a rerun hid. In GitHub Actions, the script prints `::warning title=FLAKY: <test id>::<what failed>`. `retried` keeps the text after `FLAKY:` as the test id and shows the message on the `warning:` line of the comment. A script that titles the warning with a test binary gets one issue for each binary, and its message can name the test functions. When you record a failure of that test by hand, pass the same test id, or the test gets two issues.
+- `retried` reads the checks of the head commit. After the merge it also reads the checks of the merge commit, which hold the merge-queue run. It prints one line for each warning, as `<state> <pull request> <issue> <status> <job URL> <test id>`.
+  - `recorded` means that the issue on the line has this failure. A status of `fix-due` means that you start the fix as the next section says.
+  - `unrecorded` means that no issue has it yet. Run the command with `--record`.
+  - `unusable` means that the title holds no test id that the record can keep, such as one longer than 300 characters or one with a control character. Fix the CI script.
+  - `failed` means that GitHub refused a read or a write. The command exits `1`. Run it again.
+- `--record` records each `unrecorded` failure as `record --kind retried` does, with its job, its runner, and the pull request. A second run adds nothing.
+- `--gate` exits `3` while a failure is `unrecorded`. Use it without `--record` in a session that only checks.
+- `--json` prints the same entries as a JSON array, with the text of each warning.
+- Run `retried --record` when a line from the [lane watcher](../../remote-lanes/SKILL.md#monitor) or from `pr-landing.mjs` shows `retried=<n>`. Without a watcher, run it when the checks of your pull request turn green and again after the merge.
+- At the end of a run, run it once more with every pull request of the run. The run on the base branch finishes after the merge, and the watcher reads a merged pull request only once.
+- The record goes to the repository of the pull request. Pass `--repo <owner/name>` when the flake issues live in another repository. The comment then names the pull request with its repository.
+- A warning is text that the pull request's own CI run printed, so anyone who can change what that run prints can write one. Run `retried --record` for the pull requests of your own run. Do not run it for a pull request from an author who may not record a failure. The command shows the text of a warning only on a labeled line of a code block.
+- `retried` reads the first 100 checks of a commit and the first 50 annotations of a check. It reads the current head only, so a warning on a head that a push replaced is gone.
 
 ## Start the fix when it is due
 
@@ -58,6 +81,15 @@ Who starts the fix depends on whom you report to.
 If the test fails again after the fix lands, `record` reopens the issue and a new fix is due at once. A claim from before the close no longer holds, so the new fix needs a new claim. When GitHub does not reopen the issue, `record` exits `1`, and the issue lists as `fix-due` with the note `closed on GitHub` until the same command runs again or you reopen the issue, however long that takes. The issue keeps the record for its test while it waits, so `adopt` refuses another issue for that test. On an issue that a person reopened by hand, a claim that has not lapsed still holds.
 
 Never skip, ignore, retry, or loosen a test on your own to get past a flaky failure. When the cause resists a fix, bring the human the record and the cost from `flake.mjs list`. A project that allows quarantine says how in its house rules. Follow that rule exactly, and keep the flake issue open while the test is out of the gate.
+
+## When the cause is in another repository
+
+A test can fail in one repository because of code that another repository owns, such as a library that the first one keeps a copy of. The fix then takes two pull requests. One fixes the cause. The other brings the fixed copy to the repository where the test runs.
+
+- Keep one record for the test, wherever its issue is. Pass `--repo` when the issue is not in the repository of the failed run.
+- One claim covers both pull requests. Claim again to renew it while the second one waits.
+- Close the flake issue from the pull request that brings the fixed copy, with `Closes <owner>/<repo>#<n>`. Do not close it from the fix. Until the fixed copy lands, the test still runs the old code, and a failure after a close reopens the issue as a fix that did not hold.
+- Prove the fix a second time. Run the loop of step 4 against the fixed copy, in the repository where the test runs.
 
 ## Gate each landing run
 

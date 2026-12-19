@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -612,4 +613,153 @@ test("parses both reference forms and rejects malformed references or bad usage 
   expect(badOption.err.at(-1)).toBe(
     "usage: pr-landing.mjs wait [--head <sha>] [--timeout-minutes <n>] [--interval-seconds <n>] <pr>",
   );
+});
+
+const jobUrl = (job) => `https://github.com/owner/repo/actions/runs/9/job/${job}`;
+
+function checks(state, ...runs) {
+  return {
+    statusCheckRollup: {
+      state,
+      contexts: {
+        nodes: runs.map(([detailsUrl, ...annotations]) => ({
+          __typename: "CheckRun",
+          detailsUrl,
+          annotations: { nodes: annotations },
+        })),
+      },
+    },
+  };
+}
+
+const warning = (title, message = "failed, then passed alone") => ({
+  annotationLevel: "WARNING",
+  title,
+  message,
+});
+
+const retriedId = (test, url) => createHash("sha256").update(JSON.stringify([test, url])).digest("hex").slice(0, 8);
+const retriedIds = (...pairs) => pairs.map(([test, url]) => retriedId(test, url)).sort().join(",");
+
+test("a warning that CI titles FLAKY shows as retried on the line and in the JSON of an open pull request", async () => {
+  const pr = makePr({
+    commits: {
+      nodes: [
+        {
+          commit: checks(
+            "SUCCESS",
+            [
+              jobUrl(1),
+              warning("", "Node.js 20 is deprecated."),
+              warning("FLAKY: ui::resize", "resize_keeps_ratio failed (exit 101),\n then passed rerun alone."),
+            ],
+            [
+              jobUrl(2),
+              { annotationLevel: "NOTICE", title: "FLAKY: a notice", message: "x" },
+              { annotationLevel: "FAILURE", title: "FLAKY: an error", message: "x" },
+              warning("flaky: lower case"),
+              warning("NOT FLAKY: prefixed"),
+              warning("FLAKY:"),
+              warning("FLAKY:   "),
+            ],
+            [null, warning("FLAKY: no job to cite")],
+            [jobUrl(3), warning("FLAKY:  net::retry \n twice ")]
+          ),
+        },
+      ],
+    },
+  });
+  const expected = [
+    {
+      id: retriedId("ui::resize", jobUrl(1)),
+      test: "ui::resize",
+      url: jobUrl(1),
+      text: "resize_keeps_ratio failed (exit 101), then passed rerun alone.",
+    },
+    { id: retriedId("net::retry twice", jobUrl(3)), test: "net::retry twice", url: jobUrl(3), text: "failed, then passed alone" },
+  ];
+  expect(classifyPullRequest(pr).retried).toEqual(expected);
+
+  const text = makeRunner({ graphql: [graphqlOk(pr)] });
+  expect(await main(["status", "owner/repo#123"], text.deps)).toBe(0);
+  expect(text.out).toEqual([
+    `pr owner/repo#123 state=open head=abc1234 ci=success review=approved queue=none retried=2 retried-ids=${retriedIds(["ui::resize", jobUrl(1)], ["net::retry twice", jobUrl(3)])}`,
+  ]);
+
+  const json = makeRunner({ graphql: [graphqlOk(pr)] });
+  expect(await main(["status", "--json", "owner/repo#123"], json.deps)).toBe(0);
+  expect(JSON.parse(json.out.join("\n"))[0].retried).toEqual(expected);
+});
+
+test("a pull request with no FLAKY warning keeps its line, with and without check runs in the answer", async () => {
+  const bare = makeRunner({ graphql: [graphqlOk(makePr())] });
+  expect(await main(["status", "--json", "owner/repo#123"], bare.deps)).toBe(0);
+  const [entry] = JSON.parse(bare.out.join("\n"));
+  expect(entry.line).toBe(
+    "pr owner/repo#123 state=open head=abc1234 ci=success review=approved queue=none"
+  );
+  expect(entry.retried).toEqual([]);
+
+  const quiet = makeRunner({
+    graphql: [
+      graphqlOk(
+        makePr({
+          commits: {
+            nodes: [{ commit: checks("SUCCESS", [jobUrl(1), warning("", "Node.js 20 is deprecated.")]) }],
+          },
+        })
+      ),
+    ],
+  });
+  expect(await main(["status", "owner/repo#123"], quiet.deps)).toBe(0);
+  expect(quiet.out).toEqual([
+    "pr owner/repo#123 state=open head=abc1234 ci=success review=approved queue=none",
+  ]);
+});
+
+test("a merged pull request counts the warnings of its head and of its merge commit once each, and wait reports them", async () => {
+  const merged = makePr({
+    state: "MERGED",
+    mergeCommit: {
+      oid: "89abcdef00000000000000000000000000000000",
+      ...checks(
+        "SUCCESS",
+        [jobUrl(7), warning("FLAKY: ui::resize"), warning("FLAKY: ui::resize", "a second line for the same test")],
+        [jobUrl(8), warning("FLAKY: feed::resync")]
+      ),
+    },
+    commits: {
+      nodes: [{ commit: checks("SUCCESS", [jobUrl(1), warning("FLAKY: ui::resize")], [jobUrl(7), warning("FLAKY: ui::resize")]) }],
+    },
+  });
+  expect(classifyPullRequest(merged).retried.map(({ test, url }) => [test, url])).toEqual([
+    ["ui::resize", jobUrl(1)],
+    ["ui::resize", jobUrl(7)],
+    ["feed::resync", jobUrl(8)],
+  ]);
+
+  const ids = retriedIds(["ui::resize", jobUrl(1)], ["ui::resize", jobUrl(7)], ["feed::resync", jobUrl(8)]);
+  const mergedLine = `pr owner/repo#123 state=merged commit=89abcde retried=3 retried-ids=${ids}`;
+  const status = makeRunner({ graphql: [graphqlOk(merged)] });
+  expect(await main(["status", "owner/repo#123"], status.deps)).toBe(0);
+  expect(status.out).toEqual([mergedLine]);
+
+  const waited = makeRunner({ graphql: [graphqlOk(merged)] });
+  expect(await main(["wait", "owner/repo#123"], waited.deps)).toBe(0);
+  expect(waited.out).toEqual([`MERGED owner/repo#123 commit=89abcde retried=3 retried-ids=${ids}`]);
+
+  const open = makePr({ mergeCommit: merged.mergeCommit, commits: merged.commits });
+  expect(classifyPullRequest(open).retried.map(({ url }) => url)).toEqual([jobUrl(1), jobUrl(7)]);
+
+  const dir = makeTempDir();
+  const carryFile = join(dir, "poll-prev");
+  writeFileSync(carryFile, `${mergedLine}\n`, "utf8");
+  const carried = makeRunner({ graphql: [] });
+  expect(await main(["status", "--carry", carryFile, "owner/repo#123"], carried.deps)).toBe(0);
+  expect(carried.calls).toHaveLength(0);
+  expect(carried.out).toEqual([mergedLine]);
+
+  const carriedJson = makeRunner({ graphql: [] });
+  expect(await main(["status", "--carry", carryFile, "--json", "owner/repo#123"], carriedJson.deps)).toBe(0);
+  expect(JSON.parse(carriedJson.out.join("\n"))[0].retriedIds).toEqual(ids.split(","));
 });

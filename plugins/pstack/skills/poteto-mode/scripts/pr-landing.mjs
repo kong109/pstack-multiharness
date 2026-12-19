@@ -1,18 +1,22 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
+const CHECK_WARNINGS =
+  "contexts(first:100){nodes{__typename ... on CheckRun{detailsUrl annotations(first:50){nodes{annotationLevel title message}}}}}";
+
 const GRAPHQL_QUERY = `query($owner:String!,$repo:String!,$pr:Int!){
   repository(owner:$owner,name:$repo){
     pullRequest(number:$pr){
       number url state isDraft headRefOid baseRefName reviewDecision
-      mergeCommit{oid}
+      mergeCommit{oid statusCheckRollup{${CHECK_WARNINGS}}}
       autoMergeRequest{enabledAt}
       mergeQueueEntry{position state}
-      commits(last:1){nodes{commit{statusCheckRollup{state}}}}
+      commits(last:1){nodes{commit{statusCheckRollup{state ${CHECK_WARNINGS}}}}}
       timelineItems(last:2,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
         nodes{__typename ... on RemovedFromMergeQueueEvent{createdAt reason} ... on AddedToMergeQueueEvent{createdAt}}
       }
@@ -27,6 +31,7 @@ const FAILED_CONCLUSIONS = new Set([
   "startup_failure",
 ]);
 
+const RETRIED_TITLE_RE = /^FLAKY:\s*(\S.*)$/;
 const SHORT_REF_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/;
 const URL_REF_RE =
   /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)\/?$/;
@@ -87,6 +92,50 @@ function normalizeReview(decision) {
 function sanitizeReason(reason) {
   const trimmed = String(reason ?? "").trim();
   return trimmed ? trimmed.replace(/\s+/g, "_") : "unknown";
+}
+
+const oneLine = (text) =>
+  String(text ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const retriedId = (test, url) =>
+  createHash("sha256")
+    .update(JSON.stringify([test, url]))
+    .digest("hex")
+    .slice(0, 8);
+
+function retriedIn(rollup) {
+  return (rollup?.contexts?.nodes ?? []).flatMap((check) =>
+    (check?.annotations?.nodes ?? []).flatMap((annotation) => {
+      const titled = RETRIED_TITLE_RE.exec(oneLine(annotation?.title));
+      const url = oneLine(check.detailsUrl);
+      return annotation?.annotationLevel === "WARNING" && titled && url
+        ? [
+            {
+              id: retriedId(titled[1], url),
+              test: titled[1],
+              url,
+              text: oneLine(annotation.message),
+            },
+          ]
+        : [];
+    })
+  );
+}
+
+export function retriedTests(pr) {
+  const found = [
+    ...retriedIn(pr.commits?.nodes?.[0]?.commit?.statusCheckRollup),
+    ...(pr.state === "MERGED"
+      ? retriedIn(pr.mergeCommit?.statusCheckRollup)
+      : []),
+  ];
+  const first = new Map();
+  for (const item of found) {
+    if (!first.has(item.id)) first.set(item.id, item);
+  }
+  return [...first.values()];
 }
 
 export function selectFailedRuns(workflowRuns, baseRefName, prNumber) {
@@ -168,6 +217,7 @@ export function classifyPullRequest(pr, failedRuns = []) {
     review,
     reason,
     runs,
+    retried: retriedTests(pr),
     addedAt,
     removedAt,
     baseRefName: pr.baseRefName ?? null,
@@ -176,11 +226,25 @@ export function classifyPullRequest(pr, failedRuns = []) {
   };
 }
 
+const retriedField = (info) =>
+  info.retried.length > 0
+    ? [
+        `retried=${info.retried.length}`,
+        `retried-ids=${info.retried
+          .map((item) => item.id)
+          .sort()
+          .join(",")}`,
+      ]
+    : [];
+
+const mergedFields = (info) => [
+  ...(info.commit ? [`commit=${info.commit}`] : []),
+  ...retriedField(info),
+];
+
 export function formatStatusLine(refId, info) {
   if (info.state === "merged") {
-    return info.commit
-      ? `pr ${refId} state=merged commit=${info.commit}`
-      : `pr ${refId} state=merged`;
+    return ["pr", refId, "state=merged", ...mergedFields(info)].join(" ");
   }
   if (info.state === "closed") {
     return `pr ${refId} state=closed`;
@@ -195,6 +259,7 @@ export function formatStatusLine(refId, info) {
     `queue=${info.landing}`,
   ];
   if (info.landing === "dropped") parts.push(...dropDetails(info));
+  parts.push(...retriedField(info));
   return parts.join(" ");
 }
 
@@ -212,7 +277,7 @@ function summarizeError(res, fallback) {
   return cleaned || fallback;
 }
 
-function fetchPullRequest(ref, deps) {
+export function fetchPullRequest(ref, deps) {
   const res = deps.gh([
     "api",
     "graphql",
@@ -303,6 +368,7 @@ function isCarriedMerged(line) {
 function carriedToJson(ref, line, error) {
   const tokens = line.split(" ");
   const commitToken = tokens.find((t) => t.startsWith("commit="));
+  const idsToken = tokens.find((t) => t.startsWith("retried-ids="));
   const merged = tokens.includes("state=merged");
   const entry = {
     ref: ref.id,
@@ -312,6 +378,7 @@ function carriedToJson(ref, line, error) {
     state: merged ? "merged" : "carried",
     landing: merged ? "merged" : null,
     commit: commitToken ? commitToken.slice(7) : null,
+    retriedIds: idsToken ? idsToken.slice(12).split(",") : [],
     carried: true,
     line,
   };
@@ -336,6 +403,7 @@ function infoToJson(ref, info, line) {
     review: info.review,
     reason: info.reason,
     runs: info.runs,
+    retried: info.retried,
     line,
   };
 }
@@ -541,11 +609,7 @@ async function runWait(argv, deps) {
       }
 
       if (info.landing === "merged") {
-        deps.write(
-          info.commit
-            ? `MERGED ${ref.id} commit=${info.commit}`
-            : `MERGED ${ref.id}`
-        );
+        deps.write(["MERGED", ref.id, ...mergedFields(info)].join(" "));
         return 0;
       }
 

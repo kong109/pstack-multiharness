@@ -362,7 +362,8 @@ EOF
 wake_key() {
   sed -E \
     -e '/^pr /s/ review=[^ ]+//' \
-    -e '/^pr /s/ head=[^ ]+ ci=[^ ]+//'
+    -e '/^pr /s/ head=[^ ]+ ci=[^ ]+//' \
+    -e '/^pr /s/ retried=[0-9]+ retried-ids=[^ ]+$//'
 }
 
 green_heads() {
@@ -371,6 +372,17 @@ green_heads() {
 
 turned_green() {
   LC_ALL=C comm -13 <(printf '%s\n' "$prev_snap" | green_heads) <(printf '%s\n' "$cur_snap" | green_heads)
+}
+
+retried_ids() {
+  awk '$1 == "pr" && $NF ~ /^retried-ids=/ {
+    n = split(substr($NF, 13), ids, ",")
+    for (i = 1; i <= n; i++) print $2, ids[i]
+  }' | LC_ALL=C sort -u
+}
+
+newly_retried() {
+  LC_ALL=C comm -13 <(printf '%s\n' "$prev_snap" | retried_ids) <(printf '%s\n' "$cur_snap" | retried_ids)
 }
 
 mkdir -p "$state_dir" || die
@@ -400,7 +412,7 @@ while [ "$(date +%s)" -lt "$end_ts" ]; do
   write_cycle || die
   cur_snap=$(snap "$@")
   yield_if_replaced
-  if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ] || [ -n "$(turned_green)" ]; then
+  if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ] || [ -n "$(turned_green)" ] || [ -n "$(newly_retried)" ]; then
     write_exit_or_yield "CHANGED" "$cur_snap"
     printf 'CHANGED at %s\n' "$(date '+%H:%M')"
     diff <(printf '%s\n' "$prev_snap") <(printf '%s\n' "$cur_snap") | grep '^[<>]' || true

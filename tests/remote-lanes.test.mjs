@@ -896,6 +896,65 @@ exec "$real" "$@"
     );
   }, 20000);
 
+  test("a failure that a CI retry hid wakes the watcher when a new one shows on a pull request, and a new head without one or a shorter list does not", async () => {
+    const retriedCheck = (job, ...tests) => ({
+      __typename: "CheckRun",
+      detailsUrl: `https://github.com/org/app/actions/runs/7/job/${job}`,
+      annotations: {
+        nodes: tests.map((id) => ({ annotationLevel: "WARNING", title: `FLAKY: ${id}`, message: "failed, then passed rerun alone." })),
+      },
+    });
+    const pending = (head, ...checkRuns) =>
+      openPr({
+        reviewDecision: "REVIEW_REQUIRED",
+        headRefOid: `${head}000000000000000000000000000000000`,
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING", contexts: { nodes: checkRuns } } } }] },
+      });
+    const line = (head, retried = "") => `pr org/app#42 state=open head=${head} ci=pending review=required queue=none${retried}`;
+    const sb = setupPollSandbox({
+      laneStatusOutput: "NAME STATUS AGE\n",
+      localFiles: { "wave-1.status": "CODE-READY https://github.com/org/app/pull/42 abc1234\n" },
+      ghState: { graphqlByKey: { "org/app#42": pending("abc1234") } },
+    });
+    const seed = runWatcher(sb, ["1", "1"]);
+    expect(seed.status).toBe(0);
+    expect(seed.stdout).toContain(`> ${line("abc1234")}`);
+
+    setPr(sb, pending("abc1234", retriedCheck(1, "ui::resize")));
+    const appeared = runWatcher(sb, ["1", "1"]);
+    expect(appeared.status).toBe(0);
+    expect(appeared.stdout).toContain("CHANGED at ");
+    expect(appeared.stdout).toContain(`> ${line("abc1234", " retried=1")}`);
+
+    setPr(sb, pending("def5678"));
+    const quiet = startWatcher(sb, ["5", "1"]);
+    await pause(3500);
+    expect(quiet.stdout).toBe("");
+    expect(quiet.child.exitCode).toBeNull();
+
+    setPr(sb, pending("def5678", retriedCheck(2, "ui::resize"), retriedCheck(3, "feed::resync")));
+    expect(await quiet.exited).toBe(0);
+    expect(quiet.stdout).toContain("CHANGED at ");
+    expect(quiet.stdout).toContain(`> ${line("def5678", " retried=2")}`);
+
+    setPr(sb, pending("def5678", retriedCheck(2, "ui::resize"), retriedCheck(3, "feed::resync"), retriedCheck(4, "net::retry")));
+    const grew = runWatcher(sb, ["1", "1"]);
+    expect(grew.status).toBe(0);
+    expect(grew.stdout).toContain("CHANGED at ");
+    expect(grew.stdout).toContain(`> ${line("def5678", " retried=3")}`);
+
+    setPr(sb, pending("def5678", retriedCheck(3, "feed::resync"), retriedCheck(4, "net::retry")));
+    const shrank = startWatcher(sb, ["5", "1"]);
+    await pause(3500);
+    expect(shrank.stdout).toBe("");
+    expect(shrank.child.exitCode).toBeNull();
+
+    setPr(sb, pending("def5678", retriedCheck(3, "feed::resync"), retriedCheck(9, "net::retry")));
+    expect(await shrank.exited).toBe(0);
+    expect(shrank.stdout).toContain("CHANGED at ");
+    expect(shrank.stdout).toContain(`> ${line("def5678", " retried=2")}`);
+  }, 40000);
+
   test("a watcher that cannot read or write its snapshot says that it is not watching, and the change is not lost", async () => {
     const unreadable = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",

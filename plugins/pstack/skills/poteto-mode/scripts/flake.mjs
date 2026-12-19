@@ -4,6 +4,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { fetchPullRequest, parsePrRef, retriedTests } from "./pr-landing.mjs";
 
 const LABEL_NAME = "flake";
 const LABEL_DESCRIPTION = "Test that fails intermittently";
@@ -11,6 +12,8 @@ const LABEL_COLOR = "FBCA04";
 const MAX_TEST_ID = 300;
 const MAX_TITLE = 200;
 const MAX_UNTRACKED_TITLE = 80;
+const MAX_UNUSABLE_ID = 80;
+const MAX_WARNING_TEXT = 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const CLAIM_HOURS = 12;
 const CLAIM_MS = CLAIM_HOURS * 3_600_000;
@@ -73,7 +76,10 @@ const ACTIONS_PATH_RE =
 const GITHUB_REPO_PATH_RE = /^\/([^/]+)\/([^/]+)(?:\/|$)/;
 const MERGE_QUEUE_PR_RE = /^gh-readonly-queue\/.+\/pr-(\d+)(?:-|$)/;
 const REPO_RE = /^[^/\s]+\/[^/\s]+$/;
+const RETRIED_USAGE =
+  "usage: flake.mjs retried [--record] [--gate] [--json] [--repo <owner/name>] <pr>...";
 const SINCE_HOURS_RE = /^(\d+(?:\.\d+)?)h$/;
+const CONTROL_CHARACTER_RE = /\p{Cc}/u;
 const ISO_DATE_RE =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
@@ -99,6 +105,14 @@ export function normalizeTestId(raw) {
     throw failureError(`test id exceeds ${MAX_TEST_ID} characters`);
   }
   return normalized;
+}
+
+function newTestId(raw) {
+  const testId = normalizeTestId(raw);
+  if (CONTROL_CHARACTER_RE.test(testId)) {
+    throw failureError("test id has a control character");
+  }
+  return testId;
 }
 
 export function issueTitle(testId) {
@@ -612,21 +626,26 @@ function createGitHubStore(gh) {
     getJob(repo, jobId) {
       return execJson(["api", `repos/${repo}/actions/jobs/${jobId}`]);
     },
+
+    getPullRequest(ref) {
+      const read = fetchPullRequest(ref, { gh });
+      if (!read.ok) {
+        throw failureError(`unable to read ${ref.id}: ${read.error}`);
+      }
+      return read.pr;
+    },
   };
 }
 
-function parseCommandArgs(rest, options) {
+function parseCommand(rest, options, allowPositionals = false) {
   try {
-    return parseArgs({
-      args: rest,
-      strict: true,
-      allowPositionals: false,
-      options,
-    }).values;
+    return parseArgs({ args: rest, strict: true, allowPositionals, options });
   } catch (err) {
     throw usageError(err.message);
   }
 }
+
+const parseCommandArgs = (rest, options) => parseCommand(rest, options).values;
 
 function parsePositiveInt(raw, flag) {
   if (typeof raw !== "string" || !/^[1-9]\d*$/.test(raw)) {
@@ -763,7 +782,10 @@ function buildWithdrawComment(testId, otherNumber) {
   );
 }
 
-function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
+const sameRepo = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+
+function buildOccurrenceComment(occurrence, shown) {
+  const { reopened, jobName, note, warning, storeRepo, prRepo } = shown;
   const kindLabel = KIND_WORDS[occurrence.kind] || occurrence.kind;
   const isRun = occurrence.run != null;
   const parts = [
@@ -771,7 +793,10 @@ function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
       ? `${kindLabel} in [run ${occurrence.run}](${occurrence.url})`
       : kindLabel,
   ];
-  if (occurrence.pr != null) parts.push(`PR #${occurrence.pr}`);
+  if (occurrence.pr != null) {
+    const elsewhere = prRepo && !sameRepo(prRepo, storeRepo);
+    parts.push(`PR ${elsewhere ? prRepo : ""}#${occurrence.pr}`);
+  }
   if (occurrence.minutes != null) parts.push(`${occurrence.minutes} min`);
   return buildComment(
     [
@@ -781,6 +806,7 @@ function buildOccurrenceComment(occurrence, { reopened, jobName, note }) {
         url: isRun ? "" : occurrence.url,
         job: oneLine(jobName) || occurrence.job,
         runner: occurrence.runner,
+        warning: oneLine(warning).slice(0, MAX_WARNING_TEXT),
       },
       note,
     ],
@@ -926,132 +952,92 @@ function pickMatchingIssue(issues, testId, occurrence, now) {
   );
 }
 
-function handleRecord(rest, store, deps) {
-  const values = parseCommandArgs(rest, {
-    test: { type: "string" },
-    url: { type: "string" },
-    repo: { type: "string" },
-    issue: { type: "string" },
-    pr: { type: "string" },
-    kind: { type: "string" },
-    runner: { type: "string" },
-    minutes: { type: "string" },
-    note: { type: "string" },
-  });
-
-  if (values.test === undefined) throw usageError("--test is required");
-  if (values.url === undefined) throw usageError("--url is required");
-
-  const testId = normalizeTestId(values.test);
-  const parsedUrl = parseActionsUrl(values.url);
-  const flagKind = values.kind !== undefined ? validateKind(values.kind) : null;
-  const retried = flagKind === RETRIED;
-  const flagPr =
-    values.pr !== undefined ? parsePositiveInt(values.pr, "--pr") : null;
-  const flagMinutes =
-    values.minutes !== undefined
-      ? parseNonNegativeInt(values.minutes, "--minutes")
-      : null;
-  const flagIssue =
-    values.issue !== undefined
-      ? parsePositiveInt(values.issue, "--issue")
-      : null;
-  const flagRunner = values.runner !== undefined ? values.runner.trim() : null;
-  const note = values.note !== undefined ? values.note.trim() : "";
-
-  if (!parsedUrl.isActions && !flagKind) {
-    throw usageError("--kind is required for a non-Actions URL");
+function describeFailure(source, store, nowDate) {
+  const { parsedUrl } = source;
+  if (!parsedUrl.isActions) {
+    return {
+      occurrence: {
+        v: 1,
+        type: "occurrence",
+        url: parsedUrl.url,
+        repo: null,
+        run: null,
+        attempt: null,
+        job: null,
+        kind: source.kind,
+        pr: source.pr,
+        runner: source.runner || null,
+        minutes: source.minutes,
+        at: nowDate.toISOString(),
+        afterClose: null,
+      },
+      startedAt: null,
+      jobName: null,
+    };
   }
 
-  const repo =
-    values.repo !== undefined
-      ? validateRepo(values.repo)
-      : parsedUrl.repo || store.currentRepo();
+  const retried = source.kind === RETRIED;
+  const job = parsedUrl.job
+    ? store.getJob(parsedUrl.repo, parsedUrl.job)
+    : null;
+  const run = store.getRun(parsedUrl.repo, parsedUrl.run, parsedUrl.attempt);
 
-  const nowDate = deps.now();
+  const subject = job ? "job" : "run";
+  const conclusion = (job ?? run)?.conclusion ?? null;
+  if (conclusion === null && !retried) {
+    throw failureError(
+      `the ${subject} has not finished, so record it after it ends`
+    );
+  }
+  if (!retried && !FAILED_CONCLUSIONS.has(conclusion)) {
+    throw failureError(
+      `the ${subject} concluded "${conclusion}", which is not a failure. Pass the URL of the failed job, or of the failed attempt as .../actions/runs/<run>/attempts/<n>. When CI retried the test inside this ${subject} and the retry passed, add --kind ${RETRIED}`
+    );
+  }
 
-  let occurrence;
-  let startedAt = null;
-  let jobName = null;
-
-  if (parsedUrl.isActions) {
-    const job = parsedUrl.job
-      ? store.getJob(parsedUrl.repo, parsedUrl.job)
-      : null;
-    const run = store.getRun(parsedUrl.repo, parsedUrl.run, parsedUrl.attempt);
-
-    const subject = job ? "job" : "run";
-    const conclusion = (job ?? run)?.conclusion ?? null;
-    if (conclusion === null) {
-      throw failureError(
-        `the ${subject} has not finished, so record it after it ends`
-      );
-    }
-    if (!retried && !FAILED_CONCLUSIONS.has(conclusion)) {
-      throw failureError(
-        `the ${subject} concluded "${conclusion}", which is not a failure. Pass the URL of the failed job, or of the failed attempt as .../actions/runs/<run>/attempts/<n>. When CI retried the test inside this ${subject} and the retry passed, add --kind ${RETRIED}`
-      );
-    }
-
-    const kind = flagKind ?? inferKindFromEvent(run?.event);
-    const pr = flagPr ?? inferPrFromRun(run, parsedUrl.pr);
-    const lostMinutes = () =>
-      job
-        ? computeMinutes(job.started_at, job.completed_at)
-        : computeMinutes(run?.run_started_at, run?.updated_at);
-    const minutes = flagMinutes ?? (retried ? null : lostMinutes());
-    const runner = flagRunner || job?.runner_name || null;
-    const attempt =
-      parsedUrl.attempt ??
-      positiveIntOrNull(job?.run_attempt) ??
-      positiveIntOrNull(run?.run_attempt) ??
-      1;
-    const at = job?.completed_at || run?.updated_at || nowDate.toISOString();
-    startedAt = job?.started_at || run?.run_started_at || null;
-    jobName = job?.name || null;
-
-    occurrence = {
+  const lostMinutes = () =>
+    job
+      ? computeMinutes(job.started_at, job.completed_at)
+      : computeMinutes(run?.run_started_at, run?.updated_at);
+  return {
+    occurrence: {
       v: 1,
       type: "occurrence",
       url: parsedUrl.url,
       repo: parsedUrl.repo,
       run: parsedUrl.run,
-      attempt,
+      attempt:
+        parsedUrl.attempt ??
+        positiveIntOrNull(job?.run_attempt) ??
+        positiveIntOrNull(run?.run_attempt) ??
+        1,
       job: parsedUrl.job,
-      kind,
-      pr,
-      runner,
-      minutes,
-      at,
+      kind: source.kind ?? inferKindFromEvent(run?.event),
+      pr: source.pr ?? inferPrFromRun(run, parsedUrl.pr),
+      runner: source.runner || job?.runner_name || null,
+      minutes: source.minutes ?? (retried ? null : lostMinutes()),
+      at: job?.completed_at || run?.updated_at || nowDate.toISOString(),
       afterClose: null,
-    };
-  } else {
-    occurrence = {
-      v: 1,
-      type: "occurrence",
-      url: parsedUrl.url,
-      repo: null,
-      run: null,
-      attempt: null,
-      job: null,
-      kind: flagKind,
-      pr: flagPr,
-      runner: flagRunner || null,
-      minutes: flagMinutes,
-      at: nowDate.toISOString(),
-      afterClose: null,
-    };
-  }
+    },
+    startedAt: job?.started_at || run?.run_started_at || null,
+    jobName: job?.name || null,
+  };
+}
+
+function recordFailure(failure, store, nowDate) {
+  const { testId, repo, issueNumber, note, warning, source } = failure;
+  const described = describeFailure(source, store, nowDate);
+  let { occurrence } = described;
 
   let issue;
   let created = false;
 
-  if (flagIssue != null) {
-    issue = store.getIssue(repo, flagIssue);
+  if (issueNumber != null) {
+    issue = store.getIssue(repo, issueNumber);
     const existingTest = extractTestId(issue);
     if (existingTest && existingTest !== testId) {
       throw failureError(
-        `issue #${flagIssue} already tracks another test: ${existingTest}`
+        `issue #${issueNumber} already tracks another test: ${existingTest}`
       );
     }
     issue = adoptOnlyIssue(store, repo, issue, testId, nowDate);
@@ -1107,7 +1093,7 @@ function handleRecord(rest, store, deps) {
     isClosed(issue) &&
     (known
       ? followsClose(known, issue)
-      : !startedBeforeClose(issue, startedAt));
+      : !startedBeforeClose(issue, described.startedAt));
 
   // GitHub drops the close time when an issue reopens, so only the comment can carry the close
   // that the failure came after. It goes first, and the same command run again finishes a reopen
@@ -1120,7 +1106,14 @@ function handleRecord(rest, store, deps) {
     store.addComment(
       repo,
       issue.number,
-      buildOccurrenceComment(occurrence, { reopened, jobName, note })
+      buildOccurrenceComment(occurrence, {
+        reopened,
+        jobName: described.jobName,
+        note,
+        warning,
+        storeRepo: repo,
+        prRepo: failure.prRepo ?? occurrence.repo,
+      })
     );
     issue = readBackCounted(
       store,
@@ -1146,18 +1139,222 @@ function handleRecord(rest, store, deps) {
     }
   }
 
+  return formatRecordResult(
+    known ? "duplicate" : "recorded",
+    repo,
+    issue,
+    testId,
+    evaluateFlake(issue, nowDate),
+    { created, reopened, retried: source.kind === RETRIED }
+  );
+}
+
+function handleRecord(rest, store, deps) {
+  const values = parseCommandArgs(rest, {
+    test: { type: "string" },
+    url: { type: "string" },
+    repo: { type: "string" },
+    issue: { type: "string" },
+    pr: { type: "string" },
+    kind: { type: "string" },
+    runner: { type: "string" },
+    minutes: { type: "string" },
+    note: { type: "string" },
+  });
+
+  if (values.test === undefined) throw usageError("--test is required");
+  if (values.url === undefined) throw usageError("--url is required");
+
+  const testId = newTestId(values.test);
+  const parsedUrl = parseActionsUrl(values.url);
+  const source = {
+    parsedUrl,
+    kind: values.kind !== undefined ? validateKind(values.kind) : null,
+    pr: values.pr !== undefined ? parsePositiveInt(values.pr, "--pr") : null,
+    minutes:
+      values.minutes !== undefined
+        ? parseNonNegativeInt(values.minutes, "--minutes")
+        : null,
+    runner: values.runner !== undefined ? values.runner.trim() : null,
+  };
+  const issueNumber =
+    values.issue !== undefined
+      ? parsePositiveInt(values.issue, "--issue")
+      : null;
+  const note = values.note !== undefined ? values.note.trim() : "";
+
+  if (!parsedUrl.isActions && !source.kind) {
+    throw usageError("--kind is required for a non-Actions URL");
+  }
+
+  const repo =
+    values.repo !== undefined
+      ? validateRepo(values.repo)
+      : parsedUrl.repo || store.currentRepo();
+
   deps.write(
     JSON.stringify(
-      formatRecordResult(
-        known ? "duplicate" : "recorded",
-        repo,
-        issue,
-        testId,
-        evaluateFlake(issue, nowDate),
-        { created, reopened, retried }
+      recordFailure(
+        { testId, repo, issueNumber, note, source },
+        store,
+        deps.now()
       )
     )
   );
+  return 0;
+}
+
+function findRecorded(failure, issues, store, nowDate) {
+  const { occurrence } = describeFailure(failure.source, store, nowDate);
+  const issue = pickMatchingIssue(issues, failure.testId, occurrence, nowDate);
+  if (!issue) return null;
+  const state = evaluateFlake(issue, nowDate);
+  return state.occurrences.some((known) => sameOccurrence(known, occurrence))
+    ? state
+    : null;
+}
+
+const formatRetriedLine = (entry) =>
+  [
+    entry.state,
+    entry.pr,
+    entry.issue != null ? `#${entry.issue}` : "-",
+    entry.status ?? "-",
+    entry.url,
+    entry.state === "unusable"
+      ? entry.test.replace(/\p{Cc}/gu, "?").slice(0, MAX_UNUSABLE_ID)
+      : entry.test,
+  ].join(" ");
+
+function handleRetried(rest, store, deps) {
+  const { values, positionals } = parseCommand(
+    rest,
+    {
+      record: { type: "boolean", default: false },
+      gate: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+      repo: { type: "string" },
+    },
+    true
+  );
+  if (positionals.length === 0) throw usageError(RETRIED_USAGE);
+  const refs = new Map();
+  for (const raw of positionals) {
+    const ref = parsePrRef(raw);
+    if (!ref) {
+      throw usageError(
+        `${JSON.stringify(raw)} is not a pull request. Write <owner>/<repo>#<number> or the URL of the pull request`
+      );
+    }
+    refs.set(ref.id, ref);
+  }
+  const storeRepo =
+    values.repo !== undefined ? validateRepo(values.repo) : null;
+  const nowDate = deps.now();
+  const pulls = [...refs.values()].map((ref) => [
+    ref,
+    store.getPullRequest(ref),
+  ]);
+
+  const listed = new Map();
+  const issuesIn = (repo) => {
+    if (!listed.has(repo)) listed.set(repo, store.listIssues(repo));
+    return listed.get(repo);
+  };
+
+  const entries = [];
+  const written = [];
+  const seen = new Set();
+  for (const [ref, pull] of pulls) {
+    const named = parsePrRef(pull.url) ?? ref;
+    if (seen.has(named.id.toLowerCase())) continue;
+    seen.add(named.id.toLowerCase());
+    const prRepo = `${named.owner}/${named.repo}`;
+    for (const item of retriedTests(pull)) {
+      const parsedUrl = parseActionsUrl(item.url);
+      const entry = {
+        pr: ref.id,
+        test: item.test,
+        url: parsedUrl.url,
+        state: "failed",
+        issue: null,
+        status: null,
+        warning: item.text,
+      };
+      entries.push(entry);
+      const report = (err) => {
+        entry.error = oneLine(err?.message || String(err));
+        deps.error(`flake: ${ref.id} ${entry.url}: ${entry.error}`);
+      };
+      try {
+        entry.test = newTestId(item.test);
+      } catch (err) {
+        entry.state = "unusable";
+        report(err);
+        continue;
+      }
+      const failure = {
+        testId: entry.test,
+        repo: storeRepo ?? prRepo,
+        issueNumber: null,
+        note: "",
+        warning: item.text,
+        prRepo,
+        source: {
+          parsedUrl,
+          kind: RETRIED,
+          pr: ref.number,
+          minutes: null,
+          runner: null,
+        },
+      };
+      try {
+        const state = values.record
+          ? recordFailure(failure, store, nowDate)
+          : findRecorded(failure, issuesIn(failure.repo), store, nowDate);
+        entry.state = state ? "recorded" : "unrecorded";
+        entry.issue = state?.number ?? null;
+        entry.status = state?.status ?? null;
+        if (values.record) written.push([entry, failure]);
+      } catch (err) {
+        report(err);
+      }
+    }
+  }
+  for (const [entry, failure] of written) {
+    try {
+      const state = findRecorded(
+        failure,
+        issuesIn(failure.repo),
+        store,
+        nowDate
+      );
+      if (state) entry.status = state.status;
+    } catch (err) {
+      entry.state = "failed";
+      entry.error = oneLine(err?.message || String(err));
+      deps.error(`flake: ${entry.pr} ${entry.url}: ${entry.error}`);
+    }
+  }
+
+  if (values.json) {
+    deps.write(JSON.stringify(entries));
+  } else if (entries.length === 0) {
+    deps.write("no retried tests");
+  } else {
+    for (const entry of entries) deps.write(formatRetriedLine(entry));
+  }
+
+  if (entries.some((entry) => entry.state === "failed")) return 1;
+  const unrecorded = entries.filter(
+    (entry) => entry.state === "unrecorded"
+  ).length;
+  if (values.gate && unrecorded > 0) {
+    deps.error(
+      `flake: CI retried ${unrecorded} ${unrecorded === 1 ? "failure that is" : "failures that are"} not recorded. Record ${unrecorded === 1 ? "it" : "them"} with flake.mjs retried --record <pr>...`
+    );
+    return 3;
+  }
   return 0;
 }
 
@@ -1172,7 +1369,7 @@ function handleAdopt(rest, store, deps) {
   if (values.test === undefined) throw usageError("--test is required");
 
   const issueNumber = parsePositiveInt(values.issue, "--issue");
-  const testId = normalizeTestId(values.test);
+  const testId = newTestId(values.test);
   const repo =
     values.repo !== undefined ? validateRepo(values.repo) : store.currentRepo();
   const nowDate = deps.now();
@@ -1495,13 +1692,16 @@ export function main(argv, deps = {}) {
   try {
     const [command, ...rest] = argv || [];
     if (!command) {
-      throw usageError("usage: flake.mjs record|adopt|claim|list ...");
+      throw usageError("usage: flake.mjs record|adopt|claim|list|retried ...");
     }
     const store = createGitHubStore(resolvedDeps.gh);
     if (command === "record") return handleRecord(rest, store, resolvedDeps);
     if (command === "adopt") return handleAdopt(rest, store, resolvedDeps);
     if (command === "claim") return handleClaim(rest, store, resolvedDeps);
     if (command === "list") return handleList(rest, store, resolvedDeps);
+    if (command === "retried") {
+      return handleRetried(rest, store, resolvedDeps);
+    }
     throw usageError(`unknown command: ${command}`);
   } catch (err) {
     const message = (err?.message || String(err)).replace(/\r?\n/g, " ").trim();

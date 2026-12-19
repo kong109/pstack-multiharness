@@ -35,6 +35,7 @@ function createFakeGitHub({
   const repos = new Map();
   const runs = new Map();
   const jobs = new Map();
+  const pulls = new Map();
   const hooks = {};
   const calls = [];
 
@@ -88,6 +89,51 @@ function createFakeGitHub({
 
   function addJob(repoName, jobId, data) {
     jobs.set(`repos/${repoName}/actions/jobs/${jobId}`, data);
+  }
+
+  function addPull(repoName, number, ...checkRuns) {
+    pulls.set(`${repoName}#${number}`, {
+      number,
+      state: "OPEN",
+      commits: {
+        nodes: [
+          {
+            commit: {
+              statusCheckRollup: {
+                state: "SUCCESS",
+                contexts: {
+                  nodes: checkRuns.map(([detailsUrl, ...annotations]) => ({
+                    __typename: "CheckRun",
+                    detailsUrl,
+                    annotations: { nodes: annotations },
+                  })),
+                },
+              },
+            },
+          },
+        ],
+      },
+    });
+  }
+
+  function movePull(fromRepo, number, toRepo) {
+    pulls.get(`${fromRepo}#${number}`).url = `https://github.com/${toRepo}/pull/${number}`;
+  }
+
+  function pullPage(args) {
+    const field = (name) =>
+      args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
+    const key = `${field("owner")}/${field("repo")}#${field("pr")}`;
+    if (hooks.failPull === key) {
+      return { status: 1, stdout: "", stderr: "HTTP 502: bad gateway" };
+    }
+    return {
+      status: 0,
+      stdout: JSON.stringify({
+        data: { repository: { pullRequest: pulls.get(key) ?? null } },
+      }),
+      stderr: "",
+    };
   }
 
   function serializeIssue(issue) {
@@ -161,7 +207,9 @@ function createFakeGitHub({
       return { status: 0, stdout: `${defaultRepo}\n`, stderr: "" };
     }
 
-    if (group === "api" && sub === "graphql") return listPage(args);
+    if (group === "api" && sub === "graphql") {
+      return args.some((arg) => arg.startsWith("pr=")) ? pullPage(args) : listPage(args);
+    }
 
     if (group === "api") {
       const endpoint = args[1];
@@ -337,6 +385,8 @@ function createFakeGitHub({
     seedIssue,
     addRun,
     addJob,
+    addPull,
+    movePull,
     runCli,
     runJson,
     issues: (repoName = defaultRepo) => repoState(repoName).issues,
@@ -1174,7 +1224,7 @@ function commentLayout(body) {
   const isLiteral = (block) => block.startsWith("```text\n") && block.endsWith("\n```");
   const literal = blocks.filter(isLiteral).map((block) => block.split("\n").slice(1, -1));
   const paragraphs = blocks.filter((block) => !isLiteral(block));
-  for (const row of literal.flat()) expect(row).toMatch(/^(test|holder|url|job|runner): \S/);
+  for (const row of literal.flat()) expect(row).toMatch(/^(test|holder|url|job|runner|warning): \S/);
   for (const paragraph of paragraphs) expect(paragraph).not.toContain("\n");
   return { paragraphs, literal, marker };
 }
@@ -2809,4 +2859,315 @@ test("a job name, a runner name and a URL that is not an Actions run show only o
     expect(parseMarkers(body)).toMatchObject([{ type: "occurrence", url, runner }]);
     expect(fx.runJson(recordArgs).json).toMatchObject({ result: "duplicate" });
   }
+});
+
+const flakyWarning = (title, message = "failed (exit 101), then passed rerun alone. File the flake.") => ({
+  annotationLevel: "WARNING",
+  title,
+  message,
+});
+
+function retriedFixture() {
+  const fx = createFakeGitHub({ now: "2026-12-19T12:00:00.000Z" });
+  const passed = (extra = {}) => ({
+    conclusion: "success",
+    started_at: "2026-12-19T10:00:00Z",
+    completed_at: "2026-12-19T10:40:00Z",
+    run_attempt: 1,
+    ...extra,
+  });
+  const run = (number) => ({
+    event: "pull_request",
+    head_branch: `feat/${number}`,
+    run_started_at: "2026-12-19T10:00:00Z",
+    updated_at: "2026-12-19T10:40:00Z",
+    conclusion: "success",
+    run_attempt: 1,
+    pull_requests: [{ number }],
+  });
+  const job = (runId, jobId) => `https://github.com/acme/app/actions/runs/${runId}/job/${jobId}`;
+  fx.addRun("acme/app", "4001", run(12));
+  fx.addRun("acme/app", "5001", run(13));
+  fx.addJob("acme/app", "4091", passed({ name: "gate (Windows)", runner_name: "runner-b" }));
+  fx.addJob("acme/app", "4092", passed({ name: "gate (macOS)", runner_name: "runner-c" }));
+  fx.addJob("acme/app", "5091", passed({ name: "gate (Windows)", runner_name: "runner-b" }));
+  fx.addPull(
+    "acme/app",
+    12,
+    [job(4001, 4091), flakyWarning("", "Node.js 20 is deprecated."), flakyWarning("FLAKY: ui::resize", "resize_keeps_ratio failed (exit 101), then passed rerun alone. File the flake.")],
+    [job(4001, 4092), flakyWarning("FLAKY: feed::resync")]
+  );
+  fx.addPull("acme/app", 13, [job(5001, 5091), flakyWarning("FLAKY: ui::resize")]);
+  fx.addPull("acme/app", 14, [job(5001, 5091), flakyWarning("", "Node.js 20 is deprecated.")]);
+  return { fx, job };
+}
+
+test("retried lists the tests that CI retried on a pull request, records each one once, and its gate stops while one is unrecorded", () => {
+  const { fx, job } = retriedFixture();
+
+  const listed = fx.runCli(["retried", "acme/app#12"]);
+  expect(listed.code).toBe(0);
+  expect(listed.stdout).toEqual([
+    `unrecorded acme/app#12 - - ${job(4001, 4091)} ui::resize`,
+    `unrecorded acme/app#12 - - ${job(4001, 4092)} feed::resync`,
+  ]);
+  expect(fx.issues()).toHaveLength(0);
+
+  const stopped = fx.runCli(["retried", "--gate", "https://github.com/acme/app/pull/12"]);
+  expect(stopped.code).toBe(3);
+  expect(stopped.stderr.join("\n")).toContain("retried --record");
+  expect(fx.issues()).toHaveLength(0);
+
+  const recorded = fx.runCli(["retried", "--record", "--gate", "acme/app#12"]);
+  expect(recorded.code).toBe(0);
+  expect(recorded.stdout).toEqual([
+    `recorded acme/app#12 #1 watch ${job(4001, 4091)} ui::resize`,
+    `recorded acme/app#12 #2 watch ${job(4001, 4092)} feed::resync`,
+  ]);
+  const [resize, resync] = fx.issues();
+  expect(resize.title).toBe("flake: ui::resize");
+  expect(resync.title).toBe("flake: feed::resync");
+  const occurrence = resize.comments.at(-1).body;
+  expect(commentLayout(occurrence)).toMatchObject({
+    paragraphs: [`Failure hidden by a CI retry in [run 4001](${job(4001, 4091)}), PR #12.`],
+    literal: [
+      [
+        "job: gate (Windows)",
+        "runner: runner-b",
+        "warning: resize_keeps_ratio failed (exit 101), then passed rerun alone. File the flake.",
+      ],
+    ],
+  });
+  expect(parseMarkers(occurrence)).toMatchObject([
+    { type: "occurrence", kind: "retried", run: "4001", job: "4091", pr: 12, minutes: null },
+  ]);
+
+  const comments = fx.issues().map((issue) => issue.comments.length);
+  const again = fx.runJson(["retried", "--record", "--gate", "--json", "acme/app#12"]);
+  expect(again.code).toBe(0);
+  expect(again.json).toMatchObject([
+    { pr: "acme/app#12", test: "ui::resize", url: job(4001, 4091), state: "recorded", issue: 1, status: "watch" },
+    { pr: "acme/app#12", test: "feed::resync", url: job(4001, 4092), state: "recorded", issue: 2, status: "watch" },
+  ]);
+  expect(fx.issues().map((issue) => issue.comments.length)).toEqual(comments);
+
+  const second = fx.runCli(["retried", "--record", "acme/app#13", "acme/app#12"]);
+  expect(second.code).toBe(0);
+  expect(second.stdout).toEqual([
+    `recorded acme/app#13 #1 fix-due ${job(5001, 5091)} ui::resize`,
+    `recorded acme/app#12 #1 fix-due ${job(4001, 4091)} ui::resize`,
+    `recorded acme/app#12 #2 watch ${job(4001, 4092)} feed::resync`,
+  ]);
+  expect(fx.runCli(["list", "--gate", "--repo", "acme/app"]).code).toBe(3);
+});
+
+test("retried counts a warning that was recorded by hand from the run, and prints one line when CI retried nothing", () => {
+  const { fx, job } = retriedFixture();
+  expect(
+    fx.runJson(["record", "--test", "ui::resize", "--url", "https://github.com/acme/app/actions/runs/4001", "--kind", "retried"]).json
+  ).toMatchObject({ result: "recorded" });
+
+  const listed = fx.runCli(["retried", "--gate", "acme/app#12"]);
+  expect(listed.stdout).toEqual([
+    `recorded acme/app#12 #1 watch ${job(4001, 4091)} ui::resize`,
+    `unrecorded acme/app#12 - - ${job(4001, 4092)} feed::resync`,
+  ]);
+  expect(listed.code).toBe(3);
+
+  const quiet = fx.runCli(["retried", "--gate", "acme/app#14"]);
+  expect(quiet.code).toBe(0);
+  expect(quiet.stdout).toEqual(["no retried tests"]);
+  expect(fx.runJson(["retried", "--json", "acme/app#14"]).json).toEqual([]);
+});
+
+test("retried keeps the record in the repository that --repo names and writes the pull request with its own repository there", () => {
+  const { fx, job } = retriedFixture();
+  const recorded = fx.runCli(["retried", "--record", "--repo", "acme/flakes", "acme/app#13"]);
+  expect(recorded.code).toBe(0);
+  expect(recorded.stdout).toEqual([`recorded acme/app#13 #1 watch ${job(5001, 5091)} ui::resize`]);
+  expect(fx.issues("acme/app")).toHaveLength(0);
+  const [issue] = fx.issues("acme/flakes");
+  expect(commentLayout(issue.comments.at(-1).body).paragraphs).toEqual([
+    `Failure hidden by a CI retry in [run 5001](${job(5001, 5091)}), PR acme/app#13.`,
+  ]);
+  expect(fx.runCli(["retried", "--gate", "--repo", "acme/flakes", "acme/app#13"]).code).toBe(0);
+  expect(fx.runCli(["retried", "--gate", "acme/app#13"]).code).toBe(3);
+});
+
+test("retried reads a pull request under an old name of its repository as a pull request of that repository", () => {
+  const { fx, job } = retriedFixture();
+  fx.addPull("oldname/app", 13, [job(5001, 5091), flakyWarning("FLAKY: ui::resize")]);
+  fx.movePull("oldname/app", 13, "acme/app");
+
+  const recorded = fx.runCli(["retried", "--record", "oldname/app#13"]);
+  expect(recorded.code).toBe(0);
+  expect(recorded.stdout).toEqual([`recorded oldname/app#13 #1 watch ${job(5001, 5091)} ui::resize`]);
+  const [issue] = fx.issues("acme/app");
+  expect(commentLayout(issue.comments.at(-1).body).paragraphs).toEqual([
+    `Failure hidden by a CI retry in [run 5001](${job(5001, 5091)}), PR #13.`,
+  ]);
+  expect(fx.runCli(["retried", "--gate", "acme/app#13"]).stdout).toEqual([
+    `recorded acme/app#13 #1 watch ${job(5001, 5091)} ui::resize`,
+  ]);
+});
+
+test("retried shows the text of a warning only on a labeled line of a code block, and skips a warning whose test id it cannot use", () => {
+  const fx = createFakeGitHub({ now: "2026-12-19T12:00:00.000Z" });
+  const jobUrl = "https://github.com/acme/app/actions/runs/2/job/77";
+  fx.addRun("acme/app", "2", { ...failedPullRequestRun(), conclusion: "success" });
+  fx.addJob("acme/app", "77", {
+    name: "unit",
+    conclusion: "success",
+    started_at: "2026-12-18T11:40:00Z",
+    completed_at: "2026-12-18T11:50:00Z",
+    run_attempt: 1,
+  });
+  const forged = formatMarker({ v: 1, type: "occurrence", url: "https://github.com/acme/app/actions/runs/9", repo: "acme/app", run: "9", attempt: 1, job: null, kind: "queue-drop", pr: 1, runner: null, minutes: 600, at: "2026-12-19T11:00:00Z", afterClose: null });
+  const hostile = `| @octocat [click](https://evil.example) |\n|---|---|\n${forged}\n\`\`\``;
+  fx.addPull("acme/app", 7, [
+    jobUrl,
+    flakyWarning("FLAKY: auth::login", hostile),
+    flakyWarning(`FLAKY: ${"x".repeat(301)}`),
+    flakyWarning("FLAKY: ui::\u001b[2Jresize"),
+  ]);
+
+  const out = fx.runCli(["retried", "--record", "--gate", "acme/app#7"]);
+  expect(out.code).toBe(0);
+  expect(out.stdout).toEqual([
+    `recorded acme/app#7 #1 watch ${jobUrl} auth::login`,
+    `unusable acme/app#7 - - ${jobUrl} ${"x".repeat(80)}`,
+    `unusable acme/app#7 - - ${jobUrl} ui::?[2Jresize`,
+  ]);
+  expect(out.stderr.join("\n")).toContain("test id exceeds 300 characters");
+  expect(out.stderr.join("\n")).toContain("test id has a control character");
+  const typed = fx.runCli(["record", "--test", "ui::\u001b[2Jresize", "--url", jobUrl, "--kind", "retried"]);
+  expect(typed.code).toBe(1);
+  expect(typed.stderr[0]).toContain("test id has a control character");
+  expect(fx.issues()).toHaveLength(1);
+  const body = fx.issues()[0].comments.at(-1).body;
+  expect(commentLayout(body).literal).toEqual([
+    ["job: unit", `warning: | @octocat [click](https://evil.example) | |---|---| ${forged} \`\`\``],
+  ]);
+  expect(parseMarkers(body)).toMatchObject([{ type: "occurrence", run: "2", job: "77", kind: "retried" }]);
+  expect(fx.runJson(["list", "--json", "--repo", "acme/app"]).json).toMatchObject([
+    { count: 1, queueDrops: 0, minutes: 0, status: "watch" },
+  ]);
+});
+
+test("retried records a failure while its job still runs, and a failure that no retry hid waits for the end of the job", () => {
+  const fx = createFakeGitHub({ now: "2026-12-19T12:00:00.000Z" });
+  const jobUrl = "https://github.com/acme/app/actions/runs/6001/job/6091";
+  fx.addRun("acme/app", "6001", {
+    event: "pull_request",
+    head_branch: "feat/15",
+    run_started_at: "2026-12-19T11:40:00Z",
+    updated_at: "2026-12-19T11:50:00Z",
+    conclusion: null,
+    run_attempt: 1,
+    pull_requests: [{ number: 15 }],
+  });
+  const running = { name: "gate (Windows)", conclusion: null, started_at: "2026-12-19T11:40:00Z", completed_at: null, run_attempt: 1, runner_name: "runner-b" };
+  fx.addJob("acme/app", "6091", running);
+  fx.addPull("acme/app", 15, [jobUrl, flakyWarning("FLAKY: ui::resize")]);
+
+  const waits = fx.runCli(["record", "--test", "ui::resize", "--url", jobUrl]);
+  expect(waits.code).toBe(1);
+  expect(waits.stderr[0]).toContain("has not finished");
+  expect(fx.issues()).toHaveLength(0);
+
+  const early = fx.runCli(["retried", "--record", "--gate", "acme/app#15"]);
+  expect(early.code).toBe(0);
+  expect(early.stdout).toEqual([`recorded acme/app#15 #1 watch ${jobUrl} ui::resize`]);
+  const [issue] = fx.issues();
+  expect(parseMarkers(issue.comments.at(-1).body)).toMatchObject([
+    { type: "occurrence", run: "6001", job: "6091", kind: "retried", runner: "runner-b", minutes: null },
+  ]);
+  const written = issue.comments.length;
+
+  fx.addJob("acme/app", "6091", { ...running, conclusion: "failure", completed_at: "2026-12-19T12:10:00Z" });
+  const late = fx.runCli(["retried", "--record", "--gate", "acme/app#15"]);
+  expect(late.code).toBe(0);
+  expect(late.stdout).toEqual(early.stdout);
+  expect(fx.issues()[0].comments).toHaveLength(written);
+});
+
+test("retried exits 1 when it cannot read a pull request or GitHub refuses a write, and exits 2 on a bad reference", () => {
+  const { fx, job } = retriedFixture();
+  fx.hooks.failPull = "acme/app#13";
+  const unread = fx.runCli(["retried", "--record", "--gate", "acme/app#12", "acme/app#13"]);
+  expect(unread.code).toBe(1);
+  expect(unread.stderr.join("\n")).toContain("acme/app#13");
+  expect(fx.issues()).toHaveLength(0);
+  fx.hooks.failPull = undefined;
+
+  fx.hooks.failComment = true;
+  const refused = fx.runCli(["retried", "--record", "--gate", "acme/app#13"]);
+  expect(refused.code).toBe(1);
+  expect(refused.stdout).toEqual([`failed acme/app#13 - - ${job(5001, 5091)} ui::resize`]);
+  fx.hooks.failComment = false;
+  const finished = fx.runCli(["retried", "--record", "--gate", "acme/app#13"]);
+  expect(finished.code).toBe(0);
+  expect(finished.stdout).toEqual([`recorded acme/app#13 #1 watch ${job(5001, 5091)} ui::resize`]);
+
+  expect(fx.runCli(["retried"]).code).toBe(2);
+  expect(fx.runCli(["retried", "acme/app"]).code).toBe(2);
+  expect(fx.runCli(["retried", "--bogus", "acme/app#12"]).code).toBe(2);
+});
+
+test("an issue adopted before the control-character rule keeps its test id, and the gate still passes", () => {
+  const fx = createFakeGitHub({ now: "2026-12-19T12:00:00.000Z" });
+  const id = "suite::a\u0007b";
+  fx.seedIssue("acme/app", {
+    title: "flake: x",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: id }),
+  });
+  const listed = fx.runCli(["list", "--json", "--repo", "acme/app"]);
+  expect(listed.code).toBe(0);
+  expect(JSON.parse(listed.stdout.join("\n"))[0].test).toBe(id);
+  expect(fx.runCli(["list", "--gate", "--repo", "acme/app"]).code).toBe(0);
+});
+
+test("retried prints the same lines on a second run when one run records two failures of one test", () => {
+  const { fx, job } = retriedFixture();
+  fx.addPull(
+    "acme/app",
+    14,
+    [job(4001, 4091), flakyWarning("FLAKY: ui::resize")],
+    [job(4001, 4092), flakyWarning("FLAKY: ui::resize")]
+  );
+  const first = fx.runCli(["retried", "--record", "acme/app#14"]);
+  expect(first.code).toBe(0);
+  expect(first.stdout).toEqual([
+    `recorded acme/app#14 #1 fix-due ${job(4001, 4091)} ui::resize`,
+    `recorded acme/app#14 #1 fix-due ${job(4001, 4092)} ui::resize`,
+  ]);
+  expect(fx.runCli(["retried", "--record", "acme/app#14"]).stdout).toEqual(first.stdout);
+});
+
+test("retried keeps the record in the repository of the pull request, whatever repository the URL of the check names", () => {
+  const { fx } = retriedFixture();
+  const oldJob = "https://github.com/oldname/app/actions/runs/5001/job/5091";
+  fx.addRun("oldname/app", "5001", { event: "pull_request", head_branch: "f", run_started_at: "2026-12-19T10:00:00Z", updated_at: "2026-12-19T10:40:00Z", conclusion: "success", run_attempt: 1, pull_requests: [{ number: 15 }] });
+  fx.addJob("oldname/app", "5091", { conclusion: "success", name: "gate", started_at: "2026-12-19T10:00:00Z", completed_at: "2026-12-19T10:40:00Z", run_attempt: 1 });
+  fx.addPull("acme/app", 15, [oldJob, flakyWarning("FLAKY: ui::resize")], ["https://github.com/apps/my-ci", flakyWarning("FLAKY: feed::resync")]);
+
+  const recorded = fx.runCli(["retried", "--record", "acme/app#15"]);
+  expect(recorded.code).toBe(0);
+  expect(recorded.stdout).toEqual([
+    `recorded acme/app#15 #1 watch ${oldJob} ui::resize`,
+    "recorded acme/app#15 #2 watch https://github.com/apps/my-ci feed::resync",
+  ]);
+  expect(fx.issues("acme/app")).toHaveLength(2);
+  expect(fx.issues("oldname/app")).toHaveLength(0);
+});
+
+test("retried reads a pull request once when it is named twice, under an old name and under its own", () => {
+  const { fx, job } = retriedFixture();
+  fx.addPull("oldname/app", 16, [job(5001, 5091), flakyWarning("FLAKY: ui::resize")]);
+  fx.movePull("oldname/app", 16, "acme/app");
+  fx.addPull("acme/app", 16, [job(5001, 5091), flakyWarning("FLAKY: ui::resize")]);
+  const listed = fx.runCli(["retried", "--gate", "oldname/app#16", "acme/app#16"]);
+  expect(listed.code).toBe(3);
+  expect(listed.stdout).toEqual([`unrecorded oldname/app#16 - - ${job(5001, 5091)} ui::resize`]);
 });

@@ -141,7 +141,7 @@ export function schedule(dir, { title = `${basename(dir)} watchdog`, every = "20
   const quiet = ["every line is OK", "none is PENDING"];
   if (watcher) {
     steps.push(
-      `Run \`bash ${quote(sibling("../../remote-lanes/scripts/poll.sh"))} --check ${quote(resolve(watcher))}\`. On STALE, the watcher of lanes and pull requests is not running, so nothing since its last cycle woke you. Read every lane's status file and the state of every open pull request now, and act on what you find. Then start the watcher again in the background with the command that the output prints.`,
+      `Run \`bash ${quote(sibling("../../remote-lanes/scripts/poll.sh"))} --check ${quote(resolve(watcher))}\`. On STALE, the watcher of lanes and pull requests is not running or is stuck, so nothing since its last cycle woke you. Read every lane's status file and the state of every open pull request now, and act on what you find. Then start the watcher again in the background with the command that the output prints.`,
     );
     quiet.push("the watcher is LIVE");
   }

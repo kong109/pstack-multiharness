@@ -57,8 +57,8 @@ Check `lane list` and `lane worktrees` for stale worktrees, and end a run with `
 The watcher is a background process, and a background process can stop without waking you. Never read a quiet hour as an hour in which nothing happened.
 
 - At the start of every turn and every tick, run `poll.sh --check <state-dir>`.
-- `LIVE` means that a running watcher finished a cycle in the last few minutes.
-- `STALE` means that nothing has watched since the time that the line names. The line also says how the watcher ended, such as `CHANGED`, `NO-CHANGE`, or `SIGTERM`. Read every lane's status file and the state of every open pull request now, and act on what you find. Then start the watcher again in the background with the command that the output prints.
+- `LIVE` means that a running watcher started a cycle within the last three intervals, or within the last three minutes when that is longer.
+- `STALE` means that no watcher is running, or that the watcher has been stuck inside one cycle for that long. The line names the time of the last cycle and says how the watcher ended, such as `CHANGED`, `NO-CHANGE`, or `SIGTERM`. Read every lane's status file and the state of every open pull request now, and act on what you find. Then start the watcher again in the background with the command that the output prints. A watcher that was stuck leaves when it sees the new one.
 
 ## Arm it
 

@@ -13,6 +13,7 @@ const MAX_TITLE = 200;
 const MAX_UNTRACKED_TITLE = 80;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const CLAIM_HOURS = 12;
+const CLAIM_MS = CLAIM_HOURS * 3_600_000;
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const GH_OUTPUT_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -228,6 +229,12 @@ function sortedTrustedComments(comments) {
 
 const isClosed = (issue) => issue.state === "CLOSED";
 
+const isRecurrence = (occurrence) => typeof occurrence.afterClose === "string";
+
+const followsClose = (occurrence, issue) =>
+  isRecurrence(occurrence) &&
+  Date.parse(occurrence.afterClose) === Date.parse(issue.closedAt ?? "");
+
 function startedBeforeClose(issue, startedAt) {
   const closedMs = Date.parse(issue.closedAt ?? "");
   const startedMs = Date.parse(startedAt ?? "");
@@ -294,7 +301,6 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
   const trusted = sortedTrustedComments(issue?.comments);
   const allOccurrences = [];
   let currentClaim = null;
-  let recurredMs = -Infinity;
 
   for (const comment of trusted) {
     const commentMs = Date.parse(comment.createdAt ?? "");
@@ -304,30 +310,23 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
           !allOccurrences.some((existing) => sameOccurrence(existing, marker))
         ) {
           allOccurrences.push(marker);
-          if (marker.recurrence === true) {
-            currentClaim = null;
-            if (commentMs > recurredMs) recurredMs = commentMs;
-          }
+          if (isRecurrence(marker)) currentClaim = null;
         }
       } else if (
         marker.type === "claim" &&
         typeof marker.holder === "string" &&
         marker.holder.trim() &&
-        typeof marker.until === "string" &&
-        Number.isFinite(Date.parse(marker.until))
+        Number.isFinite(commentMs)
       ) {
-        const currentUntilMs = currentClaim
-          ? Date.parse(currentClaim.until)
-          : -Infinity;
-        const declaredMs =
-          typeof marker.at === "string" ? Date.parse(marker.at) : NaN;
-        const startMs = Number.isFinite(declaredMs) ? declaredMs : commentMs;
         if (
           !currentClaim ||
-          (Number.isFinite(startMs) && currentUntilMs <= startMs) ||
+          currentClaim.untilMs <= commentMs ||
           currentClaim.holder === marker.holder
         ) {
-          currentClaim = { holder: marker.holder, until: marker.until };
+          currentClaim = {
+            holder: marker.holder,
+            untilMs: commentMs + CLAIM_MS,
+          };
         }
       } else if (
         marker.type === "release" &&
@@ -341,8 +340,11 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
   }
 
   const claim =
-    currentClaim && Date.parse(currentClaim.until) > nowMs
-      ? currentClaim
+    currentClaim && currentClaim.untilMs > nowMs
+      ? {
+          holder: currentClaim.holder,
+          until: new Date(currentClaim.untilMs).toISOString(),
+        }
       : null;
 
   const fullSummary = summarizeOccurrences(allOccurrences);
@@ -355,7 +357,7 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
   const reopenDue =
     isClosed(issue) &&
     !isStale &&
-    recurredMs > Date.parse(issue.closedAt ?? "");
+    allOccurrences.some((occurrence) => followsClose(occurrence, issue));
 
   let status;
   if (reopenDue) {
@@ -371,7 +373,7 @@ export function evaluateFlake(issue, now = new Date(), options = {}) {
   } else if (
     fullSummary.count >= 2 ||
     fullSummary.queueDrops > 0 ||
-    allOccurrences.some((o) => o.recurrence === true)
+    allOccurrences.some(isRecurrence)
   ) {
     status = "fix-due";
   } else {
@@ -715,10 +717,10 @@ function buildIssueBody(testId) {
   ].join("\n");
 }
 
-function buildAdoptComment(testId) {
+function buildAdoptComment(testId, at) {
   return [
     `pstack tracks this issue as the flake record for ${JSON.stringify(testId)}.`,
-    formatMarker({ v: 1, type: "test", test: testId }),
+    formatMarker({ v: 1, type: "test", test: testId, at }),
   ].join("\n");
 }
 
@@ -781,7 +783,7 @@ const hasFlakeLabel = (issue) =>
 const isTracked = (issue, testId) =>
   hasFlakeLabel(issue) && extractTestId(issue) === testId;
 
-function adoptExistingIssue(store, repo, issue, testId) {
+function adoptExistingIssue(store, repo, issue, testId, at) {
   const labeled = hasFlakeLabel(issue);
   const named = extractTestId(issue) === testId;
   if (labeled && named) return issue;
@@ -790,7 +792,7 @@ function adoptExistingIssue(store, repo, issue, testId) {
     store.addLabel(repo, issue.number);
   }
   if (!named) {
-    store.addComment(repo, issue.number, buildAdoptComment(testId));
+    store.addComment(repo, issue.number, buildAdoptComment(testId, at));
   }
   const updated = named
     ? store.getIssue(repo, issue.number)
@@ -798,8 +800,14 @@ function adoptExistingIssue(store, repo, issue, testId) {
         store,
         repo,
         issue.number,
-        (marker) => marker.type === "test" && marker.test === testId
+        (marker) =>
+          marker.type === "test" && marker.test === testId && marker.at === at
       );
+  if (extractTestId(updated) !== testId) {
+    throw failureError(
+      `${updated.url} does not name ${JSON.stringify(testId)}, because a comment that takes the name back came in at the same moment. Run the same command again`
+    );
+  }
   if (!hasFlakeLabel(updated)) {
     throw failureError(
       `GitHub did not add the ${LABEL_NAME} label to ${updated.url}, and the record lists only labeled issues. Run the same command again`
@@ -808,63 +816,81 @@ function adoptExistingIssue(store, repo, issue, testId) {
   return updated;
 }
 
-function otherOpenIssue(store, repo, number, testId) {
-  return store
-    .listIssues(repo)
-    .find(
-      (candidate) =>
-        candidate.number !== number &&
-        !isClosed(candidate) &&
-        extractTestId(candidate) === testId
-    );
-}
+const holdersOf = (issues, testId, now) =>
+  issues
+    .filter(
+      (issue) =>
+        extractTestId(issue) === testId &&
+        (!isClosed(issue) || evaluateFlake(issue, now).reopenDue)
+    )
+    .sort((a, b) => a.number - b.number);
 
-const closeOne = (number, other) =>
-  `Close #${number} or #${other}, then record the failed runs of the closed issue on the open one with record --issue`;
+const otherHolder = (store, repo, number, testId, now) =>
+  holdersOf(store.listIssues(repo), testId, now).find(
+    (candidate) => candidate.number !== number
+  );
+
+const settle = (number, other) =>
+  isClosed(other)
+    ? `Reopen #${other.number}, which has a failure recorded after its close, then close #${number} and record its failed runs on #${other.number} with record --issue`
+    : `Close #${number} or #${other.number}, then record the failed runs of the closed issue on the open one with record --issue`;
 
 // GitHub has no write that fails when another issue already names the test, so two commands can
 // each name one at the same moment. The command that sees the other issue after its own write
 // takes its own name back, which leaves at most one named issue however the two interleave.
-function adoptOnlyIssue(store, repo, issue, testId) {
+function adoptOnlyIssue(store, repo, issue, testId, now) {
   const { number } = issue;
   const quoted = JSON.stringify(testId);
-  const holder = otherOpenIssue(store, repo, number, testId);
+  const holder = otherHolder(store, repo, number, testId, now);
   if (holder) {
     throw failureError(
-      `issue #${holder.number} already holds the record for ${quoted}, and one open issue holds the record for a test. ${closeOne(number, holder.number)}`
+      `issue #${holder.number} already holds the record for ${quoted}, and one issue holds the record for a test. ${settle(number, holder)}`
     );
   }
   if (isTracked(issue, testId)) return issue;
 
-  const adopted = adoptExistingIssue(store, repo, issue, testId);
-  const rival = otherOpenIssue(store, repo, number, testId);
+  const adopted = adoptExistingIssue(
+    store,
+    repo,
+    issue,
+    testId,
+    now.toISOString()
+  );
+  const rival = otherHolder(store, repo, number, testId, now);
   if (!rival) return adopted;
 
   store.addComment(repo, number, buildWithdrawComment(testId, rival.number));
   if (extractTestId(store.getIssue(repo, number)) === testId) {
     throw failureError(
-      `issue #${rival.number} was named for ${quoted} while this command ran, and GitHub did not take the comment that withdraws #${number}, so two open issues name the test. ${closeOne(number, rival.number)}`
+      `issue #${rival.number} was named for ${quoted} while this command ran, and GitHub did not take the comment that withdraws #${number}, so two open issues name the test. ${settle(number, rival)}`
     );
   }
-  const stillHeld = otherOpenIssue(store, repo, number, testId);
+  const stillHeld = otherHolder(store, repo, number, testId, now);
   if (!stillHeld) {
     throw failureError(
       `issue #${rival.number} was named for ${quoted} while this command ran, and both adoptions are withdrawn. Run the same command again`
     );
   }
   throw failureError(
-    `issue #${stillHeld.number} was named for ${quoted} while this command ran, so the adoption of #${number} is withdrawn. ${closeOne(number, stillHeld.number)}`
+    `issue #${stillHeld.number} was named for ${quoted} while this command ran, so the adoption of #${number} is withdrawn. ${settle(number, stillHeld)}`
   );
 }
 
-function pickMatchingIssue(issues, testId) {
-  const matches = issues.filter((issue) => extractTestId(issue) === testId);
-  if (matches.length === 0) return null;
-  matches.sort(
-    (a, b) =>
-      Number(isClosed(a)) - Number(isClosed(b)) || a.number - b.number
+function pickMatchingIssue(issues, testId, occurrence, now) {
+  const named = issues
+    .filter((issue) => extractTestId(issue) === testId)
+    .sort((a, b) => a.number - b.number);
+  const awaitsReopen = (issue) =>
+    isClosed(issue) &&
+    evaluateFlake(issue, now).occurrences.some(
+      (known) => sameOccurrence(known, occurrence) && followsClose(known, issue)
+    );
+  return (
+    named.find(awaitsReopen) ??
+    holdersOf(named, testId, now)[0] ??
+    named[0] ??
+    null
   );
-  return matches[0];
 }
 
 function handleRecord(rest, store, deps) {
@@ -964,7 +990,7 @@ function handleRecord(rest, store, deps) {
       runner,
       minutes,
       at,
-      recurrence: false,
+      afterClose: null,
     };
   } else {
     occurrence = {
@@ -980,7 +1006,7 @@ function handleRecord(rest, store, deps) {
       runner: flagRunner || null,
       minutes: flagMinutes,
       at: nowDate.toISOString(),
-      recurrence: false,
+      afterClose: null,
     };
   }
 
@@ -995,9 +1021,14 @@ function handleRecord(rest, store, deps) {
         `issue #${flagIssue} already tracks another test: ${existingTest}`
       );
     }
-    issue = adoptOnlyIssue(store, repo, issue, testId);
+    issue = adoptOnlyIssue(store, repo, issue, testId, nowDate);
   } else {
-    const existing = pickMatchingIssue(store.listIssues(repo), testId);
+    const existing = pickMatchingIssue(
+      store.listIssues(repo),
+      testId,
+      occurrence,
+      nowDate
+    );
     if (existing) {
       issue = store.getIssue(repo, existing.number);
     } else {
@@ -1007,15 +1038,9 @@ function handleRecord(rest, store, deps) {
         issueTitle(testId),
         buildIssueBody(testId)
       );
-      const lower = store
-        .listIssues(repo)
-        .filter(
-          (candidate) =>
-            candidate.number < createdRef.number &&
-            !isClosed(candidate) &&
-            extractTestId(candidate) === testId
-        )
-        .sort((a, b) => a.number - b.number)[0];
+      const lower = holdersOf(store.listIssues(repo), testId, nowDate).find(
+        (candidate) => candidate.number < createdRef.number
+      );
       if (lower) {
         store.closeIssue(
           repo,
@@ -1034,7 +1059,8 @@ function handleRecord(rest, store, deps) {
           store,
           repo,
           store.getIssue(repo, createdRef.number),
-          testId
+          testId,
+          nowDate.toISOString()
         );
         created = true;
       }
@@ -1044,15 +1070,20 @@ function handleRecord(rest, store, deps) {
   const known = evaluateFlake(issue, nowDate).occurrences.find((o) =>
     sameOccurrence(o, occurrence)
   );
-  const afterClose =
-    isClosed(issue) && !startedBeforeClose(issue, startedAt ?? known?.at);
-  const reopened = known ? afterClose && known.recurrence === true : afterClose;
+  const reopened =
+    isClosed(issue) &&
+    (known
+      ? followsClose(known, issue)
+      : !startedBeforeClose(issue, startedAt));
 
-  // GitHub drops the close time when an issue reopens, so only the comment can carry the fact that
-  // the failure came after a close. It goes first, and the same command run again finishes a reopen
+  // GitHub drops the close time when an issue reopens, so only the comment can carry the close
+  // that the failure came after. It goes first, and the same command run again finishes a reopen
   // that did not happen.
   if (!known) {
-    occurrence = { ...occurrence, recurrence: reopened };
+    occurrence = {
+      ...occurrence,
+      afterClose: reopened ? issue.closedAt : null,
+    };
     store.addComment(
       repo,
       issue.number,
@@ -1072,6 +1103,12 @@ function handleRecord(rest, store, deps) {
     if (isClosed(issue)) {
       throw failureError(
         `GitHub did not reopen ${issue.url}. Run the same command again`
+      );
+    }
+    const rival = otherHolder(store, repo, issue.number, testId, nowDate);
+    if (rival) {
+      throw failureError(
+        `issue #${rival.number} was named for ${JSON.stringify(testId)} while this command ran, so two open issues name the test. ${settle(issue.number, rival)}`
       );
     }
   }
@@ -1117,7 +1154,7 @@ function handleAdopt(rest, store, deps) {
   }
 
   const result = isTracked(issue, testId) ? "tracked" : "adopted";
-  const updatedIssue = adoptOnlyIssue(store, repo, issue, testId);
+  const updatedIssue = adoptOnlyIssue(store, repo, issue, testId, nowDate);
   const state = evaluateFlake(updatedIssue, nowDate);
   deps.write(
     JSON.stringify(
@@ -1189,31 +1226,25 @@ function handleClaim(rest, store, deps) {
     return 3;
   }
 
-  const until = new Date(
-    nowDate.getTime() + CLAIM_HOURS * 3_600_000
-  ).toISOString();
-  const claimBody = [
-    `Claimed by ${holder} until ${until}.`,
-    formatMarker({
-      v: 1,
-      type: "claim",
-      holder,
-      until,
-      at: nowDate.toISOString(),
-    }),
-  ].join("\n");
-  store.addComment(repo, issueNumber, claimBody);
-
-  const refreshed = readBackCounted(
-    store,
+  const at = nowDate.toISOString();
+  const isThisClaim = (marker) =>
+    marker.type === "claim" && marker.holder === holder && marker.at === at;
+  store.addComment(
     repo,
     issueNumber,
-    (marker) =>
-      marker.type === "claim" &&
-      marker.holder === holder &&
-      marker.until === until
+    [
+      `Claimed by ${holder} for ${CLAIM_HOURS} hours.`,
+      formatMarker({ v: 1, type: "claim", holder, at }),
+    ].join("\n")
   );
-  const after = evaluateFlake(refreshed, deps.now());
+
+  const refreshed = readBackCounted(store, repo, issueNumber, isThisClaim);
+  const posted = refreshed.comments.find(
+    (comment) =>
+      TRUSTED_ASSOCIATIONS.has(comment.authorAssociation) &&
+      parseMarkers(comment.body).some(isThisClaim)
+  );
+  const after = evaluateFlake(refreshed, new Date(posted.createdAt));
   if (!after.claim) {
     throw failureError(
       `the claim by ${holder} on ${refreshed.url} is not in effect, because a failure after a close came in. Run the same command again`

@@ -2,6 +2,22 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. A pull request adds a `changes/<slug>.md` fragment instead of editing it, and `bun tools/release.mjs fold` writes the fragments into the next entry. The Cursor-to-Claude rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 0.9.184 - Flaky test record, landing watch, host supervision, and role maps
+
+pstack now records every flaky test failure on one GitHub issue per test. A fix is due at the second failure or the first merge-queue drop, and a landing run stops while a due fix has no owner. A failure that a CI retry hid counts too. A second open issue for one test lists as `duplicate`, and the landing run stops until one of the two is closed. The record reads issue text and comments only from an owner, a member, or a collaborator of the repository, so record with such an account. The lane watcher now reads status files on this machine too, reports pull requests that a merge queue dropped, and tells you when it has stopped. It reads only the status files whose names start with the handle prefix, so name each file `<handle>.status`. Lanes that open pull requests get a brief that reports through a status file, lets review start before CI finishes, and stacks dependent work on an open pull request.
+
+Remote lanes can now assign one coordinator per host to supervise local work and land approved changes. File ownership decisions have a single owner and require acknowledgment. The host watchdog alerts the controller when supervision stalls and can send one nudge through a trusted conditional delivery channel. Repositories can opt into a separate merge queue policy.
+
+New pstack lanes carry the launching workspace’s role assignments and effort settings across hosts and nested worktrees. The map stays out of Git. Cleanup recognizes an untouched inherited copy and keeps workspaces with local map edits for review.
+
+The effort map now saves and applies user and project presets directly. Delegated coordinators have their own model and effort, independent of prose and escalation. The new `/reduce` skill compares simplifications through Arena using a separate runner panel and checks that behavior stays intact. New worktree names identify the project and, when applicable, the issue or PR.
+
+The new trail reviewer pool lets you choose who checks a run’s decision log against its transcript. Older maps use their Arena cross-judge pool. If no approved reviewer from another model family can run, show-me-your-work records the blocked review and explains why.
+
+Align Intent processes Submit and Clarify while you keep answering. Revised cards and follow-ups appear automatically without clearing other drafts. On Codex and other tools without automatic wakeups, the agent keeps waiting through timeouts. Final confirmation stays in chat.
+
+The guided installer and setup-pstack can now record your permission for agents to share relevant code across the harnesses in model maps you approve. Unattended installs can opt in with `--authorize-cross-harness`. Claude imports and existing grants are preserved.
+
 ## 0.9.183 - lane 0.1.1
 
 Raised the pinned `lane` release to v0.1.1. Its tuios driver waits for a shell that reports its prompt before it types a pane's start command, so a slow shell start no longer loses the command.

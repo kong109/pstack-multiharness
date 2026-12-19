@@ -1,0 +1,1295 @@
+import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  evaluateFlake,
+  formatMarker,
+  issueTitle,
+  main,
+  normalizeTestId,
+  parseActionsUrl,
+  parseMarkers,
+} from "../plugins/pstack/skills/poteto-mode/scripts/flake.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const script = join(
+  here,
+  "..",
+  "plugins",
+  "pstack",
+  "skills",
+  "poteto-mode",
+  "scripts",
+  "flake.mjs"
+);
+
+function createFakeGitHub({
+  defaultRepo = "acme/app",
+  now = "2026-12-18T12:00:00.000Z",
+} = {}) {
+  let currentMs = Date.parse(now);
+  const repos = new Map();
+  const runs = new Map();
+  const jobs = new Map();
+  const hooks = {};
+
+  function repoState(name) {
+    if (!repos.has(name)) {
+      repos.set(name, { nextNumber: 1, labels: new Set(), issues: [] });
+    }
+    return repos.get(name);
+  }
+
+  function flagValue(args, flag) {
+    const idx = args.indexOf(flag);
+    return idx >= 0 ? args[idx + 1] : undefined;
+  }
+
+  function seedIssue(repoName, partial) {
+    const state = repoState(repoName);
+    const number = partial.number ?? state.nextNumber++;
+    if (number >= state.nextNumber) state.nextNumber = number + 1;
+    const labels = new Set(partial.labels ?? []);
+    for (const label of labels) state.labels.add(label);
+    const issue = {
+      number,
+      title: partial.title ?? `Issue #${number}`,
+      state: partial.state ?? "OPEN",
+      body: partial.body ?? "",
+      comments: (partial.comments ?? []).map((comment) => ({
+        authorAssociation: comment.authorAssociation ?? "OWNER",
+        createdAt: comment.createdAt ?? new Date(currentMs).toISOString(),
+        body: comment.body ?? "",
+      })),
+      url: `https://github.com/${repoName}/issues/${number}`,
+      createdAt: partial.createdAt ?? new Date(currentMs).toISOString(),
+      closedAt: partial.closedAt ?? null,
+      labels,
+    };
+    state.issues.push(issue);
+    return issue;
+  }
+
+  function addRun(repoName, runId, data, attempt = null) {
+    const key =
+      attempt == null
+        ? `repos/${repoName}/actions/runs/${runId}`
+        : `repos/${repoName}/actions/runs/${runId}/attempts/${attempt}`;
+    runs.set(key, data);
+  }
+
+  function addJob(repoName, jobId, data) {
+    jobs.set(`repos/${repoName}/actions/jobs/${jobId}`, data);
+  }
+
+  function serializeIssue(issue, includeLabels) {
+    const out = {
+      number: issue.number,
+      title: issue.title,
+      state: issue.state,
+      body: issue.body,
+      comments: issue.comments.map((comment) => ({ ...comment })),
+      url: issue.url,
+      createdAt: issue.createdAt,
+      closedAt: issue.closedAt,
+    };
+    if (includeLabels) {
+      out.labels = [...issue.labels].map((name) => ({ name }));
+    }
+    return out;
+  }
+
+  function gh(args, input = "") {
+    const [group, sub] = args;
+
+    if (group === "repo" && sub === "view") {
+      return { status: 0, stdout: `${defaultRepo}\n`, stderr: "" };
+    }
+
+    if (group === "api") {
+      const endpoint = args[1];
+      if (jobs.has(endpoint)) {
+        return {
+          status: 0,
+          stdout: JSON.stringify(jobs.get(endpoint)),
+          stderr: "",
+        };
+      }
+      if (runs.has(endpoint)) {
+        return {
+          status: 0,
+          stdout: JSON.stringify(runs.get(endpoint)),
+          stderr: "",
+        };
+      }
+      return { status: 1, stdout: "", stderr: `HTTP 404: ${endpoint}` };
+    }
+
+    if (group === "label" && sub === "create") {
+      const label = args[2];
+      const repoName = flagValue(args, "--repo") ?? defaultRepo;
+      const state = repoState(repoName);
+      if (state.labels.has(label)) {
+        return {
+          status: 1,
+          stdout: "",
+          stderr: `label with name "${label}" already exists`,
+        };
+      }
+      state.labels.add(label);
+      return { status: 0, stdout: "", stderr: "" };
+    }
+
+    if (group === "issue") {
+      const repoName = flagValue(args, "--repo") ?? defaultRepo;
+      const state = repoState(repoName);
+
+      if (sub === "list") {
+        const label = flagValue(args, "--label");
+        const wantedState = (flagValue(args, "--state") ?? "open").toLowerCase();
+        const filtered = state.issues.filter((issue) => {
+          if (label && !issue.labels.has(label)) return false;
+          if (wantedState === "open" && issue.state !== "OPEN") return false;
+          if (wantedState === "closed" && issue.state !== "CLOSED") return false;
+          return true;
+        });
+        return {
+          status: 0,
+          stdout: JSON.stringify(
+            filtered.map((issue) => serializeIssue(issue, false))
+          ),
+          stderr: "",
+        };
+      }
+
+      if (sub === "view") {
+        const number = Number(args[2]);
+        const issue = state.issues.find((item) => item.number === number);
+        if (!issue) {
+          return { status: 1, stdout: "", stderr: `issue #${number} not found` };
+        }
+        return {
+          status: 0,
+          stdout: JSON.stringify(serializeIssue(issue, true)),
+          stderr: "",
+        };
+      }
+
+      if (sub === "create") {
+        hooks.beforeCreate?.(repoName);
+        const title = flagValue(args, "--title") ?? "";
+        const label = flagValue(args, "--label");
+        const issue = seedIssue(repoName, {
+          title,
+          body: input,
+          labels: label ? [label] : [],
+        });
+        return { status: 0, stdout: `${issue.url}\n`, stderr: "" };
+      }
+
+      if (sub === "comment") {
+        const number = Number(args[2]);
+        const issue = state.issues.find((item) => item.number === number);
+        if (!issue) {
+          return { status: 1, stdout: "", stderr: `issue #${number} not found` };
+        }
+        hooks.beforeComment?.(repoName, issue);
+        issue.comments.push({
+          authorAssociation: "OWNER",
+          createdAt: new Date(currentMs).toISOString(),
+          body: input,
+        });
+        return { status: 0, stdout: "", stderr: "" };
+      }
+
+      if (sub === "edit") {
+        const number = Number(args[2]);
+        const issue = state.issues.find((item) => item.number === number);
+        if (!issue) {
+          return { status: 1, stdout: "", stderr: `issue #${number} not found` };
+        }
+        const label = flagValue(args, "--add-label");
+        if (label) {
+          issue.labels.add(label);
+          state.labels.add(label);
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      }
+
+      if (sub === "reopen") {
+        const number = Number(args[2]);
+        const issue = state.issues.find((item) => item.number === number);
+        if (!issue) {
+          return { status: 1, stdout: "", stderr: `issue #${number} not found` };
+        }
+        issue.state = "OPEN";
+        issue.closedAt = null;
+        return { status: 0, stdout: "", stderr: "" };
+      }
+
+      if (sub === "close") {
+        const number = Number(args[2]);
+        const issue = state.issues.find((item) => item.number === number);
+        if (!issue) {
+          return { status: 1, stdout: "", stderr: `issue #${number} not found` };
+        }
+        issue.state = "CLOSED";
+        issue.closedAt = new Date(currentMs).toISOString();
+        const comment = flagValue(args, "--comment");
+        if (comment) {
+          issue.comments.push({
+            authorAssociation: "OWNER",
+            createdAt: new Date(currentMs).toISOString(),
+            body: comment,
+          });
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      }
+    }
+
+    return {
+      status: 1,
+      stdout: "",
+      stderr: `unsupported gh invocation: ${args.join(" ")}`,
+    };
+  }
+
+  function runCli(argv) {
+    const stdout = [];
+    const stderr = [];
+    const code = main(argv, {
+      gh,
+      now: () => new Date(currentMs),
+      write: (line) => stdout.push(line),
+      error: (line) => stderr.push(line),
+    });
+    return { code, stdout, stderr };
+  }
+
+  function runJson(argv) {
+    const out = runCli(argv);
+    return {
+      ...out,
+      json: out.stdout.length > 0 ? JSON.parse(out.stdout.join("\n")) : null,
+    };
+  }
+
+  return {
+    gh,
+    hooks,
+    seedIssue,
+    addRun,
+    addJob,
+    runCli,
+    runJson,
+    issues: (repoName = defaultRepo) => repoState(repoName).issues,
+    labels: (repoName = defaultRepo) => repoState(repoName).labels,
+    setNow: (iso) => {
+      currentMs = Date.parse(iso);
+    },
+    advanceHours: (hours) => {
+      currentMs += hours * 3_600_000;
+    },
+    advanceDays: (days) => {
+      currentMs += days * 24 * 3_600_000;
+    },
+  };
+}
+
+test("1 & 2: first record creates a watch issue, second record moves it to fix-due", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "1001", {
+    event: "pull_request",
+    head_branch: "feat/x",
+    run_started_at: "2026-12-18T11:40:00Z",
+    updated_at: "2026-12-18T11:51:10Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [{ number: 42 }],
+  });
+  fx.addRun("acme/app", "1002", {
+    event: "push",
+    head_branch: "main",
+    run_started_at: "2026-12-18T11:55:00Z",
+    updated_at: "2026-12-18T12:00:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [],
+  });
+
+  const first = fx.runJson([
+    "record",
+    "--test",
+    "crate::net::timeout_test",
+    "--url",
+    "https://github.com/acme/app/actions/runs/1001",
+  ]);
+  expect(first.code).toBe(0);
+  expect(first.stderr).toEqual([]);
+  expect(first.json).toEqual({
+    result: "recorded",
+    repo: "acme/app",
+    number: 1,
+    issue: "https://github.com/acme/app/issues/1",
+    test: "crate::net::timeout_test",
+    created: true,
+    reopened: false,
+    occurrences: 1,
+    queueDrops: 0,
+    minutes: 12,
+    status: "watch",
+    holder: null,
+    next: "rerun",
+  });
+  expect(fx.issues()).toHaveLength(1);
+  expect(fx.issues()[0].labels.has("flake")).toBe(true);
+  expect(fx.issues()[0].title).toBe("flake: crate::net::timeout_test");
+  expect(parseMarkers(fx.issues()[0].body)).toEqual([
+    { v: 1, type: "test", test: "crate::net::timeout_test" },
+  ]);
+
+  const second = fx.runJson([
+    "record",
+    "--test",
+    "crate::net::timeout_test",
+    "--url",
+    "https://github.com/acme/app/actions/runs/1002",
+    "--note",
+    "socket reset on retry",
+  ]);
+  expect(second.code).toBe(0);
+  expect(second.json).toMatchObject({
+    result: "recorded",
+    number: 1,
+    created: false,
+    occurrences: 2,
+    minutes: 17,
+    status: "fix-due",
+    next: "fix",
+  });
+  expect(fx.issues()).toHaveLength(1);
+  expect(fx.issues()[0].comments).toHaveLength(2);
+  expect(fx.issues()[0].comments[1].body).toContain("socket reset on retry");
+});
+
+test("3: duplicate failures and run-vs-job URLs of the same run add no comment", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "2001", {
+    event: "pull_request",
+    head_branch: "fix/a",
+    run_started_at: "2026-12-18T10:00:00Z",
+    updated_at: "2026-12-18T10:09:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [{ number: 7 }],
+  });
+  fx.addJob("acme/app", "9001", {
+    name: "unit-tests",
+    runner_name: "ubuntu-24.04",
+    started_at: "2026-12-18T10:01:00Z",
+    completed_at: "2026-12-18T10:08:30Z",
+    conclusion: "failure",
+    run_attempt: 1,
+  });
+
+  const first = fx.runJson([
+    "record",
+    "--test",
+    "auth::session_refresh",
+    "--url",
+    "https://github.com/acme/app/actions/runs/2001?pr=7#step:5:1",
+  ]);
+  expect(first.code).toBe(0);
+  expect(first.json.result).toBe("recorded");
+  expect(fx.issues()[0].comments).toHaveLength(1);
+
+  const exactDup = fx.runJson([
+    "record",
+    "--test",
+    "auth::session_refresh",
+    "--url",
+    "https://github.com/acme/app/actions/runs/2001",
+  ]);
+  expect(exactDup.code).toBe(0);
+  expect(exactDup.json.result).toBe("duplicate");
+  expect(exactDup.json.occurrences).toBe(1);
+  expect(fx.issues()[0].comments).toHaveLength(1);
+
+  const jobDup = fx.runJson([
+    "record",
+    "--test",
+    "auth::session_refresh",
+    "--url",
+    "https://github.com/acme/app/actions/runs/2001/job/9001#step:3:1",
+  ]);
+  expect(jobDup.code).toBe(0);
+  expect(jobDup.json.result).toBe("duplicate");
+  expect(jobDup.json.occurrences).toBe(1);
+  expect(fx.issues()[0].comments).toHaveLength(1);
+});
+
+test("4: merge_group run records as queue-drop with PR from branch name and is fix-due immediately", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "3001", {
+    event: "merge_group",
+    head_branch: "gh-readonly-queue/main/pr-123-abcdef1234",
+    run_started_at: "2026-12-18T09:00:00Z",
+    updated_at: "2026-12-18T09:54:05Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [],
+  });
+  fx.addJob("acme/app", "3009", {
+    name: "linux-test",
+    runner_name: "gh-runner-7",
+    started_at: "2026-12-18T09:00:00Z",
+    completed_at: "2026-12-18T09:54:05Z",
+    conclusion: "failure",
+    run_attempt: 1,
+  });
+
+  const res = fx.runJson([
+    "record",
+    "--test",
+    "queue::merge_race",
+    "--url",
+    "https://github.com/acme/app/actions/runs/3001/job/3009",
+  ]);
+  expect(res.code).toBe(0);
+  expect(res.json).toMatchObject({
+    result: "recorded",
+    created: true,
+    occurrences: 1,
+    queueDrops: 1,
+    minutes: 55,
+    status: "fix-due",
+    next: "fix",
+  });
+  const markers = parseMarkers(fx.issues()[0].comments[0].body);
+  expect(markers[0]).toMatchObject({
+    type: "occurrence",
+    kind: "queue-drop",
+    pr: 123,
+    runner: "gh-runner-7",
+    minutes: 55,
+  });
+});
+
+test("5: closed issue stays closed for failure started before close and reopens with recurrence after close", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
+  fx.seedIssue("acme/app", {
+    number: 5,
+    title: "flake: cache::evict",
+    state: "CLOSED",
+    createdAt: "2026-12-01T00:00:00Z",
+    closedAt: "2026-12-18T10:00:00Z",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: "cache::evict" }),
+  });
+
+  fx.addRun("acme/app", "4001", {
+    event: "pull_request",
+    head_branch: "old-pr",
+    run_started_at: "2026-12-18T09:45:00Z",
+    updated_at: "2026-12-18T10:15:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [],
+  });
+
+  const beforeClose = fx.runJson([
+    "record",
+    "--test",
+    "cache::evict",
+    "--url",
+    "https://github.com/acme/app/actions/runs/4001",
+  ]);
+  expect(beforeClose.code).toBe(0);
+  expect(beforeClose.json).toMatchObject({
+    result: "recorded",
+    number: 5,
+    reopened: false,
+    status: "closed",
+    next: "rerun",
+  });
+  expect(fx.issues()[0].state).toBe("CLOSED");
+  expect(parseMarkers(fx.issues()[0].comments[0].body)[0].recurrence).toBe(
+    false
+  );
+
+  fx.addRun("acme/app", "4002", {
+    event: "pull_request",
+    head_branch: "new-pr",
+    run_started_at: "2026-12-18T10:30:00Z",
+    updated_at: "2026-12-18T10:40:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [],
+  });
+
+  const afterClose = fx.runJson([
+    "record",
+    "--test",
+    "cache::evict",
+    "--url",
+    "https://github.com/acme/app/actions/runs/4002",
+  ]);
+  expect(afterClose.code).toBe(0);
+  expect(afterClose.json).toMatchObject({
+    result: "recorded",
+    number: 5,
+    reopened: true,
+    status: "fix-due",
+    next: "fix",
+  });
+  expect(fx.issues()[0].state).toBe("OPEN");
+  expect(fx.issues()[0].comments[1].body).toContain("after the issue was closed");
+  expect(parseMarkers(fx.issues()[0].comments[1].body)[0].recurrence).toBe(true);
+});
+
+test("6: claim lifecycle, contention, expiry, release, and concurrent claim loss", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T00:00:00.000Z" });
+  fx.seedIssue("acme/app", {
+    number: 10,
+    title: "flake: worker::shutdown",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: "worker::shutdown" }),
+  });
+
+  const claimed = fx.runJson([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "10",
+    "--holder",
+    "lane-a",
+    "--hours",
+    "6",
+  ]);
+  expect(claimed.code).toBe(0);
+  expect(claimed.json).toEqual({
+    result: "claimed",
+    holder: "lane-a",
+    until: "2026-12-18T06:00:00.000Z",
+  });
+
+  const blocked = fx.runJson([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "10",
+    "--holder",
+    "lane-b",
+  ]);
+  expect(blocked.code).toBe(3);
+  expect(blocked.json).toEqual({
+    result: "held",
+    holder: "lane-a",
+    until: "2026-12-18T06:00:00.000Z",
+  });
+
+  const wrongRelease = fx.runJson([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "10",
+    "--holder",
+    "lane-b",
+    "--release",
+  ]);
+  expect(wrongRelease.code).toBe(0);
+  expect(wrongRelease.json).toEqual({ result: "not-held" });
+
+  const released = fx.runJson([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "10",
+    "--holder",
+    "lane-a",
+    "--release",
+  ]);
+  expect(released.code).toBe(0);
+  expect(released.json).toEqual({ result: "released" });
+
+  const takenAfterRelease = fx.runJson([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "10",
+    "--holder",
+    "lane-b",
+    "--hours",
+    "2",
+  ]);
+  expect(takenAfterRelease.code).toBe(0);
+  expect(takenAfterRelease.json.result).toBe("claimed");
+
+  fx.advanceHours(3);
+  const takenAfterExpiry = fx.runJson([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "10",
+    "--holder",
+    "lane-c",
+    "--hours",
+    "4",
+  ]);
+  expect(takenAfterExpiry.code).toBe(0);
+  expect(takenAfterExpiry.json.result).toBe("claimed");
+
+  fx.advanceHours(5);
+  fx.hooks.beforeComment = (_repo, issue) => {
+    delete fx.hooks.beforeComment;
+    issue.comments.push({
+      authorAssociation: "OWNER",
+      createdAt: "2026-12-18T08:00:00.000Z",
+      body: formatMarker({
+        v: 1,
+        type: "claim",
+        holder: "lane-winner",
+        until: "2026-12-18T20:00:00.000Z",
+      }),
+    });
+  };
+  const lostRace = fx.runJson([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "10",
+    "--holder",
+    "lane-loser",
+  ]);
+  expect(lostRace.code).toBe(3);
+  expect(lostRace.json).toEqual({
+    result: "held",
+    holder: "lane-winner",
+    until: "2026-12-18T20:00:00.000Z",
+  });
+
+  const state = evaluateFlake(fx.issues()[0], new Date("2026-12-18T09:00:00Z"));
+  expect(state.claim).toEqual({
+    holder: "lane-winner",
+    until: "2026-12-18T20:00:00.000Z",
+  });
+});
+
+test("7: record on an issue with a live claim prints status fixing and next rerun", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
+  fx.seedIssue("acme/app", {
+    number: 15,
+    title: "flake: db::pool",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: "db::pool" }),
+    comments: [
+      {
+        createdAt: "2026-12-18T10:00:00Z",
+        body: formatMarker({
+          v: 1,
+          type: "occurrence",
+          url: "https://github.com/acme/app/actions/runs/5001",
+          repo: "acme/app",
+          run: "5001",
+          attempt: 1,
+          job: null,
+          kind: "queue-drop",
+          pr: 99,
+          runner: null,
+          minutes: 20,
+          at: "2026-12-18T10:00:00Z",
+          recurrence: false,
+        }),
+      },
+      {
+        createdAt: "2026-12-18T11:00:00Z",
+        body: formatMarker({
+          v: 1,
+          type: "claim",
+          holder: "fix-lane-a",
+          until: "2026-12-19T06:00:00Z",
+        }),
+      },
+    ],
+  });
+  fx.addRun("acme/app", "5002", {
+    event: "pull_request",
+    head_branch: "pr-branch",
+    run_started_at: "2026-12-18T11:40:00Z",
+    updated_at: "2026-12-18T11:51:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+    pull_requests: [{ number: 100 }],
+  });
+
+  const res = fx.runJson([
+    "record",
+    "--test",
+    "db::pool",
+    "--url",
+    "https://github.com/acme/app/actions/runs/5002",
+  ]);
+  expect(res.code).toBe(0);
+  expect(res.json).toMatchObject({
+    result: "recorded",
+    occurrences: 2,
+    status: "fixing",
+    holder: "fix-lane-a",
+    next: "rerun",
+  });
+});
+
+test("8: list ordering, --gate exit codes and guidance, --since window including closed, and --json", () => {
+  const fx = createFakeGitHub({ now: "2026-12-18T12:00:00.000Z" });
+  const occ = (run, kind, minutes, at) => ({
+    createdAt: at,
+    body: formatMarker({
+      v: 1,
+      type: "occurrence",
+      url: `https://github.com/acme/app/actions/runs/${run}`,
+      repo: "acme/app",
+      run: String(run),
+      attempt: 1,
+      job: null,
+      kind,
+      pr: null,
+      runner: null,
+      minutes,
+      at,
+      recurrence: false,
+    }),
+  });
+
+  fx.seedIssue("acme/app", {
+    number: 16,
+    title: "flake: third::test",
+    labels: ["flake"],
+    createdAt: "2026-12-18T00:00:00Z",
+    body: formatMarker({ v: 1, type: "test", test: "third::test" }),
+    comments: [occ(601, "pr-ci", 9, "2026-12-18T08:00:00Z")],
+  });
+  fx.seedIssue("acme/app", {
+    number: 15,
+    title: "flake: suite > case",
+    labels: ["flake"],
+    createdAt: "2026-12-16T00:00:00Z",
+    body: formatMarker({ v: 1, type: "test", test: "suite > case" }),
+    comments: [
+      occ(602, "pr-ci", 15, "2026-12-16T10:00:00Z"),
+      occ(603, "pr-ci", 16, "2026-12-17T15:00:00Z"),
+      {
+        createdAt: "2026-12-18T00:00:00Z",
+        body: formatMarker({
+          v: 1,
+          type: "claim",
+          holder: "fix-lane-a",
+          until: "2026-12-19T06:00:00Z",
+        }),
+      },
+    ],
+  });
+  fx.seedIssue("acme/app", {
+    number: 9,
+    title: "flake: other::test",
+    labels: ["flake"],
+    createdAt: "2026-11-01T00:00:00Z",
+    body: formatMarker({ v: 1, type: "test", test: "other::test" }),
+    comments: [occ(604, "branch", 12, "2026-11-02T00:00:00Z")],
+  });
+  fx.seedIssue("acme/app", {
+    number: 7,
+    title: "Flaky: startup theme test",
+    labels: ["flake"],
+    createdAt: "2026-11-05T00:00:00Z",
+    body: "Manually filed issue without a marker.",
+  });
+  fx.seedIssue("acme/app", {
+    number: 12,
+    title: "flake: crate::module::test_name",
+    labels: ["flake"],
+    createdAt: "2026-12-10T00:00:00Z",
+    body: formatMarker({
+      v: 1,
+      type: "test",
+      test: "crate::module::test_name",
+    }),
+    comments: [
+      occ(605, "pr-ci", 20, "2026-12-10T00:00:00Z"),
+      occ(606, "pr-ci", 24, "2026-12-17T20:00:00Z"),
+      occ(607, "queue-drop", 30, "2026-12-18T10:00:00Z"),
+    ],
+  });
+  fx.seedIssue("acme/app", {
+    number: 20,
+    title: "flake: closed::recent",
+    state: "CLOSED",
+    labels: ["flake"],
+    createdAt: "2026-12-15T00:00:00Z",
+    closedAt: "2026-12-18T06:00:00Z",
+    body: formatMarker({ v: 1, type: "test", test: "closed::recent" }),
+    comments: [occ(608, "pr-ci", 11, "2026-12-18T04:00:00Z")],
+  });
+
+  const listed = fx.runCli(["list", "--repo", "acme/app", "--gate"]);
+  expect(listed.code).toBe(3);
+  expect(listed.stdout[0]).toMatch(/^fix-due\s+acme\/app#12\s+3 failures, 1 queue drop, 74 min, last 2026-12-18\s+crate::module::test_name$/);
+  expect(listed.stdout[1]).toMatch(/^untracked\s+acme\/app#7\s+opened 2026-11-05\s+"Flaky: startup theme test"$/);
+  expect(listed.stdout[2]).toMatch(/^stale\s+acme\/app#9\s+1 failure, 0 queue drops, 12 min, last 2026-11-02\s+other::test$/);
+  expect(listed.stdout[3]).toMatch(/^fixing\s+acme\/app#15\s+2 failures, 0 queue drops, 31 min, last 2026-12-17\s+suite > case\s+\(fix-lane-a until 2026-12-19T06:00Z\)$/);
+  expect(listed.stdout[4]).toMatch(/^watch\s+acme\/app#16\s+1 failure, 0 queue drops, 9 min, last 2026-12-18\s+third::test$/);
+  expect(listed.stdout[5]).toBe("");
+  expect(listed.stdout[6]).toBe(
+    "1 fix-due, 1 untracked, 1 stale, 1 fixing, 1 watch"
+  );
+  expect(listed.stdout[7]).toBe("GATE FAILED");
+  expect(listed.stdout[8]).toContain("fix-due: start the fix now");
+  expect(listed.stdout[9]).toContain("untracked: adopt it");
+  expect(listed.stdout[10]).toContain("stale: close it");
+
+  const sinceOut = fx.runCli(["list", "--repo", "acme/app", "--since", "24h"]);
+  expect(sinceOut.code).toBe(0);
+  const sinceText = sinceOut.stdout.join("\n");
+  expect(sinceText).toContain("acme/app#12");
+  expect(sinceText).toContain("2 failures, 1 queue drop, 54 min");
+  expect(sinceText).toContain("closed     acme/app#20");
+  expect(sinceText).not.toContain("acme/app#9");
+  expect(sinceText).not.toContain("acme/app#7");
+  expect(sinceOut.stdout[sinceOut.stdout.length - 1]).toBe(
+    "since 2026-12-17T12:00:00.000Z: 4 flaky tests failed 5 times and cost 90 failed-run minutes. This is a lower bound, because reruns, queue re-entry and idle time are not counted."
+  );
+
+  const jsonOut = fx.runJson(["list", "--repo", "acme/app", "--json"]);
+  expect(jsonOut.code).toBe(0);
+  expect(jsonOut.json.map((e) => [e.repo, e.number, e.status])).toEqual([
+    ["acme/app", 12, "fix-due"],
+    ["acme/app", 7, "untracked"],
+    ["acme/app", 9, "stale"],
+    ["acme/app", 15, "fixing"],
+    ["acme/app", 16, "watch"],
+  ]);
+
+  const conflict = fx.runCli([
+    "list",
+    "--repo",
+    "acme/app",
+    "--since",
+    "24h",
+    "--gate",
+  ]);
+  expect(conflict.code).toBe(2);
+
+  for (const issue of fx.issues()) {
+    if ([12, 7, 9].includes(issue.number)) {
+      issue.state = "CLOSED";
+      issue.closedAt = "2026-12-18T12:00:00Z";
+    }
+  }
+  const cleanGate = fx.runCli(["list", "--repo", "acme/app", "--gate"]);
+  expect(cleanGate.code).toBe(0);
+  expect(cleanGate.stdout.join("\n")).not.toContain("GATE FAILED");
+});
+
+test("9: adopt adds flake label and marker, is idempotent, and refuses another test", () => {
+  const fx = createFakeGitHub();
+  fx.seedIssue("acme/app", {
+    number: 33,
+    title: "Flaky login redirect",
+    labels: [],
+    body: "Seen twice on macOS.",
+  });
+
+  const adopted = fx.runJson([
+    "adopt",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "33",
+    "--test",
+    "auth::login_redirect",
+  ]);
+  expect(adopted.code).toBe(0);
+  expect(adopted.json).toMatchObject({
+    result: "adopted",
+    repo: "acme/app",
+    number: 33,
+    test: "auth::login_redirect",
+    status: "watch",
+  });
+  expect(fx.issues()[0].labels.has("flake")).toBe(true);
+  expect(parseMarkers(fx.issues()[0].comments[0].body)).toEqual([
+    { v: 1, type: "test", test: "auth::login_redirect" },
+  ]);
+
+  const again = fx.runJson([
+    "adopt",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "33",
+    "--test",
+    "auth::login_redirect",
+  ]);
+  expect(again.code).toBe(0);
+  expect(again.json.result).toBe("tracked");
+  expect(fx.issues()[0].comments).toHaveLength(1);
+
+  const wrongTest = fx.runCli([
+    "adopt",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "33",
+    "--test",
+    "other::test",
+  ]);
+  expect(wrongTest.code).toBe(1);
+  expect(wrongTest.stderr[0]).toStartWith("flake: ");
+});
+
+test("10: passing run or passing job is refused with exit 1", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "7001", {
+    event: "pull_request",
+    conclusion: "success",
+    run_started_at: "2026-12-18T10:00:00Z",
+    updated_at: "2026-12-18T10:05:00Z",
+    run_attempt: 1,
+  });
+  fx.addRun("acme/app", "7002", {
+    event: "pull_request",
+    conclusion: "failure",
+    run_started_at: "2026-12-18T10:00:00Z",
+    updated_at: "2026-12-18T10:05:00Z",
+    run_attempt: 1,
+  });
+  fx.addJob("acme/app", "7099", {
+    name: "lint",
+    conclusion: "success",
+    started_at: "2026-12-18T10:00:00Z",
+    completed_at: "2026-12-18T10:02:00Z",
+    run_attempt: 1,
+  });
+
+  const passingRun = fx.runCli([
+    "record",
+    "--test",
+    "suite::ok",
+    "--url",
+    "https://github.com/acme/app/actions/runs/7001",
+  ]);
+  expect(passingRun.code).toBe(1);
+  expect(passingRun.stderr[0]).toStartWith("flake: ");
+
+  const passingJob = fx.runCli([
+    "record",
+    "--test",
+    "suite::ok",
+    "--url",
+    "https://github.com/acme/app/actions/runs/7002/job/7099",
+  ]);
+  expect(passingJob.code).toBe(1);
+  expect(passingJob.stderr[0]).toStartWith("flake: ");
+  expect(fx.issues()).toHaveLength(0);
+});
+
+test("11: test id with >, -->, backticks and quotes survives marker round trip and CRLF", () => {
+  const tricky = 'suite > case --> "quoted" `tick` <tag>';
+  const marker = formatMarker({ v: 1, type: "test", test: tricky });
+  expect(marker.slice(4, -3)).not.toContain("-->");
+  expect(marker.slice(4, -3)).not.toContain("<");
+  expect(marker.slice(4, -3)).not.toContain(">");
+
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "8001", {
+    event: "push",
+    head_branch: "main",
+    run_started_at: "2026-12-18T10:00:00Z",
+    updated_at: "2026-12-18T10:02:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+  });
+
+  const rec = fx.runJson([
+    "record",
+    "--test",
+    tricky,
+    "--url",
+    "https://github.com/acme/app/actions/runs/8001",
+  ]);
+  expect(rec.code).toBe(0);
+  expect(rec.json.test).toBe(tricky);
+
+  fx.issues()[0].body = fx.issues()[0].body.replace(/\n/g, "\r\n");
+  fx.issues()[0].comments[0].body = fx.issues()[0].comments[0].body.replace(
+    /\n/g,
+    "\r\n"
+  );
+
+  const state = evaluateFlake(fx.issues()[0], new Date("2026-12-18T12:00:00Z"));
+  expect(state.test).toBe(tricky);
+  expect(state.count).toBe(1);
+});
+
+test("12: untrusted comments (authorAssociation NONE) are ignored", () => {
+  const issue = {
+    number: 40,
+    url: "https://github.com/acme/app/issues/40",
+    title: "flake: trust::check",
+    state: "OPEN",
+    createdAt: "2026-12-18T00:00:00Z",
+    closedAt: null,
+    body: formatMarker({ v: 1, type: "test", test: "trust::check" }),
+    comments: [
+      {
+        authorAssociation: "NONE",
+        createdAt: "2026-12-18T01:00:00Z",
+        body: formatMarker({
+          v: 1,
+          type: "occurrence",
+          url: "https://github.com/acme/app/actions/runs/9001",
+          repo: "acme/app",
+          run: "9001",
+          attempt: 1,
+          job: null,
+          kind: "queue-drop",
+          pr: 1,
+          runner: null,
+          minutes: 50,
+          at: "2026-12-18T01:00:00Z",
+          recurrence: false,
+        }),
+      },
+      {
+        authorAssociation: "NONE",
+        createdAt: "2026-12-18T02:00:00Z",
+        body: formatMarker({
+          v: 1,
+          type: "claim",
+          holder: "stranger",
+          until: "2026-12-19T00:00:00Z",
+        }),
+      },
+    ],
+  };
+
+  const state = evaluateFlake(issue, new Date("2026-12-18T12:00:00Z"));
+  expect(state.count).toBe(0);
+  expect(state.claim).toBeNull();
+  expect(state.status).toBe("watch");
+});
+
+test("13: concurrent issue creation closes the higher duplicate and records on the lower open issue", () => {
+  const fx = createFakeGitHub();
+  fx.addRun("acme/app", "9101", {
+    event: "pull_request",
+    head_branch: "b",
+    run_started_at: "2026-12-18T11:00:00Z",
+    updated_at: "2026-12-18T11:05:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+  });
+
+  fx.hooks.beforeCreate = (repoName) => {
+    delete fx.hooks.beforeCreate;
+    fx.seedIssue(repoName, {
+      title: "flake: race::create",
+      labels: ["flake"],
+      body: formatMarker({ v: 1, type: "test", test: "race::create" }),
+    });
+  };
+
+  const res = fx.runJson([
+    "record",
+    "--test",
+    "race::create",
+    "--url",
+    "https://github.com/acme/app/actions/runs/9101",
+  ]);
+  expect(res.code).toBe(0);
+  expect(res.json).toMatchObject({
+    result: "recorded",
+    number: 1,
+    created: false,
+    occurrences: 1,
+  });
+  const openIssues = fx.issues().filter((i) => i.state === "OPEN");
+  const closedIssues = fx.issues().filter((i) => i.state === "CLOSED");
+  expect(openIssues).toHaveLength(1);
+  expect(openIssues[0].number).toBe(1);
+  expect(openIssues[0].comments).toHaveLength(1);
+  expect(closedIssues).toHaveLength(1);
+  expect(closedIssues[0].number).toBe(2);
+  expect(closedIssues[0].comments[0].body).toContain("Duplicate of #1.");
+});
+
+test("14: non-Actions URL requires --kind and deduplicates by URL when provided", () => {
+  const fx = createFakeGitHub();
+  const missingKind = fx.runCli([
+    "record",
+    "--repo",
+    "acme/app",
+    "--test",
+    "local::flaky",
+    "--url",
+    "https://ci.example.test/builds/44",
+  ]);
+  expect(missingKind.code).toBe(2);
+  expect(missingKind.stderr[0]).toStartWith("flake: ");
+
+  const first = fx.runJson([
+    "record",
+    "--repo",
+    "acme/app",
+    "--test",
+    "local::flaky",
+    "--url",
+    "https://ci.example.test/builds/44",
+    "--kind",
+    "local",
+    "--minutes",
+    "4",
+    "--runner",
+    "mac-mini",
+  ]);
+  expect(first.code).toBe(0);
+  expect(first.json).toMatchObject({
+    result: "recorded",
+    created: true,
+    occurrences: 1,
+    minutes: 4,
+    status: "watch",
+  });
+
+  const dup = fx.runJson([
+    "record",
+    "--repo",
+    "acme/app",
+    "--test",
+    "local::flaky",
+    "--url",
+    "https://ci.example.test/builds/44",
+    "--kind",
+    "local",
+  ]);
+  expect(dup.code).toBe(0);
+  expect(dup.json.result).toBe("duplicate");
+});
+
+test("normalization, truncation, malformed markers, and CLI usage exit code", () => {
+  expect(normalizeTestId("  a\t\n  b  ")).toBe("a b");
+  expect(() => normalizeTestId("   ")).toThrow();
+  expect(() => normalizeTestId("x".repeat(301))).toThrow();
+  expect(issueTitle("a".repeat(250)).length).toBe(200);
+
+  expect(
+    parseMarkers(
+      "<!-- pstack-flake {not json} -->\r\n" +
+        formatMarker({ v: 1, type: "test", test: "ok" })
+    )
+  ).toEqual([{ v: 1, type: "test", test: "ok" }]);
+
+  expect(
+    parseActionsUrl(
+      "https://github.com/acme/app/actions/runs/55/attempts/2/job/77?pr=9#step:1:1"
+    )
+  ).toEqual({
+    isActions: true,
+    url: "https://github.com/acme/app/actions/runs/55/attempts/2/job/77",
+    repo: "acme/app",
+    run: "55",
+    attempt: 2,
+    job: "77",
+    pr: 9,
+  });
+
+  const out = spawnSync(process.execPath, [script], { encoding: "utf8" });
+  expect(out.status).toBe(2);
+  expect(out.stderr.trim()).toStartWith("flake: ");
+});
+
+test("record --issue adopts an untracked issue and refuses one tracking another test", () => {
+  const fx = createFakeGitHub();
+  fx.seedIssue("acme/app", {
+    number: 50,
+    title: "Flaky parser test",
+    labels: [],
+    body: "Needs tracking.",
+  });
+  fx.addRun("acme/app", "9501", {
+    event: "push",
+    head_branch: "main",
+    run_started_at: "2026-12-18T11:00:00Z",
+    updated_at: "2026-12-18T11:03:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+  });
+
+  const rec = fx.runJson([
+    "record",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "50",
+    "--test",
+    "parser::eof",
+    "--url",
+    "https://github.com/acme/app/actions/runs/9501",
+  ]);
+  expect(rec.code).toBe(0);
+  expect(rec.json).toMatchObject({
+    result: "recorded",
+    number: 50,
+    test: "parser::eof",
+    occurrences: 1,
+  });
+  expect(fx.issues()[0].labels.has("flake")).toBe(true);
+
+  const mismatch = fx.runCli([
+    "record",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "50",
+    "--test",
+    "other::test",
+    "--url",
+    "https://github.com/acme/app/actions/runs/9501",
+  ]);
+  expect(mismatch.code).toBe(1);
+  expect(mismatch.stderr[0]).toStartWith("flake: ");
+});
+
+test("list prints no open flakes when empty and claim refuses a closed issue", () => {
+  const fx = createFakeGitHub();
+  const empty = fx.runCli(["list", "--repo", "acme/app"]);
+  expect(empty.code).toBe(0);
+  expect(empty.stdout).toEqual(["no open flakes"]);
+
+  fx.seedIssue("acme/app", {
+    number: 60,
+    state: "CLOSED",
+    closedAt: "2026-12-17T00:00:00Z",
+    labels: ["flake"],
+    body: formatMarker({ v: 1, type: "test", test: "closed::test" }),
+  });
+
+  const closedClaim = fx.runCli([
+    "claim",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "60",
+    "--holder",
+    "lane-a",
+  ]);
+  expect(closedClaim.code).toBe(1);
+  expect(closedClaim.stderr[0]).toStartWith("flake: ");
+});

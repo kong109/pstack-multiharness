@@ -983,6 +983,21 @@ test("adopt adds flake label and marker, is idempotent, and refuses another test
   expect(again.json.result).toBe("tracked");
   expect(fx.issues()[0].comments).toHaveLength(1);
 
+  fx.issues()[0].labels.delete("flake");
+  const relabelled = fx.runJson([
+    "adopt",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "33",
+    "--test",
+    "auth::login_redirect",
+  ]);
+  expect(relabelled.code).toBe(0);
+  expect(relabelled.json.result).toBe("adopted");
+  expect(fx.issues()[0].labels.has("flake")).toBe(true);
+  expect(fx.issues()[0].comments).toHaveLength(1);
+
   const wrongTest = fx.runCli([
     "adopt",
     "--repo",
@@ -1373,6 +1388,30 @@ test("record --issue adopts an untracked issue and refuses one tracking another 
     test: "parser::eof",
     occurrences: 1,
   });
+  expect(fx.issues()[0].labels.has("flake")).toBe(true);
+
+  fx.issues()[0].labels.delete("flake");
+  fx.addRun("acme/app", "9502", {
+    event: "push",
+    head_branch: "main",
+    run_started_at: "2026-12-18T12:00:00Z",
+    updated_at: "2026-12-18T12:03:00Z",
+    conclusion: "failure",
+    run_attempt: 1,
+  });
+  const relabelled = fx.runJson([
+    "record",
+    "--repo",
+    "acme/app",
+    "--issue",
+    "50",
+    "--test",
+    "parser::eof",
+    "--url",
+    "https://github.com/acme/app/actions/runs/9502",
+  ]);
+  expect(relabelled.code).toBe(0);
+  expect(relabelled.json).toMatchObject({ result: "recorded", occurrences: 2 });
   expect(fx.issues()[0].labels.has("flake")).toBe(true);
 
   const mismatch = fx.runCli([

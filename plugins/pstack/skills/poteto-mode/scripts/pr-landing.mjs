@@ -340,6 +340,17 @@ function infoToJson(ref, info, line) {
   };
 }
 
+const STATUS_USAGE =
+  "usage: pr-landing.mjs status [--carry <file>] [--json] <pr>...";
+const WAIT_USAGE =
+  "usage: pr-landing.mjs wait [--head <sha>] [--timeout-minutes <n>] [--interval-seconds <n>] <pr>";
+
+function reportBadOption(err, usage, deps) {
+  deps.error(String(err?.message ?? err).split(". ")[0]);
+  deps.error(usage);
+  return 2;
+}
+
 function runStatus(argv, deps) {
   let parsed;
   try {
@@ -353,14 +364,11 @@ function runStatus(argv, deps) {
       },
     });
   } catch (err) {
-    deps.error(err instanceof Error ? err.message : String(err));
-    return 2;
+    return reportBadOption(err, STATUS_USAGE, deps);
   }
 
   if (parsed.positionals.length === 0) {
-    deps.error(
-      "usage: pr-landing.mjs status [--carry <file>] [--json] <pr>..."
-    );
+    deps.error(STATUS_USAGE);
     return 2;
   }
 
@@ -452,14 +460,11 @@ async function runWait(argv, deps) {
       },
     });
   } catch (err) {
-    deps.error(err instanceof Error ? err.message : String(err));
-    return 2;
+    return reportBadOption(err, WAIT_USAGE, deps);
   }
 
   if (parsed.positionals.length !== 1) {
-    deps.error(
-      "usage: pr-landing.mjs wait [--head <sha>] [--timeout-minutes <n>] [--interval-seconds <n>] <pr>"
-    );
+    deps.error(WAIT_USAGE);
     return 2;
   }
 

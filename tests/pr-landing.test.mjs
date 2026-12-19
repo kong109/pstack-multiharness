@@ -605,4 +605,11 @@ test("parses both reference forms and rejects malformed references or bad usage 
     expect(runner.err.length).toBeGreaterThan(0);
     expect(runner.calls).toHaveLength(0);
   }
+
+  const badOption = makeRunner();
+  expect(await main(["wait", "--timeout", "1", "owner/repo#1"], badOption.deps)).toBe(2);
+  expect(badOption.err[0]).toContain("--timeout");
+  expect(badOption.err.at(-1)).toBe(
+    "usage: pr-landing.mjs wait [--head <sha>] [--timeout-minutes <n>] [--interval-seconds <n>] <pr>",
+  );
 });

@@ -724,9 +724,15 @@ function readBackCounted(store, repo, number, carries) {
   return issue;
 }
 
+const hasFlakeLabel = (issue) =>
+  (issue.labels ?? []).some((label) => label.name.toLowerCase() === LABEL_NAME);
+
 function adoptExistingIssue(store, repo, issue, testId) {
-  store.ensureLabel(repo);
-  store.addLabel(repo, issue.number);
+  if (!hasFlakeLabel(issue)) {
+    store.ensureLabel(repo);
+    store.addLabel(repo, issue.number);
+  }
+  if (extractTestId(issue) === testId) return issue;
   store.addComment(repo, issue.number, buildAdoptComment(testId));
   return readBackCounted(
     store,
@@ -873,9 +879,7 @@ function handleRecord(rest, store, deps) {
         `issue #${flagIssue} already tracks another test: ${existingTest}`
       );
     }
-    if (!existingTest) {
-      issue = adoptExistingIssue(store, repo, issue, testId);
-    }
+    issue = adoptExistingIssue(store, repo, issue, testId);
   } else {
     const existing = pickMatchingIssue(store.listIssues(repo), testId);
     if (existing) {
@@ -993,24 +997,19 @@ function handleAdopt(rest, store, deps) {
   const issue = store.getIssue(repo, issueNumber);
   const existingTest = extractTestId(issue);
 
-  if (existingTest === testId) {
-    const state = evaluateFlake(issue, nowDate);
-    deps.write(
-      JSON.stringify(formatRecordResult("tracked", repo, issue, testId, state))
-    );
-    return 0;
-  }
   if (existingTest && existingTest !== testId) {
     throw failureError(
       `issue #${issueNumber} already tracks another test: ${existingTest}`
     );
   }
 
+  const result =
+    existingTest === testId && hasFlakeLabel(issue) ? "tracked" : "adopted";
   const updatedIssue = adoptExistingIssue(store, repo, issue, testId);
   const state = evaluateFlake(updatedIssue, nowDate);
   deps.write(
     JSON.stringify(
-      formatRecordResult("adopted", repo, updatedIssue, testId, state)
+      formatRecordResult(result, repo, updatedIssue, testId, state)
     )
   );
   return 0;

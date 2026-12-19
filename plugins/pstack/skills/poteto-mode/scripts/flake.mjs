@@ -1319,13 +1319,19 @@ function handleRetried(rest, store, deps) {
     }
   }
   for (const [entry, failure] of written) {
-    const state = findRecorded(
-      failure,
-      issuesIn(failure.repo),
-      store,
-      nowDate
-    );
-    if (state) entry.status = state.status;
+    try {
+      const state = findRecorded(
+        failure,
+        issuesIn(failure.repo),
+        store,
+        nowDate
+      );
+      if (state) entry.status = state.status;
+    } catch (err) {
+      entry.state = "failed";
+      entry.error = oneLine(err?.message || String(err));
+      deps.error(`flake: ${entry.pr} ${entry.url}: ${entry.error}`);
+    }
   }
 
   if (values.json) {

@@ -43,7 +43,7 @@ Who starts the fix depends on whom you report to.
   node /path/to/poteto-mode/scripts/flake.mjs claim --issue <n> --holder <lane handle or session name>
   ```
 
-  `held` means another agent already has the fix, so start nothing. A claim lasts 12 hours from the time that GitHub stamps on its comment, so the clock of the machine that claims does not decide who holds the fix. A machine that reads the record compares that time with its own clock, so a wrong clock there shows the claim ending early or late by the same amount. Claim again to renew it, and pass `--release` when you drop the fix. `claim` exits `1` when GitHub does not count its comment, and then you hold nothing.
+  `held` means another agent already has the fix, so start nothing. A claim lasts 12 hours from the time that GitHub stamps on its comment, so the clock of the machine that claims does not decide who holds the fix. A machine that reads the record compares that time with its own clock, so a wrong clock there shows the claim ending early or late by the same amount. Claim again to renew it, and pass `--release` when you drop the fix. `--release` ends your claim whatever the clock of your machine says. `claim` exits `1` when GitHub does not count its comment, and then you hold nothing. It also exits `1` when the issue closes while the command runs, because a closed issue has no fix to hold.
 - **You report to the human, and you can start neither.** The fix is your next task. Say so in your reply.
 
 ## What a fix has to show

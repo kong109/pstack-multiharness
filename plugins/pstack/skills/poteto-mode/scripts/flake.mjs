@@ -14,6 +14,7 @@ const MAX_UNTRACKED_TITLE = 80;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const CLAIM_HOURS = 12;
 const CLAIM_MS = CLAIM_HOURS * 3_600_000;
+const BEFORE_ANY_CLAIM_ENDS = new Date(0);
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const GH_OUTPUT_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -1202,7 +1203,8 @@ function handleClaim(rest, store, deps) {
   const state = evaluateFlake(issue, nowDate);
 
   if (values.release) {
-    if (state.claim?.holder !== holder) {
+    const onRecord = evaluateFlake(issue, BEFORE_ANY_CLAIM_ENDS).claim;
+    if (onRecord?.holder !== holder) {
       deps.write(JSON.stringify({ result: "not-held" }));
       return 0;
     }
@@ -1259,6 +1261,11 @@ function handleClaim(rest, store, deps) {
       TRUSTED_ASSOCIATIONS.has(comment.authorAssociation) &&
       parseMarkers(comment.body).some(isThisClaim)
   );
+  if (isClosed(refreshed)) {
+    throw failureError(
+      `issue #${issueNumber} was closed while this command ran, so the claim by ${holder} holds no fix`
+    );
+  }
   const after = evaluateFlake(refreshed, new Date(posted.createdAt));
   if (!after.claim) {
     throw failureError(

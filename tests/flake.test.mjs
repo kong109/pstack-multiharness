@@ -2678,3 +2678,60 @@ test("a closed issue that waits for its reopen stays fix-due and keeps the recor
   expect(finished.json).toMatchObject({ result: "duplicate", number: 5, reopened: true, occurrences: 1, status: "stale" });
   expect(waiting.state).toBe("OPEN");
 });
+
+test("a holder gives its claim up whatever the clock of its machine says", () => {
+  const fx = createFakeGitHub({ now: "2026-12-19T00:00:00.000Z" });
+  fx.seedIssue("acme/app", {
+    number: 5,
+    title: "flake: skew::test",
+    labels: ["flake"],
+    createdAt: "2026-12-18T00:00:00Z",
+    body: formatMarker({ v: 1, type: "test", test: "skew::test" }),
+    comments: [
+      { createdAt: "2026-12-18T01:00:00Z", body: seededOccurrence(1, "2026-12-18T01:00:00Z") },
+      { createdAt: "2026-12-18T02:00:00Z", body: seededOccurrence(2, "2026-12-18T02:00:00Z") },
+    ],
+  });
+  const claimAs = (holder, ...rest) => ["claim", "--repo", "acme/app", "--issue", "5", "--holder", holder, ...rest];
+  const fastClock = { localNow: "2026-12-19T13:00:00.000Z" };
+
+  expect(fx.runJson(claimAs("lane-a"), fastClock).json).toEqual({
+    result: "claimed",
+    holder: "lane-a",
+    until: "2026-12-19T12:00:00.000Z",
+  });
+  fx.advanceHours(1);
+  expect(fx.runJson(claimAs("lane-b", "--release"), fastClock).json).toEqual({ result: "not-held" });
+  expect(fx.runJson(claimAs("lane-a", "--release"), fastClock).json).toEqual({ result: "released" });
+
+  const gate = fx.runCli(["list", "--gate", "--repo", "acme/app"]);
+  expect(gate.code).toBe(3);
+  expect(gate.stdout[0]).toMatch(/^fix-due\s+acme\/app#5\s+2 failures,/);
+  expect(fx.runJson(claimAs("lane-b")).json).toMatchObject({ result: "claimed", holder: "lane-b" });
+  expect(fx.runJson(claimAs("lane-a", "--release")).json).toEqual({ result: "not-held" });
+});
+
+test("claim fails when the issue closes while the command runs", () => {
+  const fx = createFakeGitHub({ now: "2026-12-19T10:00:00.000Z" });
+  const issue = fx.seedIssue("acme/app", {
+    number: 7,
+    title: "flake: auth::login",
+    labels: ["flake"],
+    createdAt: "2026-12-18T00:00:00Z",
+    body: formatMarker({ v: 1, type: "test", test: "auth::login" }),
+    comments: [
+      { createdAt: "2026-12-18T01:00:00Z", body: seededOccurrence(1, "2026-12-18T01:00:00Z") },
+      { createdAt: "2026-12-18T02:00:00Z", body: seededOccurrence(2, "2026-12-18T02:00:00Z") },
+    ],
+  });
+  fx.hooks.afterComment = (commented) => {
+    commented.state = "CLOSED";
+    commented.closedAt = "2026-12-19T10:00:01Z";
+  };
+
+  const claimed = fx.runCli(["claim", "--repo", "acme/app", "--issue", "7", "--holder", "lane-a"]);
+  expect(claimed.code).toBe(1);
+  expect(claimed.stdout).toEqual([]);
+  expect(claimed.stderr[0]).toBe("flake: issue #7 was closed while this command ran, so the claim by lane-a holds no fix");
+  expect(issue.state).toBe("CLOSED");
+});

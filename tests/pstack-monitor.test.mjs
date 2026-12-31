@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -265,6 +265,25 @@ if (process.versions.bun) {
     const html = readFileSync(path, "utf8");
     assert.equal(embedded(html).totals.agents, 3);
     assert.doesNotMatch(html, /EventSource|fetch\(|\/api\//);
+
+    const bareDir = join(ctx.worktree, "bare");
+    mkdirSync(bareDir);
+    execFileSync("node", [server, "sample", "--runs-dir", fixture, "--export"], {
+      cwd: bareDir, env, encoding: "utf8", timeout: 5000,
+    });
+    assert.equal(embedded(readFileSync(join(bareDir, "workgraph-sample.html"), "utf8")).runId, "sample");
+  });
+
+  test("inherited unknown agent falls back to full run, malformed ts falls back cleanly, and --since keeps open lane alerts", t => {
+    const ctx = fresh(t);
+    const { runsDir, runId } = ctx;
+    record("lane.status", { handle: "worker-1", kind: "BLOCKED", detail: "stuck", ts: "2026-01-01T00:05:00Z" }, ctx);
+    record("lane.status", { handle: "worker-2", kind: "START", detail: "bad ts", ts: "yesterday" }, ctx);
+    const found = findActiveOrLatestRun({ runsDir, runId, env: { ...env, PSTACK_RUN: runId, PSTACK_AGENT_ID: "not-yet-started" } });
+    assert.equal(found.agentId, undefined);
+    const snap = buildSnapshot({ runsDir, runId, since: "2026-01-01T00:10:00Z" });
+    assert.equal(snap.alerts.some(a => a.kind === "BLOCKED"), true);
+    assert.equal(snap.events.some(e => e.type === "lane.status" && e.data.handle === "worker-2"), true);
   });
 
   test("the HTTP server only reads, switches scopes, filters runs and streams a changed live leaf", { timeout: 15000 }, async t => {

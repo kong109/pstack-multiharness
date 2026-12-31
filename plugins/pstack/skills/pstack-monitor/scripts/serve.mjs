@@ -201,7 +201,20 @@ export function createMonitorServer(options = {}) {
 
 async function main() {
   const string = { type: "string" };
+  const rawArgs = process.argv.slice(2);
+  const args = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    if (
+      rawArgs[i] === "--export" &&
+      (i + 1 >= rawArgs.length || rawArgs[i + 1].startsWith("-"))
+    ) {
+      args.push("--export=");
+    } else {
+      args.push(rawArgs[i]);
+    }
+  }
   const { values, positionals } = parseArgs({
+    args,
     allowPositionals: true,
     options: {
       "runs-dir": string,
@@ -226,14 +239,15 @@ async function main() {
   });
   const snapshot = buildSnapshot(ctx);
   ctx.repo ??= snapshot.run.repo;
-  if (values.export) {
-    writeFileSync(values.export, renderWorkgraphHtml(snapshot), {
+  if (values.export !== undefined) {
+    const outFile = values.export || `workgraph-${ctx.runId}.html`;
+    writeFileSync(outFile, renderWorkgraphHtml(snapshot), {
       flag: "wx",
       mode: 0o600,
     });
     console.log(
       "Exported " +
-        resolve(values.export) +
+        resolve(outFile) +
         ". Check pull request titles and forensic details before sharing.",
     );
     return;

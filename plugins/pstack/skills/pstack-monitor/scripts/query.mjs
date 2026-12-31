@@ -22,6 +22,25 @@ function time(value) {
   return new Date(value).toISOString();
 }
 
+function safeTime(value, fallback) {
+  for (const candidate of [value, fallback]) {
+    if (candidate != null && Number.isFinite(Date.parse(candidate)))
+      return new Date(candidate).toISOString();
+  }
+  return null;
+}
+
+function existingAgentScope(runId, candidate, runsDir) {
+  if (!candidate) return undefined;
+  try {
+    const data = readRun({ runId, runsDir });
+    if (data?.agents?.some((a) => a.agent_id === candidate)) return candidate;
+  } catch {
+    // Fall back to full run when an inherited agent ID is not recorded yet.
+  }
+  return undefined;
+}
+
 function describe(run) {
   const tags = JSON.parse(run.workflow_tags);
   return {
@@ -111,8 +130,10 @@ export function findActiveOrLatestRun({
     (runId || existsSync(runDbPath(current.runId, { runsDir: directory })))
   ) {
     const inherited = !env.PSTACK_RUN || current.runId === env.PSTACK_RUN;
+    const inheritedScope =
+      (inherited && env.PSTACK_AGENT_ID) || current.agentId;
     const scope =
-      agentId || (inherited && env.PSTACK_AGENT_ID) || current.agentId;
+      agentId || existingAgentScope(current.runId, inheritedScope, directory);
     if (scope) agentDbPath(current.runId, scope, { runsDir: directory });
     if (
       runId ||
@@ -130,7 +151,14 @@ export function findActiveOrLatestRun({
     ? {
         runId: latest.runId,
         agentId:
-          agentId ?? (current ? undefined : env.PSTACK_AGENT_ID || undefined),
+          agentId ??
+          (current
+            ? undefined
+            : existingAgentScope(
+                latest.runId,
+                env.PSTACK_AGENT_ID || undefined,
+                directory,
+              )),
         runsDir: directory,
       }
     : null;
@@ -153,7 +181,9 @@ function timeline(data) {
   const events = [];
   function add(type, ts, record) {
     const { seq_ms, updated_at, ...fields } = record;
-    events.push({ ts: time(ts), type, data: fields });
+    const iso = safeTime(ts, updated_at);
+    if (!iso) return;
+    events.push({ ts: iso, type, data: fields });
   }
   for (const row of data.agents) {
     const { finished_at, outcome, verdict, ...start } = row;
@@ -183,14 +213,15 @@ function timeline(data) {
     const pr = { repo, pr_num, title };
     const entries = JSON.parse(timeline_json);
     const change = (ts, kind, status) => {
+      const iso = safeTime(ts);
       if (
-        ts &&
-        !entries.some(
-          (e) =>
-            e.ts && time(e.ts) === time(ts) && [kind, status].includes(e.kind),
-        )
+        iso &&
+        !entries.some((e) => {
+          const entryIso = safeTime(e.ts ?? e.at);
+          return entryIso === iso && [kind, status].includes(e.kind);
+        })
       )
-        add("pr.outcome", ts, { ...pr, kind, status });
+        add("pr.outcome", iso, { ...pr, kind, status });
     };
     change(opened_at, "open", "opened");
     for (const entry of entries) {
@@ -249,10 +280,24 @@ function commandsFor(event, agents, ctx) {
   return commands;
 }
 
-function collectAlerts(events, data, ctx) {
+function collectAlerts(events, data, ctx, baseline = []) {
   const agents = new Map(data.agents.map((a) => [a.agent_id, a]));
   const alerts = [];
   const lanes = new Map();
+  for (const event of baseline) {
+    if (event.type !== "lane.status") continue;
+    const { ts, data: row } = event;
+    lanes.delete(row.handle);
+    if (/^(stall(ed)?|block(ed)?|error|fail(ed)?)$/i.test(row.kind)) {
+      lanes.set(row.handle, {
+        kind: row.kind,
+        ts,
+        index: -1,
+        commands: commandsFor(event, agents, ctx),
+      });
+    }
+  }
+  alerts.push(...lanes.values());
   for (const [index, event] of events.entries()) {
     const { type, ts, data: row } = event;
     let kind;
@@ -323,6 +368,19 @@ export function buildSnapshot({
   const first = events.findIndex((event) => event.ts >= startTs);
   const offset = first < 0 ? events.length : first;
   const visible = events.slice(offset);
+  const baseline = events
+    .slice(0, offset)
+    .filter((e) =>
+      [
+        "agent.started",
+        "agent.finished",
+        "usage.bucket",
+        "pr.linked",
+        "pr.outcome",
+        "lane.status",
+        "sync.watermark",
+      ].includes(e.type),
+    );
   return {
     runId,
     agentId: summary.agentId,
@@ -334,21 +392,9 @@ export function buildSnapshot({
     since: from,
     includeAll: !!includeAll,
     totals: summary,
-    baseline: events
-      .slice(0, offset)
-      .filter((e) =>
-        [
-          "agent.started",
-          "agent.finished",
-          "usage.bucket",
-          "pr.linked",
-          "pr.outcome",
-          "lane.status",
-          "sync.watermark",
-        ].includes(e.type),
-      ),
+    baseline,
     events: visible,
-    alerts: collectAlerts(visible, data, ctx),
+    alerts: collectAlerts(visible, data, ctx, baseline),
     missing: {
       unreachableHosts: summary.missingHosts,
       unreported: summary.unreported,

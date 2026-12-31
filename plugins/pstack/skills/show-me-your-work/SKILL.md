@@ -61,9 +61,11 @@ During an active SQLite run, export the current trail on demand for a PR or term
 ```sh
 tmp=$(mktemp)
 if node ../poteto-mode/scripts/ledger.mjs export-decisions --tsv > "$tmp" && [ -s "$tmp" ]; then
-  mv "$tmp" decisions.tsv
+  mv "$tmp" decisions-export.tsv
 else
   rm -f "$tmp"
+  echo "export-decisions failed or SQLite is unavailable" >&2
+  exit 1
 fi
 ```
 

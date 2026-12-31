@@ -19,11 +19,11 @@ function script_contract(script, runner, T, first, n,    kind, count, i) {
   }
   count = n - first + 1
   if (kind == "log") {
-    if (count == 7 && T[first] == "--tsv-out") return safe_path(T[first + 1])
+    if (count == 7 && T[first] == "--tsv-out") return safe_path(T[first + 1] == "-" ? "decisions.tsv" : T[first + 1])
     if (count == 8 && T[first] == "--run" && T[first + 1] ~ /^[A-Za-z0-9._-]+$/ && T[first + 1] != "." && T[first + 1] != "..") {
-      return safe_path(T[first + 2])
+      return safe_path(T[first + 2] == "-" ? "decisions.tsv" : T[first + 2])
     }
-    return count == 6 && safe_path(T[first])
+    return count == 6 && safe_path(T[first] == "-" ? "decisions.tsv" : T[first])
   }
   if (kind == "transcript") {
     return (count == 2 || count == 3) && safe_path(T[first]) && T[first + 1] != "" \

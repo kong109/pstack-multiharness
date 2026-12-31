@@ -16,19 +16,22 @@ export const capabilities = {
 
 const database = /\.(?:db|sqlite3?)$/i;
 
-function session(path, { sessionId, cwd }) {
-  if (!sessionId && !cwd) return;
+function sessions(path, { sessionId, cwd }) {
+  if (!sessionId && !cwd) return [];
   const where = sessionId ? "id = ?" : "directory = ? AND parent_id IS NULL";
-  return ["session_v2", "session"]
+  const rows = ["session_v2", "session"]
     .flatMap((table) =>
       query(
         path,
         `SELECT id, time_updated, '${table}' AS storage FROM ${table}
-         WHERE ${where} ORDER BY time_updated DESC, id DESC LIMIT 1`,
+         WHERE ${where} ORDER BY time_updated DESC, id DESC`,
         sessionId || cwd
       )
     )
-    .sort((a, b) => b.time_updated - a.time_updated)[0];
+    .sort((a, b) => b.time_updated - a.time_updated);
+  const byId = new Map();
+  for (const row of rows) if (!byId.has(row.id)) byId.set(row.id, row);
+  return [...byId.values()];
 }
 
 export function locateSessions({
@@ -47,12 +50,14 @@ export function locateSessions({
       "opencode",
       "opencode.db"
     );
-  const found = session(path, { cwd, sessionId });
-  return found ? [{ path, sessionId: found.id }] : [];
+  return sessions(path, { cwd, sessionId }).map((found) => ({
+    path,
+    sessionId: found.id,
+  }));
 }
 
 function snapshot(path, ctx) {
-  const found = session(path, ctx);
+  const found = sessions(path, ctx)[0];
   if (!found) return;
   const v2 = found.storage === "session_v2";
   const prefix = v2 ? "session_" : "";

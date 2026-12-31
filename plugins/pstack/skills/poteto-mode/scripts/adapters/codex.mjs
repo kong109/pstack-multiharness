@@ -21,10 +21,11 @@ export function locateSessions({
   env = process.env,
   home = homedir(),
   transcriptPath,
+  ambient = true,
 } = {}) {
   if (transcriptPath) return [{ path: transcriptPath, sessionId }];
   const root = env.CODEX_HOME || join(home, ".codex");
-  sessionId ??= env.CODEX_THREAD_ID;
+  if (!sessionId && ambient) sessionId = env.CODEX_THREAD_ID;
   if (!sessionId && !cwd) return [];
   for (const db of files(root)
     .filter((p) => /^state_\d+\.sqlite$/.test(basename(p)))

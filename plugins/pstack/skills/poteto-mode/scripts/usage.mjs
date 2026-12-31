@@ -63,18 +63,33 @@ function persist(result, ctx, path, agent, cursor) {
   record("ingest.cursor", { transcriptPath: path, ...nextCursor }, ctx);
 }
 
-function discover(adapter, context, item, queue) {
+function ownershipKey(harness, path, sessionId) {
+  if (!path) return null;
+  if (harness === "opencode" && /\.(?:db|sqlite3?)$/i.test(path) && sessionId)
+    return `opencode:${path}\0${sessionId}`;
+  return `file:${path}`;
+}
+
+function discover(adapter, harness, context, item, queue, owned) {
   const id = item.agentId;
   const sessions =
     adapter?.locateSessions({
       ...context,
       transcriptPath: item.path,
       sessionId: item.sessionId,
+      ambient: Boolean(item.ambient),
     }) ?? [];
   const roots = sessions.filter((s) => !s.agentId);
-  const session = roots.length === 1 ? roots[0] : null;
+  let session = roots.length === 1 ? roots[0] : null;
+  if (!item.path && session) {
+    const key = ownershipKey(harness, session.path, session.sessionId);
+    const owner = key && owned.get(key);
+    if (owner && owner !== id) session = null;
+  }
   const path = session?.path ?? item.path;
   const sessionId = session?.sessionId ?? item.sessionId;
+  const key = ownershipKey(harness, path, sessionId);
+  if (key && !owned.has(key)) owned.set(key, id);
   if (session)
     for (const child of sessions.filter((s) => s.agentId)) {
       if (queue.some((q) => q.agentId === child.agentId)) continue;
@@ -85,6 +100,7 @@ function discover(adapter, context, item, queue) {
       queue.push({
         ...child,
         parentId,
+        claimedSeeded: true,
         role: child.role ?? roleTag(child.meta?.description),
       });
     }
@@ -125,6 +141,16 @@ function collector(options) {
   const { runId, runsDir } = current;
   const data = readRun({ runId, runsDir });
   const agents = new Map(data.agents.map((a) => [a.agent_id, a]));
+  const currentAgentId = current.agentId ?? data.runs[0]?.root_agent_id;
+  const owned = new Map();
+  for (const agent of data.agents) {
+    const key = ownershipKey(
+      agent.actual_harness ?? agent.requested_harness,
+      agent.transcript_path,
+      agent.session_id
+    );
+    if (key) owned.set(key, agent.agent_id);
+  }
   const cursors = new Map(
     data.ingest_cursors.map((c) => [
       [c.agent_id, c.transcript_path].join("\n"),
@@ -139,13 +165,16 @@ function collector(options) {
     const harness =
       override.harness ?? root?.actual_harness ?? root?.requested_harness;
     const adapter = getAdapter(harness);
-    const cwd = override.cwd ?? root?.worktree ?? process.cwd();
+    const isCurrent = agentId === currentAgentId;
+    const cwd =
+      override.cwd ?? root?.worktree ?? (isCurrent ? process.cwd() : undefined);
     const claimed = new Set();
     const queue = [
       {
         agentId,
         path: override.transcriptPath ?? root?.transcript_path,
         sessionId: override.sessionId ?? root?.session_id,
+        ambient: isCurrent,
       },
     ];
     const context = { cwd, home: options.home, env: options.env };
@@ -162,7 +191,14 @@ function collector(options) {
         continue;
       visited.add(id);
       const prior = agents.get(id);
-      const { path, sessionId } = discover(adapter, context, item, queue);
+      const { path, sessionId } = discover(
+        adapter,
+        harness,
+        context,
+        item,
+        queue,
+        owned
+      );
       const cursor = cursors.get([id, path].join("\n"));
       const result =
         adapter && path
@@ -171,6 +207,7 @@ function collector(options) {
               agentId: id,
               sessionId,
               claimed,
+              claimedSeeded: Boolean(item.claimedSeeded),
               isFork: item.isFork,
               sessions: queue,
               model: prior?.actual_model,
@@ -213,7 +250,7 @@ function collector(options) {
   return {
     agents,
     collect,
-    agentId: current.agentId ?? data.runs[0]?.root_agent_id,
+    agentId: currentAgentId,
   };
 }
 
@@ -225,8 +262,13 @@ export function collectAgent(options = {}) {
 export function collectRun(options = {}) {
   const run = collector(options);
   if (!run) return [];
+  const kindOrder = (kind) =>
+    kind === "root" ? 0 : kind === "subagent" ? 2 : 1;
   const agents = [...run.agents.values()].sort(
-    (a, b) => Number(a.kind === "subagent") - Number(b.kind === "subagent")
+    (a, b) =>
+      kindOrder(a.kind) - kindOrder(b.kind) ||
+      String(a.started_at ?? "").localeCompare(String(b.started_at ?? "")) ||
+      String(a.agent_id).localeCompare(String(b.agent_id))
   );
   return agents.map((agent) => run.collect(agent.agent_id)).filter(Boolean);
 }

@@ -200,7 +200,6 @@ function events(path, ctx, state) {
         hour,
         calls: 0,
         reported: {},
-        updatedAt: ts,
       };
       b.calls +=
         (count(u.calls) ?? 1) - (previous ? (count(previous.calls) ?? 1) : 0);
@@ -213,7 +212,6 @@ function events(path, ctx, state) {
           ? (b[field] ?? 0) + (n ?? 0) - (old ?? 0)
           : null;
       }
-      if (this.ts > b.updatedAt) b.updatedAt = this.ts;
       buckets.set(key, b);
       dirty.add(key);
     },
@@ -227,7 +225,6 @@ function events(path, ctx, state) {
         targetSummary: targetOf(input),
         status: "pending",
         transcriptRef: this.ref,
-        updatedAt: this.ts,
       };
       pending.set(callId, call);
       calls.set(callId, call);
@@ -254,7 +251,6 @@ function events(path, ctx, state) {
         exitCode: Number.isInteger(exitCode) ? exitCode : null,
         durationMs: count(durationMs) ?? (elapsed > 0 ? elapsed : null),
         errorPreview,
-        updatedAt: this.ts > call.ts ? this.ts : call.ts,
       });
       if (bad) this.error(errorPreview, "tool", callId);
     },
@@ -269,7 +265,6 @@ function events(path, ctx, state) {
         toolCallId,
         messagePreview: preview(message) || "Error",
         transcriptRef: this.ref,
-        updatedAt: this.ts,
       });
     },
     spawn(child) {

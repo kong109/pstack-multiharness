@@ -34,7 +34,9 @@ if (process.versions.bun) {
     "../plugins/pstack/skills/poteto-mode/scripts/adapters/index.mjs"
   );
   const { collectAgent, collectRun } = await import("../plugins/pstack/skills/poteto-mode/scripts/usage.mjs");
-  const { startRun, record, readRun, leafDbPath, totals } = await import("../plugins/pstack/skills/poteto-mode/scripts/ledger.mjs");
+  const { startRun, record, readRun, leafDbPath, totals, exportDelta } = await import(
+    "../plugins/pstack/skills/poteto-mode/scripts/ledger.mjs"
+  );
   function temp(t) {
     const dir = mkdtempSync(join(tmpdir(), "pstack-usage-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -237,8 +239,13 @@ if (process.versions.bun) {
   });
 
   function rows(ctx) {
+    const strip = (list) => list.map(({ updated_at, seq_ms, ...rest }) => rest);
     const { usage_buckets, tool_calls, errors } = readRun(ctx);
-    return { usage_buckets, tool_calls, errors };
+    return {
+      usage_buckets: strip(usage_buckets),
+      tool_calls: strip(tool_calls),
+      errors: strip(errors),
+    };
   }
 
   for (const id of Object.keys(expected)) {
@@ -524,5 +531,98 @@ if (process.versions.bun) {
     assert.equal(a.locateSessions({ cwd: "/project", home, env: {}, sessionId: "s" })[0].path, path);
     const [b] = a.parseIncremental(path).usageBuckets;
     assert.deepEqual([b.input, b.output, b.cacheRead, b.cacheWrite, b.calls], [8, 4, 2, null, 2]);
+  });
+
+  test("collectRun never double-counts a Codex rollout or shared OpenCode directory across agents without session IDs", (t) => {
+    const ctx = run(t, "codex");
+    const home = ctx.worktree;
+    const rollout = install("codex", join(home, "sessions", "rollout-lead.jsonl"));
+    record("agent.started", { agentId: "reviewer", parentId: "root", harness: "codex" }, ctx);
+    collectRun({ ...ctx, env: { CODEX_HOME: home, CODEX_THREAD_ID: "lead" } });
+    const data = readRun(ctx);
+    assert.equal(data.agents.find((a) => a.agent_id === "root").transcript_path, rollout);
+    const rev = data.agents.find((a) => a.agent_id === "reviewer");
+    assert.equal(rev.transcript_path, null);
+    assert.equal(rev.session_id, null);
+    assert.equal(totals(ctx).subtree.input, 23);
+    assert.equal(totals(ctx).subtree.calls, 2);
+
+    const oc = run(t, "opencode");
+    const dbPath = join(oc.worktree, "opencode", "opencode.db");
+    mkdirSync(dirname(dbPath));
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`CREATE TABLE session(id TEXT,directory TEXT,parent_id TEXT,time_updated INTEGER);
+        CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+        CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+        INSERT INTO session VALUES('s1','/shared',NULL,10),('s2','/shared',NULL,20);`);
+    } finally {
+      db.close();
+    }
+    collectAgent({ ...oc, env: { XDG_DATA_HOME: oc.worktree }, cwd: "/shared" });
+    assert.equal(readRun(oc).usage_buckets[0].source, "unavailable");
+
+    const single = run(t, "opencode");
+    const singleDb = join(single.worktree, "opencode", "opencode.db");
+    mkdirSync(dirname(singleDb));
+    const sdb = new DatabaseSync(singleDb);
+    try {
+      sdb.exec(`CREATE TABLE session(id TEXT,directory TEXT,parent_id TEXT,time_updated INTEGER);
+        CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+        CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+        INSERT INTO session VALUES('only','${single.worktree}',NULL,10);`);
+      const { info } = JSON.parse(readFileSync(fixture("opencode"))).messages[1];
+      sdb.prepare("INSERT INTO message VALUES('m','only',1,?)").run(JSON.stringify(info));
+    } finally {
+      sdb.close();
+    }
+    record("agent.started", { agentId: "peer", parentId: "root", harness: "opencode", worktree: single.worktree }, single);
+    collectRun({ ...single, env: { XDG_DATA_HOME: single.worktree } });
+    assert.equal(totals(single).subtree.input, 11);
+    assert.equal(readRun(single).agents.find((a) => a.agent_id === "peer").transcript_path, null);
+  });
+
+  test("collecting a Claude fork directly before its parent still deduplicates copied parent replies", (t) => {
+    const ctx = run(t, "claude");
+    const forkPath = join(fixtures, "claude", "root", "subagents", "agent-fork.jsonl");
+    collectAgent({ ...ctx, agentId: "fork", harness: "claude", transcriptPath: forkPath });
+    assert.deepEqual(
+      readRun(ctx).usage_buckets.map((b) => [b.agent_id, b.output_tokens]),
+      [["fork", 250]]
+    );
+    collectAgent({ ...ctx, agentId: "root", harness: "claude", transcriptPath: fixture("claude") });
+    assert.deepEqual(
+      readRun(ctx).usage_buckets.map((b) => [b.agent_id, b.output_tokens]),
+      [
+        ["fork", 250],
+        ["parent", 1500],
+        ["root", 21],
+      ]
+    );
+    assert.equal(totals(ctx).subtree.calls, 3);
+  });
+
+  test("a root polled before its transcript exists drops its unavailable placeholder once real usage arrives", (t) => {
+    const early = run(t, "claude");
+    const once = run(t, "claude");
+    const path = join(early.worktree, "root.jsonl");
+    collectAgent({ ...early, transcriptPath: path });
+    assert.equal(readRun(early).usage_buckets[0].source, "unavailable");
+    copyFileSync(fixture("claude"), path);
+    collectRun(early);
+    collectAgent({ ...once, transcriptPath: path });
+    assert.deepEqual(rows(early), rows(once));
+    assert.equal(totals(early).subtree.partialMissing, false);
+    assert.deepEqual(totals(early).subtree.unreportedFields, []);
+  });
+
+  test("late-collected historical transcript rows advance updated_at so live exportDelta emits them", (t) => {
+    const ctx = run(t, "codex");
+    const before = exportDelta(ctx);
+    collectAgent({ ...ctx, transcriptPath: fixture("codex") });
+    const after = exportDelta({ ...ctx, since: before.cursor });
+    assert.equal(after.tables.usage_buckets?.length, 1);
+    assert.equal(after.tables.tool_calls?.length, 1);
+    assert.equal(after.tables.errors?.length, 1);
   });
 }

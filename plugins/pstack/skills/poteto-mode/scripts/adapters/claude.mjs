@@ -1,6 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { files, parseLog, readJson, roleTag } from "./index.mjs";
+import { basename, dirname, join } from "node:path";
+import { files, json, parseLog, readJson, roleTag } from "./index.mjs";
 
 export const id = "claude";
 export const capabilities = {
@@ -107,8 +108,77 @@ export function spend(entries, claimed = new Set()) {
   return { usage, ran: [...ran] };
 }
 
+function collectMessageIds(filePath, claimed) {
+  if (!existsSync(filePath)) return;
+  let text;
+  try {
+    text = readFileSync(filePath, "utf8");
+  } catch {
+    return;
+  }
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    const row = json(line);
+    const m = row?.message;
+    if (
+      row?.type === "assistant" &&
+      m?.id &&
+      m.usage &&
+      m.model !== "<synthetic>"
+    )
+      claimed.add(m.id);
+  }
+}
+
+function resolveSubagentContext(path, claimed, ctx) {
+  const dir = dirname(path);
+  const name = basename(path);
+  if (basename(dir) !== "subagents" || !/^agent-.+\.jsonl$/.test(name)) {
+    return Boolean(ctx.isFork);
+  }
+  const meta = readJson(path.replace(/\.jsonl$/, ".meta.json")) ?? {};
+  const isFork = Boolean(ctx.isFork ?? meta.isFork);
+  if (ctx.claimedSeeded) return isFork;
+  const selfId = name.slice(6, -6);
+  const self = {
+    agentId: selfId,
+    isFork: Boolean(meta.isFork),
+    spawnDepth: meta.spawnDepth,
+    parentAgentId: meta.parentAgentId,
+  };
+  const bases = new Set(
+    files(dir)
+      .filter((f) => /^agent-.+\.(meta\.json|jsonl)$/.test(basename(f)))
+      .map((f) => f.replace(/\.(meta\.json|jsonl)$/, ""))
+  );
+  const siblings = [...bases].map((base) => {
+    const m = readJson(base + ".meta.json") ?? {};
+    return {
+      agentId: basename(base).slice(6),
+      path: base + ".jsonl",
+      parentAgentId: m.parentAgentId,
+      isFork: Boolean(m.isFork),
+      spawnDepth: m.spawnDepth,
+    };
+  });
+  const byId = new Map(siblings.map((s) => [s.agentId, s]));
+  const ancestors = new Set();
+  for (let cur = self.parentAgentId; cur && !ancestors.has(cur); ) {
+    ancestors.add(cur);
+    cur = byId.get(cur)?.parentAgentId;
+  }
+  collectMessageIds(dirname(dir) + ".jsonl", claimed);
+  for (const sibling of siblings.sort(ownerOrder)) {
+    if (sibling.agentId === selfId) continue;
+    if (ancestors.has(sibling.agentId) || ownerOrder(sibling, self) < 0)
+      collectMessageIds(sibling.path, claimed);
+  }
+  return isFork;
+}
+
 export function parseIncremental(path, cursor, ctx = {}) {
   const claimed = ctx.claimed ?? new Set();
+  const isFork = resolveSubagentContext(path, claimed, ctx);
   let replies;
   const result = parseLog(path, cursor, ctx, (row, log) => {
     const m = row.message;
@@ -142,7 +212,7 @@ export function parseIncremental(path, cursor, ctx = {}) {
           });
         }
       } else if (block?.type === "tool_result") {
-        if (ctx.isFork && !log.hasPending(block.tool_use_id)) continue;
+        if (isFork && !log.hasPending(block.tool_use_id)) continue;
         log.finish(block.tool_use_id, {
           failed: block.is_error,
           message: block.content,

@@ -591,6 +591,21 @@ function recordRow(db, name, kind, row, ctx) {
     for (const [field, column] of Object.entries(tokenFields)) {
       if (row[column] === undefined) row[column] = row[snake(field)] ?? null;
     }
+    const source = row.source ?? defaults.source;
+    if (
+      source === "unavailable" &&
+      row.model === "" &&
+      (row.calls ?? 0) === 0
+    ) {
+      const hasReal = db
+        .prepare(
+          "SELECT 1 FROM usage_buckets WHERE agent_id=? AND source!='unavailable' LIMIT 1"
+        )
+        .get(row.agent_id);
+      if (hasReal) return null;
+    } else if (source !== "unavailable") {
+      pruneUnavailableUsage(db, row.agent_id);
+    }
   } else if (name === "pr_links") {
     row.repo ??= ctx.repo;
     row.round ??= 1;
@@ -778,6 +793,24 @@ function drainSharedTable(db, name, arrivedAt) {
   }
 }
 
+function pruneUnavailableUsage(db, agentId) {
+  if (agentId) {
+    db.prepare(
+      "DELETE FROM usage_buckets WHERE agent_id=? AND source='unavailable' AND model='' AND calls=0"
+    ).run(agentId);
+    return;
+  }
+  db.exec(
+    `DELETE FROM usage_buckets
+     WHERE source='unavailable' AND model='' AND calls=0
+       AND EXISTS (
+         SELECT 1 FROM usage_buckets real
+         WHERE real.agent_id=usage_buckets.agent_id
+           AND real.source!='unavailable'
+       )`
+  );
+}
+
 function mergeTables(db, uri, runId, { agentId, since, only, arrivedAt } = {}) {
   db.prepare("ATTACH DATABASE ? AS incoming").run(uri);
   transaction(db, () => {
@@ -801,6 +834,7 @@ function mergeTables(db, uri, runId, { agentId, since, only, arrivedAt } = {}) {
       else if (filter) db.prepare(sql).run(since);
       else db.exec(sql);
     }
+    if (!only || only.includes("usage_buckets")) pruneUnavailableUsage(db);
   });
   db.exec("DETACH DATABASE incoming");
 }
@@ -1108,6 +1142,7 @@ export function applyDelta({ runId, delta, runsDir, host }) {
             upsert(db, name, cleanRow(name, row));
           }
         }
+        if (delta.tables.usage_buckets?.length) pruneUnavailableUsage(db);
         if (host) {
           const prior = db
             .prepare("SELECT * FROM sync_watermarks WHERE run_id=? AND host=?")
@@ -1138,12 +1173,24 @@ export function applyDelta({ runId, delta, runsDir, host }) {
 }
 
 function sumUsage(buckets) {
+  const realAgents = new Set(
+    buckets.filter((b) => b.source !== "unavailable").map((b) => b.agent_id)
+  );
+  const active = buckets.filter(
+    (b) =>
+      !(
+        b.source === "unavailable" &&
+        b.model === "" &&
+        b.calls === 0 &&
+        realAgents.has(b.agent_id)
+      )
+  );
   const totals = { calls: 0, unreportedFields: [], partialMissing: false };
-  for (const bucket of buckets) totals.calls += bucket.calls;
+  for (const bucket of active) totals.calls += bucket.calls;
   for (const [field, column] of Object.entries(tokenFields)) {
     let value = null;
-    let missing = !buckets.length;
-    for (const bucket of buckets) {
+    let missing = !active.length;
+    for (const bucket of active) {
       if (bucket[column] == null) missing = true;
       else value = (value ?? 0) + bucket[column];
     }

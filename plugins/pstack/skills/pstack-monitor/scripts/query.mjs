@@ -225,6 +225,25 @@ function timeline(data) {
     };
     change(opened_at, "open", "opened");
     for (const entry of entries) {
+      const entryIso = safeTime(entry.ts ?? entry.at, row.fetched_at);
+      const startIso = safeTime(entry.startedAt);
+      const entryKind = String(entry.kind ?? "")
+        .toLowerCase()
+        .replace(/[. -]/g, "_");
+      if (
+        startIso &&
+        entryIso &&
+        startIso < entryIso &&
+        /^gate_(passed|failed|cancelled)$/.test(entryKind)
+      ) {
+        add("pr.outcome", startIso, {
+          ...pr,
+          kind: "gate_started",
+          startedAt: startIso,
+          check: entry.check,
+          headSha: entry.headSha,
+        });
+      }
       add("pr.outcome", entry.ts ?? entry.at ?? row.fetched_at, {
         ...entry,
         ...pr,
@@ -381,11 +400,46 @@ export function buildSnapshot({
         "sync.watermark",
       ].includes(e.type),
     );
+  const tackleRuns = (data.tackle_runs ?? []).map((tackle) => {
+    let issues = [],
+      landing = null,
+      final = null;
+    try {
+      issues = JSON.parse(tackle.issues_json ?? "[]");
+    } catch {
+      issues = [];
+    }
+    try {
+      landing = tackle.landing_json ? JSON.parse(tackle.landing_json) : null;
+    } catch {
+      landing = null;
+    }
+    try {
+      final = tackle.final_json ? JSON.parse(tackle.final_json) : null;
+    } catch {
+      final = null;
+    }
+    return {
+      runId: tackle.run_id,
+      repo: tackle.repo,
+      branch: tackle.run_branch || null,
+      base: tackle.base_branch || null,
+      landingPr: landing?.pr ?? final?.pr ?? null,
+      issues: Array.isArray(issues)
+        ? issues.map((it) => ({
+            number: it?.number ?? it?.issue ?? null,
+            title: it?.title ?? null,
+            pr: it?.pr ?? it?.merged?.pr ?? null,
+          }))
+        : [],
+    };
+  });
   return {
     runId,
     agentId: summary.agentId,
     run,
     runs,
+    tackleRuns,
     fullRunAvailable: summary.agentId !== run.rootAgentId,
     startTs,
     endTs,

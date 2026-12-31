@@ -96,15 +96,58 @@ if (process.versions.bun) {
     await sync(ctx, {
       ...merged,
       gates: [
-        { name: "suite", headSha: "first", conclusion: "cancelled", ts: at(3) },
-        { name: "suite", headSha: "next", conclusion: "SUCCESS", ts: at(4) },
+        { name: "suite", headSha: "first", conclusion: "cancelled", startedAt: at(2), ts: at(3) },
+        { name: "suite", headSha: "next", conclusion: "SUCCESS", startedAt: at(3), ts: at(4) },
       ],
     });
     const [row] = cached(ctx);
     assert.equal(row.gate_failed, 0);
     assert.equal(row.failure_causes_json, "[]");
-    assert.deepEqual(JSON.parse(row.timeline_json).map((e) => e.kind), ["opened", "gate_passed", "merged"]);
+    const tl = JSON.parse(row.timeline_json);
+    assert.deepEqual(tl.map((e) => e.kind), ["opened", "gate_cancelled", "gate_passed", "merged"]);
+    assert.equal(tl[1].startedAt, at(2));
+    assert.equal(tl[2].startedAt, at(3));
     assert.deepEqual(totals(ctx).firstPass, { n: 1, passed: 1 });
+  });
+
+  test("in-progress gates and baseBranch round-trip and clear once the gate completes", async (t) => {
+    const ctx = start(t);
+    linkPullRequest({ ...ctx, prNum: 9 });
+    await sync(ctx, {
+      title: "Live PR",
+      state: "OPEN",
+      baseBranch: "tackle/perf/base",
+      openedAt: at(1),
+      gates: [{ name: "Windows gate", headSha: "abc", status: "IN_PROGRESS", startedAt: at(2) }],
+      reviews: [{ state: "DISMISSED", ts: at(3), headSha: "abc" }],
+      queue: [],
+    });
+    let [row] = cached(ctx);
+    let tl = JSON.parse(row.timeline_json);
+    assert.equal(tl.find((e) => e.kind === "opened").baseBranch, "tackle/perf/base");
+    assert.equal(tl.some((e) => e.kind === "gate_running" && e.ts === at(2)), true);
+    assert.equal(tl.some((e) => e.kind === "review_dismissed"), true);
+    assert.equal(row.gate_failed, 0);
+    assert.equal(row.review_failed, 0);
+
+    await sync(ctx, {
+      title: "Live PR",
+      state: "MERGED",
+      baseBranch: "tackle/perf/base",
+      openedAt: at(1),
+      mergedAt: at(8),
+      closedAt: at(8),
+      gates: [{ name: "Windows gate", headSha: "abc", status: "COMPLETED", conclusion: "SUCCESS", startedAt: at(2), completedAt: at(6) }],
+      reviews: [{ state: "DISMISSED", ts: at(3), headSha: "abc" }],
+      queue: [{ kind: "queued", ts: at(6) }],
+    });
+    [row] = cached(ctx);
+    tl = JSON.parse(row.timeline_json);
+    assert.equal(tl.some((e) => e.kind === "gate_running"), false);
+    const passed = tl.find((e) => e.kind === "gate_passed");
+    assert.equal(passed.startedAt, at(2));
+    assert.equal(passed.ts, at(6));
+    assert.equal(tl.some((e) => e.kind === "queued"), true);
   });
 
   test("first writer and nearest coordinator keep attribution across fixes and all four groupings", async (t) => {

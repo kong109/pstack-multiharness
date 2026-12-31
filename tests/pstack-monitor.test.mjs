@@ -349,4 +349,100 @@ if (process.versions.bun) {
       await reader.cancel();
     }
   });
+
+  test("whole-run replay tracks running/cancelled gates, dismissed reviews, run branches, vendor tokens and stage medians", t => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    record("agent.started", { parentId: "root", model: "claude-opus-5-6", effort: "high", role: "feature" }, { ...ctx, agentId: "w-claude" });
+    record("agent.started", { parentId: "root", model: "gemini-4-neon", effort: "xhigh", role: "performance" }, { ...ctx, agentId: "w-gemini" });
+    record("usage.bucket", { model: "claude-opus-5-6", input: 500, output: 100, cacheRead: 2000, cacheWrite: 400, calls: 2, hour: time(0), ts: time(0), updatedAt: time(0) }, { ...ctx, agentId: "w-claude" });
+    record("usage.bucket", { model: "gemini-4-neon", input: 300, output: 50, cacheRead: 1000, cacheWrite: null, calls: 1, hour: time(0), ts: time(0), updatedAt: time(0) }, { ...ctx, agentId: "w-gemini" });
+    record("tackle.run", {
+      repo: ctx.repo,
+      baseBranch: "main",
+      runBranch: "tackle/perf/base",
+      startedAt: time(0),
+      issues: [{ number: 10, title: "Fast chart" }, { number: 11, title: "Fast axis" }],
+      landing: { pr: 200 },
+    }, ctx);
+    record("pr.linked", { prNum: 101, issueNum: 10, kind: "issue", writerAgentId: "w-claude", branch: "tackle/perf/10", ts: time(2) }, ctx);
+    record("pr.linked", { prNum: 200, kind: "landing", writerAgentId: "root", branch: "tackle/perf/base", ts: time(20) }, ctx);
+    record("pr.outcome", {
+      prNum: 101,
+      title: "Fast chart",
+      state: "MERGED",
+      openedAt: time(2),
+      mergedAt: time(12),
+      timeline: [
+        { kind: "opened", ts: time(2), baseBranch: "tackle/perf/base" },
+        { kind: "gate_cancelled", check: "Windows gate", headSha: "a", startedAt: time(3), ts: time(5) },
+        { kind: "gate_passed", check: "Windows gate", headSha: "b", startedAt: time(5), ts: time(10) },
+        { kind: "review_dismissed", ts: time(11), headSha: "b" },
+        { kind: "merged", ts: time(12) },
+      ],
+    }, ctx);
+    record("pr.outcome", {
+      prNum: 200,
+      title: "Landing perf batch",
+      state: "MERGED",
+      openedAt: time(20),
+      mergedAt: time(35),
+      gateFailed: true,
+      queueFailed: true,
+      timeline: [
+        { kind: "opened", ts: time(20), baseBranch: "main" },
+        { kind: "gate_failed", check: "Windows gate", headSha: "l1", startedAt: time(21), ts: time(24) },
+        { kind: "gate_passed", check: "Windows gate", headSha: "l2", startedAt: time(25), ts: time(28) },
+        { kind: "queued", ts: time(28) },
+        { kind: "gate_failed", check: "Merge queue macOS", headSha: "l2", startedAt: time(29), ts: time(30) },
+        { kind: "queue_dropped", ts: time(30), reason: "failed_checks" },
+        { kind: "queued", ts: time(31) },
+        { kind: "gate_passed", check: "Merge queue Windows", headSha: "l2", startedAt: time(32), ts: time(34) },
+        { kind: "gate_passed", check: "Merge queue macOS", headSha: "l2", startedAt: time(32), ts: time(35) },
+        { kind: "merged", ts: time(35) },
+      ],
+    }, ctx);
+
+    const snap = buildSnapshot(ctx);
+    assert.equal(snap.tackleRuns.length, 1);
+    assert.equal(snap.tackleRuns[0].issues.length, 2);
+
+    // Mid-gate at minute 7: Windows gate is running without leaking pass, and cancelled gate stayed counted.
+    const midGate = frameAt(snap, time(7));
+    assert.equal(midGate.counters.gatesStarted, 2);
+    assert.equal(midGate.counters.gatesRunning, 1);
+    assert.equal(midGate.prs.get("demo/atlas#101").runningGate.check, "Windows gate");
+    assert.equal(midGate.prs.get("demo/atlas#101").failed, false);
+
+    // Waiting in run branch at minute 15: #101 merged into run branch, landing #200 not yet open.
+    const waiting = frameAt(snap, time(15));
+    assert.equal(waiting.counters.waitingInRunBranch, 1);
+    assert.equal(waiting.counters.changesOnMain, 0);
+    assert.equal(waiting.runBranches[0].totalExpected, 2);
+    assert.equal(waiting.runBranches[0].mergedKeys.length, 1);
+    assert.equal(waiting.prs.get("demo/atlas#101").reviews[0].verdict, "dismissed");
+    assert.equal(waiting.prs.get("demo/atlas#101").gates.some(g => g.result === "C"), true);
+
+    // Final state at minute 40: #101 landed via #200, queue gates counted once (3), vendor buckets & stage medians populated.
+    const final = frameAt(snap, time(40));
+    assert.equal(final.counters.gatesStarted, 7);
+    assert.equal(final.counters.changesOnMain, 1);
+    assert.equal(final.counters.waitingInRunBranch, 0);
+    assert.equal(final.hours[0].gates, 4);
+    assert.equal(final.hours[0].queue, 3);
+    assert.equal(final.hours[0].landingFailures, 1);
+    assert.equal(final.hours[0].queueFailures, 1);
+    assert.equal(final.hours[0].byVendor.claude.input, 500);
+    assert.equal(final.hours[0].byVendor.gemini.input, 300);
+    assert.equal(final.stageMedians.openToBranch.medianMs, 10 * 60000);
+    assert.equal(final.stageMedians.waitingInBranch.medianMs, 8 * 60000);
+    assert.equal(final.stageMedians.landingToMain.medianMs, 15 * 60000);
+
+    const html = renderWorkgraphHtml(snap);
+    assert.match(html, /<canvas id="map"/);
+    assert.match(html, /id="scrubGates"/);
+    assert.match(html, /id="scrubToks"/);
+    assert.match(html, /id="follow"/);
+    assert.match(html, /id="fplay"/);
+    assert.doesNotMatch(html, /\.innerHTML|insertAdjacentHTML|https?:\/\//i);
+  });
 }

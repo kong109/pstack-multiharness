@@ -176,7 +176,7 @@ export function linkPullRequest({
 
 const CHECKS = `pageInfo { hasNextPage endCursor }
   nodes {
-    ... on CheckRun { name conclusion detailsUrl completedAt checkSuite { workflowRun { runAttempt } } }
+    ... on CheckRun { name status conclusion detailsUrl startedAt completedAt checkSuite { workflowRun { runAttempt } } }
     ... on StatusContext { context state targetUrl createdAt }
   }`;
 
@@ -306,8 +306,11 @@ function fetchHistory({ repo, prNum }) {
       gates.push({
         headSha,
         check: check.name ?? check.context,
+        status: check.status,
         conclusion: check.conclusion ?? check.state,
-        ts: check.completedAt ?? check.createdAt,
+        startedAt: check.startedAt ?? check.createdAt,
+        completedAt: check.completedAt,
+        ts: check.completedAt ?? check.startedAt ?? check.createdAt,
         url: check.detailsUrl ?? check.targetUrl,
         attempt: check.checkSuite?.workflowRun?.runAttempt,
       });
@@ -316,6 +319,7 @@ function fetchHistory({ repo, prNum }) {
   return {
     title: pr.title,
     state: pr.state,
+    baseBranch: pr.baseRefName,
     openedAt: pr.createdAt,
     mergedAt: pr.mergedAt,
     closedAt: pr.closedAt,
@@ -395,18 +399,44 @@ function outcome({ repo, prNum }, pr, flakes, previous, fetchedAt) {
     const id = key(cause);
     if (issue || !causes.has(id)) causes.set(id, cause);
   }
-  if (openedAt) add({ kind: "opened", ts: openedAt });
+  if (openedAt)
+    add({
+      kind: "opened",
+      ts: openedAt,
+      ...(pr.baseBranch ? { baseBranch: pr.baseBranch } : {}),
+    });
+  if (pr.gates) {
+    for (const [entryKey, event] of timeline) {
+      if (event.kind === "gate_running") timeline.delete(entryKey);
+    }
+  }
   for (const gate of pr.gates ?? []) {
-    const details = {
-      ts: gate.ts ?? gate.completedAt,
+    const conclusion = gate.conclusion?.toUpperCase();
+    const status = gate.status?.toUpperCase();
+    const ts = gate.ts ?? gate.completedAt ?? gate.startedAt;
+    const startedAt = gate.startedAt;
+    const causeDetails = {
+      ts,
       headSha: gate.headSha,
       check: gate.check ?? gate.name,
     };
+    const details = {
+      ...causeDetails,
+      ...(startedAt && startedAt !== ts ? { startedAt } : {}),
+    };
     if (failedGate(gate)) {
       add({ kind: "gate_failed", ...details });
-      fail("gate", details, gate);
-    } else if (gate.conclusion?.toUpperCase() === "SUCCESS")
+      fail("gate", causeDetails, gate);
+    } else if (conclusion === "SUCCESS") {
       add({ kind: "gate_passed", ...details });
+    } else if (conclusion === "CANCELLED") {
+      add({ kind: "gate_cancelled", ...details });
+    } else if (
+      !conclusion &&
+      (status === "IN_PROGRESS" || status === "QUEUED" || status === "PENDING")
+    ) {
+      add({ kind: "gate_running", ...details });
+    }
   }
   for (const review of pr.reviews ?? []) {
     const verdict = review.state.toLowerCase();

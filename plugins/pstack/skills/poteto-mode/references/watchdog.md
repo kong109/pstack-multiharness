@@ -38,6 +38,12 @@ Handle every `lane wait` exit code explicitly:
 | `3` | agent exited | `lane capture` exits `5` when no live agent runs, so inspect git, PR, and multiplexer pane state before deciding to advance, fix, or relaunch. To relaunch a closed session, run `lane open <handle> --continue` on a local lane or plain `lane open <handle>` on a remote lane (`--continue` and other local-only flags are refused on remote lanes, and a live session is only focused). |
 | `4` | stalled (no status 30 s after a prompted launch) | Run `lane capture <handle>` first to inspect the screen, then answer a safe prompt or intervene with `lane send <handle> ...` and re-arm `lane wait`. |
 
+### Sync the run ledger on remote hosts
+
+On each monitoring tick, run `node <poteto-mode-dir>/scripts/ledger.mjs pull --live` on the controller. It collects remote usage and pulls new rows since each host's last successful sync. Use `--run <id>` outside the active run.
+
+Before `lane remove <handle>`, stop the writers on that host and [drain their drop-boxes](ledger.md#paths-and-run-selection). Run `node <poteto-mode-dir>/scripts/ledger.mjs pull --final --host <host>` on the controller to archive the Leaf DBs. Check the host's JSON result for `status: "ok"`. If it says `unreachable`, keep the lane and retry. `ledger.mjs totals` shows the last successful sync.
+
 ### Closing finished lanes and worktrees
 
 Remove every finished lane or lane worktree with `lane remove <handle>`. `lane` stops the agent, closes its tab or session and all its panes, deletes the worktree, and clears its lane state and pointer. Use `--force` only after you verify that you have committed, pushed, or merged any edits you need. Add `--keep-branch` to preserve the branch ref (for a lane on another host, `--keep-branch` brings the branch home through GitHub first and refuses modified or untracked files unless the lane is already pulled or merged; if the host is unreachable, `--force --keep-branch` marks the controller pointer forgotten without pushing and leaves the remote tree in place).

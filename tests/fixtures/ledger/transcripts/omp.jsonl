@@ -1,0 +1,4 @@
+{"type":"session","id":"omp","version":3,"cwd":"/project"}
+{"type":"thinking_level_change","id":"th","parentId":null,"thinkingLevel":"medium"}
+{"type":"message","id":"m1","parentId":"th","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","model":"model-o","usage":{"input":5,"output":2,"cacheRead":0},"content":[{"type":"toolCall","id":"edit","name":"edit","arguments":{"path":"doc.md"}}]}}
+{"type":"message","id":"r1","parentId":"m1","timestamp":"2026-01-01T00:00:01Z","message":{"role":"toolResult","toolName":"edit","toolCallId":"edit","content":[{"type":"text","text":"missing path"}],"isError":true}}

@@ -1,0 +1,37 @@
+{
+  "info": { "id": "ses_fixture" },
+  "messages": [
+    {
+      "info": { "id": "msg_user", "role": "user" },
+      "parts": []
+    },
+    {
+      "info": {
+        "id": "msg_reply",
+        "role": "assistant",
+        "modelID": "fixture-model",
+        "variant": "high",
+        "time": { "created": 1767225600000 },
+        "tokens": {
+          "input": 11,
+          "output": 7,
+          "reasoning": 2,
+          "cache": { "read": 5, "write": 3 }
+        }
+      },
+      "parts": [
+        {
+          "type": "tool",
+          "callID": "call_read",
+          "tool": "read",
+          "state": {
+            "status": "error",
+            "input": { "filePath": "example.txt" },
+            "error": "file missing",
+            "time": { "start": 1767225600100, "end": 1767225600112 }
+          }
+        }
+      ]
+    }
+  ]
+}

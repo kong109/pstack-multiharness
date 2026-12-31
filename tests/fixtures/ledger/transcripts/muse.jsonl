@@ -1,0 +1,6 @@
+{"id":"m1","recorded_at":1767225600000000,"payload":{"kind":"metadata","record":{"model_id":"model-m"}}}
+{"id":"m2","recorded_at":1767225601000000,"payload":{"kind":"run","event":{"kind":"assistant_tool_calls_committed","tool_calls":[{"call_id":"read-1","name":"read_file","args":{"path":"sample.txt"}}]}}}
+{"id":"m3","recorded_at":1767225602000000,"payload":{"kind":"tool_batch_effect","record":{"call_id":"read-1","task_id":"task-1","tool_name":"read_file"}}}
+{"id":"m4","recorded_at":1767225603000000,"payload":{"kind":"task","event":{"kind":"failed","task_id":"task-1","reason":"File missing"}}}
+{"id":"batch","recorded_at":1767225603100000,"payload":{"kind":"run","event":{"kind":"tool_result_batch_committed","results":[{"tool_call_id":"read-1","tool_call_index":0,"text":"File missing"}]}}}
+{"retained_frame":1,"children":[{"child_index":0,"record_json":"{\"id\":\"m5\",\"recorded_at\":1767225604000000,\"payload\":{\"kind\":\"run\",\"event\":{\"kind\":\"model_completed\",\"model\":\"model-m\",\"usage\":{\"input_tokens\":12,\"output_tokens\":5,\"cache_read_tokens\":3,\"cache_write_tokens\":2,\"cached_tokens\":3,\"reasoning_tokens\":1}}}}"}]}

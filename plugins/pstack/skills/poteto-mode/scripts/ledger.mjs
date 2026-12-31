@@ -1519,8 +1519,10 @@ function flags(args, command) {
   return { params, positionals };
 }
 
-function cli([command, ...args]) {
+async function cli([command, ...args]) {
   if (!sqliteAvailable()) return;
+  if (command === "pull")
+    return (await import("./ledger-pull.mjs")).pullCli(args);
   const { params, positionals } = flags(args, command);
   const { run, agent, json, host, cwd, runsDir, worktree, since, limit, by } =
     params;
@@ -1602,7 +1604,7 @@ function cli([command, ...args]) {
     }
     default:
       throw new Error(
-        "Expected start, record, merge-up, recover, export-delta, apply-delta, export-decisions, totals, export, prune or status"
+        "Expected start, record, merge-up, recover, export-delta, apply-delta, pull, export-decisions, totals, export, prune or status"
       );
   }
 }
@@ -1611,9 +1613,12 @@ if (
   process.argv[1] &&
   existsSync(process.argv[1]) &&
   pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url
-) {
+)
+  main();
+
+async function main() {
   try {
-    const result = cli(process.argv.slice(2));
+    const result = await cli(process.argv.slice(2));
     if (result !== undefined) console.log(JSON.stringify(result));
   } catch (error) {
     console.error("pstack ledger: " + scrubText(error.message));

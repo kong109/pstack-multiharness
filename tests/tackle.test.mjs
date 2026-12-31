@@ -1,456 +1,701 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
-const SKILL_DIR = fileURLToPath(new URL("../plugins/pstack/skills/tackle", import.meta.url));
-const SCRIPT = join(SKILL_DIR, "scripts/tackle.mjs");
-const root = mkdtempSync(join(tmpdir(), "tackle-test-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+if (process.versions.bun) {
+  const { test } = await import("bun:test");
+  test("tackle SQLite lifecycle and CLI under Node", () => {
+    const result = spawnSync("node", ["--test", fileURLToPath(import.meta.url)], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }, 60000);
+} else {
+  const { test } = await import("node:test");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { linkPullRequest } = await import("../plugins/pstack/skills/poteto-mode/scripts/ledger-github.mjs");
+  const {
+    readRun,
+    recordAgentStarted,
+    recordTackleRound,
+    recordTackleRun,
+    recoverRunFromLeaves,
+    runDbPath,
+    startRun,
+    totals,
+  } = await import("../plugins/pstack/skills/poteto-mode/scripts/ledger.mjs");
 
-const sha = (c) => c.repeat(40);
-let runs = 0;
-
-function makeRun(issues = [11, 12, 13], extra = {}, parent = root) {
-  const dir = join(parent, `run-${++runs}`);
-  mkdirSync(dir, { recursive: true });
-  const run = {
-    repo: "example-org/sample-app",
-    runId: "20261014-11-13",
-    base: "main",
-    branch: "tackle/20261014-11-13/base",
-    worktreeDir: join(root, "wt", "example-org-sample-app", "20261014-11-13"),
-    startedAt: "2026-10-14T15:02:00Z",
-    issues: issues.map((n) => ({
-      number: n,
-      title: `Issue ${n}`,
-      url: `https://github.com/example-org/sample-app/issues/${n}`,
-    })),
-    noteworthy: [],
+  const skill = fileURLToPath(new URL("../plugins/pstack/skills/tackle", import.meta.url));
+  const script = join(skill, "scripts/tackle.mjs");
+  const repo = "example-org/sample-app";
+  const sha = (c) => c.repeat(40);
+  const actOn = { category: "act-on", summary: "wrong edge", where: "src/a.rs:1" };
+  const consider = { category: "consider", summary: "missing test for the empty case", where: "src/a.rs:2" };
+  const handin = (round = 1, extra = {}) => ({
+    round,
+    pr: 101,
+    url: `https://github.com/${repo}/pull/101`,
+    branch: "tackle/demo/11",
+    head: sha(String(round)),
+    problem: "Chart freezes on resize",
+    rootCause: "Stale size",
+    solution: "Refresh the size",
+    files: ["src/a.rs"],
+    tests: ["resize during draw"],
+    gate: "cargo test: 10 passed, 0 failed",
+    mutants: ["m1", "m2", "m3"],
     ...extra,
-  };
-  const write = (rel, data) => {
-    const file = join(dir, rel);
-    mkdirSync(join(file, ".."), { recursive: true });
-    writeFileSync(file, JSON.stringify(data, null, 2));
-  };
-  write("run.json", run);
-  return { dir, run, write, saveRun: () => write("run.json", run) };
-}
+  });
+  const review = (round = 1, verdict = "PASS", findings = [], extra = {}) => ({
+    round,
+    head: sha(String(round)),
+    baseSha: sha("0"),
+    patchId: sha("9"),
+    verdict,
+    summary: "sum",
+    findings,
+    lanes: [{ name: "gates", result: "pass" }],
+    ...extra,
+  });
+  const landing = (approvedAt = "2026-10-15T01:00:00Z", pr = 200) => ({
+    pr,
+    url: `https://github.com/${repo}/pull/${pr}`,
+    head: sha("e"),
+    approvedAt,
+  });
+  const final = (pr = 200) => ({
+    pr,
+    url: `https://github.com/${repo}/pull/${pr}`,
+    commit: sha("f"),
+    finishedAt: "2026-10-15T01:30:00Z",
+  });
+  const merge = (n = 11, pr = 101) => [
+    "--merge-issue",
+    String(n),
+    "--pr",
+    String(pr),
+    "--url",
+    `https://github.com/${repo}/pull/${pr}`,
+    "--commit",
+    sha("c"),
+  ];
 
-const handin = (round, head, more = {}) => ({
-  round,
-  pr: 100 + round,
-  url: `https://github.com/example-org/sample-app/pull/${100 + round}`,
-  branch: "tackle/20261014-11-13/11",
-  head,
-  problem: "p",
-  rootCause: "r",
-  solution: "s",
-  files: ["src/a.rs"],
-  tests: ["t"],
-  gate: "cargo test: 10 passed, 0 failed",
-  mutants: ["m1", "m2", "m3"],
-  ...more,
-});
+  function fixture(t) {
+    const cwd = mkdtempSync(join(tmpdir(), "tackle-"));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const runsDir = join(cwd, "runs");
+    const env = {
+      ...process.env,
+      HOME: cwd,
+      USERPROFILE: cwd,
+      PSTACK_RUNS_DIR: "",
+      PSTACK_RUN: "",
+      PSTACK_AGENT: "",
+      PSTACK_AGENT_ID: "",
+    };
+    const run = (args, input = "") =>
+      spawnSync(process.execPath, [script, ...args], { cwd, env, encoding: "utf8", input });
+    const invoke = (args, input) => {
+      const result = run(args, input);
+      assert.equal(result.status, 0, result.stderr || result.error?.message);
+      return args[0] === "render" ? result.stdout.trim() : JSON.parse(result.stdout);
+    };
+    const cli = (...args) => invoke([...args, "--runs-dir", runsDir]);
+    const reject = (args, pattern, code = 1) => {
+      const result = run([...args, "--runs-dir", runsDir]);
+      assert.equal(result.status, code, result.stderr);
+      assert.match(result.stderr, pattern);
+      assert.doesNotMatch(result.stderr, /\n\s+at /);
+    };
 
-const review = (round, head, verdict, findings = [], lanes = [{ name: "gates", result: "pass" }], more = {}) => ({
-  round,
-  head,
-  baseSha: sha("0"),
-  patchId: sha("9"),
-  verdict,
-  summary: "sum",
-  findings,
-  lanes,
-  ...more,
-});
-
-const actOn = { category: "act-on", summary: "wrong edge", where: "src/a.rs:1" };
-const consider = { category: "consider", summary: "missing test for the empty case", where: "src/a.rs:2" };
-
-function tackle(...args) {
-  const out = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
-  return out.status === 0 ? JSON.parse(out.stdout) : { error: out.stderr.trim(), code: out.status };
-}
-const status = (dir) => tackle("status", dir);
-
-const merged = (r) => r.run.issues.forEach((it, i) => (it.merged = { pr: 101 + i, url: "u", commit: sha("c") }));
-const landing = (approvedAt, more = {}) => ({
-  pr: 200,
-  url: "https://github.com/example-org/sample-app/pull/200",
-  head: sha("e"),
-  approvedAt,
-  ...more,
-});
-
-function walkFiles(dir) {
-  const out = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walkFiles(full));
-    else out.push(full);
+    function plan(runId = "demo", numbers = [11], extra = {}) {
+      const spec = {
+        repo,
+        runId,
+        base: "main",
+        branch: `tackle/${runId}/base`,
+        worktreeDir: join(cwd, "wt", runId),
+        startedAt: "2026-10-14T15:02:00Z",
+        issues: numbers.map((number) => ({
+          number,
+          title: `Issue ${number}`,
+          url: `https://github.com/${repo}/issues/${number}`,
+        })),
+        noteworthy: [],
+        ...extra,
+      };
+      const command = (name, ...args) => [name, "--run", runId, ...args];
+      const write = (name, n, payload) => command(name, "--issue", String(n), "--json", JSON.stringify(payload));
+      const init = () => cli(...command("init", "--json", JSON.stringify(spec)));
+      const send = (h = handin(), n = 11) => cli(...write("handin", n, h));
+      const verdict = (r = review(), n = 11) => cli(...write("review", n, r));
+      const update = (...args) => cli(...command("update", ...args));
+      const status = () => cli("status", runId);
+      const render = (...args) => readFileSync(cli("render", runId, ...args), "utf8");
+      const approve = (record = landing()) => {
+        init();
+        send();
+        verdict();
+        update(...merge());
+        update("--landing-json", JSON.stringify(record));
+      };
+      return {
+        scope: { runId, runsDir },
+        dir: join(runsDir, runId),
+        spec,
+        command,
+        write,
+        init,
+        send,
+        verdict,
+        update,
+        status,
+        render,
+        approve,
+      };
+    }
+    return { cwd, runsDir, env, cli, reject, invoke, plan };
   }
-  return out.sort();
-}
 
-describe("tackle CLI", () => {
-  test("retains existing worktrees on resume and prefixes new paths with the project ID", () => {
-    const r = makeRun([115], { repo: "org/ZovaChart", worktreeDir: join(root, "legacy") });
-    expect(status(r.dir).worktree).toBe(join(r.run.worktreeDir, "zc115-owner"));
-    mkdirSync(join(r.run.worktreeDir, "115"), { recursive: true });
-    mkdirSync(join(r.run.worktreeDir, "live"));
-    r.write("115/handin-1.json", handin(1, sha("a")));
-    const state = status(r.dir);
-    expect(state.worktree).toBe(join(r.run.worktreeDir, "115"));
-    expect(state.lanes.live).toBe(join(r.run.worktreeDir, "live"));
-    expect(state.lanes.gates).toBe(join(r.run.worktreeDir, "zc115-gates"));
-    r.run.projectId = "../";
-    r.saveRun();
-    expect(status(r.dir).error).toContain("projectId");
-  });
-
-  test("walks one issue from fix to merge", () => {
-    const r = makeRun();
-    expect([status(r.dir).next, status(r.dir).issue, status(r.dir).round]).toEqual(["fix", 11, 1]);
-    expect(status(r.dir).worktree).toBe(join(r.run.worktreeDir, "sa11-owner"));
-    r.write("11/handin-1.json", handin(1, sha("a")));
-    expect(status(r.dir).next).toBe("verify");
-    expect(status(r.dir).lanes).toEqual({
-      gates: join(r.run.worktreeDir, "sa11-gates"),
-      live: join(r.run.worktreeDir, "sa11-live"),
-      regression: join(r.run.worktreeDir, "sa11-regression"),
+  test("init joins a run, owners hand in from their leaves, and the lander completes the verified PR", (t) => {
+    const { cwd, runsDir, env, plan, cli, invoke } = fixture(t);
+    const r = plan();
+    const ctx = startRun({ ...r.scope, repo, rootAgentId: "root", cwd, workflowTag: "other", writePointer: false });
+    recordAgentStarted({ agentId: "owner", parentId: "root", role: "writer", kind: "lane", issueNum: 11 }, ctx);
+    const wt = r.spec.worktreeDir;
+    const initial = invoke(["init", "--run", "demo", "--runs-dir", runsDir], JSON.stringify(r.spec));
+    assert.deepEqual(initial, {
+      outcome: "running",
+      issue: 11,
+      strikes: 0,
+      next: "fix",
+      round: 1,
+      worktree: join(wt, "sa11-owner"),
+      issues: [{ issue: 11, state: "open", rounds: 0, strikes: 0 }],
     });
-    r.write("11/review-1.json", review(1, sha("a"), "FAIL", [actOn]));
-    expect([status(r.dir).next, status(r.dir).round, status(r.dir).strikes]).toEqual(["rework", 2, 1]);
-    r.write("11/handin-2.json", handin(2, sha("b")));
-    r.write("11/review-2.json", review(2, sha("b").slice(0, 7), "PASS+NOTES", [consider]));
-    expect(status(r.dir).next).toBe("merge");
-    r.run.issues[0].merged = { pr: 102, url: "u", commit: sha("c") };
-    r.saveRun();
-    expect([status(r.dir).next, status(r.dir).issue]).toEqual(["fix", 12]);
-  });
+    assert.deepEqual(r.init(), initial);
+    assert.deepEqual(cli("status", r.dir), initial);
+    env.PSTACK_RUN = "demo";
+    env.PSTACK_AGENT_ID = "owner";
+    const file = join(cwd, "input");
+    writeFileSync(file, JSON.stringify(handin()));
+    const waiting = cli(...r.command("handin", "--issue", "11", "--file", file));
+    assert.equal(waiting.next, "verify");
+    assert.deepEqual(waiting.lanes, {
+      gates: join(wt, "sa11-gates"),
+      live: join(wt, "sa11-live"),
+      regression: join(wt, "sa11-regression"),
+    });
+    assert.deepEqual(r.send(), waiting);
+    env.PSTACK_AGENT_ID = "root";
+    const rework = r.verdict(review(1, "FAIL", [actOn]));
+    assert.deepEqual([rework.next, rework.round, rework.strikes], ["rework", 2, 1]);
+    const h = handin(2, { solution: "Recompute bounds", noteworthy: [{ kind: "follow-up", text: "Filed #77." }] });
+    env.PSTACK_AGENT_ID = "owner";
+    r.send(h);
+    env.PSTACK_AGENT_ID = "root";
+    const reviewUrl = `https://github.com/${repo}/pull/101#pullrequestreview-123`;
+    const passing = review(2, "PASS+NOTES", [consider], { head: h.head.slice(0, 7), reviewUrl });
+    assert.equal(r.verdict(passing).next, "merge");
+    assert.equal(r.verdict(passing).next, "merge");
+    assert.equal(r.update(...merge()).next, "land");
 
-  test("three failed rounds abort, and a reset grants three more", () => {
-    const r = makeRun();
-    for (const k of [1, 2]) {
-      r.write(`11/handin-${k}.json`, handin(k, sha(String(k))));
-      r.write(`11/review-${k}.json`, review(k, sha(String(k)), "FAIL", [actOn]));
+    const db = new DatabaseSync(runDbPath("demo", r.scope), { readOnly: true });
+    try {
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 1);
+      const row = db.prepare("SELECT * FROM tackle_runs").get();
+      assert.equal(JSON.parse(row.issues_json)[0].merged.commit, sha("c"));
+      assert.deepEqual(JSON.parse(row.noteworthy_json), []);
+      assert.equal(db.prepare("SELECT count(*) n FROM tackle_rounds").get().n, 4);
+      const syn = db.prepare("SELECT * FROM issue_synopses").get();
+      assert.deepEqual(
+        [syn.issue_num, syn.agent_id, syn.repo, syn.title, syn.source],
+        [11, "owner", repo, "Issue 11", "tackle"],
+      );
+      assert.deepEqual(
+        [syn.problem, syn.root_cause, syn.solution, JSON.parse(syn.files_json), JSON.parse(syn.tests_json), syn.gate],
+        [h.problem, h.rootCause, h.solution, h.files, h.tests, h.gate],
+      );
+      assert.equal(db.prepare("SELECT count(*) n FROM pr_links").get().n, 2);
+    } finally {
+      db.close();
     }
-    expect(status(r.dir).next).toBe("rework");
-    r.write("11/handin-3.json", handin(3, sha("3")));
-    r.write("11/review-3.json", review(3, sha("3"), "FAIL", [actOn]));
-    const s = status(r.dir);
-    expect(s.next).toBe("abort");
-    expect(s.reason).toMatch(/3 rounds in a row/);
-    r.run.issues[0].resets = [3];
-    r.saveRun();
-    expect([status(r.dir).next, status(r.dir).round, status(r.dir).strikes]).toEqual(["rework", 4, 0]);
+    const snapshot = readRun(r.scope);
+    assert.deepEqual(JSON.parse(snapshot.runs[0].workflow_tags), ["other", "tackle"]);
+    assert.equal(snapshot.issue_synopses[0].solution, h.solution);
+    assert.deepEqual(
+      snapshot.pr_links.map((p) => [
+        p.writer_agent_id,
+        p.coordinator_agent_id,
+        p.pr_num,
+        p.issue_num,
+        p.round,
+        p.head_sha,
+      ]),
+      [
+        ["owner", "root", 101, 11, 1, sha("1")],
+        ["owner", "root", 101, 11, 2, sha("2")],
+      ],
+    );
+    assert.equal(totals(r.scope).prs, 1);
+    assert.equal(totals({ ...r.scope, agentId: "owner" }).unlinkedPrs, 0);
+
+    const approved = r.update("--landing-json", JSON.stringify(landing()));
+    assert.deepEqual(
+      [approved.outcome, approved.next, approved.pr, approved.head],
+      ["approved", "await-lander", 200, sha("e")],
+    );
+    const pending = r.render();
+    assert.match(pending, /1 issue verified and approved to land on main/);
+    assert.match(pending, /waits its turn in the lander's queue/);
+    assert.ok(pending.includes(`<dt>Landing PR</dt><dd><a href="${landing().url}"`));
+    assert.equal(cli("claim", repo, "one").claimed, true);
+    assert.equal(cli("queue", repo).next, "land");
+    r.update("--final-json", JSON.stringify(final()));
+    assert.deepEqual(cli("queue", repo), { next: "idle", queue: [] });
+    assert.equal(cli("release", repo, "one").released, true);
+    recoverRunFromLeaves(r.scope);
+    assert.deepEqual(r.status(), {
+      outcome: "merged",
+      next: "done",
+      issues: [{ issue: 11, state: "merged", rounds: 2, strikes: 1 }],
+    });
+    assert.equal(totals(r.scope).prs, 2);
+    assert.equal(readRun(r.scope).pr_links.at(-1).kind, "landing");
+    assert.equal(cli("render", "demo"), join(r.dir, "presentation.html"));
+    const html = r.render();
+    assert.doesNotMatch(html, /^<!doctype/);
+    assert.ok(
+      html.includes(
+        "Every issue passed pstack verification, was approved by the reviewer account, and landed through one PR.",
+      ),
+    );
+    assert.ok(html.includes(`<a href="${reviewUrl}" target="_blank" rel="noopener">PR review</a>`));
+    assert.doesNotMatch(html, /approved as [a-z0-9-]+/i);
+    assert.doesNotMatch(html, /(?<!#)\b[a-z]{4,}\d{2,}\b/i);
+    const standalone = join(cwd, "deck.html");
+    assert.equal(cli("render", r.dir, "--standalone", "--out", standalone), standalone);
+    assert.match(readFileSync(standalone, "utf8"), /^<!doctype html>/);
+    assert.ok(!existsSync(join(cwd, ".agents", "tackle")));
+    assert.ok(!existsSync(join(cwd, ".pstack")));
+    assert.deepEqual(
+      readdirSync(runsDir, { recursive: true }).filter((name) => name.endsWith(".json")),
+      [],
+    );
   });
 
-  test("a blocked hand-in is a strike, and needsHuman aborts at once", () => {
-    const r = makeRun();
-    r.write("11/handin-1.json", { round: 1, blocked: { reason: "flaky env" } });
-    expect([status(r.dir).next, status(r.dir).strikes]).toEqual(["rework", 1]);
-    r.write("11/handin-2.json", { round: 2, blocked: { reason: "needs a product call", needsHuman: true } });
-    expect(status(r.dir).next).toBe("abort");
+  test("default Run DB, project ID override and existing worktree paths survive resume", (t) => {
+    const { cwd, env, plan, invoke, cli } = fixture(t);
+    const r = plan("paths", [115], { repo: "org/ZovaChart" });
+    const wt = r.spec.worktreeDir;
+    const { runId, ...spec } = r.spec;
+    const init = ["init", "--run", runId, "--json", JSON.stringify(spec)];
+    assert.equal(invoke(init).worktree, join(wt, "zc115-owner"));
+    const defaultDir = join(cwd, ".agents", "pstack", "runs");
+    assert.ok(existsSync(join(defaultDir, runId, "run.sqlite")));
+    assert.equal(invoke(["status", runId]).worktree, join(wt, "zc115-owner"));
+    mkdirSync(join(wt, "115"), { recursive: true });
+    mkdirSync(join(wt, "live"));
+    invoke(r.write("handin", 115, handin()));
+    const state = invoke(["status", runId]);
+    assert.equal(state.worktree, join(wt, "115"));
+    assert.equal(state.lanes.live, join(wt, "live"));
+    assert.equal(state.lanes.gates, join(wt, "zc115-gates"));
+    env.PSTACK_RUNS_DIR = defaultDir;
+    const other = plan("override", [11], { projectId: "x2" });
+    other.init();
+    assert.equal(other.status().worktree, join(other.spec.worktreeDir, "x211-owner"));
+    assert.deepEqual(JSON.parse(readRun(other.scope).tackle_runs[0].issues_json), other.spec.issues);
+    assert.deepEqual(cli("queue", repo), { next: "idle", queue: [] });
+    assert.ok(!existsSync(join(cwd, ".agents", "tackle")));
   });
 
-  test("all issues merged means land, final means done, abort means stopped", () => {
-    const r = makeRun([11]);
-    r.run.issues[0].merged = { pr: 101, url: "u", commit: sha("c") };
-    r.saveRun();
-    expect(status(r.dir).next).toBe("land");
-    r.run.landing = landing("2026-10-15T01:00:00Z");
-    r.saveRun();
-    expect([status(r.dir).outcome, status(r.dir).next, status(r.dir).pr, status(r.dir).head]).toEqual([
-      "approved",
-      "await-lander",
-      200,
-      sha("e"),
-    ]);
-    r.run.landing.blocked = { reason: "CI red on the merge of main" };
-    r.saveRun();
-    expect([status(r.dir).next, status(r.dir).reason]).toEqual(["await-human", "CI red on the merge of main"]);
-    r.run.final = { pr: 200, url: "u", commit: sha("d") };
-    r.saveRun();
-    expect([status(r.dir).outcome, status(r.dir).next]).toEqual(["merged", "done"]);
-    const a = makeRun([11], { abort: { issue: 11, reason: "x" } });
-    expect([status(a.dir).outcome, status(a.dir).next]).toEqual(["aborted", "stopped"]);
+  test("rejects bad specs before creating a run, invalid usage, and retired directories", (t) => {
+    const { cwd, runsDir, plan, reject } = fixture(t);
+    const r = plan();
+    for (const [bad, pattern] of [
+      [{ runId: "other" }, /runId/],
+      [{ repo: "invalid" }, /owner\/name/],
+      [{ projectId: "../" }, /projectId/],
+      [{ projectId: "AA" }, /projectId/],
+      [{ issues: [] }, /"issues" is empty/],
+      [{ issues: [...r.spec.issues, ...r.spec.issues] }, /duplicate issue/],
+      [{ worktreeDir: "wt/relative" }, /"worktreeDir" must be an absolute path/],
+      [{ startedAt: "last night" }, /"startedAt" must be an ISO date/],
+      [{ issues: [{ ...r.spec.issues[0], merged: final() }] }, /start with open issues/],
+      [{ issues: [{ ...r.spec.issues[0], resets: [99] }] }, /start with open issues/],
+      [{ issues: [{ ...r.spec.issues[0], resets: "oops" }] }, /"resets" must be an array/],
+      [{ landing: landing(), abort: { issue: 11, reason: "x" } }, /"landing" and "abort" are both set/],
+    ])
+      reject(r.command("init", "--json", JSON.stringify({ ...r.spec, ...bad })), pattern);
+    reject(r.command("init", "--json", "{"), /not valid JSON/);
+    reject(r.command("init", "--json", "{}", "--file", "x"), /choose/);
+    reject(["bogus"], /usage/, 2);
+    reject(["claim", repo], /usage/, 2);
+    reject(["handin", "--run", "abc"], /usage/, 2);
+    reject(["status", "unknown"], /no tackle record/);
+    assert.ok(!existsSync(runsDir));
+    writeFileSync(join(cwd, "run.json"), JSON.stringify(r.spec));
+    for (const cmd of ["status", "render"]) reject([cmd, cwd], /legacy JSON runs are retired/);
+    assert.ok(!existsSync(join(cwd, "presentation.html")));
   });
 
-  test("rejects files that break the rules", () => {
-    const cases = [
-      [
-        (r) => {
-          r.write("11/handin-1.json", handin(1, sha("a")));
-          r.write("11/review-1.json", review(1, sha("a"), "PASS+NOTES", [actOn]));
-        },
-        /is PASS\+NOTES despite an act-on finding/,
-      ],
-      [
-        (r) => {
-          r.write("11/handin-1.json", handin(1, sha("a")));
-          r.write("11/review-1.json", review(1, sha("a"), "PASS", [], [{ name: "live", result: "fail" }]));
-        },
-        /is PASS despite an act-on finding or failed lane/,
-      ],
-      [
-        (r) => {
-          r.write("11/handin-1.json", handin(1, sha("a")));
-          r.write("11/review-1.json", review(1, sha("a"), "PASS", [consider]));
-        },
-        /that verdict is PASS\+NOTES/,
-      ],
-      [
-        (r) => {
-          r.write("11/handin-1.json", handin(1, sha("a")));
-          r.write("11/review-1.json", review(1, sha("a"), "FAIL", [consider]));
-        },
-        /is FAIL with no act-on finding/,
-      ],
-      [
-        (r) => {
-          r.write("11/handin-1.json", handin(1, sha("a")));
-          r.write("11/review-1.json", { ...review(1, sha("a"), "PASS"), patchId: "" });
-        },
-        /"patchId" must be a non-empty string/,
-      ],
-      [
-        (r) => {
-          r.write("11/handin-1.json", handin(1, sha("a")));
-          r.write("11/review-1.json", review(1, sha("b"), "PASS"));
-        },
-        /not the handed-in head/,
-      ],
-      [(r) => r.write("11/handin-2.json", handin(2, sha("a"))), /handin-1\.json: missing/],
-      [(r) => r.write("12/handin-1.json", handin(1, sha("a"))), /#12 has started although #11/],
-      [
-        (r) => {
-          r.write("11/handin-1.json", handin(1, sha("a")));
-          r.write("11/handin-2.json", handin(2, sha("b")));
-        },
-        /round 1 is awaiting-verdict/,
-      ],
-      [(r) => r.write("11/handin-1.json", { ...handin(1, sha("a")), rootCause: "" }), /"rootCause" must be a non-empty string/],
-      [
-        (r) => {
-          r.run.worktreeDir = "wt/relative";
-          r.saveRun();
-        },
-        /"worktreeDir" must be an absolute path/,
-      ],
-      [(r) => r.write("11/handin-1.json", handin(1, sha("a"), { noteworthy: [{ kind: "gossip", text: "x" }] })), /"kind" must be one of/],
-      [
-        (r) => {
-          r.run.landing = landing("2026-10-15T01:00:00Z");
-          r.saveRun();
-        },
-        /"landing" is set although #11 has not merged/,
-      ],
-      [
-        (r) => {
-          merged(r);
-          r.run.landing = landing("last night");
-          r.saveRun();
-        },
-        /"landing.approvedAt" must be an ISO date/,
-      ],
-      [
-        (r) => {
-          merged(r);
-          r.run.landing = landing("2026-10-15T01:00:00Z", { head: "" });
-          r.saveRun();
-        },
-        /"head" must be a non-empty string/,
-      ],
-      [
-        (r) => {
-          merged(r);
-          r.run.landing = landing("2026-10-15T01:00:00Z");
-          r.run.abort = { issue: 11, reason: "x" };
-          r.saveRun();
-        },
-        /"landing" and "abort" are both set/,
-      ],
-    ];
-    for (const [arrange, error] of cases) {
-      const r = makeRun();
-      arrange(r);
-      const s = status(r.dir);
-      expect(s.code).toBe(1);
-      expect(s.error).toMatch(error);
-    }
+  test("rejects gaps, out-of-order starts, unverified merges, and transitions that skip a verdict", (t) => {
+    const { plan, reject } = fixture(t);
+    const r = plan("order", [11, 12]);
+    r.init();
+    reject(r.write("handin", 11, handin(2)), /handin 1: missing/);
+    reject(r.write("handin", 11, handin(1, { rootCause: "" })), /"rootCause" must be a non-empty string/);
+    reject(r.write("handin", 11, handin(1, { noteworthy: [{ kind: "gossip", text: "x" }] })), /"kind" must be one of/);
+    reject(r.write("handin", 12, handin()), /#12 has started although #11/);
+    reject(r.write("handin", 99, handin()), /unknown issue/);
+    reject(r.write("review", 11, review()), /no hand-in/);
+    reject(r.command("update", ...merge()), /passing verdict/);
+    reject(
+      r.command("update", "--landing-json", JSON.stringify(landing())),
+      /"landing" is set although #11 has not merged/,
+    );
+    reject(r.command("update", "--json", '{"issues":[]}'), /invalid patch field/);
+    assert.deepEqual(readRun(r.scope).tackle_rounds, []);
+    assert.equal(totals(r.scope).prs, 0);
+    r.send();
+    reject(r.write("handin", 11, handin(1, { head: sha("f") })), /already recorded/);
+    reject(r.write("handin", 11, handin(2)), /round 1 is awaiting-verdict/);
+    assert.equal(r.status().next, "verify");
+    r.verdict();
+    reject(r.write("handin", 11, handin(2)), /round 1 is passed/);
+    reject(r.command("update", ...merge(11, 102)), /passing verdict/);
+    const second = r.update(...merge());
+    assert.deepEqual([second.next, second.issue], ["fix", 12]);
+    assert.equal(r.send(handin(1, { pr: 102 }), 12).lanes.gates, join(r.spec.worktreeDir, "sa11-gates"));
   });
 
-  test("returns exit code 2 on invalid usage", () => {
-    expect(tackle("bogus").code).toBe(2);
-    expect(tackle("claim", root).code).toBe(2);
+  test("validates every verdict and the reviewed SHA before committing a review", (t) => {
+    const { plan, reject } = fixture(t);
+    const r = plan();
+    r.init();
+    r.send();
+    const failLane = { lanes: [{ name: "live", result: "fail" }] };
+    for (const [bad, pattern] of [
+      [review(1, "PASS+NOTES", [actOn]), /is PASS\+NOTES despite an act-on finding/],
+      [review(1, "PASS", [], failLane), /is PASS despite an act-on finding or failed lane/],
+      [review(1, "PASS", [consider]), /that verdict is PASS\+NOTES/],
+      [review(1, "PASS+NOTES"), /PASS\+NOTES with no findings/],
+      [review(1, "FAIL", [consider]), /is FAIL with no act-on finding/],
+      [{ ...review(), patchId: "" }, /"patchId" must be a non-empty string/],
+      [{ ...review(), head: sha("b") }, /not the handed-in head/],
+      [{ ...review(), head: "111111" }, /not the handed-in head/],
+      [review(1, "OK"), /"verdict" must be one of/],
+      [review(1, "FAIL", [{ category: "other", summary: "x" }]), /"category" must be one of/],
+      [{ ...review(), lanes: [{ name: "live", result: "blocked" }] }, /"result" must be pass or fail/],
+    ])
+      reject(r.write("review", 11, bad), pattern);
+    assert.equal(readRun(r.scope).tackle_rounds.length, 1);
+    assert.equal(r.verdict(review(1, "FAIL", [], failLane)).next, "rework");
   });
 
-  test("renders an aborted run with findings, links and escaping", () => {
-    const r = makeRun([11, 12, 13], { abort: { issue: 12, reason: "3 rounds in a row ended without a passing verdict" } });
-    r.run.issues[0].merged = { pr: 101, url: "https://github.com/example-org/sample-app/pull/101", commit: sha("c") };
-    r.run.noteworthy = [{ kind: "decision", text: "Kept the <legacy> path; see #40." }];
-    r.saveRun();
-    r.write("11/handin-1.json", handin(1, sha("a"), { noteworthy: [{ kind: "follow-up", text: "Filed #77." }] }));
-    r.write("11/review-1.json", review(1, sha("a"), "PASS+NOTES", [consider], [{ name: "live <ui>", result: "pass" }]));
+  test("three strikes stop the run, abort renders all evidence, and reset survives recovery", (t) => {
+    const { plan, reject } = fixture(t);
+    const r = plan("abort", [11, 12, 13]);
+    r.init();
+    r.update("--noteworthy-json", JSON.stringify([{ kind: "decision", text: "Kept the <legacy> path. See #40." }]));
+    r.send(handin(1, { noteworthy: [{ kind: "follow-up", text: "Filed #77." }] }));
+    r.verdict(review(1, "PASS+NOTES", [consider], { lanes: [{ name: "live <ui>", result: "pass" }] }));
+    r.update(...merge());
     for (const k of [1, 2, 3]) {
-      r.write(`12/handin-${k}.json`, handin(k, sha(String(k))));
-      r.write(`12/review-${k}.json`, review(k, sha(String(k)), "FAIL", [actOn]));
+      r.send(handin(k, { pr: 102 }), 12);
+      const step = r.verdict(review(k, "FAIL", [actOn]), 12);
+      assert.equal(step.next, k === 3 ? "abort" : "rework");
     }
-    const out = execFileSync(process.execPath, [SCRIPT, "render", r.dir], { encoding: "utf8" }).trim();
-    const html = readFileSync(out, "utf8");
-    expect(html.startsWith("<!doctype")).toBe(false);
-    expect(html).toMatch(/<title>sample-app issues #11 #12 #13<\/title>/);
-    expect(html).toMatch(/Stopped at #12/);
-    expect(html).toMatch(/Why the run stopped at #12/);
-    expect(html).toContain(`still on disk at <code>${join(r.run.worktreeDir, "sa12-owner")}</code>`);
-    expect(html).toMatch(/Kept the &lt;legacy&gt; path/);
-    expect(html).toMatch(/href="https:\/\/github\.com\/example-org\/sample-app\/issues\/40"/);
-    expect(html).toMatch(/Filed <a [^>]*issues\/77/);
-    expect(html).toMatch(/Deferred findings/);
-    expect(html).toMatch(/missing test for the empty case/);
-    expect(html).toMatch(/PASS\+NOTES/);
-    expect(html).toMatch(/live &lt;ui&gt;/);
-    expect(html).toMatch(/Act on<\/span> <span>wrong edge/);
-    expect(html).toMatch(/Not started/);
-    expect((html.match(/class="slide"/g) ?? []).length).toBe(6);
-    const standalone = join(r.dir, "standalone.html");
-    execFileSync(process.execPath, [SCRIPT, "render", r.dir, "--standalone", "--out", standalone]);
-    expect(readFileSync(standalone, "utf8")).toMatch(/^<!doctype html>/);
+    const stopped = r.status();
+    assert.match(stopped.reason, /3 rounds in a row/);
+    reject(r.write("handin", 12, handin(4)), /stopped/);
+    const result = r.update("--abort-issue", "12", "--reason", stopped.reason);
+    assert.deepEqual([result.outcome, result.next, result.issue], ["aborted", "stopped", 12]);
+    const html = r.render();
+    assert.match(html, /<title>sample-app issues #11 #12 #13<\/title>/);
+    assert.match(html, /Stopped at #12/);
+    assert.match(html, /Why the run stopped at #12/);
+    assert.ok(html.includes(`still on disk at <code>${join(r.spec.worktreeDir, "sa12-owner")}</code>`));
+    assert.match(html, /Kept the &lt;legacy&gt; path/);
+    assert.ok(html.includes(`href="https://github.com/${repo}/issues/40"`));
+    assert.match(html, /Filed <a [^>]*issues\/77/);
+    assert.match(html, /Deferred findings/);
+    assert.match(html, /missing test for the empty case/);
+    assert.match(html, /PASS\+NOTES/);
+    assert.match(html, /live &lt;ui&gt;/);
+    assert.match(html, /Act on<\/span> <span>wrong edge/);
+    assert.match(html, /Not started/);
+    assert.equal((html.match(/class="slide"/g) ?? []).length, 6);
+    reject(r.command("update", "--reset-issue", "12", "--round", "2"), /last round/);
+    r.update("--reset-issue", "12", "--round", "3");
+    recoverRunFromLeaves(r.scope);
+    const resumed = r.status();
+    assert.deepEqual([resumed.next, resumed.round, resumed.strikes], ["rework", 4, 0]);
+    assert.equal(r.send(handin(4, { pr: 102 }), 12).next, "verify");
+    assert.equal(r.verdict(review(4, "FAIL", [actOn]), 12).strikes, 1);
   });
 
-  test("queue drains approved landings in approval order", () => {
-    const repo = join(root, "repo-queue");
-    const approved = (at, runId) => {
-      const r = makeRun([11], { runId }, repo);
-      merged(r);
-      r.run.landing = landing(at, { pr: Number(runId.slice(-2)) });
-      r.saveRun();
-      return r;
-    };
-    const tied = approved("2026-10-15T03:00:00Z", "run-02");
-    const early = approved("2026-10-15T01:00:00Z", "run-03");
-    const late = approved("2026-10-15T03:00:00Z", "run-01");
-    makeRun([11, 12], {}, repo);
-    const landed = approved("2026-10-14T23:00:00Z", "run-00");
-    landed.run.final = { pr: 0, url: "u", commit: sha("d") };
-    landed.saveRun();
-    mkdirSync(join(repo, "not-a-run"));
+  test("a blocked round counts as a strike and needsHuman stops immediately", (t) => {
+    const { plan, reject } = fixture(t);
+    const r = plan();
+    r.init();
+    const first = r.send({ round: 1, blocked: { reason: "flaky env" } });
+    assert.deepEqual([first.next, first.strikes], ["rework", 1]);
+    reject(r.write("review", 11, review()), /blocked/);
+    const second = r.send({ round: 2, blocked: { reason: "needs a product call", needsHuman: true } });
+    assert.equal(second.next, "abort");
+    assert.match(second.reason, /product call/);
+    assert.deepEqual(readRun(r.scope).pr_links, []);
+    assert.equal(r.update("--reset-issue", "11", "--round", "2").strikes, 0);
+    assert.equal(r.send(handin(3)).next, "verify");
+    assert.equal(totals(r.scope).unlinkedPrs, 0);
+    assert.equal(readRun(r.scope).pr_links[0].round, 1);
+  });
 
-    let q = tackle("queue", repo);
-    expect(q.queue.map((e) => e.runId)).toEqual(["run-03", "run-01", "run-02"]);
-    expect([q.next, q.runDir, q.pr, q.worktree]).toEqual(["land", early.dir, 3, join(early.run.worktreeDir, "sapr3-land")]);
+  test("queue filters by repository, respects approval order and ties, and stops at a blocked head", (t) => {
+    const { plan, cli, reject, runsDir } = fixture(t);
+    const queue = () => cli("queue", repo);
+    const late = plan("run-02");
+    const tied = plan("run-01");
+    const early = plan("run-03");
+    late.approve(landing("2026-10-15T03:00:00Z", 202));
+    tied.approve(landing("2026-10-15T03:00:00Z", 201));
+    early.approve(landing("2026-10-15T01:00:00Z", 203));
+    plan("busy").init();
+    plan("other", [11], { repo: "org/other" }).approve(landing("2026-10-14T01:00:00Z"));
+    mkdirSync(join(runsDir, "not-a-run"));
+    const q = queue();
+    assert.deepEqual(
+      q.queue.map((e) => e.runId),
+      ["run-03", "run-01", "run-02"],
+    );
+    assert.deepEqual(
+      [q.next, q.runDir, q.pr, q.worktree],
+      ["land", early.dir, 203, join(early.spec.worktreeDir, "sapr203-land")],
+    );
+    reject(early.command("update", "--final-json", JSON.stringify(final(201))), /match/);
+    early.update("--final-json", JSON.stringify(final(203)));
+    assert.equal(queue().runId, "run-01");
+    const reason = "CI red on the merge of main";
+    const block = tied.update("--block-landing", reason);
+    assert.deepEqual([block.next, block.reason], ["await-human", reason]);
+    const stopped = queue();
+    assert.deepEqual([stopped.next, stopped.runId, stopped.reason], ["stopped", "run-01", reason]);
+    reject(tied.command("update", "--final-json", JSON.stringify(final(201))), /unblocked/);
+    tied.update("--unblock-landing");
+    assert.equal(queue().next, "land");
+    tied.update("--final-json", JSON.stringify(final(201)));
+    late.update("--json", JSON.stringify({ final: final(202) }));
+    assert.deepEqual(queue(), { next: "idle", queue: [] });
+  });
 
-    early.run.final = { pr: 3, url: "u", commit: sha("f") };
-    early.saveRun();
-    q = tackle("queue", repo);
-    expect([q.next, q.runId]).toEqual(["land", "run-01"]);
+  test("rejects conflicting and malformed landing updates without changing state", (t) => {
+    const { plan, reject } = fixture(t);
+    const r = plan();
+    r.init();
+    r.send();
+    r.verdict();
+    r.update(...merge());
+    reject(
+      r.command("update", "--landing-json", JSON.stringify(landing("last night"))),
+      /"landing.approvedAt" must be an ISO date/,
+    );
+    reject(
+      r.command("update", "--landing-json", JSON.stringify({ ...landing(), head: "" })),
+      /"head" must be a non-empty string/,
+    );
+    reject(
+      r.command("update", "--json", JSON.stringify({ landing: landing(), abort: { issue: 11, reason: "x" } })),
+      /"landing" and "abort" are both set/,
+    );
+    reject(r.command("update", "--block-landing", "problem"), /pending landing/);
+    reject(r.command("update", "--final-json", JSON.stringify(final())), /approved landing PR/);
+    assert.equal(r.status().next, "land");
+    r.update("--json", JSON.stringify({ landing: landing(), noteworthy: [{ kind: "risk", text: "Watch CI." }] }));
+    reject(r.command("update", "--landing-json", JSON.stringify({ ...landing(), head: sha("b") })), /cannot replace/);
+    assert.equal(r.status().head, sha("e"));
+    assert.match(r.render(), /Watch CI/);
+  });
 
-    late.run.landing.blocked = { reason: "three FAIL verdicts on the merge of main" };
-    late.saveRun();
-    q = tackle("queue", repo);
-    expect([q.next, q.runId, q.reason]).toEqual(["stopped", "run-01", "three FAIL verdicts on the merge of main"]);
-
-    for (const r of [tied, late]) {
-      r.run.final = { pr: 9, url: "u", commit: sha("f") };
-      r.saveRun();
+  test("queue reports invalid pending runs, skips other repos and unfinished work, and validates live leaves", (t) => {
+    const { plan, cli } = fixture(t);
+    const good = plan("good");
+    good.approve();
+    for (const name of ["busy", "broken", "unrelated"]) {
+      const otherRepo = name === "unrelated" ? "org/other" : repo;
+      const run = plan(name, [11], { repo: otherRepo });
+      run.init();
+      const ctx = { ...run.scope, agentId: "late-writer" };
+      if (name === "busy") {
+        recordTackleRound({ issueNum: 11, round: 1, kind: "handin", payload: { round: 1 } }, ctx);
+      } else {
+        recordTackleRun({ repo: otherRepo, landing: { ...landing(), head: "" } }, ctx);
+      }
+      if (name === "busy") assert.equal(cli("queue", repo).next, "land");
     }
-    expect(tackle("queue", repo)).toEqual({ next: "idle", queue: [] });
+    const q = cli("queue", repo);
+    assert.equal(q.next, "fix-invalid");
+    assert.deepEqual(
+      q.invalid.map((i) => i.runDir),
+      [plan("broken").dir],
+    );
+    assert.match(q.invalid[0].error, /"head" must be a non-empty string/);
+    assert.deepEqual(
+      q.queue.map((i) => i.runId),
+      ["good"],
+    );
   });
 
-  test("queue refuses to pick a head while an approved run is unreadable", () => {
-    const repo = join(root, "repo-invalid");
-    const good = makeRun([11], {}, repo);
-    merged(good);
-    good.run.landing = landing("2026-10-15T02:00:00Z");
-    good.saveRun();
-    const busy = makeRun([11], {}, repo);
-    busy.write("11/handin-1.json", { round: 1 });
-    expect(tackle("queue", repo).next).toBe("land");
-    const broken = makeRun([11], {}, repo);
-    merged(broken);
-    broken.run.landing = landing("2026-10-15T01:00:00Z", { pr: "x" });
-    broken.saveRun();
-    const q = tackle("queue", repo);
-    expect(q.next).toBe("fix-invalid");
-    expect(q.invalid.map((i) => i.runDir)).toEqual([broken.dir]);
-    expect(tackle("queue", join(root, "no-such-repo")).error).toMatch(/missing/);
+  test("simultaneous landers produce one holder per repo, with checked, repeatable release", async (t) => {
+    const { cwd, env, runsDir, cli, reject } = fixture(t);
+    const contenders = Array.from({ length: 6 }, (_, i) => `lander-${i}`);
+    const results = await Promise.allSettled(
+      contenders.map((id, i) =>
+        promisify(execFile)(
+          process.execPath,
+          [script, "claim", i % 2 ? repo.toUpperCase() : repo, id, "--runs-dir", runsDir],
+          { cwd, env, encoding: "utf8" },
+        ),
+      ),
+    );
+    const wins = results.filter((r) => r.status === "fulfilled");
+    assert.equal(wins.length, 1, JSON.stringify(results));
+    const { by } = JSON.parse(wins[0].value.stdout);
+    assert.ok(contenders.includes(by));
+    for (const result of results.filter((r) => r.status === "rejected")) {
+      assert.equal(result.reason.code, 1);
+      assert.ok(result.reason.stderr.includes(`held by ${by}`), result.reason.stderr);
+    }
+    assert.ok(existsSync(join(runsDir, "_tackle-queue.sqlite")));
+    assert.equal(cli("claim", repo, by).claimed, true);
+    assert.equal(cli("claim", "org/other", "other").claimed, true);
+    reject(["release", repo, "other"], new RegExp(`held by ${by}, not other`));
+    reject(["claim", repo, "other"], new RegExp(`held by ${by}`));
+    assert.equal(cli("release", repo, by).released, true);
+    assert.equal(cli("release", repo, by).released, false);
+    assert.equal(cli("claim", repo, "other").claimed, true);
   });
 
-  test("one lander holds a repo at a time", () => {
-    const repo = join(root, "repo-lock");
-    mkdirSync(repo);
-    expect(tackle("claim", repo, "lander-a").claimed).toBe(true);
-    expect(tackle("claim", repo, "lander-a").claimed).toBe(true);
-    expect(tackle("claim", repo, "lander-b").error).toMatch(/held by lander-a/);
-    expect(tackle("release", repo, "lander-b").error).toMatch(/held by lander-a, not lander-b/);
-    expect(tackle("release", repo, "lander-a").released).toBe(true);
-    expect(tackle("claim", repo, "lander-b").claimed).toBe(true);
+  test("unavailable node:sqlite fails cleanly without writing state", (t) => {
+    const { cwd, env } = fixture(t);
+    for (const args of [
+      ["init", "--run", "missing", "--json", "{}"],
+      ["claim", repo, "lander"],
+    ]) {
+      const result = spawnSync(process.execPath, ["--no-experimental-sqlite", script, ...args], {
+        cwd,
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /node:sqlite unavailable/);
+      assert.doesNotMatch(result.stderr, /ERR_UNKNOWN_BUILTIN_MODULE|\n\s+at /);
+      assert.equal(result.stdout, "");
+      assert.deepEqual(readdirSync(cwd), []);
+    }
   });
 
-  test("renders an approved landing on the cover", () => {
-    const r = makeRun([11]);
-    merged(r);
-    r.run.landing = landing("2026-10-15T01:00:00Z");
-    r.saveRun();
-    const html = readFileSync(execFileSync(process.execPath, [SCRIPT, "render", r.dir], { encoding: "utf8" }).trim(), "utf8");
-    expect(html).toMatch(/1 issue verified and approved to land on main/);
-    expect(html).toMatch(/waits its turn in the lander's queue/);
-    expect(html).toMatch(/<dt>Landing PR<\/dt><dd><a href="https:\/\/github\.com\/example-org\/sample-app\/pull\/200"/);
-  });
-
-  test("renders a merged deck with generic reviewer labels and no hardcoded account names", () => {
-    const r = makeRun([11]);
-    r.write("11/handin-1.json", handin(1, sha("a")));
-    const reviewUrl = "https://github.com/example-org/sample-app/pull/101#pullrequestreview-123";
-    r.write("11/review-1.json", review(1, sha("a"), "PASS", [], [{ name: "gates", result: "pass" }], { reviewUrl }));
-    merged(r);
-    r.run.landing = landing("2026-10-15T01:00:00Z");
-    r.run.final = {
-      pr: 200,
-      url: "https://github.com/example-org/sample-app/pull/200",
-      commit: sha("f"),
-      finishedAt: "2026-10-15T01:30:00Z",
-    };
-    r.saveRun();
-
-    const html = readFileSync(execFileSync(process.execPath, [SCRIPT, "render", r.dir], { encoding: "utf8" }).trim(), "utf8");
-    expect(html).toContain("Every issue passed pstack verification, was approved by the reviewer account, and landed through one PR.");
-    expect(html).toContain(`<a href="${reviewUrl}" target="_blank" rel="noopener">PR review</a>`);
-    expect(html).not.toMatch(/approved as [a-z0-9-]+/i);
-    expect(html).not.toMatch(/(?<!#)\b[a-z]{4,}\d{2,}\b/i);
-  });
-});
-
-describe("tackle skill packaging and privacy", () => {
-  test("all skill files use LF endings and contain no private accounts, home paths, or workrex mentions", () => {
-    const files = walkFiles(SKILL_DIR);
-    expect(files.length).toBeGreaterThanOrEqual(4);
+  test("skill files have LF endings and contain no private accounts, home paths, or obsolete state instructions", () => {
+    const files = readdirSync(skill, { withFileTypes: true, recursive: true }).filter((entry) => entry.isFile());
+    assert.ok(files.length >= 4);
     for (const file of files) {
-      const text = readFileSync(file, "utf8");
-      expect(text.includes("\r"), `${file} contains CR`).toBe(false);
-      expect(text, `${file} names a private account`).not.toMatch(/(?<!#)\b[a-z]{4,}\d{2,}\b/i);
-      expect(text, `${file} names a local home or drive path`).not.toMatch(/(?:^|[\s"'`(])(?:[A-Z]:[\\/]|\/Users\/|\/home\/)/);
-      expect(text, `${file} references workrex`).not.toMatch(/workrex/i);
-      expect(text, `${file} references loose skills path`).not.toMatch(/(?:~|\$HOME)\/\.agents\/skills\/tackle/);
+      const text = readFileSync(join(file.parentPath, file.name), "utf8");
+      assert.doesNotMatch(text, /\r/);
+      assert.doesNotMatch(text, /(?<!#)\b[a-z]{4,}\d{2,}\b/i);
+      assert.doesNotMatch(text, /(?:^|[\s"'`(])(?:[A-Z]:[\\/]|\/Users\/|\/home\/)/);
+      assert.doesNotMatch(text, /workrex/i);
+      assert.doesNotMatch(text, /(?:~|\$HOME)\/\.agents\/skills\/tackle/);
+      if (file.name.endsWith(".md"))
+        assert.doesNotMatch(
+          text,
+          /\.agents\/tackle|run\.json|handin-.*\.json|review-.*\.json|decisions\.tsv|lander\.lock/,
+        );
     }
   });
 
-  test("SKILL.md and briefs.md document config keys, placeholders, bundled paths, and lane cleanup", () => {
-    const skillMd = readFileSync(join(SKILL_DIR, "SKILL.md"), "utf8");
-    expect(skillMd).toContain("github.author");
-    expect(skillMd).toContain("github.reviewer");
-    expect(skillMd).toContain("<skill>/scripts/tackle.mjs");
-    expect(skillMd).toContain("lane worktrees --prune --lanes");
-    expect(skillMd).toContain("pstack:poteto-agent");
-
-    const briefsMd = readFileSync(join(SKILL_DIR, "briefs.md"), "utf8");
-    expect(briefsMd).toContain("<author>");
-    expect(briefsMd).toContain("<reviewer>");
-    expect(briefsMd).toContain("<skill>/formats.md");
+  test("operator and owner instructions cover accounts, built-in commands, cleanup, and forensic export", () => {
+    const guide = readFileSync(join(skill, "SKILL.md"), "utf8");
+    for (const phrase of [
+      "github.author",
+      "github.reviewer",
+      "<skill>/scripts/tackle.mjs",
+      "lane worktrees --prune --lanes",
+      "pstack:poteto-agent",
+      "/pstack-monitor --export",
+      "--runs-dir",
+    ])
+      assert.ok(guide.includes(phrase), phrase);
+    const briefs = readFileSync(join(skill, "briefs.md"), "utf8");
+    for (const phrase of [
+      "<author>",
+      "<reviewer>",
+      "<skill>/formats.md",
+      "show-me-your-work/scripts/log.sh",
+      "handin --run",
+    ])
+      assert.ok(briefs.includes(phrase), phrase);
   });
-});
+
+  test("provisional watcher links are enriched on handin and landing, corrupt unrelated DBs do not stall queue, and cross-agent re-block + duplicate retries succeed", (t) => {
+    const { env, runsDir, plan, cli } = fixture(t);
+    const r = plan("enrich");
+    r.init();
+    // Simulate watch-pr calling link --if-unlinked before handin 1.
+    linkPullRequest({ ...r.scope, repo, prNum: 101, ifUnlinked: true });
+    const provisional = readRun(r.scope).pr_links.find((l) => l.pr_num === 101);
+    assert.equal(provisional.kind, "direct");
+    assert.equal(provisional.issue_num, null);
+
+    // Owner submits handin 1 and replacement agent with no leaf retries identically.
+    r.send(handin(1, { pr: 101, head: sha("a") }));
+    const enriched = readRun(r.scope).pr_links.find((l) => l.pr_num === 101 && l.round === 1);
+    assert.equal(enriched.kind, "issue");
+    assert.equal(enriched.issue_num, 11);
+    assert.equal(enriched.branch, "tackle/demo/11");
+    assert.equal(enriched.head_sha, sha("a"));
+    assert.equal(enriched.writer_agent_id, provisional.writer_agent_id);
+
+    const retryEnv = { ...env, PSTACK_RUNS_DIR: runsDir, PSTACK_AGENT_ID: "replacement-owner" };
+    const retried = execFileSync(process.execPath, [script, ...r.write("handin", 11, handin(1, { pr: 101, head: sha("a") }))], {
+      env: retryEnv,
+      encoding: "utf8",
+    });
+    assert.equal(JSON.parse(retried).next, "verify");
+
+    r.verdict(review(1, "PASS", [], { head: sha("a") }));
+    r.update(...merge(11, 101));
+
+    // Simulate watch-pr linking landing PR #200 before --landing-json.
+    linkPullRequest({ ...r.scope, repo, prNum: 200, ifUnlinked: true });
+    r.update("--landing-json", JSON.stringify(landing()));
+    const landLink = readRun(r.scope).pr_links.find((l) => l.pr_num === 200 && l.round === 1);
+    assert.equal(landLink.kind, "landing");
+    assert.equal(landLink.head_sha, sha("e"));
+    assert.equal(landLink.branch, r.spec.branch);
+
+    // Two agents: lander blocks with X, coordinator unblocks, lander re-blocks with same X.
+    const asAgent = (agentId, ...args) =>
+      JSON.parse(
+        execFileSync(process.execPath, [script, ...r.command("update", ...args)], {
+          env: { ...env, PSTACK_RUNS_DIR: runsDir, PSTACK_AGENT_ID: agentId },
+          encoding: "utf8",
+        }),
+      );
+    assert.equal(asAgent("lander-a", "--block-landing", "CI red").next, "await-human");
+    // Resubmitting --landing-json must preserve existing blocked reason.
+    assert.equal(asAgent("coord-a", "--landing-json", JSON.stringify(landing())).next, "await-human");
+    assert.equal(asAgent("coord-a", "--unblock-landing").next, "await-lander");
+    assert.equal(asAgent("lander-a", "--block-landing", "CI red").next, "await-human");
+
+    // Corrupt zero-byte unrelated run.sqlite under runsDir must not poison queue.
+    const corruptDir = join(runsDir, "corrupt-other");
+    mkdirSync(corruptDir, { recursive: true });
+    writeFileSync(join(corruptDir, "run.sqlite"), "");
+    const q = cli("queue", repo);
+    assert.equal(q.next, "stopped");
+    assert.equal(q.runId, "enrich");
+  });
+}

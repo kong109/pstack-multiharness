@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -130,4 +130,24 @@ if (process.versions.bun) {
       assert.deepEqual(leaf(), []);
     });
   }
+
+  test("a standalone copy without poteto-mode falls back to TSV and a symlinked skill still finds the ledger", (t) => {
+    const { cwd, options, leaf } = fixture(t);
+    const alone = mkdtempSync(join(tmpdir(), "pstack-standalone-"));
+    t.after(() => rmSync(alone, { recursive: true, force: true }));
+    const copied = join(alone, "show-me-your-work", "scripts", "log.sh");
+    mkdirSync(dirname(copied), { recursive: true });
+    copyFileSync(log, copied);
+    execFileSync("bash", [copied, "-", ...start], options);
+    const file = readFileSync(join(cwd, "decisions.tsv"), "utf8");
+    assert.ok(file.startsWith(header));
+    assert.deepEqual(file.slice(header.length).trimEnd().split("\t").slice(1), start);
+    assert.deepEqual(leaf(), []);
+
+    const linkedSkill = join(alone, "linked-skill");
+    symlinkSync(dirname(dirname(log)), linkedSkill);
+    execFileSync("bash", [join(linkedSkill, "scripts", "log.sh"), "-", "check", "via symlink", "physical path", "ref", "pass"], options);
+    assert.equal(leaf().length, 1);
+    assert.equal(leaf()[0].decision, "via symlink");
+  });
 }

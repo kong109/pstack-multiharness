@@ -18,7 +18,13 @@ function script_contract(script, runner, T, first, n,    kind, count, i) {
     else if (runner != "node") return 0
   }
   count = n - first + 1
-  if (kind == "log") return count == 6 && safe_path(T[first])
+  if (kind == "log") {
+    if (count == 7 && T[first] == "--tsv-out") return safe_path(T[first + 1])
+    if (count == 8 && T[first] == "--run" && T[first + 1] ~ /^[A-Za-z0-9._-]+$/ && T[first + 1] != "." && T[first + 1] != "..") {
+      return safe_path(T[first + 2])
+    }
+    return count == 6 && safe_path(T[first])
+  }
   if (kind == "transcript") {
     return (count == 2 || count == 3) && safe_path(T[first]) && T[first + 1] != "" \
       && (count == 2 || safe_path(T[first + 2]))

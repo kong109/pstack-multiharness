@@ -22,16 +22,30 @@ shift
 # The ledger sorts by timestamp, then ID. Keep milliseconds so consecutive
 # decisions in the same second stay in order, including a leading start row.
 if [ "$tsv_out" != 1 ] && ts=$(node -e 'require("node:sqlite"); console.log(new Date().toISOString())' 2>/dev/null </dev/null); then
-	ledger="$(dirname "$0")/../../poteto-mode/scripts/ledger.mjs"
-	saved=$(NODE_NO_WARNINGS=1 node "$ledger" record decision ${run_id:+"--run=$run_id"} \
-		--ts="$ts" --phase="$1" --decision="$2" --why="$3" --evidence="$4" --result="$5" </dev/null)
-	# record resolves the run and prints nothing outside one. A null result
-	# means the ledger could write neither the leaf nor its worktree copy.
-	case "$saved" in
-		'') ;;
-		null) exit 1 ;;
-		*) exit 0 ;;
-	esac
+	script_path="$0"
+	if [ -L "$script_path" ] && command -v readlink >/dev/null 2>&1; then
+		while [ -L "$script_path" ]; do
+			script_dir=$(cd -P "$(dirname "$script_path")" && pwd)
+			script_target=$(readlink "$script_path")
+			case "$script_target" in
+				/*) script_path="$script_target" ;;
+				*) script_path="$script_dir/$script_target" ;;
+			esac
+		done
+	fi
+	script_dir=$(cd -P "$(dirname "$script_path")" && pwd)
+	ledger="$script_dir/../../poteto-mode/scripts/ledger.mjs"
+	if [ -f "$ledger" ]; then
+		saved=$(NODE_NO_WARNINGS=1 node "$ledger" record decision ${run_id:+"--run=$run_id"} \
+			--ts="$ts" --phase="$1" --decision="$2" --why="$3" --evidence="$4" --result="$5" </dev/null)
+		# record resolves the run and prints nothing outside one. A null result
+		# means the ledger could write neither the leaf nor its worktree copy.
+		case "$saved" in
+			'') ;;
+			null) exit 1 ;;
+			*) exit 0 ;;
+		esac
+	fi
 fi
 
 if [ "$logfile" = - ]; then

@@ -54,12 +54,17 @@ A run is one agent conversation, including its later turns and any summary of it
 
 In a pstack run, `scripts/log.sh` writes only to the `decisions` table in the active agent's SQLite [Leaf DB](../poteto-mode/references/ledger.md). The rows merge upward into the parent and root Run DBs at wrap-up. Pass `-` for `<logfile>` or name a fallback path. To override `PSTACK_RUN` or `.pstack/run.json`, put `--run <id>` before `<logfile>`.
 
-Outside a run or without `node:sqlite`, the helper appends to `<logfile>` and writes the header on first use. Here `-` means `decisions.tsv`. To force TSV only, put `--tsv-out` before the path or set `PSTACK_DECISIONS_TSV=1`.
+Outside a run or without `node:sqlite`, the helper appends to `<logfile>` and writes the header on first use. Here `-` means `decisions.tsv`. That fallback file is already the TSV; do not run `export-decisions` over it. To force TSV only, put `--tsv-out` before the path or set `PSTACK_DECISIONS_TSV=1`.
 
-For a PR or terminal review, export the current trail on demand. The script path is relative to this skill. Add `--run <id>` to select another run or `--agent <id>` to limit the export to one subtree.
+During an active SQLite run, export the current trail on demand for a PR or terminal review. Write to a temporary file first so an error or missing SQLite runtime never truncates an existing file. The script path is relative to this skill. Add `--run <id>` to select another run or `--agent <id>` to limit the export to one subtree.
 
 ```sh
-node ../poteto-mode/scripts/ledger.mjs export-decisions --tsv > decisions.tsv
+tmp=$(mktemp)
+if node ../poteto-mode/scripts/ledger.mjs export-decisions --tsv > "$tmp" && [ -s "$tmp" ]; then
+  mv "$tmp" decisions.tsv
+else
+  rm -f "$tmp"
+fi
 ```
 
 Keep the TSV out of Git unless a reviewer needs the trail to trust the result.

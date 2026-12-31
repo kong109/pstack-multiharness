@@ -40,7 +40,7 @@ Read [references/state-schema.md](references/state-schema.md) before writing `st
 ## Step 3: Start the server and choose the wait mode
 
 1. Read [the harness loop](references/harness-loop.md) **before opening the page**. Create a new session directory outside Git. Write the initial `state.json` atomically with `lastProcessedSeq: 0`. When resuming, keep the existing state and inbox.
-2. Run `scripts/grill-server.mjs --dir <session-dir>` as a persistent background server. Wait for `GRILL_SERVER_READY http://127.0.0.1:<port>/`, open the URL and share it in a progress update. Tell the user they can keep answering while you process each card.
+2. Run `scripts/grill-server.mjs --dir <session-dir>` as a persistent background server. Wait for `GRILL_SERVER_READY http://127.0.0.1:<port>/`, open the URL and share it in a progress update. Tell the user they can keep answering while you process each card. **You own this server.** Record its task handle or process ID, and take it offline yourself as soon as intent is aligned (Step 5).
 3. Start one `scripts/wait-answer.mjs --dir <session-dir> --after <lastProcessedSeq>` immediately. The **server** always runs in the background. The **waiter** depends on the harness.
 
 **Codex and any runtime without proven automatic wakeups must keep the current turn active.** Block on the waiter with a finite timeout. If the tool yields a session ID, resume that command until it exits. On timeout, renew the wait immediately at the same cursor. A background process can receive an answer without ever waking the agent. Only yield the turn when this harness actually resumes the agent on task completion and the waiter is armed.
@@ -56,14 +56,14 @@ A round groups related questions for display. **Never wait for the rest of a rou
 5. Publish immediately through the server. It merges into fresh state, advances `lastProcessedSeq` with the edit and pushes the update to the page. Never replace live `state.json` from a snapshot. Recover failed writes before advancing. The waiter's `lastSeq` is the highest **received**, which can exceed the highest **processed**.
 6. Drain every remaining event and immediately re-arm one waiter after the highest contiguous processed sequence. Submissions during processing are already in the inbox. Keep listening during final review too. Use brief progress updates for meaningful changes without interrupting the user for acknowledgments.
 
-## Step 5: Confirm alignment, clean up, and write docs
+## Step 5: Confirm alignment, take the server offline, and write docs
 
 When every branch is settled, no card is `open`, `submitted` or `clarifying`, and the inbox is fully processed, summarize the decisions and request **explicit confirmation in chat**. Use a nonterminal chat prompt on blocking runtimes. The page shows `awaiting-confirmation`. A final Submit, an empty queue and a timeout each leave the interview active.
 
-Keep accepting revisions until the user confirms or cancels. A revision reopens the interview and requires fresh confirmation. Before accepting sign-off, check the latest state and inbox for new events and verify that the user confirmed the current decisions. On explicit cancellation, stop both processes and skip the documentation step. Preserve the session files.
+Keep accepting revisions until the user confirms or cancels. A revision reopens the interview and requires fresh confirmation. Before accepting sign-off, check the latest state and inbox for new events and verify that the user confirmed the current decisions. A chat instruction to go ahead and build from the settled decisions counts as confirmation. On explicit cancellation, take the server offline as below and skip the documentation step. Preserve the session files.
 
 Once confirmed:
-1. Terminate the background `grill-server.mjs` daemon and any running `wait-answer.mjs` task so no orphan processes stay bound.
+1. **Take the server offline before anything else**, including docs, issues and implementation. Stop any running `wait-answer.mjs` task and the `grill-server.mjs` you started, then check that the URL no longer responds, using the [shutdown commands](references/harness-loop.md#take-the-server-offline). Never leave the page up for reference or for the user to close. Stop only this session's processes, because other interviews may be running. Tell the user the page is offline and where the session files are.
 2. Apply the agreed documentation updates:
    - **Glossary** (`CONTEXT.md` or `GLOSSARY.md`; create `GLOSSARY.md` lazily only if the repo has none and terms were resolved): tight 1-2 sentence definitions plus `_Avoid_` synonyms, completely free of implementation details.
    - **Decisions / ADRs** (`docs/decisions/` or `docs/adr/`, matching the repo's existing convention): record an ADR only when all three hold: **hard to reverse**, **surprising without context**, and **the result of a real trade-off**.

@@ -1,0 +1,1 @@
+`align-intent` now makes the agent that opened the interview page take its server offline as soon as intent is aligned, before docs or code, and check that the page no longer responds. Telling the agent to go ahead counts as confirmation. Servers were being left running after interviews ended.

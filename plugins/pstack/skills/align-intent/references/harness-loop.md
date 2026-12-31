@@ -83,4 +83,22 @@ Publish each edit before working on the next one. After draining the result, re-
 
 `awaiting-confirmation` means the cards are settled and the current inbox is drained. Summarize the settled choices and ask for explicit chat confirmation once for that revision. In Codex, use a nonterminal user-input tool and continue renewing the blocking waiter. A chat confirmation request is separate from collecting browser answers.
 
-Before closing, check the current state and inbox again. A newer event takes priority over confirmation of an earlier version. Process revisions and request fresh confirmation once settled. On explicit confirmation of the current decisions or cancellation, stop any active waiter and the server using the recorded task handles (`TaskStop`, `manage_task`, or the recorded process IDs). For a detached server you started, use `kill "$(cat "$SESSION_DIR/server.pid")"`. Keep the session files. Only confirmed decisions proceed to the documentation step.
+Before closing, check the current state and inbox again. A newer event takes priority over confirmation of an earlier version. Process revisions and request fresh confirmation once settled. On explicit confirmation of the current decisions or cancellation, take the server offline at once. Only confirmed decisions proceed to the documentation step.
+
+### Take the server offline
+
+The agent that started the server stops it, before writing docs or code. A detached server outlives the agent's turn and session, so nothing else will.
+
+1. Stop any active waiter by its recorded task handle (`TaskStop`, `manage_task`, or its process ID).
+2. Stop a managed server by its task handle. For a detached server, run this with the actual session directory, since shell variables may not survive between calls:
+
+```sh
+URL="http://127.0.0.1:$(cat "$SESSION_DIR/port.txt")"
+kill "$(cat "$SESSION_DIR/server.pid")"
+sleep 1
+curl --silent --max-time 2 --output /dev/null "$URL/" && echo "STILL ONLINE" || echo "OFFLINE"
+```
+
+3. Continue only on `OFFLINE`. On `STILL ONLINE`, find the process whose command line names this `--dir`, stop that one, and check again. Never use `pkill` or a name match, which would end other interviews.
+
+Keep the session files. To reopen the interview later, start the server again on the same directory.

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -20,6 +20,7 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const skillRoot = join(repoRoot, "plugins/pstack/skills/remote-lanes");
 const scriptsDir = join(skillRoot, "scripts");
 const templatesDir = join(skillRoot, "templates");
+const ledger = join(skillRoot, "../poteto-mode/scripts/ledger.mjs");
 const pollScript = join(scriptsDir, "poll.sh");
 const remoteRexScript = join(scriptsDir, "remote-rex.sh");
 const waitLatenessScript = join(scriptsDir, "wait-lateness.py");
@@ -123,9 +124,7 @@ describe("poll.sh behavior", () => {
   function setupPollSandbox({
     laneStatusOutput,
     captureByHandle = {},
-    localFiles = {},
-    sshHosts = {},
-    failSshHosts = new Set(),
+    events = [],
     ghState = null,
     stateDirName = "state",
   }) {
@@ -141,14 +140,6 @@ describe("poll.sh behavior", () => {
     mkdirSync(binDir, { recursive: true });
     mkdirSync(projDir, { recursive: true });
     mkdirSync(localHome, { recursive: true });
-
-    if (Object.keys(localFiles).length > 0) {
-      const localLanesDir = join(localHome, "lanes");
-      mkdirSync(localLanesDir, { recursive: true });
-      for (const [name, body] of Object.entries(localFiles)) {
-        writeFileSync(join(localLanesDir, name), body, "utf8");
-      }
-    }
 
     if (ghState !== null) {
       writeFileSync(ghStatePath, JSON.stringify(ghState), "utf8");
@@ -229,41 +220,16 @@ exit 1
 `,
     );
 
-    const homesDir = join(root, "remote-homes");
-    mkdirSync(homesDir, { recursive: true });
-    for (const [host, files] of Object.entries(sshHosts)) {
-      const lanesDir = join(homesDir, host, "lanes");
-      mkdirSync(lanesDir, { recursive: true });
-      for (const [name, body] of Object.entries(files)) {
-        writeFileSync(join(lanesDir, name), body, "utf8");
-      }
-    }
-
-    const failListPath = join(root, "fail-hosts.txt");
-    writeFileSync(failListPath, [...failSshHosts].join("\n") + "\n", "utf8");
-
-    writeExecutable(
-      join(binDir, "ssh"),
-      `#!/usr/bin/env bash
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -o) shift 2 ;;
-    *) break ;;
-  esac
-done
-host="$1"
-shift
-if grep -qxF "$host" ${JSON.stringify(failListPath)} 2>/dev/null; then
-  exit 255
-fi
-fake_home=${JSON.stringify(homesDir)}"/$host"
-mkdir -p "$fake_home"
-HOME="$fake_home" "$@"
-`,
-    );
-
-    const env = { ...process.env, HOME: localHome, PATH: `${binDir}:${process.env.PATH}` };
-    return { root, binDir, stateDir, projDir, localHome, captureLog, laneGate, ghLog, ghStatePath, homesDir, env };
+    const env = {
+      ...process.env, HOME: localHome, PATH: `${binDir}:${process.env.PATH}`,
+      PSTACK_RUN: "wave", PSTACK_RUNS_DIR: join(root, "runs"), PSTACK_AGENT: "", PSTACK_AGENT_ID: "",
+    };
+    const record = (handle, kind, detail = "", host = "local") =>
+      execFileSync("node", [ledger, "status", handle, kind, detail, "--host", host, "--agent", handle], {
+        cwd: projDir, env,
+      });
+    for (const event of events) record(...event);
+    return { root, binDir, stateDir, projDir, localHome, captureLog, laneGate, ghLog, ghStatePath, record, env };
   }
 
   function openPr(overrides = {}) {
@@ -335,6 +301,20 @@ HOME="$fake_home" "$@"
 
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  async function killUnreapedWatcher(sb, pid) {
+    process.kill(pid, "SIGKILL");
+    const stat = () => spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+    if (stat().error?.code === "EPERM") {
+      // Sandboxed macOS can forbid ps. Supply only the unreaped child's status.
+      writeExecutable(join(sb.binDir, "ps"), `#!/bin/sh
+[ "$*" = "-o stat= -p ${pid}" ] || exit 1
+echo Z
+`);
+      return;
+    }
+    await until(() => stat().stdout.trim().startsWith("Z"), "the killed watcher to stay unreaped");
+  }
+
   function ageHeartbeat(sb, seconds) {
     const hbPath = join(sb.stateDir, "poll-heartbeat");
     const [ts, interval, pid, ...rest] = readFileSync(hbPath, "utf8").trim().split(/\s+/);
@@ -395,28 +375,22 @@ exec "$real" "$@"
     return gate;
   }
 
-  test("detects new lines in remote ~/lanes/*.status files and prints diff", () => {
+  test("a cached remote milestone stays visible during a failed live pull", () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\nwave-1@host-a working 1m\n",
-      sshHosts: { "host-a": { "wave-1.status": "START\n" } },
+      events: [["wave-1", "START", "", "host-a"]],
     });
-
-    const first = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-a"], {
-      env: sb.env,
-      encoding: "utf8",
-    });
+    const first = runWatcher(sb, ["1", "1", "host-a"]);
     expect(first.status).toBe(0);
     expect(first.stdout).toContain("CHANGED at ");
-    expect(first.stdout).toContain("> host-a:wave-1.status START");
-
-    writeFileSync(join(sb.homesDir, "host-a/lanes/wave-1.status"), "START\nLANDING https://example.test/pr/1\n", "utf8");
-    const second = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-a"], {
-      env: sb.env,
-      encoding: "utf8",
-    });
+    expect(first.stdout).toContain("> host-a:wave-1 START");
+    expect(first.stdout).toContain("> UNREACHABLE host-a never");
+    sb.record("wave-1", "LANDING", "https://example.test/pr/1", "host-a");
+    const second = runWatcher(sb, ["1", "1", "host-a"]);
     expect(second.status).toBe(0);
-    expect(second.stdout).toContain("> host-a:wave-1.status LANDING https://example.test/pr/1");
-    expect(second.stdout).not.toContain("> host-a:wave-1.status START");
+    expect(second.stdout).toContain("> host-a:wave-1 LANDING https://example.test/pr/1");
+    expect(second.stdout).not.toContain("host-a:wave-1 START");
+    expect(second.stdout).not.toContain("UNREACHABLE");
   });
 
   test("reports WAITING for both plain rows and rows with a (branch) or ((detached)) column", () => {
@@ -553,18 +527,18 @@ exec "$real" "$@"
     ]);
   });
 
-  test("reports UNREACHABLE when ssh fails", () => {
+  test("without an active run the poller still reports waiting lanes and dialogs", () => {
     const sb = setupPollSandbox({
-      laneStatusOutput: "NAME STATUS AGE\n",
-      failSshHosts: new Set(["host-down"]),
+      laneStatusOutput: "NAME STATUS AGE\nwave-1@host-a waiting 1m\n",
+      captureByHandle: { "wave-1": "Enter to confirm" },
     });
-
-    const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1", "host-down"], {
-      env: sb.env,
-      encoding: "utf8",
-    });
+    delete sb.env.PSTACK_RUN;
+    const res = runWatcher(sb, ["1", "1", "host-a"]);
     expect(res.status).toBe(0);
-    expect(res.stdout).toContain("> UNREACHABLE host-down");
+    expect(res.stdout).toContain("> wave-1@host-a waiting");
+    expect(res.stdout).toContain("> wave-1 dialog");
+    expect(res.stdout).not.toContain("UNREACHABLE");
+    expect(existsSync(sb.env.PSTACK_RUNS_DIR)).toBe(false);
   });
 
   test("matches prefix literally and skips header rows", () => {
@@ -612,31 +586,21 @@ exec "$real" "$@"
     expect(zero.stdout).toMatch(/^NO CHANGE after 0m at \d{2}:\d{2}\nNOT WATCHING NOW\./);
   });
 
-  test("reads local ~/lanes/*.status files without an SSH host and wakes on new lines", () => {
+  test("wakes on a new local milestone without a remote host", () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-local.status": "START\n" },
+      events: [["wave-local", "START"]],
     });
 
-    const first = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
-      env: sb.env,
-      encoding: "utf8",
-    });
+    const first = runWatcher(sb, ["1", "1"]);
     expect(first.status).toBe(0);
-    expect(first.stdout).toContain("> local:wave-local.status START");
-
-    writeFileSync(
-      join(sb.localHome, "lanes", "wave-local.status"),
-      "START\nDONE\n",
-      "utf8",
-    );
-    const second = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
-      env: sb.env,
-      encoding: "utf8",
-    });
+    expect(first.stdout).toContain("> local:wave-local START");
+    sb.record("wave-local", "DONE");
+    const second = runWatcher(sb, ["1", "1"]);
     expect(second.status).toBe(0);
-    expect(second.stdout).toContain("> local:wave-local.status DONE");
-    expect(second.stdout).not.toContain("> local:wave-local.status START");
+    expect(second.stdout).toContain("> local:wave-local DONE");
+    expect(second.stdout).not.toContain("> local:wave-local START");
+    expect(existsSync(join(sb.localHome, "lanes"))).toBe(false);
   });
 
   test("collects PR URLs under PRS: and wakes when a PR transitions from queued to dropped", () => {
@@ -666,10 +630,10 @@ exec "$real" "$@"
     };
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: {
-        "wave-1.status":
-          "PR https://github.com/org/app/pull/42\nLANDING https://github.com/org/app/pull/42\n",
-      },
+      events: [
+        ["wave-1", "PR", "https://github.com/org/app/pull/42"],
+        ["wave-1", "LANDING", "https://github.com/org/app/pull/42"],
+      ],
       ghState: {
         graphqlByKey: { "org/app#42": queuedPr },
         runsByRepo: {
@@ -734,7 +698,7 @@ exec "$real" "$@"
   test("never invokes gh when status lines contain no pull request URL", () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\nwave-1 waiting 1m\n",
-      localFiles: { "wave-1.status": "START\nDONE\n" },
+      events: [["wave-1", "START"], ["wave-1", "DONE"]],
     });
 
     const res = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
@@ -745,7 +709,7 @@ exec "$real" "$@"
     expect(existsSync(sb.ghLog)).toBe(false);
   });
 
-  test("reads only status files that start with the handle prefix, on this machine and over SSH", () => {
+  test("filters local and remote events by handle prefix before querying GitHub", () => {
     const openPr = (number) => ({
       number,
       url: `https://github.com/org/app/pull/${number}`,
@@ -762,16 +726,12 @@ exec "$real" "$@"
     });
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: {
-        "wave-1.status": "PR https://github.com/org/app/pull/1\n",
-        "other-1.status": "PR https://github.com/org/app/pull/2\n",
-      },
-      sshHosts: {
-        "host-a": {
-          "wave-2.status": "PR https://github.com/org/app/pull/3\n",
-          "other-2.status": "PR https://github.com/org/app/pull/4\n",
-        },
-      },
+      events: [
+        ["wave-1", "PR", "https://github.com/org/app/pull/1"],
+        ["other-1", "PR", "https://github.com/org/app/pull/2"],
+        ["wave-2", "PR", "https://github.com/org/app/pull/3", "host-a"],
+        ["other-2", "PR", "https://github.com/org/app/pull/4", "host-a"],
+      ],
       ghState: {
         graphqlByKey: {
           "org/app#1": openPr(1),
@@ -787,8 +747,8 @@ exec "$real" "$@"
       encoding: "utf8",
     });
     expect(res.status).toBe(0);
-    expect(res.stdout).toContain("> local:wave-1.status PR https://github.com/org/app/pull/1");
-    expect(res.stdout).toContain("> host-a:wave-2.status PR https://github.com/org/app/pull/3");
+    expect(res.stdout).toContain("> local:wave-1 PR https://github.com/org/app/pull/1");
+    expect(res.stdout).toContain("> host-a:wave-2 PR https://github.com/org/app/pull/3");
     expect(res.stdout).not.toContain("other-");
     expect(res.stdout).toContain("> pr org/app#1 ");
     expect(res.stdout).toContain("> pr org/app#3 ");
@@ -824,7 +784,7 @@ exec "$real" "$@"
       writeFileSync(sb.ghStatePath, JSON.stringify({ graphqlByKey: { "org/app#42": value } }), "utf8");
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-1.status": "CODE-READY https://github.com/org/app/pull/42 abc1234\n" },
+      events: [["wave-1", "CODE-READY", "https://github.com/org/app/pull/42 abc1234"]],
       ghState: { graphqlByKey: { "org/app#42": pr({}) } },
     });
 
@@ -913,7 +873,7 @@ exec "$real" "$@"
     const line = (head, retried = "") => `pr org/app#42 state=open head=${head} ci=pending review=required queue=none${retried}`;
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-1.status": "CODE-READY https://github.com/org/app/pull/42 abc1234\n" },
+      events: [["wave-1", "CODE-READY", "https://github.com/org/app/pull/42 abc1234"]],
       ghState: { graphqlByKey: { "org/app#42": pending("abc1234") } },
     });
     const seed = runWatcher(sb, ["1", "1"]);
@@ -972,7 +932,7 @@ exec "$real" "$@"
 
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-a.status": "STARTED\n" },
+      events: [["wave-a", "START"]],
     });
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
     const sleepGate = holdSleep(sb, "7");
@@ -980,7 +940,7 @@ exec "$real" "$@"
     await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
     const blocker = join(sb.stateDir, `poll-prev.tmp.${watcher.child.pid}`);
     mkdirSync(blocker);
-    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    sb.record("wave-a", "DONE");
     rmSync(sleepGate);
     expect(await watcher.exited).toBe(1);
     expect(watcher.stdout).toMatch(
@@ -993,7 +953,7 @@ exec "$real" "$@"
     rmSync(blocker, { recursive: true });
     const again = runWatcher(sb, ["1", "1"]);
     expect(again.stdout).toMatch(/^CHANGED at /);
-    expect(again.stdout).toContain("> local:wave-a.status DONE");
+    expect(again.stdout).toContain("> local:wave-a DONE");
   }, 60000);
 
   test("--check reports missing heartbeat and stale state after normal exits", () => {
@@ -1050,7 +1010,7 @@ exec "$real" "$@"
   test("while a watcher runs, --check reports LIVE and a second watcher prints ALREADY WATCHING", async () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-1.status": "START\n" },
+      events: [["wave-1", "START"]],
     });
 
     const seed = spawnSync("bash", [pollScript, sb.stateDir, sb.projDir, "wave-", "1", "1"], {
@@ -1146,7 +1106,7 @@ exec "$real" "$@"
     const newHead = { headRefOid: "def5678000000000000000000000000000000000" };
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-1.status": "CODE-READY https://github.com/org/app/pull/42 abc1234\n" },
+      events: [["wave-1", "CODE-READY", "https://github.com/org/app/pull/42 abc1234"]],
       ghState: { graphqlByKey: { "org/app#42": openPr() } },
     });
 
@@ -1190,11 +1150,7 @@ exec "$real" "$@"
     await until(() => /^\d+\n/.test(holder.stdout), "the watcher's pid");
     const watcherPid = Number(holder.stdout.split("\n")[0]);
     await until(() => heartbeatPid(sb) === watcherPid && !existsSync(join(sb.stateDir, "poll-exit")), "the heartbeat");
-    process.kill(watcherPid, "SIGKILL");
-    await until(
-      () => spawnSync("ps", ["-o", "stat=", "-p", String(watcherPid)], { encoding: "utf8" }).stdout.trim().startsWith("Z"),
-      "the killed watcher to stay unreaped",
-    );
+    await killUnreapedWatcher(sb, watcherPid);
     const zombie = checkWatcher(sb);
     expect(zombie.status).toBe(1);
     expect(zombie.stdout).toMatch(staleLine);
@@ -1272,11 +1228,11 @@ exec "$real" "$@"
   test("a pull request URL with number 0 or a leading zero does not hide the other pull requests", () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: {
-        "wave-1.status": "PR https://github.com/org/app/pull/42\n",
-        "wave-2.status":
-          "QUESTION is https://github.com/org/app/pull/0 a placeholder?\nPR https://github.com/org/app/pull/007\n",
-      },
+      events: [
+        ["wave-1", "PR", "https://github.com/org/app/pull/42"],
+        ["wave-2", "QUESTION", "is https://github.com/org/app/pull/0 a placeholder?"],
+        ["wave-2", "PR", "https://github.com/org/app/pull/007"],
+      ],
       ghState: { graphqlByKey: { "org/app#42": openPr() } },
     });
 
@@ -1290,10 +1246,13 @@ exec "$real" "$@"
   test("a failed read of pull request state shows in the snapshot", () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-1.status": "PR https://github.com/org/app/pull/42\n" },
+      events: [["wave-1", "PR", "https://github.com/org/app/pull/42"]],
       ghState: { graphqlByKey: { "org/app#42": openPr() } },
     });
-    writeExecutable(join(sb.binDir, "node"), "#!/usr/bin/env bash\nprintf 'boom\\n' >&2\nexit 3\n");
+    writeExecutable(join(sb.binDir, "node"), `#!/usr/bin/env bash
+if [[ "$1" == */pr-landing.mjs ]]; then echo boom >&2; exit 3; fi
+PATH="\${PATH#*:}" exec node "$@"
+`);
 
     const res = runWatcher(sb, ["1", "1"]);
     expect(res.status).toBe(0);
@@ -1372,12 +1331,12 @@ exec "$real" "$@"
   test("a watcher that waits for the start lock compares against the snapshot that was written while it waited", async () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-a.status": "STARTED\n" },
+      events: [["wave-a", "START"]],
     });
     const lastSnapshot = () => join(sb.stateDir, `poll-prev.${heartbeatPid(sb)}`);
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
     const older = readFileSync(lastSnapshot(), "utf8");
-    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    sb.record("wave-a", "DONE");
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
     const newer = readFileSync(lastSnapshot(), "utf8");
     expect(newer).not.toBe(older);
@@ -1417,10 +1376,11 @@ exec "$real" "$@"
     );
     const decoy = spawn("bash", ["-c", "sleep 30; : poll.sh"], { stdio: "ignore" });
     pollChildren.push(decoy);
-    await until(
-      () => spawnSync("ps", ["-o", "args=", "-p", String(decoy.pid)], { encoding: "utf8" }).stdout.includes("poll.sh"),
-      "the decoy's command line",
-    );
+    await until(() => {
+      const args = spawnSync("ps", ["-o", "args=", "-p", String(decoy.pid)], { encoding: "utf8" });
+      const command = args.error?.code === "EPERM" ? decoy.spawnargs.join(" ") : args.stdout;
+      return command.includes("poll.sh");
+    }, "the decoy's command line");
 
     const sb = setupPollSandbox({ laneStatusOutput: "NAME STATUS AGE\n" });
     expect(runWatcher(sb, ["1", "1"]).status).toBe(0);
@@ -1489,7 +1449,7 @@ exec "$real" "$@"
   test("an exit record that a replaced watcher writes late does not hide the watcher that runs", async () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-a.status": "STARTED\n" },
+      events: [["wave-a", "START"]],
     });
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
     const sleepGate = holdSleep(sb, "7");
@@ -1497,7 +1457,7 @@ exec "$real" "$@"
     const first = startWatcher(sb, ["5", "7"]);
     await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
     writeFileSync(writeGate, `poll-exit.tmp.${first.child.pid}`, "utf8");
-    writeFileSync(join(sb.localHome, "lanes", "wave-a.status"), "STARTED\nDONE\n", "utf8");
+    sb.record("wave-a", "DONE");
     rmSync(sleepGate);
     await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its exit record", 15000);
     ageHeartbeat(sb, 1000);
@@ -1547,11 +1507,7 @@ exec "$real" "$@"
     expect(live.stdout).toMatch(/^LIVE: /);
     expect(live.status).toBe(0);
 
-    process.kill(watcherPid, "SIGKILL");
-    await until(
-      () => spawnSync("ps", ["-o", "stat=", "-p", String(watcherPid)], { encoding: "utf8" }).stdout.trim().startsWith("Z"),
-      "the killed watcher to stay unreaped",
-    );
+    await killUnreapedWatcher(sb, watcherPid);
     const zombie = checkWatcher(sb);
     expect(zombie.stdout).toMatch(/^STALE: last cycle 0m ago\. The watcher stopped without exiting\.\n/);
     expect(zombie.status).toBe(1);
@@ -1561,29 +1517,28 @@ exec "$real" "$@"
   test("a snapshot that a replaced watcher writes late does not bring back a change that was already reported", async () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-a.status": "STARTED\n" },
+      events: [["wave-a", "START"]],
     });
-    const statusFile = join(sb.localHome, "lanes", "wave-a.status");
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
     const sleepGate = holdSleep(sb, "7");
     const writeGate = holdWrite(sb);
     const first = startWatcher(sb, ["5", "7"]);
     await until(() => existsSync(`${sleepGate}.held`), "the watcher to sleep", 15000);
     writeFileSync(writeGate, `poll-prev.tmp.${first.child.pid}`, "utf8");
-    writeFileSync(statusFile, "STARTED\nDONE\n", "utf8");
+    sb.record("wave-a", "DONE");
     rmSync(sleepGate);
     await until(() => existsSync(`${writeGate}.held`), "the watcher to reach its snapshot write", 15000);
     ageHeartbeat(sb, 1000);
 
-    writeFileSync(statusFile, "STARTED\nDONE\nLANDED\n", "utf8");
+    sb.record("wave-a", "LANDED");
     const second = runWatcher(sb, ["1", "1"]);
     expect(second.stdout).toMatch(/^CHANGED at /);
-    expect(second.stdout).toContain("> local:wave-a.status DONE");
-    expect(second.stdout).toContain("> local:wave-a.status LANDED");
+    expect(second.stdout).toContain("> local:wave-a DONE");
+    expect(second.stdout).toContain("> local:wave-a LANDED");
 
     rmSync(writeGate);
     expect(await first.exited).toBe(0);
-    expect(first.stdout).toContain("> local:wave-a.status DONE");
+    expect(first.stdout).toContain("> local:wave-a DONE");
     expect(first.stdout).not.toContain("LANDED");
 
     writeFileSync(sleepGate, "", "utf8");
@@ -1602,7 +1557,7 @@ exec "$real" "$@"
   test("a new watcher takes over the snapshot that an older version left, and removes only the files of watchers that are gone", async () => {
     const sb = setupPollSandbox({
       laneStatusOutput: "NAME STATUS AGE\n",
-      localFiles: { "wave-a.status": "STARTED\n" },
+      events: [["wave-a", "START"]],
     });
     expect(runWatcher(sb, ["1", "1"]).stdout).toMatch(/^CHANGED at /);
     const legacy = join(sb.stateDir, "poll-prev");
@@ -2309,11 +2264,11 @@ describe("privacy and packaging checks", () => {
       ["ssh literal host without digits", "ssh buildhost 'ls'"],
       ["ssh boolean flag with literal host", "ssh -T workstation 'ls'"],
       ["--remote literal host without digits", "lane add foo --remote buildhost"],
-      ["~user home path", "cat ~alice/lanes/a.status"],
+      ["~user home path", "cat ~alice/lanes/a/heartbeat.json"],
       ["bare ~user home path", "cd ~alice"],
       ["account login", "merge as user123"],
       ["/Users/ path", "cd /Users/alice/repo"],
-      ["/home/ path", "cat /home/bob/lanes/lander.status"],
+      ["/home/ path", "cat /home/bob/lanes/a/heartbeat.json"],
       ["Windows drive path", "dumps in C:\\Windows\\Minidump"],
       ["legacy tool mention", `run ${legacy} status`],
       ["private GitHub URL", "clone https://github.com/acme-corp/PrivateApp.git"],
@@ -2321,7 +2276,7 @@ describe("privacy and packaging checks", () => {
       ["hardcoded issue number", "for issue #463"],
       ["historical date", "first run on 2026-11-17"],
       ["Tailscale domain", "connect to host.tail1234.ts.net"],
-      ["loose external skill path", "read ~/.claude/skills/foo/SKILL.md"],
+      ...["claude", "agents"].map(dir => ["loose external skill path", `read ~/.${dir}/skills/foo/SKILL.md`]),
     ];
 
     for (const [label, sample] of samples) {
@@ -2398,7 +2353,15 @@ describe("privacy and packaging checks", () => {
     expect(sectionBody(laneBrief, "Finish")).toContain("lane worktrees --prune --lanes");
     expect(sectionBody(landerBrief, "Your job")).toContain("lane worktrees --prune --lanes");
     expect(sectionBody(landerBrief, "Standing rules")).toContain("lane worktrees --prune --lanes");
-    expect(sectionBody(landerBrief, "Status file")).toContain("lane worktrees --prune --lanes");
+    expect(sectionBody(landerBrief, "Record milestones")).toContain("lane worktrees --prune --lanes");
+    const watchdog = readFileSync(join(skillRoot, "host-watchdog.md"), "utf8");
+    for (const doc of [skillText, laneBrief, landerBrief, supervisor, policy, resumeTemplate, watchdog]) {
+      expect(doc).not.toMatch(/\.status\b|STATUS_FILE|status file|lander\.lock|run\.json|~\/\.agents\/tackle/i);
+    }
+    for (const writer of [laneBrief, landerBrief, supervisor, resumeTemplate]) {
+      expect(writer).toContain("ledger.mjs");
+      expect(writer).toMatch(/node "[^"]+" status "[^"]+" .*--run .*--agent .*--host /);
+    }
     expect(resumeTemplate).toContain("lane worktrees --prune --lanes");
     expect(supervisor).toContain("[coordinators]");
     expect(supervisor).toContain("A blocked head prevents later landings");

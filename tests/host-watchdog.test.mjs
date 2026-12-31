@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { observe, watchHost } from "../plugins/pstack/skills/remote-lanes/scripts/host-watchdog.mjs";
+import { readRun } from "../plugins/pstack/skills/poteto-mode/scripts/ledger.mjs";
 
 const session = "session:12345678-1234-1234-1234-123456789012";
 const block = "block:87654321-4321-4321-4321-210987654321";
@@ -22,7 +23,15 @@ function fixture() {
   const dir = join(home, "lanes", run);
   mkdirSync(dir, { recursive: true });
   const file = name => join(dir, name);
-  const status = () => readFileSync(join(home, "lanes", run + "-supervisor.status"), "utf8");
+  const scope = { runId: "controller", runsDir: join(home, ".agents", "pstack", "runs") };
+  const status = () => {
+    expect(readdirSync(join(home, "lanes"))).toEqual([run]);
+    return readRun(scope).lane_status.map(({ handle, kind, detail }) => {
+      expect(handle).toBe(run + "-supervisor");
+      expect(kind).toBe("ALERT");
+      return detail;
+    });
+  };
   const state = { time: Date.now(), records: [structuredClone(report)], sent: [], checks: 0 };
   const inspect = bound => {
     state.checks++;
@@ -37,12 +46,12 @@ function fixture() {
     state.sent.push(request);
     return state.deliver ? state.deliver(request) : true;
   };
-  const host = watchHost(run, { home, now: () => state.time, inspect, send });
+  const host = watchHost(run, { ...scope, home, now: () => state.time, inspect, send });
   const stale = () => { state.time += 15 * 60_000; };
   const start = () => host.start(join(home, "adapter"));
   host.bind(session, block, "example");
   host.beat(2);
-  return { home, dir, file, host, stale, start, status, state };
+  return { home, dir, file, host, stale, start, status, state, scope };
 }
 
 test("one durable nudge, escalation, then re-arm after observed progress", () => {
@@ -55,10 +64,11 @@ test("one durable nudge, escalation, then re-arm after observed progress", () =>
   const restarted = start();
   expect(restarted()).toBe("ALERT");
   expect(restarted()).toBe("ALERT");
-  expect(status().match(/still-idle/g)).toHaveLength(1);
+  expect(status()).toEqual(["still-idle"]);
   expect(state.sent).toHaveLength(1);
   state.records[0].state = "working";
   expect(restarted()).toBe("ALERT");
+  expect(status().sort()).toEqual(["stale-working", "still-idle"]);
   host.beat(1);
   expect(restarted()).toBe("HEALTHY");
   state.records[0].state = "done";
@@ -151,13 +161,16 @@ test("failed or ambiguous delivery cannot replay even across restarts", () => {
 });
 
 test.skipIf(process.platform === "win32")("CLI uses only structured Rex reads and a matching adapter receipt", () => {
-  const { home, file, status } = fixture();
+  const { home, file, status, scope } = fixture();
   const script = fileURLToPath(new URL("../plugins/pstack/skills/remote-lanes/scripts/host-watchdog.mjs", import.meta.url));
   const commands = join(home, "commands");
   const adapter = join(home, "safe-adapter");
-  const env = { ...process.env, HOME: home, PATH: home + delimiter + process.env.PATH };
+  const env = {
+    ...process.env, HOME: home, PATH: home + delimiter + process.env.PATH,
+    PSTACK_RUN: scope.runId, PSTACK_RUNS_DIR: "",
+  };
   const call = (...args) => {
-    const r = spawnSync(process.execPath, [script, ...args], { env, encoding: "utf8", timeout: 5000 });
+    const r = spawnSync(process.execPath, [script, ...args], { cwd: home, env, encoding: "utf8", timeout: 5000 });
     expect(r.stderr).toBe("");
     expect(r.status).toBe(0);
     return r.stdout;

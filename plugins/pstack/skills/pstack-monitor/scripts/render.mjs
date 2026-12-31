@@ -169,7 +169,7 @@ export function frameAt(snapshot, at) {
           counted: true,
         };
         pr.gates.push(entry);
-        pr.runningGate = entry;
+        if (!pr.merged && !pr.closed) pr.runningGate = entry;
         pr.latestBad = false;
         const slot = bin(entry.startedAt);
         if (isQueueCheck) {
@@ -234,7 +234,10 @@ export function frameAt(snapshot, at) {
           slot.queue++;
         } else slot.gates++;
       }
-      pr.runningGate = pr.gates.findLast((g) => g.result === "R") ?? null;
+      pr.runningGate =
+        pr.merged || pr.closed
+          ? null
+          : (pr.gates.findLast((g) => g.result === "R") ?? null);
       if (failed) {
         pr.latestBad = true;
         const slot = bin(ts);

@@ -499,5 +499,54 @@ if (process.versions.bun) {
     assert.equal(end.counters.changesOnMain, 2);
     assert.equal(end.runBranches.length, 0);
     assert.equal(end.prs.get("demo/atlas#70").kind, "landing");
+
+    // A PR merged into a run branch with GitHub closedAt === mergedAt and no landing PR yet
+    // must render "Merged into run branch" (never "Closed without merge" or "straight to main").
+    const rbCtx = fresh(t, { startedAt: time(0), updatedAt: time(20) });
+    record("pr.linked", { prNum: 12, kind: "direct", writerAgentId: "root", ts: gh(1) }, rbCtx);
+    record("pr.outcome", {
+      prNum: 12,
+      title: "Waiting run-branch change",
+      state: "MERGED",
+      openedAt: gh(1),
+      mergedAt: gh(5),
+      closedAt: gh(5),
+      timeline: [
+        { kind: "opened", ts: gh(1), baseBranch: "tackle/perf/rb" },
+        { kind: "merged", ts: gh(5) },
+      ],
+    }, rbCtx);
+    const rbHtml = renderWorkgraphHtml(buildSnapshot(rbCtx));
+    const rbEls = new Map();
+    class FakeEl {
+      children = []; dataset = {}; style = { setProperty() {} };
+      append(...n) { this.children.push(...n); }
+      replaceChildren(...n) { this.children = n; }
+      setAttribute(k, v) { this[k] = v; }
+      closest() { return this; }
+      querySelector() { return this; }
+      querySelectorAll() { return []; }
+      createTHead() { return this; }
+      createTBody() { return this; }
+      insertRow() { const r = new FakeEl(); this.append(r); return r; }
+      insertCell() { return this.insertRow(); }
+    }
+    const grab = id => (rbEls.has(id) || rbEls.set(id, new FakeEl()), rbEls.get(id));
+    grab("snapshot").textContent = JSON.stringify(embedded(rbHtml));
+    new Script(rbHtml.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
+      document: { getElementById: grab, createElement: () => new FakeEl(), addEventListener() {} },
+      window: { addEventListener() {} },
+      performance: { now: () => Date.parse(time(20)) },
+      URLSearchParams,
+      Option: FakeEl,
+      Date: class extends Date { static now() { return Date.parse(time(20)); } },
+      setInterval() {},
+    });
+    const ftitle = grab("ftitle").textContent;
+    const stepTexts = grab("steps").children.map(li => li.children.map(c => c.textContent).join(" "));
+    assert.doesNotMatch(ftitle, /straight to main/);
+    assert.match(ftitle, /waiting in run branch/);
+    assert.ok(stepTexts.some(s => /Merged into run branch/.test(s)), stepTexts.join(" | "));
+    assert.ok(!stepTexts.some(s => /Closed without merge/.test(s)), stepTexts.join(" | "));
   });
 }

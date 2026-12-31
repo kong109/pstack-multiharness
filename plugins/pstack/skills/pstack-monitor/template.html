@@ -2282,10 +2282,11 @@
         const aMs = showCoding ? agentStartMs : prOpenMs;
         const endTs =
           pr.landedAt ||
-          queueHost.mergedAt ||
-          pr.mergedAt ||
-          pr.closedAt ||
-          snapshot.endTs;
+          (pr.inRunBranch
+            ? landing?.closedAt && !landing?.merged
+              ? landing.closedAt
+              : snapshot.endTs
+            : pr.mergedAt || pr.closedAt || snapshot.endTs);
         const zMs = Math.max(aMs + 1000, Date.parse(endTs));
         const span = zMs - aMs;
         const pc = (ms) =>
@@ -2293,7 +2294,9 @@
 
         const titlePrefix = pr.issueNum
           ? "Issue #" + pr.issueNum + ", PR #" + pr.number + ": "
-          : "PR #" + pr.number + (landing ? ": " : ", straight to main: ");
+          : "PR #" +
+            pr.number +
+            (pr.inRunBranch || landing ? ": " : ", straight to main: ");
         const elapsed = durMs(zMs - prOpenMs);
         $("ftitle").textContent =
           titlePrefix +
@@ -2302,8 +2305,12 @@
           (pr.landedAt
             ? elapsed + " from opening the PR to main."
             : pr.merged && pr.inRunBranch
-              ? elapsed + " to run branch; waiting for landing PR."
-              : "Open for " + elapsed + " so far.");
+              ? landing
+                ? elapsed + " so far (landing PR #" + landing.number + " open)."
+                : elapsed + " so far (waiting in run branch for landing PR)."
+              : pr.closed
+                ? "Closed without merge after " + elapsed + "."
+                : "Open for " + elapsed + " so far.");
 
         const wc = writerClassFor(writerAgent);
         const dot = el("i");
@@ -2429,6 +2436,21 @@
             ...gateBoxes(landing, (g) => !g.isQueue),
             ...reviewMarks(landing),
           ]);
+        } else if (pr.merged && pr.inRunBranch && pr.mergedAt) {
+          const waitStart = Date.parse(pr.mergedAt);
+          addRow(
+            "Run branch",
+            zMs > waitStart
+              ? [
+                  makeBox(
+                    waitStart,
+                    zMs,
+                    "wait",
+                    "Waiting in run branch: " + durMs(zMs - waitStart),
+                  ),
+                ]
+              : [],
+          );
         }
         const queueGates = queueHost.gates.filter((g) => g.isQueue);
         const queueLanes = new Map();
@@ -2527,13 +2549,14 @@
           }
         };
         collectSteps(pr, "#" + pr.number);
+        if (pr.merged && pr.inRunBranch && pr.mergedAt) {
+          steps.push([
+            Date.parse(pr.mergedAt),
+            "Merged into run branch" +
+              (pr.baseBranch ? " (" + pr.baseBranch + ")" : ""),
+          ]);
+        }
         if (landing) {
-          if (pr.mergedAt)
-            steps.push([
-              Date.parse(pr.mergedAt),
-              "Merged into run branch" +
-                (pr.baseBranch ? " (" + pr.baseBranch + ")" : ""),
-            ]);
           if (landing.openedAt)
             steps.push([
               Date.parse(landing.openedAt),
@@ -2547,7 +2570,7 @@
           collectSteps(landing, "#" + landing.number);
         }
         if (pr.landedAt) steps.push([Date.parse(pr.landedAt), "On main"]);
-        else if (pr.closedAt)
+        else if (pr.closed && pr.closedAt)
           steps.push([Date.parse(pr.closedAt), "Closed without merge"]);
         steps.sort((x, y) => x[0] - y[0]);
 

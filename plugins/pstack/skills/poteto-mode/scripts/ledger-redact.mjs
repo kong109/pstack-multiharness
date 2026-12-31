@@ -1,35 +1,50 @@
 const replacement = "[REDACTED]";
 const suffix = "… [truncated]";
-const secretName =
-  /key|[\w.-]*(?:password|passwd|token|secret|api[_-]?key|private[_-]?key|access[_-]?key|credential|authorization)[\w-]*/i;
-const secretKey = new RegExp("^(" + secretName.source + ")$", "i");
-const value =
-  /(["']?[ \t]*[=:][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s&,;'"{}]+)/;
-const assignment = new RegExp(
-  "\\b(" + secretName.source + ")" + value.source,
-  "gi"
-);
+const separator = /(?:\\?["'])?[ \t]*[=:][ \t]*/;
+const escapedJsonString =
+  /\\"(?:\\\\(?:\\.|[^\\\r\n])|\\[^"\\]|[^\\\r\n])*(?:\\")?/;
+const value = /"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s&,;'"{}]+/;
+const secrets = [
+  /key|[\w.-]*[_-]key|[\w.-]*(?:password|passwd|token|secret|api[_-]?key|private[_-]?key|access[_-]?key|credential|authorization)[\w-]*/i,
+  /[\w.-]+Key/,
+].map(({ source, flags }) => ({
+  secretKey: new RegExp(`^(${source})$`, flags),
+  assignment: new RegExp(
+    String.raw`(?<!://)\b(${source})(${separator.source})(${escapedJsonString.source}|${value.source})`,
+    flags + "g"
+  ),
+}));
 
 function redact(text) {
-  return text
+  text = text
     .replace(
       /-----BEGIN (?:[\w-]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[\w-]+ )*PRIVATE KEY-----|$)/g,
       replacement
     )
-    .replace(/(\bBearer[ \t]+)[^\s,;'"<>]+/gi, "$1" + replacement)
+    .replace(
+      /(\b(?:Bearer|Authorization[ \t]*[:=][ \t]*(?:Basic|Token|Digest))[ \t]+)[^\s,;'"<>]+/gi,
+      "$1" + replacement
+    )
+    .replace(
+      /(\b[a-z][\w+.-]*:\/\/[^/\s:@?#]*:)[^/\s@?#]+@/gi,
+      "$1" + replacement + "@"
+    )
     .replace(
       /\b(?:gh[pousr]_|github_pat_|sk-|xox[bp]-)[a-zA-Z0-9_.-]+|AKIA[0-9A-Z]{16}/g,
       replacement
-    )
-    .replace(assignment, (whole, key, separator, value) => {
+    );
+  for (const { assignment } of secrets) {
+    text = text.replace(assignment, (whole, key, separator, value) => {
       if (
         key.toLowerCase() === "authorization" &&
-        value.toLowerCase() === "bearer"
+        /^(?:Bearer|Basic|Token|Digest)$/i.test(value)
       )
         return whole;
-      const quote = /^["']/.test(value) ? value[0] : "";
+      const quote = value.match(/^\\?["']/)?.[0] ?? "";
       return key + separator + quote + replacement + quote;
     });
+  }
+  return text;
 }
 
 function prefix(bytes, length) {
@@ -59,7 +74,11 @@ export function scrubRecord(obj, fields = Object.keys(obj)) {
 export function scrubJson(value) {
   const data = typeof value === "string" ? JSON.parse(value) : value;
   return JSON.stringify(data, (key, item) => {
-    if (secretKey.test(key) && !key.endsWith("_tokens")) return replacement;
+    if (
+      !key.endsWith("_tokens") &&
+      secrets.some(({ secretKey }) => secretKey.test(key))
+    )
+      return replacement;
     return typeof item === "string" ? scrubText(item) : item;
   });
 }

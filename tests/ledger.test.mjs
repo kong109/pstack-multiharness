@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { scrubRecord, scrubText } from "../plugins/pstack/skills/poteto-mode/scripts/ledger-redact.mjs";
+import { scrubJson, scrubRecord, scrubText } from "../plugins/pstack/skills/poteto-mode/scripts/ledger-redact.mjs";
 
 const script = fileURLToPath(new URL("../plugins/pstack/skills/poteto-mode/scripts/ledger.mjs", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixtures/ledger", import.meta.url));
@@ -81,6 +81,12 @@ if (process.versions.bun) {
   const leaf = (ctx) => leafDbPath(ctx.runId, ctx.agentId, ctx);
   const root = (ctx) => runDbPath(ctx.runId, ctx);
   const aggregate = (ctx, id) => agentDbPath(ctx.runId, id, ctx);
+  function moveToDrop(ctx) {
+    const file = join(ctx.worktree, ".pstack/leaves", ctx.agentId + ".sqlite");
+    mkdirSync(dirname(file), { recursive: true });
+    fs.renameSync(leaf(ctx), file);
+    return file;
+  }
   function query(file, sql) {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
@@ -283,6 +289,37 @@ if (process.versions.bun) {
     assert.equal(JSON.parse(data.tackle_rounds[0].payload_json).auth.password, "[REDACTED]");
   });
 
+  test("key assignments and JSON fields redact secrets without hiding counts or ordinary words", () => {
+    for (const key of ["key", "STRIPE_KEY", "ENCRYPTION_KEY", "SIGNING_KEY", "service-key", "signingKey", "SSHKey"]) {
+      assert.equal(scrubText(key + "=rk_live_sentinel"), key + "=[REDACTED]");
+      assert.equal(JSON.parse(scrubJson({ [key]: "sentinel" }))[key], "[REDACTED]");
+    }
+    assert.equal(scrubText("monkey=visible"), "monkey=visible");
+    const keep = { monkey: "visible", input_tokens: 5, output_tokens: 0 };
+    assert.deepEqual(JSON.parse(scrubJson(keep)), keep);
+  });
+
+  test("authorization headers keep their scheme and remove the credential", () => {
+    for (const scheme of ["Basic", "token", "Digest", "Bearer"]) {
+      const header = "Authorization: " + scheme + " ";
+      assert.equal(scrubText(header + "sentinel==, next"), header + "[REDACTED], next");
+    }
+  });
+
+  test("escaped JSON previews and URLs redact only the credential", () => {
+    const escaped = (password) => JSON.stringify(JSON.stringify({ password, ok: true }));
+    for (const password of ["sentinel value", 'a "sentinel"', "sentinel\\"]) {
+      assert.equal(scrubText(escaped(password)), escaped("[REDACTED]"));
+    }
+    for (const url of [
+      "postgres://user:sentinel@host/db",
+      "https://user:sentinel@github.com/org/repo",
+      "https://token:sentinel@host",
+    ]) {
+      assert.equal(scrubText(url), url.replace("sentinel", "[REDACTED]"));
+    }
+  });
+
   test("each parent contains only its own branch and recovery replaces a crashed intermediate database", () => {
     const ctx = start({ runId: "tree" });
     const members = [
@@ -392,18 +429,178 @@ if (process.versions.bun) {
     const wrong = start({ runId: "wrong" });
     const existing = readFileSync(leaf(child));
     writeFileSync(leaf(child), readFileSync(leaf(wrong)));
-    assert.throws(() => drainDropBoxes(ctx), /mismatch/);
+    const all = { ...ctx, agentId: undefined };
+    assert.throws(() => drainDropBoxes(all), /mismatch/);
     assert(existsSync(drop));
     writeFileSync(leaf(child), existing);
     mergeUpward(child);
     assert(!existsSync(drop));
     assert(existsSync(join(dirname(drop), "other.sqlite")));
-    assert.deepEqual(drainDropBoxes(ctx), []);
+    assert.deepEqual(drainDropBoxes(all), []);
     assert.equal(query(leaf(child), "SELECT * FROM decisions").length, 4);
     assert.deepEqual(query(leaf(child), "SELECT kind,parent_id,outcome FROM agents"), [
       { kind: "pane", parent_id: "root", outcome: "done" },
     ]);
     assert.equal(query(root(ctx), "SELECT * FROM decisions").length, 4);
+  });
+
+  test("a read-only WAL directory still seeds the drop-box with the child's start record", (t) => {
+    if (process.platform === "win32" || process.getuid() === 0) return t.skip("chmod cannot deny this writer");
+    const ctx = start();
+    const child = { ...ctx, agentId: "lane" };
+    recordAgentStarted({ parentId: "root", kind: "lane", role: "writer", model: "m", startedAt: hour }, child);
+    const dir = dirname(leaf(child));
+    const mode = fs.statSync(dir).mode;
+    const drop = join(ctx.worktree, ".pstack/leaves/lane.sqlite");
+    try {
+      fs.chmodSync(dir, 0o555);
+      recordAgentFinished({ outcome: "done", finishedAt: later }, child);
+      assert(existsSync(drop));
+    } finally {
+      fs.chmodSync(dir, mode);
+    }
+    const sql =
+      "SELECT parent_id,kind,role,actual_model,started_at,finished_at,outcome FROM agents WHERE agent_id='lane'";
+    const expected = [
+      {
+        parent_id: "root",
+        kind: "lane",
+        role: "writer",
+        actual_model: "m",
+        started_at: hour,
+        finished_at: later,
+        outcome: "done",
+      },
+    ];
+    assert.deepEqual(query(drop, sql), expected);
+    mergeUpward(child);
+    assert(!existsSync(drop));
+    for (const file of [leaf(child), aggregate(ctx, "root"), root(ctx)]) assert.deepEqual(query(file, sql), expected);
+  });
+
+  test("a finish without a seed preserves the original agent fields across a merge", () => {
+    const child = { ...start(), agentId: "child" };
+    recordAgentStarted(
+      {
+        parentId: "root",
+        kind: "pane",
+        role: "writer",
+        coordinates: true,
+        model: "m",
+        requestedHarness: "codex",
+        requestedModel: "requested",
+        requestedEffort: "high",
+        sheetModel: "sheet",
+        sheetEffort: "medium",
+        host: "remote",
+        worktree: "/w",
+        lane: "lane",
+        issueNum: 42,
+        prNum: 9,
+        updatedAt: hour,
+      },
+      child,
+    );
+    const [before] = query(leaf(child), "SELECT * FROM agents");
+    const isolated = { ...child, agentId: "other", runsDir: temp() };
+    recordAgentFinished({ agentId: "child", role: "", outcome: "done", updatedAt: later }, isolated);
+    mergeDb(leaf({ ...isolated, agentId: "child" }), leaf(child));
+    assert.deepEqual(query(leaf(child), "SELECT * FROM agents"), [
+      { ...before, outcome: "done", finished_at: later, updated_at: later, seq_ms: Date.parse(later) },
+    ]);
+    const finished = recordAgentFinished({ role: "", kind: "agent", startedAt: "", verdict: "PASS" }, child);
+    assert.equal(finished.started_at, hour);
+    assert.equal(finished.role, "writer");
+    assert.equal(finished.kind, "pane");
+    assert.equal(finished.verdict, "PASS");
+    assert.deepEqual({ ...finished }, query(leaf(child), "SELECT * FROM agents")[0]);
+  });
+
+  test("merge-up drains only the selected writer and a later full drain skips broken files", (t) => {
+    const ctx = start();
+    const child = { ...ctx, agentId: "lane" };
+    const sibling = { ...ctx, agentId: "sibling" };
+    for (const writer of [child, sibling]) recordAgentStarted({ parentId: "root" }, writer);
+    const drop = moveToDrop(child);
+    const active = moveToDrop(sibling);
+    const empty = join(dirname(drop), "broken.sqlite");
+    const corrupt = join(dirname(drop), "corrupt.sqlite");
+    writeFileSync(empty, "");
+    writeFileSync(corrupt, "corrupt database");
+    const warn = t.mock.method(console, "error", () => {});
+    const writer = new DatabaseSync(active);
+    try {
+      writer.exec("BEGIN IMMEDIATE");
+      mergeUpward(child);
+      assert(!existsSync(drop));
+      assert(existsSync(active));
+      assert(!existsSync(leaf(sibling)));
+      assert.equal(warn.mock.callCount(), 0);
+      writer.exec("UPDATE agents SET role='still writing'; COMMIT");
+    } finally {
+      writer.close();
+    }
+    assert.deepEqual(drainDropBoxes({ ...ctx, agentId: undefined }), ["sibling"]);
+    assert.equal(query(leaf(sibling), "SELECT role FROM agents")[0].role, "still writing");
+    assert(existsSync(empty) && existsSync(corrupt));
+    assert.equal(warn.mock.callCount(), 2);
+  });
+
+  test("a noon drop-box drained at 12:06 reaches the poll after the 12:05 cursor", (t) => {
+    const poll = "2026-01-10T12:05:00.000Z";
+    const drain = "2026-01-10T12:06:00.000Z";
+    const ctx = start({ startedAt: hour, updatedAt: hour });
+    const child = { ...ctx, agentId: "lane" };
+    recordAgentStarted({ parentId: "root", updatedAt: hour }, child);
+    recordDecision({ ...decision, decisionId: "late", ts: hour, updatedAt: hour }, child);
+    moveToDrop(child);
+    recordLaneStatus({ handle: "lane", kind: "START", updatedAt: poll }, ctx);
+    const first = exportDelta(ctx);
+    assert.equal(first.tables.lane_status[0].updated_at, poll);
+    assert.equal(first.tables.decisions, undefined);
+    t.mock.method(Date, "now", () => Date.parse(drain));
+    assert.deepEqual(drainDropBoxes(child), ["lane"]);
+    const next = exportDelta({ ...ctx, since: first.cursor });
+    assert.deepEqual(
+      next.tables.decisions?.map((row) => row.decision_id),
+      ["late"],
+    );
+    const [row] = next.tables.decisions;
+    assert.equal(row.ts, hour);
+    assert.equal(row.updated_at, drain);
+    assert.equal(row.seq_ms, Date.parse(drain));
+    assert.deepEqual(exportDelta({ ...ctx, since: next.cursor }).tables, {});
+    const remote = { runId: ctx.runId, runsDir: temp() };
+    for (const delta of [first, next, next]) applyDelta({ ...remote, delta });
+    const full = exportDelta(ctx);
+    assert.equal(full.hasMore, false);
+    assert.deepEqual(full.tables.decisions, [row]);
+    applyDelta({ ...remote, delta: full });
+    assert.deepEqual(readRun(remote), readRun(ctx));
+  });
+
+  test("drain advances past a tied cursor without promoting an unchanged seed or a stale copy", (t) => {
+    const ctx = start({ startedAt: hour, updatedAt: hour });
+    const child = { ...ctx, agentId: "child" };
+    recordAgentStarted({ parentId: "root", updatedAt: hour }, child);
+    recordDecision({ ...decision, decisionId: "known", updatedAt: hour }, child);
+    const bytes = readFileSync(leaf(child));
+    recordDecision({ ...decision, decisionId: "late", updatedAt: hour }, child);
+    moveToDrop(child);
+    writeFileSync(leaf(child), bytes);
+    recordDecision({ ...decision, decisionId: "known", result: "newer", updatedAt: later }, child);
+    recordLaneStatus({ handle: "other", kind: "START", updatedAt: later }, ctx);
+    const first = exportDelta(ctx);
+    t.mock.method(Date, "now", () => Date.parse(later));
+    mergeUpward(child);
+    const next = exportDelta({ ...ctx, since: first.cursor });
+    assert.deepEqual(Object.keys(next.tables), ["decisions"]);
+    assert.deepEqual(
+      next.tables.decisions.map((row) => row.decision_id),
+      ["late"],
+    );
+    assert(next.tables.decisions[0].updated_at > later);
+    assert.equal(query(leaf(child), "SELECT result FROM decisions WHERE decision_id='known'")[0].result, "newer");
   });
 
   test("cursor pagination preserves timestamp ties, advances after updates and ignores stale retries", () => {
@@ -479,6 +676,101 @@ if (process.versions.bun) {
     applyDelta({ ...remote, delta });
     assert.equal(readRun(remote).tool_calls[0].target_summary, "failed: PASSWORD=[REDACTED]");
     assert(!readFileSync(root(remote)).includes("sentinel"));
+  });
+
+  test("partial rows from another leaf keep PR failures, issue context and tackle state", () => {
+    const ctx = start({ startedAt: hour, updatedAt: hour });
+    const child = { ...ctx, agentId: "lane" };
+    recordAgentStarted({ parentId: "root", updatedAt: hour }, child);
+    recordPrOutcome(
+      {
+        prNum: 9,
+        title: "Fix",
+        state: "OPEN",
+        gateFailed: true,
+        reviewFailed: true,
+        queueFailed: true,
+        flakyFailed: true,
+        failureCauses: ["gate"],
+        timeline: ["failed"],
+        updatedAt: hour,
+      },
+      ctx,
+    );
+    recordIssueSynopsis({ issueNum: 42, problem: "broken", files: ["a"], updatedAt: hour }, ctx);
+    recordTackleRun({ baseBranch: "main", issues: [42], noteworthy: ["note"], updatedAt: hour }, ctx);
+    recordPrOutcome({ prNum: 9, state: "MERGED", updatedAt: later }, child);
+    recordIssueSynopsis({ issueNum: 42, solution: "fixed", updatedAt: later }, child);
+    recordTackleRun({ final: { done: true }, updatedAt: later }, child);
+    function check({ pr_outcomes: [pr], issue_synopses: [issue], tackle_runs: [run] }) {
+      assert.equal(pr.state, "MERGED");
+      assert.equal(pr.gate_failed, 1);
+      assert.equal(pr.review_failed, 1);
+      assert.equal(pr.queue_failed, 1);
+      assert.equal(pr.flaky_failed, 1);
+      assert.equal(pr.title, "Fix");
+      assert.equal(pr.failure_causes_json, '["gate"]');
+      assert.equal(pr.timeline_json, '["failed"]');
+      assert.equal(issue.problem, "broken");
+      assert.equal(issue.files_json, '["a"]');
+      assert.equal(issue.solution, "fixed");
+      assert.equal(run.base_branch, "main");
+      assert.equal(run.issues_json, "[42]");
+      assert.equal(run.noteworthy_json, '["note"]');
+      assert.equal(run.final_json, '{"done":true}');
+      assert.equal(run.started_at, hour);
+    }
+    check(readRun(ctx));
+    check(exportDelta({ ...ctx, since: hour }).tables);
+    mergeUpward(child);
+    check(readRun(ctx));
+    assert.equal(query(root(ctx), "SELECT gate_failed FROM pr_outcomes")[0].gate_failed, 1);
+    assert.equal(totals(ctx).failedPrs, 1);
+    const remote = { runId: ctx.runId, runsDir: temp() };
+    mergeDb(leaf(child), root(remote));
+    mergeDb(leaf(ctx), root(remote));
+    check(readRun(remote));
+  });
+
+  test("CLI pr.linked uses the writer's nearest coordinating ancestor from a root pointer", () => {
+    const ctx = start();
+    const run = (...args) => JSON.parse(cli(ctx.worktree, ["record", ...args]));
+    run("agent.started", "--agent", "lead", "--parent-id", "root", "--coordinates");
+    run("agent.started", "--agent", "lane", "--parent-id", "lead");
+    run("agent.started", "--agent", "child", "--parent-id", "lane");
+    const direct = run("pr.linked", "--agent", "lane", "--pr", "9");
+    assert.equal(direct.writer_agent_id, "lane");
+    assert.equal(direct.coordinator_agent_id, "lead");
+    assert.equal(run("pr.linked", "--agent", "child", "--pr", "10").coordinator_agent_id, "lead");
+    assert.equal(
+      run("pr.linked", "--agent", "child", "--pr", "11", "--coordinator-agent-id", "root").coordinator_agent_id,
+      "root",
+    );
+    assert.equal(run("pr.linked", "--agent", "lead", "--pr", "12").coordinator_agent_id, "root");
+  });
+
+  test("CLI status records repeated transitions and accepts a stable ID and timestamp for retries", () => {
+    const ctx = start();
+    const status = (...args) => JSON.parse(cli(ctx.worktree, ["status", "lane", ...args]));
+    const first = status("BLOCKED", "waiting");
+    status("START");
+    const last = status("BLOCKED", "waiting");
+    assert.notEqual(last.event_id, first.event_id);
+    const rows = query(leaf(ctx), "SELECT kind FROM lane_status ORDER BY updated_at");
+    assert.deepEqual(
+      rows.map((row) => row.kind),
+      ["BLOCKED", "START", "BLOCKED"],
+    );
+    const replay = ["DONE", "--ts", hour, "--event-id", "complete"];
+    status(...replay);
+    status(...replay);
+    assert.deepEqual(query(leaf(ctx), "SELECT event_id,ts FROM lane_status WHERE kind='DONE'"), [
+      { event_id: "complete", ts: hour },
+    ]);
+    status("START", "--event-id", "retry");
+    const before = readRun(ctx).lane_status;
+    status("START", "--event-id", "retry");
+    assert.deepEqual(readRun(ctx).lane_status, before);
   });
 
   test("decision export follows log.sh quoting and subtree scoping", () => {

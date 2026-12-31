@@ -159,20 +159,40 @@ function databaseRun(db, schema = "main") {
     .get()?.value;
 }
 
-function withDb(file, work, { runId, readOnly = false } = {}) {
-  if (!readOnly) {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    closeSync(openSync(file, "a", 0o600));
-  }
+function openDb(file, readOnly = false) {
   const db = new sqlite.DatabaseSync(file, { readOnly });
   try {
     db.exec(
       "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = OFF; PRAGMA trusted_schema = OFF"
     );
+    // SQLite can defer opening WAL side files until the first page read.
+    if (readOnly) db.exec("PRAGMA user_version");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function withDb(file, work, { runId, readOnly = false } = {}) {
+  if (!readOnly) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    closeSync(openSync(file, "a", 0o600));
+  }
+  let uri = readOnly ? pathToFileURL(file).href + "?mode=ro" : file;
+  let db;
+  try {
+    db = openDb(uri, readOnly);
+  } catch (error) {
+    if (!readOnly || !denied(error) || existsSync(file + "-wal")) throw error;
+    uri += "&immutable=1";
+    db = openDb(uri, true);
+  }
+  try {
     if (!readOnly) initialize(db, runId);
     if (runId && databaseRun(db) !== runId)
       throw new Error("Ledger run ID mismatch");
-    return work(db);
+    return work(db, uri);
   } finally {
     db.close();
   }
@@ -243,13 +263,45 @@ function rootInfo({ runId, runsDir }) {
   }
 }
 
+const sharedTables = new Set([
+  "agents",
+  "issue_synopses",
+  "pr_outcomes",
+  "tackle_runs",
+]);
+const defaultLists = new Set([
+  "failure_causes_json",
+  "timeline_json",
+  "issues_json",
+  "noteworthy_json",
+]);
+
 function conflict(name) {
   const { keys, columns } = TABLES[name];
+  const newer = `(excluded.updated_at, excluded.seq_ms) >= (${name}.updated_at, ${name}.seq_ms)`;
+  function value(column) {
+    const incoming = "excluded." + column;
+    if (!sharedTables.has(name)) return incoming;
+    const current = name + "." + column;
+    if (column === "coordinates" || column.endsWith("_failed"))
+      return `max(${current}, ${incoming})`;
+    if (column === "started_at")
+      return `coalesce(nullif(min(${current}, ${incoming}), ''), max(${current}, ${incoming}))`;
+    function prefer(a, b) {
+      if (name === "agents") {
+        a = `nullif(${a}, '')`;
+        if (column === "kind") a = `nullif(${a}, 'agent')`;
+      }
+      if (defaultLists.has(column)) a = `nullif(${a}, '[]')`;
+      return `coalesce(${a}, ${b})`;
+    }
+    return `CASE WHEN ${newer} THEN ${prefer(incoming, current)} ELSE ${prefer(current, incoming)} END`;
+  }
   const updates = columns
     .filter((c) => !keys.includes(c))
-    .map((c) => `${c}=excluded.${c}`);
-  return `ON CONFLICT (${keys}) DO UPDATE SET ${updates}
-    WHERE (excluded.updated_at, excluded.seq_ms) >= (${name}.updated_at, ${name}.seq_ms)`;
+    .map((c) => `${c}=${value(c)}`);
+  const where = sharedTables.has(name) ? "" : " WHERE " + newer;
+  return `ON CONFLICT (${keys}) DO UPDATE SET ${updates}${where}`;
 }
 
 function upsert(db, name, row) {
@@ -297,9 +349,9 @@ function save(db, name, values, defaults = {}) {
   const { keys } = TABLES[name];
   const row = cleanRow(name, values);
   const condition = keys.map((key) => key + " = ?").join(" AND ");
-  const previous = db
-    .prepare(`SELECT * FROM ${name} WHERE ${condition}`)
-    .get(...keys.map((k) => row[k] ?? null));
+  const lookup = db.prepare(`SELECT * FROM ${name} WHERE ${condition}`);
+  const key = keys.map((k) => row[k] ?? null);
+  const previous = lookup.get(...key);
   if (previous && Object.keys(row).every((k) => previous[k] === row[k]))
     return previous;
   const updated_at = timestamp(db, row.updated_at);
@@ -311,7 +363,7 @@ function save(db, name, values, defaults = {}) {
     seq_ms: row.seq_ms ?? Date.parse(updated_at),
   };
   if (!upsert(db, name, next).changes) return previous;
-  return next;
+  return previous && sharedTables.has(name) ? lookup.get(...key) : next;
 }
 
 export function startRun({
@@ -462,6 +514,23 @@ function fieldsFor(name, payload) {
   return row;
 }
 
+function coordinatorFor(writer, { runId, runsDir }) {
+  const { agents, runs } = snapshot(
+    { runId, runsDir },
+    { only: ["runs", "agents"] }
+  );
+  const byId = new Map(agents.map((agent) => [agent.agent_id, agent]));
+  const seen = new Set([writer]);
+  let parent = byId.get(writer)?.parent_id;
+  while (parent && !seen.has(parent)) {
+    const agent = byId.get(parent);
+    if (agent?.coordinates === 1) return parent;
+    seen.add(parent);
+    parent = agent?.parent_id;
+  }
+  return runs[0]?.root_agent_id ?? writer;
+}
+
 function recordRow(db, name, kind, row, ctx) {
   const now = row.updated_at || new Date().toISOString();
   const defaults = {
@@ -475,9 +544,6 @@ function recordRow(db, name, kind, row, ctx) {
     for (const key of ["model", "harness", "effort"]) {
       if (row[key] !== undefined) row["actual_" + key] = row[key];
     }
-    defaults.kind = "agent";
-    defaults.parent_id =
-      row.agent_id === ctx.agentId ? ctx.parentId : ctx.agentId;
     if (kind === "agent.finished") {
       row.finished_at ??=
         db
@@ -485,7 +551,10 @@ function recordRow(db, name, kind, row, ctx) {
           .get(row.agent_id)?.finished_at ||
         row.ts ||
         now;
-      const agent = save(db, name, row, defaults);
+      const agent = save(db, name, row, {
+        kind: "agent",
+        started_at: defaults.started_at,
+      });
       const root = db
         .prepare("SELECT * FROM runs WHERE root_agent_id=?")
         .get(row.agent_id);
@@ -498,6 +567,9 @@ function recordRow(db, name, kind, row, ctx) {
         });
       return agent;
     }
+    defaults.kind = "agent";
+    defaults.parent_id =
+      row.agent_id === ctx.agentId ? ctx.parentId : ctx.agentId;
   } else if (name === "usage_buckets") {
     row.effort ??= "";
     row.hour ??= (row.ts || now).slice(0, 13) + ":00:00.000Z";
@@ -510,7 +582,11 @@ function recordRow(db, name, kind, row, ctx) {
     row.round ??= 1;
     defaults.kind = Number(row.round) === 1 ? "initial" : "fix";
     defaults.writer_agent_id = row.agent_id;
-    defaults.coordinator_agent_id = ctx.parentId ?? row.agent_id;
+    if (row.coordinator_agent_id === undefined)
+      defaults.coordinator_agent_id = coordinatorFor(
+        row.writer_agent_id ?? row.agent_id,
+        ctx
+      );
   } else if (name === "pr_outcomes") {
     row.repo ??= ctx.repo;
   } else if (name === "runs") {
@@ -620,56 +696,125 @@ function removeDb(file) {
     rmSync(file + suffix, { force: true });
 }
 
+function sourceInfo(file) {
+  return withDb(file, (db, uri) => ({ runId: databaseRun(db), uri }), {
+    readOnly: true,
+  });
+}
+
+function drainRows(name) {
+  const { keys, columns } = TABLES[name];
+  const fields = columns.filter((c) => c !== "updated_at" && c !== "seq_ms");
+  const sameKey = keys.map((c) => `dst.${c}=src.${c}`).join(" AND ");
+  const row = (alias) => columns.map((c) => `${alias}.${c}`);
+  // Compare original versions before stamping arrivals. The drop-box can
+  // contain a copy of a leaf that has since advanced in the home store.
+  return `SELECT ${fields}, max(updated_at, ?),
+      CASE WHEN updated_at < ? THEN ? ELSE seq_ms END
+    FROM incoming.${name} AS src
+    WHERE NOT EXISTS (
+      SELECT 1 FROM main.${name} AS dst WHERE ${sameKey} AND (
+        (dst.updated_at, dst.seq_ms) > (src.updated_at, src.seq_ms)
+        OR (${row("dst")}) IS (${row("src")})
+      )
+    )`;
+}
+
+function mergeTables(db, uri, runId, { agentId, since, only, arrivedAt } = {}) {
+  db.prepare("ATTACH DATABASE ? AS incoming").run(uri);
+  transaction(db, () => {
+    if (databaseRun(db, "incoming") !== runId)
+      throw new Error("Ledger run ID mismatch");
+    for (const [name, { columns }] of Object.entries(TABLES)) {
+      if (only && !only.includes(name)) continue;
+      // Older rows supply missing fields and establish the scope of new events.
+      const scope = agentId && (name === "runs" || name === "pr_links");
+      const filter = since && !sharedTables.has(name) && !scope;
+      const select = arrivedAt
+        ? drainRows(name)
+        : `SELECT ${columns} FROM incoming.${name} WHERE ${filter ? "updated_at >= ?" : "true"}`;
+      const sql = `INSERT INTO main.${name} (${columns}) ${select} ${conflict(name)}`;
+      if (arrivedAt)
+        db.prepare(sql).run(arrivedAt, arrivedAt, Date.parse(arrivedAt));
+      else if (filter) db.prepare(sql).run(since);
+      else db.exec(sql);
+    }
+  });
+  db.exec("DETACH DATABASE incoming");
+}
+
 export function mergeDb(sourceDbPath, targetDbPath) {
   if (!sqliteAvailable()) return null;
   if (resolve(sourceDbPath) === resolve(targetDbPath)) return;
   checkpoint(sourceDbPath);
-  const runId = withDb(sourceDbPath, databaseRun, { readOnly: true });
+  const { runId, uri } = sourceInfo(sourceDbPath);
   if (!runId) throw new Error("Missing ledger run ID");
   return withDb(
     targetDbPath,
     (db) => {
-      db.prepare("ATTACH DATABASE ? AS incoming").run(
-        pathToFileURL(sourceDbPath).href + "?mode=ro"
-      );
-      transaction(db, () => {
-        if (databaseRun(db, "incoming") !== runId)
-          throw new Error("Ledger run ID mismatch");
-        for (const [name, { columns }] of Object.entries(TABLES)) {
-          db.exec(`INSERT INTO main.${name} (${columns})
-          SELECT ${columns} FROM incoming.${name} WHERE true
-          ${conflict(name)}`);
-        }
-      });
-      db.exec("DETACH DATABASE incoming");
+      mergeTables(db, uri, runId);
       return targetDbPath;
     },
     { runId }
   );
 }
 
-export function drainDropBoxes({ worktree, runId, runsDir }) {
+function drainTimestamp(runId, runsDir) {
+  const root = runDbPath(runId, { runsDir });
+  let next = new Date(Date.now()).toISOString();
+  for (const file of [root, ...dbFiles(join(dirname(root), "leaves"))]) {
+    if (!existsSync(file)) continue;
+    const stamp = withDb(file, (db) => timestamp(db), {
+      readOnly: true,
+      runId,
+    });
+    if (stamp > next) next = stamp;
+  }
+  return next;
+}
+
+export function drainDropBoxes({ worktree, runId, runsDir, agentId }) {
   if (!sqliteAvailable()) return [];
   const drained = [];
+  let arrivedAt;
   for (const file of dbFiles(dropDirectory(worktree ?? worktreeRoot()))) {
-    const agentId = basename(file, ".sqlite");
-    const target = leafDbPath(runId, agentId, { runsDir });
-    if (resolve(target) === resolve(file)) continue;
-    const drainedVersion = withDb(
-      file,
-      (db) => {
-        if (databaseRun(db) !== runId) return false;
-        const version = db.prepare("PRAGMA data_version");
-        const before = version.get().data_version;
-        mergeDb(file, target);
-        checkpoint(target);
-        return version.get().data_version === before;
-      },
-      { readOnly: true }
-    );
-    if (!drainedVersion) continue;
+    const writer = basename(file, ".sqlite");
+    if (agentId != null && writer !== agentId) continue;
+    let verified = false;
+    try {
+      const target = leafDbPath(runId, writer, { runsDir });
+      if (resolve(target) === resolve(file)) continue;
+      const unchanged = withDb(
+        file,
+        (db, uri) => {
+          if (databaseRun(db) !== runId) return false;
+          const version = db.prepare("PRAGMA data_version");
+          const before = version.get().data_version;
+          verified = true;
+          checkpoint(file);
+          arrivedAt ??= drainTimestamp(runId, runsDir);
+          withDb(
+            target,
+            (dest) => mergeTables(dest, uri, runId, { arrivedAt }),
+            { runId }
+          );
+          checkpoint(target);
+          return version.get().data_version === before;
+        },
+        { readOnly: true }
+      );
+      if (!unchanged) continue;
+    } catch (error) {
+      if (verified) throw error;
+      console.error(
+        scrubText(
+          `pstack ledger: skipping unreadable drop-box ${basename(file)}: ${error.message}`
+        )
+      );
+      continue;
+    }
     removeDb(file);
-    drained.push(agentId);
+    drained.push(writer);
   }
   return drained;
 }
@@ -710,7 +855,7 @@ function rollUp({ runId, agentId, runsDir }, destination) {
 export function mergeUpward({ runId, agentId, runsDir, worktree }) {
   if (!sqliteAvailable()) return null;
   const ctx = { runId, agentId, runsDir };
-  drainDropBoxes({ worktree, runId, runsDir });
+  drainDropBoxes({ worktree, runId, runsDir, agentId });
   return rollUp(ctx, ctx);
 }
 
@@ -758,48 +903,24 @@ function snapshot({ runId, agentId, runsDir }, { since, only } = {}) {
   const sources = [root];
   if (agentId) sources.push(agentDbPath(runId, agentId, { runsDir }));
   sources.push(...dbFiles(join(dirname(root), "leaves")));
-  const index = Object.fromEntries(
-    Object.keys(TABLES).map((name) => [name, new Map()])
-  );
-  for (const file of sources) {
-    if (!existsSync(file)) continue;
-    withDb(
-      file,
-      (db) => {
-        db.exec("BEGIN");
-        for (const [name, rows] of Object.entries(index)) {
-          if (only && !only.includes(name)) continue;
-          // Old links and parent rows still determine the scope of new events.
-          const scope =
-            agentId &&
-            ["runs", "agents", "pr_links", "issue_synopses"].includes(name);
-          const sql = `SELECT * FROM ${name}`;
-          const data =
-            since && !scope
-              ? db.prepare(sql + " WHERE updated_at >= ?").all(since)
-              : db.prepare(sql).all();
-          for (const row of data) {
-            const key = keyOf(name, row);
-            const prior = rows.get(key);
-            if (
-              !prior ||
-              row.updated_at > prior.updated_at ||
-              (row.updated_at === prior.updated_at &&
-                row.seq_ms >= prior.seq_ms)
-            )
-              rows.set(key, row);
-          }
-        }
-        db.exec("COMMIT");
-      },
-      { readOnly: true, runId }
-    );
+  const db = openDb(":memory:");
+  try {
+    db.exec(SCHEMA_SQL);
+    for (const file of sources) {
+      if (!existsSync(file)) continue;
+      mergeTables(db, sourceInfo(file).uri, runId, { agentId, since, only });
+    }
+    const tables = {};
+    for (const [name, { keys }] of Object.entries(TABLES)) {
+      tables[name] = db
+        .prepare(`SELECT * FROM ${name} ORDER BY json_array(${keys})`)
+        .all()
+        .map((row) => ({ ...row }));
+    }
+    return subtree(tables, agentId);
+  } finally {
+    db.close();
   }
-  const tables = {};
-  for (const [name, rows] of Object.entries(index)) {
-    tables[name] = [...rows.keys()].sort().map((key) => ({ ...rows.get(key) }));
-  }
-  return subtree(tables, agentId);
 }
 
 function descendants(agents, agentId) {
@@ -873,16 +994,16 @@ export function exportDelta({ runId, since, runsDir, agentId, limit = 1000 }) {
   if (!sqliteAvailable()) return null;
   if (!Number.isSafeInteger(limit) || limit <= 0)
     throw new Error("Invalid ledger delta limit");
-  const start = cursorParts(since);
+  const start = since ? cursorParts(since) : null;
   const ctx = { runId, agentId, runsDir };
   for (const file of dbFiles(join(dirname(runDbPath(runId, ctx)), "leaves")))
     checkpoint(file);
-  const data = snapshot(ctx, { since: start[0] });
+  const data = snapshot(ctx, { since: start?.[0] });
   const rows = [];
   for (const [name, records] of Object.entries(data)) {
     for (const row of records) {
       const parts = [row.updated_at, name, keyOf(name, row)];
-      if (compareParts(parts, start) > 0) rows.push({ parts, row });
+      if (!start || compareParts(parts, start) > 0) rows.push({ parts, row });
     }
   }
   rows.sort((a, b) => compareParts(a.parts, b.parts));
@@ -1325,7 +1446,16 @@ function cli([command, ...args]) {
     }
     case "status": {
       const [handle, kind, ...detail] = positionals;
-      return recordLaneStatus({ handle, kind, detail: detail.join(" ") }, ctx);
+      return recordLaneStatus(
+        {
+          handle,
+          kind,
+          detail: detail.join(" "),
+          ts: params.ts,
+          eventId: params.eventId ?? randomUUID(),
+        },
+        ctx
+      );
     }
     case "merge-up":
       return mergeUpward({

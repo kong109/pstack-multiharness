@@ -18,6 +18,7 @@ import {
   mergeUpward,
   readRun,
   recordIssueSynopsis,
+  recordPrLink,
   recordTackleRound,
   recordTackleRun,
   resolveCurrentRun,
@@ -489,7 +490,10 @@ function recorded(row) {
   return row;
 }
 
-function saveRun(ctx, run) {
+function saveRun(ctx, run, priorRow) {
+  const updatedAt = new Date(
+    Math.max(Date.now(), (Date.parse(priorRow?.updated_at ?? "") || 0) + 1),
+  ).toISOString();
   recorded(
     recordTackleRun(
       {
@@ -504,9 +508,55 @@ function saveRun(ctx, run) {
         landing: run.landing,
         final: run.final,
         noteworthy: run.noteworthy,
+        updatedAt,
       },
       ctx,
     ),
+  );
+}
+
+function linkTacklePr(
+  ctx,
+  data,
+  { repo, prNum, round, issueNum, branch, headSha, kind },
+) {
+  const existing = (data.pr_links ?? []).find(
+    (link) =>
+      link.repo?.toLowerCase() === repo.toLowerCase() &&
+      Number(link.pr_num) === Number(prNum) &&
+      Number(link.round) === Number(round),
+  );
+  if (existing) {
+    if (existing.kind !== "direct") return existing;
+    return recorded(
+      recordPrLink(
+        {
+          repo: existing.repo,
+          prNum: existing.pr_num,
+          round: existing.round,
+          kind,
+          issueNum: issueNum ?? existing.issue_num,
+          branch: branch ?? existing.branch,
+          headSha: headSha ?? existing.head_sha,
+          writerAgentId: existing.writer_agent_id,
+          coordinatorAgentId: existing.coordinator_agent_id,
+          ts: existing.ts,
+        },
+        ctx,
+      ),
+    );
+  }
+  return recorded(
+    linkPullRequest({
+      ...ctx,
+      repo,
+      prNum,
+      issueNum,
+      round,
+      branch,
+      headSha,
+      kind,
+    }),
   );
 }
 
@@ -572,7 +622,7 @@ function submit(ctx, data, state, kind, issueNum, payload) {
   if (prior) {
     if (!isDeepStrictEqual(prior, JSON.parse(scrubJson(payload))))
       fail(kind, `#${issueNum} round ${round} already recorded`);
-    return;
+    return false;
   }
   if (run.abort || issue.next === "abort" || issue.meta.merged)
     fail(kind, `#${issueNum} is stopped or merged`);
@@ -589,18 +639,15 @@ function submit(ctx, data, state, kind, issueNum, payload) {
     const priorLinks = issue.rounds.filter(
       (r) => !r.handin.blocked && r.handin.pr === pr,
     );
-    recorded(
-      linkPullRequest({
-        ...ctx,
-        repo: run.repo,
-        prNum: pr,
-        issueNum,
-        round: priorLinks.length + 1,
-        branch,
-        headSha: head,
-        kind: "issue",
-      }),
-    );
+    linkTacklePr(ctx, data, {
+      repo: run.repo,
+      prNum: pr,
+      issueNum,
+      round: priorLinks.length + 1,
+      branch,
+      headSha: head,
+      kind: "issue",
+    });
     recorded(
       recordIssueSynopsis(
         {
@@ -620,6 +667,7 @@ function submit(ctx, data, state, kind, issueNum, payload) {
     );
   }
   recorded(recordTackleRound(row, ctx));
+  return true;
 }
 
 const updates = {
@@ -711,6 +759,8 @@ function updateRun(state, options, rows) {
     const { blocked: ignored, ...after } = next.landing;
     if (!isDeepStrictEqual(approved, after))
       fail("update", "cannot replace an approved landing");
+    if (blocked && !next.landing.blocked && action !== "unblock-landing")
+      next.landing.blocked = structuredClone(blocked);
   }
   if (
     next.final &&
@@ -722,7 +772,31 @@ function updateRun(state, options, rows) {
   return next;
 }
 
-function queue(repo, runsDir) {
+async function peekRunRepo(file) {
+  const { DatabaseSync } = await import("node:sqlite");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let db;
+    try {
+      db = new DatabaseSync(file, { readOnly: true });
+      db.exec("PRAGMA busy_timeout = 200");
+      const tackle = db.prepare("SELECT repo FROM tackle_runs LIMIT 1").get();
+      if (tackle?.repo) return { ok: true, repo: tackle.repo, hasTackle: true };
+      const run = db.prepare("SELECT repo FROM runs LIMIT 1").get();
+      return { ok: true, repo: run?.repo ?? null, hasTackle: false };
+    } catch (error) {
+      if (attempt < 2 && /busy|locked|no such table/i.test(error.message)) {
+        await new Promise((r) => setTimeout(r, 25));
+        continue;
+      }
+      return { ok: false, error };
+    } finally {
+      db?.close();
+    }
+  }
+  return { ok: false };
+}
+
+async function queue(repo, runsDir) {
   const approved = [];
   const invalid = [];
   const dirs = existsSync(runsDir)
@@ -731,7 +805,11 @@ function queue(repo, runsDir) {
   for (const entry of dirs) {
     const runId = entry.name;
     const dir = join(runsDir, runId);
-    if (!entry.isDirectory() || !existsSync(join(dir, "run.sqlite"))) continue;
+    const dbFile = join(dir, "run.sqlite");
+    if (!entry.isDirectory() || !existsSync(dbFile)) continue;
+    const probe = await peekRunRepo(dbFile);
+    if (!probe.ok) continue;
+    if (probe.repo && probe.repo.toLowerCase() !== repo.toLowerCase()) continue;
     try {
       const data = readRun({ runId, runsDir });
       const row = data.tackle_runs[0];
@@ -773,6 +851,32 @@ function queue(repo, runsDir) {
   if (first.blocked)
     return { next: "stopped", reason: first.blocked, ...first, queue: entries };
   return { next: "land", ...first, queue: entries };
+}
+
+async function withRunLock(runsDir, fn) {
+  const { DatabaseSync } = await import("node:sqlite");
+  mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(runsDir, "_tackle-queue.sqlite"));
+  let locked = false;
+  try {
+    db.exec(`PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS claims (
+        repo TEXT COLLATE NOCASE PRIMARY KEY, holder TEXT NOT NULL, since TEXT NOT NULL
+      );
+      BEGIN IMMEDIATE;`);
+    locked = true;
+    const result = await fn();
+    db.exec("COMMIT");
+    locked = false;
+    return result;
+  } finally {
+    if (locked) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+    }
+    db.close();
+  }
 }
 
 async function lock(command, runsDir, repo, id) {
@@ -1411,41 +1515,72 @@ async function main([command, ...args]) {
       return usage();
     const current = resolveCurrentRun({ runId, runsDir: root });
     const scope = { runId, runsDir: current.runsDir };
-    const data = readRun(scope);
-    if (command === "init") init(scope, data, input(flags));
-    else {
+    const payload = ["init", "handin", "review"].includes(command)
+      ? input(flags)
+      : undefined;
+    const runOp = () => {
+      const data = readRun(scope);
+      if (command === "init") {
+        init(scope, data, payload);
+        return;
+      }
       const state = load(data);
       const ctx = {
         ...current,
         agentId: current.agentId ?? data.runs[0]?.root_agent_id,
       };
+      let wrote = false;
       if (command === "update") {
         const run = updateRun(state, flags, data.tackle_rounds);
-        if (run.landing && !state.run.landing)
-          recorded(
-            linkPullRequest({
-              ...ctx,
-              repo: run.repo,
-              prNum: run.landing.pr,
-              kind: "landing",
-              headSha: run.landing.head,
-              branch: run.branch,
-              round: 1,
-            }),
-          );
-        saveRun(ctx, run);
+        if (run.landing && !state.run.landing) {
+          linkTacklePr(ctx, data, {
+            repo: run.repo,
+            prNum: run.landing.pr,
+            kind: "landing",
+            headSha: run.landing.head,
+            branch: run.branch,
+            round: 1,
+          });
+          wrote = true;
+        }
+        if (!isDeepStrictEqual(run, state.run)) {
+          saveRun(ctx, run, data.tackle_runs[0]);
+          wrote = true;
+        }
       } else {
-        submit(
+        wrote = submit(
           ctx,
           data,
           state,
           command,
           positive(Number(flags.issue), "issue"),
-          input(flags),
+          payload,
         );
       }
-      recorded(mergeUpward(ctx));
+      if (wrote) recorded(mergeUpward(ctx));
+    };
+    if (command === "init") {
+      // Validate before creating runsDir so rejected specs leave no directory behind.
+      const pre = readRun(scope);
+      if (!pre.tackle_runs.length) {
+        need(payload, "init");
+        const candidate = { runId, ...payload };
+        if (candidate.runId !== runId)
+          fail("init", "runId does not match --run");
+        validate(candidate);
+        if (
+          candidate.abort ||
+          candidate.landing ||
+          candidate.final ||
+          candidate.issues.some((it) => it.merged || it.resets?.length)
+        )
+          fail(
+            "init",
+            "start with open issues. Use update to change run state.",
+          );
+      }
     }
+    await withRunLock(current.runsDir, runOp);
     return status(load(readRun(scope)));
   }
   const locking = command === "claim" || command === "release";
@@ -1457,7 +1592,7 @@ async function main([command, ...args]) {
     );
     return locking
       ? lock(command, runsDir, target, lander)
-      : queue(target, runsDir);
+      : await queue(target, runsDir);
   }
   const scope = scopeFor(target, root);
   const state = load(readRun(scope));

@@ -84,7 +84,7 @@ All work happens in worktrees under one root, so the human decides which disk pa
    - Remove the three verification worktrees by their recorded paths, then run `lane worktrees --prune --lanes`. Run `status`, which now prints `await-lander`.
    - Notify the human, such as `tackle: #962 #963 approved to land as #995, queued for the lander`. Reply per poteto-mode's Autopilot-full reply with the landing PR link, then stop. Never run `gh pr merge` on the landing PR.
 5. **Report.** The coordinator runs this step after an abort. The lander runs it after a landing.
-   - On abort, run `node "$T" update --run "$RUN" --abort-issue <n> --reason "<reason>"`. Start no later issue. Leave the failing PR open with its verdicts, the run branch unmerged, and the owner worktree in place for the human. Remove the lane worktrees, then run `lane worktrees --prune --lanes`.
+   - On abort, run `node "$T" update --run "$RUN" --abort-issue <n> --reason "<reason>"`. Start no later issue. Leave the failing PR open with its verdicts, the run branch unmerged, and the owner worktree in place for the human. Remove the lane worktrees, then run `lane worktrees --prune --lanes`. Starting a fresh tackle run for independent issues requires a new `--run` ID.
    - Run `node "$T" render "$RUN"` and publish the printed file as an artifact. Reuse the same URL on resume. Where the runtime cannot publish one, run `node "$T" render "$RUN" --standalone` and give the file path.
    - Notify the human. Lead with what they act on, such as `tackle: #962 #963 merged to main, deck ready` or `tackle stopped at #963 after 3 FAIL verdicts, needs you`.
    - Reply per poteto-mode's Autopilot-full reply. Add the main merge commit or the abort point, the deck link, the noteworthy items, and any worktree left behind with the reason. When a flaky test failed during the run, add the output of `flake.mjs list --since <run start>`, as [Report what flaky tests cost](../poteto-mode/references/flakes.md#report-what-flaky-tests-cost) says.
@@ -116,7 +116,7 @@ A remote host supervisor can serve as the separate lander session. Follow the sa
 
 ## Noteworthy
 
-The deck's "Up the chain" slide collects three sources. These are the run entries from `node "$T" update --run "$RUN" --noteworthy-json '<entry>'`, the entries in each owner's latest hand-in, and the consider findings from each passing verdict. Add your own entry for anything a manager or the next engineer should hear. Examples include a reversible default you chose, a countersign, a flaky test you recorded with its flake issue, a follow-up issue you filed, or a conflict with main.
+The deck's "Up the chain" slide collects three sources. These are the run entries from `node "$T" update --run "$RUN" --noteworthy-json '<entry>'` (record any lander notes before `--final-json`, since final runs reject further updates), the entries in each owner's latest hand-in, and the consider findings from each passing verdict. Add your own entry for anything a manager or the next engineer should hear. Examples include a reversible default you chose, a countersign, a flaky test you recorded with its flake issue, a follow-up issue you filed, or a conflict with main.
 
 ## Runtimes
 

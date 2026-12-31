@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ if (process.versions.bun) {
 } else {
   const { test } = await import("node:test");
   const { DatabaseSync } = await import("node:sqlite");
+  const { linkPullRequest } = await import("../plugins/pstack/skills/poteto-mode/scripts/ledger-github.mjs");
   const {
     readRun,
     recordAgentStarted,
@@ -636,5 +637,65 @@ if (process.versions.bun) {
       "handin --run",
     ])
       assert.ok(briefs.includes(phrase), phrase);
+  });
+
+  test("provisional watcher links are enriched on handin and landing, corrupt unrelated DBs do not stall queue, and cross-agent re-block + duplicate retries succeed", (t) => {
+    const { env, runsDir, plan, cli } = fixture(t);
+    const r = plan("enrich");
+    r.init();
+    // Simulate watch-pr calling link --if-unlinked before handin 1.
+    linkPullRequest({ ...r.scope, repo, prNum: 101, ifUnlinked: true });
+    const provisional = readRun(r.scope).pr_links.find((l) => l.pr_num === 101);
+    assert.equal(provisional.kind, "direct");
+    assert.equal(provisional.issue_num, null);
+
+    // Owner submits handin 1 and replacement agent with no leaf retries identically.
+    r.send(handin(1, { pr: 101, head: sha("a") }));
+    const enriched = readRun(r.scope).pr_links.find((l) => l.pr_num === 101 && l.round === 1);
+    assert.equal(enriched.kind, "issue");
+    assert.equal(enriched.issue_num, 11);
+    assert.equal(enriched.branch, "tackle/demo/11");
+    assert.equal(enriched.head_sha, sha("a"));
+    assert.equal(enriched.writer_agent_id, provisional.writer_agent_id);
+
+    const retryEnv = { ...env, PSTACK_RUNS_DIR: runsDir, PSTACK_AGENT_ID: "replacement-owner" };
+    const retried = execFileSync(process.execPath, [script, ...r.write("handin", 11, handin(1, { pr: 101, head: sha("a") }))], {
+      env: retryEnv,
+      encoding: "utf8",
+    });
+    assert.equal(JSON.parse(retried).next, "verify");
+
+    r.verdict(review(1, "PASS", [], { head: sha("a") }));
+    r.update(...merge(11, 101));
+
+    // Simulate watch-pr linking landing PR #200 before --landing-json.
+    linkPullRequest({ ...r.scope, repo, prNum: 200, ifUnlinked: true });
+    r.update("--landing-json", JSON.stringify(landing()));
+    const landLink = readRun(r.scope).pr_links.find((l) => l.pr_num === 200 && l.round === 1);
+    assert.equal(landLink.kind, "landing");
+    assert.equal(landLink.head_sha, sha("e"));
+    assert.equal(landLink.branch, r.spec.branch);
+
+    // Two agents: lander blocks with X, coordinator unblocks, lander re-blocks with same X.
+    const asAgent = (agentId, ...args) =>
+      JSON.parse(
+        execFileSync(process.execPath, [script, ...r.command("update", ...args)], {
+          env: { ...env, PSTACK_RUNS_DIR: runsDir, PSTACK_AGENT_ID: agentId },
+          encoding: "utf8",
+        }),
+      );
+    assert.equal(asAgent("lander-a", "--block-landing", "CI red").next, "await-human");
+    // Resubmitting --landing-json must preserve existing blocked reason.
+    assert.equal(asAgent("coord-a", "--landing-json", JSON.stringify(landing())).next, "await-human");
+    assert.equal(asAgent("coord-a", "--unblock-landing").next, "await-lander");
+    assert.equal(asAgent("lander-a", "--block-landing", "CI red").next, "await-human");
+
+    // Corrupt zero-byte unrelated run.sqlite under runsDir must not poison queue.
+    const corruptDir = join(runsDir, "corrupt-other");
+    mkdirSync(corruptDir, { recursive: true });
+    writeFileSync(join(corruptDir, "run.sqlite"), "");
+    const q = cli("queue", repo);
+    assert.equal(q.next, "stopped");
+    assert.equal(q.runId, "enrich");
   });
 }

@@ -259,6 +259,12 @@ export async function main(
       repo: options.repo,
       pr: options.pr ?? options.stackPrs[0] ?? null,
     });
+    if (!supplied)
+      void import(new URL("../pr-landing.mjs", import.meta.url).href)
+        .then(({ linkWatchedPr }) =>
+          linkWatchedPr(seed, options.polling.expectedHead)
+        )
+        .catch(() => {});
     contexts =
       nonEmpty(options.stackPrs.map((number) => ({ ...seed, number }))) ??
       (options.mode === "single"

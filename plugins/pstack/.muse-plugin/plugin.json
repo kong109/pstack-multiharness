@@ -326,6 +326,11 @@
         "enabledDefault": true
       },
       {
+        "id": "pstack-monitor",
+        "path": "skills/pstack-monitor/SKILL.md",
+        "enabledDefault": true
+      },
+      {
         "id": "pstack-preset",
         "path": "skills/pstack-preset/SKILL.md",
         "enabledDefault": true

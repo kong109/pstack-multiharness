@@ -1,0 +1,404 @@
+import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  agentDbPath,
+  leafDbPath,
+  readRun,
+  resolveCurrentRun,
+  runDbPath,
+  sqliteAvailable,
+  totals,
+} from "../../poteto-mode/scripts/ledger.mjs";
+
+const defaultDirectory = (env) =>
+  env.PSTACK_RUNS_DIR || join(homedir(), ".agents", "pstack", "runs");
+const sqlite = sqliteAvailable() && (await import("node:sqlite"));
+
+function time(value) {
+  if (!Number.isFinite(Date.parse(value)))
+    throw new Error("Expected an ISO date or timestamp");
+  return new Date(value).toISOString();
+}
+
+function safeTime(value, fallback) {
+  for (const candidate of [value, fallback]) {
+    if (candidate != null && Number.isFinite(Date.parse(candidate)))
+      return new Date(candidate).toISOString();
+  }
+  return null;
+}
+
+function existingAgentScope(runId, candidate, runsDir) {
+  if (!candidate) return undefined;
+  try {
+    const data = readRun({ runId, runsDir });
+    if (data?.agents?.some((a) => a.agent_id === candidate)) return candidate;
+  } catch {
+    // Fall back to full run when an inherited agent ID is not recorded yet.
+  }
+  return undefined;
+}
+
+function describe(run) {
+  const tags = JSON.parse(run.workflow_tags);
+  return {
+    runId: run.run_id,
+    rootAgentId: run.root_agent_id,
+    repo: run.repo,
+    tags,
+    status: run.status,
+    startedAt: run.started_at,
+    endedAt: run.ended_at,
+    active: !run.ended_at && run.status === "active",
+  };
+}
+
+// The root leaf can tag or finish a run before it merges into run.sqlite.
+// The switcher needs those two headers, not the contents of every live leaf.
+function runHeader(file, runId) {
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+  const mode = existsSync(file + "-wal") ? "?mode=ro" : "?mode=ro&immutable=1";
+  const db = new sqlite.DatabaseSync(pathToFileURL(file).href + mode, {
+    readOnly: true,
+  });
+  try {
+    db.exec("PRAGMA trusted_schema=OFF");
+    return db.prepare("SELECT * FROM runs WHERE run_id=?").get(runId);
+  } finally {
+    db.close();
+  }
+}
+
+export function listRuns({
+  runsDir = defaultDirectory(process.env),
+  repo,
+  includeAll = false,
+  since,
+} = {}) {
+  const from = since && time(since);
+  if (!sqliteAvailable())
+    throw new Error("Use Node 22.5 or newer with node:sqlite enabled.");
+  if (!existsSync(runsDir)) return [];
+  const runs = [];
+  for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^[\w.-]+$/.test(entry.name)) continue;
+    const runId = entry.name;
+    try {
+      const root = runHeader(runDbPath(runId, { runsDir }), runId);
+      if (!root) continue;
+      const leaf =
+        root.root_agent_id &&
+        runHeader(leafDbPath(runId, root.root_agent_id, { runsDir }), runId);
+      const run = describe(
+        leaf && leaf.updated_at >= root.updated_at ? leaf : root,
+      );
+      if (repo && repo !== run.repo) continue;
+      if (from && time(run.endedAt || new Date().toISOString()) < from)
+        continue;
+      const tagged = run.tags.some(
+        (tag) => tag !== "session-only" && tag !== "session",
+      );
+      if (includeAll || tagged) runs.push(run);
+    } catch {
+      // A pruned or incomplete sibling should not prevent opening a known run.
+    }
+  }
+  return runs.sort(
+    (a, b) =>
+      b.startedAt.localeCompare(a.startedAt) || a.runId.localeCompare(b.runId),
+  );
+}
+
+export function findActiveOrLatestRun({
+  runsDir,
+  cwd,
+  env = process.env,
+  runId,
+  agentId,
+  repo,
+  includeAll,
+  since,
+} = {}) {
+  const current = resolveCurrentRun({ runsDir, cwd, env, runId });
+  const directory = resolve(
+    runsDir || current?.runsDir || defaultDirectory(env),
+  );
+  if (
+    current &&
+    (runId || existsSync(runDbPath(current.runId, { runsDir: directory })))
+  ) {
+    const inherited = !env.PSTACK_RUN || current.runId === env.PSTACK_RUN;
+    const inheritedScope =
+      (inherited && env.PSTACK_AGENT_ID) || current.agentId;
+    const scope =
+      agentId || existingAgentScope(current.runId, inheritedScope, directory);
+    if (scope) agentDbPath(current.runId, scope, { runsDir: directory });
+    if (
+      runId ||
+      (!repo && !since) ||
+      listRuns({ runsDir: directory, repo, includeAll: true, since }).some(
+        (run) => run.runId === current.runId,
+      )
+    ) {
+      return { runId: current.runId, agentId: scope, runsDir: directory };
+    }
+  }
+  const runs = listRuns({ runsDir: directory, repo, includeAll, since });
+  const latest = runs.find((run) => run.active) ?? runs[0];
+  return latest
+    ? {
+        runId: latest.runId,
+        agentId:
+          agentId ??
+          (current
+            ? undefined
+            : existingAgentScope(
+                latest.runId,
+                env.PSTACK_AGENT_ID || undefined,
+                directory,
+              )),
+        runsDir: directory,
+      }
+    : null;
+}
+
+const eventTables = {
+  usage_buckets: "usage.bucket",
+  tool_calls: "tool.call",
+  errors: "error",
+  hook_events: "hook.event",
+  issue_synopses: "issue.synopsis",
+  pr_links: "pr.linked",
+  decisions: "decision",
+  lane_status: "lane.status",
+  tackle_rounds: "tackle.round",
+  sync_watermarks: "sync.watermark",
+};
+
+function timeline(data) {
+  const events = [];
+  function add(type, ts, record) {
+    const { seq_ms, updated_at, ...fields } = record;
+    const iso = safeTime(ts, updated_at);
+    if (!iso) return;
+    events.push({ ts: iso, type, data: fields });
+  }
+  for (const row of data.agents) {
+    const { finished_at, outcome, verdict, ...start } = row;
+    add("agent.started", row.started_at, start);
+    if (finished_at)
+      add("agent.finished", finished_at, {
+        agent_id: row.agent_id,
+        finished_at,
+        outcome,
+        verdict,
+      });
+  }
+  for (const [table, type] of Object.entries(eventTables)) {
+    for (const row of data[table]) add(type, row.ts ?? row.updated_at, row);
+  }
+  for (const row of data.pr_outcomes) {
+    const {
+      repo,
+      pr_num,
+      title,
+      opened_at,
+      merged_at,
+      closed_at,
+      timeline_json,
+      ...result
+    } = row;
+    const pr = { repo, pr_num, title };
+    const entries = JSON.parse(timeline_json);
+    const change = (ts, kind, status) => {
+      const iso = safeTime(ts);
+      if (
+        iso &&
+        !entries.some((e) => {
+          const entryIso = safeTime(e.ts ?? e.at);
+          return entryIso === iso && [kind, status].includes(e.kind);
+        })
+      )
+        add("pr.outcome", iso, { ...pr, kind, status });
+    };
+    change(opened_at, "open", "opened");
+    for (const entry of entries) {
+      add("pr.outcome", entry.ts ?? entry.at ?? row.fetched_at, {
+        ...entry,
+        ...pr,
+      });
+    }
+    change(merged_at, "merge", "merged");
+    if (!merged_at) change(closed_at, "close", "closed");
+    add("pr.outcome", row.fetched_at, {
+      ...pr,
+      ...result,
+      opened_at,
+      merged_at,
+      closed_at,
+      kind: "summary",
+    });
+  }
+  return events.sort((a, b) => a.ts.localeCompare(b.ts));
+}
+
+function commandsFor(event, agents, ctx) {
+  const quote = (value) =>
+    /^[\w.][\w.-]*$/.test(value)
+      ? value
+      : "'" + value.replaceAll("'", "'\\''") + "'";
+  const id = event.data.agent_id;
+  const agent = agents.get(id);
+  const commands = [];
+  let handle = event.data.handle;
+  const visited = new Set();
+  for (
+    let row = agent;
+    row && !visited.has(row);
+    row = agents.get(row.parent_id)
+  ) {
+    visited.add(row);
+    handle ||= row.lane || (row.kind === "lane" && row.agent_id);
+    if (row.kind === "pane")
+      commands.push("pane-agent peek --name " + quote(row.agent_id));
+  }
+  if (handle)
+    commands.push(
+      "lane capture " + quote(handle),
+      "lane send " + quote(handle) + " '...'",
+    );
+  const files =
+    id && /^[\w-][\w.-]*$/.test(id)
+      ? [leafDbPath(ctx.runId, id, ctx), agentDbPath(ctx.runId, id, ctx)]
+      : [];
+  commands.push(
+    "sqlite3 -readonly " +
+      quote(files.find(existsSync) || runDbPath(ctx.runId, ctx)),
+  );
+  return commands;
+}
+
+function collectAlerts(events, data, ctx, baseline = []) {
+  const agents = new Map(data.agents.map((a) => [a.agent_id, a]));
+  const alerts = [];
+  const lanes = new Map();
+  for (const event of baseline) {
+    if (event.type !== "lane.status") continue;
+    const { ts, data: row } = event;
+    lanes.delete(row.handle);
+    if (/^(stall(ed)?|block(ed)?|error|fail(ed)?)$/i.test(row.kind)) {
+      lanes.set(row.handle, {
+        kind: row.kind,
+        ts,
+        index: -1,
+        commands: commandsFor(event, agents, ctx),
+      });
+    }
+  }
+  alerts.push(...lanes.values());
+  for (const [index, event] of events.entries()) {
+    const { type, ts, data: row } = event;
+    let kind;
+    if (type === "lane.status") {
+      const previous = lanes.get(row.handle);
+      if (previous) previous.until = ts;
+      lanes.delete(row.handle);
+      if (/^(stall(ed)?|block(ed)?|error|fail(ed)?)$/i.test(row.kind))
+        kind = row.kind;
+    } else if (type === "error") kind = "Error";
+    else if (
+      ["hook.event", "tool.call", "agent.finished"].includes(type) &&
+      (row.exit_code ||
+        /fail|error|block|stall|timeout/i.test(
+          [row.status, row.outcome, row.verdict].join(" "),
+        ))
+    ) {
+      kind = {
+        "hook.event": "Hook failure",
+        "tool.call": "Tool failure",
+        "agent.finished": "Agent failure",
+      }[type];
+    }
+    if (!kind) continue;
+    const alert = {
+      kind,
+      ts,
+      index,
+      commands: commandsFor(event, agents, ctx),
+    };
+    if (type === "lane.status") lanes.set(row.handle, alert);
+    alerts.push(alert);
+  }
+  return alerts;
+}
+
+export function buildSnapshot({
+  runId,
+  agentId,
+  runsDir = defaultDirectory(process.env),
+  since,
+  repo,
+  includeAll,
+} = {}) {
+  const ctx = { runId, agentId, runsDir: resolve(runsDir) };
+  const data = readRun(ctx);
+  if (!data)
+    throw new Error("Use Node 22.5 or newer with node:sqlite enabled.");
+  if (!data.runs.length) throw new Error("Run not found");
+  if (agentId && !data.agents.some((a) => a.agent_id === agentId))
+    throw new Error("Agent not found");
+  const run = describe(data.runs[0]);
+  if (repo && repo !== run.repo) throw new Error("Run not found");
+  const events = timeline(data);
+  const summary = totals(ctx);
+  const start = time(run.startedAt);
+  const end = time(
+    run.active
+      ? new Date().toISOString()
+      : run.endedAt || events.at(-1)?.ts || start,
+  );
+  const endTs = events.at(-1)?.ts > end ? events.at(-1).ts : end;
+  const from = since && time(since);
+  const startTs = from && from > start ? from : start;
+  if (startTs > endTs) throw new Error("No run data after the requested date");
+  const runs = listRuns({ runsDir, repo: repo ?? run.repo, includeAll, since });
+  if (!runs.some((r) => r.runId === runId)) runs.unshift(run);
+  const first = events.findIndex((event) => event.ts >= startTs);
+  const offset = first < 0 ? events.length : first;
+  const visible = events.slice(offset);
+  const baseline = events
+    .slice(0, offset)
+    .filter((e) =>
+      [
+        "agent.started",
+        "agent.finished",
+        "usage.bucket",
+        "pr.linked",
+        "pr.outcome",
+        "lane.status",
+        "sync.watermark",
+      ].includes(e.type),
+    );
+  return {
+    runId,
+    agentId: summary.agentId,
+    run,
+    runs,
+    fullRunAvailable: summary.agentId !== run.rootAgentId,
+    startTs,
+    endTs,
+    since: from,
+    includeAll: !!includeAll,
+    totals: summary,
+    baseline,
+    events: visible,
+    alerts: collectAlerts(visible, data, ctx, baseline),
+    missing: {
+      unreachableHosts: summary.missingHosts,
+      unreported: summary.unreported,
+      unlinkedPrs: summary.unlinkedPrs,
+    },
+  };
+}

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 const CHECK_WARNINGS =
@@ -74,6 +74,36 @@ export function parsePrRef(input) {
   const number = Number(numStr);
   if (!Number.isSafeInteger(number)) return null;
   return { owner, repo, number, id: `${owner}/${repo}#${number}` };
+}
+
+export function linkWatchedPr({ owner, repo, number }, head) {
+  try {
+    if (!process.env.PSTACK_RUN) {
+      let dir = process.cwd();
+      while (!existsSync(join(dir, ".pstack", "run.json"))) {
+        if (existsSync(join(dir, ".git")) || dirname(dir) === dir) return;
+        dir = dirname(dir);
+      }
+    }
+    const script = fileURLToPath(
+      new URL("./ledger-github.mjs", import.meta.url)
+    );
+    const args = [
+      script,
+      "link",
+      "--if-unlinked",
+      "--repo",
+      `${owner}/${repo}`,
+      "--pr",
+      String(number),
+    ];
+    if (head) args.push("--head", head);
+    spawn("node", args, { stdio: "ignore", windowsHide: true })
+      .on("error", () => {})
+      .unref();
+  } catch {
+    // Tracking must never change the watch verdict.
+  }
 }
 
 function normalizeCi(state) {
@@ -313,7 +343,7 @@ export function fetchPullRequest(ref, deps) {
   return { ok: true, pr };
 }
 
-function fetchFailedRuns(ref, info, deps) {
+export function fetchFailedRuns(ref, info, deps = defaultDeps) {
   if (!info.addedAt || !info.baseRefName) return [];
   const created = info.removedAt
     ? `${info.addedAt}..${info.removedAt}`
@@ -489,6 +519,8 @@ function runStatus(argv, deps) {
     }
 
     const info = classifyWithRuns(ref, fetched.pr, deps);
+    if (deps.gh === defaultDeps.gh && refs.length === 1)
+      linkWatchedPr(ref, info.headOid);
     const line = formatStatusLine(ref.id, info);
     if (parsed.values.json) {
       results.push(infoToJson(ref, info, line));
@@ -589,6 +621,8 @@ async function runWait(argv, deps) {
     } else {
       consecutiveErrors = 0;
       const info = classifyPullRequest(fetched.pr);
+      if (deps.gh === defaultDeps.gh && !lastPr)
+        linkWatchedPr(ref, info.headOid);
       lastPr = fetched.pr;
 
       if (info.landing === "closed") {

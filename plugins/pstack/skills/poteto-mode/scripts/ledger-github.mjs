@@ -25,6 +25,19 @@ function positive(value, name) {
   return n;
 }
 
+function resolveCoordinator(writerId, agents, rootAgentId) {
+  const byId = new Map(agents.map((agent) => [agent.agent_id, agent]));
+  const seen = new Set([writerId]);
+  let parent = byId.get(writerId)?.parent_id;
+  while (parent && !seen.has(parent)) {
+    const agent = byId.get(parent);
+    if (agent?.coordinates === 1) return parent;
+    seen.add(parent);
+    parent = agent?.parent_id;
+  }
+  return rootAgentId ?? writerId;
+}
+
 export function linkPullRequest({
   runId,
   runsDir,
@@ -65,7 +78,7 @@ export function linkPullRequest({
     if (actor?.role && /(?:review|judge|critic)/i.test(actor.role)) return null;
   }
 
-  const explicitWriter = writerAgentId;
+  let explicitWriter = writerAgentId;
   if (!writerAgentId && (issueNum || !current.agentId)) {
     const directory = (path) =>
       (existsSync(path) ? realpathSync(path) : resolve(path)) + sep;
@@ -75,7 +88,10 @@ export function linkPullRequest({
       if (issueNum) return agent.issue_num === issueNum;
       return agent.worktree && here.startsWith(directory(agent.worktree));
     });
-    if (lanes.length === 1) writerAgentId = lanes[0].agent_id;
+    if (lanes.length === 1) {
+      writerAgentId = lanes[0].agent_id;
+      if (issueNum) explicitWriter = writerAgentId;
+    }
   }
   writerAgentId ??= current.agentId ?? run?.root_agent_id;
   if (!writerAgentId) throw new Error("No ledger writer for this run");
@@ -84,12 +100,15 @@ export function linkPullRequest({
   const round1Writer = round1
     ? agents.find((agent) => agent.agent_id === round1.writer_agent_id)
     : null;
+  const sameOrMissingHead =
+    !headSha || !round1?.head_sha || headSha === round1.head_sha;
   const canCorrectProvisionalRound1 =
     Boolean(explicitWriter) &&
     Boolean(round1) &&
     links.length === 1 &&
     round1.kind === "direct" &&
     round1.writer_agent_id !== explicitWriter &&
+    sameOrMissingHead &&
     (round1.writer_agent_id === run?.root_agent_id ||
       round1Writer?.coordinates === 1);
 
@@ -98,7 +117,7 @@ export function linkPullRequest({
       round1 &&
       links.length === 1 &&
       round1.writer_agent_id === writerAgentId &&
-      (!headSha || !round1.head_sha || headSha === round1.head_sha)
+      sameOrMissingHead
     ) {
       return round1;
     }
@@ -110,10 +129,20 @@ export function linkPullRequest({
   }
 
   const previous = links.find((link) => link.round === round);
-  if (previous && !(round === 1 && canCorrectProvisionalRound1)) {
+  const replacingRound1 =
+    Boolean(previous) && round === 1 && canCorrectProvisionalRound1;
+  if (previous && !replacingRound1) {
     if (explicitWriter && previous.writer_agent_id !== explicitWriter)
       throw new Error(`PR #${prNum} round ${round} already has a writer`);
     return previous;
+  }
+
+  if (replacingRound1 && coordinatorAgentId == null) {
+    coordinatorAgentId = resolveCoordinator(
+      writerAgentId,
+      agents,
+      run?.root_agent_id
+    );
   }
 
   const writer = agents.find((agent) => agent.agent_id === writerAgentId);

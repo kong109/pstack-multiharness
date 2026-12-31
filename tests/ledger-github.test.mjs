@@ -407,24 +407,34 @@ printf . >> "${marker}"
       [[5, "root", "direct", null], [7, "worker", "issue", 72]]);
   });
 
-  test("auto-links skip reviewers, stay idempotent for the same writer, and let an explicit writer replace a provisional root link", async (t) => {
+  test("auto-links skip reviewers, stay idempotent for the same writer, preserve root fix rounds, and update coordinator on provisional replacement", async (t) => {
     const ctx = start(t);
-    recordAgentStarted({ agentId: "rev", parentId: "root", kind: "pane", role: "thermos reviewers" }, ctx);
-    recordAgentStarted({ agentId: "writer", parentId: "root", kind: "lane", role: "feature", issueNum: 91 }, ctx);
+    recordAgentStarted({ agentId: "lead", parentId: "root", kind: "lane", role: "coordinators", coordinates: 1 }, ctx);
+    recordAgentStarted({ agentId: "rev", parentId: "lead", kind: "pane", role: "thermos reviewers" }, ctx);
+    recordAgentStarted({ agentId: "writer", parentId: "lead", kind: "lane", role: "feature", issueNum: 91 }, ctx);
+    recordAgentStarted({ agentId: "fixer", parentId: "root", kind: "pane", role: "bug-fix" }, ctx);
     // Reviewer watching a PR never hijacks round 1.
     assert.equal(linkPullRequest({ ...ctx, agentId: "rev", prNum: 12, ifUnlinked: true }), null);
     assert.equal(readRun(ctx).pr_links.length, 0);
-    // Provisional direct auto-link from root can be corrected in place by explicit writer without burning round 2.
-    linkPullRequest({ ...ctx, prNum: 12, headSha: "aaa1111", ifUnlinked: true });
-    linkPullRequest({ ...ctx, prNum: 12, writerAgentId: "writer", issueNum: 91, headSha: "aaa1111" });
+    // Provisional direct auto-link from coordinator/root replaced by explicit writer updates coordinator to lead!
+    linkPullRequest({ ...ctx, agentId: "lead", prNum: 12, headSha: "aaa1111", ifUnlinked: true });
+    linkPullRequest({ ...ctx, agentId: "lead", prNum: 12, writerAgentId: "writer", issueNum: 91, headSha: "aaa1111" });
     // Same writer linking again without --round or new head stays on round 1.
     linkPullRequest({ ...ctx, prNum: 12, writerAgentId: "writer", headSha: "aaa1111" });
-    const links = readRun(ctx).pr_links.filter((l) => l.pr_num === 12);
-    assert.equal(links.length, 1);
-    assert.equal(links[0].round, 1);
-    assert.equal(links[0].writer_agent_id, "writer");
-    assert.equal(links[0].kind, "issue");
+    const links12 = readRun(ctx).pr_links.filter((l) => l.pr_num === 12);
+    assert.equal(links12.length, 1);
+    assert.equal(links12[0].round, 1);
+    assert.equal(links12[0].writer_agent_id, "writer");
+    assert.equal(links12[0].coordinator_agent_id, "lead");
+    assert.equal(links12[0].kind, "issue");
+    // Root opens PR #13 directly at aaa1111; fixer pushes fix round at bbb2222 -> MUST keep root on round 1 and add round 2!
+    linkPullRequest({ ...ctx, prNum: 13, headSha: "aaa1111" });
+    linkPullRequest({ ...ctx, prNum: 13, writerAgentId: "fixer", headSha: "bbb2222" });
+    const links13 = readRun(ctx).pr_links.filter((l) => l.pr_num === 13).sort((a, b) => a.round - b.round);
+    assert.equal(links13.length, 2);
+    assert.equal(links13[0].writer_agent_id, "root");
+    assert.equal(links13[1].writer_agent_id, "fixer");
     await sync(ctx, merged);
-    assert.deepEqual(totals(ctx).firstPass, { passed: 1, n: 1 });
+    assert.deepEqual(totals(ctx).firstPass, { passed: 1, n: 2 });
   });
 }

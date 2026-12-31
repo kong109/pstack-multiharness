@@ -6,7 +6,6 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  readSync,
   realpathSync,
   rmSync,
 } from "node:fs";
@@ -506,14 +505,37 @@ export function sessionHook(harness) {
 }
 
 function sessionInput() {
-  if (process.stdin.isTTY) return {};
-  try {
-    const buffer = Buffer.alloc(65536);
-    const length = readSync(0, buffer, 0, buffer.length);
-    return JSON.parse(buffer.toString("utf8", 0, length)) ?? {};
-  } catch {
-    return {};
-  }
+  if (process.stdin.isTTY || process.stdin.readableEnded)
+    return Promise.resolve({});
+  return new Promise((resolveInput) => {
+    const chunks = [];
+    let bytes = 0;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.pause();
+      process.stdin.removeAllListeners();
+      try {
+        resolveInput(JSON.parse(Buffer.concat(chunks).toString("utf8")) ?? {});
+      } catch {
+        resolveInput({});
+      }
+    };
+    const timer = setTimeout(finish, 200);
+    timer.unref?.();
+    process.stdin.on("data", (chunk) => {
+      if (bytes < 65536) {
+        chunks.push(chunk.subarray(0, 65536 - bytes));
+        bytes += chunk.length;
+      }
+      if (bytes >= 65536) finish();
+    });
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+    process.stdin.resume();
+  });
 }
 
 if (
@@ -524,8 +546,8 @@ if (
   const [harness, hookName, code, elapsed] = process.argv.slice(2);
   const stderrPreview = process.env.PSTACK_HOOK_STDERR;
   delete process.env.PSTACK_HOOK_STDERR;
-  void withLedger((ledger) => {
-    const input = sessionInput();
+  void withLedger(async (ledger) => {
+    const input = await sessionInput();
     const run = startSession(ledger, {
       harness,
       cwd:

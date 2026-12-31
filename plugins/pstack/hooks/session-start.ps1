@@ -151,6 +151,18 @@ switch -CaseSensitive ($Runtime) {
 $timer = [System.Diagnostics.Stopwatch]::StartNew()
 $hookStatus = 0
 $detail = ''
+$nodeExe = $null
+if ($env:PSTACK_LEDGER -cne 'off' -and $env:PATH) {
+    $nodeName = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { 'node.exe' } else { 'node' }
+    foreach ($dir in ($env:PATH -split [System.IO.Path]::PathSeparator)) {
+        $clean = $dir.Trim().Trim('"')
+        if (-not $clean) { continue }
+        try {
+            $cand = [System.IO.Path]::Combine($clean, $nodeName)
+            if ([System.IO.File]::Exists($cand)) { $nodeExe = $cand; break }
+        } catch { }
+    }
+}
 try {
     # A missing, unreadable, or undecodable sheet leaves $sheetLines null and the
     # hook on, as session-start.sh does.
@@ -223,13 +235,14 @@ try {
 } catch {
     $hookStatus = 1
     $detail = $_.Exception.Message
+    throw
 } finally {
-    if ($env:PSTACK_LEDGER -cne 'off') {
+    if ($nodeExe) {
         $previousDetail = $env:PSTACK_HOOK_STDERR
         try {
             $env:PSTACK_HOOK_STDERR = $detail
             $helper = Join-Path $PSScriptRoot 'ledger-hook.mjs'
-            & node --no-warnings $helper $Runtime session-start.ps1 $hookStatus $timer.ElapsedMilliseconds *> $null
+            & $nodeExe --no-warnings $helper $Runtime session-start.ps1 $hookStatus $timer.ElapsedMilliseconds *> $null
         } catch { } finally {
             $env:PSTACK_HOOK_STDERR = $previousDetail
         }

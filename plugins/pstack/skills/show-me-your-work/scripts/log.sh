@@ -1,16 +1,42 @@
 #!/usr/bin/env bash
-# Append a well-formed row to a show-me-your-work decision log (TSV).
-# Usage: log.sh <logfile> <phase> <decision> <why> <evidence> <result>
+# Record one decision in the active ledger or a standalone TSV.
 set -euo pipefail
 
+tsv_out=${PSTACK_DECISIONS_TSV:-0}
+run_id=
+if [ "$#" -eq 8 ] && [ "$1" = --run ]; then
+	run_id=$2
+	shift 2
+elif [ "$#" -eq 7 ] && [ "$1" = --tsv-out ]; then
+	tsv_out=1
+	shift
+fi
 if [ "$#" -ne 6 ]; then
-	printf 'usage: log.sh <logfile> <phase> <decision> <why> <evidence> <result>\n' >&2
+	printf 'usage: log.sh [--run <id> | --tsv-out] <logfile> <phase> <decision> <why> <evidence> <result>\n' >&2
 	exit 1
 fi
 
 logfile="$1"
 shift
 
+# The ledger sorts by timestamp, then ID. Keep milliseconds so consecutive
+# decisions in the same second stay in order, including a leading start row.
+if [ "$tsv_out" != 1 ] && ts=$(node -e 'require("node:sqlite"); console.log(new Date().toISOString())' 2>/dev/null </dev/null); then
+	ledger="$(dirname "$0")/../../poteto-mode/scripts/ledger.mjs"
+	saved=$(NODE_NO_WARNINGS=1 node "$ledger" record decision ${run_id:+"--run=$run_id"} \
+		--ts="$ts" --phase="$1" --decision="$2" --why="$3" --evidence="$4" --result="$5" </dev/null)
+	# record resolves the run and prints nothing outside one. A null result
+	# means the ledger could write neither the leaf nor its worktree copy.
+	case "$saved" in
+		'') ;;
+		null) exit 1 ;;
+		*) exit 0 ;;
+	esac
+fi
+
+if [ "$logfile" = - ]; then
+	logfile=decisions.tsv
+fi
 logdir="$(dirname "$logfile")"
 if [ -n "$logdir" ] && [ "$logdir" != "." ] && [ ! -d "$logdir" ]; then
 	mkdir -p "$logdir"

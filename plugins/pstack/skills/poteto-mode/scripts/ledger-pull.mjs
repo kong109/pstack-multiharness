@@ -185,9 +185,11 @@ function remoteNode(io) {
     try {
       return JSON.parse(stdout.trim());
     } catch {
-      throw new Error(
+      const err = new Error(
         "Expected remote ledger JSON. Check Node and node:sqlite availability."
       );
+      err.code = "REMOTE_JSON";
+      throw err;
     }
   }
   function probe(fn, ...args) {
@@ -222,25 +224,49 @@ async function pullPages(remote, paths, ctx, summary, since, limit) {
   const { runId } = ctx;
   const args = ["--run", runId, "--runs-dir", paths.runsDir];
   if (paths.usage) {
-    await remote.node(paths.usage, "collect-run", ...args).catch(() => {});
+    await remote.node(paths.usage, "collect-run", ...args).catch((error) => {
+      (summary.warnings ??= []).push(
+        "collect-run: " + scrubText(error?.message ?? String(error))
+      );
+    });
   }
+  let pageLimit = limit;
   for (;;) {
     const start = cursorParts(since);
-    const delta = paths.ledger
-      ? await remote.node(
-          paths.ledger,
-          "export-delta",
-          ...args,
-          "--limit",
-          String(limit),
-          ...(since ? ["--since", since] : [])
-        )
-      : await remote.probe(
-          sqlitePage,
-          paths.runDir,
-          runId,
-          JSON.stringify({ v: SCHEMA_VERSION, keys, start, since, limit })
-        );
+    let delta;
+    try {
+      delta = paths.ledger
+        ? await remote.node(
+            paths.ledger,
+            "export-delta",
+            ...args,
+            "--limit",
+            String(pageLimit),
+            ...(since ? ["--since", since] : [])
+          )
+        : await remote.probe(
+            sqlitePage,
+            paths.runDir,
+            runId,
+            JSON.stringify({
+              v: SCHEMA_VERSION,
+              keys,
+              start,
+              since,
+              limit: pageLimit,
+            })
+          );
+    } catch (error) {
+      if (
+        pageLimit > 1 &&
+        (error?.code === "REMOTE_JSON" ||
+          /maxBuffer|stdout.*exceeded|truncated/i.test(error?.message ?? ""))
+      ) {
+        pageLimit = Math.max(1, Math.floor(pageLimit / 2));
+        continue;
+      }
+      throw error;
+    }
     if (
       !delta?.tables ||
       typeof delta.hasMore !== "boolean" ||
@@ -317,7 +343,8 @@ function prepareLeaf(file, { runId, rootAgentId }, agentId) {
   }
 }
 
-const chunkSize = 3 * 1024 * 1024;
+// Keep base64 + JSON well under tuios's 1 MiB per-stream exec cap and Rex capture buffers.
+const chunkSize = 256 * 1024;
 
 async function archiveLeaf(remote, runDir, ctx, agentId) {
   const file = leafDbPath(ctx.runId, agentId, ctx);

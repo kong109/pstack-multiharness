@@ -66,8 +66,9 @@ if (process.versions.bun) {
   }
 
   // Resolve host paths only when the command reaches that host. Every command
-  // runs unmodified under Node against the host's own SQLite store.
-  function driver(ctx, prefix = "/home/dev/runs", os = "linux") {
+  // runs unmodified under Node against the host's own SQLite store. Cap stdout
+  // at 1 MiB by default to enforce tuios's documented per-stream exec limit.
+  function driver(ctx, prefix = "/home/dev/runs", os = "linux", { maxStdout = 1024 * 1024 } = {}) {
     const path = os === "windows" ? win32 : posix;
     const aliases = new Map([[prefix, ctx.runsDir]]);
     const calls = [];
@@ -88,7 +89,9 @@ if (process.versions.bun) {
         });
         if (result.error) throw result.error;
         let { stdout } = result;
-        if (result.status === 0 && stdout.trim()) {
+        if (Buffer.byteLength(stdout, "utf8") > maxStdout) {
+          stdout = Buffer.from(stdout, "utf8").subarray(0, maxStdout).toString("utf8");
+        } else if (result.status === 0 && stdout.trim()) {
           const value = JSON.parse(stdout);
           if (value?.runDir) {
             for (const [key, file] of Object.entries(value)) {
@@ -440,6 +443,7 @@ if (process.versions.bun) {
     assert.equal(absent.status, "unreachable");
     assert.equal(build.status, "ok", build.error);
     assert.equal(build.pages, 3);
+    assert.ok(build.warnings?.some((w) => w.includes("collect-run")));
     assert.equal(totals(local).subtree.input, 14);
     const final = cli("--run", runId, "--runs-dir", home, "--final", "--host", "build",
       "--remote-runs-dir", remote.runsDir, "--remote-scripts-dir", dirname(ledger));
@@ -448,5 +452,24 @@ if (process.versions.bun) {
     assert.equal(cli("--live", "--final").status, 1);
     assert.equal(cli("--limit", "0").status, 1);
     assert.deepEqual(JSON.parse(cli("--host", "local").stdout), []);
+  });
+
+  test("oversized live delta pages automatically halve limit under a capped stdout stream", async (t) => {
+    const local = controller(t);
+    const remote = store(t);
+    installScripts(remote);
+    const large = "x".repeat(3000);
+    for (let i = 0; i < 16; i++) {
+      record(
+        "decision",
+        { decisionId: "d" + i, phase: "test", decision: large, why: large, evidence: "ev", result: "ok" },
+        { ...remote, agentId: "big", host: "tuios-host" }
+      );
+    }
+    const io = driver(remote, "/home/dev/runs", "linux", { maxStdout: 16 * 1024 });
+    const [res] = await pullRemote({ ...local, hosts: ["tuios-host"], limit: 500, ioFor: () => io });
+    assert.equal(res.status, "ok", res.error);
+    assert.ok(res.pages > 1);
+    assert.equal(readRun(local).decisions.length, 16);
   });
 }

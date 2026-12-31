@@ -18,3 +18,9 @@ Names for the concepts this repo's design discussions keep reaching for. Archite
 - **Lane driver** — the part of the lane tool that makes lanes work on one multiplexer. _Avoid_: backend, mux.
 - **Coordinator** — the agent that starts lanes, waits on them, and lands their work. _Avoid_: orchestrator, lead.
 - **Brief** — the file that tells a lane's agent what to do. _Avoid_: prompt file.
+- **Run** — one root pstack session and the full tree of subagents, panes, and lanes it starts. _Avoid_: workflow, job, execution, batch.
+- **Leaf DB** — the per-agent forensic record holding one agent's own activity, token spend, tool calls, errors, hook outcomes, and child launches. _Avoid_: agent log, local ledger, shard.
+- **Run DB** — the merged forensic record at a parent or root level combining an agent's own Leaf DB with every merged descendant's record. _Avoid_: central ledger, master DB, index.
+- **Usage Bucket** — one deduplicated token-spend record for an agent, model, effort, and hour that keeps input, output, cache read, and cache write separate and leaves unreported figures empty. _Avoid_: token total, spend row, cost line.
+- **Run Monitor** — the live local view that replays a Run DB from start to now and continues in real time from any agent nesting level. _Avoid_: dashboard, watchdog UI.
+- **Workgraph** — the standalone offline forensic infographic and replay exported from a Run DB. _Avoid_: live page, dashboard.

@@ -113,71 +113,111 @@ case "$runtime" in
     ;;
 esac
 
-# A sheet that cannot be decoded counts as missing, so injection stays on.
-found=0
-if [ -f "$sheet" ] && [ -r "$sheet" ] && normalized=$(sh "$reader" "$sheet"); then
-  found=1
-else
+render_context() {
+  # PSTACK_SESSION_HOOK=off reaches sessions whose home starts empty, such as
+  # Claude Code cloud sessions, where no user sheet survives. Off drops the
+  # mandate. Antigravity's agent cannot read its sheet, Muse's is never told to,
+  # and Copilot's read asks for path access, so those hooks go on below to
+  # inject the sheet's checked lines without the mandate.
+  off=0
+  if [ "${PSTACK_SESSION_HOOK:-}" = off ] || printf '%s\n' "$normalized" | grep -qx 'session hook: off'; then
+    case "$runtime" in
+      agy | copilot | muse) off=1 ;;
+      *) return 0 ;;
+    esac
+  fi
+
+  # Antigravity parses stdout as one JSON object with injectSteps. Its sheet sits
+  # behind Antigravity's system protection boundary, so the hook checks the sheet
+  # and adds its known role lines to the mandate, and the agent never reads the
+  # file.
+  if [ "$runtime" = agy ]; then
+    printf '%s\n' "$normalized" | PSTACK_HOOKS=./hooks LC_ALL=C awk -v found="$found" -v off="$off" \
+      -f ./hooks/json.awk \
+      -f ./skills/setup-pstack/scripts/sheet.awk \
+      -f ./hooks/agy-context.awk
+    return
+  fi
+
+  # GitHub Copilot parses stdout as one JSON object. Its sheet sits outside
+  # Copilot's path sandbox, so the hook checks the sheet and adds its role lines
+  # to the mandate, and the agent never reads the file. The hooks directory goes
+  # through the environment, since awk expands backslash escapes in a -v value.
+  if [ "$runtime" = copilot ]; then
+    printf '%s\n' "$normalized" | PSTACK_HOOKS="${COPILOT_PLUGIN_ROOT}/hooks" LC_ALL=C awk -v found="$found" -v off="$off" \
+      -f "${COPILOT_PLUGIN_ROOT}/hooks/json.awk" \
+      -f "${COPILOT_PLUGIN_ROOT}/skills/setup-pstack/scripts/sheet.awk" \
+      -f "${COPILOT_PLUGIN_ROOT}/hooks/copilot-context.awk"
+    return
+  fi
+
+  # Muse reads stdout as plain additional context. Its sheet has no include
+  # mechanism, so the hook adds the sheet's known role lines to the Muse
+  # mandate itself, rebuilt from their checked values.
+  if [ "$runtime" = muse ]; then
+    printf '%s\n' "$normalized" | PSTACK_HOOKS="${MUSE_PLUGIN_ROOT}/hooks" LC_ALL=C awk -v found="$found" -v off="$off" \
+      -f "${MUSE_PLUGIN_ROOT}/skills/setup-pstack/scripts/sheet.awk" \
+      -f "${MUSE_PLUGIN_ROOT}/hooks/muse-context.awk"
+    return
+  fi
+
+  # Vibe reads stdout as one JSON object and adds
+  # hook_specific_output.additional_context to the session's next user message.
+  if [ "$runtime" = vibe ]; then
+    LC_ALL=C awk -f "${PLUGIN_ROOT}/hooks/json.awk" -f "${PLUGIN_ROOT}/hooks/vibe-context.awk" \
+      "${PLUGIN_ROOT}/hooks/session-start-context.md"
+    return
+  fi
+
+  if [ "$runtime" = minimax ]; then
+    cat "${MINIMAX_PLUGIN_ROOT}/hooks/session-start-minimax.md"
+    return
+  fi
+
+  cat "${CLAUDE_PLUGIN_ROOT}/hooks/session-start-context.md"
+}
+
+session_start() {
+  reader_status=0
+  # A sheet that cannot be decoded counts as missing, so injection stays on.
+  found=0
   normalized=
+  if [ -f "$sheet" ] && [ -r "$sheet" ]; then
+    if normalized=$(sh "$reader" "$sheet"); then
+      found=1
+    else
+      reader_status=$?
+      normalized=
+    fi
+  fi
+  render_context || return $?
+  return "$reader_status"
+}
+
+# Keep stdout byte-for-byte, including trailing newlines. The child receives
+# diagnostic text privately, outside the command line and the injected context.
+if [ "${PSTACK_LEDGER:-}" = off ] || ! command -v node >/dev/null 2>&1; then
+  session_start || :
+  exit 0
 fi
-# PSTACK_SESSION_HOOK=off reaches sessions whose home starts empty, such as
-# Claude Code cloud sessions, where no user sheet survives. Off drops the
-# mandate. Antigravity's agent cannot read its sheet, Muse's is never told to,
-# and Copilot's read asks for path access, so those hooks go on below to
-# inject the sheet's checked lines without the mandate.
-off=0
-if [ "${PSTACK_SESSION_HOOK:-}" = off ] || printf '%s\n' "$normalized" | grep -qx 'session hook: off'; then
-  case "$runtime" in
-    agy | copilot | muse) off=1 ;;
-    *) exit 0 ;;
+hook_millis() {
+  stamp=$(date +%s%N 2>/dev/null || :)
+  case "$stamp" in
+    '' | *[!0-9]*) printf 0 ;;
+    *) printf '%s' "${stamp%??????}" ;;
   esac
+}
+hook_dir=$(dirname -- "$0")
+started=$(hook_millis)
+exec 3>&1
+status=0
+detail=$(session_start 2>&1 >&3) || status=$?
+exec 3>&-
+elapsed=0
+if [ "$status" -ne 0 ]; then
+  ended=$(hook_millis)
+  if [ "$started" -gt 0 ] && [ "$ended" -gt "$started" ]; then
+    elapsed=$((ended - started))
+  fi
 fi
-
-# Antigravity parses stdout as one JSON object with injectSteps. Its sheet sits
-# behind Antigravity's system protection boundary, so the hook checks the sheet
-# and adds its known role lines to the mandate, and the agent never reads the
-# file.
-if [ "$runtime" = agy ]; then
-  printf '%s\n' "$normalized" | PSTACK_HOOKS=./hooks LC_ALL=C awk -v found="$found" -v off="$off" \
-    -f ./hooks/json.awk \
-    -f ./skills/setup-pstack/scripts/sheet.awk \
-    -f ./hooks/agy-context.awk
-  exit 0
-fi
-
-# GitHub Copilot parses stdout as one JSON object. Its sheet sits outside
-# Copilot's path sandbox, so the hook checks the sheet and adds its role lines
-# to the mandate, and the agent never reads the file. The hooks directory goes
-# through the environment, since awk expands backslash escapes in a -v value.
-if [ "$runtime" = copilot ]; then
-  printf '%s\n' "$normalized" | PSTACK_HOOKS="${COPILOT_PLUGIN_ROOT}/hooks" LC_ALL=C awk -v found="$found" -v off="$off" \
-    -f "${COPILOT_PLUGIN_ROOT}/hooks/json.awk" \
-    -f "${COPILOT_PLUGIN_ROOT}/skills/setup-pstack/scripts/sheet.awk" \
-    -f "${COPILOT_PLUGIN_ROOT}/hooks/copilot-context.awk"
-  exit 0
-fi
-
-# Muse reads stdout as plain additional context. Its sheet has no include
-# mechanism, so the hook adds the sheet's known role lines to the Muse
-# mandate itself, rebuilt from their checked values.
-if [ "$runtime" = muse ]; then
-  printf '%s\n' "$normalized" | PSTACK_HOOKS="${MUSE_PLUGIN_ROOT}/hooks" LC_ALL=C awk -v found="$found" -v off="$off" \
-    -f "${MUSE_PLUGIN_ROOT}/skills/setup-pstack/scripts/sheet.awk" \
-    -f "${MUSE_PLUGIN_ROOT}/hooks/muse-context.awk"
-  exit 0
-fi
-
-# Vibe reads stdout as one JSON object and adds
-# hook_specific_output.additional_context to the session's next user message.
-if [ "$runtime" = vibe ]; then
-  LC_ALL=C awk -f "${PLUGIN_ROOT}/hooks/json.awk" -f "${PLUGIN_ROOT}/hooks/vibe-context.awk" \
-    "${PLUGIN_ROOT}/hooks/session-start-context.md"
-  exit 0
-fi
-
-if [ "$runtime" = minimax ]; then
-  cat "${MINIMAX_PLUGIN_ROOT}/hooks/session-start-minimax.md"
-  exit 0
-fi
-
-cat "${CLAUDE_PLUGIN_ROOT}/hooks/session-start-context.md"
+PSTACK_HOOK_STDERR=$detail node --no-warnings "$hook_dir/ledger-hook.mjs" "$runtime" session-start.sh "$status" "$elapsed" >/dev/null 2>&1 || :

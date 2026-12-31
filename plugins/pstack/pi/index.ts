@@ -1,9 +1,15 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { sessionHook } from "../hooks/ledger-hook.mjs";
 import { registerAgentTools } from "./agent-tools.ts";
 import { AgentRunner } from "./agents.ts";
 import { registerAsk } from "./ask.ts";
-import { DEPTH_FLAG, defaultSettings, readSheet, type Settings } from "./config.ts";
+import {
+  DEPTH_FLAG,
+  defaultSettings,
+  readSheet,
+  type Settings,
+} from "./config.ts";
 import { registerOneShot } from "./one-shot.ts";
 import { registerPathSkills } from "./path-skills.ts";
 import { registerPromptSections } from "./prompt.ts";
@@ -28,19 +34,48 @@ export function install(pi: ExtensionAPI, settings: Settings): void {
   // Every entry, not the active branch: an agent started on a branch the user
   // later left is still a process, and its record is the only handle on it.
   // omo, a Pi fork, returns the entries as a Promise; Pi returns them directly.
+  const hook = sessionHook("pi");
+  const isSubagent = settings.depth > 0;
   pi.on("session_start", async (_event, ctx) => {
-    runner.attachSession(ctx);
-    runner.restore(await ctx.sessionManager.getEntries());
+    await hook(
+      {
+        hookName: "session_start",
+        sessionManager: ctx.sessionManager,
+        cwd: ctx.cwd,
+        isSubagent,
+      },
+      async () => {
+        runner.attachSession(ctx);
+        runner.restore(await ctx.sessionManager.getEntries());
+      },
+    );
   });
-  pi.on("session_shutdown", async () => {
-    process.off("exit", onExit);
-    oneShot.dispose();
-    scheduler.stopAll();
-    await runner.stopAll();
+  pi.on("session_shutdown", async (_event, ctx) => {
+    await hook(
+      {
+        hookName: "session_shutdown",
+        hookEvent: "Stop",
+        sessionManager: ctx?.sessionManager,
+        isSubagent,
+      },
+      async () => {
+        process.off("exit", onExit);
+        oneShot.dispose();
+        scheduler.stopAll();
+        await runner.stopAll();
+      },
+    );
   });
 }
 
 export default function pstack(pi: ExtensionAPI): void {
-  pi.registerFlag(DEPTH_FLAG, { type: "string", description: "Layers below the main session; pstack sets it on the agents it starts." });
-  install(pi, defaultSettings(() => Number(pi.getFlag(DEPTH_FLAG)) || 0));
+  pi.registerFlag(DEPTH_FLAG, {
+    type: "string",
+    description:
+      "Layers below the main session; pstack sets it on the agents it starts.",
+  });
+  install(
+    pi,
+    defaultSettings(() => Number(pi.getFlag(DEPTH_FLAG)) || 0),
+  );
 }

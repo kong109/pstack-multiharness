@@ -1,6 +1,6 @@
 ---
 name: show-me-your-work
-description: "Keep a reviewable decision trail for long-running or unattended work: a TSV log with one row per decision (what, why, evidence, result). Local by default; commit it when a reviewer needs the trail to trust the result. Use for /show-me-your-work, autonomous or multi-phase runs, or work a human reviews after stepping away."
+description: "Keep a local decision trail for long-running or unattended work. Record what you chose, why, the evidence, and the result. Export a TSV for review. Use for /show-me-your-work, autonomous or multi-phase runs, or work a human reviews after stepping away."
 ---
 
 # Show me your work
@@ -19,9 +19,7 @@ Keep one canonical log.
 
 ## The format
 
-A single TSV file, one row per decision. Cells stay single-line. Evidence is a pointer, not prose.
-
-Copy `references/decision-log-template.tsv` (the header row) to start a clean log. Columns:
+Record one row per decision. The TSV header in `references/decision-log-template.tsv` lists the columns.
 
 - **ts.** ISO8601 timestamp.
 - **phase.** The phase or workstream.
@@ -44,7 +42,7 @@ ts	phase	decision	why	evidence	result
 
 Write each entry the way you'd tell a teammate what you did. Plain words, concrete actions, no AI speak or abstract jargon (the **unslop** skill applies to log text too).
 
-Use the helper `scripts/log.sh <logfile> <phase> <decision> <why> <evidence> <result>`. It stamps `ts`, writes the header on first use, strips stray tabs/newlines, and prefixes any cell starting with `=`, `+`, `-`, `@`, or `"` with a single quote. A bare `printf` appending a row works too, but mind those same bytes if cells come from generated or user-supplied text.
+Use `scripts/log.sh <logfile> <phase> <decision> <why> <evidence> <result>`. The helper stamps `ts`. Pass the original cells. TSV output replaces tabs and line breaks with spaces and prefixes cells starting with `=`, `+`, `-`, `@`, or `"` with a single quote.
 
 Call the helper directly or through a shell function. A command string held in a variable, as in `L="bash <path>/log.sh"; $L ...`, fails in zsh, which does not word-split an unquoted variable.
 
@@ -54,9 +52,24 @@ A run is one agent conversation, including its later turns and any summary of it
 
 ## Where it lives
 
-By default the log is a working artifact, not committed. Keep it at `decisions.tsv` in the work dir, or `.audit/<task-slug>.tsv` when several efforts run at once, and leave it out of git.
+In a pstack run, `scripts/log.sh` writes only to the `decisions` table in the active agent's SQLite [Leaf DB](../poteto-mode/references/ledger.md). The rows merge upward into the parent and root Run DBs at wrap-up. Pass `-` for `<logfile>` or name a fallback path. To override `PSTACK_RUN` or `.pstack/run.json`, put `--run <id>` before `<logfile>`.
 
-Commit it only when the work is ambitious enough that a reviewer needs the trail to trust the result.
+Outside a run or without `node:sqlite`, the helper appends to `<logfile>` and writes the header on first use. Here `-` means `decisions.tsv`. That fallback file is already the TSV; do not run `export-decisions` over it. To force TSV only, put `--tsv-out` before the path or set `PSTACK_DECISIONS_TSV=1`.
+
+During an active SQLite run, export the current trail on demand for a PR or terminal review. Write to a temporary file first so an error or missing SQLite runtime never truncates an existing file. The script path is relative to this skill. Add `--run <id>` to select another run or `--agent <id>` to limit the export to one subtree.
+
+```sh
+tmp=$(mktemp)
+if node ../poteto-mode/scripts/ledger.mjs export-decisions --tsv > "$tmp" && [ -s "$tmp" ]; then
+  mv "$tmp" decisions-export.tsv
+else
+  rm -f "$tmp"
+  echo "export-decisions failed or SQLite is unavailable" >&2
+  exit 1
+fi
+```
+
+Keep the TSV out of Git unless a reviewer needs the trail to trust the result.
 
 ## Rules
 

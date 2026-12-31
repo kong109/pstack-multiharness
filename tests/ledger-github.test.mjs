@@ -406,4 +406,25 @@ printf . >> "${marker}"
     assert.deepEqual(readRun(ctx).pr_links.map((p) => [p.pr_num, p.writer_agent_id, p.kind, p.issue_num]),
       [[5, "root", "direct", null], [7, "worker", "issue", 72]]);
   });
+
+  test("auto-links skip reviewers, stay idempotent for the same writer, and let an explicit writer replace a provisional root link", async (t) => {
+    const ctx = start(t);
+    recordAgentStarted({ agentId: "rev", parentId: "root", kind: "pane", role: "thermos reviewers" }, ctx);
+    recordAgentStarted({ agentId: "writer", parentId: "root", kind: "lane", role: "feature", issueNum: 91 }, ctx);
+    // Reviewer watching a PR never hijacks round 1.
+    assert.equal(linkPullRequest({ ...ctx, agentId: "rev", prNum: 12, ifUnlinked: true }), null);
+    assert.equal(readRun(ctx).pr_links.length, 0);
+    // Provisional direct auto-link from root can be corrected in place by explicit writer without burning round 2.
+    linkPullRequest({ ...ctx, prNum: 12, headSha: "aaa1111", ifUnlinked: true });
+    linkPullRequest({ ...ctx, prNum: 12, writerAgentId: "writer", issueNum: 91, headSha: "aaa1111" });
+    // Same writer linking again without --round or new head stays on round 1.
+    linkPullRequest({ ...ctx, prNum: 12, writerAgentId: "writer", headSha: "aaa1111" });
+    const links = readRun(ctx).pr_links.filter((l) => l.pr_num === 12);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].round, 1);
+    assert.equal(links[0].writer_agent_id, "writer");
+    assert.equal(links[0].kind, "issue");
+    await sync(ctx, merged);
+    assert.deepEqual(totals(ctx).firstPass, { passed: 1, n: 1 });
+  });
 }

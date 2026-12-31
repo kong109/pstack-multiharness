@@ -30,6 +30,7 @@ export function linkPullRequest({
   runsDir,
   cwd,
   env,
+  agentId,
   repo,
   prNum,
   issueNum,
@@ -42,8 +43,9 @@ export function linkPullRequest({
   ifUnlinked = false,
 }) {
   if (!sqliteAvailable()) return null;
-  const current = resolveCurrentRun({ runId, runsDir, cwd, env });
-  if (!current) return null;
+  const resolved = resolveCurrentRun({ runId, runsDir, cwd, env });
+  if (!resolved) return null;
+  const current = agentId ? { ...resolved, agentId } : resolved;
   const { runs, agents, pr_links } = readRun({
     runId: current.runId,
     runsDir: current.runsDir,
@@ -57,18 +59,13 @@ export function linkPullRequest({
   const links = pr_links.filter(
     (link) => link.repo === repo && link.pr_num === prNum
   );
-  if (ifUnlinked && links.length) return links[0];
-  round =
-    round == null
-      ? Math.max(0, ...links.map((link) => link.round)) + 1
-      : positive(round, "round");
-  const previous = links.find((link) => link.round === round);
-  if (previous) {
-    if (writerAgentId && previous.writer_agent_id !== writerAgentId)
-      throw new Error(`PR #${prNum} round ${round} already has a writer`);
-    return previous;
+  if (ifUnlinked) {
+    if (links.length) return links[0];
+    const actor = agents.find((agent) => agent.agent_id === current.agentId);
+    if (actor?.role && /(?:review|judge|critic)/i.test(actor.role)) return null;
   }
 
+  const explicitWriter = writerAgentId;
   if (!writerAgentId && (issueNum || !current.agentId)) {
     const directory = (path) =>
       (existsSync(path) ? realpathSync(path) : resolve(path)) + sep;
@@ -82,6 +79,43 @@ export function linkPullRequest({
   }
   writerAgentId ??= current.agentId ?? run?.root_agent_id;
   if (!writerAgentId) throw new Error("No ledger writer for this run");
+
+  const round1 = links.find((link) => link.round === 1);
+  const round1Writer = round1
+    ? agents.find((agent) => agent.agent_id === round1.writer_agent_id)
+    : null;
+  const canCorrectProvisionalRound1 =
+    Boolean(explicitWriter) &&
+    Boolean(round1) &&
+    links.length === 1 &&
+    round1.kind === "direct" &&
+    round1.writer_agent_id !== explicitWriter &&
+    (round1.writer_agent_id === run?.root_agent_id ||
+      round1Writer?.coordinates === 1);
+
+  if (round == null) {
+    if (
+      round1 &&
+      links.length === 1 &&
+      round1.writer_agent_id === writerAgentId &&
+      (!headSha || !round1.head_sha || headSha === round1.head_sha)
+    ) {
+      return round1;
+    }
+    round = canCorrectProvisionalRound1
+      ? 1
+      : Math.max(0, ...links.map((link) => link.round)) + 1;
+  } else {
+    round = positive(round, "round");
+  }
+
+  const previous = links.find((link) => link.round === round);
+  if (previous && !(round === 1 && canCorrectProvisionalRound1)) {
+    if (explicitWriter && previous.writer_agent_id !== explicitWriter)
+      throw new Error(`PR #${prNum} round ${round} already has a writer`);
+    return previous;
+  }
+
   const writer = agents.find((agent) => agent.agent_id === writerAgentId);
   issueNum ??=
     writer?.issue_num ?? links.find((link) => link.round === 1)?.issue_num;

@@ -22,11 +22,11 @@ function redact(text) {
       replacement
     )
     .replace(
-      /(\b(?:Bearer|Authorization[ \t]*[:=][ \t]*(?:Basic|Token|Digest))[ \t]+)[^\s,;'"<>]+/gi,
+      /(\b(?:Bearer|Authorization[ \t]*[:=][ \t]*(?:Basic|Token|Digest|ApiKey))[ \t]+)[^\s,;'"<>]+/gi,
       "$1" + replacement
     )
     .replace(
-      /(\b[a-z][\w+.-]*:\/\/[^/\s:@?#]*:)[^/\s@?#]+@/gi,
+      /(\b[a-z][\w+.-]*:\/\/[^/\s:@?#"',{}]*:)[^/\s?#"',{}]+@/gi,
       "$1" + replacement + "@"
     )
     .replace(
@@ -37,7 +37,7 @@ function redact(text) {
     text = text.replace(assignment, (whole, key, separator, value) => {
       if (
         key.toLowerCase() === "authorization" &&
-        /^(?:Bearer|Basic|Token|Digest)$/i.test(value)
+        /^(?:Bearer|Basic|Token|Digest|ApiKey)$/i.test(value)
       )
         return whole;
       const quote = value.match(/^\\?["']/)?.[0] ?? "";

@@ -313,11 +313,15 @@ if (process.versions.bun) {
     }
     for (const url of [
       "postgres://user:sentinel@host/db",
+      "postgres://user:sen@tinel@host/db",
       "https://user:sentinel@github.com/org/repo",
       "https://token:sentinel@host",
     ]) {
-      assert.equal(scrubText(url), url.replace("sentinel", "[REDACTED]"));
+      assert.equal(scrubText(url), url.replace(/sen@?tinel/, "[REDACTED]"));
     }
+    const jsonWithPortAndEmail = '{"url":"http://localhost:3000","email":"a@b.com"}';
+    assert.equal(scrubText(jsonWithPortAndEmail), jsonWithPortAndEmail);
+    assert.equal(scrubText("Authorization: ApiKey sentinel, ok"), "Authorization: ApiKey [REDACTED], ok");
   });
 
   test("each parent contains only its own branch and recovery replaces a crashed intermediate database", () => {
@@ -601,6 +605,50 @@ if (process.versions.bun) {
     );
     assert(next.tables.decisions[0].updated_at > later);
     assert.equal(query(leaf(child), "SELECT result FROM decisions WHERE decision_id='known'")[0].result, "newer");
+  });
+
+  test("drain merges an older drop-box start row into a newer home finish row and exports the filled row", (t) => {
+    const ctx = start({ startedAt: hour, updatedAt: hour });
+    const child = { ...ctx, agentId: "lane" };
+    recordAgentStarted(
+      { parentId: "root", kind: "lane", role: "writer", model: "m", updatedAt: hour },
+      child,
+    );
+    moveToDrop(child);
+    recordAgentFinished({ outcome: "done", updatedAt: later }, child);
+    const beforePoll = exportDelta(ctx);
+    const drainAt = "2026-01-10T12:06:00.000Z";
+    t.mock.method(Date, "now", () => Date.parse(drainAt));
+    mergeUpward(child);
+    assert.deepEqual(
+      query(leaf(child), "SELECT parent_id,kind,role,actual_model,outcome FROM agents WHERE agent_id='lane'"),
+      [{ parent_id: "root", kind: "lane", role: "writer", actual_model: "m", outcome: "done" }],
+    );
+    assert.equal(
+      query(agentDbPath(ctx.runId, ctx.agentId, ctx), "SELECT parent_id FROM agents WHERE agent_id='lane'")[0]
+        ?.parent_id,
+      "root",
+    );
+    const afterPoll = exportDelta({ ...ctx, since: beforePoll.cursor });
+    assert.deepEqual(
+      afterPoll.tables.agents?.map((row) => ({
+        agent_id: row.agent_id,
+        parent_id: row.parent_id,
+        role: row.role,
+        actual_model: row.actual_model,
+        outcome: row.outcome,
+      })),
+      [{ agent_id: "lane", parent_id: "root", role: "writer", actual_model: "m", outcome: "done" }],
+    );
+  });
+
+  test("pr.linked resolves coordinator from open drop-box DB or ctx.parentId when home leaf lacks start row", () => {
+    const ctx = start({ startedAt: hour, updatedAt: hour });
+    recordAgentStarted({ agentId: "lead", parentId: "root", kind: "lane", coordinates: 1 }, ctx);
+    const child = { ...ctx, agentId: "worker", parentId: "lead" };
+    recordPrLink({ repo: "org/repo", prNum: 77, kind: "issue" }, child);
+    const rows = query(leaf(child), "SELECT writer_agent_id, coordinator_agent_id FROM pr_links WHERE pr_num=77");
+    assert.deepEqual(rows, [{ writer_agent_id: "worker", coordinator_agent_id: "lead" }]);
   });
 
   test("cursor pagination preserves timestamp ties, advances after updates and ignores stale retries", () => {

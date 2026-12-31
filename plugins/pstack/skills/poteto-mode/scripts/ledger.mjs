@@ -514,14 +514,20 @@ function fieldsFor(name, payload) {
   return row;
 }
 
-function coordinatorFor(writer, { runId, runsDir }) {
+function coordinatorFor(db, writer, { runId, runsDir, parentId }) {
   const { agents, runs } = snapshot(
     { runId, runsDir },
     { only: ["runs", "agents"] }
   );
   const byId = new Map(agents.map((agent) => [agent.agent_id, agent]));
+  if (db) {
+    for (const agent of db.prepare("SELECT * FROM agents").all()) {
+      const prior = byId.get(agent.agent_id);
+      if (!prior || !prior.parent_id) byId.set(agent.agent_id, agent);
+    }
+  }
   const seen = new Set([writer]);
-  let parent = byId.get(writer)?.parent_id;
+  let parent = byId.get(writer)?.parent_id ?? parentId;
   while (parent && !seen.has(parent)) {
     const agent = byId.get(parent);
     if (agent?.coordinates === 1) return parent;
@@ -584,6 +590,7 @@ function recordRow(db, name, kind, row, ctx) {
     defaults.writer_agent_id = row.agent_id;
     if (row.coordinator_agent_id === undefined)
       defaults.coordinator_agent_id = coordinatorFor(
+        db,
         row.writer_agent_id ?? row.agent_id,
         ctx
       );
@@ -720,6 +727,49 @@ function drainRows(name) {
     )`;
 }
 
+function drainSharedTable(db, name, arrivedAt) {
+  const { keys, columns } = TABLES[name];
+  const dataCols = columns.filter((c) => c !== "updated_at" && c !== "seq_ms");
+  const keyWhere = keys.map((k) => `${k}=?`).join(" AND ");
+  const selectDst = db.prepare(
+    `SELECT ${columns} FROM main.${name} WHERE ${keyWhere}`
+  );
+  const incomingRows = db
+    .prepare(`SELECT ${columns} FROM incoming.${name}`)
+    .all();
+  const upsertStmt = db.prepare(
+    `INSERT INTO main.${name} (${columns}) VALUES (${columns.map(() => "?").join(",")}) ${conflict(name)}`
+  );
+  const bumpStmt = db.prepare(
+    `UPDATE main.${name} SET updated_at=?, seq_ms=? WHERE ${keyWhere}`
+  );
+  const arrivedSeq = Date.parse(arrivedAt);
+  for (const src of incomingRows) {
+    const keyVals = keys.map((k) => src[k]);
+    const before = selectDst.get(...keyVals);
+    if (!before) {
+      const stale = src.updated_at < arrivedAt;
+      const stamped = {
+        ...src,
+        updated_at: stale ? arrivedAt : src.updated_at,
+        seq_ms: stale ? arrivedSeq : src.seq_ms,
+      };
+      upsertStmt.run(...columns.map((c) => stamped[c]));
+      continue;
+    }
+    upsertStmt.run(...columns.map((c) => src[c]));
+    const after = selectDst.get(...keyVals);
+    if (dataCols.some((c) => after[c] !== before[c])) {
+      const stale = after.updated_at < arrivedAt;
+      bumpStmt.run(
+        stale ? arrivedAt : after.updated_at,
+        stale ? arrivedSeq : after.seq_ms,
+        ...keyVals
+      );
+    }
+  }
+}
+
 function mergeTables(db, uri, runId, { agentId, since, only, arrivedAt } = {}) {
   db.prepare("ATTACH DATABASE ? AS incoming").run(uri);
   transaction(db, () => {
@@ -727,6 +777,10 @@ function mergeTables(db, uri, runId, { agentId, since, only, arrivedAt } = {}) {
       throw new Error("Ledger run ID mismatch");
     for (const [name, { columns }] of Object.entries(TABLES)) {
       if (only && !only.includes(name)) continue;
+      if (arrivedAt && sharedTables.has(name)) {
+        drainSharedTable(db, name, arrivedAt);
+        continue;
+      }
       // Older rows supply missing fields and establish the scope of new events.
       const scope = agentId && (name === "runs" || name === "pr_links");
       const filter = since && !sharedTables.has(name) && !scope;

@@ -2282,8 +2282,8 @@
         const aMs = showCoding ? agentStartMs : prOpenMs;
         const endTs =
           pr.landedAt ||
-          (pr.inRunBranch
-            ? landing?.closedAt && !landing?.merged
+          (pr.inRunBranch && !pr.closed
+            ? landing?.closed && landing.closedAt
               ? landing.closedAt
               : snapshot.endTs
             : pr.mergedAt || pr.closedAt || snapshot.endTs);
@@ -2306,7 +2306,15 @@
             ? elapsed + " from opening the PR to main."
             : pr.merged && pr.inRunBranch
               ? landing
-                ? elapsed + " so far (landing PR #" + landing.number + " open)."
+                ? landing.closed
+                  ? elapsed +
+                    " (landing PR #" +
+                    landing.number +
+                    " closed without merge)."
+                  : elapsed +
+                    " so far (landing PR #" +
+                    landing.number +
+                    " open)."
                 : elapsed + " so far (waiting in run branch for landing PR)."
               : pr.closed
                 ? "Closed without merge after " + elapsed + "."
@@ -2568,6 +2576,11 @@
                 (landing.kids.length === 1 ? "" : "s"),
             ]);
           collectSteps(landing, "#" + landing.number);
+          if (landing.closed && landing.closedAt)
+            steps.push([
+              Date.parse(landing.closedAt),
+              "Landing PR #" + landing.number + " closed without merge",
+            ]);
         }
         if (pr.landedAt) steps.push([Date.parse(pr.landedAt), "On main"]);
         else if (pr.closed && pr.closedAt)

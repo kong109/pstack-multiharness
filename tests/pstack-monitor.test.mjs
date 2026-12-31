@@ -548,5 +548,34 @@ if (process.versions.bun) {
     assert.match(ftitle, /waiting in run branch/);
     assert.ok(stepTexts.some(s => /Merged into run branch/.test(s)), stepTexts.join(" | "));
     assert.ok(!stepTexts.some(s => /Closed without merge/.test(s)), stepTexts.join(" | "));
+
+    // A run-branch PR closed without merge stops at its own closedAt (4 min, not 19 min to snapshot end).
+    const closedCtx = fresh(t, { startedAt: time(0), updatedAt: time(20) });
+    record("pr.linked", { prNum: 13, kind: "issue", issueNum: 9, writerAgentId: "root", ts: gh(1) }, closedCtx);
+    record("pr.outcome", {
+      prNum: 13,
+      title: "Abandoned run-branch PR",
+      state: "CLOSED",
+      openedAt: gh(1),
+      closedAt: gh(5),
+      timeline: [
+        { kind: "opened", ts: gh(1), baseBranch: "tackle/perf/rb" },
+        { kind: "closed", ts: gh(5) },
+      ],
+    }, closedCtx);
+    const closedHtml = renderWorkgraphHtml(buildSnapshot(closedCtx));
+    const cEls = new Map();
+    const cGrab = id => (cEls.has(id) || cEls.set(id, new FakeEl()), cEls.get(id));
+    cGrab("snapshot").textContent = JSON.stringify(embedded(closedHtml));
+    new Script(closedHtml.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
+      document: { getElementById: cGrab, createElement: () => new FakeEl(), addEventListener() {} },
+      window: { addEventListener() {} },
+      performance: { now: () => Date.parse(time(20)) },
+      URLSearchParams,
+      Option: FakeEl,
+      Date: class extends Date { static now() { return Date.parse(time(20)); } },
+      setInterval() {},
+    });
+    assert.match(cGrab("ftitle").textContent, /Closed without merge after 4 min\./);
   });
 }

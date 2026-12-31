@@ -365,3 +365,20 @@ test("each runtime's user sheet follows the variable that moves its config folde
   expect(userSheet("agy", { env: {}, home: "/h" })).toBe(join("/h", ".gemini/config", "pstack-models.md"));
   expect(() => userSheet("nope")).toThrow("No user sheet path is known for nope");
 });
+
+test("Flash 1214 resolves via OpenCode across sessions and cannot review its own work", () => {
+  const sheet = "default effort: high\ntrail reviewer pool: deepseek-flash, opus";
+  for (const session of ["codex", "claude", "agy", "muse", "pi", "omp", "grok", "opencode"]) {
+    const [flash] = trailReviewers(sheet, "opus", { session });
+    expect(flash.model).toBe("deepseek/deepseek-flash");
+    expect(flash.harness ?? session).toBe("opencode");
+    expect(flash.effort).toBeNull();
+    expect(trailReviewers(sheet, "deepseek/deepseek-v4.1-flash-1214", { session }).map(x => x.model)).toEqual(["opus"]);
+  }
+});
+
+test("Flash refuses unsupported reasoning without restricting other OMP models", () => {
+  const [flash, gpt] = resolveRole("role: deepseek-flash->omp@medium, gpt-6.3-astra->omp@medium", "role");
+  expect(() => checkForeignTarget("role", flash)).toThrow("low, high, max");
+  expect(() => checkForeignTarget("role", gpt)).not.toThrow();
+});

@@ -40,6 +40,17 @@ test.each(["openai", "openai-codex"])("OpenAI aliases prefer the 6.2 model in %s
   }
 });
 
+test.each(["anthropic", "xai"])("Opus and Sonnet prefer 5.6 on an %s session when the catalog lists it", (provider) => {
+  const settings = defaultSettings(() => 0);
+  const parent = `${provider}/parent`;
+  for (const alias of ["opus", "sonnet"]) {
+    const catalog = { find: (p, id) => p === "anthropic" && id === `claude-${alias}-5-6` ? { id } : undefined };
+    expect(resolveModel(alias, settings, undefined, parent, catalog)).toBe(`anthropic/claude-${alias}-5-6`);
+    expect(resolveModel(alias, settings, undefined, parent, { find: () => undefined })).toBe(`anthropic/claude-${alias}-5-5`);
+    expect(resolveModel(alias, settings, parseSheet(`pi models: ${alias}=custom/model`), parent, catalog)).toBe("custom/model");
+  }
+});
+
 test("only an exact pi ask tool: off line turns the ask tool off", () => {
   expect(parseSheet("bug-fix: opus\r\npi ask tool: off\r\n").askToolOff).toBe(true);
   for (const sheet of ["bug-fix: opus\n", "pi ask tool: on\n", "pi ask tool: off \n", "ask tool: off\n", "session hook: off\n"]) {

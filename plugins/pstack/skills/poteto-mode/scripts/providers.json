@@ -9,8 +9,8 @@
       "default": "opus",
       "match": "^(opus|sonnet|fable|haiku)$|^claude-",
       "models": [
-        { "slug": "opus", "label": "Opus" },
-        { "slug": "sonnet", "label": "Sonnet" },
+        { "slug": "opus", "label": "Opus 5.6" },
+        { "slug": "sonnet", "label": "Sonnet 5.6" },
         { "slug": "fable", "label": "Fable" },
         { "slug": "haiku", "label": "Haiku" }
       ]
@@ -65,6 +65,16 @@
       "match": "^muse-",
       "models": [
         { "slug": "muse-wonder-full-1.0", "label": "Muse Wonder Full 1.0" }
+      ]
+    },
+    {
+      "id": "deepseek",
+      "label": "DeepSeek (OpenCode)",
+      "harness": "opencode",
+      "efforts": [],
+      "default": "deepseek-flash",
+      "models": [
+        { "slug": "deepseek-flash", "label": "DeepSeek V4.1 Flash · 1214" }
       ]
     }
   ]

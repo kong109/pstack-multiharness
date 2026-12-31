@@ -127,8 +127,10 @@
   "omp": {
     "command": "omp",
     "providers": {
-      "openai": "openai-codex/{model}"
+      "openai": "openai-codex/{model}",
+      "deepseek": { "deepseek-flash": "deepseek/deepseek-flash" }
     },
+    "modelEfforts": { "deepseek/deepseek-flash": ["low", "high", "max"] },
     "kind": "omp",
     "promptFirst": false,
     "model": ["--model", "{model}"],
@@ -139,7 +141,7 @@
   },
   "opencode": {
     "command": "opencode",
-    "providers": { "openai": "openai/{model}" },
+    "providers": { "openai": "openai/{model}", "deepseek": "deepseek/{model}" },
     "kind": "opencode",
     "promptFirst": false,
     "prompt": ["--prompt", "{prompt}"],

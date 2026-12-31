@@ -1,0 +1,1 @@
+The effort map labels Opus and Sonnet as 5.6, the versions Claude Code now runs for `opus` and `sonnet`. On Pi, both names use 5.6 when Pi's model list has it and 5.5 otherwise. Antigravity still serves 5.5, so `opus->agy` stays there.

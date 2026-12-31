@@ -858,7 +858,7 @@ test("absent reviewer roles inherit one slot each and only edited defaults becom
   expect(page.findAll(n => n.className === "info")).toHaveLength(page.roles.length);
   for (const name of ["thermos reviewers", "no-comments reviewer"]) {
     const ri = page.roleIndex(name);
-    expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+    expect(page.selected(`m-${ri}-0`)).toBe("Opus 5.6");
     expect(page.at(`menu-${ri}-0`).buttons("Repeat")).toHaveLength(0);
     expect(page.role(name)).toBeUndefined();
     page.tick(`e-${ri}-0-high`);
@@ -871,7 +871,7 @@ test("absent reviewer roles inherit one slot each and only edited defaults becom
   const source = sheet + "thermos reviewers: sonnet@low\nno-comments reviewer: opus@high\n";
   const existing = mount(source);
   expect(existing.roles).toHaveLength(page.roles.length);
-  expect(existing.selected(`m-${existing.roleIndex("thermos reviewers")}-0`)).toBe("Sonnet");
+  expect(existing.selected(`m-${existing.roleIndex("thermos reviewers")}-0`)).toBe("Sonnet 5.6");
   expect(existing.next()).toBe(source);
   expect(() => planApply(sheet, sheet + "unknown: opus\n", sheet + "# inherited unknown: fable\n")).toThrow("refused");
 });
@@ -880,7 +880,7 @@ test("Reduce inherits the Arena panel until edited and can be resized independen
   const page = mount(sheet);
   const ri = page.roleIndex("reduce runners");
   expect(ri).toBeGreaterThan(-1);
-  expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+  expect(page.selected(`m-${ri}-0`)).toBe("Opus 5.6");
   expect(page.role("reduce runners")).toBeUndefined();
   page.at(`menu-${ri}-0`).buttons("Repeat")[0].fire("click");
   expect(page.role("arena runners")).toBe("arena runners: opus@xhigh, gpt-6.1-sol@xhigh");
@@ -895,7 +895,7 @@ test("the trail reviewer pool inherits the configured judge pool and can be edit
   const source = sheet + "arena cross-judge pool: opus@medium, gpt-6.1-sol@high\n";
   const page = mount(source);
   const ri = page.roleIndex("trail reviewer pool");
-  expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+  expect(page.selected(`m-${ri}-0`)).toBe("Opus 5.6");
   expect(page.next()).toBe(source);
   page.tick(`e-${ri}-0-high`);
   const { base, next } = parseMessage(page.message());
@@ -906,9 +906,35 @@ test("coordinators use one strongest slot on older maps and can be edited separa
   const source = sheet + "strongest judgment: opus@max\njudgment and prose: sonnet@high\n";
   const page = mount(source);
   const ri = page.roleIndex("coordinators");
-  expect(page.selected(`m-${ri}-0`)).toBe("Opus");
+  expect(page.selected(`m-${ri}-0`)).toBe("Opus 5.6");
   expect(page.at(`menu-${ri}-0`).buttons("Repeat")).toHaveLength(0);
   page.tick(`e-${ri}-0-high`);
   const { base, next } = parseMessage(page.message());
   expect(planApply(source, next, base).text).toBe(source + "coordinators: opus@high\n");
+});
+
+test("DeepSeek Flash uses OpenCode's official provider and clears the previous effort", () => {
+  const page = mount(pageSheet);
+  const ri = page.roleIndex("feature");
+  page.choose(`p-${ri}-0`, "deepseek");
+  expect(page.role("feature")).toBe("feature: deepseek-flash");
+  expect(page.efforts(ri, 0)).toEqual([]);
+  expect(page.options(`m-${ri}-0`)).toContain("DeepSeek V4.1 Flash · 1214");
+  expect(mount(page.next()).role("feature")).toBe("feature: deepseek-flash");
+  expect(resolveRole(page.next(), "feature")).toEqual([
+    { harness: "opencode", model: "deepseek/deepseek-flash", effort: null },
+  ]);
+});
+
+test("OMP exposes only Flash thinking levels and drops unsupported sheet defaults", () => {
+  const page = mount("feature: deepseek-flash\ndefault effort: medium\n");
+  const ri = page.roleIndex("feature");
+  page.choose(`h-${ri}-0`, "omp");
+  expect(page.efforts(ri, 0)).toEqual(["low", "high", "max"]);
+  expect(resolveRole(page.next(), "feature")[0].effort).toBeNull();
+  page.tick(`e-${ri}-0-high`);
+  expect(page.role("feature")).toBe("feature: deepseek-flash->omp@high");
+  expect(resolveRole(page.next(), "feature")).toEqual([{ model: "deepseek/deepseek-flash", harness: "omp", effort: "high" }]);
+  page.choose(`h-${ri}-0`, "");
+  expect(page.role("feature")).toBe("feature: deepseek-flash");
 });

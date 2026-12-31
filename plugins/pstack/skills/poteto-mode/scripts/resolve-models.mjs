@@ -56,6 +56,8 @@ export const levelledIds = (catalog = providers) =>
 
 // A model that lists its own efforts replaces its harness's list, as Gemini 4 Neon adds xhigh on agy.
 export function effortsOn(harness, model, { harnesses: list = harnesses, providers: catalog = providers } = {}) {
+  const overrides = list[harness].modelEfforts;
+  if (overrides && Object.hasOwn(overrides, model)) return overrides[model];
   const listed = list[harness].efforts;
   const own = catalog.find((p) => p.harness === harness)?.models.find((m) => m.slug === model)?.efforts;
   return listed && own ? own : listed;
@@ -71,7 +73,7 @@ export const ownProvider = (model, catalog = providers) =>
   catalog.find((p) => p.harness === model) ?? (model.includes("/") || aliases.has(model) ? undefined : providerOf(model, catalog));
 
 // A provider's harness name stands for its default model, and a model with a provider runs on that provider's harness unless the entry names one.
-// The registry maps only what a subscription allows. A `provider/model` id runs on any harness unchecked, for an operator with an API key or an open-weight model.
+// The registry maps known provider routes. A `provider/model` id runs on any harness unchecked, for an operator with an API key or an open-weight model.
 // `harness` is left out when the session's own subagent tool can run the entry. A session outside the registry runs every entry without an arrow natively.
 export function resolveEntry({ model: written, harness: chosen, explicitEffort }, { defaultEffort = "session", ...given } = {}) {
   const { harnesses: list, providers: catalog, native: home } = { ...registry, ...given };
@@ -165,6 +167,7 @@ function trailFamily(model) {
   if (gpt) return gpt[1];
   const gemini = /^gemini-\d+(?:\.\d+)*-(neon|argon|flash|pro)(?:-|$)/.exec(id);
   if (gemini) return gemini[1];
+  if (/^deepseek-(?:v4(?:\.1)?-)?flash(?:-|$)/.test(id)) return "deepseek-flash";
   if (/^grok-/.test(id)) return "grok";
   if (/^muse-/.test(id)) return "muse";
   return null;

@@ -83,6 +83,7 @@ select { appearance: none; background: var(--surface); }
 [data-provider="anthropic"] { --dot: #db8059; }
 [data-provider="openai"] { --dot: #2ca68a; }
 [data-provider="meta"] { --dot: #6483e7; }
+[data-provider="deepseek"] { --dot: #4d6bfe; }
 [data-provider="google"] { --dot: #d4a429; }
 .model { grid-column: 3; font-weight: 500; }
 .effort-cell { grid-column: 5; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-block: 2px; }
@@ -497,11 +498,11 @@ function effortsOf(s) {
   const h = !ownHarness(s) && HARNESSES[s.harness];
   if (!h) return m.efforts;
   if (!h.takesEffort) return [];
-  return h.efforts || m.efforts;
+  return h.modelEfforts?.[s.provider + "/" + m.slug] || h.efforts || m.efforts;
 }
 function unlisted(s, effort) {
   const h = HARNESSES[s.harness || (byId(s.provider) || {}).harness];
-  const list = h && h.efforts && ownHarness(s) && modelOf(s) ? modelOf(s).efforts : h && h.efforts;
+  const list = h && h.efforts && modelOf(s) ? effortsOf(s) : h && h.efforts;
   return Boolean(list && effort && effort !== "session" && !list.includes(effort));
 }
 function modelDefault(s) {

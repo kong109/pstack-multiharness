@@ -148,7 +148,9 @@ describe("parseModels", () => {
   test("each pi provider table must map exactly the available aliases to that provider's models", () => {
     expect(parse((p) => delete p.pi)).toThrow('models.json: "pi" must be an object');
     expect(parse((p) => delete p.pi.models)).toThrow('models.json: pi needs a "models" object');
-    expect(parse((p) => (p.pi.extra = 1))).toThrow('models.json: pi names "extra"; its keys are "fallback" and "models"');
+    expect(parse((p) => (p.pi.extra = 1))).toThrow('models.json: pi names "extra"; its keys are "fallback", "preferred" and "models"');
+    expect(parse((p) => (p.pi.preferred = { google: {} }))).toThrow("pi.preferred.google is not a provider in pi.models");
+    expect(parse((p) => (p.pi.preferred = { anthropic: { opus: "openai/x" } }))).toThrow('pi.preferred.anthropic "opus" is "openai/x", not a anthropic/<id>');
     expect(parse((p) => (p.pi.fallback = "google"))).toThrow('models.json: pi.fallback "google" is not a provider in pi.models');
     expect(parse((p) => (p.pi.models.openai = "openai/gpt"))).toThrow("models.json: pi.models.openai must be an object");
     expect(parse((p) => delete p.pi.models["openai-codex"].haiku)).toThrow(

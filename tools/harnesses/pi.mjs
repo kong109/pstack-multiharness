@@ -8,7 +8,7 @@ const PI_PACKAGE = { skills: SKILLS, extensions: `${PLUGIN}/pi/index.ts` };
 // so every table maps exactly the available aliases to that provider's models.
 function checkPiModels(pi, { raw, fail, isObject }) {
   for (const key of Object.keys(pi)) {
-    if (key !== "fallback" && key !== "models") fail(`pi names "${key}"; its keys are "fallback" and "models"`);
+    if (!["fallback", "preferred", "models"].includes(key)) fail(`pi names "${key}"; its keys are "fallback", "preferred" and "models"`);
   }
   if (!isObject(pi.models)) fail('pi needs a "models" object');
   if (!Object.hasOwn(pi.models, pi.fallback)) fail(`pi.fallback "${pi.fallback}" is not a provider in pi.models`);
@@ -18,6 +18,18 @@ function checkPiModels(pi, { raw, fail, isObject }) {
     for (const alias of raw.available) {
       if (!Object.hasOwn(table, alias)) fail(`${at} has no Pi model for "${alias}"`);
     }
+    checkIds(at, provider, table);
+  }
+  if (pi.preferred === undefined) return;
+  if (!isObject(pi.preferred)) fail("pi.preferred must be an object");
+  for (const [provider, table] of Object.entries(pi.preferred)) {
+    const at = `pi.preferred.${provider}`;
+    if (!Object.hasOwn(pi.models, provider)) fail(`${at} is not a provider in pi.models`);
+    if (!isObject(table)) fail(`${at} must be an object`);
+    checkIds(at, provider, table);
+  }
+
+  function checkIds(at, provider, table) {
     for (const [alias, id] of Object.entries(table)) {
       if (!raw.available.includes(alias)) fail(`${at} names "${alias}", which is not in available`);
       if (typeof id !== "string" || !id.startsWith(`${provider}/`) || /\s/.test(id) || id === `${provider}/`) {
@@ -28,11 +40,15 @@ function checkPiModels(pi, { raw, fail, isObject }) {
 }
 
 export function piModelNamesSection(models) {
-  const { fallback, models: tables } = models.pi;
+  const { fallback, preferred = {}, models: tables } = models.pi;
   const columns = Object.keys(tables);
   const table =
     `| Alias | ${columns.map(code).join(" | ")} |\n| --- |${" --- |".repeat(columns.length)}\n` +
     models.available.map((alias) => `| ${code(alias)} | ${columns.map((p) => code(tables[p][alias])).join(" | ")} |`).join("\n");
+  const newer = Object.entries(preferred).map(([provider, ids]) =>
+    `\n\nWith the ${code(provider)} column, Pi first looks for ` +
+    Object.entries(ids).map(([alias, id]) => `${code(id)} for ${code(alias)}`).join(" and ") +
+    " in the session's model registry. When that model is absent, as on an older Pi, Pi uses the ID in the table.").join("");
   return (
     "Skills name models by the Claude aliases in their Models sections. On Pi, pass the alias as the `agent` " +
     "tool's `model`. The table lists the catalog-compatible defaults for the provider the session's current model " +
@@ -41,6 +57,7 @@ export function piModelNamesSection(models) {
     `\n\nOn the two OpenAI providers, Pi first looks for the Codex default (${code(models.codex.default)} for ${code(models.tiers.default)}), ` +
     `worker (${code(models.codex.worker)} for ${code(models.tiers.worker)}), or strongest model (${code(models.codex.strongest)} for ${code(models.tiers.strongest)}) ` +
     "in the session's model registry. When that model is absent, Pi uses the ID in the table." +
+    newer +
     "\n\nPi warns that Anthropic bills Claude used through Pi per token, as extra usage, even on a Claude subscription. " +
     "Pi shows that warning only in interactive mode, never for the `pi --mode rpc` children the `agent` tool runs.\n\n" +
     "A `pi models: opus=<provider/id>, sonnet=<provider/id>` line in the Pi override sheet points each alias " +

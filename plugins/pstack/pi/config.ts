@@ -154,7 +154,12 @@ const modelsConfig = Type.Object({
   codex: Type.Optional(singleModelTiers),
   available: Type.Array(Type.String()),
   efforts: Type.Array(Type.String()),
-  pi: Type.Object({ fallback: Type.String(), models: Type.Record(Type.String(), Type.Record(Type.String(), Type.String())) }),
+  pi: Type.Object({
+    fallback: Type.String(),
+    // Newer models that only a recent Pi catalog lists, by provider and family name.
+    preferred: Type.Optional(Type.Record(Type.String(), Type.Record(Type.String(), Type.String()))),
+    models: Type.Record(Type.String(), Type.Record(Type.String(), Type.String())),
+  }),
 });
 
 function readModels(modelsFile: string): Static<typeof modelsConfig> {
@@ -198,7 +203,10 @@ export function resolveModel(
     const preferred = tier && models.codex?.[tier];
     if (preferred && registry.find(provider, preferred)) return `${provider}/${preferred}`;
   }
-  const table = models.pi.models[Object.hasOwn(models.pi.models, provider) ? provider : models.pi.fallback];
+  const source = Object.hasOwn(models.pi.models, provider) ? provider : models.pi.fallback;
+  const newer = models.pi.preferred?.[source]?.[requested];
+  if (newer && registry.find(source, newer.slice(source.length + 1))) return newer;
+  const table = models.pi.models[source];
   const id = table[requested];
   if (!id) {
     throw new InvalidValueError(`No Pi model mapped for "${requested}": add a "pi models: ${requested}=<provider>/<id>" line to the override sheet.`);

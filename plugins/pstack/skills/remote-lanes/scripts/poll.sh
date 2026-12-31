@@ -5,7 +5,7 @@ script_name=$(basename "$0")
 unknown_start="-"
 
 usage() {
-  printf 'Usage: %s <state-dir> <project-dir> <handle-prefix> <max-minutes> <interval-seconds> [ssh-host...]\n' "$0" >&2
+  printf 'Usage: %s [--run <id>] [--runs-dir <dir>] <state-dir> <project-dir> <handle-prefix> <max-minutes> <interval-seconds> [host...]\n' "$0" >&2
   printf '       %s --check <state-dir>\n' "$0" >&2
   exit 2
 }
@@ -118,16 +118,30 @@ if [ "${1:-}" = "--check" ]; then
   check_watcher "$2"
 fi
 
-if [ "$#" -lt 5 ]; then
-  usage
-fi
-
 script_dir=$(cd "$(dirname "$0")" && pwd)
 pr_landing="$script_dir/../../poteto-mode/scripts/pr-landing.mjs"
+ledger="$script_dir/../../poteto-mode/scripts/ledger.mjs"
 printf -v restart_cmd 'bash %q' "$script_dir/$script_name"
 for arg in "$@"; do
   printf -v restart_cmd '%s %q' "$restart_cmd" "$arg"
 done
+
+run_id=""
+runs_dir=""
+args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --run|--runs-dir)
+      [[ -n "${2:-}" && "$2" != --* ]] || usage
+      if [ "$1" = --run ]; then run_id="$2"; else runs_dir="$2"; fi
+      shift ;;
+    --*) usage ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+[ "${#args[@]}" -ge 5 ] || usage
+set -- "${args[@]}"
 
 state_dir="$1"
 proj_dir="$2"
@@ -265,35 +279,46 @@ stop_on_signal() {
   exit $((128 + $2))
 }
 
+lane_status() {
+  node --input-type=module - "$ledger" "$proj_dir" "$prefix" "$run_id" "$runs_dir" "$@" <<'JS'
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [ledger, cwd, prefix, runId, runsDir, ...hosts] = process.argv.slice(2);
+const { readRun, resolveCurrentRun, sqliteAvailable } = await import(pathToFileURL(ledger));
+const current = resolveCurrentRun({ cwd, runId, runsDir });
+if (!current || !sqliteAvailable()) process.exit(0);
+
+// A project pointer can name a child. The watcher needs the entire run.
+const scope = { runId: current.runId, runsDir: resolve(current.runsDir) };
+if (hosts.length) {
+  execFileSync(process.execPath, [
+    ledger, "pull", "--live", "--run", scope.runId, "--runs-dir", scope.runsDir,
+    ...hosts.flatMap(host => ["--host", host]),
+  ], { cwd, stdio: ["ignore", "ignore", "inherit"] });
+}
+const { lane_status, sync_watermarks, agents } = readRun(scope);
+const agentHosts = new Map(agents.map(row => [row.agent_id, row.host]));
+const events = lane_status.filter(row => row.handle.startsWith(prefix));
+// readRun returns primary-key order, so ties keep their event ID order.
+events.sort((a, b) => a.ts.localeCompare(b.ts));
+const line = text => console.log(text.replace(/[\r\n]+/g, " "));
+for (const { host, agent_id, handle, kind, detail } of events) {
+  const source = host || agentHosts.get(agent_id) || "local";
+  line(`${source}:${handle} ${kind}${detail ? " " + detail : ""}`);
+}
+for (const { host, status, last_sync_at } of sync_watermarks) {
+  if (status === "unreachable") line(`UNREACHABLE ${host} ${last_sync_at ?? "never"}`);
+}
+JS
+}
+
 snap() {
-  local host handle f b line status_lines url pr_lines pr_code
+  local handle status_lines url pr_lines pr_code
   local pr_urls=()
 
-  status_lines=$(
-    for f in "$HOME"/lanes/"$prefix"*.status; do
-      if [ -f "$f" ]; then
-        b=$(basename "$f")
-        while IFS= read -r line || [ -n "$line" ]; do
-          printf 'local:%s %s\n' "$b" "$line"
-        done < "$f"
-      fi
-    done
-
-    for host in "$@"; do
-      ssh -o BatchMode=yes -o ConnectTimeout=15 "$host" sh -s -- "$host" "$prefix" <<'EOF' 2>/dev/null || printf 'UNREACHABLE %s\n' "$host"
-h="$1"
-p="$2"
-for f in "$HOME"/lanes/"$p"*.status; do
-  if [ -f "$f" ]; then
-    b=$(basename "$f")
-    while IFS= read -r line || [ -n "$line" ]; do
-      printf '%s:%s %s\n' "$h" "$b" "$line"
-    done < "$f"
-  fi
-done
-EOF
-    done
-  )
+  status_lines=$(lane_status "$@") || return 1
 
   if [ -n "$status_lines" ]; then
     printf '%s\n' "$status_lines"
@@ -410,7 +435,7 @@ end_ts=$(( $(date +%s) + max_mins * 60 ))
 while [ "$(date +%s)" -lt "$end_ts" ]; do
   yield_if_replaced
   write_cycle || die
-  cur_snap=$(snap "$@")
+  cur_snap=$(snap "$@") || die
   yield_if_replaced
   if [ "$(printf '%s\n' "$cur_snap" | wake_key)" != "$prev_key" ] || [ -n "$(turned_green)" ] || [ -n "$(newly_retried)" ]; then
     write_exit_or_yield "CHANGED" "$cur_snap"

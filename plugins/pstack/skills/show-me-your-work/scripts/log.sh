@@ -25,7 +25,7 @@ if [ "$tsv_out" != 1 ] && ts=$(node -e 'require("node:sqlite"); console.log(new 
 	script_path="$0"
 	if [ -L "$script_path" ] && command -v readlink >/dev/null 2>&1; then
 		while [ -L "$script_path" ]; do
-			script_dir=$(CDPATH= cd -P -- "$(dirname "$script_path")" && pwd)
+			script_dir=$(CDPATH='' cd -P -- "$(dirname "$script_path")" && pwd)
 			script_target=$(readlink "$script_path")
 			case "$script_target" in
 				/*) script_path="$script_target" ;;
@@ -33,7 +33,7 @@ if [ "$tsv_out" != 1 ] && ts=$(node -e 'require("node:sqlite"); console.log(new 
 			esac
 		done
 	fi
-	script_dir=$(CDPATH= cd -P -- "$(dirname "$script_path")" && pwd)
+	script_dir=$(CDPATH='' cd -P -- "$(dirname "$script_path")" && pwd)
 	ledger="$script_dir/../../poteto-mode/scripts/ledger.mjs"
 	if [ -f "$ledger" ]; then
 		saved=$(NODE_NO_WARNINGS=1 node "$ledger" record decision ${run_id:+"--run=$run_id"} \

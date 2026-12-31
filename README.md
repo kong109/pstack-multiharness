@@ -4,7 +4,7 @@
 
 This fork adds **multi-agent orchestration across CLIs and machines**. You can start in Codex, run competing fixes in separate Git worktrees, and send the result to Claude Code for review.
 
-[Install](#install) · [Why this fork?](#why-this-fork) · [Try a task](#try-a-task) · [Choose models](docs/model-routing.md) · [Browse 62 public skills](docs/reference.md#slash-commands) · [Check tool support](docs/reference.md#runtime-support)
+[Install](#install) · [Why this fork?](#why-this-fork) · [Try a task](#try-a-task) · [Choose models](docs/model-routing.md) · [Browse 63 public skills](docs/reference.md#slash-commands) · [Check tool support](docs/reference.md#runtime-support)
 
 ## Why this fork?
 

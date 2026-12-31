@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src __CONNECT__; base-uri 'none'; form-action 'none'">
+<title>Workgraph · Pstack Monitor</title>
+<style>
+:root {
+  color-scheme: light;
+  --paper: light-dark(#f3f6f8, #10171f); --card: light-dark(#fff, #19232e); --ink: light-dark(#172638, #eef4fa);
+  --muted: light-dark(#51647a, #acc0d2); --line: light-dark(#dbe3ea, #344455); --tint: light-dark(#edf2f6, #222f3d);
+  --accent: light-dark(#00675c, #74e0c4); --soft: light-dark(#dff5ed, #143e3b); --on: light-dark(#fff, #103129);
+  --bad: light-dark(#a93824, #ffab95); --warn: light-dark(#fff2e4, #412a24); --queue: light-dark(#7465c3, #ada2ff);
+  --writer0: light-dark(#00766a, #74e0c4); --writer1: light-dark(#6450be, #b5a8fc);
+  --writer2: light-dark(#226ab1, #86c2fa); --writer3: light-dark(#a34573, #ffa4d4);
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme]) { color-scheme: dark; } }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden], :empty:is(#network,#notice,#badge) { display: none !important; }
+body { margin: 0; font: 14px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums; background: var(--paper); color: var(--ink); }
+main { width: min(1200px, 94%); margin: auto; padding: 24px 0 56px; }
+h1,h2,h3,p { margin: 0; }
+h1,h2 { letter-spacing: -.035em; line-height: 1.2; }
+h1 { font-size: 24px; }
+h2 { font-size: 19px; margin-bottom: 16px; }
+h3 { font-size: 14px; margin: 13px 0 8px; }
+small,.hint,summary,th,.stamp { font-size: 12px; color: var(--muted); }
+button,select,.action { display: inline-flex; justify-content: center; align-items: center; gap: 6px; font: inherit; font-size: 13px;
+  font-weight: 550; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+  padding: 7px 11px; min-height: 36px; max-width: 100%; cursor: pointer; text-decoration: none; }
+button:hover,select:hover,.action:hover { border-color: var(--accent); color: var(--accent); background: var(--soft); }
+.primary { background: var(--accent); color: var(--on); border-color: transparent; }
+:focus-visible { outline: 3px solid var(--writer2); outline-offset: 2px; }
+header,.row,.identity,.toolbar,.commands { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
+header { justify-content: space-between; margin-bottom: 16px; }
+.identity svg { background: var(--accent); color: var(--on); padding: 8px; width: 44px; border-radius: 12px; }
+#runs,#scope { max-width: 215px; }
+#network,#notice { color: var(--bad); padding: 8px 0; }
+#warning { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); margin: 8px 0 14px; }
+#warning strong { font-weight: 650; color: var(--ink); }
+.panel,.player { background: var(--card); border: 1px solid var(--line); border-radius: 15px; padding: 20px; margin-bottom: 14px; min-width: 0; }
+.player { position: sticky; top: 6px; z-index: 3; box-shadow: 0 3px 14px #0b344211; padding: 12px 16px; }
+.toolbar { flex-wrap: nowrap; }
+#play { min-width: 83px; }
+#live[aria-pressed=true],#badge,.pill,[aria-selected=true] { background: var(--soft); color: var(--accent); }
+#live { letter-spacing: .06em; }
+#badge,.pill { padding: 3px 8px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+#scrubber { flex: 1; min-width: 50px; height: 26px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+#clock,#edge { white-space: nowrap; font: 13px ui-monospace,monospace; }
+#clock { font-weight: bold; }
+#meta { justify-content: space-between; margin-top: 6px; }
+.stats { display: grid; grid-template-columns: repeat(4,1fr); gap: 10px; margin-bottom: 16px; }
+.stats div { padding: 10px 14px; border-radius: 10px; background: var(--tint); }
+.stats strong { display: block; font-size: 24px; letter-spacing: -.04em; line-height: 1.3; }
+.split { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 22px; }
+.split > * { min-width: 0; }
+.track,.stages { display: grid; grid-template-columns: repeat(6,1fr); text-align: center; align-items: center; }
+.stages { background: var(--tint); color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1.2; padding: 9px 0; border-radius: 8px; }
+.track { position: relative; height: 33px; margin: 4px 0 8px; }
+.track:before { content: ""; position: absolute; height: 2px; inset: 50% 8.33% auto; background: var(--line); }
+.stop { width: 9px; height: 9px; justify-self: center; border-radius: 50%; background: var(--line); z-index: 1; }
+.dot { position: absolute; z-index: 2; left: calc((var(--stage) + .5) * 100% / 6); transform: translateX(-50%);
+  transition: left .38s ease; border: 3px solid var(--card); background: var(--writer); color: var(--on); padding: 2px 7px;
+  min-width: 30px; min-height: 30px; border-radius: 20px; font-weight: 750; font-size: 12px; }
+.dot.failed { border-radius: 6px; }
+.pr { padding-top: 13px; }
+.plain { text-align: left; border: 0; background: none; padding: 3px; min-height: 26px; justify-content: start; overflow-wrap: anywhere; }
+.writer { color: var(--writer); }
+.bad { color: var(--bad); }
+.bad.pill,.alert { background: var(--warn); }
+#tree,#tracks,#timeline,#detail { max-height: 420px; overflow: auto; padding: 3px; }
+#tree ul { list-style: none; padding: 0; margin: 0; }
+#tree ul ul { margin-left: 12px; border-left: 1px solid var(--line); padding-left: 10px; }
+.agent { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: 0 6px; width: 100%; padding: 6px 8px; }
+.agent small { grid-column: 1/-1; font-weight: 400; }
+.horizontal { overflow: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
+td,th { text-align: right; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; background: var(--tint); }
+td:first-child,th:first-child { text-align: left; }
+tbody tr:hover { background: var(--tint); }
+summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: 9px 0 0; width: fit-content; }
+.legend { gap: 14px; margin: -4px 0 13px; }
+.gate { color: var(--accent); }
+.queue { color: var(--queue); }
+.plot { display: grid; grid-template-columns: 110px minmax(0,1fr); gap: 10px; align-items: end; margin-top: 12px; }
+.plot-label { font-size: 13px; font-weight: 600; align-self: center; }
+.plot-label small { display: block; font-weight: 400; }
+.bins { display: grid; grid-template-columns: repeat(var(--count),minmax(0,1fr)); gap: 1px; }
+.bin { min-width: 0; display: flex; flex-direction: column; justify-content: end; align-items: center; position: relative;
+  height: 70px; background: linear-gradient(to top,var(--tint) 1px,transparent 1px) 0 0 / 100% 50%; border-bottom: 1px solid var(--line); }
+.bin i { width: min(84%,80px); background: var(--accent); transition: height .3s ease; }
+.bin i.secondary { background: var(--queue); }
+.bin b { font-size: 11px; }
+.bin .tick { position: absolute; bottom: -6px; background: var(--bad); height: 12px; width: 3px; }
+.axis { margin-top: 4px; }
+.axis .row { justify-content: space-between; }
+.breakdowns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px; }
+.alert { padding: 10px 12px; border-radius: 9px; margin-top: 10px; overflow-wrap: anywhere; }
+.commands { margin-top: 6px; gap: 6px; }
+.commands button { background: var(--card); font-size: 12px; text-align: left; overflow-wrap: anywhere; }
+.commands code { white-space: pre-wrap; }
+#timeline > button { display: grid; width: 100%; grid-template-columns: 66px minmax(90px,112px) 1fr; gap: 6px; padding: 8px; }
+#timeline [aria-current=true] { background: var(--soft); }
+#detail { background: var(--tint); padding: 14px; border-radius: 10px; overflow-wrap: anywhere; }
+#detail h3:first-child { margin-top: 0; }
+#detail dl { display: grid; grid-template-columns: minmax(90px,36%) 1fr; gap: 6px 12px; font-size: 12px; }
+dt { color: var(--muted); }
+dd { margin: 0; white-space: pre-wrap; }
+#detail ol { padding-left: 20px; }
+#detail li { padding-left: 3px; }
+#missing p { margin-top: 6px; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+html { scroll-padding-top: 114px; }
+@media (max-width: 970px) {
+  .split,.breakdowns { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .panel { padding: 16px; }
+  header { gap: 16px; }
+}
+@media (max-width: 640px) {
+  main { width: calc(100% - 24px); padding-top: 16px; }
+  .toolbar { flex-wrap: wrap; gap: 6px; }
+  #scrubber { flex-basis: 100%; order: 6; }
+  #edge { margin-left: auto; }
+  #meta { margin-top: 2px; gap: 4px; }
+  .stats { grid-template-columns: repeat(2,1fr); gap: 6px; }
+  .stats div { padding: 7px 10px; }
+  .stats strong { font-size: 20px; }
+  .stages { font-size: 11px; }
+  .stages span { padding: 0 3px; }
+  .dot { min-width: 24px; font-size: 10px; padding: 2px 4px; }
+  .plot { grid-template-columns: 80px minmax(0,1fr); }
+  #timeline > button { grid-template-columns: 65px minmax(0,1fr); }
+  #timeline > button > :last-child { grid-column: 2; }
+  html { scroll-padding-top: 150px; }
+  #runs,#scope { max-width: 100%; flex: 1 1 130px; min-width: 0; }
+  .identity { width: 100%; }
+  .identity > div { min-width: 0; overflow-wrap: anywhere; flex: 1; }
+}
+@media (max-width: 390px) {
+  .panel,.player { padding: 11px; }
+  #play { min-width: 65px; }
+  button,select,.action { padding: 6px 8px; }
+  #clock,#edge { font-size: 12px; }
+  .stages span { padding: 0 1px; }
+  #tree ul ul { margin-left: 6px; padding-left: 5px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,*::before,*::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="identity">
+      <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+        <path d="M5 6v19m0-10h8c8 0 4-9 11-9h3m-14 9c8 0 4 11 11 11h3"/>
+        <circle cx="5" cy="6" r="3"/><circle cx="5" cy="25" r="3"/><circle cx="26" cy="6" r="3"/><circle cx="26" cy="26" r="3"/>
+      </svg>
+      <div><h1>Workgraph</h1><p class="hint" id="identity"></p></div>
+    </div>
+    <div class="row">
+      <!--live-->
+      <select id="runs" aria-label="Run"></select>
+      <select id="scope" aria-label="Agent scope"></select>
+      <a class="action primary" id="export" download>Export HTML ↓</a>
+      <!--/live-->
+      <button id="theme" aria-label="Toggle light or dark theme">◐ Theme</button>
+    </div>
+  </header>
+  <p id="warning"><span><strong>Before sharing</strong> · Exported HTML contains pull request titles, local paths and scrubbed forensic details.</span></p>
+  <p id="network" role="status"></p>
+  <div class="player" aria-label="Replay controls">
+    <div class="toolbar">
+      <button class="primary" id="play" aria-keyshortcuts="Space">▶ Play</button>
+      <select id="speed" aria-label="Playback speed">
+        <option value="1">1x</option><option value="4">4x</option><option value="16">16x</option><option value="60">60x</option>
+      </select>
+      <output id="clock" for="scrubber" aria-live="off">0:00</output>
+      <input type="range" id="scrubber" aria-label="Replay time" min="0" step="1" value="0">
+      <span id="edge"></span>
+      <button id="live" aria-pressed="false">LIVE</button>
+    </div>
+    <div id="meta" class="row hint">
+      <span id="timestamp"></span><span id="badge" role="status"></span>
+      <span><span id="mode"></span> · <a href="#inspect">Inspect events</a></span>
+    </div>
+  </div>
+  <section class="panel">
+    <h2>Replay &amp; agent tree</h2>
+    <div class="stats" id="stats"></div>
+    <div class="split">
+      <div>
+        <div class="stages" id="stages"></div>
+        <div id="tracks"></div>
+        <p class="hint">Dot color identifies the writer. A square with × marks a failure, even after merge.</p>
+      </div>
+      <div>
+        <div class="row"><strong>Agent tree</strong><small>Model × effort · role</small></div>
+        <div id="tree"></div>
+      </div>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>Gates per hour</h2>
+    <p class="legend row hint"><span class="gate">■ PR gates</span><span class="queue">■ Merge queue</span><span class="bad">┃ Failure or drop</span></p>
+    <div id="gates"></div>
+    <details><summary>Show gate counts by hour</summary><div id="gateTable"></div></details>
+  </section>
+  <section class="panel">
+    <h2>Tokens per hour</h2>
+    <p class="hint">Each row has its own scale. Usage appears at the last update to each hourly bucket. * Some counts were not reported.</p>
+    <div id="tokens"></div>
+    <details><summary>Show token counts by hour</summary><div id="tokenTable"></div></details>
+  </section>
+  <section class="panel">
+    <h2>Failed pull requests</h2>
+    <p class="hint">The first round determines attribution. First-pass rates appear for at least 10 decided PRs. These numbers do not rank models.</p>
+    <div class="breakdowns">
+      <div><h3>Coordinating model × effort</h3><div id="coordinators"></div></div>
+      <div><h3>Writing model × effort × role</h3><div id="writers"></div></div>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>Tokens &amp; agents</h2>
+    <div id="groups"></div>
+    <p class="hint">Agent counts include each agent once per group. * Some counts were not reported.</p>
+  </section>
+  <section class="panel" id="inspect">
+    <h2>Forensic inspector &amp; one-change walkthrough</h2>
+    <div class="row" id="tabs" role="tablist" aria-label="Inspect">
+      <button role="tab" id="eventsTab" aria-controls="records" aria-selected="true">Timeline</button>
+      <button role="tab" id="alertsTab" aria-controls="records" aria-selected="false" tabindex="-1">Alerts</button>
+      <button role="tab" id="prsTab" aria-controls="records" aria-selected="false" tabindex="-1">Pull requests</button>
+    </div>
+    <p id="notice" role="status"></p>
+    <div class="split">
+      <div role="tabpanel" id="records" aria-labelledby="eventsTab">
+        <div id="timeline"></div>
+        <button id="more" hidden>Show earlier events</button>
+      </div>
+      <div id="detail" tabindex="-1" role="region" aria-label="Selected details"></div>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>What is missing</h2>
+    <div id="missing"></div>
+  </section>
+</main>
+<script id="snapshot" type="application/json">/*__SNAPSHOT__*/</script>
+<script>
+"use strict";
+/*__FRAME__*/
+const $ = id => document.getElementById(id);
+let snapshot = JSON.parse($("snapshot").textContent);
+const liveMode = snapshot.liveMode;
+const start = Date.parse(snapshot.startTs);
+const stages = ["In Work", "PR Gate", "Run Branch", "Landing PR", "Merge Queue", "Main"];
+const labels = { input: "Input", output: "Output", cacheRead: "Cache read", cacheWrite: "Cache write" };
+const show = value => value == null || value === "" ? "not reported" : String(value);
+const stamp = ts => ts.slice(0, 19).replace("T", " ") + " UTC";
+const liveRun = () => liveMode && snapshot.run.active;
+const end = () => Math.max(Date.parse(snapshot.endTs), liveRun() ? Date.now() : start);
+function duration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const pad = n => String(n).padStart(2, "0");
+  return (s >= 3600 ? Math.floor(s / 3600) + ":" + pad(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ":" + pad(s % 60);
+}
+function el(tag, text, css) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (css) node.className = css;
+  return node;
+}
+function button(text, click, css = "plain") {
+  const node = el("button", text, css);
+  node.onclick = click;
+  return node;
+}
+function table(id, headers, rows) {
+  if (!rows.length) return $(id).replaceChildren(el("p", "No records at this time.", "hint"));
+  const wrapper = el("div", null, "horizontal");
+  wrapper.tabIndex = 0;
+  const grid = el("table");
+  grid.setAttribute("aria-label", $(id).closest("section").querySelector("h2").textContent);
+  const header = grid.createTHead().insertRow();
+  for (const title of headers) header.append(el("th", title));
+  const body = grid.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    for (const value of row) tr.insertCell().textContent = show(value);
+  }
+  wrapper.append(grid);
+  $(id).replaceChildren(wrapper);
+}
+function counts(row) {
+  return Object.keys(labels).map(k => show(row[k]) + (row[k] != null && row.unreportedFields.includes(k) ? "*" : ""));
+}
+function label(values) { return values.map(show).join(" × "); }
+function firstPass({ n, passed, percentage }) {
+  return passed + "/" + n + (percentage == null ? "" : " (" + percentage.toFixed(1) + "%)");
+}
+function color(node, id) {
+  let hash = 0;
+  for (const c of id || "") hash = (hash * 31 + c.charCodeAt(0)) | 0;
+  node.style.setProperty("--writer", "var(--writer" + (hash & 3) + ")");
+}
+for (const name of stages) $("stages").append(el("span", name));
+$("warning").hidden = !snapshot.shareWarning;
+$("identity").textContent = [snapshot.run.repo, snapshot.runId, snapshot.fullRunAvailable ? snapshot.agentId : "Full run",
+  liveMode ? "Read only" : "Offline snapshot"].filter(Boolean).join(" · ");
+$("theme").onclick = () => {
+  const root = document.documentElement;
+  root.dataset.theme = getComputedStyle(root).colorScheme === "dark" ? "light" : "dark";
+};
+
+let frame, selected, tab = "eventsTab", limit = 100;
+function inspect(item) {
+  selected = item;
+  details();
+  $("detail").focus();
+}
+function agentTree() {
+  const children = new Map(), seen = new Set();
+  for (const agent of frame.agents.values()) {
+    const parent = frame.agents.has(agent.parent_id) ? agent.parent_id : null;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(agent);
+  }
+  function branch(id) {
+    const list = el("ul");
+    for (const a of children.get(id) ?? []) {
+      if (seen.has(a.agent_id)) continue;
+      seen.add(a.agent_id);
+      const item = el("li");
+      const pick = button(null, () => inspect({ agent: a.agent_id }), "agent plain");
+      pick.dataset.key = a.agent_id;
+      color(pick, a.agent_id);
+      pick.append(el("strong", a.agent_id, "writer"), el("span", a.status, /fail|block|stall/i.test(a.status) ? "bad pill" : "pill"),
+        el("small", label([a.actual_model, a.actual_effort]) + " · " + (a.role || a.kind)));
+      item.append(pick);
+      if (children.has(a.agent_id)) item.append(branch(a.agent_id));
+      list.append(item);
+    }
+    return list;
+  }
+  $("tree").replaceChildren(frame.agents.size ? branch(null) : el("p", "No agents yet.", "hint"));
+}
+function tracks() {
+  const container = $("tracks");
+  const old = new Map([...container.querySelectorAll(".pr")].map(row => [row.dataset.key, row]));
+  if (!frame.prs.size) return container.replaceChildren(el("p", "No pull requests yet.", "hint"));
+  container.querySelector("p")?.remove();
+  for (const pr of frame.prs.values()) {
+    let row = old.get(pr.key);
+    if (!row) {
+      row = el("div", null, "pr");
+      row.dataset.key = pr.key;
+      const select = () => inspect({ pr: pr.key });
+      const track = el("div", null, "track");
+      for (const stage of stages) track.append(el("span", null, "stop"));
+      track.append(button(null, select, "dot"));
+      row.append(button(null, select), track);
+      container.append(row);
+    }
+    old.delete(pr.key);
+    color(row, pr.writer);
+    const title = row.firstChild;
+    title.textContent = "#" + pr.number + " " + (pr.title || "Pull request");
+    title.append(el("small", show(pr.writer), "writer"), el("small", pr.closed ? "Closed" : stages[pr.stage]));
+    const dot = row.querySelector(".dot");
+    dot.classList.toggle("failed", pr.failed);
+    dot.textContent = (pr.failed ? "×" : "") + "#" + pr.number;
+    dot.setAttribute("aria-label", "#" + pr.number + " · " + stages[pr.stage] + (pr.failed ? " · failed" : ""));
+    dot.style.setProperty("--stage", pr.stage);
+  }
+  for (const row of old.values()) row.remove();
+}
+
+function charts() {
+  const bins = frame.hours;
+  const hourName = b => b.hour.replace("T", " ") + ":00";
+  function plot(name, key) {
+    const values = bins.map(b => key ? b.tokens[key] : b.gates + b.queue);
+    const max = values.reduce((m, v) => v == null ? m : Math.max(m ?? 0, v), null);
+    const plot = el("div", null, "plot");
+    const title = el("div", name, "plot-label");
+    title.append(el("small", max == null ? "not reported" : "Peak " + max));
+    const bars = el("div", null, "bins");
+    bars.style.setProperty("--count", bins.length);
+    bars.setAttribute("aria-hidden", "true");
+    for (const [i, b] of bins.entries()) {
+      const bin = el("div", null, "bin");
+      const text = key ? counts(b.tokens)[Object.keys(labels).indexOf(key)] : String(values[i]);
+      bin.title = hourName(b) + " UTC · " + (key ? name + " " + text :
+        b.gates + " PR · " + b.queue + " queue · " + b.failures + " failed");
+      if (bins.length < 8 && values[i] != null) bin.append(el("b", text));
+      function bar(value, css) {
+        if (!value) return;
+        const block = el("i", null, css);
+        block.style.height = 70 * value / max + "%";
+        bin.append(block);
+      }
+      if (!key) bar(b.queue, "secondary");
+      bar(key ? values[i] : b.gates);
+      if (!key && b.failures) bin.append(el("i", null, "tick"));
+      bars.append(bin);
+    }
+    plot.append(title, bars);
+    return plot;
+  }
+  function axis() {
+    const node = el("div", null, "axis plot");
+    const times = el("div", null, "row hint");
+    times.append(el("span", hourName(bins[0])));
+    if (bins.length > 1) times.append(el("span", hourName(bins.at(-1))));
+    node.append(el("small", "UTC"), times);
+    return node;
+  }
+  $("gates").replaceChildren(plot("Gates"), axis());
+  $("tokens").replaceChildren(...Object.entries(labels).map(([key, name]) => plot(name, key)), axis());
+  table("gateTable", ["Hour (UTC)", "PR gates", "Merge queue", "Failures"], bins.map(b => [hourName(b), b.gates, b.queue, b.failures]));
+  table("tokenTable", ["Hour (UTC)", ...Object.values(labels)], bins.map(b => [hourName(b), ...counts(b.tokens)]));
+}
+function summaries() {
+  const t = frame.totals;
+  const stats = [["Agents", t.agents], ["Pull requests", t.prs], ["Merged", t.mergedPrs], ["Failed PRs", t.failedPrs]];
+  $("stats").replaceChildren(...stats.map(([label, count]) => {
+    const card = el("div");
+    card.append(el("small", label), el("strong", count));
+    return card;
+  }));
+  for (const group of ["coordinators", "writers"]) {
+    table(group, ["Model", "PRs", "Failed", "Gate", "Review", "Merge queue", "First pass"],
+      frame[group].map(g => [label(g.label), g.prs, g.failedPrs, g.failures.gate, g.failures.review, g.failures.queue, firstPass(g.firstPass)]));
+  }
+  table("groups", ["Model × effort × role", "Agents", "Calls", ...Object.values(labels)], [
+    ...frame.tokenGroups.map(g => [label(g.label), g.agents, g.calls, ...counts(g)]),
+    ["Subtree total", t.agents, t.subtree.calls, ...counts(t.subtree)],
+    ["Own · " + snapshot.agentId, frame.agents.has(snapshot.agentId) ? 1 : 0, t.own.calls, ...counts(t.own)],
+  ]);
+  const m = frame.missing;
+  $("missing").replaceChildren(el("p", "Unlinked PRs · " + m.unlinkedPrs),
+    el("p", "Unreachable hosts · " + m.unreachableHosts.length),
+    ...m.unreachableHosts.map(h => el("p", h.host + " · " + h.status + " · last sync " + show(h.lastSyncAt) + (h.error ? " · " + h.error : ""), "bad")),
+    el("p", "Agents with missing token counts · " + m.unreported.length),
+    ...m.unreported.map(a => el("p", a.agentId + " · " + show(a.harness) + " · " + a.fields.map(k => labels[k]).join(", ") + " not reported", "hint")));
+}
+
+function describe({ type, data: d }) {
+  const pr = d.pr_num ? "#" + d.pr_num + " " : "";
+  const text = {
+    "tool.call": [d.tool_name, d.target_summary, d.status].filter(Boolean).join(" · "),
+    error: d.message_preview, "hook.event": d.hook_name + " · " + d.status,
+    "pr.linked": pr + "round " + d.round, "pr.outcome": pr + [d.kind, d.status ?? d.state].filter(Boolean).join(" · "),
+    "lane.status": [d.handle, d.kind, d.detail].filter(Boolean).join(" · "),
+    "issue.synopsis": "#" + d.issue_num + " " + (d.title || d.problem || ""),
+    "tackle.round": "#" + d.issue_num + " · " + d.kind,
+    decision: d.decision, "sync.watermark": d.host + " · " + d.status,
+    "agent.finished": d.outcome, "usage.bucket": d.model + " · " + d.calls + " calls",
+  }[type];
+  return [d.agent_id, text ?? d.role].filter(Boolean).join(" · ");
+}
+function alertRow(a) {
+  const item = el("div", null, "alert");
+  const event = frame.events[a.index];
+  item.append(button(a.kind + " · " + describe(event), () => inspect({ event })));
+  const actions = el("div", null, "commands");
+  for (const command of a.commands) {
+    const code = el("code", command);
+    const copy = button("Copy CLI ", async () => {
+      try {
+        await navigator.clipboard.writeText(command);
+        $("notice").textContent = "Copied " + command;
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        $("notice").textContent = "Command selected. Press Ctrl+C or ⌘C.";
+      }
+    }, "copy");
+    copy.append(code);
+    actions.append(copy);
+  }
+  item.append(actions);
+  return item;
+}
+function records() {
+  const list = $("timeline");
+  $("alertsTab").textContent = "Alerts (" + frame.alerts.length + ")";
+  $("more").hidden = tab !== "eventsTab" || frame.events.length <= limit;
+  const rows = [];
+  if (tab === "eventsTab") {
+    for (const event of frame.events.slice(-limit).reverse()) {
+      const pick = button(null, () => inspect({ event }));
+      pick.append(el("small", event.ts.slice(11, 19)), el("span", event.type), el("span", describe(event)));
+      pick.dataset.key = event.ts + event.type + describe(event);
+      rows.push(pick);
+    }
+  } else if (tab === "alertsTab") rows.push(...frame.alerts.map(alertRow));
+  else {
+    for (const pr of frame.prs.values()) {
+      const pick = button(null, () => inspect({ pr: pr.key }));
+      pick.append(el("strong", "#" + pr.number), el("span", stages[pr.stage]), el("span", show(pr.title)));
+      rows.push(pick);
+    }
+  }
+  list.replaceChildren(...(rows.length ? rows : [el("p", "No records at this time.", "hint")]));
+}
+function details() {
+  const detail = $("detail");
+  detail.replaceChildren();
+  function fields(data) {
+    const dl = el("dl");
+    for (const [key, value] of Object.entries(data)) {
+      const text = typeof value === "object" && value != null ? JSON.stringify(value, null, 2) : show(value);
+      dl.append(el("dt", key), el("dd", text));
+    }
+    detail.append(dl);
+  }
+  const agent = frame.agents.get(selected?.agent);
+  const event = selected?.event && frame.events.find(e => e === selected.event ||
+    (e.ts === selected.event.ts && e.type === selected.event.type && JSON.stringify(e.data) === JSON.stringify(selected.event.data)));
+  const pr = frame.prs.get(selected?.pr ?? (event?.data.repo + "#" + event?.data.pr_num));
+  if (agent) {
+    detail.append(el("h3", agent.agent_id + " · " + agent.status));
+    fields(agent);
+  } else if (event) {
+    detail.append(el("h3", event.type + " · " + stamp(event.ts)));
+    const path = frame.agents.get(event.data.agent_id)?.transcript_path;
+    fields(path && !event.data.transcript_path ? { ...event.data, transcript_path: path } : event.data);
+    const alert = frame.alerts.find(a => frame.events[a.index] === event);
+    if (alert) detail.append(alertRow(alert));
+  }
+  if (pr) {
+    detail.append(el("h3", pr.key + " · " + (pr.title || stages[pr.stage])));
+    const walk = el("ol");
+    for (const entry of pr.history) {
+      const item = el("li");
+      item.append(button(stamp(entry.ts) + " · " + describe(entry), () => inspect({ event: entry })));
+      walk.append(item);
+    }
+    detail.append(walk);
+    const issue = pr.owner?.issue_num;
+    const synopsis = issue && frame.events.find(e => e.type === "issue.synopsis" && e.data.issue_num === issue);
+    if (synopsis) detail.append(button(describe(synopsis), () => inspect({ event: synopsis })));
+  }
+  if (!detail.childElementCount) {
+    detail.append(el("h3", "Inspect a change"), el("p", "Select an event, agent or pull request to see its recorded details.", "hint"));
+    const first = frame.prs.values().next().value;
+    if (first) detail.append(button("Walk through #" + first.number + " →", () => inspect({ pr: first.key })));
+  }
+}
+const tabs = [...$("tabs").children];
+for (const [i, item] of tabs.entries()) {
+  item.onclick = () => {
+    tab = item.id;
+    for (const other of tabs) {
+      other.setAttribute("aria-selected", String(other === item));
+      other.tabIndex = other === item ? 0 : -1;
+    }
+    $("records").setAttribute("aria-labelledby", tab);
+    records();
+  };
+  item.onkeydown = e => {
+    const index = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (index == null) return;
+    e.preventDefault();
+    const next = tabs[(index + tabs.length) % tabs.length];
+    next.focus();
+    next.click();
+  };
+}
+$("more").onclick = () => { limit += 100; records(); };
+
+let mode = liveRun() ? "live" : "end", playhead = end(), lastTick = performance.now(), buffered = 0;
+let refreshScope = () => {};
+function draw() {
+  const focused = document.activeElement;
+  const key = focused?.dataset.key ?? focused?.textContent;
+  const owner = focused?.closest("#timeline,#tree,#detail");
+  frame = frameAt(snapshot, playhead);
+  summaries();
+  tracks();
+  agentTree();
+  charts();
+  records();
+  details();
+  refreshScope();
+  if (owner && key) [...owner.querySelectorAll("button")].find(b => (b.dataset.key ?? b.textContent) === key)?.focus({ preventScroll: true });
+}
+function update(force = false) {
+  const edge = end();
+  const followingLive = mode === "live";
+  if (followingLive || mode === "end") playhead = edge;
+  const elapsed = playhead - start;
+  const slider = $("scrubber");
+  slider.max = edge - start;
+  slider.value = elapsed;
+  slider.setAttribute("aria-valuetext", duration(elapsed) + " of " + duration(edge - start));
+  $("clock").textContent = duration(elapsed);
+  $("edge").textContent = duration(edge - start);
+  $("play").textContent = followingLive || mode === "playing" ? "Ⅱ Pause" : "▶ Play";
+  $("live").textContent = liveRun() ? "LIVE" : "END";
+  $("live").setAttribute("aria-pressed", String(followingLive || mode === "end"));
+  const ts = new Date(playhead).toISOString();
+  $("timestamp").textContent = stamp(ts) + (snapshot.since ? " · Cumulative totals" : "");
+  $("mode").textContent = { live: "Following live", paused: "Paused", playing: "Replay", end: "End of snapshot" }[mode];
+  if (mode === "paused" && !force) return;
+  if (force || !frame || frame.events.at(-1)?.ts > ts || snapshot.events[frame.events.length]?.ts <= ts ||
+      frame.hours.at(-1)?.hour !== ts.slice(0, 13)) draw();
+}
+function goToEnd() {
+  mode = liveRun() ? "live" : "end";
+  buffered = 0;
+  $("badge").textContent = "";
+  update(true);
+}
+function toggle() {
+  if (mode === "playing" || mode === "live") mode = "paused";
+  else {
+    if (playhead >= end()) playhead = start;
+    mode = "playing";
+    lastTick = performance.now();
+  }
+  update(true);
+}
+$("scrubber").oninput = () => {
+  mode = "paused";
+  playhead = start + Number($("scrubber").value);
+  if ($("scrubber").value === $("scrubber").max) goToEnd();
+  else update(true);
+};
+$("scrubber").onkeydown = event => {
+  const step = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const slider = event.currentTarget;
+  slider.value = Number(slider.value) + step * (event.shiftKey ? 60000 : 1000);
+  slider.oninput();
+};
+$("play").onclick = toggle;
+$("live").onclick = goToEnd;
+document.addEventListener("keydown", e => {
+  if (e.code !== "Space" || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
+      e.target.closest("button,select,summary,a,textarea,input:not([type=range])")) return;
+  e.preventDefault();
+  toggle();
+});
+setInterval(() => {
+  const now = performance.now();
+  if (mode === "playing") {
+    playhead += (now - lastTick) * Number($("speed").value);
+    lastTick = now;
+    if (playhead >= end()) return goToEnd();
+    update();
+  } else if (liveRun()) update();
+}, 125);
+
+<!--live-->
+function params(run = snapshot.runId, agent = snapshot.fullRunAvailable ? snapshot.agentId : "") {
+  return new URLSearchParams({ run, agent, since: snapshot.since || "", all: snapshot.includeAll ? "1" : "0" });
+}
+function runChoices() {
+  $("runs").replaceChildren(...snapshot.runs.map(r =>
+    new Option(r.runId + " · " + r.status, r.runId, false, r.runId === snapshot.runId)));
+}
+refreshScope = () => {
+  const choices = new Set([snapshot.agentId, ...frame.agents.keys()]);
+  choices.delete(snapshot.run.rootAgentId);
+  $("scope").replaceChildren(new Option("Full run", "", false, !snapshot.fullRunAvailable),
+    ...[...choices].map(id => new Option("Subtree · " + id, id, false, id === snapshot.agentId)));
+};
+$("runs").onchange = () => { location.search = params($("runs").value, ""); };
+$("scope").onchange = () => { location.search = params(snapshot.runId, $("scope").value); };
+$("export").href = "/api/export?" + params();
+runChoices();
+
+let busy = false, queued = false;
+async function sync() {
+  if (busy) { queued = true; return; }
+  busy = true;
+  try {
+    const response = await fetch("/api/snapshot?" + params(), { cache: "no-store" });
+    if (!response.ok) throw new Error("Snapshot unavailable.");
+    const next = await response.json();
+    if (mode === "paused" || mode === "playing") {
+      const known = new Set(snapshot.events.map(e => JSON.stringify(e)));
+      buffered += next.events.filter(e => !known.has(JSON.stringify(e))).length;
+      if (buffered) $("badge").textContent = buffered + " new event" + (buffered === 1 ? "" : "s");
+    } else buffered = 0;
+    snapshot = next;
+    if (mode === "live" && !liveRun()) mode = "end";
+    $("network").textContent = "";
+    runChoices();
+    update(mode !== "paused");
+  } catch {
+    $("network").textContent = "Could not refresh the ledger. Showing the last snapshot.";
+  } finally {
+    busy = false;
+    if (queued) { queued = false; sync(); }
+  }
+}
+const stream = new EventSource("/api/events?" + params());
+stream.onopen = sync;
+stream.onmessage = sync;
+stream.onerror = () => { $("network").textContent = "Connection lost. Retrying…"; };
+window.addEventListener("pagehide", () => stream.close());
+<!--/live-->
+update(true);
+</script>
+</body>
+</html>

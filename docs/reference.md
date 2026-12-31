@@ -6,7 +6,7 @@
 
 ## Slash commands
 
-The package includes 86 skill directories with 62 public skills and 24 `principle-*` references. The table uses short names. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
+The package includes 87 skill directories with 63 public skills and 24 `principle-*` references. The table uses short names. Claude Code uses `/pstack:<name>`, Pi uses `/skill:<name>`, and Muse lists each user-invocable skill as `/<name>`. In Codex, mention a skill with `$<name>`, such as `$poteto-mode`, or pick one from `/skills`.
 
 Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 
@@ -41,6 +41,7 @@ Find each skill's instructions in the [skills tree](../plugins/pstack/skills/).
 | `/setup-pstack` | configure pstack per-role model choices |
 | `/pstack-preset` | save the current role mapping as a named project or user preset |
 | `/pstack-effort` | edit role assignments, save user or project presets, delete user presets, and review and apply a user default or project map |
+| `/pstack-monitor` | replay a run, follow live agents, inspect failures, or export a read-only Workgraph HTML file for offline use |
 | `/pstack-verify-agents` | check that pstack runs the given agents end to end in Rex and `lane`, add a new harness, and fix what fails |
 | `/poteto-help` | answer a question about pstack with the prompt to send and the file the answer came from |
 | `/unslop` | clean up writing by removing AI tells |

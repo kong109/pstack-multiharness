@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { sessionHook } from "../hooks/ledger-hook.mjs";
 import { registerAgentTools } from "./agent-tools.ts";
 import { AgentRunner } from "./agents.ts";
 import { registerAsk } from "./ask.ts";
@@ -28,15 +29,20 @@ export function install(pi: ExtensionAPI, settings: Settings): void {
   // Every entry, not the active branch: an agent started on a branch the user
   // later left is still a process, and its record is the only handle on it.
   // omo, a Pi fork, returns the entries as a Promise; Pi returns them directly.
+  const hook = sessionHook("pi");
   pi.on("session_start", async (_event, ctx) => {
-    runner.attachSession(ctx);
-    runner.restore(await ctx.sessionManager.getEntries());
+    await hook({ hookName: "session_start", sessionManager: ctx.sessionManager, cwd: ctx.cwd }, async () => {
+      runner.attachSession(ctx);
+      runner.restore(await ctx.sessionManager.getEntries());
+    });
   });
-  pi.on("session_shutdown", async () => {
-    process.off("exit", onExit);
-    oneShot.dispose();
-    scheduler.stopAll();
-    await runner.stopAll();
+  pi.on("session_shutdown", async (_event, ctx) => {
+    await hook({ hookName: "session_shutdown", hookEvent: "Stop", sessionManager: ctx?.sessionManager }, async () => {
+      process.off("exit", onExit);
+      oneShot.dispose();
+      scheduler.stopAll();
+      await runner.stopAll();
+    });
   });
 }
 

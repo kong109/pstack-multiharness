@@ -1,0 +1,7 @@
+{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"thread","cwd":"/project"}}
+{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"turn_id":"t1","model":"model-c","effort":"high"}}
+{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":19,"cached_input_tokens":6,"output_tokens":5}}}}
+{"timestamp":"2026-01-01T00:00:03Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"test","arguments":"{\"cmd\":\"bun test\"}"}}
+{"timestamp":"2026-01-01T00:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"test","output":"Process exited with code 1\nOutput:\ntest failed"}}
+{"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":19,"cached_input_tokens":6,"output_tokens":5}}}}
+{"timestamp":"2026-01-01T00:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":31,"cached_input_tokens":8,"output_tokens":13}}}}

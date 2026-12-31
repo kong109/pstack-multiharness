@@ -1,718 +1,3327 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src __CONNECT__; base-uri 'none'; form-action 'none'">
-<title>Workgraph · Pstack Monitor</title>
-<style>
-:root {
-  color-scheme: light;
-  --paper: light-dark(#f3f6f8, #10171f); --card: light-dark(#fff, #19232e); --ink: light-dark(#172638, #eef4fa);
-  --muted: light-dark(#51647a, #acc0d2); --line: light-dark(#dbe3ea, #344455); --tint: light-dark(#edf2f6, #222f3d);
-  --accent: light-dark(#00675c, #74e0c4); --soft: light-dark(#dff5ed, #143e3b); --on: light-dark(#fff, #103129);
-  --bad: light-dark(#a93824, #ffab95); --warn: light-dark(#fff2e4, #412a24); --queue: light-dark(#7465c3, #ada2ff);
-  --writer0: light-dark(#00766a, #74e0c4); --writer1: light-dark(#6450be, #b5a8fc);
-  --writer2: light-dark(#226ab1, #86c2fa); --writer3: light-dark(#a34573, #ffa4d4);
-}
-@media (prefers-color-scheme: dark) { :root:not([data-theme]) { color-scheme: dark; } }
-:root[data-theme="dark"] { color-scheme: dark; }
-* { box-sizing: border-box; }
-[hidden], :empty:is(#network,#notice,#badge) { display: none !important; }
-body { margin: 0; font: 14px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums; background: var(--paper); color: var(--ink); }
-main { width: min(1200px, 94%); margin: auto; padding: 24px 0 56px; }
-h1,h2,h3,p { margin: 0; }
-h1,h2 { letter-spacing: -.035em; line-height: 1.2; }
-h1 { font-size: 24px; }
-h2 { font-size: 19px; margin-bottom: 16px; }
-h3 { font-size: 14px; margin: 13px 0 8px; }
-small,.hint,summary,th,.stamp { font-size: 12px; color: var(--muted); }
-button,select,.action { display: inline-flex; justify-content: center; align-items: center; gap: 6px; font: inherit; font-size: 13px;
-  font-weight: 550; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px;
-  padding: 7px 11px; min-height: 36px; max-width: 100%; cursor: pointer; text-decoration: none; }
-button:hover,select:hover,.action:hover { border-color: var(--accent); color: var(--accent); background: var(--soft); }
-.primary { background: var(--accent); color: var(--on); border-color: transparent; }
-:focus-visible { outline: 3px solid var(--writer2); outline-offset: 2px; }
-header,.row,.identity,.toolbar,.commands { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
-header { justify-content: space-between; margin-bottom: 16px; }
-.identity svg { background: var(--accent); color: var(--on); padding: 8px; width: 44px; border-radius: 12px; }
-#runs,#scope { max-width: 215px; }
-#network,#notice { color: var(--bad); padding: 8px 0; }
-#warning { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); margin: 8px 0 14px; }
-#warning strong { font-weight: 650; color: var(--ink); }
-.panel,.player { background: var(--card); border: 1px solid var(--line); border-radius: 15px; padding: 20px; margin-bottom: 14px; min-width: 0; }
-.player { position: sticky; top: 6px; z-index: 3; box-shadow: 0 3px 14px #0b344211; padding: 12px 16px; }
-.toolbar { flex-wrap: nowrap; }
-#play { min-width: 83px; }
-#live[aria-pressed=true],#badge,.pill,[aria-selected=true] { background: var(--soft); color: var(--accent); }
-#live { letter-spacing: .06em; }
-#badge,.pill { padding: 3px 8px; border-radius: 12px; font-size: 12px; font-weight: 600; }
-#scrubber { flex: 1; min-width: 50px; height: 26px; margin: 0; accent-color: var(--accent); cursor: pointer; }
-#clock,#edge { white-space: nowrap; font: 13px ui-monospace,monospace; }
-#clock { font-weight: bold; }
-#meta { justify-content: space-between; margin-top: 6px; }
-.stats { display: grid; grid-template-columns: repeat(4,1fr); gap: 10px; margin-bottom: 16px; }
-.stats div { padding: 10px 14px; border-radius: 10px; background: var(--tint); }
-.stats strong { display: block; font-size: 24px; letter-spacing: -.04em; line-height: 1.3; }
-.split { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 22px; }
-.split > * { min-width: 0; }
-.track,.stages { display: grid; grid-template-columns: repeat(6,1fr); text-align: center; align-items: center; }
-.stages { background: var(--tint); color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1.2; padding: 9px 0; border-radius: 8px; }
-.track { position: relative; height: 33px; margin: 4px 0 8px; }
-.track:before { content: ""; position: absolute; height: 2px; inset: 50% 8.33% auto; background: var(--line); }
-.stop { width: 9px; height: 9px; justify-self: center; border-radius: 50%; background: var(--line); z-index: 1; }
-.dot { position: absolute; z-index: 2; left: calc((var(--stage) + .5) * 100% / 6); transform: translateX(-50%);
-  transition: left .38s ease; border: 3px solid var(--card); background: var(--writer); color: var(--on); padding: 2px 7px;
-  min-width: 30px; min-height: 30px; border-radius: 20px; font-weight: 750; font-size: 12px; }
-.dot.failed { border-radius: 6px; }
-.pr { padding-top: 13px; }
-.plain { text-align: left; border: 0; background: none; padding: 3px; min-height: 26px; justify-content: start; overflow-wrap: anywhere; }
-.writer { color: var(--writer); }
-.bad { color: var(--bad); }
-.bad.pill,.alert { background: var(--warn); }
-#tree,#tracks,#timeline,#detail { max-height: 420px; overflow: auto; padding: 3px; }
-#tree ul { list-style: none; padding: 0; margin: 0; }
-#tree ul ul { margin-left: 12px; border-left: 1px solid var(--line); padding-left: 10px; }
-.agent { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: 0 6px; width: 100%; padding: 6px 8px; }
-.agent small { grid-column: 1/-1; font-weight: 400; }
-.horizontal { overflow: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
-td,th { text-align: right; padding: 9px 10px; border-bottom: 1px solid var(--line); }
-th { font-weight: 600; background: var(--tint); }
-td:first-child,th:first-child { text-align: left; }
-tbody tr:hover { background: var(--tint); }
-summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: 9px 0 0; width: fit-content; }
-.legend { gap: 14px; margin: -4px 0 13px; }
-.gate { color: var(--accent); }
-.queue { color: var(--queue); }
-.plot { display: grid; grid-template-columns: 110px minmax(0,1fr); gap: 10px; align-items: end; margin-top: 12px; }
-.plot-label { font-size: 13px; font-weight: 600; align-self: center; }
-.plot-label small { display: block; font-weight: 400; }
-.bins { display: grid; grid-template-columns: repeat(var(--count),minmax(0,1fr)); gap: 1px; }
-.bin { min-width: 0; display: flex; flex-direction: column; justify-content: end; align-items: center; position: relative;
-  height: 70px; background: linear-gradient(to top,var(--tint) 1px,transparent 1px) 0 0 / 100% 50%; border-bottom: 1px solid var(--line); }
-.bin i { width: min(84%,80px); background: var(--accent); transition: height .3s ease; }
-.bin i.secondary { background: var(--queue); }
-.bin b { font-size: 11px; }
-.bin .tick { position: absolute; bottom: -6px; background: var(--bad); height: 12px; width: 3px; }
-.axis { margin-top: 4px; }
-.axis .row { justify-content: space-between; }
-.breakdowns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px; }
-.alert { padding: 10px 12px; border-radius: 9px; margin-top: 10px; overflow-wrap: anywhere; }
-.commands { margin-top: 6px; gap: 6px; }
-.commands button { background: var(--card); font-size: 12px; text-align: left; overflow-wrap: anywhere; }
-.commands code { white-space: pre-wrap; }
-#timeline > button { display: grid; width: 100%; grid-template-columns: 66px minmax(90px,112px) 1fr; gap: 6px; padding: 8px; }
-#timeline [aria-current=true] { background: var(--soft); }
-#detail { background: var(--tint); padding: 14px; border-radius: 10px; overflow-wrap: anywhere; }
-#detail h3:first-child { margin-top: 0; }
-#detail dl { display: grid; grid-template-columns: minmax(90px,36%) 1fr; gap: 6px 12px; font-size: 12px; }
-dt { color: var(--muted); }
-dd { margin: 0; white-space: pre-wrap; }
-#detail ol { padding-left: 20px; }
-#detail li { padding-left: 3px; }
-#missing p { margin-top: 6px; overflow-wrap: anywhere; }
-a { color: var(--accent); }
-html { scroll-padding-top: 114px; }
-@media (max-width: 970px) {
-  .split,.breakdowns { grid-template-columns: minmax(0,1fr); gap: 12px; }
-  .panel { padding: 16px; }
-  header { gap: 16px; }
-}
-@media (max-width: 640px) {
-  main { width: calc(100% - 24px); padding-top: 16px; }
-  .toolbar { flex-wrap: wrap; gap: 6px; }
-  #scrubber { flex-basis: 100%; order: 6; }
-  #edge { margin-left: auto; }
-  #meta { margin-top: 2px; gap: 4px; }
-  .stats { grid-template-columns: repeat(2,1fr); gap: 6px; }
-  .stats div { padding: 7px 10px; }
-  .stats strong { font-size: 20px; }
-  .stages { font-size: 11px; }
-  .stages span { padding: 0 3px; }
-  .dot { min-width: 24px; font-size: 10px; padding: 2px 4px; }
-  .plot { grid-template-columns: 80px minmax(0,1fr); }
-  #timeline > button { grid-template-columns: 65px minmax(0,1fr); }
-  #timeline > button > :last-child { grid-column: 2; }
-  html { scroll-padding-top: 150px; }
-  #runs,#scope { max-width: 100%; flex: 1 1 130px; min-width: 0; }
-  .identity { width: 100%; }
-  .identity > div { min-width: 0; overflow-wrap: anywhere; flex: 1; }
-}
-@media (max-width: 390px) {
-  .panel,.player { padding: 11px; }
-  #play { min-width: 65px; }
-  button,select,.action { padding: 6px 8px; }
-  #clock,#edge { font-size: 12px; }
-  .stages span { padding: 0 1px; }
-  #tree ul ul { margin-left: 6px; padding-left: 5px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  *,*::before,*::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
-}
-</style>
-</head>
-<body>
-<main>
-  <header>
-    <div class="identity">
-      <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
-        <path d="M5 6v19m0-10h8c8 0 4-9 11-9h3m-14 9c8 0 4 11 11 11h3"/>
-        <circle cx="5" cy="6" r="3"/><circle cx="5" cy="25" r="3"/><circle cx="26" cy="6" r="3"/><circle cx="26" cy="26" r="3"/>
-      </svg>
-      <div><h1>Workgraph</h1><p class="hint" id="identity"></p></div>
-    </div>
-    <div class="row">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src __CONNECT__; base-uri 'none'; form-action 'none'"
+    />
+    <title>Workgraph · Pstack Monitor</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --paper: light-dark(#f6f8f7, #04140d);
+        --card: light-dark(#ffffff, #091d14);
+        --ink: light-dark(#0b0f0d, #eef7f2);
+        --muted: light-dark(#4d5652, #9db4a8);
+        --line: light-dark(#cfd6d2, #1f372c);
+        --tint: light-dark(#eef2f0, #0f271c);
+        --accent: light-dark(#008a58, #00a86b);
+        --green: light-dark(#00a86b, #007a4d);
+        --ongreen: light-dark(#04140d, #eafff5);
+        --soft: light-dark(#dff5ec, #103828);
+        --on: light-dark(#ffffff, #04140d);
+        --pink: light-dark(#ffd6e0, #4b1f2d);
+        --onpink: light-dark(#240b13, #fdecf1);
+        --bad: light-dark(#d3003f, #ff5c86);
+        --warn: light-dark(#fff0f3, #3c1622);
+        --mid: light-dark(#8f9a95, #6f8379);
+        --queue: light-dark(#00a86b, #00a86b);
+        --a0: light-dark(#2d37d2, #3b7be8);
+        --a1: light-dark(#f07040, #e6765d);
+        --a2: light-dark(#566609, #98a822);
+        --a3: light-dark(#bd5cf8, #a76ef8);
+        --a4: light-dark(#8d1e72, #c93ea4);
+        --a5: light-dark(#8d9793, #8b9a93);
+        --other: light-dark(#0e8896, #3cc7d6);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) {
+          color-scheme: dark;
+        }
+      }
+      :root[data-theme="light"] {
+        color-scheme: light;
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+        min-width: 0;
+      }
+      [hidden],
+      :empty:is(#network, #notice, #badge) {
+        display: none !important;
+      }
+      body {
+        margin: 0;
+        font:
+          15px/1.5 system-ui,
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+        background: var(--paper);
+        color: var(--ink);
+        overflow-x: clip;
+      }
+      main {
+        width: min(1240px, 95%);
+        margin: auto;
+        padding: 22px 0 60px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1,
+      h2 {
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        line-height: 1.1;
+        text-wrap: balance;
+      }
+      h1 {
+        font-size: clamp(26px, 3.6vw, 40px);
+      }
+      h2 {
+        font-size: clamp(20px, 2.5vw, 28px);
+        margin-bottom: 12px;
+      }
+      h3 {
+        font-size: 15px;
+        font-weight: 700;
+        margin: 16px 0 8px;
+      }
+      p {
+        max-width: 72ch;
+      }
+      small,
+      .hint,
+      summary,
+      th,
+      .stamp {
+        font-size: 13px;
+        color: var(--muted);
+      }
+      button,
+      select,
+      .action {
+        display: inline-flex;
+        justify-content: center;
+        align-items: center;
+        gap: 6px;
+        font:
+          600 14px system-ui,
+          sans-serif;
+        color: inherit;
+        background: var(--card);
+        border: 1.5px solid var(--line);
+        border-radius: 6px;
+        padding: 7px 13px;
+        min-height: 40px;
+        max-width: 100%;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      button:hover,
+      select:hover,
+      .action:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+        background: var(--soft);
+      }
+      .primary {
+        background: var(--ink);
+        color: var(--paper);
+        border-color: var(--ink);
+      }
+      .primary:hover {
+        background: var(--green);
+        color: var(--ongreen);
+        border-color: var(--green);
+      }
+      :focus-visible {
+        outline: 3px solid var(--green);
+        outline-offset: 2px;
+      }
+      header,
+      .row,
+      .identity,
+      .toolbar,
+      .commands {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      header {
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .identity svg {
+        background: var(--green);
+        color: var(--ongreen);
+        padding: 8px;
+        width: 44px;
+        height: 44px;
+        border-radius: 10px;
+        flex: none;
+      }
+      #runs,
+      #scope {
+        max-width: 230px;
+      }
+      #network,
+      #notice {
+        color: var(--bad);
+        padding: 6px 0;
+        font-weight: 600;
+      }
+      #warning {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        font-size: 13px;
+        color: var(--muted);
+        margin: 4px 0 12px;
+      }
+      #warning strong {
+        font-weight: 700;
+        color: var(--ink);
+      }
+      .panel,
+      .player {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 20px;
+        margin-bottom: 16px;
+        min-width: 0;
+      }
+      .panel.pink {
+        background: var(--pink);
+        color: var(--onpink);
+        border-color: color-mix(in srgb, var(--ink) 18%, transparent);
+      }
+      .panel.pink .hint,
+      .panel.pink small,
+      .panel.pink .soft {
+        color: color-mix(in srgb, var(--onpink) 76%, transparent);
+      }
+      .panel.pink button,
+      .panel.pink select {
+        border-color: var(--onpink);
+        background: color-mix(in srgb, var(--pink) 40%, var(--paper));
+        color: var(--onpink);
+      }
+      .panel.pink button.primary {
+        background: var(--onpink);
+        color: var(--pink);
+      }
+      .player {
+        position: sticky;
+        top: 6px;
+        z-index: 4;
+        box-shadow: 0 4px 16px #00000022;
+        padding: 12px 16px;
+      }
+      .toolbar {
+        flex-wrap: nowrap;
+      }
+      #play {
+        min-width: 96px;
+      }
+      #live[aria-pressed="true"],
+      #badge,
+      .pill,
+      [aria-selected="true"] {
+        background: var(--soft);
+        color: var(--accent);
+        border-color: var(--accent);
+      }
+      #live {
+        letter-spacing: 0.06em;
+      }
+      #badge,
+      .pill {
+        padding: 3px 9px;
+        border-radius: 12px;
+        font-size: 12px;
+        font-weight: 650;
+      }
+      #scrubber {
+        flex: 1;
+        min-width: 60px;
+        height: 28px;
+        margin: 0;
+        accent-color: var(--green);
+        cursor: pointer;
+      }
+      #clock,
+      #edge {
+        white-space: nowrap;
+        font:
+          700 14px ui-monospace,
+          monospace;
+      }
+      #clock {
+        font-size: 16px;
+      }
+      #cap {
+        color: var(--muted);
+        font-size: 13px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 52ch;
+      }
+      #meta {
+        justify-content: space-between;
+        margin-top: 6px;
+      }
+
+      /* Writer color key + 6-column canvas */
+      #key {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 18px;
+        margin: 0 0 12px;
+        padding: 0;
+        list-style: none;
+        font-size: 14px;
+      }
+      #key li {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #key i {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        flex: none;
+      }
+      #key b {
+        font-weight: 800;
+      }
+      #map {
+        display: block;
+        width: 100%;
+        cursor: pointer;
+        border-radius: 6px;
+      }
+      .read {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px;
+        margin: 14px 0 8px;
+      }
+      .read div {
+        padding: 10px 14px;
+        border-radius: 8px;
+        background: var(--tint);
+      }
+      .read b {
+        display: block;
+        font-size: clamp(24px, 3vw, 36px);
+        font-weight: 800;
+        line-height: 1.05;
+        letter-spacing: -0.03em;
+      }
+      .read small {
+        display: block;
+        margin-top: 3px;
+      }
+      .stats-inline {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 18px;
+        margin-top: 8px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .stats-inline strong {
+        color: var(--ink);
+        font-weight: 750;
+      }
+      .tree-wrap {
+        margin-top: 16px;
+        border-top: 1px solid var(--line);
+        padding-top: 12px;
+      }
+      #tree,
+      #timeline,
+      #detail {
+        max-height: 380px;
+        overflow: auto;
+        padding: 3px;
+      }
+      #tree ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      #tree ul ul {
+        margin-left: 14px;
+        border-left: 1px solid var(--line);
+        padding-left: 10px;
+      }
+      .agent {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: start;
+        gap: 0 8px;
+        width: 100%;
+        padding: 6px 8px;
+      }
+      .agent small {
+        grid-column: 1/-1;
+        font-weight: 400;
+      }
+      .plain {
+        text-align: left;
+        border: 0;
+        background: none;
+        padding: 4px 6px;
+        min-height: 28px;
+        justify-content: start;
+        overflow-wrap: anywhere;
+      }
+      .writer {
+        color: var(--writer, var(--ink));
+      }
+      .bad {
+        color: var(--bad);
+      }
+      .bad.pill,
+      .alert {
+        background: var(--warn);
+      }
+
+      /* Draggable synced SVG chart strips */
+      .strip {
+        position: relative;
+        height: 104px;
+        margin-top: 8px;
+      }
+      .strip.tok {
+        height: 278px;
+        margin-top: 10px;
+      }
+      .strip svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .strip input[type="range"] {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        opacity: 0;
+        cursor: ew-resize;
+        touch-action: pan-y;
+      }
+      .strip:focus-within {
+        outline: 3px solid var(--green);
+        outline-offset: 2px;
+        border-radius: 4px;
+      }
+      .lg {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 18px;
+        font-size: 13px;
+        margin: 8px 0 6px;
+        align-items: center;
+      }
+      .lg span {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .lg i {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        border-radius: 2px;
+      }
+
+      /* Follow one change proportional Gantt & Replay */
+      #ftitle {
+        font-size: 16px;
+        font-weight: 600;
+        margin-bottom: 6px;
+      }
+      #fagent {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+        margin-bottom: 12px;
+      }
+      #fagent i {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        flex: none;
+        outline: 2px solid color-mix(in srgb, var(--pink) 50%, var(--paper));
+      }
+      .follow-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px 12px;
+        align-items: center;
+        margin: 8px 0 14px;
+      }
+      .follow-bar label {
+        font-weight: 700;
+        font-size: 14px;
+      }
+      #pick {
+        flex: 1 1 300px;
+        max-width: 620px;
+      }
+      .tl {
+        position: relative;
+        margin: 16px 0 10px;
+        display: grid;
+        grid-template-columns: 140px minmax(0, 1fr);
+        row-gap: 10px;
+        align-items: center;
+      }
+      .tl-label {
+        font-size: 14px;
+        font-weight: 600;
+        padding-right: 10px;
+      }
+      .tl .t {
+        position: relative;
+        height: 30px;
+        background: color-mix(in srgb, var(--onpink) 10%, transparent);
+        border-radius: 2px;
+      }
+      .t i {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        min-width: 3px;
+        border-radius: 1px;
+      }
+      .t .coding {
+        background: color-mix(in srgb, var(--onpink) 16%, transparent);
+        border: 1px dashed color-mix(in srgb, var(--onpink) 40%, transparent);
+      }
+      .t .span {
+        background: color-mix(in srgb, var(--onpink) 22%, transparent);
+      }
+      .t .wait {
+        background: repeating-linear-gradient(
+          90deg,
+          var(--onpink) 0 2px,
+          transparent 2px 9px
+        );
+        opacity: 0.55;
+      }
+      .t .S {
+        background: var(--green);
+      }
+      .t .F {
+        background: var(--bad);
+      }
+      .t .C {
+        background: var(--mid);
+      }
+      .t .R {
+        background: var(--onpink);
+      }
+      .t u {
+        position: absolute;
+        top: -4px;
+        bottom: -4px;
+        width: 3px;
+        background: var(--onpink);
+        text-decoration: none;
+      }
+      .t u.no {
+        background: var(--bad);
+      }
+      .t u.dis {
+        background: var(--mid);
+      }
+      .head {
+        position: absolute;
+        left: 140px;
+        right: 0;
+        top: -6px;
+        bottom: -6px;
+        pointer-events: none;
+      }
+      .head s {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        right: 0;
+        left: var(--p, 100%);
+        background: color-mix(in srgb, var(--pink) 84%, transparent);
+        border-left: 3px solid var(--onpink);
+        text-decoration: none;
+      }
+      #steps {
+        columns: 2 340px;
+        column-gap: 36px;
+        margin: 16px 0 0;
+        padding: 0;
+        list-style: none;
+      }
+      #steps li {
+        break-inside: avoid;
+        padding: 6px 0;
+        border-top: 1px solid color-mix(in srgb, var(--onpink) 24%, transparent);
+        display: grid;
+        grid-template-columns: 82px 1fr;
+        gap: 10px;
+        font-size: 14px;
+        transition: opacity 0.2s;
+      }
+      #steps li.off {
+        opacity: 0.25;
+      }
+      #steps b {
+        font-weight: 800;
+        white-space: nowrap;
+      }
+      .stage-times {
+        margin-top: 18px;
+        padding-top: 14px;
+        border-top: 1px solid color-mix(in srgb, var(--onpink) 24%, transparent);
+        display: grid;
+        gap: 8px;
+      }
+      .stage-times .st-row {
+        display: grid;
+        grid-template-columns: minmax(0, 260px) minmax(0, 1fr);
+        gap: 4px 16px;
+        align-items: center;
+        font-size: 14px;
+      }
+      .stage-times .st-bar {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        font-weight: 750;
+      }
+      .stage-times .st-bar i {
+        height: 22px;
+        background: var(--onpink);
+        flex: none;
+        border-radius: 2px;
+        min-width: 4px;
+      }
+      .stage-times .st-bar i.w {
+        background: var(--bad);
+      }
+
+      /* Tables, breakdowns & forensic inspector */
+      .horizontal {
+        overflow: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+        white-space: nowrap;
+        margin-top: 8px;
+      }
+      td,
+      th {
+        text-align: right;
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: top;
+      }
+      th {
+        font-weight: 650;
+        background: var(--tint);
+      }
+      td:first-child,
+      th:first-child {
+        text-align: left;
+      }
+      tbody tr:hover {
+        background: var(--tint);
+      }
+      .rate-bar {
+        display: block;
+        height: 10px;
+        background: color-mix(in srgb, var(--ink) 12%, transparent);
+        margin-top: 4px;
+        border-radius: 2px;
+        min-width: 72px;
+      }
+      .rate-bar i {
+        display: block;
+        height: 100%;
+        background: var(--bad);
+        border-radius: 2px;
+      }
+      summary {
+        cursor: pointer;
+        color: var(--accent);
+        font-weight: 650;
+        padding: 10px 0 0;
+        width: fit-content;
+      }
+      .split {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+        gap: 20px;
+      }
+      .breakdowns {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 18px;
+      }
+      .alert {
+        padding: 10px 12px;
+        border-radius: 8px;
+        margin-top: 10px;
+        overflow-wrap: anywhere;
+      }
+      .commands {
+        margin-top: 6px;
+        gap: 6px;
+      }
+      .commands button {
+        background: var(--card);
+        font-size: 12px;
+        text-align: left;
+        overflow-wrap: anywhere;
+        min-height: 32px;
+      }
+      .commands code {
+        white-space: pre-wrap;
+      }
+      #timeline > button {
+        display: grid;
+        width: 100%;
+        grid-template-columns: 66px minmax(90px, 112px) 1fr;
+        gap: 6px;
+        padding: 7px 8px;
+      }
+      #detail {
+        background: var(--tint);
+        padding: 14px;
+        border-radius: 10px;
+        overflow-wrap: anywhere;
+      }
+      #detail h3:first-child {
+        margin-top: 0;
+      }
+      #detail dl {
+        display: grid;
+        grid-template-columns: minmax(90px, 36%) 1fr;
+        gap: 6px 12px;
+        font-size: 12px;
+      }
+      dt {
+        color: var(--muted);
+      }
+      dd {
+        margin: 0;
+        white-space: pre-wrap;
+      }
+      #detail ol {
+        padding-left: 20px;
+      }
+      #detail li {
+        padding-left: 3px;
+      }
+      #missing p {
+        margin-top: 6px;
+        overflow-wrap: anywhere;
+      }
+      a {
+        color: var(--accent);
+      }
+      html {
+        scroll-padding-top: 118px;
+      }
+      @media (max-width: 970px) {
+        .split,
+        .breakdowns {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 12px;
+        }
+        .panel {
+          padding: 16px;
+        }
+        header {
+          gap: 14px;
+        }
+      }
+      @media (max-width: 760px) {
+        .read {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .tl {
+          grid-template-columns: 92px minmax(0, 1fr);
+        }
+        .head {
+          left: 92px;
+        }
+        .stage-times .st-row {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      @media (max-width: 640px) {
+        main {
+          width: calc(100% - 20px);
+          padding-top: 14px;
+        }
+        .toolbar {
+          flex-wrap: wrap;
+          gap: 6px;
+        }
+        #scrubber {
+          flex-basis: 100%;
+          order: 6;
+        }
+        #edge {
+          margin-left: auto;
+        }
+        #timeline > button {
+          grid-template-columns: 64px minmax(0, 1fr);
+        }
+        #timeline > button > :last-child {
+          grid-column: 2;
+        }
+        html {
+          scroll-padding-top: 152px;
+        }
+        #runs,
+        #scope {
+          max-width: 100%;
+          flex: 1 1 130px;
+        }
+      }
+      @media (max-width: 390px) {
+        .panel,
+        .player {
+          padding: 11px;
+        }
+        #play {
+          min-width: 72px;
+        }
+        button,
+        select,
+        .action {
+          padding: 6px 8px;
+          min-height: 36px;
+        }
+        #clock,
+        #edge {
+          font-size: 12px;
+        }
+        #tree ul ul {
+          margin-left: 6px;
+          padding-left: 5px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation: none !important;
+          transition: none !important;
+          scroll-behavior: auto !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="identity">
+          <svg
+            viewBox="0 0 32 32"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            aria-hidden="true"
+          >
+            <path d="M5 6v19m0-10h8c8 0 4-9 11-9h3m-14 9c8 0 4 11 11 11h3" />
+            <circle cx="5" cy="6" r="3" />
+            <circle cx="5" cy="25" r="3" />
+            <circle cx="26" cy="6" r="3" />
+            <circle cx="26" cy="26" r="3" />
+          </svg>
+          <div>
+            <h1 id="headline">Workgraph</h1>
+            <p class="hint" id="identity"></p>
+          </div>
+        </div>
+        <div class="row">
+          <!--live-->
+          <select id="runs" aria-label="Run"></select>
+          <select id="scope" aria-label="Agent scope"></select>
+          <a class="action primary" id="export" download>Export HTML ↓</a>
+          <!--/live-->
+          <button id="theme" aria-label="Toggle light or dark theme">
+            ◐ Theme
+          </button>
+        </div>
+      </header>
+      <p id="warning"><span><strong>Before sharing</strong> · Exported HTML contains pull request titles, local paths and scrubbed forensic details.</span></p>
+      <p id="network" role="status"></p>
+      <div class="player" aria-label="Replay controls">
+        <div class="toolbar">
+          <button class="primary" id="play" aria-keyshortcuts="Space">
+            ▶ Play
+          </button>
+          <select id="speed" aria-label="Playback speed">
+            <option value="1">1x</option>
+            <option value="4">4x</option>
+            <option value="16">16x</option>
+            <option value="60">60x</option>
+            <option value="300">300x</option>
+            <option value="900">900x</option>
+          </select>
+          <output id="clock" for="scrubber" aria-live="off">0:00</output>
+          <input type="range" id="scrubber" aria-label="Replay time" min="0" step="1" value="0" />
+          <span id="edge"></span>
+          <button id="live" aria-pressed="false">LIVE</button>
+        </div>
+        <div id="meta" class="row hint">
+          <span id="timestamp"></span><span id="cap"></span
+          ><span id="badge" role="status"></span>
+          <span
+            ><span id="mode"></span> · <a href="#follow">Follow a PR</a> ·
+            <a href="#inspect">Inspect events</a></span
+          >
+        </div>
+      </div>
+
+      <section class="panel">
+        <h2>Replay &amp; agent tree</h2>
+        <ul id="key" aria-label="Dot color by agent"></ul>
+        <canvas id="map" role="img" aria-label="Pull requests moving from work and PR gates through run branches, landing PRs, and the merge queue to main"></canvas>
+        <p class="hint" style="margin-top: 8px">
+          Each circle is an issue PR; squares went straight to main. Color shows
+          the writer's model and role. A green ring or bar filling up is a
+          running gate; a red ring and number means a gate or review sent it
+          back. Hollow dots are changes a run branch is still waiting for. Click
+          any PR dot to follow it below.
+        </p>
+        <div class="read" id="counters"></div>
+        <div class="stats-inline" id="stats"></div>
+        <div class="tree-wrap">
+          <div class="row">
+            <strong>Agent tree</strong><small>Model × effort · role</small>
+          </div>
+          <div id="tree"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Gates per hour</h2>
+        <div class="strip">
+          <svg id="gateSvg" aria-hidden="true"></svg
+          ><input
+            id="scrubGates"
+            type="range"
+            min="0"
+            step="1"
+            value="0"
+            aria-label="Scrub run timeline on gates chart"
+          />
+        </div>
+        <p class="hint" style="margin-top: 6px">
+          PR gates below in ink; merge queue gates in green on top. Red ticks
+          above mark hours a gate failed (upper row: landing PRs; lower row:
+          merge queue). Drag across the chart to scrub the replay.
+        </p>
+        <details>
+          <summary>Show gate counts by hour</summary>
+          <div id="gateTable"></div>
+        </details>
+      </section>
+
+      <section class="panel">
+        <h2>Tokens per hour</h2>
+        <div class="strip tok">
+          <svg id="tokSvg" aria-hidden="true"></svg
+          ><input
+            id="scrubToks"
+            type="range"
+            min="0"
+            step="1"
+            value="0"
+            aria-label="Scrub run timeline on tokens chart"
+          />
+        </div>
+        <div class="lg" id="vendorLegend"></div>
+        <p class="hint">
+          Each row has its own scale because cache reads are much larger than
+          input or output. Usage appears at the last update to each hourly
+          bucket. * Some counts were not reported. Drag across the chart to
+          scrub.
+        </p>
+        <details>
+          <summary>Show token counts by hour</summary>
+          <div id="tokenTable"></div>
+        </details>
+      </section>
+
+      <section class="panel pink" id="follow">
+        <h2>Follow one change from PR to main</h2>
+        <p id="ftitle"></p>
+        <p id="fagent"></p>
+        <div class="follow-bar">
+          <label for="pick">Change</label>
+          <select
+            id="pick"
+            aria-label="Choose a pull request to follow"
+          ></select>
+          <button class="primary" id="fplay">▶ Replay</button>
+        </div>
+        <div class="tl" id="tl"></div>
+        <p class="hint">
+          Green blocks are gates that passed, red failed, grey were cancelled,
+          ink are still running. Dashed bars show waiting in a run branch.
+          Upright marks are review verdicts (red for changes requested, grey for
+          dismissed).
+        </p>
+        <ol id="steps"></ol>
+        <div class="stage-times" id="stageTimes"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Failed pull requests &amp; tokens by model</h2>
+        <p class="hint">
+          The first round determines attribution. First-pass rates and
+          percentage bars appear for at least 10 decided PRs. These numbers do
+          not rank models.
+        </p>
+        <div class="breakdowns">
+          <div>
+            <h3>Coordinating model × effort</h3>
+            <div id="coordinators"></div>
+          </div>
+          <div>
+            <h3>Writing model × effort × role</h3>
+            <div id="writers"></div>
+          </div>
+        </div>
+        <h3 style="margin-top: 24px">Tokens &amp; agents</h3>
+        <div id="groups"></div>
+        <p class="hint" style="margin-top: 6px">
+          Agent counts include each agent once per group. * Some counts were not
+          reported.
+        </p>
+      </section>
+
+      <section class="panel" id="inspect">
+        <h2>Forensic inspector</h2>
+        <div class="row" id="tabs" role="tablist" aria-label="Inspect">
+          <button
+            role="tab"
+            id="eventsTab"
+            aria-controls="records"
+            aria-selected="true"
+          >
+            Timeline
+          </button>
+          <button
+            role="tab"
+            id="alertsTab"
+            aria-controls="records"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Alerts
+          </button>
+          <button
+            role="tab"
+            id="prsTab"
+            aria-controls="records"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Pull requests
+          </button>
+        </div>
+        <p id="notice" role="status"></p>
+        <div class="split">
+          <div role="tabpanel" id="records" aria-labelledby="eventsTab">
+            <div id="timeline"></div>
+            <button id="more" hidden>Show earlier events</button>
+          </div>
+          <div
+            id="detail"
+            tabindex="-1"
+            role="region"
+            aria-label="Selected details"
+          ></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>What is missing</h2>
+        <div id="missing"></div>
+      </section>
+    </main>
+    <script id="snapshot" type="application/json">
+      /*__SNAPSHOT__*/
+    </script>
+    <script>
+      "use strict";
+      /*__FRAME__*/
+      const $ = (id) => document.getElementById(id);
+      let snapshot = JSON.parse($("snapshot").textContent);
+      const liveMode = snapshot.liveMode;
+      const start = Date.parse(snapshot.startTs);
+      const stages = [
+        "In Work",
+        "PR Gate",
+        "Run Branch",
+        "Landing PR",
+        "Merge Queue",
+        "Main",
+      ];
+      const labels = {
+        input: "Input, not cached",
+        output: "Output",
+        cacheRead: "Cache read",
+        cacheWrite: "Cache write",
+      };
+      const shortLabels = {
+        input: "Input",
+        output: "Output",
+        cacheRead: "Cache read",
+        cacheWrite: "Cache write",
+      };
+      const vendorSpec = [
+        ["claude", "Claude", "var(--ink)"],
+        ["gemini", "Gemini", "var(--a3)"],
+        ["gpt", "GPT", "var(--a4)"],
+        ["other", "Other", "var(--other)"],
+      ];
+      const show = (value) =>
+        value == null || value === "" ? "not reported" : String(value);
+      const stamp = (ts) => ts.slice(0, 19).replace("T", " ") + " UTC";
+      const num = (x) =>
+        x == null
+          ? "not reported"
+          : x >= 1e9
+            ? (x / 1e9).toFixed(2) + "B"
+            : x >= 1e8
+              ? Math.round(x / 1e6) + "M"
+              : x >= 1e6
+                ? (x / 1e6).toFixed(1) + "M"
+                : x >= 1e3
+                  ? Math.round(x / 1e3) + "K"
+                  : String(x);
+      const durMs = (ms) => {
+        const m = Math.max(0, ms / 60000);
+        if (m < 1) return Math.round(Math.max(0, ms / 1000)) + " s";
+        if (m < 60) return Math.round(m) + " min";
+        if (m < 600) return (m / 60).toFixed(1) + " h";
+        return Math.round(m / 60) + " h";
+      };
+      const liveRun = () => liveMode && snapshot.run.active;
+      const end = () =>
+        Math.max(Date.parse(snapshot.endTs), liveRun() ? Date.now() : start);
+      const reducedMotion = () =>
+        typeof matchMedia === "function" &&
+        matchMedia("(prefers-reduced-motion: reduce)").matches;
+      function duration(ms) {
+        const s = Math.max(0, Math.floor(ms / 1000));
+        const pad = (n) => String(n).padStart(2, "0");
+        return (
+          (s >= 3600
+            ? Math.floor(s / 3600) + ":" + pad(Math.floor(s / 60) % 60)
+            : Math.floor(s / 60)) +
+          ":" +
+          pad(s % 60)
+        );
+      }
+      function el(tag, text, css) {
+        const node = document.createElement(tag);
+        if (text != null) node.textContent = text;
+        if (css) node.className = css;
+        return node;
+      }
+      const textNode = (s) =>
+        typeof document.createTextNode === "function"
+          ? document.createTextNode(s)
+          : el("span", s);
+      function svgEl(tag, attrs = {}, text) {
+        const ns = $("gateSvg")?.namespaceURI;
+        if (!ns || typeof document.createElementNS !== "function")
+          return el(tag, text);
+        const node = document.createElementNS(ns, tag);
+        for (const [k, v] of Object.entries(attrs))
+          if (v != null) node.setAttribute(k, String(v));
+        if (text != null) node.textContent = text;
+        return node;
+      }
+      function button(text, click, css = "plain") {
+        const node = el("button", text, css);
+        node.onclick = click;
+        return node;
+      }
+      function table(id, headers, rows, barCol = -1) {
+        if (!rows.length)
+          return $(id).replaceChildren(
+            el("p", "No records at this time.", "hint"),
+          );
+        const wrapper = el("div", null, "horizontal");
+        wrapper.tabIndex = 0;
+        const grid = el("table");
+        const title = $(id)
+          .closest?.("section")
+          ?.querySelector?.("h2")?.textContent;
+        if (title) grid.setAttribute("aria-label", title);
+        const header = grid.createTHead().insertRow();
+        for (const h of headers) header.append(el("th", h));
+        const body = grid.createTBody();
+        for (const row of rows) {
+          const tr = body.insertRow();
+          for (const [idx, value] of row.entries()) {
+            const td = tr.insertCell();
+            if (idx === barCol && value && typeof value === "object") {
+              td.textContent = value.text;
+              if (value.pct != null) {
+                const track = el("span", null, "rate-bar");
+                const fill = el("i");
+                fill.style.width = Math.max(0, Math.min(100, value.pct)) + "%";
+                track.append(fill);
+                td.append(track);
+              }
+            } else {
+              td.textContent = show(value);
+            }
+          }
+        }
+        wrapper.append(grid);
+        $(id).replaceChildren(wrapper);
+      }
+      function counts(row) {
+        return Object.keys(shortLabels).map(
+          (k) =>
+            show(row[k]) +
+            (row[k] != null && row.unreportedFields.includes(k) ? "*" : ""),
+        );
+      }
+      function label(values) {
+        return values.map(show).join(" × ");
+      }
+      function firstPass({ n, passed, percentage }) {
+        return (
+          passed +
+          "/" +
+          n +
+          (percentage == null ? "" : " (" + percentage.toFixed(1) + "%)")
+        );
+      }
+
+      // Dynamic writer class palette (--a0..--a5) derived from model + role.
+      let writerPalette = new Map();
+      function writerClassFor(agent) {
+        if (!agent) return { label: "Role not recorded", colorIdx: 5 };
+        const model =
+          agent.actual_model || agent.actual_harness || "Unknown model";
+        const role = agent.role || "role not recorded";
+        const key = model + " · " + role;
+        if (!writerPalette.has(key)) {
+          const idx =
+            role === "role not recorded"
+              ? 5
+              : Math.min(4, writerPalette.size % 5);
+          writerPalette.set(key, {
+            key,
+            label: model + ", " + role,
+            colorIdx: idx,
+          });
+        }
+        return writerPalette.get(key);
+      }
+      function colorVar(idx) {
+        return "var(--a" + (idx % 6) + ")";
+      }
+
+      $("warning").hidden = !snapshot.shareWarning;
+      $("identity").textContent = [
+        snapshot.run.repo,
+        snapshot.runId,
+        snapshot.fullRunAvailable ? snapshot.agentId : "Full run",
+        liveMode ? "Read only" : "Offline snapshot",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      $("theme").onclick = () => {
+        const root = document.documentElement;
+        if (!root || typeof getComputedStyle !== "function") return;
+        root.dataset.theme =
+          getComputedStyle(root).colorScheme === "dark" ? "light" : "dark";
+        resizeCanvas();
+      };
+
+      // Default speed scales smoothly for long multi-day runs while keeping 1x/4x/16x/60x intact.
+      const totalSpanMs = end() - start;
+      if (totalSpanMs > 12 * 3600000) $("speed").value = "900";
+      else if (totalSpanMs > 2 * 3600000) $("speed").value = "300";
+      else if (totalSpanMs > 15 * 60000) $("speed").value = "60";
+
+      let frame,
+        fullFrame,
+        selected,
+        followedKey = null,
+        followPct = 100,
+        followModel = null,
+        tab = "eventsTab",
+        limit = 100;
+      let mode = liveRun() ? "live" : "end",
+        playhead = end(),
+        lastTick = performance.now(),
+        buffered = 0;
+      let snapPos = true;
+      let refreshScope = () => {};
+
+      // Canvas 6-column animated flow board state.
+      const cv = $("map");
+      const cx = cv.getContext ? cv.getContext("2d") : null;
+      let W = 0,
+        H = 480,
+        R = {},
+        col = {};
+      const colNames = {
+        A: ["In work", "Fixes and reviews"],
+        B: ["PR gate", "Each push to a PR"],
+        C: ["Run branch", "Merged, waiting for the rest"],
+        D: ["Landing PR", "Whole batch"],
+        E: ["Merge queue", "On top of main"],
+        F: ["Main", "Done"],
+      };
+      const dotAnim = new Map();
+      const slotCache = {
+        prA: new Map(),
+        branchC: new Map(),
+        landD: new Map(),
+        queueE: new Map(),
+        mainIdx: new Map(),
+      };
+
+      function readColors() {
+        if (!cx || !document.body || typeof getComputedStyle !== "function")
+          return;
+        const probe = document.createElement("i");
+        document.body.append(probe);
+        for (const k of [
+          "paper",
+          "card",
+          "ink",
+          "muted",
+          "line",
+          "pink",
+          "onpink",
+          "green",
+          "ongreen",
+          "bad",
+          "mid",
+          "a0",
+          "a1",
+          "a2",
+          "a3",
+          "a4",
+          "a5",
+        ]) {
+          probe.style.color = "var(--" + k + ")";
+          col[k] = getComputedStyle(probe).color;
+        }
+        probe.remove();
+      }
+
+      function assignStableSlots(f) {
+        const prs = [...f.prs.values()].sort(
+          (a, b) =>
+            Date.parse(a.openedAt || snapshot.startTs) -
+              Date.parse(b.openedAt || snapshot.startTs) || a.number - b.number,
+        );
+        const workDots = prs.filter((p) => p.kind !== "landing");
+        for (const p of workDots) {
+          if (!slotCache.prA.has(p.key))
+            slotCache.prA.set(p.key, slotCache.prA.size);
+        }
+        for (const b of f.runBranches) {
+          const bk = (b.repo || "") + "\0" + b.name;
+          if (!slotCache.branchC.has(bk))
+            slotCache.branchC.set(bk, slotCache.branchC.size);
+        }
+        for (const p of prs.filter((p) => p.kind === "landing")) {
+          if (!slotCache.landD.has(p.key))
+            slotCache.landD.set(p.key, slotCache.landD.size);
+        }
+        for (const p of prs) {
+          if (p.queued || p.queueSpans.length) {
+            if (!slotCache.queueE.has(p.key))
+              slotCache.queueE.set(p.key, slotCache.queueE.size);
+          }
+        }
+        const landed = workDots
+          .filter((p) => p.landedAt)
+          .sort(
+            (a, b) =>
+              Date.parse(a.landedAt) - Date.parse(b.landedAt) ||
+              a.number - b.number,
+          );
+        landed.forEach((p, i) => slotCache.mainIdx.set(p.key, i));
+      }
+
+      function resizeCanvas() {
+        if (!cx) return;
+        W = cv.clientWidth || 960;
+        const nA = Math.max(1, slotCache.prA.size);
+        const nC = Math.max(1, slotCache.branchC.size);
+        const wide = W >= 760;
+        if (wide) {
+          H = Math.max(
+            360,
+            Math.min(540, 80 + Math.max(nC * 38, Math.ceil(nA / 2) * 22)),
+          );
+          let x = 0;
+          for (const [k, frac] of Object.entries({
+            A: 0.14,
+            B: 0.14,
+            C: 0.28,
+            D: 0.13,
+            E: 0.13,
+            F: 0.18,
+          })) {
+            R[k] = { x, y: 0, w: frac * W, h: H };
+            x += frac * W;
+          }
+        } else {
+          const h1 = Math.max(180, 66 + Math.ceil(nA / 2) * 22);
+          const hc = Math.max(140, 66 + nC * 38);
+          const half = W / 2;
+          R = {
+            A: { x: 0, y: 0, w: half, h: h1 },
+            B: { x: half, y: 0, w: half, h: h1 },
+            C: { x: 0, y: h1, w: W, h: hc },
+            D: { x: 0, y: h1 + hc, w: half, h: 220 },
+            E: { x: half, y: h1 + hc, w: half, h: 220 },
+            F: { x: 0, y: h1 + hc + 220, w: W, h: 200 },
+          };
+          H = R.F.y + R.F.h;
+        }
+        const dpr =
+          (typeof devicePixelRatio === "number" && devicePixelRatio) || 1;
+        cv.style.height = H + "px";
+        cv.width = Math.round(W * dpr);
+        cv.height = Math.round(H * dpr);
+        cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        readColors();
+        snapPos = true;
+      }
+
+      function drawText(str, x, y, fill, font) {
+        cx.fillStyle = fill;
+        cx.font = font + " system-ui, -apple-system, sans-serif";
+        cx.fillText(str, x, y);
+      }
+      function fitText(str, maxW) {
+        let out = str;
+        while (out.length > 3 && cx.measureText(out).width > maxW)
+          out = out.slice(0, -2) + "…";
+        return out;
+      }
+      function drawMeter(x, y, w, frac, lab, fill) {
+        const f = Math.max(0.05, Math.min(1, frac));
+        cx.fillStyle = col.line;
+        cx.fillRect(x + 34, y - 6, Math.max(10, w - 34), 6);
+        cx.fillStyle = fill;
+        cx.fillRect(x + 34, y - 6, Math.max(10, w - 34) * f, 6);
+        drawText(lab, x, y, col.ink, "600 12px");
+      }
+      function gateProgress(g, nowMs, medianMs) {
+        const s = Date.parse(g.startedAt);
+        if (!Number.isFinite(s)) return 0.5;
+        if (g.endAt && g.result !== "R") {
+          const e = Date.parse(g.endAt);
+          return e > s ? Math.max(0.05, Math.min(1, (nowMs - s) / (e - s))) : 1;
+        }
+        return Math.max(
+          0.08,
+          Math.min(0.92, (nowMs - s) / Math.max(60000, medianMs)),
+        );
+      }
+
+      function renderCanvas(dt) {
+        if (!cx || !frame || !R.A) return;
+        cx.clearRect(0, 0, W, H);
+        const TOP = 64;
+        for (const k in R) {
+          const r = R[k];
+          if (k === "C" || k === "F") {
+            cx.fillStyle = k === "C" ? col.pink : col.green;
+            cx.fillRect(r.x, r.y, r.w, 52);
+          }
+          cx.strokeStyle = k === "F" ? col.green : col.line;
+          cx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+          const headerColor =
+            k === "F" ? col.ongreen : k === "C" ? col.onpink : col.ink;
+          drawText(colNames[k][0], r.x + 10, r.y + 23, headerColor, "800 15px");
+          cx.font = "12px system-ui, sans-serif";
+          drawText(
+            fitText(colNames[k][1], r.w - 16),
+            r.x + 10,
+            r.y + 41,
+            k === "F" || k === "C" ? headerColor : col.muted,
+            "12px",
+          );
+        }
+
+        const nowMs = playhead;
+        const nA = Math.max(1, slotCache.prA.size);
+        const nC = Math.max(1, slotCache.branchC.size);
+        const nD = Math.max(1, slotCache.landD.size);
+        const nE = Math.max(1, slotCache.queueE.size);
+        const hc = (R.C.h - TOP) / nC;
+        const sp = Math.min(13, Math.max(8, (R.C.w - 28) / 20));
+        const grpPos = (r, slot, i, hh) => {
+          const per = Math.max(3, Math.floor((r.w - 24) / 13));
+          return [
+            r.x + 16 + (i % per) * 13,
+            r.y + TOP + slot * hh + 22 + Math.floor(i / per) * 13,
+          ];
+        };
+
+        // Draw Run branch headers & hollow waiting dots.
+        for (const b of frame.runBranches) {
+          const landing = b.landingKey ? frame.prs.get(b.landingKey) : null;
+          if (!b.mergedKeys.length) continue;
+          if (
+            landing &&
+            landing.openedAt &&
+            Date.parse(landing.openedAt) <= nowMs
+          )
+            continue;
+          const slot =
+            slotCache.branchC.get((b.repo || "") + "\0" + b.name) ?? 0;
+          const y = R.C.y + TOP + slot * hc;
+          const mergedCount = b.mergedKeys.length;
+          const total = b.totalExpected;
+          const labelText =
+            b.name.replace(/^tackle\/[^/]+\//, "") +
+            "  " +
+            mergedCount +
+            (total > mergedCount ? " of " + total : " so far");
+          drawText(
+            fitText(labelText, R.C.w - 20),
+            R.C.x + 11,
+            y + 8,
+            col.ink,
+            "600 12px",
+          );
+          cx.strokeStyle = col.mid;
+          for (let i = mergedCount; i < total; i++) {
+            cx.beginPath();
+            cx.arc(R.C.x + 16 + i * sp, y + 20, 3.5, 0, Math.PI * 2);
+            cx.stroke();
+          }
+        }
+
+        // Draw Landing PR & Merge queue group labels + progress bars.
+        for (const pr of frame.prs.values()) {
+          if (pr.merged || pr.closed) continue;
+          if (pr.queued) {
+            const slot = slotCache.queueE.get(pr.key) ?? 0;
+            const hh = (R.E.h - TOP) / nE;
+            const y = R.E.y + TOP + slot * hh;
+            const count = Math.max(1, pr.kids.length);
+            const rows = Math.ceil(
+              count / Math.max(3, Math.floor((R.E.w - 24) / 13)),
+            );
+            drawText(
+              "#" + pr.number,
+              R.E.x + 11,
+              y + 10,
+              pr.latestBad ? col.bad : col.ink,
+              "600 12px",
+            );
+            let yy = y + 22 + rows * 13 + 8;
+            for (const g of pr.gates.filter((x) => x.result === "R")) {
+              const tag = /mac|darwin|osx/i.test(g.check || "")
+                ? "Mac"
+                : /win/i.test(g.check || "")
+                  ? "Win"
+                  : "CI";
+              drawMeter(
+                R.E.x + 11,
+                yy,
+                R.E.w - 24,
+                gateProgress(g, nowMs, frame.medianGateMs),
+                tag,
+                col.green,
+              );
+              yy += 16;
+            }
+          } else if (pr.kind === "landing") {
+            const slot = slotCache.landD.get(pr.key) ?? 0;
+            const hh = (R.D.h - TOP) / nD;
+            const y = R.D.y + TOP + slot * hh;
+            const rows = Math.ceil(
+              Math.max(1, pr.kids.length) /
+                Math.max(3, Math.floor((R.D.w - 24) / 13)),
+            );
+            drawText(
+              "#" + pr.number,
+              R.D.x + 11,
+              y + 10,
+              pr.latestBad ? col.bad : col.ink,
+              "600 12px",
+            );
+            if (pr.runningGate) {
+              drawMeter(
+                R.D.x + 11,
+                y + 22 + rows * 13 + 8,
+                R.D.w - 24,
+                gateProgress(pr.runningGate, nowMs, frame.medianGateMs),
+                "Gate",
+                col.green,
+              );
+            }
+          }
+        }
+
+        // Place & animate each work PR dot / direct PR square.
+        const ease = snapPos ? 1 : 1 - Math.exp(-dt * 9);
+        const workPrs = [...frame.prs.values()].filter(
+          (p) => p.kind !== "landing",
+        );
+        if (!workPrs.length) {
+          drawText(
+            "No pull requests recorded at this point in the run.",
+            R.C.x + 12,
+            R.C.y + TOP + 24,
+            col.muted,
+            "13px",
+          );
+        }
+        for (const pr of workPrs) {
+          const landing = pr.landingKey ? frame.prs.get(pr.landingKey) : null;
+          let target = null;
+          if (pr.landedAt && Date.parse(pr.landedAt) <= nowMs) {
+            const mi = slotCache.mainIdx.get(pr.key) ?? 0;
+            const per = Math.max(1, Math.floor((R.F.w - 20) / 14));
+            target = {
+              st: "F",
+              x: R.F.x + 16 + (mi % per) * 14,
+              y: R.F.y + R.F.h - 16 - Math.floor(mi / per) * 14,
+            };
+          } else if (pr.merged && pr.inRunBranch) {
+            if (
+              landing &&
+              landing.openedAt &&
+              Date.parse(landing.openedAt) <= nowMs
+            ) {
+              const idx = Math.max(0, landing.kids.indexOf(pr.key));
+              if (landing.queued) {
+                const [x, y] = grpPos(
+                  R.E,
+                  slotCache.queueE.get(landing.key) ?? 0,
+                  idx,
+                  (R.E.h - TOP) / nE,
+                );
+                target = { st: "E", x, y };
+              } else {
+                const [x, y] = grpPos(
+                  R.D,
+                  slotCache.landD.get(landing.key) ?? 0,
+                  idx,
+                  (R.D.h - TOP) / nD,
+                );
+                target = { st: "D", x, y };
+              }
+            } else {
+              const branch = frame.runBranches.find(
+                (b) => b.name === pr.baseBranch && (!b.repo || b.repo === pr.repo),
+              );
+              const slot = branch
+                ? (slotCache.branchC.get(
+                    (branch.repo || "") + "\0" + branch.name,
+                  ) ?? 0)
+                : 0;
+              const bi = branch
+                ? Math.max(0, branch.mergedKeys.indexOf(pr.key))
+                : 0;
+              target = {
+                st: "C",
+                x: R.C.x + 16 + bi * sp,
+                y: R.C.y + TOP + slot * hc + 20,
+              };
+            }
+          } else if (!pr.closed) {
+            if (pr.queued) {
+              const [x, y] = grpPos(
+                R.E,
+                slotCache.queueE.get(pr.key) ?? 0,
+                0,
+                (R.E.h - TOP) / nE,
+              );
+              target = { st: "E", x, y };
+            } else {
+              const activeGate = pr.runningGate;
+              const colRect = activeGate || pr.stage === 1 ? R.B : R.A;
+              const rows = Math.max(1, Math.floor((colRect.h - TOP + 6) / 20));
+              const sa = slotCache.prA.get(pr.key) ?? 0;
+              const cw = (colRect.w - 12) / Math.max(1, Math.ceil(nA / rows));
+              target = {
+                st: activeGate || pr.stage === 1 ? "B" : "A",
+                g: activeGate,
+                x: colRect.x + 16 + Math.floor(sa / rows) * cw,
+                y: colRect.y + TOP + 6 + (sa % rows) * 20,
+                lab: cw > 52,
+              };
+            }
+          }
+          if (!target) {
+            dotAnim.delete(pr.key);
+            continue;
+          }
+          let pos = dotAnim.get(pr.key);
+          if (!pos || snapPos) {
+            pos = { x: snapPos ? target.x : target.x - 26, y: target.y };
+            dotAnim.set(pr.key, pos);
+          }
+          pos.x += (target.x - pos.x) * ease;
+          pos.y += (target.y - pos.y) * ease;
+          const wc = writerClassFor(
+            frame.agents.get(pr.writer ?? pr.owner?.writer_agent_id),
+          );
+          const fill = col["a" + wc.colorIdx] || col.ink;
+          const scale = pr.key === followedKey ? 1.45 : 1;
+          const bad =
+            (target.st === "A" || target.st === "B") &&
+            (pr.latestBad || pr.failed);
+          cx.fillStyle = fill;
+          if (!pr.inRunBranch && pr.issueNum == null) {
+            cx.fillRect(
+              pos.x - 4.5 * scale,
+              pos.y - 4.5 * scale,
+              9 * scale,
+              9 * scale,
+            );
+          } else {
+            cx.beginPath();
+            cx.arc(
+              pos.x,
+              pos.y,
+              5 * scale * (target.st === "C" ? Math.min(1, sp / 12) : 1),
+              0,
+              Math.PI * 2,
+            );
+            cx.fill();
+          }
+          if (target.g) {
+            const frac = gateProgress(target.g, nowMs, frame.medianGateMs);
+            cx.strokeStyle = col.green;
+            cx.lineWidth = 2.5;
+            cx.beginPath();
+            cx.arc(
+              pos.x,
+              pos.y,
+              8.5,
+              -Math.PI / 2,
+              -Math.PI / 2 + Math.PI * 2 * frac,
+            );
+            cx.stroke();
+            cx.lineWidth = 1;
+          } else if (bad) {
+            cx.strokeStyle = col.bad;
+            cx.lineWidth = 2;
+            cx.beginPath();
+            cx.arc(pos.x, pos.y, 8.5, 0, Math.PI * 2);
+            cx.stroke();
+            cx.lineWidth = 1;
+          }
+          if (target.lab) {
+            drawText(
+              "#" + pr.number,
+              pos.x + 12,
+              pos.y + 4,
+              bad ? col.bad : col.ink,
+              "12px",
+            );
+          }
+        }
+        snapPos = false;
+      }
+
+      cv.onclick = (e) => {
+        if (!cv.getBoundingClientRect) return;
+        const b = cv.getBoundingClientRect(),
+          x = e.clientX - b.left,
+          y = e.clientY - b.top;
+        let best = null,
+          dist = 400;
+        for (const [key, pos] of dotAnim) {
+          const d = (pos.x - x) ** 2 + (pos.y - y) ** 2;
+          if (d < dist) {
+            dist = d;
+            best = key;
+          }
+        }
+        if (best) {
+          followPr(best, true);
+          $("follow").scrollIntoView?.({ behavior: "smooth" });
+        }
+      };
+
+      function renderWriterKey() {
+        const countsByKey = new Map();
+        for (const pr of frame.prs.values()) {
+          if (pr.kind === "landing") continue;
+          const wc = writerClassFor(
+            frame.agents.get(pr.writer ?? pr.owner?.writer_agent_id),
+          );
+          countsByKey.set(wc.key, {
+            ...wc,
+            n: (countsByKey.get(wc.key)?.n ?? 0) + 1,
+          });
+        }
+        const items = [...countsByKey.values()]
+          .sort((a, b) => b.n - a.n)
+          .map((c) => {
+            const li = el("li");
+            const swatch = el("i");
+            swatch.style.background = colorVar(c.colorIdx);
+            li.append(swatch, textNode(c.label + " "), el("b", String(c.n)));
+            return li;
+          });
+        $("key").replaceChildren(...items);
+      }
+
+      function renderCounters() {
+        const c = frame.counters;
+        const items = [
+          [c.gatesStarted, "gates started"],
+          [c.gatesRunning, "gates running now"],
+          [c.waitingInRunBranch, "changes waiting in run branches"],
+          [c.changesOnMain, "changes on main"],
+        ];
+        $("counters").replaceChildren(
+          ...items.map(([val, text]) => {
+            const box = el("div");
+            box.append(el("b", String(val)), el("small", text));
+            return box;
+          }),
+        );
+        const t = frame.totals;
+        const summary = [
+          ["Agents", t.agents],
+          ["Pull requests", t.prs],
+          ["Merged", t.mergedPrs],
+          ["Failed PRs", t.failedPrs],
+        ];
+        $("stats").replaceChildren(
+          ...summary.map(([lbl, val]) => {
+            const span = el("span");
+            span.append(el("strong", String(val)), textNode(" " + lbl));
+            return span;
+          }),
+        );
+      }
+
+      function agentTree() {
+        const children = new Map(),
+          seen = new Set();
+        for (const agent of frame.agents.values()) {
+          const parent = frame.agents.has(agent.parent_id)
+            ? agent.parent_id
+            : null;
+          if (!children.has(parent)) children.set(parent, []);
+          children.get(parent).push(agent);
+        }
+        function branch(id) {
+          const list = el("ul");
+          for (const a of children.get(id) ?? []) {
+            if (seen.has(a.agent_id)) continue;
+            seen.add(a.agent_id);
+            const item = el("li");
+            const pick = button(
+              null,
+              () => inspect({ agent: a.agent_id }),
+              "agent plain",
+            );
+            pick.dataset.key = a.agent_id;
+            const wc = writerClassFor(a);
+            pick.style.setProperty("--writer", colorVar(wc.colorIdx));
+            pick.append(
+              el("strong", a.agent_id, "writer"),
+              el(
+                "span",
+                a.status,
+                /fail|block|stall/i.test(a.status) ? "bad pill" : "pill",
+              ),
+              el(
+                "small",
+                label([a.actual_model, a.actual_effort]) +
+                  " · " +
+                  (a.role || a.kind),
+              ),
+            );
+            item.append(pick);
+            if (children.has(a.agent_id)) item.append(branch(a.agent_id));
+            list.append(item);
+          }
+          return list;
+        }
+        $("tree").replaceChildren(
+          frame.agents.size ? branch(null) : el("p", "No agents yet.", "hint"),
+        );
+      }
+
+      // Draggable synced SVG charts (Gates per hour + Vendor-stacked Tokens per hour).
+      function dayMarkers(svg, width, height, spanStart, spanEnd) {
+        const out = [];
+        const d0 = new Date(spanStart);
+        const firstDay = Date.UTC(
+          d0.getUTCFullYear(),
+          d0.getUTCMonth(),
+          d0.getUTCDate() + 1,
+        );
+        const fmt = new Intl.DateTimeFormat("en-US", {
+          timeZone: "UTC",
+          month: "short",
+          day: "numeric",
+        });
+        const span = Math.max(1, spanEnd - spanStart);
+        for (let ms = firstDay; ms < spanEnd; ms += 86400000) {
+          const x = ((ms - spanStart) / span) * width;
+          out.push(
+            svgEl("path", {
+              d: "M" + x.toFixed(1) + " 0V" + (height - 16),
+              stroke: "var(--line)",
+            }),
+          );
+          out.push(
+            svgEl(
+              "text",
+              {
+                x: (x + 4).toFixed(1),
+                y: height - 3,
+                fill: "var(--muted)",
+                "font-size": "12",
+              },
+              fmt.format(ms),
+            ),
+          );
+        }
+        return out;
+      }
+
+      function renderCharts() {
+        const allBins = fullFrame.hours;
+        const hourName = (b) => b.hour.replace("T", " ") + ":00";
+        const edge = end();
+        const span = Math.max(1, edge - start);
+        const w = $("gateSvg").clientWidth || 960;
+        const phX = Math.max(
+          0,
+          Math.min(w - 2, ((playhead - start) / span) * w),
+        );
+        const binRect = (b) => {
+          const ms = Date.parse(b.hour + ":00:00Z");
+          if (!Number.isFinite(ms)) return { x: 0, bw: w };
+          const x0 = Math.max(0, ((ms - start) / span) * w);
+          const x1 = Math.min(w, ((ms + 3600000 - start) / span) * w);
+          return { x: x0, bw: Math.max(1.5, x1 - x0) };
+        };
+
+        // Gates per hour SVG: upper row landing failures, lower row merge queue failures, stacked bars below.
+        const gNodes = [];
+        const maxGates = Math.max(1, ...allBins.map((b) => b.gates + b.queue));
+        const barScale = 54 / maxGates;
+        allBins.forEach((b) => {
+          const { x, bw } = binRect(b);
+          const barW = Math.max(1, bw - 1);
+          if (b.landingFailures)
+            gNodes.push(
+              svgEl("rect", {
+                x: (x + bw / 2 - 1.5).toFixed(1),
+                y: 0,
+                width: 3,
+                height: 9,
+                fill: "var(--bad)",
+              }),
+            );
+          if (b.queueFailures)
+            gNodes.push(
+              svgEl("rect", {
+                x: (x + bw / 2 - 1.5).toFixed(1),
+                y: 12,
+                width: 3,
+                height: 9,
+                fill: "var(--bad)",
+              }),
+            );
+          if (b.gates) {
+            const h = b.gates * barScale;
+            gNodes.push(
+              svgEl("rect", {
+                x: x.toFixed(1),
+                y: (80 - h).toFixed(1),
+                width: barW.toFixed(1),
+                height: h.toFixed(1),
+                fill: "var(--ink)",
+              }),
+            );
+          }
+          if (b.queue) {
+            const h = b.queue * barScale;
+            const top = 80 - (b.gates + b.queue) * barScale;
+            gNodes.push(
+              svgEl("rect", {
+                x: x.toFixed(1),
+                y: top.toFixed(1),
+                width: barW.toFixed(1),
+                height: h.toFixed(1),
+                fill: "var(--green)",
+              }),
+            );
+          }
+        });
+        gNodes.push(
+          svgEl("path", { d: "M0 80.5H" + w, stroke: "var(--line)" }),
+        );
+        gNodes.push(...dayMarkers($("gateSvg"), w, 100, start, edge));
+        gNodes.push(
+          svgEl("rect", {
+            id: "ph1",
+            x: phX.toFixed(1),
+            y: 24,
+            width: 2,
+            height: 74,
+            fill: "var(--muted)",
+          }),
+        );
+        $("gateSvg").setAttribute("viewBox", "0 0 " + w + " 104");
+        $("gateSvg").replaceChildren(...gNodes);
+
+        // Tokens per hour SVG: 4 vendor-stacked rows with live "this hour" readout + peak.
+        const tNodes = [];
+        const rowH = 64;
+        const activeHourKey = new Date(playhead).toISOString().slice(0, 13);
+        const exactBin = allBins.find((b) => b.hour === activeHourKey);
+        const activeVendors = new Set();
+        Object.entries(labels).forEach(([key, title], rowIdx) => {
+          const y = rowIdx * rowH;
+          const totalsPerBin = allBins.map((b) => b.tokens[key] ?? 0);
+          const peak = Math.max(0, ...totalsPerBin);
+          if (peak > 0) {
+            allBins.forEach((b) => {
+              const { x, bw } = binRect(b);
+              const barW = Math.max(1, bw - 1);
+              let base = y + 60;
+              for (const [vKey, , vFill] of vendorSpec) {
+                const val = b.byVendor?.[vKey]?.[key] ?? 0;
+                if (val > 0) {
+                  activeVendors.add(vKey);
+                  const h = (val / peak) * 36;
+                  base -= h;
+                  tNodes.push(
+                    svgEl("rect", {
+                      x: x.toFixed(1),
+                      y: base.toFixed(1),
+                      width: barW.toFixed(1),
+                      height: Math.max(1, h).toFixed(1),
+                      fill: vFill,
+                    }),
+                  );
+                }
+              }
+            });
+          }
+          tNodes.push(
+            svgEl("path", {
+              d: "M0 " + (y + 60.5) + "H" + w,
+              stroke: "var(--line)",
+            }),
+          );
+          tNodes.push(
+            svgEl(
+              "text",
+              {
+                x: 0,
+                y: y + 16,
+                fill: "var(--ink)",
+                "font-size": "13",
+                "font-weight": "700",
+              },
+              title,
+            ),
+          );
+          const rawVal = exactBin?.tokens?.[key];
+          const thisHourText =
+            rawVal != null
+              ? num(rawVal) + " this hour"
+              : exactBin && exactBin.tokens?.calls > 0
+                ? "not reported"
+                : peak > 0
+                  ? "0 this hour"
+                  : "not reported";
+          tNodes.push(
+            svgEl(
+              "text",
+              {
+                x: w < 520 ? 128 : 156,
+                y: y + 16,
+                fill: "var(--ink)",
+                "font-size": "13",
+              },
+              thisHourText,
+            ),
+          );
+          const peakText = peak > 0 ? "peak " + num(peak) : "not reported";
+          tNodes.push(
+            svgEl(
+              "text",
+              {
+                x: w,
+                y: y + 16,
+                "text-anchor": "end",
+                fill: "var(--muted)",
+                "font-size": "12",
+              },
+              peakText,
+            ),
+          );
+        });
+        tNodes.push(...dayMarkers($("tokSvg"), w, 274, start, edge));
+        tNodes.push(
+          svgEl("rect", {
+            id: "ph2",
+            x: phX.toFixed(1),
+            y: 0,
+            width: 2,
+            height: 256,
+            fill: "var(--muted)",
+          }),
+        );
+        $("tokSvg").setAttribute("viewBox", "0 0 " + w + " 278");
+        $("tokSvg").replaceChildren(...tNodes);
+
+        // Vendor legend.
+        const shownVendors = vendorSpec.filter(
+          ([k]) => k !== "other" || activeVendors.has("other"),
+        );
+        $("vendorLegend").replaceChildren(
+          ...shownVendors.map(([, name, fill]) => {
+            const span = el("span");
+            const box = el("i");
+            box.style.background = fill;
+            span.append(box, textNode(name));
+            return span;
+          }),
+        );
+
+        // Accessible tables use the current frame prefix.
+        const bins = frame.hours;
+        table(
+          "gateTable",
+          ["Hour (UTC)", "PR gates", "Merge queue", "Failures"],
+          bins.map((b) => [hourName(b), b.gates, b.queue, b.failures]),
+        );
+        table(
+          "tokenTable",
+          ["Hour (UTC)", ...Object.values(shortLabels)],
+          bins.map((b) => [hourName(b), ...counts(b.tokens)]),
+        );
+      }
+
+      // Follow one change from PR to main (proportional Gantt + Replay wipe + two-column step log).
+      function platformQueueLane(check) {
+        const name = String(check || "");
+        if (/win/i.test(name)) return "Queue, Windows";
+        if (/mac|darwin|osx/i.test(name)) return "Queue, macOS";
+        if (/linux|ubuntu/i.test(name)) return "Queue, Linux";
+        return "Merge queue";
+      }
+
+      function populateFollowPicker() {
+        const pick = $("pick");
+        const allPrs = [...fullFrame.prs.values()];
+        const landings = allPrs
+          .filter((p) => p.kind === "landing")
+          .sort((a, b) => a.number - b.number);
+        const workPrs = allPrs.filter((p) => p.kind !== "landing");
+        const groups = [];
+        const added = new Set();
+        for (const l of landings) {
+          const kids = l.kids.map((k) => fullFrame.prs.get(k)).filter(Boolean);
+          if (!kids.length) continue;
+          const og = document.createElement("optgroup");
+          og.label = "Landed in #" + l.number + " (" + kids.length + ")";
+          for (const pr of kids) {
+            added.add(pr.key);
+            const labelText =
+              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
+              (pr.title || "Pull request").slice(0, 64);
+            og.append(
+              new Option(labelText, pr.key, false, pr.key === followedKey),
+            );
+          }
+          groups.push(og);
+        }
+        const directMerged = workPrs.filter(
+          (p) => !added.has(p.key) && p.landedAt,
+        );
+        if (directMerged.length) {
+          const og = document.createElement("optgroup");
+          og.label = "Straight to main (" + directMerged.length + ")";
+          for (const pr of directMerged) {
+            added.add(pr.key);
+            const labelText =
+              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
+              (pr.title || "Pull request").slice(0, 64);
+            og.append(
+              new Option(labelText, pr.key, false, pr.key === followedKey),
+            );
+          }
+          groups.push(og);
+        }
+        const waitingBranch = workPrs.filter(
+          (p) => !added.has(p.key) && p.merged && p.inRunBranch,
+        );
+        if (waitingBranch.length) {
+          const og = document.createElement("optgroup");
+          og.label = "Waiting in run branch (" + waitingBranch.length + ")";
+          for (const pr of waitingBranch) {
+            added.add(pr.key);
+            const labelText =
+              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
+              (pr.title || "Pull request").slice(0, 64);
+            og.append(
+              new Option(labelText, pr.key, false, pr.key === followedKey),
+            );
+          }
+          groups.push(og);
+        }
+        const inProgress = workPrs.filter((p) => !added.has(p.key));
+        if (inProgress.length) {
+          const og = document.createElement("optgroup");
+          og.label = "In progress / unmerged (" + inProgress.length + ")";
+          for (const pr of inProgress) {
+            added.add(pr.key);
+            const labelText =
+              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
+              (pr.title || "Pull request").slice(0, 64);
+            og.append(
+              new Option(labelText, pr.key, false, pr.key === followedKey),
+            );
+          }
+          groups.push(og);
+        }
+        pick.replaceChildren(...groups);
+        if (!followedKey || !fullFrame.prs.has(followedKey)) {
+          const preferred =
+            workPrs.find(
+              (p) => p.landedAt && (p.failed || p.gates.length > 1),
+            ) ||
+            workPrs.find((p) => p.landedAt) ||
+            workPrs[0] ||
+            allPrs[0];
+          followedKey = preferred?.key ?? null;
+        }
+        if (followedKey) pick.value = followedKey;
+      }
+
+      function followPr(key, restartReplay = false) {
+        const changed = key !== followedKey;
+        followedKey = key;
+        const pick = $("pick");
+        if (pick && key) pick.value = key;
+        const pr = key ? fullFrame.prs.get(key) : null;
+        if (!pr) {
+          $("ftitle").textContent =
+            "No pull requests recorded in this run yet.";
+          $("fagent").replaceChildren();
+          $("tl").replaceChildren();
+          $("steps").replaceChildren();
+          followModel = null;
+          renderStageMedians();
+          return;
+        }
+        const landing = pr.landingKey ? fullFrame.prs.get(pr.landingKey) : null;
+        const queueHost = landing || pr;
+        const writerAgent = fullFrame.agents.get(
+          pr.writer ?? pr.owner?.writer_agent_id,
+        );
+        const prOpenMs = Date.parse(
+          pr.openedAt || pr.history[0]?.ts || snapshot.startTs,
+        );
+        const agentStartMs = writerAgent?.started_at
+          ? Date.parse(writerAgent.started_at)
+          : null;
+        const showCoding =
+          Number.isFinite(agentStartMs) &&
+          agentStartMs < prOpenMs &&
+          prOpenMs - agentStartMs < 7 * 86400000;
+        const aMs = showCoding ? agentStartMs : prOpenMs;
+        const endTs =
+          pr.landedAt ||
+          (pr.inRunBranch && !pr.closed
+            ? landing?.closed && landing.closedAt
+              ? landing.closedAt
+              : snapshot.endTs
+            : pr.mergedAt || pr.closedAt || snapshot.endTs);
+        const zMs = Math.max(aMs + 1000, Date.parse(endTs));
+        const span = zMs - aMs;
+        const pc = (ms) =>
+          Math.max(0, Math.min(100, ((ms - aMs) / span) * 100));
+
+        const titlePrefix = pr.issueNum
+          ? "Issue #" + pr.issueNum + ", PR #" + pr.number + ": "
+          : "PR #" +
+            pr.number +
+            (pr.inRunBranch || landing ? ": " : ", straight to main: ");
+        const elapsed = durMs(zMs - prOpenMs);
+        $("ftitle").textContent =
+          titlePrefix +
+          (pr.title || "Pull request") +
+          ". " +
+          (pr.landedAt
+            ? elapsed + " from opening the PR to main."
+            : pr.merged && pr.inRunBranch
+              ? landing
+                ? landing.closed
+                  ? elapsed +
+                    " (landing PR #" +
+                    landing.number +
+                    " closed without merge)."
+                  : elapsed +
+                    " so far (landing PR #" +
+                    landing.number +
+                    " open)."
+                : elapsed + " so far (waiting in run branch for landing PR)."
+              : pr.closed
+                ? "Closed without merge after " + elapsed + "."
+                : "Open for " + elapsed + " so far.");
+
+        const wc = writerClassFor(writerAgent);
+        const dot = el("i");
+        dot.style.background = colorVar(wc.colorIdx);
+        const whoText = writerAgent
+          ? "Written by " +
+            (writerAgent.actual_model ||
+              writerAgent.actual_harness ||
+              "unknown model") +
+            (writerAgent.role
+              ? ", assigned as " + writerAgent.role
+              : ", role not recorded") +
+            (writerAgent.actual_effort
+              ? " at " + writerAgent.actual_effort + " effort."
+              : ".")
+          : "Writer agent not recorded in ledger.";
+        $("fagent").replaceChildren(dot, textNode(whoText));
+
+        const tl = $("tl");
+        tl.replaceChildren();
+        const addRow = (rowLabel, items) => {
+          tl.append(el("div", rowLabel, "tl-label"));
+          const track = el("div", null, "t");
+          for (const node of items) track.append(node);
+          tl.append(track);
+        };
+        const makeBox = (sMs, eMs, cls, tip) => {
+          const box = el("i", null, cls);
+          const left = pc(sMs),
+            right = pc(Math.max(sMs, eMs));
+          box.style.left = left + "%";
+          box.style.width = Math.max(0.3, right - left) + "%";
+          if (tip) box.title = tip;
+          return box;
+        };
+        const gateBoxes = (target, filterFn) =>
+          target.gates
+            .filter((g) => filterFn(g) && Date.parse(g.startedAt) < zMs)
+            .map((g) => {
+              const gs = Date.parse(g.startedAt);
+              const ge = g.endAt ? Math.min(Date.parse(g.endAt), zMs) : zMs;
+              return makeBox(
+                gs,
+                ge,
+                g.result,
+                (g.check || "Gate") + " · " + g.result + " · " + durMs(ge - gs),
+              );
+            });
+        const reviewMarks = (target) =>
+          target.reviews
+            .filter((r) => r.verdict !== "commented")
+            .map((r) => {
+              const mark = el(
+                "u",
+                null,
+                r.verdict === "changes_requested"
+                  ? "no"
+                  : r.verdict === "dismissed"
+                    ? "dis"
+                    : "",
+              );
+              mark.style.left = pc(Date.parse(r.ts)) + "%";
+              mark.title = "Review: " + r.verdict.replace("_", " ");
+              return mark;
+            });
+
+        if (showCoding) {
+          addRow("Coding", [
+            makeBox(
+              agentStartMs,
+              prOpenMs,
+              "coding",
+              "Agent coding before PR opened: " +
+                durMs(prOpenMs - agentStartMs),
+            ),
+          ]);
+        }
+        const ownEndMs = pr.mergedAt
+          ? Date.parse(pr.mergedAt)
+          : pr.closedAt
+            ? Date.parse(pr.closedAt)
+            : zMs;
+        addRow("Its own PR", [
+          makeBox(
+            prOpenMs,
+            ownEndMs,
+            "span",
+            "PR #" + pr.number + " open: " + durMs(ownEndMs - prOpenMs),
+          ),
+          ...gateBoxes(pr, (g) => !g.isQueue),
+          ...reviewMarks(pr),
+        ]);
+        if (landing) {
+          const landOpenMs = Date.parse(
+            landing.openedAt || landing.history[0]?.ts || endTs,
+          );
+          const landEndMs = landing.mergedAt
+            ? Date.parse(landing.mergedAt)
+            : zMs;
+          const waitNodes =
+            pr.mergedAt && landOpenMs > Date.parse(pr.mergedAt)
+              ? [
+                  makeBox(
+                    Date.parse(pr.mergedAt),
+                    landOpenMs,
+                    "wait",
+                    "Waiting in run branch: " +
+                      durMs(landOpenMs - Date.parse(pr.mergedAt)),
+                  ),
+                ]
+              : [];
+          addRow("Run branch", waitNodes);
+          addRow("Landing PR", [
+            makeBox(
+              landOpenMs,
+              landEndMs,
+              "span",
+              "Landing PR #" +
+                landing.number +
+                ": " +
+                durMs(landEndMs - landOpenMs),
+            ),
+            ...gateBoxes(landing, (g) => !g.isQueue),
+            ...reviewMarks(landing),
+          ]);
+        } else if (pr.merged && pr.inRunBranch && pr.mergedAt) {
+          const waitStart = Date.parse(pr.mergedAt);
+          addRow(
+            "Run branch",
+            zMs > waitStart
+              ? [
+                  makeBox(
+                    waitStart,
+                    zMs,
+                    "wait",
+                    "Waiting in run branch: " + durMs(zMs - waitStart),
+                  ),
+                ]
+              : [],
+          );
+        }
+        const queueGates = queueHost.gates.filter((g) => g.isQueue);
+        const queueLanes = new Map();
+        for (const g of queueGates) {
+          const laneName = platformQueueLane(g.check);
+          if (!queueLanes.has(laneName)) queueLanes.set(laneName, []);
+          queueLanes.get(laneName).push(g);
+        }
+        if (queueLanes.size) {
+          for (const [laneName, list] of queueLanes) {
+            addRow(
+              laneName,
+              list.map((g) => {
+                const gs = Date.parse(g.startedAt);
+                const ge = g.endAt ? Math.min(Date.parse(g.endAt), zMs) : zMs;
+                return makeBox(
+                  gs,
+                  ge,
+                  g.result,
+                  (g.check || laneName) + " · " + durMs(ge - gs),
+                );
+              }),
+            );
+          }
+        } else if (queueHost.queueSpans.length) {
+          addRow(
+            "Merge queue",
+            queueHost.queueSpans.map((q) => {
+              const qs = Date.parse(q.entered);
+              const qe = q.left ? Math.min(Date.parse(q.left), zMs) : zMs;
+              const cls = q.reason === "merged" ? "S" : q.reason ? "F" : "R";
+              return makeBox(qs, qe, cls, "Merge queue · " + durMs(qe - qs));
+            }),
+          );
+        }
+
+        const head = el("div", null, "head");
+        head.append(el("s"));
+        tl.append(head);
+
+        // Two-column relative-offset step log.
+        const resText = {
+          S: "passed",
+          F: "failed",
+          C: "cancelled",
+          R: "still running",
+        };
+        const steps = [];
+        if (showCoding)
+          steps.push([
+            agentStartMs,
+            "Agent started work (" +
+              durMs(prOpenMs - agentStartMs) +
+              " before PR opened)",
+          ]);
+        steps.push([prOpenMs, "PR #" + pr.number + " opens"]);
+        const collectSteps = (target, who) => {
+          for (const g of target.gates) {
+            const gs = Date.parse(g.startedAt);
+            const ge = g.endAt ? Date.parse(g.endAt) : zMs;
+            if (gs > zMs) continue;
+            const durText = ge > gs ? " after " + durMs(ge - gs) : "";
+            steps.push([
+              gs,
+              (g.check || (g.isQueue ? "Merge queue" : "PR gate")) +
+                " on " +
+                who +
+                ": " +
+                resText[g.result] +
+                durText,
+            ]);
+          }
+          for (const r of target.reviews) {
+            if (r.verdict === "commented") continue;
+            const labelRev =
+              r.verdict === "changes_requested"
+                ? "asks for changes"
+                : r.verdict === "dismissed"
+                  ? "was dismissed"
+                  : "approves";
+            steps.push([Date.parse(r.ts), "Review of " + who + " " + labelRev]);
+          }
+          for (const q of target.queueSpans) {
+            steps.push([
+              Date.parse(q.entered),
+              who + " enters the merge queue",
+            ]);
+            if (q.left && q.reason && q.reason !== "merged") {
+              steps.push([
+                Date.parse(q.left),
+                who +
+                  " drops out of the queue: " +
+                  q.reason.replaceAll("_", " "),
+              ]);
+            }
+          }
+        };
+        collectSteps(pr, "#" + pr.number);
+        if (pr.merged && pr.inRunBranch && pr.mergedAt) {
+          steps.push([
+            Date.parse(pr.mergedAt),
+            "Merged into run branch" +
+              (pr.baseBranch ? " (" + pr.baseBranch + ")" : ""),
+          ]);
+        }
+        if (landing) {
+          if (landing.openedAt)
+            steps.push([
+              Date.parse(landing.openedAt),
+              "Landing PR #" +
+                landing.number +
+                " opens with " +
+                Math.max(1, landing.kids.length) +
+                " change" +
+                (landing.kids.length === 1 ? "" : "s"),
+            ]);
+          collectSteps(landing, "#" + landing.number);
+          if (landing.closed && landing.closedAt)
+            steps.push([
+              Date.parse(landing.closedAt),
+              "Landing PR #" + landing.number + " closed without merge",
+            ]);
+        }
+        if (pr.landedAt) steps.push([Date.parse(pr.landedAt), "On main"]);
+        else if (pr.closed && pr.closedAt)
+          steps.push([Date.parse(pr.closedAt), "Closed without merge"]);
+        steps.sort((x, y) => x[0] - y[0]);
+
+        followModel = { aMs, zMs, steps };
+        const list = $("steps");
+        list.replaceChildren(
+          ...steps.map(([ms, text]) => {
+            const li = el("li");
+            const offset = ms - prOpenMs;
+            const prefix =
+              offset < 0 ? "-" + durMs(-offset) : "+" + durMs(offset);
+            li.append(el("b", prefix), el("span", text));
+            return li;
+          }),
+        );
+        if (restartReplay) followPct = reducedMotion() ? 100 : 0;
+        else if (changed) followPct = 100;
+        updateFollowWipe();
+        renderStageMedians();
+      }
+
+      function updateFollowWipe() {
+        if (!followModel) return;
+        const head = $("tl").querySelector?.(".head");
+        if (head) {
+          head.style.setProperty("--p", followPct + "%");
+          head.style.visibility = followPct >= 100 ? "hidden" : "visible";
+        }
+        const cutoff =
+          followModel.aMs +
+          ((followModel.zMs - followModel.aMs) * followPct) / 100;
+        [...$("steps").children].forEach((li, i) => {
+          li.classList?.toggle(
+            "off",
+            followModel.steps[i] && followModel.steps[i][0] > cutoff + 100,
+          );
+        });
+      }
+
+      function renderStageMedians() {
+        const sm = fullFrame?.stageMedians;
+        const box = $("stageTimes");
+        if (
+          !sm ||
+          (!sm.openToBranch.count &&
+            !sm.waitingInBranch.count &&
+            !sm.landingToMain.count)
+        ) {
+          box.replaceChildren();
+          return;
+        }
+        const rows = [
+          ["Issue PR open to merged into run branch", sm.openToBranch, false],
+          ["Merged, waiting for the landing PR", sm.waitingInBranch, true],
+          ["Landing PR open to main", sm.landingToMain, false],
+        ].filter(([, s]) => s.count > 0 && s.medianMs != null);
+        const maxMed = Math.max(1, ...rows.map(([, s]) => s.medianMs));
+        box.replaceChildren(
+          el("strong", "Median time per stage across this run"),
+          ...rows.map(([title, s, highlight]) => {
+            const row = el("div", null, "st-row");
+            const bar = el("div", null, "st-bar");
+            const fill = el("i", null, highlight ? "w" : "");
+            fill.style.width = Math.max(4, (s.medianMs / maxMed) * 55) + "%";
+            const tail =
+              s.p90Ms != null && s.count >= 4
+                ? " (slowest tenth over " + durMs(s.p90Ms) + ")"
+                : "";
+            bar.append(fill, textNode(durMs(s.medianMs) + tail));
+            row.append(el("span", title), bar);
+            return row;
+          }),
+        );
+      }
+
+      $("pick").onchange = (e) => followPr(e.target.value, true);
+      $("fplay").onclick = () => {
+        if (!followModel) return;
+        followPct = 0;
+        updateFollowWipe();
+      };
+
+      function summaries() {
+        const t = frame.totals;
+        const mergesToMain = [...frame.prs.values()].filter(
+          (p) => p.merged && !p.inRunBranch,
+        ).length;
+        const headlineRepo = snapshot.run.repo ? snapshot.run.repo + " · " : "";
+        const spanDays =
+          end() - start >= 86400000
+            ? Math.max(1, Math.round((end() - start) / 86400000)) +
+              "d of pstack · "
+            : "";
+        const headlineTail = mergesToMain
+          ? mergesToMain +
+            " merge" +
+            (mergesToMain === 1 ? "" : "s") +
+            " to main"
+          : frame.counters.waitingInRunBranch
+            ? frame.counters.waitingInRunBranch + " waiting in run branches"
+            : "Workgraph";
+        $("headline").textContent = headlineRepo + spanDays + headlineTail;
+        for (const group of ["coordinators", "writers"]) {
+          table(
+            group,
+            [
+              "Model",
+              "PRs",
+              "Failed",
+              "Gate",
+              "Review",
+              "Merge queue",
+              "First pass",
+            ],
+            frame[group].map((g) => [
+              label(g.label),
+              g.prs,
+              {
+                text:
+                  g.failedPrs +
+                  " of " +
+                  g.prs +
+                  (g.prs >= 10
+                    ? " (" + Math.round((100 * g.failedPrs) / g.prs) + "%)"
+                    : ""),
+                pct: g.prs >= 10 ? (100 * g.failedPrs) / g.prs : null,
+              },
+              g.failures.gate,
+              g.failures.review,
+              g.failures.queue,
+              firstPass(g.firstPass),
+            ]),
+            2,
+          );
+        }
+        table(
+          "groups",
+          [
+            "Model × effort × role",
+            "Agents",
+            "Calls",
+            ...Object.values(shortLabels),
+          ],
+          [
+            ...frame.tokenGroups.map((g) => [
+              label(g.label),
+              g.agents,
+              g.calls,
+              ...counts(g),
+            ]),
+            ["Subtree total", t.agents, t.subtree.calls, ...counts(t.subtree)],
+            [
+              "Own · " + snapshot.agentId,
+              frame.agents.has(snapshot.agentId) ? 1 : 0,
+              t.own.calls,
+              ...counts(t.own),
+            ],
+          ],
+        );
+        const m = frame.missing;
+        $("missing").replaceChildren(
+          el("p", "Unlinked PRs · " + m.unlinkedPrs),
+          el("p", "Unreachable hosts · " + m.unreachableHosts.length),
+          ...m.unreachableHosts.map((h) =>
+            el(
+              "p",
+              h.host +
+                " · " +
+                h.status +
+                " · last sync " +
+                show(h.lastSyncAt) +
+                (h.error ? " · " + h.error : ""),
+              "bad",
+            ),
+          ),
+          el("p", "Agents with missing token counts · " + m.unreported.length),
+          ...m.unreported.map((a) =>
+            el(
+              "p",
+              a.agentId +
+                " · " +
+                show(a.harness) +
+                " · " +
+                a.fields.map((k) => shortLabels[k]).join(", ") +
+                " not reported",
+              "hint",
+            ),
+          ),
+        );
+      }
+
+      function describe({ type, data: d }) {
+        const pr = d.pr_num ? "#" + d.pr_num + " " : "";
+        const text = {
+          "tool.call": [d.tool_name, d.target_summary, d.status]
+            .filter(Boolean)
+            .join(" · "),
+          error: d.message_preview,
+          "hook.event": d.hook_name + " · " + d.status,
+          "pr.linked": pr + "round " + d.round,
+          "pr.outcome":
+            pr +
+            [d.kind, d.check, d.status ?? d.state].filter(Boolean).join(" · "),
+          "lane.status": [d.handle, d.kind, d.detail]
+            .filter(Boolean)
+            .join(" · "),
+          "issue.synopsis":
+            "#" + d.issue_num + " " + (d.title || d.problem || ""),
+          "tackle.round": "#" + d.issue_num + " · " + d.kind,
+          decision: d.decision,
+          "sync.watermark": d.host + " · " + d.status,
+          "agent.finished": d.outcome,
+          "usage.bucket": d.model + " · " + d.calls + " calls",
+        }[type];
+        return [d.agent_id, text ?? d.role].filter(Boolean).join(" · ");
+      }
+
+      function alertRow(a) {
+        const item = el("div", null, "alert");
+        const event = frame.events[a.index];
+        item.append(
+          button(
+            a.kind + (event ? " · " + describe(event) : ""),
+            () => event && inspect({ event }),
+          ),
+        );
+        const actions = el("div", null, "commands");
+        for (const command of a.commands) {
+          const code = el("code", command);
+          const copy = button(
+            "Copy CLI ",
+            async () => {
+              try {
+                await navigator.clipboard.writeText(command);
+                $("notice").textContent = "Copied " + command;
+              } catch {
+                const range = document.createRange();
+                range.selectNodeContents(code);
+                const selection = getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+                $("notice").textContent =
+                  "Command selected. Press Ctrl+C or ⌘C.";
+              }
+            },
+            "copy",
+          );
+          copy.append(code);
+          actions.append(copy);
+        }
+        item.append(actions);
+        return item;
+      }
+
+      function records() {
+        const list = $("timeline");
+        $("alertsTab").textContent = "Alerts (" + frame.alerts.length + ")";
+        $("more").hidden = tab !== "eventsTab" || frame.events.length <= limit;
+        const rows = [];
+        if (tab === "eventsTab") {
+          for (const event of frame.events.slice(-limit).reverse()) {
+            const pick = button(null, () => inspect({ event }));
+            pick.append(
+              el("small", event.ts.slice(11, 19)),
+              el("span", event.type),
+              el("span", describe(event)),
+            );
+            pick.dataset.key = event.ts + event.type + describe(event);
+            rows.push(pick);
+          }
+        } else if (tab === "alertsTab") {
+          rows.push(...frame.alerts.map(alertRow));
+        } else {
+          for (const pr of frame.prs.values()) {
+            const pick = button(null, () => inspect({ pr: pr.key }));
+            pick.append(
+              el("strong", "#" + pr.number),
+              el("span", stages[pr.stage]),
+              el("span", show(pr.title)),
+            );
+            rows.push(pick);
+          }
+        }
+        list.replaceChildren(
+          ...(rows.length
+            ? rows
+            : [el("p", "No records at this time.", "hint")]),
+        );
+      }
+
+      function inspect(item) {
+        selected = item;
+        details();
+        $("detail").focus?.();
+      }
+
+      function details() {
+        const detail = $("detail");
+        detail.replaceChildren();
+        function fields(data) {
+          const dl = el("dl");
+          for (const [key, value] of Object.entries(data)) {
+            const text =
+              typeof value === "object" && value != null
+                ? JSON.stringify(value, null, 2)
+                : show(value);
+            dl.append(el("dt", key), el("dd", text));
+          }
+          detail.append(dl);
+        }
+        const agent = frame.agents.get(selected?.agent);
+        const event =
+          selected?.event &&
+          frame.events.find(
+            (e) =>
+              e === selected.event ||
+              (e.ts === selected.event.ts &&
+                e.type === selected.event.type &&
+                JSON.stringify(e.data) === JSON.stringify(selected.event.data)),
+          );
+        const pr = frame.prs.get(
+          selected?.pr ?? event?.data.repo + "#" + event?.data.pr_num,
+        );
+        if (agent) {
+          detail.append(el("h3", agent.agent_id + " · " + agent.status));
+          fields(agent);
+        } else if (event) {
+          detail.append(el("h3", event.type + " · " + stamp(event.ts)));
+          const path = frame.agents.get(event.data.agent_id)?.transcript_path;
+          fields(
+            path && !event.data.transcript_path
+              ? { ...event.data, transcript_path: path }
+              : event.data,
+          );
+          const alert = frame.alerts.find(
+            (a) => frame.events[a.index] === event,
+          );
+          if (alert) detail.append(alertRow(alert));
+        }
+        if (pr) {
+          detail.append(
+            el("h3", pr.key + " · " + (pr.title || stages[pr.stage])),
+          );
+          detail.append(
+            button(
+              "Follow #" + pr.number + " in Gantt ↑",
+              () => {
+                followPr(pr.key, true);
+                $("follow").scrollIntoView?.({ behavior: "smooth" });
+              },
+              "primary",
+            ),
+          );
+          const walk = el("ol");
+          for (const entry of pr.history) {
+            const item = el("li");
+            item.append(
+              button(stamp(entry.ts) + " · " + describe(entry), () =>
+                inspect({ event: entry }),
+              ),
+            );
+            walk.append(item);
+          }
+          detail.append(walk);
+          const issue = pr.owner?.issue_num;
+          const synopsis =
+            issue &&
+            frame.events.find(
+              (e) => e.type === "issue.synopsis" && e.data.issue_num === issue,
+            );
+          if (synopsis)
+            detail.append(
+              button(describe(synopsis), () => inspect({ event: synopsis })),
+            );
+        }
+        if (!detail.childElementCount) {
+          detail.append(
+            el("h3", "Inspect an event"),
+            el(
+              "p",
+              "Select an event, agent or pull request to inspect its recorded details.",
+              "hint",
+            ),
+          );
+          const first = frame.prs.values().next().value;
+          if (first)
+            detail.append(
+              button("Inspect #" + first.number + " →", () =>
+                inspect({ pr: first.key }),
+              ),
+            );
+        }
+      }
+
+      const tabs = [...$("tabs").children];
+      for (const [i, item] of tabs.entries()) {
+        item.onclick = () => {
+          tab = item.id;
+          for (const other of tabs) {
+            other.setAttribute("aria-selected", String(other === item));
+            other.tabIndex = other === item ? 0 : -1;
+          }
+          $("records").setAttribute("aria-labelledby", tab);
+          records();
+        };
+        item.onkeydown = (e) => {
+          const index = {
+            ArrowLeft: i - 1,
+            ArrowRight: i + 1,
+            Home: 0,
+            End: tabs.length - 1,
+          }[e.key];
+          if (index == null) return;
+          e.preventDefault();
+          const next = tabs[(index + tabs.length) % tabs.length];
+          next.focus();
+          next.click();
+        };
+      }
+      $("more").onclick = () => {
+        limit += 100;
+        records();
+      };
+
+      function captionAt() {
+        for (let i = frame.events.length - 1; i >= 0; i--) {
+          const e = frame.events[i];
+          if (e.type === "lane.status" || e.type === "decision")
+            return describe(e);
+        }
+        return "";
+      }
+
+      function draw() {
+        const focused = document.activeElement;
+        const key = focused?.dataset?.key ?? focused?.textContent;
+        const owner = focused?.closest?.("#timeline,#tree,#detail");
+        fullFrame = frameAt(snapshot, end());
+        assignStableSlots(fullFrame);
+        if (!W) resizeCanvas();
+        frame = frameAt(snapshot, playhead);
+        renderWriterKey();
+        renderCounters();
+        agentTree();
+        renderCharts();
+        populateFollowPicker();
+        followPr(followedKey, false);
+        summaries();
+        records();
+        details();
+        renderCanvas(0);
+        refreshScope();
+        $("cap").textContent = captionAt();
+        if (owner && key)
+          [...owner.querySelectorAll("button")]
+            .find((b) => (b.dataset.key ?? b.textContent) === key)
+            ?.focus({ preventScroll: true });
+      }
+
+      function syncSliders(elapsed, maxSpan) {
+        for (const id of ["scrubber", "scrubGates", "scrubToks"]) {
+          const slider = $(id);
+          if (!slider) continue;
+          slider.max = maxSpan;
+          slider.value = elapsed;
+          slider.setAttribute(
+            "aria-valuetext",
+            duration(elapsed) + " of " + duration(maxSpan),
+          );
+        }
+      }
+
+      function update(force = false) {
+        const edge = end();
+        const followingLive = mode === "live";
+        if (followingLive || mode === "end") playhead = edge;
+        const elapsed = playhead - start;
+        const maxSpan = Math.max(0, edge - start);
+        syncSliders(elapsed, maxSpan);
+        $("clock").textContent = duration(elapsed);
+        $("edge").textContent = duration(maxSpan);
+        $("play").textContent =
+          followingLive || mode === "playing" ? "Ⅱ Pause" : "▶ Play";
+        $("live").textContent = liveRun() ? "LIVE" : "END";
+        $("live").setAttribute(
+          "aria-pressed",
+          String(followingLive || mode === "end"),
+        );
+        const ts = new Date(playhead).toISOString();
+        $("timestamp").textContent =
+          stamp(ts) + (snapshot.since ? " · Cumulative totals" : "");
+        $("mode").textContent = {
+          live: "Following live",
+          paused: "Paused",
+          playing: "Replay",
+          end: "End of snapshot",
+        }[mode];
+        if (mode === "paused" && !force) return;
+        if (
+          force ||
+          !frame ||
+          frame.events.at(-1)?.ts > ts ||
+          snapshot.events[frame.events.length]?.ts <= ts ||
+          frame.hours.at(-1)?.hour !== ts.slice(0, 13)
+        )
+          draw();
+      }
+
+      function goToEnd() {
+        mode = liveRun() ? "live" : "end";
+        buffered = 0;
+        $("badge").textContent = "";
+        update(true);
+      }
+      function toggle() {
+        if (mode === "playing" || mode === "live") mode = "paused";
+        else {
+          if (playhead >= end()) {
+            playhead = start;
+            snapPos = true;
+          }
+          mode = "playing";
+          lastTick = performance.now();
+        }
+        update(true);
+      }
+      function bindScrubber(slider) {
+        if (!slider) return;
+        slider.oninput = () => {
+          mode = "paused";
+          playhead = start + Number(slider.value);
+          if (
+            Number(slider.value) >= Number(slider.max) &&
+            Number(slider.max) > 0
+          )
+            goToEnd();
+          else update(true);
+        };
+        slider.onkeydown = (event) => {
+          const step = {
+            ArrowRight: 1,
+            ArrowUp: 1,
+            ArrowLeft: -1,
+            ArrowDown: -1,
+          }[event.key];
+          if (!step) return;
+          event.preventDefault();
+          slider.value =
+            Number(slider.value) + step * (event.shiftKey ? 60000 : 1000);
+          slider.oninput();
+        };
+      }
+      bindScrubber($("scrubber"));
+      bindScrubber($("scrubGates"));
+      bindScrubber($("scrubToks"));
+      $("play").onclick = toggle;
+      $("live").onclick = goToEnd;
+      document.addEventListener("keydown", (e) => {
+        if (
+          e.code !== "Space" ||
+          e.repeat ||
+          e.altKey ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.target.closest(
+            "button,select,summary,a,textarea,input:not([type=range])",
+          )
+        )
+          return;
+        e.preventDefault();
+        toggle();
+      });
+
+      setInterval(() => {
+        const now = performance.now();
+        const elapsedMs = Math.max(0, now - lastTick);
+        lastTick = now;
+        if (mode === "playing") {
+          playhead += elapsedMs * Number($("speed").value);
+          if (playhead >= end()) return goToEnd();
+          update();
+        } else if (liveRun()) {
+          update();
+        }
+        if (typeof requestAnimationFrame !== "function") {
+          const dt = Math.min(0.1, elapsedMs / 1000);
+          if (followPct < 100) {
+            followPct = Math.min(100, followPct + dt * 8);
+            updateFollowWipe();
+          }
+          renderCanvas(dt);
+        }
+      }, 125);
+
+      if (typeof requestAnimationFrame === "function") {
+        let animLast = performance.now();
+        const animStep = (now) => {
+          const dt = Math.min(0.1, Math.max(0, (now - animLast) / 1000));
+          animLast = now;
+          if (followPct < 100) {
+            followPct = Math.min(100, followPct + dt * 8);
+            updateFollowWipe();
+          }
+          renderCanvas(dt);
+          requestAnimationFrame(animStep);
+        };
+        requestAnimationFrame(animStep);
+      }
+
+      if (typeof ResizeObserver === "function") {
+        new ResizeObserver(() => {
+          resizeCanvas();
+          if (frame) {
+            renderCharts();
+            renderCanvas(0);
+          }
+        }).observe(cv);
+      }
+      if (typeof MutationObserver === "function" && document.documentElement) {
+        new MutationObserver(() => {
+          resizeCanvas();
+          if (frame) {
+            renderCharts();
+            renderCanvas(0);
+          }
+        }).observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme"],
+        });
+      }
+      if (typeof matchMedia === "function") {
+        matchMedia("(prefers-color-scheme: dark)").addEventListener?.(
+          "change",
+          () => {
+            resizeCanvas();
+            if (frame) {
+              renderCharts();
+              renderCanvas(0);
+            }
+          },
+        );
+      }
+
       <!--live-->
-      <select id="runs" aria-label="Run"></select>
-      <select id="scope" aria-label="Agent scope"></select>
-      <a class="action primary" id="export" download>Export HTML ↓</a>
+      function params(
+        run = snapshot.runId,
+        agent = snapshot.fullRunAvailable ? snapshot.agentId : "",
+      ) {
+        return new URLSearchParams({
+          run,
+          agent,
+          since: snapshot.since || "",
+          all: snapshot.includeAll ? "1" : "0",
+        });
+      }
+      function runChoices() {
+        $("runs").replaceChildren(
+          ...snapshot.runs.map(
+            (r) =>
+              new Option(
+                r.runId + " · " + r.status,
+                r.runId,
+                false,
+                r.runId === snapshot.runId,
+              ),
+          ),
+        );
+      }
+      refreshScope = () => {
+        const choices = new Set([snapshot.agentId, ...frame.agents.keys()]);
+        choices.delete(snapshot.run.rootAgentId);
+        $("scope").replaceChildren(
+          new Option("Full run", "", false, !snapshot.fullRunAvailable),
+          ...[...choices].map(
+            (id) =>
+              new Option("Subtree · " + id, id, false, id === snapshot.agentId),
+          ),
+        );
+      };
+      $("runs").onchange = () => {
+        location.search = params($("runs").value, "");
+      };
+      $("scope").onchange = () => {
+        location.search = params(snapshot.runId, $("scope").value);
+      };
+      $("export").href = "/api/export?" + params();
+      runChoices();
+
+      let busy = false,
+        queued = false;
+      async function sync() {
+        if (busy) {
+          queued = true;
+          return;
+        }
+        busy = true;
+        try {
+          const response = await fetch("/api/snapshot?" + params(), {
+            cache: "no-store",
+          });
+          if (!response.ok) throw new Error("Snapshot unavailable.");
+          const next = await response.json();
+          if (mode === "paused" || mode === "playing") {
+            const known = new Set(
+              snapshot.events.map((e) => JSON.stringify(e)),
+            );
+            buffered += next.events.filter(
+              (e) => !known.has(JSON.stringify(e)),
+            ).length;
+            if (buffered)
+              $("badge").textContent =
+                buffered + " new event" + (buffered === 1 ? "" : "s");
+          } else buffered = 0;
+          snapshot = next;
+          if (mode === "live" && !liveRun()) mode = "end";
+          $("network").textContent = "";
+          runChoices();
+          update(mode !== "paused");
+        } catch {
+          $("network").textContent =
+            "Could not refresh the ledger. Showing the last snapshot.";
+        } finally {
+          busy = false;
+          if (queued) {
+            queued = false;
+            sync();
+          }
+        }
+      }
+      const stream = new EventSource("/api/events?" + params());
+      stream.onopen = sync;
+      stream.onmessage = sync;
+      stream.onerror = () => {
+        $("network").textContent = "Connection lost. Retrying…";
+      };
+      window.addEventListener("pagehide", () => stream.close());
       <!--/live-->
-      <button id="theme" aria-label="Toggle light or dark theme">◐ Theme</button>
-    </div>
-  </header>
-  <p id="warning"><span><strong>Before sharing</strong> · Exported HTML contains pull request titles, local paths and scrubbed forensic details.</span></p>
-  <p id="network" role="status"></p>
-  <div class="player" aria-label="Replay controls">
-    <div class="toolbar">
-      <button class="primary" id="play" aria-keyshortcuts="Space">▶ Play</button>
-      <select id="speed" aria-label="Playback speed">
-        <option value="1">1x</option><option value="4">4x</option><option value="16">16x</option><option value="60">60x</option>
-      </select>
-      <output id="clock" for="scrubber" aria-live="off">0:00</output>
-      <input type="range" id="scrubber" aria-label="Replay time" min="0" step="1" value="0">
-      <span id="edge"></span>
-      <button id="live" aria-pressed="false">LIVE</button>
-    </div>
-    <div id="meta" class="row hint">
-      <span id="timestamp"></span><span id="badge" role="status"></span>
-      <span><span id="mode"></span> · <a href="#inspect">Inspect events</a></span>
-    </div>
-  </div>
-  <section class="panel">
-    <h2>Replay &amp; agent tree</h2>
-    <div class="stats" id="stats"></div>
-    <div class="split">
-      <div>
-        <div class="stages" id="stages"></div>
-        <div id="tracks"></div>
-        <p class="hint">Dot color identifies the writer. A square with × marks a failure, even after merge.</p>
-      </div>
-      <div>
-        <div class="row"><strong>Agent tree</strong><small>Model × effort · role</small></div>
-        <div id="tree"></div>
-      </div>
-    </div>
-  </section>
-  <section class="panel">
-    <h2>Gates per hour</h2>
-    <p class="legend row hint"><span class="gate">■ PR gates</span><span class="queue">■ Merge queue</span><span class="bad">┃ Failure or drop</span></p>
-    <div id="gates"></div>
-    <details><summary>Show gate counts by hour</summary><div id="gateTable"></div></details>
-  </section>
-  <section class="panel">
-    <h2>Tokens per hour</h2>
-    <p class="hint">Each row has its own scale. Usage appears at the last update to each hourly bucket. * Some counts were not reported.</p>
-    <div id="tokens"></div>
-    <details><summary>Show token counts by hour</summary><div id="tokenTable"></div></details>
-  </section>
-  <section class="panel">
-    <h2>Failed pull requests</h2>
-    <p class="hint">The first round determines attribution. First-pass rates appear for at least 10 decided PRs. These numbers do not rank models.</p>
-    <div class="breakdowns">
-      <div><h3>Coordinating model × effort</h3><div id="coordinators"></div></div>
-      <div><h3>Writing model × effort × role</h3><div id="writers"></div></div>
-    </div>
-  </section>
-  <section class="panel">
-    <h2>Tokens &amp; agents</h2>
-    <div id="groups"></div>
-    <p class="hint">Agent counts include each agent once per group. * Some counts were not reported.</p>
-  </section>
-  <section class="panel" id="inspect">
-    <h2>Forensic inspector &amp; one-change walkthrough</h2>
-    <div class="row" id="tabs" role="tablist" aria-label="Inspect">
-      <button role="tab" id="eventsTab" aria-controls="records" aria-selected="true">Timeline</button>
-      <button role="tab" id="alertsTab" aria-controls="records" aria-selected="false" tabindex="-1">Alerts</button>
-      <button role="tab" id="prsTab" aria-controls="records" aria-selected="false" tabindex="-1">Pull requests</button>
-    </div>
-    <p id="notice" role="status"></p>
-    <div class="split">
-      <div role="tabpanel" id="records" aria-labelledby="eventsTab">
-        <div id="timeline"></div>
-        <button id="more" hidden>Show earlier events</button>
-      </div>
-      <div id="detail" tabindex="-1" role="region" aria-label="Selected details"></div>
-    </div>
-  </section>
-  <section class="panel">
-    <h2>What is missing</h2>
-    <div id="missing"></div>
-  </section>
-</main>
-<script id="snapshot" type="application/json">/*__SNAPSHOT__*/</script>
-<script>
-"use strict";
-/*__FRAME__*/
-const $ = id => document.getElementById(id);
-let snapshot = JSON.parse($("snapshot").textContent);
-const liveMode = snapshot.liveMode;
-const start = Date.parse(snapshot.startTs);
-const stages = ["In Work", "PR Gate", "Run Branch", "Landing PR", "Merge Queue", "Main"];
-const labels = { input: "Input", output: "Output", cacheRead: "Cache read", cacheWrite: "Cache write" };
-const show = value => value == null || value === "" ? "not reported" : String(value);
-const stamp = ts => ts.slice(0, 19).replace("T", " ") + " UTC";
-const liveRun = () => liveMode && snapshot.run.active;
-const end = () => Math.max(Date.parse(snapshot.endTs), liveRun() ? Date.now() : start);
-function duration(ms) {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const pad = n => String(n).padStart(2, "0");
-  return (s >= 3600 ? Math.floor(s / 3600) + ":" + pad(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ":" + pad(s % 60);
-}
-function el(tag, text, css) {
-  const node = document.createElement(tag);
-  if (text != null) node.textContent = text;
-  if (css) node.className = css;
-  return node;
-}
-function button(text, click, css = "plain") {
-  const node = el("button", text, css);
-  node.onclick = click;
-  return node;
-}
-function table(id, headers, rows) {
-  if (!rows.length) return $(id).replaceChildren(el("p", "No records at this time.", "hint"));
-  const wrapper = el("div", null, "horizontal");
-  wrapper.tabIndex = 0;
-  const grid = el("table");
-  grid.setAttribute("aria-label", $(id).closest("section").querySelector("h2").textContent);
-  const header = grid.createTHead().insertRow();
-  for (const title of headers) header.append(el("th", title));
-  const body = grid.createTBody();
-  for (const row of rows) {
-    const tr = body.insertRow();
-    for (const value of row) tr.insertCell().textContent = show(value);
-  }
-  wrapper.append(grid);
-  $(id).replaceChildren(wrapper);
-}
-function counts(row) {
-  return Object.keys(labels).map(k => show(row[k]) + (row[k] != null && row.unreportedFields.includes(k) ? "*" : ""));
-}
-function label(values) { return values.map(show).join(" × "); }
-function firstPass({ n, passed, percentage }) {
-  return passed + "/" + n + (percentage == null ? "" : " (" + percentage.toFixed(1) + "%)");
-}
-function color(node, id) {
-  let hash = 0;
-  for (const c of id || "") hash = (hash * 31 + c.charCodeAt(0)) | 0;
-  node.style.setProperty("--writer", "var(--writer" + (hash & 3) + ")");
-}
-for (const name of stages) $("stages").append(el("span", name));
-$("warning").hidden = !snapshot.shareWarning;
-$("identity").textContent = [snapshot.run.repo, snapshot.runId, snapshot.fullRunAvailable ? snapshot.agentId : "Full run",
-  liveMode ? "Read only" : "Offline snapshot"].filter(Boolean).join(" · ");
-$("theme").onclick = () => {
-  const root = document.documentElement;
-  root.dataset.theme = getComputedStyle(root).colorScheme === "dark" ? "light" : "dark";
-};
-
-let frame, selected, tab = "eventsTab", limit = 100;
-function inspect(item) {
-  selected = item;
-  details();
-  $("detail").focus();
-}
-function agentTree() {
-  const children = new Map(), seen = new Set();
-  for (const agent of frame.agents.values()) {
-    const parent = frame.agents.has(agent.parent_id) ? agent.parent_id : null;
-    if (!children.has(parent)) children.set(parent, []);
-    children.get(parent).push(agent);
-  }
-  function branch(id) {
-    const list = el("ul");
-    for (const a of children.get(id) ?? []) {
-      if (seen.has(a.agent_id)) continue;
-      seen.add(a.agent_id);
-      const item = el("li");
-      const pick = button(null, () => inspect({ agent: a.agent_id }), "agent plain");
-      pick.dataset.key = a.agent_id;
-      color(pick, a.agent_id);
-      pick.append(el("strong", a.agent_id, "writer"), el("span", a.status, /fail|block|stall/i.test(a.status) ? "bad pill" : "pill"),
-        el("small", label([a.actual_model, a.actual_effort]) + " · " + (a.role || a.kind)));
-      item.append(pick);
-      if (children.has(a.agent_id)) item.append(branch(a.agent_id));
-      list.append(item);
-    }
-    return list;
-  }
-  $("tree").replaceChildren(frame.agents.size ? branch(null) : el("p", "No agents yet.", "hint"));
-}
-function tracks() {
-  const container = $("tracks");
-  const old = new Map([...container.querySelectorAll(".pr")].map(row => [row.dataset.key, row]));
-  if (!frame.prs.size) return container.replaceChildren(el("p", "No pull requests yet.", "hint"));
-  container.querySelector("p")?.remove();
-  for (const pr of frame.prs.values()) {
-    let row = old.get(pr.key);
-    if (!row) {
-      row = el("div", null, "pr");
-      row.dataset.key = pr.key;
-      const select = () => inspect({ pr: pr.key });
-      const track = el("div", null, "track");
-      for (const stage of stages) track.append(el("span", null, "stop"));
-      track.append(button(null, select, "dot"));
-      row.append(button(null, select), track);
-      container.append(row);
-    }
-    old.delete(pr.key);
-    color(row, pr.writer);
-    const title = row.firstChild;
-    title.textContent = "#" + pr.number + " " + (pr.title || "Pull request");
-    title.append(el("small", show(pr.writer), "writer"), el("small", pr.closed ? "Closed" : stages[pr.stage]));
-    const dot = row.querySelector(".dot");
-    dot.classList.toggle("failed", pr.failed);
-    dot.textContent = (pr.failed ? "×" : "") + "#" + pr.number;
-    dot.setAttribute("aria-label", "#" + pr.number + " · " + stages[pr.stage] + (pr.failed ? " · failed" : ""));
-    dot.style.setProperty("--stage", pr.stage);
-  }
-  for (const row of old.values()) row.remove();
-}
-
-function charts() {
-  const bins = frame.hours;
-  const hourName = b => b.hour.replace("T", " ") + ":00";
-  function plot(name, key) {
-    const values = bins.map(b => key ? b.tokens[key] : b.gates + b.queue);
-    const max = values.reduce((m, v) => v == null ? m : Math.max(m ?? 0, v), null);
-    const plot = el("div", null, "plot");
-    const title = el("div", name, "plot-label");
-    title.append(el("small", max == null ? "not reported" : "Peak " + max));
-    const bars = el("div", null, "bins");
-    bars.style.setProperty("--count", bins.length);
-    bars.setAttribute("aria-hidden", "true");
-    for (const [i, b] of bins.entries()) {
-      const bin = el("div", null, "bin");
-      const text = key ? counts(b.tokens)[Object.keys(labels).indexOf(key)] : String(values[i]);
-      bin.title = hourName(b) + " UTC · " + (key ? name + " " + text :
-        b.gates + " PR · " + b.queue + " queue · " + b.failures + " failed");
-      if (bins.length < 8 && values[i] != null) bin.append(el("b", text));
-      function bar(value, css) {
-        if (!value) return;
-        const block = el("i", null, css);
-        block.style.height = 70 * value / max + "%";
-        bin.append(block);
-      }
-      if (!key) bar(b.queue, "secondary");
-      bar(key ? values[i] : b.gates);
-      if (!key && b.failures) bin.append(el("i", null, "tick"));
-      bars.append(bin);
-    }
-    plot.append(title, bars);
-    return plot;
-  }
-  function axis() {
-    const node = el("div", null, "axis plot");
-    const times = el("div", null, "row hint");
-    times.append(el("span", hourName(bins[0])));
-    if (bins.length > 1) times.append(el("span", hourName(bins.at(-1))));
-    node.append(el("small", "UTC"), times);
-    return node;
-  }
-  $("gates").replaceChildren(plot("Gates"), axis());
-  $("tokens").replaceChildren(...Object.entries(labels).map(([key, name]) => plot(name, key)), axis());
-  table("gateTable", ["Hour (UTC)", "PR gates", "Merge queue", "Failures"], bins.map(b => [hourName(b), b.gates, b.queue, b.failures]));
-  table("tokenTable", ["Hour (UTC)", ...Object.values(labels)], bins.map(b => [hourName(b), ...counts(b.tokens)]));
-}
-function summaries() {
-  const t = frame.totals;
-  const stats = [["Agents", t.agents], ["Pull requests", t.prs], ["Merged", t.mergedPrs], ["Failed PRs", t.failedPrs]];
-  $("stats").replaceChildren(...stats.map(([label, count]) => {
-    const card = el("div");
-    card.append(el("small", label), el("strong", count));
-    return card;
-  }));
-  for (const group of ["coordinators", "writers"]) {
-    table(group, ["Model", "PRs", "Failed", "Gate", "Review", "Merge queue", "First pass"],
-      frame[group].map(g => [label(g.label), g.prs, g.failedPrs, g.failures.gate, g.failures.review, g.failures.queue, firstPass(g.firstPass)]));
-  }
-  table("groups", ["Model × effort × role", "Agents", "Calls", ...Object.values(labels)], [
-    ...frame.tokenGroups.map(g => [label(g.label), g.agents, g.calls, ...counts(g)]),
-    ["Subtree total", t.agents, t.subtree.calls, ...counts(t.subtree)],
-    ["Own · " + snapshot.agentId, frame.agents.has(snapshot.agentId) ? 1 : 0, t.own.calls, ...counts(t.own)],
-  ]);
-  const m = frame.missing;
-  $("missing").replaceChildren(el("p", "Unlinked PRs · " + m.unlinkedPrs),
-    el("p", "Unreachable hosts · " + m.unreachableHosts.length),
-    ...m.unreachableHosts.map(h => el("p", h.host + " · " + h.status + " · last sync " + show(h.lastSyncAt) + (h.error ? " · " + h.error : ""), "bad")),
-    el("p", "Agents with missing token counts · " + m.unreported.length),
-    ...m.unreported.map(a => el("p", a.agentId + " · " + show(a.harness) + " · " + a.fields.map(k => labels[k]).join(", ") + " not reported", "hint")));
-}
-
-function describe({ type, data: d }) {
-  const pr = d.pr_num ? "#" + d.pr_num + " " : "";
-  const text = {
-    "tool.call": [d.tool_name, d.target_summary, d.status].filter(Boolean).join(" · "),
-    error: d.message_preview, "hook.event": d.hook_name + " · " + d.status,
-    "pr.linked": pr + "round " + d.round, "pr.outcome": pr + [d.kind, d.status ?? d.state].filter(Boolean).join(" · "),
-    "lane.status": [d.handle, d.kind, d.detail].filter(Boolean).join(" · "),
-    "issue.synopsis": "#" + d.issue_num + " " + (d.title || d.problem || ""),
-    "tackle.round": "#" + d.issue_num + " · " + d.kind,
-    decision: d.decision, "sync.watermark": d.host + " · " + d.status,
-    "agent.finished": d.outcome, "usage.bucket": d.model + " · " + d.calls + " calls",
-  }[type];
-  return [d.agent_id, text ?? d.role].filter(Boolean).join(" · ");
-}
-function alertRow(a) {
-  const item = el("div", null, "alert");
-  const event = frame.events[a.index];
-  item.append(button(a.kind + " · " + describe(event), () => inspect({ event })));
-  const actions = el("div", null, "commands");
-  for (const command of a.commands) {
-    const code = el("code", command);
-    const copy = button("Copy CLI ", async () => {
-      try {
-        await navigator.clipboard.writeText(command);
-        $("notice").textContent = "Copied " + command;
-      } catch {
-        const range = document.createRange();
-        range.selectNodeContents(code);
-        const selection = getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
-        $("notice").textContent = "Command selected. Press Ctrl+C or ⌘C.";
-      }
-    }, "copy");
-    copy.append(code);
-    actions.append(copy);
-  }
-  item.append(actions);
-  return item;
-}
-function records() {
-  const list = $("timeline");
-  $("alertsTab").textContent = "Alerts (" + frame.alerts.length + ")";
-  $("more").hidden = tab !== "eventsTab" || frame.events.length <= limit;
-  const rows = [];
-  if (tab === "eventsTab") {
-    for (const event of frame.events.slice(-limit).reverse()) {
-      const pick = button(null, () => inspect({ event }));
-      pick.append(el("small", event.ts.slice(11, 19)), el("span", event.type), el("span", describe(event)));
-      pick.dataset.key = event.ts + event.type + describe(event);
-      rows.push(pick);
-    }
-  } else if (tab === "alertsTab") rows.push(...frame.alerts.map(alertRow));
-  else {
-    for (const pr of frame.prs.values()) {
-      const pick = button(null, () => inspect({ pr: pr.key }));
-      pick.append(el("strong", "#" + pr.number), el("span", stages[pr.stage]), el("span", show(pr.title)));
-      rows.push(pick);
-    }
-  }
-  list.replaceChildren(...(rows.length ? rows : [el("p", "No records at this time.", "hint")]));
-}
-function details() {
-  const detail = $("detail");
-  detail.replaceChildren();
-  function fields(data) {
-    const dl = el("dl");
-    for (const [key, value] of Object.entries(data)) {
-      const text = typeof value === "object" && value != null ? JSON.stringify(value, null, 2) : show(value);
-      dl.append(el("dt", key), el("dd", text));
-    }
-    detail.append(dl);
-  }
-  const agent = frame.agents.get(selected?.agent);
-  const event = selected?.event && frame.events.find(e => e === selected.event ||
-    (e.ts === selected.event.ts && e.type === selected.event.type && JSON.stringify(e.data) === JSON.stringify(selected.event.data)));
-  const pr = frame.prs.get(selected?.pr ?? (event?.data.repo + "#" + event?.data.pr_num));
-  if (agent) {
-    detail.append(el("h3", agent.agent_id + " · " + agent.status));
-    fields(agent);
-  } else if (event) {
-    detail.append(el("h3", event.type + " · " + stamp(event.ts)));
-    const path = frame.agents.get(event.data.agent_id)?.transcript_path;
-    fields(path && !event.data.transcript_path ? { ...event.data, transcript_path: path } : event.data);
-    const alert = frame.alerts.find(a => frame.events[a.index] === event);
-    if (alert) detail.append(alertRow(alert));
-  }
-  if (pr) {
-    detail.append(el("h3", pr.key + " · " + (pr.title || stages[pr.stage])));
-    const walk = el("ol");
-    for (const entry of pr.history) {
-      const item = el("li");
-      item.append(button(stamp(entry.ts) + " · " + describe(entry), () => inspect({ event: entry })));
-      walk.append(item);
-    }
-    detail.append(walk);
-    const issue = pr.owner?.issue_num;
-    const synopsis = issue && frame.events.find(e => e.type === "issue.synopsis" && e.data.issue_num === issue);
-    if (synopsis) detail.append(button(describe(synopsis), () => inspect({ event: synopsis })));
-  }
-  if (!detail.childElementCount) {
-    detail.append(el("h3", "Inspect a change"), el("p", "Select an event, agent or pull request to see its recorded details.", "hint"));
-    const first = frame.prs.values().next().value;
-    if (first) detail.append(button("Walk through #" + first.number + " →", () => inspect({ pr: first.key })));
-  }
-}
-const tabs = [...$("tabs").children];
-for (const [i, item] of tabs.entries()) {
-  item.onclick = () => {
-    tab = item.id;
-    for (const other of tabs) {
-      other.setAttribute("aria-selected", String(other === item));
-      other.tabIndex = other === item ? 0 : -1;
-    }
-    $("records").setAttribute("aria-labelledby", tab);
-    records();
-  };
-  item.onkeydown = e => {
-    const index = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key];
-    if (index == null) return;
-    e.preventDefault();
-    const next = tabs[(index + tabs.length) % tabs.length];
-    next.focus();
-    next.click();
-  };
-}
-$("more").onclick = () => { limit += 100; records(); };
-
-let mode = liveRun() ? "live" : "end", playhead = end(), lastTick = performance.now(), buffered = 0;
-let refreshScope = () => {};
-function draw() {
-  const focused = document.activeElement;
-  const key = focused?.dataset.key ?? focused?.textContent;
-  const owner = focused?.closest("#timeline,#tree,#detail");
-  frame = frameAt(snapshot, playhead);
-  summaries();
-  tracks();
-  agentTree();
-  charts();
-  records();
-  details();
-  refreshScope();
-  if (owner && key) [...owner.querySelectorAll("button")].find(b => (b.dataset.key ?? b.textContent) === key)?.focus({ preventScroll: true });
-}
-function update(force = false) {
-  const edge = end();
-  const followingLive = mode === "live";
-  if (followingLive || mode === "end") playhead = edge;
-  const elapsed = playhead - start;
-  const slider = $("scrubber");
-  slider.max = edge - start;
-  slider.value = elapsed;
-  slider.setAttribute("aria-valuetext", duration(elapsed) + " of " + duration(edge - start));
-  $("clock").textContent = duration(elapsed);
-  $("edge").textContent = duration(edge - start);
-  $("play").textContent = followingLive || mode === "playing" ? "Ⅱ Pause" : "▶ Play";
-  $("live").textContent = liveRun() ? "LIVE" : "END";
-  $("live").setAttribute("aria-pressed", String(followingLive || mode === "end"));
-  const ts = new Date(playhead).toISOString();
-  $("timestamp").textContent = stamp(ts) + (snapshot.since ? " · Cumulative totals" : "");
-  $("mode").textContent = { live: "Following live", paused: "Paused", playing: "Replay", end: "End of snapshot" }[mode];
-  if (mode === "paused" && !force) return;
-  if (force || !frame || frame.events.at(-1)?.ts > ts || snapshot.events[frame.events.length]?.ts <= ts ||
-      frame.hours.at(-1)?.hour !== ts.slice(0, 13)) draw();
-}
-function goToEnd() {
-  mode = liveRun() ? "live" : "end";
-  buffered = 0;
-  $("badge").textContent = "";
-  update(true);
-}
-function toggle() {
-  if (mode === "playing" || mode === "live") mode = "paused";
-  else {
-    if (playhead >= end()) playhead = start;
-    mode = "playing";
-    lastTick = performance.now();
-  }
-  update(true);
-}
-$("scrubber").oninput = () => {
-  mode = "paused";
-  playhead = start + Number($("scrubber").value);
-  if ($("scrubber").value === $("scrubber").max) goToEnd();
-  else update(true);
-};
-$("scrubber").onkeydown = event => {
-  const step = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[event.key];
-  if (!step) return;
-  event.preventDefault();
-  const slider = event.currentTarget;
-  slider.value = Number(slider.value) + step * (event.shiftKey ? 60000 : 1000);
-  slider.oninput();
-};
-$("play").onclick = toggle;
-$("live").onclick = goToEnd;
-document.addEventListener("keydown", e => {
-  if (e.code !== "Space" || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
-      e.target.closest("button,select,summary,a,textarea,input:not([type=range])")) return;
-  e.preventDefault();
-  toggle();
-});
-setInterval(() => {
-  const now = performance.now();
-  if (mode === "playing") {
-    playhead += (now - lastTick) * Number($("speed").value);
-    lastTick = now;
-    if (playhead >= end()) return goToEnd();
-    update();
-  } else if (liveRun()) update();
-}, 125);
-
-<!--live-->
-function params(run = snapshot.runId, agent = snapshot.fullRunAvailable ? snapshot.agentId : "") {
-  return new URLSearchParams({ run, agent, since: snapshot.since || "", all: snapshot.includeAll ? "1" : "0" });
-}
-function runChoices() {
-  $("runs").replaceChildren(...snapshot.runs.map(r =>
-    new Option(r.runId + " · " + r.status, r.runId, false, r.runId === snapshot.runId)));
-}
-refreshScope = () => {
-  const choices = new Set([snapshot.agentId, ...frame.agents.keys()]);
-  choices.delete(snapshot.run.rootAgentId);
-  $("scope").replaceChildren(new Option("Full run", "", false, !snapshot.fullRunAvailable),
-    ...[...choices].map(id => new Option("Subtree · " + id, id, false, id === snapshot.agentId)));
-};
-$("runs").onchange = () => { location.search = params($("runs").value, ""); };
-$("scope").onchange = () => { location.search = params(snapshot.runId, $("scope").value); };
-$("export").href = "/api/export?" + params();
-runChoices();
-
-let busy = false, queued = false;
-async function sync() {
-  if (busy) { queued = true; return; }
-  busy = true;
-  try {
-    const response = await fetch("/api/snapshot?" + params(), { cache: "no-store" });
-    if (!response.ok) throw new Error("Snapshot unavailable.");
-    const next = await response.json();
-    if (mode === "paused" || mode === "playing") {
-      const known = new Set(snapshot.events.map(e => JSON.stringify(e)));
-      buffered += next.events.filter(e => !known.has(JSON.stringify(e))).length;
-      if (buffered) $("badge").textContent = buffered + " new event" + (buffered === 1 ? "" : "s");
-    } else buffered = 0;
-    snapshot = next;
-    if (mode === "live" && !liveRun()) mode = "end";
-    $("network").textContent = "";
-    runChoices();
-    update(mode !== "paused");
-  } catch {
-    $("network").textContent = "Could not refresh the ledger. Showing the last snapshot.";
-  } finally {
-    busy = false;
-    if (queued) { queued = false; sync(); }
-  }
-}
-const stream = new EventSource("/api/events?" + params());
-stream.onopen = sync;
-stream.onmessage = sync;
-stream.onerror = () => { $("network").textContent = "Connection lost. Retrying…"; };
-window.addEventListener("pagehide", () => stream.close());
-<!--/live-->
-update(true);
-</script>
-</body>
+      update(true);
+    </script>
+  </body>
 </html>

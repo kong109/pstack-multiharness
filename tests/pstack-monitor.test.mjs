@@ -349,4 +349,233 @@ if (process.versions.bun) {
       await reader.cancel();
     }
   });
+
+  test("whole-run replay tracks running/cancelled gates, dismissed reviews, run branches, vendor tokens and stage medians", t => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    record("agent.started", { parentId: "root", model: "claude-opus-5-6", effort: "high", role: "feature" }, { ...ctx, agentId: "w-claude" });
+    record("agent.started", { parentId: "root", model: "gemini-4-neon", effort: "xhigh", role: "performance" }, { ...ctx, agentId: "w-gemini" });
+    record("usage.bucket", { model: "claude-opus-5-6", input: 500, output: 100, cacheRead: 2000, cacheWrite: 400, calls: 2, hour: time(0), ts: time(0), updatedAt: time(0) }, { ...ctx, agentId: "w-claude" });
+    record("usage.bucket", { model: "gemini-4-neon", input: 300, output: 50, cacheRead: 1000, cacheWrite: null, calls: 1, hour: time(0), ts: time(0), updatedAt: time(0) }, { ...ctx, agentId: "w-gemini" });
+    record("tackle.run", {
+      repo: ctx.repo,
+      baseBranch: "main",
+      runBranch: "tackle/perf/base",
+      startedAt: time(0),
+      issues: [{ number: 10, title: "Fast chart" }, { number: 11, title: "Fast axis" }],
+      landing: { pr: 200 },
+    }, ctx);
+    record("pr.linked", { prNum: 101, issueNum: 10, kind: "issue", writerAgentId: "w-claude", branch: "tackle/perf/10", ts: time(2) }, ctx);
+    record("pr.linked", { prNum: 200, kind: "landing", writerAgentId: "root", branch: "tackle/perf/base", ts: time(20) }, ctx);
+    record("pr.outcome", {
+      prNum: 101,
+      title: "Fast chart",
+      state: "MERGED",
+      openedAt: time(2),
+      mergedAt: time(12),
+      timeline: [
+        { kind: "opened", ts: time(2), baseBranch: "tackle/perf/base" },
+        { kind: "gate_cancelled", check: "Windows gate", headSha: "a", startedAt: time(3), ts: time(5) },
+        { kind: "gate_passed", check: "Windows gate", headSha: "b", startedAt: time(5), ts: time(10) },
+        { kind: "review_dismissed", ts: time(11), headSha: "b" },
+        { kind: "merged", ts: time(12) },
+      ],
+    }, ctx);
+    record("pr.outcome", {
+      prNum: 200,
+      title: "Landing perf batch",
+      state: "MERGED",
+      openedAt: time(20),
+      mergedAt: time(35),
+      gateFailed: true,
+      queueFailed: true,
+      timeline: [
+        { kind: "opened", ts: time(20), baseBranch: "main" },
+        { kind: "gate_failed", check: "Windows gate", headSha: "l1", startedAt: time(21), ts: time(24) },
+        { kind: "gate_passed", check: "Windows gate", headSha: "l2", startedAt: time(25), ts: time(28) },
+        { kind: "queued", ts: time(28) },
+        { kind: "gate_failed", check: "Merge queue macOS", headSha: "l2", startedAt: time(29), ts: time(30) },
+        { kind: "queue_dropped", ts: time(30), reason: "failed_checks" },
+        { kind: "queued", ts: time(31) },
+        { kind: "gate_passed", check: "Merge queue Windows", headSha: "l2", startedAt: time(32), ts: time(34) },
+        { kind: "gate_passed", check: "Merge queue macOS", headSha: "l2", startedAt: time(32), ts: time(35) },
+        { kind: "merged", ts: time(35) },
+      ],
+    }, ctx);
+
+    const snap = buildSnapshot(ctx);
+    assert.equal(snap.tackleRuns.length, 1);
+    assert.equal(snap.tackleRuns[0].issues.length, 2);
+
+    // Mid-gate at minute 7: Windows gate is running without leaking pass, and cancelled gate stayed counted.
+    const midGate = frameAt(snap, time(7));
+    assert.equal(midGate.counters.gatesStarted, 2);
+    assert.equal(midGate.counters.gatesRunning, 1);
+    assert.equal(midGate.prs.get("demo/atlas#101").runningGate.check, "Windows gate");
+    assert.equal(midGate.prs.get("demo/atlas#101").failed, false);
+
+    // Waiting in run branch at minute 15: #101 merged into run branch, landing #200 not yet open.
+    const waiting = frameAt(snap, time(15));
+    assert.equal(waiting.counters.waitingInRunBranch, 1);
+    assert.equal(waiting.counters.changesOnMain, 0);
+    assert.equal(waiting.runBranches[0].totalExpected, 2);
+    assert.equal(waiting.runBranches[0].mergedKeys.length, 1);
+    assert.equal(waiting.prs.get("demo/atlas#101").reviews[0].verdict, "dismissed");
+    assert.equal(waiting.prs.get("demo/atlas#101").gates.some(g => g.result === "C"), true);
+
+    // Final state at minute 40: #101 landed via #200, queue gates counted once (3), vendor buckets & stage medians populated.
+    const final = frameAt(snap, time(40));
+    assert.equal(final.counters.gatesStarted, 7);
+    assert.equal(final.counters.changesOnMain, 1);
+    assert.equal(final.counters.waitingInRunBranch, 0);
+    assert.equal(final.hours[0].gates, 4);
+    assert.equal(final.hours[0].queue, 3);
+    assert.equal(final.hours[0].landingFailures, 1);
+    assert.equal(final.hours[0].queueFailures, 1);
+    assert.equal(final.hours[0].byVendor.claude.input, 500);
+    assert.equal(final.hours[0].byVendor.gemini.input, 300);
+    assert.equal(final.stageMedians.openToBranch.medianMs, 10 * 60000);
+    assert.equal(final.stageMedians.waitingInBranch.medianMs, 8 * 60000);
+    assert.equal(final.stageMedians.landingToMain.medianMs, 15 * 60000);
+
+    const html = renderWorkgraphHtml(snap);
+    assert.match(html, /<canvas id="map"/);
+    assert.match(html, /id="scrubGates"/);
+    assert.match(html, /id="scrubToks"/);
+    assert.match(html, /id="follow"/);
+    assert.match(html, /id="fplay"/);
+    assert.doesNotMatch(html, /\.innerHTML|insertAdjacentHTML|https?:\/\//i);
+  });
+
+  test("GitHub second-precision timestamps, direct issue PRs, stale running gates and landing fix links stay accurate", t => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    const gh = (m) => time(m).replace(".000Z", "Z");
+    // Direct issue PR targeting main (with GitHub timestamps lacking .000Z + a stale gate_running on merge).
+    record("pr.linked", { prNum: 5, issueNum: 3, kind: "issue", writerAgentId: "root", ts: gh(1) }, ctx);
+    record("pr.outcome", {
+      prNum: 5,
+      title: "Direct issue fix",
+      state: "MERGED",
+      openedAt: gh(1),
+      mergedAt: gh(8),
+      timeline: [
+        { kind: "opened", ts: gh(1), baseBranch: "main" },
+        { kind: "gate_passed", check: "CI", headSha: "s1", startedAt: gh(2), ts: gh(6) },
+        { kind: "gate_failed", check: "Lint", headSha: "s1", startedAt: "not-a-date", ts: gh(5) },
+        { kind: "gate_running", check: "Optional", headSha: "s1", startedAt: gh(7), ts: gh(7) },
+        { kind: "merged", ts: gh(8) },
+      ],
+    }, ctx);
+    // Legacy issue PR without baseBranch and without a tackle run.
+    record("pr.linked", { prNum: 6, issueNum: 4, kind: "issue", writerAgentId: "root", ts: gh(2) }, ctx);
+    record("pr.outcome", {
+      prNum: 6,
+      title: "Legacy issue PR",
+      state: "MERGED",
+      openedAt: gh(2),
+      mergedAt: gh(9),
+      timeline: [
+        { kind: "opened", ts: gh(2) },
+        { kind: "merged", ts: gh(9) },
+      ],
+    }, ctx);
+    // Landing PR with a round-2 fix link must stay kind === "landing".
+    record("pr.linked", { prNum: 70, round: 1, kind: "landing", branch: "tackle/fix/a", writerAgentId: "root", ts: gh(3) }, ctx);
+    record("pr.linked", { prNum: 70, round: 2, kind: "fix", writerAgentId: "root", ts: gh(4) }, ctx);
+
+    const snap = buildSnapshot(ctx);
+    const mid = frameAt(snap, time(4));
+    assert.equal(mid.counters.gatesRunning, 1);
+    assert.equal(mid.prs.get("demo/atlas#5").runningGate.check, "CI");
+
+    const end = frameAt(snap, time(10));
+    const pr5 = end.prs.get("demo/atlas#5");
+    assert.equal(pr5.gates.filter(g => g.check === "CI").length, 1);
+    assert.equal(pr5.gates.find(g => g.check === "CI").result, "S");
+    assert.equal(pr5.runningGate, null);
+    assert.equal(pr5.inRunBranch, false);
+    assert.equal(end.counters.gatesStarted, 3);
+    assert.equal(end.counters.gatesRunning, 0);
+    assert.equal(end.counters.waitingInRunBranch, 0);
+    assert.equal(end.counters.changesOnMain, 2);
+    assert.equal(end.runBranches.length, 0);
+    assert.equal(end.prs.get("demo/atlas#70").kind, "landing");
+
+    // A PR merged into a run branch with GitHub closedAt === mergedAt and no landing PR yet
+    // must render "Merged into run branch" (never "Closed without merge" or "straight to main").
+    const rbCtx = fresh(t, { startedAt: time(0), updatedAt: time(20) });
+    record("pr.linked", { prNum: 12, kind: "direct", writerAgentId: "root", ts: gh(1) }, rbCtx);
+    record("pr.outcome", {
+      prNum: 12,
+      title: "Waiting run-branch change",
+      state: "MERGED",
+      openedAt: gh(1),
+      mergedAt: gh(5),
+      closedAt: gh(5),
+      timeline: [
+        { kind: "opened", ts: gh(1), baseBranch: "tackle/perf/rb" },
+        { kind: "merged", ts: gh(5) },
+      ],
+    }, rbCtx);
+    const rbHtml = renderWorkgraphHtml(buildSnapshot(rbCtx));
+    const rbEls = new Map();
+    class FakeEl {
+      children = []; dataset = {}; style = { setProperty() {} };
+      append(...n) { this.children.push(...n); }
+      replaceChildren(...n) { this.children = n; }
+      setAttribute(k, v) { this[k] = v; }
+      closest() { return this; }
+      querySelector() { return this; }
+      querySelectorAll() { return []; }
+      createTHead() { return this; }
+      createTBody() { return this; }
+      insertRow() { const r = new FakeEl(); this.append(r); return r; }
+      insertCell() { return this.insertRow(); }
+    }
+    const grab = id => (rbEls.has(id) || rbEls.set(id, new FakeEl()), rbEls.get(id));
+    grab("snapshot").textContent = JSON.stringify(embedded(rbHtml));
+    new Script(rbHtml.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
+      document: { getElementById: grab, createElement: () => new FakeEl(), addEventListener() {} },
+      window: { addEventListener() {} },
+      performance: { now: () => Date.parse(time(20)) },
+      URLSearchParams,
+      Option: FakeEl,
+      Date: class extends Date { static now() { return Date.parse(time(20)); } },
+      setInterval() {},
+    });
+    const ftitle = grab("ftitle").textContent;
+    const stepTexts = grab("steps").children.map(li => li.children.map(c => c.textContent).join(" "));
+    assert.doesNotMatch(ftitle, /straight to main/);
+    assert.match(ftitle, /waiting in run branch/);
+    assert.ok(stepTexts.some(s => /Merged into run branch/.test(s)), stepTexts.join(" | "));
+    assert.ok(!stepTexts.some(s => /Closed without merge/.test(s)), stepTexts.join(" | "));
+
+    // A run-branch PR closed without merge stops at its own closedAt (4 min, not 19 min to snapshot end).
+    const closedCtx = fresh(t, { startedAt: time(0), updatedAt: time(20) });
+    record("pr.linked", { prNum: 13, kind: "issue", issueNum: 9, writerAgentId: "root", ts: gh(1) }, closedCtx);
+    record("pr.outcome", {
+      prNum: 13,
+      title: "Abandoned run-branch PR",
+      state: "CLOSED",
+      openedAt: gh(1),
+      closedAt: gh(5),
+      timeline: [
+        { kind: "opened", ts: gh(1), baseBranch: "tackle/perf/rb" },
+        { kind: "closed", ts: gh(5) },
+      ],
+    }, closedCtx);
+    const closedHtml = renderWorkgraphHtml(buildSnapshot(closedCtx));
+    const cEls = new Map();
+    const cGrab = id => (cEls.has(id) || cEls.set(id, new FakeEl()), cEls.get(id));
+    cGrab("snapshot").textContent = JSON.stringify(embedded(closedHtml));
+    new Script(closedHtml.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
+      document: { getElementById: cGrab, createElement: () => new FakeEl(), addEventListener() {} },
+      window: { addEventListener() {} },
+      performance: { now: () => Date.parse(time(20)) },
+      URLSearchParams,
+      Option: FakeEl,
+      Date: class extends Date { static now() { return Date.parse(time(20)); } },
+      setInterval() {},
+    });
+    assert.match(cGrab("ftitle").textContent, /Closed without merge after 4 min\./);
+  });
 }

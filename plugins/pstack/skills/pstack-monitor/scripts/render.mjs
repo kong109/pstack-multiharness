@@ -22,7 +22,25 @@ export function frameAt(snapshot, at) {
     cacheWrite: "cache_write_tokens",
   };
   const causes = ["gate", "review", "queue", "flaky"];
-  const hour = (ts) => new Date(ts).toISOString().slice(0, 13);
+  const vendors = ["claude", "gemini", "gpt", "other"];
+  const safeMs = (value) => {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const safeIso = (value, fallback = instant) => {
+    const ms = safeMs(value);
+    return ms == null ? fallback : new Date(ms).toISOString();
+  };
+  const hour = (ts) => safeIso(ts, instant).slice(0, 13);
+  function vendorOf(model, harness) {
+    const text = String(model || harness || "").toLowerCase();
+    if (/claude|opus|sonnet|haiku|fable/.test(text)) return "claude";
+    if (/gemini|neon|carbon|helium|hydrogen|\bagy\b/.test(text))
+      return "gemini";
+    if (/\bgpt\b|gpt-|codex|^o[134](?:-|$)|-sol\b|-astra\b/.test(text))
+      return "gpt";
+    return "other";
+  }
   function bin(ts) {
     const key = hour(ts);
     if (!hours.has(key))
@@ -31,7 +49,10 @@ export function frameAt(snapshot, at) {
         gates: 0,
         queue: 0,
         failures: 0,
+        landingFailures: 0,
+        queueFailures: 0,
         buckets: [],
+        vendorBuckets: { claude: [], gemini: [], gpt: [], other: [] },
       });
     return hours.get(key);
   }
@@ -42,68 +63,274 @@ export function frameAt(snapshot, at) {
     if (!prs.has(key))
       prs.set(key, {
         key,
+        repo: row.repo,
         number: row.pr_num,
         stage: 0,
+        kind: "direct",
+        inRunBranch: false,
+        issueNum: null,
+        branch: null,
+        baseBranch: null,
+        openedAt: null,
+        mergedAt: null,
+        closedAt: null,
+        landingKey: null,
+        kids: [],
+        gates: [],
+        reviews: [],
+        queueSpans: [],
+        latestBad: false,
+        runningGate: null,
         history: [],
         failures: {},
         merged: false,
         closed: false,
       });
     const pr = prs.get(key);
-    pr.history.push(event);
+    const kind = String(row.kind ?? "")
+      .toLowerCase()
+      .replace(/[. -]/g, "_");
+    if (type !== "pr.outcome" || kind !== "gate_started")
+      pr.history.push(event);
     if (type === "pr.linked") {
       if (row.round === 1) pr.owner = row;
       else pr.retried = true;
       pr.writer = row.writer_agent_id;
-      pr.stage = /landing/i.test(row.kind) ? 3 : 0;
+      pr.issueNum ??= row.issue_num ?? null;
+      pr.branch ??= row.branch ?? null;
+      if (/landing/i.test(row.kind)) {
+        pr.kind = "landing";
+        pr.stage = 3;
+      } else if (pr.kind !== "landing" && (row.round === 1 || !pr.owner)) {
+        if (row.kind === "issue" || row.issue_num != null) {
+          pr.kind = "issue";
+          pr.stage = 0;
+        } else {
+          pr.kind = "direct";
+          pr.stage = 0;
+        }
+      }
       return;
     }
     pr.title = row.title ?? pr.title;
-    const kind = String(row.kind ?? "")
-      .toLowerCase()
-      .replace(/[. -]/g, "_");
+    if (row.baseBranch) pr.baseBranch = row.baseBranch;
     const status = String(
       row.status ?? row.conclusion ?? row.state ?? "",
     ).toLowerCase();
     const queue = /queue|dequeue|merge_group/.test(kind);
     const gate = /gate|check/.test(kind);
+    const cancelled =
+      kind === "gate_cancelled" ||
+      status === "cancelled" ||
+      status === "canceled";
+    const started = kind === "gate_started" || kind === "gate_running";
     const failed =
-      /fail|error|drop|reject|changes_requested|timed_out|removed/.test(
+      !cancelled &&
+      !started &&
+      (/fail|error|drop|reject|changes_requested|timed_out|removed/.test(
         status,
       ) ||
-      /drop|fail|reject|changes_requested/.test(kind) ||
-      row.failed === true;
+        /drop|fail|reject|changes_requested/.test(kind) ||
+        row.failed === true);
     if (kind === "summary") {
       for (const cause of causes) pr.failures[cause] = !!row[cause + "_failed"];
+      pr.openedAt ??= row.opened_at ?? null;
+      pr.mergedAt ??= row.merged_at ?? null;
+      pr.closedAt ??= row.closed_at ?? null;
       pr.merged = !!row.merged_at || status === "merged";
       pr.closed = !pr.merged && status === "closed";
       if (pr.merged) pr.stage = 5;
+      if (pr.merged || pr.closed) pr.runningGate = null;
       return;
     }
-    if (gate || queue) {
+    if (kind === "open" || kind === "opened") {
+      pr.openedAt ??= ts;
+    }
+    const isQueueCheck =
+      queue || /merge[-_ ]?queue|merge_group/i.test(String(row.check ?? ""));
+    if (started) {
+      const startTs = safeIso(row.startedAt, ts);
+      const startMs = safeMs(startTs);
+      const existing = pr.gates.find(
+        (g) =>
+          g.result === "R" &&
+          g.check === (row.check ?? null) &&
+          g.headSha === (row.headSha ?? null) &&
+          safeMs(g.startedAt) === startMs,
+      );
+      if (!existing) {
+        const entry = {
+          check: row.check ?? null,
+          headSha: row.headSha ?? null,
+          startedAt: startTs,
+          endAt: null,
+          result: "R",
+          isQueue: isQueueCheck,
+          counted: true,
+        };
+        pr.gates.push(entry);
+        if (!pr.merged && !pr.closed) pr.runningGate = entry;
+        pr.latestBad = false;
+        const slot = bin(entry.startedAt);
+        if (isQueueCheck) {
+          const activeSpan = pr.queueSpans.findLast(
+            (q) => !q.left && q.countedSlot,
+          );
+          if (activeSpan) {
+            activeSpan.countedSlot.queue = Math.max(
+              0,
+              activeSpan.countedSlot.queue - 1,
+            );
+            activeSpan.countedSlot = null;
+          }
+          slot.queue++;
+        } else slot.gates++;
+      }
+      if (pr.stage < 1) pr.stage = 1;
+      return;
+    }
+    if (gate) {
+      const result = failed ? "F" : cancelled ? "C" : "S";
+      const startTs = safeIso(row.startedAt, ts);
+      const rowStartMs = safeMs(row.startedAt);
+      let open = null;
+      for (let i = pr.gates.length - 1; i >= 0; i--) {
+        const g = pr.gates[i];
+        if (
+          g.result === "R" &&
+          (g.check ?? null) === (row.check ?? null) &&
+          (g.headSha ?? null) === (row.headSha ?? null) &&
+          (rowStartMs == null || safeMs(g.startedAt) === rowStartMs)
+        ) {
+          open = g;
+          break;
+        }
+      }
+      if (open) {
+        open.endAt = ts;
+        open.result = result;
+      } else {
+        pr.gates.push({
+          check: row.check ?? null,
+          headSha: row.headSha ?? null,
+          startedAt: startTs,
+          endAt: ts,
+          result,
+          isQueue: isQueueCheck,
+          counted: true,
+        });
+        const slot = bin(startTs);
+        if (isQueueCheck) {
+          const activeSpan = pr.queueSpans.findLast(
+            (q) => !q.left && q.countedSlot,
+          );
+          if (activeSpan) {
+            activeSpan.countedSlot.queue = Math.max(
+              0,
+              activeSpan.countedSlot.queue - 1,
+            );
+            activeSpan.countedSlot = null;
+          }
+          slot.queue++;
+        } else slot.gates++;
+      }
+      pr.runningGate =
+        pr.merged || pr.closed
+          ? null
+          : (pr.gates.findLast((g) => g.result === "R") ?? null);
+      if (failed) {
+        pr.latestBad = true;
+        const slot = bin(ts);
+        slot.failures++;
+        if (isQueueCheck) {
+          slot.queueFailures++;
+          const activeSpan = pr.queueSpans.findLast((q) => !q.left);
+          if (activeSpan) activeSpan.failedCounted = true;
+        } else if (pr.kind === "landing") slot.landingFailures++;
+      }
+    } else if (queue) {
       const slot = bin(ts);
-      if (queue) {
-        if (!(pr.queued && failed)) slot.queue++;
-        pr.queued = !failed;
-      } else slot.gates++;
-      if (failed) slot.failures++;
-    } else if (failed && /landing/.test(kind)) bin(ts).failures++;
+      if (kind === "queued") {
+        const countNow = !pr.queued;
+        pr.queueSpans.push({
+          entered: ts,
+          left: null,
+          reason: null,
+          countedSlot: countNow ? slot : null,
+          failedCounted: false,
+        });
+        if (countNow) slot.queue++;
+        pr.queued = true;
+      } else if (kind === "queue_merged") {
+        const span = pr.queueSpans.findLast((q) => !q.left);
+        if (span) {
+          span.left = ts;
+          span.reason = "merged";
+        }
+        pr.queued = false;
+      } else if (failed) {
+        const span = pr.queueSpans.findLast((q) => !q.left);
+        const alreadyCounted = Boolean(span?.failedCounted);
+        if (span) {
+          span.left = ts;
+          span.reason = row.reason ?? "failed_checks";
+        }
+        if (!pr.queued) slot.queue++;
+        pr.queued = false;
+        pr.latestBad = true;
+        if (!alreadyCounted) {
+          slot.failures++;
+          slot.queueFailures++;
+        }
+      } else {
+        slot.queue++;
+        pr.queued = true;
+      }
+    } else if (kind.startsWith("review")) {
+      const verdict = /changes_requested/.test(kind)
+        ? "changes_requested"
+        : /dismissed/.test(kind)
+          ? "dismissed"
+          : /approved/.test(kind)
+            ? "approved"
+            : "commented";
+      pr.reviews.push({ ts, verdict });
+      if (verdict === "changes_requested") pr.latestBad = true;
+      else if (verdict === "approved" || verdict === "dismissed")
+        pr.latestBad = false;
+    } else if (failed && /landing/.test(kind)) {
+      const slot = bin(ts);
+      slot.failures++;
+      slot.landingFailures++;
+    }
     if (failed) {
-      pr.failures[queue ? "queue" : /review/.test(kind) ? "review" : "gate"] =
-        true;
+      pr.failures[
+        isQueueCheck ? "queue" : /review/.test(kind) ? "review" : "gate"
+      ] = true;
       if (row.flaky) pr.failures.flaky = true;
     }
     if (kind === "merge" || kind === "merged" || status === "merged") {
       pr.merged = true;
+      pr.mergedAt ??= ts;
+      const span = pr.queueSpans.findLast((q) => !q.left);
+      if (span) {
+        span.left = ts;
+        span.reason = "merged";
+      }
+      pr.queued = false;
+      pr.runningGate = null;
       pr.stage = 5;
-    } else if (kind === "close" || kind === "closed" || status === "closed")
+    } else if (kind === "close" || kind === "closed" || status === "closed") {
       pr.closed = true;
-    else if (queue) pr.stage = 4;
+      pr.closedAt ??= ts;
+      pr.runningGate = null;
+    } else if (queue && kind !== "queue_dropped" && kind !== "queue_merged")
+      pr.stage = 4;
     else if (kind.includes("landing") || pr.stage === 3) pr.stage = 3;
     else if (
       kind === "run_branch" ||
       kind === "gate_passed" ||
-      (gate && /pass|success/.test(status))
+      (gate && !cancelled && /pass|success/.test(status))
     )
       pr.stage = 2;
     else if (
@@ -124,10 +351,14 @@ export function frameAt(snapshot, at) {
       case "agent.finished":
         Object.assign(agents.get(row.agent_id) ?? {}, row);
         break;
-      case "usage.bucket":
+      case "usage.bucket": {
         buckets.push(row);
-        bin(row.hour).buckets.push(row);
+        const slot = bin(row.hour);
+        slot.buckets.push(row);
+        const v = vendorOf(row.model, agents.get(row.agent_id)?.actual_harness);
+        slot.vendorBuckets[v].push(row);
         break;
+      }
       case "lane.status":
         lanes.set(row.handle, row);
         break;
@@ -153,6 +384,158 @@ export function frameAt(snapshot, at) {
         ? "finished"
         : lanes.get(agent.lane)?.kind || "active");
   }
+
+  // Link run-branch PRs to their run branches and landing PRs (repo-scoped and time-bound).
+  const tackleRuns = (snapshot.tackleRuns ?? []).filter(
+    (tr) => !tr.startedAt || tr.startedAt <= instant,
+  );
+  const rk = (repo, val) => (repo || "") + "\0" + val;
+  const landingByBranch = new Map();
+  const landingByNum = new Map();
+  const defaultBases = new Set(["main", "master"]);
+  for (const pr of prs.values()) {
+    if (pr.kind === "landing") {
+      if (pr.branch) landingByBranch.set(rk(pr.repo, pr.branch), pr);
+      landingByNum.set(rk(pr.repo, pr.number), pr);
+    }
+  }
+  const branchExpected = new Map();
+  for (const tr of tackleRuns) {
+    if (tr.base) defaultBases.add(tr.base.toLowerCase());
+    if (tr.branch) {
+      const bKey = rk(tr.repo, tr.branch);
+      branchExpected.set(
+        bKey,
+        Math.max(branchExpected.get(bKey) ?? 0, tr.issues.length),
+      );
+      if (tr.landingPr && landingByNum.has(rk(tr.repo, tr.landingPr)))
+        landingByBranch.set(bKey, landingByNum.get(rk(tr.repo, tr.landingPr)));
+    }
+  }
+  const isDefaultBase = (name) =>
+    !name || defaultBases.has(String(name).toLowerCase());
+  const runBranchMap = new Map();
+  for (const pr of prs.values()) {
+    pr.failed = causes.some((cause) => pr.failures[cause]);
+    if (pr.kind === "landing") continue;
+    if (!pr.baseBranch && (pr.issueNum != null || pr.number != null)) {
+      const tr = tackleRuns.find(
+        (r) =>
+          (!r.repo || r.repo === pr.repo) &&
+          r.issues.some(
+            (it) =>
+              (pr.issueNum != null && it.number === pr.issueNum) ||
+              (it.pr != null && it.pr === pr.number),
+          ),
+      );
+      if (tr?.branch) pr.baseBranch = tr.branch;
+    }
+    pr.inRunBranch = Boolean(pr.baseBranch && !isDefaultBase(pr.baseBranch));
+    if (pr.inRunBranch) {
+      const bKey = rk(pr.repo, pr.baseBranch);
+      const landing = landingByBranch.get(bKey) ?? null;
+      if (landing) {
+        pr.landingKey = landing.key;
+        if (pr.merged) landing.kids.push(pr.key);
+      }
+      if (!runBranchMap.has(bKey))
+        runBranchMap.set(bKey, {
+          name: pr.baseBranch,
+          repo: pr.repo,
+          landingKey: landing?.key ?? null,
+          prKeys: [],
+          mergedKeys: [],
+          firstMergedAt: null,
+          landingOpenedAt: landing?.openedAt ?? null,
+          totalExpected: branchExpected.get(bKey) ?? 0,
+        });
+      const entry = runBranchMap.get(bKey);
+      entry.prKeys.push(pr.key);
+      if (pr.merged) {
+        entry.mergedKeys.push(pr.key);
+        if (
+          pr.mergedAt &&
+          (!entry.firstMergedAt || pr.mergedAt < entry.firstMergedAt)
+        )
+          entry.firstMergedAt = pr.mergedAt;
+      }
+      entry.totalExpected = Math.max(entry.totalExpected, entry.prKeys.length);
+    }
+  }
+  for (const pr of prs.values()) {
+    if (pr.inRunBranch) {
+      const landing = pr.landingKey ? prs.get(pr.landingKey) : null;
+      pr.landedAt = pr.merged && landing?.merged ? landing.mergedAt : null;
+    } else {
+      pr.landedAt = pr.merged ? pr.mergedAt : null;
+    }
+  }
+
+  // Live workgraph counters and stage medians.
+  let gatesStarted = 0,
+    gatesRunning = 0,
+    waitingInRunBranch = 0,
+    changesOnMain = 0;
+  const gateDurations = [];
+  const openToBranch = [],
+    waitingInBranch = [],
+    landingToMain = [];
+  for (const pr of prs.values()) {
+    for (const g of pr.gates) {
+      gatesStarted++;
+      if (g.result === "R" && !pr.merged && !pr.closed) gatesRunning++;
+      if (g.startedAt && g.endAt && g.result !== "R") {
+        const ms = Date.parse(g.endAt) - Date.parse(g.startedAt);
+        if (ms > 0) gateDurations.push(ms);
+      }
+    }
+    if (pr.inRunBranch) {
+      const landing = pr.landingKey ? prs.get(pr.landingKey) : null;
+      if (
+        pr.merged &&
+        (!landing || !landing.openedAt || landing.openedAt > instant)
+      )
+        waitingInRunBranch++;
+      if (pr.landedAt && pr.landedAt <= instant) changesOnMain++;
+      if (pr.openedAt && pr.mergedAt) {
+        const ms = Date.parse(pr.mergedAt) - Date.parse(pr.openedAt);
+        if (ms >= 0) openToBranch.push(ms);
+      }
+      if (pr.mergedAt && landing?.openedAt) {
+        const ms = Date.parse(landing.openedAt) - Date.parse(pr.mergedAt);
+        if (ms >= 0) waitingInBranch.push(ms);
+      }
+    } else if (pr.kind === "landing") {
+      if (
+        pr.merged &&
+        pr.kids.length === 0 &&
+        pr.mergedAt &&
+        pr.mergedAt <= instant
+      )
+        changesOnMain++;
+      if (pr.openedAt && pr.mergedAt) {
+        const ms = Date.parse(pr.mergedAt) - Date.parse(pr.openedAt);
+        if (ms >= 0) landingToMain.push(ms);
+      }
+    } else {
+      if (pr.merged && pr.mergedAt && pr.mergedAt <= instant) changesOnMain++;
+    }
+  }
+  function percentile(arr, p) {
+    if (!arr.length) return null;
+    const sorted = [...arr].sort((a, b) => a - b);
+    const idx = Math.min(
+      sorted.length - 1,
+      Math.max(0, Math.floor((sorted.length - 1) * p)),
+    );
+    return sorted[idx];
+  }
+  const summarizeStage = (arr) => ({
+    count: arr.length,
+    medianMs: percentile(arr, 0.5),
+    p90Ms: percentile(arr, 0.9),
+  });
+  const medianGateMs = percentile(gateDurations, 0.5) ?? 1800000;
 
   function usage(rows) {
     const sum = { calls: 0, unreportedFields: [], partialMissing: false };
@@ -237,8 +620,6 @@ export function frameAt(snapshot, at) {
       failures,
     };
   }
-  for (const pr of prs.values())
-    pr.failed = causes.some((cause) => pr.failures[cause]);
   function attribution(by) {
     const byModel = new Map();
     for (const pr of prs.values()) {
@@ -292,9 +673,25 @@ export function frameAt(snapshot, at) {
     missing,
     alerts,
     tokenGroups,
-    hours: bins.map(({ buckets, ...slot }) => ({
+    counters: {
+      gatesStarted,
+      gatesRunning,
+      waitingInRunBranch,
+      changesOnMain,
+    },
+    runBranches: [...runBranchMap.values()],
+    stageMedians: {
+      openToBranch: summarizeStage(openToBranch),
+      waitingInBranch: summarizeStage(waitingInBranch),
+      landingToMain: summarizeStage(landingToMain),
+    },
+    medianGateMs,
+    hours: bins.map(({ buckets: b, vendorBuckets, ...slot }) => ({
       ...slot,
-      tokens: usage(buckets),
+      tokens: usage(b),
+      byVendor: Object.fromEntries(
+        vendors.map((v) => [v, usage(vendorBuckets[v])]),
+      ),
     })),
     coordinators: attribution("coordinator"),
     writers: attribution("writer"),

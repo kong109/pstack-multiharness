@@ -314,10 +314,11 @@ if (process.versions.bun) {
     for (const url of [
       "postgres://user:sentinel@host/db",
       "postgres://user:sen@tinel@host/db",
+      "postgres://user:sen,tinel@host/db",
       "https://user:sentinel@github.com/org/repo",
       "https://token:sentinel@host",
     ]) {
-      assert.equal(scrubText(url), url.replace(/sen@?tinel/, "[REDACTED]"));
+      assert.equal(scrubText(url), url.replace(/sen[@,]?tinel/, "[REDACTED]"));
     }
     const jsonWithPortAndEmail = '{"url":"http://localhost:3000","email":"a@b.com"}';
     assert.equal(scrubText(jsonWithPortAndEmail), jsonWithPortAndEmail);

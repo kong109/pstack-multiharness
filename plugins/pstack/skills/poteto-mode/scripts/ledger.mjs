@@ -523,7 +523,15 @@ function coordinatorFor(db, writer, { runId, runsDir, parentId }) {
   if (db) {
     for (const agent of db.prepare("SELECT * FROM agents").all()) {
       const prior = byId.get(agent.agent_id);
-      if (!prior || !prior.parent_id) byId.set(agent.agent_id, agent);
+      if (!prior) {
+        byId.set(agent.agent_id, agent);
+      } else {
+        byId.set(agent.agent_id, {
+          ...prior,
+          parent_id: prior.parent_id ?? agent.parent_id,
+          coordinates: Math.max(prior.coordinates ?? 0, agent.coordinates ?? 0),
+        });
+      }
     }
   }
   const seen = new Set([writer]);

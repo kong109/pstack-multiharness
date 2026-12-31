@@ -26,7 +26,7 @@ function redact(text) {
       "$1" + replacement
     )
     .replace(
-      /(\b[a-z][\w+.-]*:\/\/[^/\s:@?#"',{}]*:)[^/\s?#"',{}]+@/gi,
+      /(\b[a-z][\w+.-]*:\/\/[^/\s:@?#"]*:)[^/\s?#"]+@/gi,
       "$1" + replacement + "@"
     )
     .replace(

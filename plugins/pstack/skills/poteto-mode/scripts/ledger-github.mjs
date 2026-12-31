@@ -405,7 +405,7 @@ function outcome({ repo, prNum }, pr, flakes, previous, fetchedAt) {
       ts: openedAt,
       ...(pr.baseBranch ? { baseBranch: pr.baseBranch } : {}),
     });
-  if (pr.gates) {
+  if (pr.gates || state !== "OPEN") {
     for (const [entryKey, event] of timeline) {
       if (event.kind === "gate_running") timeline.delete(entryKey);
     }
@@ -431,10 +431,7 @@ function outcome({ repo, prNum }, pr, flakes, previous, fetchedAt) {
       add({ kind: "gate_passed", ...details });
     } else if (conclusion === "CANCELLED") {
       add({ kind: "gate_cancelled", ...details });
-    } else if (
-      !conclusion &&
-      (status === "IN_PROGRESS" || status === "QUEUED" || status === "PENDING")
-    ) {
+    } else if (state === "OPEN" && !conclusion && status === "IN_PROGRESS") {
       add({ kind: "gate_running", ...details });
     }
   }

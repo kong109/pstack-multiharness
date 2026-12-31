@@ -244,10 +244,12 @@ function timeline(data) {
           headSha: entry.headSha,
         });
       }
-      add("pr.outcome", entry.ts ?? entry.at ?? row.fetched_at, {
-        ...entry,
-        ...pr,
-      });
+      const normalized = { ...entry, ...pr };
+      if ("startedAt" in entry) {
+        if (startIso) normalized.startedAt = startIso;
+        else delete normalized.startedAt;
+      }
+      add("pr.outcome", entry.ts ?? entry.at ?? row.fetched_at, normalized);
     }
     change(merged_at, "merge", "merged");
     if (!merged_at) change(closed_at, "close", "closed");
@@ -424,6 +426,7 @@ export function buildSnapshot({
       repo: tackle.repo,
       branch: tackle.run_branch || null,
       base: tackle.base_branch || null,
+      startedAt: safeTime(tackle.started_at),
       landingPr: landing?.pr ?? final?.pr ?? null,
       issues: Array.isArray(issues)
         ? issues.map((it) => ({

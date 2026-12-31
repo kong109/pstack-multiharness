@@ -445,4 +445,59 @@ if (process.versions.bun) {
     assert.match(html, /id="fplay"/);
     assert.doesNotMatch(html, /\.innerHTML|insertAdjacentHTML|https?:\/\//i);
   });
+
+  test("GitHub second-precision timestamps, direct issue PRs, stale running gates and landing fix links stay accurate", t => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    const gh = (m) => time(m).replace(".000Z", "Z");
+    // Direct issue PR targeting main (with GitHub timestamps lacking .000Z + a stale gate_running on merge).
+    record("pr.linked", { prNum: 5, issueNum: 3, kind: "issue", writerAgentId: "root", ts: gh(1) }, ctx);
+    record("pr.outcome", {
+      prNum: 5,
+      title: "Direct issue fix",
+      state: "MERGED",
+      openedAt: gh(1),
+      mergedAt: gh(8),
+      timeline: [
+        { kind: "opened", ts: gh(1), baseBranch: "main" },
+        { kind: "gate_passed", check: "CI", headSha: "s1", startedAt: gh(2), ts: gh(6) },
+        { kind: "gate_failed", check: "Lint", headSha: "s1", startedAt: "not-a-date", ts: gh(5) },
+        { kind: "gate_running", check: "Optional", headSha: "s1", startedAt: gh(7), ts: gh(7) },
+        { kind: "merged", ts: gh(8) },
+      ],
+    }, ctx);
+    // Legacy issue PR without baseBranch and without a tackle run.
+    record("pr.linked", { prNum: 6, issueNum: 4, kind: "issue", writerAgentId: "root", ts: gh(2) }, ctx);
+    record("pr.outcome", {
+      prNum: 6,
+      title: "Legacy issue PR",
+      state: "MERGED",
+      openedAt: gh(2),
+      mergedAt: gh(9),
+      timeline: [
+        { kind: "opened", ts: gh(2) },
+        { kind: "merged", ts: gh(9) },
+      ],
+    }, ctx);
+    // Landing PR with a round-2 fix link must stay kind === "landing".
+    record("pr.linked", { prNum: 70, round: 1, kind: "landing", branch: "tackle/fix/a", writerAgentId: "root", ts: gh(3) }, ctx);
+    record("pr.linked", { prNum: 70, round: 2, kind: "fix", writerAgentId: "root", ts: gh(4) }, ctx);
+
+    const snap = buildSnapshot(ctx);
+    const mid = frameAt(snap, time(4));
+    assert.equal(mid.counters.gatesRunning, 1);
+    assert.equal(mid.prs.get("demo/atlas#5").runningGate.check, "CI");
+
+    const end = frameAt(snap, time(10));
+    const pr5 = end.prs.get("demo/atlas#5");
+    assert.equal(pr5.gates.filter(g => g.check === "CI").length, 1);
+    assert.equal(pr5.gates.find(g => g.check === "CI").result, "S");
+    assert.equal(pr5.runningGate, null);
+    assert.equal(pr5.inRunBranch, false);
+    assert.equal(end.counters.gatesStarted, 3);
+    assert.equal(end.counters.gatesRunning, 0);
+    assert.equal(end.counters.waitingInRunBranch, 0);
+    assert.equal(end.counters.changesOnMain, 2);
+    assert.equal(end.runBranches.length, 0);
+    assert.equal(end.prs.get("demo/atlas#70").kind, "landing");
+  });
 }

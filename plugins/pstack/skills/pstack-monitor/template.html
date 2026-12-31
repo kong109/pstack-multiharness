@@ -1364,8 +1364,9 @@
             slotCache.prA.set(p.key, slotCache.prA.size);
         }
         for (const b of f.runBranches) {
-          if (!slotCache.branchC.has(b.name))
-            slotCache.branchC.set(b.name, slotCache.branchC.size);
+          const bk = (b.repo || "") + "\0" + b.name;
+          if (!slotCache.branchC.has(bk))
+            slotCache.branchC.set(bk, slotCache.branchC.size);
         }
         for (const p of prs.filter((p) => p.kind === "landing")) {
           if (!slotCache.landD.has(p.key))
@@ -1516,7 +1517,8 @@
             Date.parse(landing.openedAt) <= nowMs
           )
             continue;
-          const slot = slotCache.branchC.get(b.name) ?? 0;
+          const slot =
+            slotCache.branchC.get((b.repo || "") + "\0" + b.name) ?? 0;
           const y = R.C.y + TOP + slot * hc;
           const mergedCount = b.mergedKeys.length;
           const total = b.totalExpected;
@@ -1628,7 +1630,7 @@
               x: R.F.x + 16 + (mi % per) * 14,
               y: R.F.y + R.F.h - 16 - Math.floor(mi / per) * 14,
             };
-          } else if (pr.merged && pr.kind === "issue") {
+          } else if (pr.merged && pr.inRunBranch) {
             if (
               landing &&
               landing.openedAt &&
@@ -1654,10 +1656,12 @@
               }
             } else {
               const branch = frame.runBranches.find(
-                (b) => b.name === pr.baseBranch,
+                (b) => b.name === pr.baseBranch && (!b.repo || b.repo === pr.repo),
               );
               const slot = branch
-                ? (slotCache.branchC.get(branch.name) ?? 0)
+                ? (slotCache.branchC.get(
+                    (branch.repo || "") + "\0" + branch.name,
+                  ) ?? 0)
                 : 0;
               const bi = branch
                 ? Math.max(0, branch.mergedKeys.indexOf(pr.key))
@@ -1712,7 +1716,7 @@
             (target.st === "A" || target.st === "B") &&
             (pr.latestBad || pr.failed);
           cx.fillStyle = fill;
-          if (pr.kind === "direct") {
+          if (!pr.inRunBranch && pr.issueNum == null) {
             cx.fillRect(
               pos.x - 4.5 * scale,
               pos.y - 4.5 * scale,
@@ -2182,12 +2186,29 @@
           groups.push(og);
         }
         const directMerged = workPrs.filter(
-          (p) => !added.has(p.key) && p.merged,
+          (p) => !added.has(p.key) && p.landedAt,
         );
         if (directMerged.length) {
           const og = document.createElement("optgroup");
           og.label = "Straight to main (" + directMerged.length + ")";
           for (const pr of directMerged) {
+            added.add(pr.key);
+            const labelText =
+              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
+              (pr.title || "Pull request").slice(0, 64);
+            og.append(
+              new Option(labelText, pr.key, false, pr.key === followedKey),
+            );
+          }
+          groups.push(og);
+        }
+        const waitingBranch = workPrs.filter(
+          (p) => !added.has(p.key) && p.merged && p.inRunBranch,
+        );
+        if (waitingBranch.length) {
+          const og = document.createElement("optgroup");
+          og.label = "Waiting in run branch (" + waitingBranch.length + ")";
+          for (const pr of waitingBranch) {
             added.add(pr.key);
             const labelText =
               (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
@@ -2228,6 +2249,7 @@
       }
 
       function followPr(key, restartReplay = false) {
+        const changed = key !== followedKey;
         followedKey = key;
         const pick = $("pick");
         if (pick && key) pick.value = key;
@@ -2277,9 +2299,11 @@
           titlePrefix +
           (pr.title || "Pull request") +
           ". " +
-          (pr.landedAt || pr.merged
+          (pr.landedAt
             ? elapsed + " from opening the PR to main."
-            : "Open for " + elapsed + " so far.");
+            : pr.merged && pr.inRunBranch
+              ? elapsed + " to run branch; waiting for landing PR."
+              : "Open for " + elapsed + " so far.");
 
         const wc = writerClassFor(writerAgent);
         const dot = el("i");
@@ -2539,7 +2563,8 @@
             return li;
           }),
         );
-        followPct = restartReplay && !reducedMotion() ? 0 : 100;
+        if (restartReplay) followPct = reducedMotion() ? 100 : 0;
+        else if (changed) followPct = 100;
         updateFollowWipe();
         renderStageMedians();
       }
@@ -2608,7 +2633,7 @@
       function summaries() {
         const t = frame.totals;
         const mergesToMain = [...frame.prs.values()].filter(
-          (p) => p.merged && p.kind !== "issue",
+          (p) => p.merged && !p.inRunBranch,
         ).length;
         const headlineRepo = snapshot.run.repo ? snapshot.run.repo + " · " : "";
         const spanDays =

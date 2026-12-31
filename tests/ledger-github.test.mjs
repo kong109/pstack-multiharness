@@ -148,6 +148,22 @@ if (process.versions.bun) {
     assert.equal(passed.startedAt, at(2));
     assert.equal(passed.ts, at(6));
     assert.equal(tl.some((e) => e.kind === "queued"), true);
+
+    // Merged PRs and QUEUED-only checks must not store stale gate_running entries.
+    linkPullRequest({ ...ctx, prNum: 10 });
+    await sync(ctx, {
+      title: "Already merged with optional running check",
+      state: "MERGED",
+      baseBranch: "main",
+      openedAt: at(1),
+      mergedAt: at(5),
+      closedAt: at(5),
+      gates: [{ name: "optional-check", headSha: "m1", status: "IN_PROGRESS", startedAt: at(4) }],
+      reviews: [],
+      queue: [],
+    });
+    const mergedRow = cached(ctx).find((r) => r.pr_num === 10);
+    assert.equal(JSON.parse(mergedRow.timeline_json).some((e) => e.kind === "gate_running"), false);
   });
 
   test("first writer and nearest coordinator keep attribution across fixes and all four groupings", async (t) => {

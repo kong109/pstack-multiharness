@@ -23,7 +23,15 @@ export function frameAt(snapshot, at) {
   };
   const causes = ["gate", "review", "queue", "flaky"];
   const vendors = ["claude", "gemini", "gpt", "other"];
-  const hour = (ts) => new Date(ts).toISOString().slice(0, 13);
+  const safeMs = (value) => {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const safeIso = (value, fallback = instant) => {
+    const ms = safeMs(value);
+    return ms == null ? fallback : new Date(ms).toISOString();
+  };
+  const hour = (ts) => safeIso(ts, instant).slice(0, 13);
   function vendorOf(model, harness) {
     const text = String(model || harness || "").toLowerCase();
     if (/claude|opus|sonnet|haiku|fable/.test(text)) return "claude";
@@ -59,6 +67,7 @@ export function frameAt(snapshot, at) {
         number: row.pr_num,
         stage: 0,
         kind: "direct",
+        inRunBranch: false,
         issueNum: null,
         branch: null,
         baseBranch: null,
@@ -92,12 +101,14 @@ export function frameAt(snapshot, at) {
       if (/landing/i.test(row.kind)) {
         pr.kind = "landing";
         pr.stage = 3;
-      } else if (row.kind === "issue" || row.issue_num != null) {
-        pr.kind = "issue";
-        pr.stage = 0;
-      } else {
-        pr.kind = "direct";
-        pr.stage = 0;
+      } else if (pr.kind !== "landing" && (row.round === 1 || !pr.owner)) {
+        if (row.kind === "issue" || row.issue_num != null) {
+          pr.kind = "issue";
+          pr.stage = 0;
+        } else {
+          pr.kind = "direct";
+          pr.stage = 0;
+        }
       }
       return;
     }
@@ -129,32 +140,29 @@ export function frameAt(snapshot, at) {
       pr.merged = !!row.merged_at || status === "merged";
       pr.closed = !pr.merged && status === "closed";
       if (pr.merged) pr.stage = 5;
+      if (pr.merged || pr.closed) pr.runningGate = null;
       return;
     }
     if (kind === "open" || kind === "opened") {
       pr.openedAt ??= ts;
-      if (
-        pr.kind === "direct" &&
-        pr.baseBranch &&
-        !/^(main|master)$/i.test(pr.baseBranch)
-      )
-        pr.kind = "issue";
     }
     const isQueueCheck =
       queue || /merge[-_ ]?queue|merge_group/i.test(String(row.check ?? ""));
     if (started) {
+      const startTs = safeIso(row.startedAt, ts);
+      const startMs = safeMs(startTs);
       const existing = pr.gates.find(
         (g) =>
           g.result === "R" &&
           g.check === (row.check ?? null) &&
           g.headSha === (row.headSha ?? null) &&
-          g.startedAt === (row.startedAt ?? ts),
+          safeMs(g.startedAt) === startMs,
       );
       if (!existing) {
         const entry = {
           check: row.check ?? null,
           headSha: row.headSha ?? null,
-          startedAt: row.startedAt ?? ts,
+          startedAt: startTs,
           endAt: null,
           result: "R",
           isQueue: isQueueCheck,
@@ -183,6 +191,8 @@ export function frameAt(snapshot, at) {
     }
     if (gate) {
       const result = failed ? "F" : cancelled ? "C" : "S";
+      const startTs = safeIso(row.startedAt, ts);
+      const rowStartMs = safeMs(row.startedAt);
       let open = null;
       for (let i = pr.gates.length - 1; i >= 0; i--) {
         const g = pr.gates[i];
@@ -190,7 +200,7 @@ export function frameAt(snapshot, at) {
           g.result === "R" &&
           (g.check ?? null) === (row.check ?? null) &&
           (g.headSha ?? null) === (row.headSha ?? null) &&
-          (!row.startedAt || g.startedAt === row.startedAt)
+          (rowStartMs == null || safeMs(g.startedAt) === rowStartMs)
         ) {
           open = g;
           break;
@@ -203,13 +213,13 @@ export function frameAt(snapshot, at) {
         pr.gates.push({
           check: row.check ?? null,
           headSha: row.headSha ?? null,
-          startedAt: row.startedAt ?? ts,
+          startedAt: startTs,
           endAt: ts,
           result,
           isQueue: isQueueCheck,
           counted: true,
         });
-        const slot = bin(row.startedAt ?? ts);
+        const slot = bin(startTs);
         if (isQueueCheck) {
           const activeSpan = pr.queueSpans.findLast(
             (q) => !q.left && q.countedSlot,
@@ -372,75 +382,87 @@ export function frameAt(snapshot, at) {
         : lanes.get(agent.lane)?.kind || "active");
   }
 
-  // Link issue PRs to their run branches and landing PRs.
-  const tackleRuns = snapshot.tackleRuns ?? [];
+  // Link run-branch PRs to their run branches and landing PRs (repo-scoped and time-bound).
+  const tackleRuns = (snapshot.tackleRuns ?? []).filter(
+    (tr) => !tr.startedAt || tr.startedAt <= instant,
+  );
+  const rk = (repo, val) => (repo || "") + "\0" + val;
   const landingByBranch = new Map();
   const landingByNum = new Map();
+  const defaultBases = new Set(["main", "master"]);
   for (const pr of prs.values()) {
     if (pr.kind === "landing") {
-      if (pr.branch) landingByBranch.set(pr.branch, pr);
-      landingByNum.set(pr.number, pr);
+      if (pr.branch) landingByBranch.set(rk(pr.repo, pr.branch), pr);
+      landingByNum.set(rk(pr.repo, pr.number), pr);
     }
   }
   const branchExpected = new Map();
   for (const tr of tackleRuns) {
-    if (tr.branch)
+    if (tr.base) defaultBases.add(tr.base.toLowerCase());
+    if (tr.branch) {
+      const bKey = rk(tr.repo, tr.branch);
       branchExpected.set(
-        tr.branch,
-        Math.max(branchExpected.get(tr.branch) ?? 0, tr.issues.length),
+        bKey,
+        Math.max(branchExpected.get(bKey) ?? 0, tr.issues.length),
       );
-    if (tr.branch && tr.landingPr && landingByNum.has(tr.landingPr))
-      landingByBranch.set(tr.branch, landingByNum.get(tr.landingPr));
+      if (tr.landingPr && landingByNum.has(rk(tr.repo, tr.landingPr)))
+        landingByBranch.set(bKey, landingByNum.get(rk(tr.repo, tr.landingPr)));
+    }
   }
+  const isDefaultBase = (name) =>
+    !name || defaultBases.has(String(name).toLowerCase());
   const runBranchMap = new Map();
   for (const pr of prs.values()) {
     pr.failed = causes.some((cause) => pr.failures[cause]);
-    if (pr.kind === "issue") {
-      if (!pr.baseBranch && pr.issueNum != null) {
-        const tr = tackleRuns.find((r) =>
-          r.issues.some((it) => it.number === pr.issueNum),
-        );
-        if (tr?.branch) pr.baseBranch = tr.branch;
-      }
-      const landing = pr.baseBranch ? landingByBranch.get(pr.baseBranch) : null;
+    if (pr.kind === "landing") continue;
+    if (!pr.baseBranch && (pr.issueNum != null || pr.number != null)) {
+      const tr = tackleRuns.find(
+        (r) =>
+          (!r.repo || r.repo === pr.repo) &&
+          r.issues.some(
+            (it) =>
+              (pr.issueNum != null && it.number === pr.issueNum) ||
+              (it.pr != null && it.pr === pr.number),
+          ),
+      );
+      if (tr?.branch) pr.baseBranch = tr.branch;
+    }
+    pr.inRunBranch = Boolean(pr.baseBranch && !isDefaultBase(pr.baseBranch));
+    if (pr.inRunBranch) {
+      const bKey = rk(pr.repo, pr.baseBranch);
+      const landing = landingByBranch.get(bKey) ?? null;
       if (landing) {
         pr.landingKey = landing.key;
         if (pr.merged) landing.kids.push(pr.key);
       }
-      if (pr.baseBranch) {
-        if (!runBranchMap.has(pr.baseBranch))
-          runBranchMap.set(pr.baseBranch, {
-            name: pr.baseBranch,
-            landingKey: landing?.key ?? null,
-            prKeys: [],
-            mergedKeys: [],
-            firstMergedAt: null,
-            landingOpenedAt: landing?.openedAt ?? null,
-            totalExpected: branchExpected.get(pr.baseBranch) ?? 0,
-          });
-        const entry = runBranchMap.get(pr.baseBranch);
-        entry.prKeys.push(pr.key);
-        if (pr.merged) {
-          entry.mergedKeys.push(pr.key);
-          if (
-            pr.mergedAt &&
-            (!entry.firstMergedAt || pr.mergedAt < entry.firstMergedAt)
-          )
-            entry.firstMergedAt = pr.mergedAt;
-        }
-        entry.totalExpected = Math.max(
-          entry.totalExpected,
-          entry.prKeys.length,
-        );
+      if (!runBranchMap.has(bKey))
+        runBranchMap.set(bKey, {
+          name: pr.baseBranch,
+          repo: pr.repo,
+          landingKey: landing?.key ?? null,
+          prKeys: [],
+          mergedKeys: [],
+          firstMergedAt: null,
+          landingOpenedAt: landing?.openedAt ?? null,
+          totalExpected: branchExpected.get(bKey) ?? 0,
+        });
+      const entry = runBranchMap.get(bKey);
+      entry.prKeys.push(pr.key);
+      if (pr.merged) {
+        entry.mergedKeys.push(pr.key);
+        if (
+          pr.mergedAt &&
+          (!entry.firstMergedAt || pr.mergedAt < entry.firstMergedAt)
+        )
+          entry.firstMergedAt = pr.mergedAt;
       }
+      entry.totalExpected = Math.max(entry.totalExpected, entry.prKeys.length);
     }
   }
   for (const pr of prs.values()) {
-    if (pr.kind === "issue") {
+    if (pr.inRunBranch) {
       const landing = pr.landingKey ? prs.get(pr.landingKey) : null;
       pr.landedAt = pr.merged && landing?.merged ? landing.mergedAt : null;
-    } else if (pr.kind === "direct") {
-      pr.landedAt = pr.merged ? pr.mergedAt : null;
     } else {
       pr.landedAt = pr.merged ? pr.mergedAt : null;
     }
@@ -458,13 +480,13 @@ export function frameAt(snapshot, at) {
   for (const pr of prs.values()) {
     for (const g of pr.gates) {
       gatesStarted++;
-      if (g.result === "R") gatesRunning++;
+      if (g.result === "R" && !pr.merged && !pr.closed) gatesRunning++;
       if (g.startedAt && g.endAt && g.result !== "R") {
         const ms = Date.parse(g.endAt) - Date.parse(g.startedAt);
         if (ms > 0) gateDurations.push(ms);
       }
     }
-    if (pr.kind === "issue") {
+    if (pr.inRunBranch) {
       const landing = pr.landingKey ? prs.get(pr.landingKey) : null;
       if (
         pr.merged &&
@@ -480,8 +502,6 @@ export function frameAt(snapshot, at) {
         const ms = Date.parse(landing.openedAt) - Date.parse(pr.mergedAt);
         if (ms >= 0) waitingInBranch.push(ms);
       }
-    } else if (pr.kind === "direct") {
-      if (pr.merged && pr.mergedAt && pr.mergedAt <= instant) changesOnMain++;
     } else if (pr.kind === "landing") {
       if (
         pr.merged &&
@@ -494,6 +514,8 @@ export function frameAt(snapshot, at) {
         const ms = Date.parse(pr.mergedAt) - Date.parse(pr.openedAt);
         if (ms >= 0) landingToMain.push(ms);
       }
+    } else {
+      if (pr.merged && pr.mergedAt && pr.mergedAt <= instant) changesOnMain++;
     }
   }
   function percentile(arr, p) {

@@ -625,4 +625,29 @@ if (process.versions.bun) {
     assert.equal(after.tables.tool_calls?.length, 1);
     assert.equal(after.tables.errors?.length, 1);
   });
+
+  test("non-current Claude agents without a worktree do not guess from process.cwd() and peers respect reserved session IDs", (t) => {
+    const ctx = run(t, "codex");
+    const claudeCfg = join(ctx.worktree, "claude-cfg");
+    const dir = join(claudeCfg, "projects", process.cwd().replace(/[^a-zA-Z0-9]/g, "-"));
+    install("claude", join(dir, "unrelated.jsonl"));
+    record("agent.started", { agentId: "claude-rev", parentId: "root", harness: "claude" }, ctx);
+    collectRun({ ...ctx, env: { CLAUDE_CONFIG_DIR: claudeCfg } });
+    const rev = readRun(ctx).agents.find((a) => a.agent_id === "claude-rev");
+    assert.equal(rev.transcript_path, null);
+    assert.equal(rev.session_id, null);
+    assert.equal(readRun(ctx).usage_buckets.find((b) => b.agent_id === "claude-rev").source, "unavailable");
+
+    const shared = run(t, "claude");
+    const sharedCfg = join(shared.worktree, "claude-cfg");
+    const sharedDir = join(sharedCfg, "projects", shared.worktree.replace(/[^a-zA-Z0-9]/g, "-"));
+    const rootLog = install("claude", join(sharedDir, "owned-by-root.jsonl"));
+    record("agent.started", { agentId: "root", sessionId: "owned-by-root" }, shared);
+    record("agent.started", { agentId: "peer", parentId: "root", harness: "claude", worktree: shared.worktree }, shared);
+    collectAgent({ ...shared, agentId: "peer", env: { CLAUDE_CONFIG_DIR: sharedCfg } });
+    assert.equal(readRun(shared).agents.find((a) => a.agent_id === "peer").transcript_path, null);
+    collectAgent({ ...shared, agentId: "root", env: { CLAUDE_CONFIG_DIR: sharedCfg } });
+    assert.equal(readRun(shared).agents.find((a) => a.agent_id === "root").transcript_path, rootLog);
+    assert.equal(totals(shared).subtree.output, 21);
+  });
 }

@@ -70,7 +70,7 @@ function ownershipKey(harness, path, sessionId) {
   return `file:${path}`;
 }
 
-function discover(adapter, harness, context, item, queue, owned) {
+function discover(adapter, harness, context, item, queue, owned, reserved) {
   const id = item.agentId;
   const sessions =
     adapter?.locateSessions({
@@ -84,12 +84,21 @@ function discover(adapter, harness, context, item, queue, owned) {
   if (!item.path && session) {
     const key = ownershipKey(harness, session.path, session.sessionId);
     const owner = key && owned.get(key);
-    if (owner && owner !== id) session = null;
+    const sessionOwner =
+      !item.sessionId &&
+      session.sessionId &&
+      reserved.get(`${harness}\0${session.sessionId}`);
+    if ((owner && owner !== id) || (sessionOwner && sessionOwner !== id))
+      session = null;
   }
   const path = session?.path ?? item.path;
   const sessionId = session?.sessionId ?? item.sessionId;
   const key = ownershipKey(harness, path, sessionId);
   if (key && !owned.has(key)) owned.set(key, id);
+  if (sessionId && item.kind !== "subagent") {
+    const rkey = `${harness}\0${sessionId}`;
+    if (!reserved.has(rkey)) reserved.set(rkey, id);
+  }
   if (session)
     for (const child of sessions.filter((s) => s.agentId)) {
       if (queue.some((q) => q.agentId === child.agentId)) continue;
@@ -143,13 +152,13 @@ function collector(options) {
   const agents = new Map(data.agents.map((a) => [a.agent_id, a]));
   const currentAgentId = current.agentId ?? data.runs[0]?.root_agent_id;
   const owned = new Map();
+  const reserved = new Map();
   for (const agent of data.agents) {
-    const key = ownershipKey(
-      agent.actual_harness ?? agent.requested_harness,
-      agent.transcript_path,
-      agent.session_id
-    );
+    const h = agent.actual_harness ?? agent.requested_harness;
+    const key = ownershipKey(h, agent.transcript_path, agent.session_id);
     if (key) owned.set(key, agent.agent_id);
+    if (agent.session_id && agent.kind !== "subagent")
+      reserved.set(`${h}\0${agent.session_id}`, agent.agent_id);
   }
   const cursors = new Map(
     data.ingest_cursors.map((c) => [
@@ -197,7 +206,8 @@ function collector(options) {
         context,
         item,
         queue,
-        owned
+        owned,
+        reserved
       );
       const cursor = cursors.get([id, path].join("\n"));
       const result =

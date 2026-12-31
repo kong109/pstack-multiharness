@@ -28,19 +28,19 @@ export function ownerOrder(a, b) {
 }
 
 export function locateSessions({
-  cwd = process.cwd(),
+  cwd,
   sessionId: requestedId,
   env = process.env,
   home = homedir(),
   transcriptPath,
 } = {}) {
-  const dir = transcriptDir(
-    cwd,
-    env.CLAUDE_CONFIG_DIR || join(home, ".claude")
-  );
+  if (!transcriptPath && !cwd) return [];
   const roots = transcriptPath
     ? [transcriptPath]
-    : files(dir, 1).filter(
+    : files(
+        transcriptDir(cwd, env.CLAUDE_CONFIG_DIR || join(home, ".claude")),
+        1
+      ).filter(
         (path) =>
           path.endsWith(".jsonl") &&
           (!requestedId || basename(path, ".jsonl") === requestedId)

@@ -121,7 +121,7 @@ export async function main(argv) {
     brief: readFileSync(file, "utf8"),
   });
   await launchAgent(
-    { cwd: process.cwd() },
+    { cwd: process.cwd(), session: process.env.PSTACK_HARNESS },
     {
       kind: "t3",
       agentId: request.clientRequestId,

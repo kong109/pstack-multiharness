@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   accessSync,
   constants,
@@ -10,8 +11,162 @@ import {
   rmSync,
 } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const HOOKLESS = new Set(["grok", "kimi", "dsh", "freehand", "prime"]);
+const SESSION_DISCOVERY_MS = 24 * 3600 * 1000;
+let SqliteDatabase;
+
+function validId(value) {
+  return (
+    typeof value === "string" &&
+    /^[\w.-]+$/.test(value) &&
+    value !== "." &&
+    value !== ".."
+  );
+}
+
+function canonicalPath(dir) {
+  if (!dir) return null;
+  try {
+    return realpathSync(resolve(dir));
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function worktreeKey(cwd) {
+  if (!cwd) return null;
+  const resolved = canonicalPath(cwd);
+  const git = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: resolved,
+    encoding: "utf8",
+  });
+  if (git.status === 0 && git.stdout.trim())
+    return canonicalPath(git.stdout.trim());
+  return resolved;
+}
+
+function defaultRunsDir(env = process.env) {
+  return (
+    env.PSTACK_RUNS_DIR ||
+    join(env.HOME || homedir(), ".agents", "pstack", "runs")
+  );
+}
+
+function sameWorktree(stored, target) {
+  if (!stored || !target) return false;
+  const canon = canonicalPath(stored);
+  if (canon === target) return true;
+  if (!canon.startsWith(target + sep) && !target.startsWith(canon + sep))
+    return false;
+  return worktreeKey(canon) === target;
+}
+
+function findActiveSessionRun(
+  runsDir,
+  { cwd, harness, sessionId, byWorktree = false } = {},
+) {
+  if (!SqliteDatabase || !runsDir || !existsSync(runsDir)) return null;
+  const targetWorktree = byWorktree && cwd ? worktreeKey(cwd) : null;
+  if (!sessionId && !targetWorktree) return null;
+  const cutoff = Date.now() - SESSION_DISCOVERY_MS;
+  let entries;
+  try {
+    entries = readdirSync(runsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let bestSession = null;
+  let bestWorktree = null;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const runId = entry.name;
+    const file = join(runsDir, runId, "run.sqlite");
+    let stat;
+    try {
+      stat = lstatSync(file);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    let db;
+    try {
+      const uri = pathToFileURL(file).href + "?mode=ro";
+      try {
+        db = new SqliteDatabase(uri, { readOnly: true });
+        db.exec("PRAGMA busy_timeout = 1000; PRAGMA user_version");
+      } catch {
+        db?.close();
+        db = new SqliteDatabase(uri + "&immutable=1", { readOnly: true });
+        db.exec("PRAGMA user_version");
+      }
+      const row = db
+        .prepare(
+          `SELECT r.run_id, r.root_agent_id, r.repo, r.host, r.status,
+                  r.ended_at, r.updated_at, a.actual_harness, a.session_id,
+                  a.worktree, a.finished_at, a.updated_at AS agent_updated_at
+           FROM runs r
+           JOIN agents a ON a.agent_id = r.root_agent_id
+           WHERE r.run_id = ?`,
+        )
+        .get(runId);
+      if (
+        !row ||
+        row.status !== "active" ||
+        row.ended_at != null ||
+        row.finished_at != null
+      ) {
+        continue;
+      }
+      const stamp = Math.max(
+        Date.parse(row.updated_at) || 0,
+        Date.parse(row.agent_updated_at) || 0,
+      );
+      const candidate = {
+        v: 1,
+        runId: row.run_id,
+        agentId: row.root_agent_id,
+        parentId: null,
+        repo: row.repo,
+        host: row.host,
+        runsDir: resolve(runsDir),
+      };
+      const sameHarness =
+        !harness || !row.actual_harness || row.actual_harness === harness;
+      if (sessionId && row.session_id === sessionId && sameHarness) {
+        if (!bestSession || stamp > bestSession.stamp) {
+          bestSession = { run: candidate, stamp };
+        }
+      }
+      if (
+        targetWorktree &&
+        stamp >= cutoff &&
+        sameWorktree(row.worktree, targetWorktree)
+      ) {
+        const exactHarness = harness && row.actual_harness === harness ? 1 : 0;
+        if (
+          !bestWorktree ||
+          exactHarness > bestWorktree.exactHarness ||
+          (exactHarness === bestWorktree.exactHarness &&
+            stamp > bestWorktree.stamp)
+        ) {
+          bestWorktree = { run: candidate, stamp, exactHarness };
+        }
+      }
+    } catch {
+      // Skip unreadable, foreign or concurrently removed runs.
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+  return bestSession?.run ?? bestWorktree?.run ?? null;
+}
 
 // Probe first. The standalone ledger CLI warns if SQLite is unavailable,
 // whereas a hook must leave both of the harness's output streams alone.
@@ -20,6 +175,7 @@ export async function withLedger(action, env = process.env) {
   try {
     const { DatabaseSync } = await import("node:sqlite");
     if (typeof DatabaseSync !== "function") return;
+    SqliteDatabase = DatabaseSync;
     const ledger = await import("../skills/poteto-mode/scripts/ledger.mjs");
     return await action(ledger);
   } catch {
@@ -27,18 +183,46 @@ export async function withLedger(action, env = process.env) {
   }
 }
 
-export function currentRun(ledger, { env = process.env, cwd } = {}) {
+export function currentRun(
+  ledger,
+  {
+    env = process.env,
+    cwd = process.cwd(),
+    harness,
+    sessionId,
+    discoverSession = false,
+    lazy = false,
+  } = {},
+) {
   const run = ledger.resolveCurrentRun({ cwd, env });
-  if (!run) return;
-  if (env.PSTACK_RUN === run.runId && env.PSTACK_PARENT_ID)
-    run.parentId = env.PSTACK_PARENT_ID;
-  if (!run.agentId) {
-    const root = ledger.readRun(run).runs[0];
-    run.agentId = root?.root_agent_id;
-    run.repo ??= root?.repo;
+  if (run) {
+    if (env.PSTACK_RUN === run.runId && env.PSTACK_PARENT_ID)
+      run.parentId = env.PSTACK_PARENT_ID;
+    if (!run.agentId) {
+      const root = ledger.readRun(run).runs[0];
+      run.agentId = root?.root_agent_id;
+      run.repo ??= root?.repo;
+    }
+    run.runsDir = resolve(run.runsDir);
+    return run;
   }
-  run.runsDir = resolve(run.runsDir);
-  return run;
+  if (discoverSession) {
+    const found = findActiveSessionRun(defaultRunsDir(env), {
+      cwd,
+      harness,
+      sessionId: sessionId || env.CODEX_THREAD_ID || undefined,
+      byWorktree: true,
+    });
+    if (found) return found;
+  }
+  if (lazy && harness && HOOKLESS.has(harness)) {
+    return startSession(ledger, {
+      cwd,
+      env,
+      harness,
+      sessionId: sessionId || env.CODEX_THREAD_ID || undefined,
+    });
+  }
 }
 
 export function launchAgent(
@@ -46,14 +230,15 @@ export function launchAgent(
   agent,
 ) {
   return withLedger((ledger) => {
-    let run = parent ?? currentRun(ledger, { cwd, env });
-    if (
-      !run &&
-      session &&
-      ["grok", "kimi", "dsh", "freehand", "prime"].includes(session)
-    ) {
-      run = startSession(ledger, { cwd, env, harness: session });
-    }
+    const run =
+      parent ??
+      currentRun(ledger, {
+        cwd,
+        env,
+        harness: session,
+        discoverSession: true,
+        lazy: true,
+      });
     if (!run?.agentId || agent.agentId === run.agentId) return;
     const child = ledger.recordAgentStarted(
       {
@@ -145,19 +330,28 @@ function startSession(
     transcriptPath,
   },
 ) {
+  const worktree = worktreeKey(cwd);
   let run = currentRun(ledger, { cwd, env });
+  let existed = Boolean(run?.agentId);
+  if (!run?.agentId && sessionId) {
+    const runsDir = run?.runsDir ?? defaultRunsDir(env);
+    run = findActiveSessionRun(runsDir, {
+      cwd,
+      harness,
+      sessionId,
+      byWorktree: false,
+    });
+    existed = Boolean(run?.agentId);
+  }
   if (!run?.agentId) {
-    const runsDir =
-      run?.runsDir ??
-      env.PSTACK_RUNS_DIR ??
-      join(env.HOME || homedir(), ".agents", "pstack", "runs");
+    const runsDir = run?.runsDir ?? defaultRunsDir(env);
     // Plain chats have no controller to drain a worktree drop-box.
     mkdirSync(runsDir, { recursive: true, mode: 0o700 });
     accessSync(runsDir, constants.W_OK);
     run = ledger.startRun({
       runId: run?.runId,
       harness,
-      worktree: cwd,
+      worktree,
       runsDir,
       workflowTag: "session-only",
       writePointer: false,
@@ -166,10 +360,34 @@ function startSession(
     pruneSessions(ledger, run.runsDir, run.runId);
     if (!sessionId && !transcriptPath) return { ...run, cwd };
   }
+  let recordWorktree = worktree;
+  if (existed) {
+    try {
+      const existing = ledger
+        .readRun(run)
+        .agents.find((agent) => agent.agent_id === run.agentId);
+      if (existing?.worktree) recordWorktree = undefined;
+    } catch {
+      // Fall back to recording current worktree if the run DB is unreadable.
+    }
+  }
   ledger.recordAgentStarted(
-    { harness, sessionId, transcriptPath, host: hostname(), worktree: cwd },
+    {
+      harness,
+      sessionId,
+      transcriptPath,
+      host: hostname(),
+      ...(recordWorktree ? { worktree: recordWorktree } : {}),
+    },
     { ...run, cwd },
   );
+  if (!existed || !run.parentId) {
+    try {
+      ledger.mergeUpward({ ...run, cwd });
+    } catch {
+      // Leave writes in the leaf or drop-box if the run DB is read-only.
+    }
+  }
   return { ...run, cwd };
 }
 
@@ -214,20 +432,55 @@ export function sessionHook(harness) {
     } catch {
       // The host can invalidate a session manager while replacing a session.
     }
-    if (!sessions.has(sessionId)) {
+    const isSubagent = Boolean(options.isSubagent);
+    const cacheKey = `${isSubagent ? "sub" : "main"}:${sessionId ?? ""}`;
+    if (!sessions.has(cacheKey)) {
       sessions.set(
-        sessionId,
-        withLedger((ledger) =>
-          startSession(ledger, {
+        cacheKey,
+        withLedger((ledger) => {
+          if (isSubagent) {
+            const parent = currentRun(ledger, {
+              cwd: options.cwd,
+              discoverSession: true,
+            });
+            if (!parent?.agentId) return;
+            if (!validId(sessionId) || sessionId === parent.agentId)
+              return { ...parent, cwd: options.cwd };
+            const childCtx = {
+              ...parent,
+              agentId: sessionId,
+              parentId: parent.agentId,
+              cwd: options.cwd,
+            };
+            ledger.recordAgentStarted(
+              {
+                kind: "subagent",
+                parentId: parent.agentId,
+                harness,
+                sessionId,
+                transcriptPath,
+                host: hostname(),
+                ...(options.cwd ? { worktree: worktreeKey(options.cwd) } : {}),
+              },
+              childCtx,
+            );
+            try {
+              ledger.mergeUpward(childCtx);
+            } catch {
+              // Ignore merge failures when the child leaf lives in a drop-box.
+            }
+            return childCtx;
+          }
+          return startSession(ledger, {
             harness,
             cwd: options.cwd,
             sessionId,
             transcriptPath,
-          }),
-        ),
+          });
+        }),
       );
     }
-    const run = sessions.get(sessionId);
+    const run = sessions.get(cacheKey);
     const failure = (error) =>
       withLedger(async (ledger) =>
         recordFailure(ledger, await run, {
@@ -275,7 +528,14 @@ if (
     const input = sessionInput();
     const run = startSession(ledger, {
       harness,
-      cwd: input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd(),
+      cwd:
+        input.cwd ||
+        input.workspace ||
+        input.workspace_root ||
+        input.project_dir ||
+        input.projectDir ||
+        process.env.CLAUDE_PROJECT_DIR ||
+        process.cwd(),
       sessionId: input.session_id ?? input.sessionId,
       transcriptPath: input.transcript_path ?? input.transcriptPath,
     });

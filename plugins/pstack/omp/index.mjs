@@ -32,6 +32,7 @@ export default function pstack(omp) {
         hookName: "before_agent_start",
         cwd: ctx.cwd,
         sessionManager: ctx.sessionManager,
+        isSubagent: ctx.agent?.kind !== "main",
       },
       () => {
         if (event.systemPrompt.some((section) => section.includes(marker)))

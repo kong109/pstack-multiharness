@@ -39,8 +39,7 @@ import {
 
 const cli = Boolean(
   process.argv[1] &&
-    import.meta.url ===
-      pathToFileURL(realpathSync(resolve(process.argv[1]))).href
+  import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href
 );
 
 const TURN_START_MS = 90_000;
@@ -404,7 +403,44 @@ async function finishPane(state, deps, verdict, path = state.worktree?.path) {
       agentId: path ? undefined : ctx.agentId,
     });
     if (drained.includes(ctx.agentId)) await flush();
-    const { agents } = ledger.readRun(ctx);
+    const collectDescendants = () => {
+      const { agents } = ledger.readRun(ctx);
+      const descendants = new Set();
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const row of agents) {
+          if (
+            row.agent_id !== ctx.agentId &&
+            !descendants.has(row.agent_id) &&
+            (row.parent_id === ctx.agentId || descendants.has(row.parent_id))
+          ) {
+            descendants.add(row.agent_id);
+            grew = true;
+          }
+        }
+      }
+      return { agents, descendants };
+    };
+    let { agents, descendants } = collectDescendants();
+    if (!path) {
+      const drainedChildren = new Set();
+      for (;;) {
+        let progressed = false;
+        for (const childId of descendants) {
+          if (drainedChildren.has(childId)) continue;
+          drainedChildren.add(childId);
+          try {
+            if (ledger.drainDropBoxes({ ...ctx, agentId: childId }).length)
+              progressed = true;
+          } catch {
+            /* Ignore missing or unreachable descendant drop-box. */
+          }
+        }
+        if (!progressed) break;
+        ({ agents, descendants } = collectDescendants());
+      }
+    }
     const pane = agents.find((row) => row.agent_id === ctx.agentId);
     if (!pane?.finished_at || (verdict && pane.verdict !== verdict)) {
       const outcome =
@@ -417,10 +453,9 @@ async function finishPane(state, deps, verdict, path = state.worktree?.path) {
     }
     // collectAgent can discover new native descendants. Their records live
     // in separate leaves, so rolling up the pane alone would miss them.
-    for (const child of agents) {
-      if (child.agent_id === ctx.agentId) continue;
+    for (const childId of descendants) {
       try {
-        ledger.mergeUpward({ ...ctx, agentId: child.agent_id });
+        ledger.mergeUpward({ ...ctx, agentId: childId });
       } catch {
         /* A remote descendant may only exist in the merged run. */
       }
@@ -472,6 +507,19 @@ async function releaseLane(
     };
   }
   if (discard) {
+    if (actualPath) {
+      const box = join(actualPath, ".pstack", "leaves");
+      try {
+        const stat = lstatSync(box, { throwIfNoEntry: false });
+        if (stat?.isDirectory() && readdirSync(box).length > 0) {
+          console.error(
+            `pstack ledger: discarding worktree with undrained drop-box leaves in ${box}`
+          );
+        }
+      } catch {
+        /* Ignore unreadable drop-box during discard. */
+      }
+    }
     const r = await runLane(
       ["remove", "--force", "--keep-branch", handle],
       repo,

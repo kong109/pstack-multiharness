@@ -69,15 +69,23 @@ export default {
       for (const skill of skills) if (!editor.get(skill.id)) editor.add(skill);
     });
     const hook = sessionHook("opencode");
-    await ctx.session.hook("context", (event) =>
-      hook(
+    await ctx.session.hook("context", async (event) => {
+      let session;
+      let getError;
+      try {
+        session = await ctx.session.get({ sessionID: event.sessionID });
+      } catch (error) {
+        getError = error;
+      }
+      return hook(
         {
           hookName: "context",
-          sessionId: event.sessionID,
+          sessionId: getError ? undefined : event.sessionID,
           cwd: ctx.directory,
+          isSubagent: Boolean(session?.parentID || getError),
         },
         async () => {
-          const session = await ctx.session.get({ sessionID: event.sessionID });
+          if (getError) throw getError;
           if (session.parentID || !hookEnabled()) return;
           const installed = new Map(
             (await ctx.skill.list()).data.map((skill) => [
@@ -89,8 +97,8 @@ export default {
             return;
           event.system.push({ type: "text", text: mandate });
         },
-      ),
-    );
+      );
+    });
     // Last, so a failure here cannot cost the routing hook. The agent editor has
     // no add: update creates an agent it does not have yet, as a primary agent
     // with allow-all permissions. OpenCode applies opencode.json after plugins,

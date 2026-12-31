@@ -93,7 +93,18 @@ export function withLaneMap(ctx, options) {
   const { env = ctx.env ?? process.env, cwd = ctx.cwd, pane } = options;
   const lane = !Object.hasOwn(options, "pane");
   const parent =
-    lane && withLedger((ledger) => currentRun(ledger, { env, cwd }), env);
+    lane &&
+    withLedger(
+      (ledger) =>
+        currentRun(ledger, {
+          env,
+          cwd,
+          harness: options.session,
+          discoverSession: true,
+          lazy: true,
+        }),
+      env
+    );
 
   // Lane resolves the handle and destination after loading the config.
   // Its post_create environment has both for each item of a batch.

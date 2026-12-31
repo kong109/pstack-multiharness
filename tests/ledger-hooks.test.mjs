@@ -771,4 +771,265 @@ if (process.versions.bun) {
       },
     );
   }
+
+  test("Pi, OpenCode and OMP subagent hooks never overwrite their parent or spawn orphan runs", (t) => {
+    const f = fixture(t);
+    const fakeBun = `globalThis.Bun = { YAML: { parse: () => ({ name: "x", description: "x" }) } };`;
+    const code = `
+      ${fakeBun}
+      import { sessionHook } from ${JSON.stringify(pathToFileURL(join(plugin, "hooks/ledger-hook.mjs")).href)};
+      import opencode from ${JSON.stringify(pathToFileURL(join(plugin, "opencode/index.js")).href)};
+      import omp from ${JSON.stringify(pathToFileURL(join(plugin, "omp/index.mjs")).href)};
+      const ocHooks = {};
+      await opencode.setup({
+        directory: ${JSON.stringify(f.cwd)},
+        skill: { transform: async () => {}, list: async () => ({ data: [] }) },
+        agent: { transform: async () => {} },
+        session: {
+          hook: async (name, fn) => { ocHooks[name] = fn; },
+          get: async ({ sessionID }) =>
+            sessionID === "oc-child" ? { id: sessionID, parentID: "oc-parent" } : { id: sessionID },
+        },
+      });
+      await ocHooks.context({ sessionID: "oc-child", system: [] });
+      let ompHandler;
+      omp({ on: (_name, fn) => { ompHandler = fn; } });
+      ompHandler(
+        { systemPrompt: [] },
+        {
+          cwd: ${JSON.stringify(f.cwd)},
+          agent: { kind: "sub" },
+          sessionManager: { getSessionId: () => "omp-child" },
+        },
+      );
+      await sessionHook("pi")(
+        {
+          hookName: "session_start",
+          cwd: ${JSON.stringify(f.cwd)},
+          isSubagent: true,
+          sessionManager: {
+            getSessionId: () => "pi-orphan",
+            getSessionFile: () => "/tmp/pi-orphan.jsonl",
+          },
+        },
+        async () => {},
+      );
+    `;
+    assert.equal(
+      command(process.execPath, ["--input-type=module", "-e", code], f),
+      "",
+    );
+    assert.equal(existsSync(f.runsDir) ? readdirSync(f.runsDir).length : 0, 0);
+
+    const root = f.root();
+    const tracked = `
+      ${fakeBun}
+      import { sessionHook } from ${JSON.stringify(pathToFileURL(join(plugin, "hooks/ledger-hook.mjs")).href)};
+      import opencode from ${JSON.stringify(pathToFileURL(join(plugin, "opencode/index.js")).href)};
+      import omp from ${JSON.stringify(pathToFileURL(join(plugin, "omp/index.mjs")).href)};
+      const piHook = sessionHook("pi");
+      await piHook(
+        {
+          hookName: "session_start",
+          cwd: ${JSON.stringify(f.cwd)},
+          isSubagent: false,
+          sessionManager: {
+            getSessionId: () => "pi-parent",
+            getSessionFile: () => "/tmp/pi-parent.jsonl",
+          },
+        },
+        async () => {},
+      );
+      await piHook(
+        {
+          hookName: "session_start",
+          cwd: ${JSON.stringify(f.cwd)},
+          isSubagent: true,
+          sessionManager: {
+            getSessionId: () => "pi-child",
+            getSessionFile: () => "/tmp/pi-child.jsonl",
+          },
+        },
+        async () => {},
+      );
+      const ocHooks = {};
+      await opencode.setup({
+        directory: ${JSON.stringify(f.cwd)},
+        skill: { transform: async () => {}, list: async () => ({ data: [] }) },
+        agent: { transform: async () => {} },
+        session: {
+          hook: async (name, fn) => { ocHooks[name] = fn; },
+          get: async ({ sessionID }) => ({ id: sessionID, parentID: "pi-parent" }),
+        },
+      });
+      await ocHooks.context({ sessionID: "oc-child", system: [] });
+      let ompHandler;
+      omp({ on: (_name, fn) => { ompHandler = fn; } });
+      ompHandler(
+        { systemPrompt: [] },
+        {
+          cwd: ${JSON.stringify(f.cwd)},
+          agent: { kind: "sub" },
+          sessionManager: { getSessionId: () => "omp-child" },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 50));
+    `;
+    assert.equal(
+      command(process.execPath, ["--input-type=module", "-e", tracked], f),
+      "",
+    );
+    const byId = new Map(
+      ledger.readRun(root).agents.map((row) => [row.agent_id, row]),
+    );
+    assert.equal(byId.get("root").session_id, "pi-parent");
+    assert.equal(byId.get("root").transcript_path, "/tmp/pi-parent.jsonl");
+    assert.equal(byId.get("pi-child").parent_id, "root");
+    assert.equal(byId.get("pi-child").transcript_path, "/tmp/pi-child.jsonl");
+    assert.equal(byId.get("oc-child").parent_id, "root");
+    assert.equal(byId.get("omp-child").parent_id, "root");
+  });
+
+  test("auto-started sessions are discovered by panes, lanes and T3 tasks and reused on compact/resume", async (t) => {
+    const f = fixture(t);
+    session(f, { session_id: "lead-session" });
+    session(f, { session_id: "lead-session" });
+    const runIds = readdirSync(f.runsDir);
+    assert.equal(runIds.length, 1);
+    const [runId] = runIds;
+
+    const deps = mux(f);
+    const opened = await panes.launch(
+      { ...launchOptions(f), session: "codex", access: "write" },
+      deps,
+    );
+    assert.equal(deps.pane.env.PSTACK_RUN, runId);
+    const lane = addLane(f, "auto-lane");
+    assert.equal(
+      ledger.resolveCurrentRun({ cwd: lane, env: f.env }).runId,
+      runId,
+    );
+    const t3Out = JSON.parse(
+      command(
+        process.execPath,
+        [
+          join(scripts, "t3-task.mjs"),
+          "--name",
+          "t3-auto",
+          "--harness",
+          "codex",
+          "--model",
+          "model",
+          "--effort",
+          "high",
+          "--brief",
+          f.brief,
+        ],
+        f,
+      ),
+    );
+    await panes.close("seat", {}, deps);
+    assert.equal(readdirSync(f.runsDir).length, 1);
+    const agents = ledger.readRun({ runId, runsDir: f.runsDir }).agents;
+    const rootId = ledger.readRun({ runId, runsDir: f.runsDir }).runs[0]
+      .root_agent_id;
+    assert(
+      agents.some(
+        (a) => a.kind === "pane" && a.parent_id === rootId && a.finished_at,
+      ),
+    );
+    assert(
+      agents.some((a) => a.agent_id === "auto-lane" && a.parent_id === rootId),
+    );
+    assert(
+      agents.some(
+        (a) => a.agent_id === t3Out.clientRequestId && a.parent_id === rootId,
+      ),
+    );
+  });
+
+  test("two hookless panes launched from one checkout share a single lazily started run", async (t) => {
+    const f = fixture(t);
+    const deps1 = mux(f);
+    const deps2 = mux(f);
+    await panes.launch(
+      { ...launchOptions(f), name: "k1", session: "kimi" },
+      deps1,
+    );
+    await panes.launch(
+      { ...launchOptions(f), name: "k2", session: "kimi" },
+      deps2,
+    );
+    assert.equal(readdirSync(f.runsDir).length, 1);
+    assert.equal(deps1.pane.env.PSTACK_RUN, deps2.pane.env.PSTACK_RUN);
+    await panes.close("k1", {}, deps1);
+    await panes.close("k2", {}, deps2);
+  });
+
+  test("closing an in-place pane drains its own descendants without touching sibling drop-boxes", async (t) => {
+    const f = fixture(t);
+    const root = f.root();
+    const depsA = mux(f);
+    const depsB = mux(f);
+    await panes.launch({ ...launchOptions(f), name: "pane-a" }, depsA);
+    await panes.launch({ ...launchOptions(f), name: "pane-b" }, depsB);
+    const idA = depsA.pane.env.PSTACK_AGENT_ID;
+    const idB = depsB.pane.env.PSTACK_AGENT_ID;
+    const childA = "nested-a-child";
+    ledger.recordAgentStarted(
+      { kind: "subagent", parentId: idA },
+      { ...root, agentId: childA, parentId: idA, cwd: f.cwd },
+    );
+    const sandbox = { ...root, runsDir: join(f.dir, "sandbox") };
+    const box = join(f.cwd, ".pstack", "leaves");
+    mkdirSync(box, { recursive: true });
+    ledger.recordAgentStarted(
+      { kind: "subagent", parentId: idA },
+      { ...sandbox, agentId: childA, parentId: idA, cwd: f.cwd },
+    );
+    ledger.recordError(
+      { category: "tool", messagePreview: "nested-error" },
+      { ...sandbox, agentId: childA, parentId: idA, cwd: f.cwd },
+    );
+    renameSync(
+      ledger.leafDbPath(root.runId, childA, sandbox),
+      join(box, childA + ".sqlite"),
+    );
+    ledger.recordAgentStarted(
+      { kind: "pane", parentId: root.agentId },
+      { ...sandbox, agentId: idB, parentId: root.agentId, cwd: f.cwd },
+    );
+    ledger.recordError(
+      { category: "tool", messagePreview: "sibling-error" },
+      { ...sandbox, agentId: idB, parentId: root.agentId, cwd: f.cwd },
+    );
+    renameSync(
+      ledger.leafDbPath(root.runId, idB, sandbox),
+      join(box, idB + ".sqlite"),
+    );
+
+    await panes.close("pane-a", {}, depsA);
+    assert(!existsSync(join(box, childA + ".sqlite")));
+    assert(existsSync(join(box, idB + ".sqlite")));
+    assert.deepEqual(
+      dbRows(
+        ledger.runDbPath(root.runId, f),
+        "SELECT message_preview FROM errors",
+      ),
+      [{ message_preview: "nested-error" }],
+    );
+
+    await panes.close("pane-b", {}, depsB);
+    assert(!existsSync(join(box, idB + ".sqlite")));
+    assert.deepEqual(
+      dbRows(
+        ledger.runDbPath(root.runId, f),
+        "SELECT message_preview FROM errors ORDER BY message_preview",
+      ),
+      [
+        { message_preview: "nested-error" },
+        { message_preview: "sibling-error" },
+      ],
+    );
+  });
 }

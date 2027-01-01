@@ -19,7 +19,9 @@ export function openCodeModelNamesSection(models) {
     "instruction only when it identifies a configured model. The `subagent` input has no separate effort field; " +
     "use a listed `#variant` when requested. Omit `model` for `inherit-parent` or `auto`.\n" +
     "- For diverse-model panels, use different available providers only when the user requests those models. " +
-    "Otherwise inherit and state that model diversity was not established.\n\n" +
+    "Otherwise inherit and state that model diversity was not established.\n" +
+    '- Before dispatching a role, resolve the active sheet with `node /path/to/poteto-mode/scripts/resolve-models.mjs --session opencode --active "<role>" "<defaults>"`. ' +
+    "If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local OpenCode model.\n\n" +
     "Use the `models` command to inspect configured models before writing the sheet."
   );
 }

@@ -69,6 +69,8 @@ export function piModelNamesSection(models) {
     `parent's current model. Diverse-model panels (${panelSkills(models)}) ` +
     "stay diverse only while their aliases resolve to distinct models. If one model family is all you can reach, " +
     "vary the reasoning effort and note in the verdict that diversity was reduced.\n\n" +
+    'Before dispatching a role, resolve the active sheet with `node /path/to/poteto-mode/scripts/resolve-models.mjs --session pi --active "<role>" "<defaults>"`. ' +
+    "If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local Pi model.\n\n" +
     "`/setup-pstack` writes the configured model list. On Pi, keep the aliases and remap them with `pi models:`."
   );
 }

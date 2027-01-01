@@ -12,6 +12,19 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "spawn_agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-foreign-dispatch.mjs\" codex",
+            "commandWindows": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-foreign-dispatch.mjs\" codex",
+            "statusMessage": "Checking pstack model routing"
+          }
+        ]
+      }
     ]
   }
 }

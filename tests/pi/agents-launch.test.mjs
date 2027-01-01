@@ -273,6 +273,45 @@ describe("model resolution", () => {
     expect(w.invocations()).toEqual([]);
   });
 
+  test("blocks foreign-harness roles before launching a Pi child while allowing native aliases", async () => {
+    const { w, pi, ctx } = setup({ sheet: "feature, refactoring: gpt-6.3-astra@max\nbug-fix: opus\n" });
+    const err = await pi.call("agent", { description: "[feature] Implement widget", prompt: "Build it." }, ctx).catch((e) => e);
+    expect(err.message).toContain("foreign-harness guard");
+    expect(err.message).toContain("--harness codex --model gpt-6.3-astra --effort max");
+    expect(w.invocations()).toEqual([]);
+
+    // Pi's documented numbered-writer prefix (PR #N / Issue #N) still triggers the guard.
+    const prErr = await pi.call("agent", { description: "PR #503 [feature] Build guard", prompt: "Build it." }, ctx).catch((e) => e);
+    expect(prErr.message).toContain("foreign-harness guard");
+    expect(w.invocations()).toEqual([]);
+
+    await pi.call("agent", { description: "Issue #12 [bug-fix] Fix parser", prompt: "Fix it.", model: "opus" }, ctx);
+    expect(w.invocations().map(modelOf)).toEqual(["anthropic/fixture-opus"]);
+
+    // Legacy project `.claude/pstack-models.md` overrides the user sheet for both Pi and the guard.
+    mkdirSync(join(w.cwd, ".claude"), { recursive: true });
+    writeFileSync(join(w.cwd, ".claude", "pstack-models.md"), "bug-fix: gpt-6.3-astra@max\n");
+    const legacyErr = await pi.call("agent", { description: "[bug-fix] Legacy sheet", prompt: "Fix it." }, ctx).catch((e) => e);
+    expect(legacyErr.message).toContain("foreign-harness guard");
+    expect(legacyErr.message).toContain("--harness codex");
+    expect(w.invocations().length).toBe(1);
+  });
+
+  test("enforces the main checkout's .pstack/models.md from a linked worktree over a conflicting user sheet", async () => {
+    const { w, pi, ctx } = setup({ sheet: "feature, refactoring: opus\n" });
+    gitRepo(w.cwd);
+    mkdirSync(join(w.cwd, ".pstack"), { recursive: true });
+    writeFileSync(join(w.cwd, ".pstack", "models.md"), "feature, refactoring: gpt-6.3-astra@max\n");
+    const wt = join(w.cwd, "..", "linked-wt");
+    expect(spawnSync("git", ["-C", w.cwd, "worktree", "add", "-q", "-b", "linked-wt", wt]).status).toBe(0);
+
+    const wtCtx = { ...ctx, cwd: wt };
+    const err = await pi.call("agent", { description: "[feature] Linked worktree", prompt: "Build it." }, wtCtx).catch((e) => e);
+    expect(err.message).toContain("foreign-harness guard");
+    expect(err.message).toContain("--harness codex --model gpt-6.3-astra --effort max");
+    expect(w.invocations()).toEqual([]);
+  });
+
   test("the agent host comes from the sheet committed in the agent's working directory", async () => {
     const { w, pi, ctx } = setup({ sheet: "pi agent host: hc\n" });
     mkdirSync(join(w.cwd, ".claude"));

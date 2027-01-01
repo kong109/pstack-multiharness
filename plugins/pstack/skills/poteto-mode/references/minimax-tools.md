@@ -1,6 +1,6 @@
 # MiniMax Code tool mapping for pstack
 
-MiniMax Code loads the pstack Claude Code plugin through its Claude Code reader: the skills, the four plugin agents, and the `SessionStart` hook. The model sees MiniMax Code's own tools, so resolve each Claude tool a skill names here.
+MiniMax Code loads the pstack Claude Code plugin through its Claude Code reader: the skills, the four plugin agents, the `SessionStart` hook, and the `PreToolUse` foreign-harness dispatch guard. The model sees MiniMax Code's own tools, so resolve each Claude tool a skill names here.
 
 ## Tool actions
 
@@ -47,11 +47,13 @@ Skills name Claude Code model aliases in their Models sections. Those aliases ar
 - Roles that default to the strongest model (`coordinators`, `strongest judgment`): the strongest model the user chose.
 - Diverse-model panels (`arena`, `reduce`, `interrogate`): the adversarial signal comes from model diversity, so fill a panel from distinct providers. If only one model family is reachable, vary reasoning effort and note in the verdict that diversity was reduced.
 
+Before dispatching a role, resolve the active sheet with `node /path/to/poteto-mode/scripts/resolve-models.mjs --session minimax --active "<role>" "<defaults>"`. If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local MiniMax Code model.
+
 `/setup-pstack` writes the configured model list. On MiniMax Code, list the models with `mcode provider list` or the `model` slash command and write only keys they show.
 
 ## Session routing hook
 
-MiniMax Code runs the Claude Code plugin's `SessionStart` hook through its Claude Code reader. The hook finds `MINIMAX_PLUGIN_ROOT` in its environment and injects the poteto-mode mandate in MiniMax Code wording, which points here. It reads `session hook` from the MiniMax Code sheet, at the path in [setup-pstack's runtime table](../../setup-pstack/references/runtimes.md); `session hook: off` disables injection. MiniMax Code passes hooks and the `bash` tool a fixed set of environment variables that leaves out `MINIMAX_DATA_DIR`, so pstack keeps the sheet at `~/.minimax/pstack-models.md` even when the data directory moves. The hook is a POSIX `sh` script, and it is untested on Windows.
+MiniMax Code runs the Claude Code plugin's `SessionStart` hook through its Claude Code reader. The hook finds `MINIMAX_PLUGIN_ROOT` in its environment and injects the poteto-mode mandate in MiniMax Code wording, which points here. It also loads `PreToolUse` (`guard-foreign-dispatch.mjs`), which auto-detects `MINIMAX_PLUGIN_ROOT` so native MiniMax multi-provider models run through `task` while explicit `->harness` entries are blocked and routed to `foreign-harness.md`. It reads `session hook` from the MiniMax Code sheet, at the path in [setup-pstack's runtime table](../../setup-pstack/references/runtimes.md); `session hook: off` disables injection. MiniMax Code passes hooks and the `bash` tool a fixed set of environment variables that leaves out `MINIMAX_DATA_DIR`, so pstack keeps the sheet at `~/.minimax/pstack-models.md` even when the data directory moves. The hook is a POSIX `sh` script, and it is untested on Windows.
 
 A skills-only installation does not include the hook. Request `poteto-mode` explicitly or add a standing instruction to `AGENTS.md` in that case.
 

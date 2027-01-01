@@ -3,14 +3,24 @@ import { code, PLUGIN } from "../plugin.mjs";
 import { OFF_CASES, panelSkills, READ_SHEET_SH, roleSkills, SESSION_START_SH, tierRoles, WINDOWS_OFF_CASES } from "./shared.mjs";
 
 const agyScript = "hooks/session-start.sh";
+const agyGuardScript = "hooks/guard-foreign-dispatch.mjs";
 // sh treats the fallback as a comment. cmd suppresses the launch error and
 // reaches Git, which adds its bundled sh to PATH on Windows. An explicit Git
 // directory keeps a shell alias in the plugin root, even inside a checkout.
 // The alias's ! needs cmd's default of delayed expansion off.
 const agyUnixCommand = `./${agyScript} agy`;
 const agyCommand = `${agyUnixCommand} # 2>NUL || git --git-dir=.git -c alias.pstack-session-start=!sh pstack-session-start ${agyUnixCommand}`;
+const agyGuardCommand = `node ./${agyGuardScript} agy # 2>NUL || node ${agyGuardScript} agy`;
 export const AGY_HOOKS = {
-  "pstack-routing": { SessionStart: [{ type: "command", command: agyCommand }] },
+  "pstack-routing": {
+    SessionStart: [{ type: "command", command: agyCommand }],
+    PreToolUse: [
+      {
+        matcher: "invoke_subagent",
+        hooks: [{ type: "command", command: agyGuardCommand }],
+      },
+    ],
+  },
 };
 
 export function validateAgyManifest(manifest, { claude, read, statOf, checkExecutable = true, exclude = [] }) {
@@ -22,12 +32,13 @@ export function validateAgyManifest(manifest, { claude, read, statOf, checkExecu
   if (manifest.logo && !statOf(manifest.logo)?.isFile()) throw new Error(`${at}: ${manifest.logo} is not a file in the plugin`);
   const hooksFile = `${PLUGIN}/hooks.json`;
   if (!isDeepStrictEqual(JSON.parse(read(hooksFile)), AGY_HOOKS)) {
-    throw new Error(`${hooksFile}: expected pstack-routing.SessionStart to run ${agyCommand}`);
+    throw new Error(`${hooksFile}: expected pstack-routing.SessionStart and PreToolUse hooks`);
   }
   const script = statOf(agyScript);
   if (!script?.isFile()) throw new Error(`${hooksFile}: ${agyScript} is not a file in the plugin`);
   if (checkExecutable && !(script.mode & 0o111)) throw new Error(`${hooksFile}: ${agyScript} is not executable`);
-  for (const rel of [manifest.logo, "hooks.json", agyScript].filter(Boolean)) {
+  if (!statOf(agyGuardScript)?.isFile()) throw new Error(`${hooksFile}: ${agyGuardScript} is not a file in the plugin`);
+  for (const rel of [manifest.logo, "hooks.json", agyScript, agyGuardScript].filter(Boolean)) {
     const top = rel.split("/")[0];
     if (exclude.includes(top)) {
       throw new Error(`${at}: required path "${rel}" sits under excluded top-level entry "${top}"`);

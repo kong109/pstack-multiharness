@@ -226,7 +226,7 @@ export function findSheet({ session = "claude", cwd = process.cwd(), env = proce
   return { path, scope: path === null ? null : projects.includes(path) ? "project" : "user", checked };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
   let worker;
   try {
     const { values, positionals } = parseArgs({ allowPositionals: true, options: {

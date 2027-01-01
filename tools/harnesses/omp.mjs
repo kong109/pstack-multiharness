@@ -24,7 +24,9 @@ export function ompModelNamesSection() {
     "`omp config`. Ask which available models the user wants for routine, worker and demanding roles. Configure " +
     "OMP's own `modelRoles` and `task.agentModelOverrides` through its configuration interface, preserving unrelated " +
     "settings. Use only models listed by the active installation; do not copy Claude model aliases into OMP. " +
-    "If the available agent roster cannot select distinct models for a requested panel, report that limitation."
+    "If the available agent roster cannot select distinct models for a requested panel, report that limitation. " +
+    'Before dispatching a role, resolve the active sheet with `node "$(realpath skill://poteto-mode)/scripts/resolve-models.mjs" --session omp --active "<role>" "<defaults>"`. ' +
+    "If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local OMP model."
   );
 }
 

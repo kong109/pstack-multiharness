@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -91,7 +91,7 @@ function canonicalRole(raw) {
 
 function bracketTag(text) {
   if (typeof text !== "string") return null;
-  const match = /^\s*\[([^\]]+)\]/.exec(text);
+  const match = /^\s*(?:(?:pr|issue)[ #/-]*[1-9]\d*[\s:,-]*)?\[([^\]]+)\]/i.exec(text);
   return match ? canonicalRole(match[1]) : null;
 }
 
@@ -126,9 +126,9 @@ export function extractRole({
       return "thermos reviewers";
   }
   if (typeof prompt === "string") {
-    if (/poteto-mode\/references\/agents\/comment-sicko\.md/i.test(prompt))
+    if (/\b(?:read|follow|load)\b[^\n]*poteto-mode\/references\/agents\/comment-sicko\.md/i.test(prompt))
       return "no-comments reviewer";
-    if (/thermo-nuclear-(?:code-quality-)?review\/SKILL\.md/i.test(prompt))
+    if (/\b(?:read|follow|load)\b[^\n]*thermo-nuclear-(?:code-quality-)?review\/SKILL\.md/i.test(prompt))
       return "thermos reviewers";
   }
   return null;
@@ -200,6 +200,8 @@ export function checkNativeDispatch({
   model,
   toolName = "subagent",
   piAliases,
+  sheetText: providedSheetText,
+  sheetPath: providedSheetPath,
   env = process.env,
   home = homedir(),
 } = {}) {
@@ -214,6 +216,7 @@ export function checkNativeDispatch({
     subagentType,
   });
 
+  let resolvedExplicit = null;
   if (typeof model === "string" && model.trim()) {
     const trimmed = model.trim();
     const base = trimmed.split("@")[0];
@@ -239,22 +242,30 @@ export function checkNativeDispatch({
             }),
           };
         }
+        resolvedExplicit = { raw: trimmed, resolved };
       } catch {
         // Leave unknown/native model strings to the host tool's own validator.
       }
+    } else {
+      resolvedExplicit = { raw: trimmed, resolved: { model: base, effort: null } };
     }
   }
 
   if (!matchedRole) return { allow: true };
 
-  let found;
-  try {
-    found = findSheet({ session: runtime, cwd, env, home });
-  } catch {
-    return { allow: true };
+  let sheetText = typeof providedSheetText === "string" ? providedSheetText : null;
+  let sheetPath = providedSheetPath ?? "the active pstack model sheet";
+  if (sheetText === null) {
+    let found;
+    try {
+      found = findSheet({ session: runtime, cwd, env, home });
+    } catch {
+      return { allow: true };
+    }
+    if (!found?.path) return { allow: true };
+    sheetPath = found.path;
+    sheetText = readSheetText(found.path);
   }
-  if (!found?.path) return { allow: true };
-  const sheetText = readSheetText(found.path);
   if (!sheetText) return { allow: true };
 
   let entries;
@@ -296,13 +307,37 @@ export function checkNativeDispatch({
     return {
       allow: false,
       role: matchedRole,
-      sheetPath: found.path,
+      sheetPath,
       resolved: foreignEntries,
       reason: formatDenyReason({
         session: runtime,
         toolName,
         role: matchedRole,
-        sheetPath: found.path,
+        sheetPath,
+        entries: foreignEntries,
+        cwd,
+      }),
+    };
+  }
+  if (
+    foreignEntries.length > 0 &&
+    nativeEntries.length > 0 &&
+    resolvedExplicit?.resolved?.model &&
+    resolvedExplicit.resolved.model !== "inherit" &&
+    nativeEntries.every((entry) => entry.model !== null && entry.model !== "inherit") &&
+    !nativeEntries.some((entry) => entry.model === resolvedExplicit.resolved.model)
+  ) {
+    return {
+      allow: false,
+      role: matchedRole,
+      sheetPath,
+      resolved: foreignEntries,
+      reason: formatDenyReason({
+        session: runtime,
+        toolName,
+        role: matchedRole,
+        explicitModel: resolvedExplicit.raw,
+        sheetPath,
         entries: foreignEntries,
         cwd,
       }),
@@ -365,7 +400,7 @@ export function evaluateHookPayload(runtime, payload, { env = process.env, home 
     cwd,
     description: args.description,
     prompt: args.prompt,
-    subagentType: args.subagent_type ?? args.agent_type,
+    subagentType: args.subagent_type ?? args.agent_type ?? args.agent_name,
     model: args.model,
     toolName,
     env,
@@ -416,6 +451,7 @@ function main() {
 
 if (
   process.argv[1] &&
+  existsSync(process.argv[1]) &&
   import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href
 ) {
   main();

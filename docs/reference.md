@@ -205,6 +205,10 @@ To turn off automatic routing, run `setup-pstack` or write `session hook: off` i
 
 Skills-only installs and other runtimes do not include these integrations. Request `poteto-mode` explicitly, or add a standing instruction to the runtime's instruction file.
 
+### Foreign-harness dispatch guard
+
+Claude Code (and MiniMax Code via `MINIMAX_PLUGIN_ROOT`), Codex, Antigravity (`agy`), Pi, OMP, and OpenCode 2 enforce active model-sheet routing before native subagent dispatch through [`guard-foreign-dispatch.mjs`](../plugins/pstack/hooks/guard-foreign-dispatch.mjs). When a role tag (`[feature]`, `PR #N [feature]`, `Role: ...`, or an implicit reviewer agent) or an explicit `model` argument resolves via `resolve-models.mjs` to another harness — or to a specific model the host's native subagent tool cannot select, such as Gemini 4 models on Antigravity — the guard denies the native tool call and prints the `foreign-harness.md` path and `pane-agent.mjs launch` command instead of allowing silent fallback to the session model. Set `PSTACK_FOREIGN_GUARD=off` in the environment to bypass the guard for debugging or intentional native overrides.
+
 ### Shared skills installation
 
 Use this path for Prime Agent, Gemini CLI, DeepSeek Harness, or a skills-only Codex installation. From the checkout, run `node installer/bin/open-pstack.mjs --only skills`, which links each skill into `~/.agents/skills/` from the copy [open-pstack](#install-with-open-pstack) stages. Or run the script under [Other harnesses](../README.md#other-harnesses) in the README, which clones the repository and links its skills from the clone.

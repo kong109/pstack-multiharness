@@ -61,6 +61,8 @@ function runGuard(runtime, payload, { home, env = {} } = {}) {
 describe("extractRole", () => {
   test("extracts canonical roles from bracket tags, direct role, prompt headers, and agent types", () => {
     expect(extractRole({ description: "[feature] Implement widget" })).toBe("feature, refactoring");
+    expect(extractRole({ description: "PR #503 [feature] Build guard" })).toBe("feature, refactoring");
+    expect(extractRole({ description: "Issue #12 [bug-fix] Fix parser" })).toBe("bug-fix");
     expect(extractRole({ description: "[refactoring] Split module" })).toBe("feature, refactoring");
     expect(extractRole({ description: "[bug-fix] Fix parser" })).toBe("bug-fix");
     expect(extractRole({ description: "[perf-issue] Cache glyphs" })).toBe("perf-issue");
@@ -76,6 +78,7 @@ describe("extractRole", () => {
     expect(extractRole({ prompt: "Read thermo-nuclear-code-quality-review/SKILL.md first." })).toBe(
       "thermos reviewers",
     );
+    expect(extractRole({ prompt: "Edit poteto-mode/references/agents/comment-sicko.md to tighten wording." })).toBeNull();
     expect(extractRole({ description: "Explore feature flags", subagentType: "Explore" })).toBeNull();
   });
 });
@@ -230,6 +233,22 @@ describe("Claude Code PreToolUse guard", () => {
       );
       expect(foreignSeat?.hookSpecificOutput?.permissionDecision).toBe("deny");
 
+      // Substituting an off-line native model (sonnet) for a mixed panel (opus + foreign) is blocked.
+      const wrongNativeSeat = runGuard(
+        "claude",
+        {
+          tool_name: "Agent",
+          cwd,
+          tool_input: {
+            description: "[arena] Candidate 3",
+            model: "sonnet",
+            prompt: "Design C.",
+          },
+        },
+        { home },
+      );
+      expect(wrongNativeSeat?.hookSpecificOutput?.permissionDecision).toBe("deny");
+
       // All-foreign panel blocks native fallback even when model is omitted.
       const allForeignPanel = runGuard(
         "claude",
@@ -282,7 +301,7 @@ describe("Claude Code PreToolUse guard", () => {
       // MiniMax shares hooks/hooks.json; MINIMAX_PLUGIN_ROOT switches session to minimax.
       writeFile(
         join(cwd, ".pstack", "models.md"),
-        "feature, refactoring: openai/gpt-6.3-astra@max\nbug-fix: gpt-6.3-astra->codex@max\n",
+        "feature, refactoring: openai/gpt-6.3-astra@max\nbug-fix: gpt-6.3-astra->codex@max\nno-comments reviewer: opus->claude@low\n",
       );
       expect(
         runGuard(
@@ -306,6 +325,17 @@ describe("Claude Code PreToolUse guard", () => {
       );
       expect(minimaxForeign?.hookSpecificOutput?.permissionDecision).toBe("deny");
       expect(minimaxForeign.hookSpecificOutput.permissionDecisionReason).toContain("--harness codex");
+      const minimaxAgentName = runGuard(
+        "claude",
+        {
+          tool_name: "task",
+          cwd,
+          tool_input: { description: "Audit comments", agent_name: "pstack:comment-sicko", prompt: "Check comments." },
+        },
+        { home, env: { MINIMAX_PLUGIN_ROOT: "/tmp/minimax" } },
+      );
+      expect(minimaxAgentName?.hookSpecificOutput?.permissionDecision).toBe("deny");
+      expect(minimaxAgentName.hookSpecificOutput.permissionDecisionReason).toContain("--harness claude");
     });
   });
 });
@@ -370,7 +400,7 @@ describe("Antigravity PreToolUse guard", () => {
     withTempEnv(({ home, cwd }) => {
       writeFile(
         join(home, ".gemini", "config", "pstack-models.md"),
-        "feature, refactoring: gpt-6.3-astra@max\nperf-issue: gemini-4-neon@xhigh\nswarm workers: pro\n",
+        "feature, refactoring: gpt-6.3-astra@max\nperf-issue: gemini-4-neon@xhigh\nswarm workers: pro\nbug-fix: inherit\n",
       );
 
       const foreignCodex = runGuard(
@@ -435,7 +465,7 @@ describe("Antigravity PreToolUse guard", () => {
         ),
       ).toEqual({});
 
-      // Untagged research helper returns `{}`.
+      // Untagged research helper and explicit Model: "inherit" return `{}`.
       expect(
         runGuard(
           "agy",
@@ -446,7 +476,27 @@ describe("Antigravity PreToolUse guard", () => {
               args: {
                 TypeName: "research",
                 Role: "Codebase Researcher",
+                Model: "inherit",
                 Prompt: "Find callers.",
+              },
+            },
+          },
+          { home },
+        ),
+      ).toEqual({});
+
+      // Role explicitly configured as `inherit` stays native and returns `{}`.
+      expect(
+        runGuard(
+          "agy",
+          {
+            workspacePaths: [cwd],
+            toolCall: {
+              name: "invoke_subagent",
+              args: {
+                TypeName: "self",
+                Role: "[bug-fix] Fix typo",
+                Prompt: "Fix typo.",
               },
             },
           },
@@ -569,5 +619,15 @@ describe("Pi dispatch semantics", () => {
       });
       expect(remapped.allow).toBe(true);
     });
+  });
+
+  test("imports cleanly inside a compiled Bun binary whose argv[1] is a virtual /$bunfs path", () => {
+    const script = `process.argv[1] = "/$bunfs/root/pi";
+      const mod = await import(${JSON.stringify(new URL("../plugins/pstack/hooks/guard-foreign-dispatch.mjs", import.meta.url).href)});
+      console.log(JSON.stringify(mod.extractRole({ description: "PR #503 [feature] Build guard" })));`;
+    const res = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(JSON.parse(res.stdout)).toBe("feature, refactoring");
   });
 });

@@ -1,6 +1,6 @@
 # MiniMax Code tool mapping for pstack
 
-MiniMax Code loads the pstack Claude Code plugin through its Claude Code reader: the skills, the four plugin agents, and the `SessionStart` hook. The model sees MiniMax Code's own tools, so resolve each Claude tool a skill names here.
+MiniMax Code loads the pstack Claude Code plugin through its Claude Code reader: the skills, the four plugin agents, the `SessionStart` hook, and the `PreToolUse` foreign-harness dispatch guard. The model sees MiniMax Code's own tools, so resolve each Claude tool a skill names here.
 
 ## Tool actions
 
@@ -53,7 +53,7 @@ Before dispatching a role, resolve the active sheet with `node /path/to/poteto-m
 
 ## Session routing hook
 
-MiniMax Code runs the Claude Code plugin's `SessionStart` hook through its Claude Code reader. The hook finds `MINIMAX_PLUGIN_ROOT` in its environment and injects the poteto-mode mandate in MiniMax Code wording, which points here. It reads `session hook` from the MiniMax Code sheet, at the path in [setup-pstack's runtime table](../../setup-pstack/references/runtimes.md); `session hook: off` disables injection. MiniMax Code passes hooks and the `bash` tool a fixed set of environment variables that leaves out `MINIMAX_DATA_DIR`, so pstack keeps the sheet at `~/.minimax/pstack-models.md` even when the data directory moves. The hook is a POSIX `sh` script, and it is untested on Windows.
+MiniMax Code runs the Claude Code plugin's `SessionStart` hook through its Claude Code reader. The hook finds `MINIMAX_PLUGIN_ROOT` in its environment and injects the poteto-mode mandate in MiniMax Code wording, which points here. It also loads `PreToolUse` (`guard-foreign-dispatch.mjs`), which auto-detects `MINIMAX_PLUGIN_ROOT` so native MiniMax multi-provider models run through `task` while explicit `->harness` entries are blocked and routed to `foreign-harness.md`. It reads `session hook` from the MiniMax Code sheet, at the path in [setup-pstack's runtime table](../../setup-pstack/references/runtimes.md); `session hook: off` disables injection. MiniMax Code passes hooks and the `bash` tool a fixed set of environment variables that leaves out `MINIMAX_DATA_DIR`, so pstack keeps the sheet at `~/.minimax/pstack-models.md` even when the data directory moves. The hook is a POSIX `sh` script, and it is untested on Windows.
 
 A skills-only installation does not include the hook. Request `poteto-mode` explicitly or add a standing instruction to `AGENTS.md` in that case.
 

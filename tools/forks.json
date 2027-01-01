@@ -354,6 +354,12 @@
       "since": "0.9.128",
       "upstream": "not-proposed"
     },
+    "plugins/pstack/skills/swarm/SKILL.md": {
+      "kind": "policy",
+      "why": "Routes swarm workers through resolve-models.mjs and foreign-harness.md when a worker entry resolves to another harness, restricting Agent slug fallback to native slugs only.",
+      "since": "0.9.185",
+      "upstream": "not-proposed"
+    },
     "plugins/pstack/skills/tdd/SKILL.md": {
       "kind": "policy",
       "why": "Requires quoting the failure content, not the assertion line, as evidence that the new test fails for the intended reason.",

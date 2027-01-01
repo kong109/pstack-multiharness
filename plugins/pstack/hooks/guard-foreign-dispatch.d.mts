@@ -9,6 +9,8 @@ export interface DispatchCheckInput {
   model?: string;
   toolName?: string;
   piAliases?: ReadonlyMap<string, string> | ReadonlySet<string>;
+  sheetText?: string;
+  sheetPath?: string;
   env?: NodeJS.ProcessEnv;
   home?: string;
 }

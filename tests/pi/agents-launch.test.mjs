@@ -280,8 +280,21 @@ describe("model resolution", () => {
     expect(err.message).toContain("--harness codex --model gpt-6.3-astra --effort max");
     expect(w.invocations()).toEqual([]);
 
-    await pi.call("agent", { description: "[bug-fix] Fix parser", prompt: "Fix it.", model: "opus" }, ctx);
+    // Pi's documented numbered-writer prefix (PR #N / Issue #N) still triggers the guard.
+    const prErr = await pi.call("agent", { description: "PR #503 [feature] Build guard", prompt: "Build it." }, ctx).catch((e) => e);
+    expect(prErr.message).toContain("foreign-harness guard");
+    expect(w.invocations()).toEqual([]);
+
+    await pi.call("agent", { description: "Issue #12 [bug-fix] Fix parser", prompt: "Fix it.", model: "opus" }, ctx);
     expect(w.invocations().map(modelOf)).toEqual(["anthropic/fixture-opus"]);
+
+    // Legacy project `.claude/pstack-models.md` overrides the user sheet for both Pi and the guard.
+    mkdirSync(join(w.cwd, ".claude"), { recursive: true });
+    writeFileSync(join(w.cwd, ".claude", "pstack-models.md"), "bug-fix: gpt-6.3-astra@max\n");
+    const legacyErr = await pi.call("agent", { description: "[bug-fix] Legacy sheet", prompt: "Fix it." }, ctx).catch((e) => e);
+    expect(legacyErr.message).toContain("foreign-harness guard");
+    expect(legacyErr.message).toContain("--harness codex");
+    expect(w.invocations().length).toBe(1);
   });
 
   test("the agent host comes from the sheet committed in the agent's working directory", async () => {

@@ -50,6 +50,8 @@ Skills name Claude defaults (a single-role default for code/prose/judgment, a wo
 
 Pass a role's model where the dispatch takes one: a Workflow child's `model`, or the session model when the dispatch has no model field. `subagent_spawn` takes an agent definition, not a model, so a role dispatched that way runs on the session's model and effort; a Workflow child takes both (see Subagent policy). `inherit-parent` or `auto` omits `model`.
 
+Before dispatching a role, resolve the active sheet with `node /path/to/poteto-mode/scripts/resolve-models.mjs --session muse --active "<role>" "<defaults>"`. If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local Muse model.
+
 `/setup-pstack` writes the configured model list. On Muse, set it to your Muse model IDs, as `muse model-profile` and the model catalog name them.
 
 ## Session routing hook

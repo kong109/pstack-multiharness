@@ -41,6 +41,8 @@ export function minimaxModelNamesSection(models) {
     `- Diverse-model panels (${panelSkills(models)}): the adversarial ` +
     "signal comes from model diversity, so fill a panel from distinct providers. If only one model family is " +
     "reachable, vary reasoning effort and note in the verdict that diversity was reduced.\n\n" +
+    'Before dispatching a role, resolve the active sheet with `node /path/to/poteto-mode/scripts/resolve-models.mjs --session minimax --active "<role>" "<defaults>"`. ' +
+    "If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local MiniMax Code model.\n\n" +
     "`/setup-pstack` writes the configured model list. On MiniMax Code, list the models with `mcode provider list` " +
     "or the `model` slash command and write only keys they show."
   );

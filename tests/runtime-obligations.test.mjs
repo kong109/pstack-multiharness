@@ -185,7 +185,7 @@ describe("a declared Windows hook form the hook source lacks", () => {
 
   test.each([
     ["a form that is not one of the known forms", "Codex", { form: "bash" }, {}, /^Codex: windowsHook must declare a form, one of /],
-    ["a form the row's hooks file was never given", "Vibe", { form: "commandWindows", file: "hooks/hooks.json" }, {}, /^Vibe: windowsHook declares "commandWindows", but .*hooks\.json has no commandWindows for: /],
+    ["a form the row's hooks file was never given", "Vibe", { form: "commandWindows", file: "hooks/hooks.json" }, {}, /^Vibe: windowsHook declares "commandWindows", but .*hooks\.json has no commandWindows for: .*session-start\.sh/],
     ["a hook source that does not exist", "Pi", { form: "module", file: "pi/gone.ts" }, {}, /^Pi: windowsHook names .*pi\/gone\.ts, which does not exist$/],
     ["a module form on a file that is not JavaScript or TypeScript", "Pi", { form: "module", file: "hooks/session-start.sh" }, {}, /is not a JavaScript or TypeScript module$/],
     ["a hooks file other than the one the row's manifest names", "Codex", { form: "unknown", file: "hooks/hooks.json", why: "x" }, {}, /^Codex: windowsHook names hooks\/hooks\.json, not a hook source of Codex \(hooks\/codex-hooks\.json\)$/],

@@ -70,6 +70,8 @@ Pi warns that Anthropic bills Claude used through Pi per token, as extra usage, 
 
 A `pi models: opus=<provider/id>, sonnet=<provider/id>` line in the Pi override sheet points each alias it names at another Pi model, whatever the session's provider. Add one when the session's provider has no column above and Pi has no credentials for `anthropic`, because each alias then resolves to an `anthropic/*` ID and the `agent` call fails with `No API key found for anthropic`. The `agent` tool also takes a full `provider/id`, passed through unchanged, and `inherit-parent`, `auto`, or no `model` runs the child on the parent's current model. Diverse-model panels (`arena`, `reduce`, `interrogate`) stay diverse only while their aliases resolve to distinct models. If one model family is all you can reach, vary the reasoning effort and note in the verdict that diversity was reduced.
 
+Before dispatching a role, resolve the active sheet with `node /path/to/poteto-mode/scripts/resolve-models.mjs --session pi --active "<role>" "<defaults>"`. If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local Pi model.
+
 `/setup-pstack` writes the configured model list. On Pi, keep the aliases and remap them with `pi models:`.
 
 ## Session routing

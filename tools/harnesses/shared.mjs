@@ -51,6 +51,7 @@ export const roleSkills = (models) => [...new Set(models.roles.map((r) => r.skil
 // per tier. `panel` follows "A good default panel", `dispatch` is an optional
 // paragraph before the closing line, and `ids` names what the sheet lists.
 export function tierModelNamesSection(models, { label, block, worker, panel, dispatch, ids }) {
+  const session = label.toLowerCase();
   return (
     "Skills name Claude defaults (a single-role default for code/prose/judgment, a worker model for " +
     "feature and refactoring code, plus a diverse-model panel for diverse-model panels; each model-consuming skill lists its own in a " +
@@ -65,6 +66,8 @@ export function tierModelNamesSection(models, { label, block, worker, panel, dis
     panel(codeList(block.panel)) +
     "\n\n" +
     (dispatch ? `${dispatch}\n\n` : "") +
+    `Before dispatching a role, resolve the active sheet with \`node /path/to/poteto-mode/scripts/resolve-models.mjs --session ${session} --active "<role>" "<defaults>"\`. ` +
+    `If an entry resolves with a \`harness\`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local ${label} model.\n\n` +
     `\`/setup-pstack\` writes the configured model list. On ${label}, set it to your ${ids}.`
   );
 }

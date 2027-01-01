@@ -14,6 +14,7 @@ import { OrcaChild, opensTabs, orcaSession } from "./orca-child.ts";
 import { RexChild, rexSession } from "./rex-child.ts";
 import { t3Brief, T3_ENV_REMOVED, T3Child, t3Host, t3Session, type T3Task } from "./t3-child.ts";
 import { loadAgentTypes } from "./agent-files.ts";
+import { checkNativeDispatch } from "../hooks/guard-foreign-dispatch.mjs";
 import { checkEffort, DEPTH_FLAG, GENERAL_PURPOSE, InvalidValueError, projectRoot, PSTACK_STATE_DIR, readSheet, resolveModel, type Settings } from "./config.ts";
 import { agentWorktreeName, ensureWorktree, planWorktree, settleWorktree, type Worktree, worktreeSchema } from "./worktree.ts";
 
@@ -271,6 +272,18 @@ export class AgentRunner {
     if (!def) throw new Error(`Unknown subagent_type "${type}". Valid types: ${[...types.keys()].join(", ")}.`);
     const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
     const sheet = readSheet(this.settings.agentDir, ctx.cwd);
+    const guard = checkNativeDispatch({
+      session: "pi",
+      cwd: ctx.cwd,
+      description: params.description,
+      prompt: params.prompt,
+      subagentType: type,
+      model: params.model,
+      toolName: "agent",
+      piAliases: sheet?.piModels,
+      env: { ...process.env, PI_CODING_AGENT_DIR: this.settings.agentDir },
+    });
+    if (!guard.allow) throw new Error(guard.reason);
     const model = fromAgentFile(def.file, params.model, () => resolveModel(params.model ?? def.model, this.settings, sheet, parentModel, ctx.modelRegistry));
     // Claude Code subagents without an effort run at their definition's effort, else the session's.
     const effort = params.effort ?? def.effort;

@@ -64,6 +64,8 @@ Skills name Claude defaults (a single-role default for code/prose/judgment, a wo
 - Roles that default to the strongest Claude model (`coordinators`, `strongest judgment`): your strongest Codex model (for example `gpt-6.2-astra`).
 - Diverse-model panels (`arena`, `reduce`, `interrogate`): the adversarial signal comes from model diversity, so use the distinct Codex models available to you. A good default panel on ChatGPT is `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`. If only one model family is reachable, or `spawn_agent` exposes no `model` field, vary reasoning effort where the schema has `reasoning_effort`, and note in the verdict that diversity was reduced.
 
+Before dispatching a role, resolve the active sheet with `node /path/to/poteto-mode/scripts/resolve-models.mjs --session codex --active "<role>" "<defaults>"`. If an entry resolves with a `harness`, launch it through [foreign-harness](foreign-harness.md) instead of substituting a local Codex model.
+
 `/setup-pstack` writes the configured model list. On Codex, set it to your Codex model slugs.
 
 ## Model sheet
@@ -103,7 +105,7 @@ Affected skill entry points point here. Most skills need only the tables above. 
 
 | Skill | On Codex |
 |-------|----------|
-| `interrogate` | The `subagent_type`/`model` dispatch fields map to `spawn_agent`; substitute your configured Codex models and keep the adversary panel model-diverse. |
+| `interrogate` | Resolve `interrogate reviewers` through `resolve-models.mjs --session codex --active`. Launch entries with a `harness` through [foreign-harness](foreign-harness.md); native entries map to `spawn_agent` using your configured Codex models to keep the adversary panel model-diverse. |
 | `setup-pstack` | The skill's [Other runtimes](../../setup-pstack/references/runtimes.md) table names the Codex sheet path and how it loads; the slugs are your Codex models (see Model names above). The role rows are identical. |
 | `no-comments` | There is no `comment-sicko` subagent type; see Subagent policy above. |
 | `no-prose` | Read `principle-encode-lessons-in-structure` through the principle-leaf row in Tool actions. |
@@ -116,7 +118,7 @@ Affected skill entry points point here. Most skills need only the tables above. 
 | `babysit` | `loop` and `AskUserQuestion` resolve through the tables above. |
 | `automate-me` | Locate Codex history using the workspace-scoped transcript row above. Give mining delegates only the matched transcripts. `plugin-dev:skill-development` resolves through the skills table above. |
 | `architect` | A large or contested design goes through the **arena** skill, so its `spawn_agent` fan-out and model substitution apply here too. |
-| `arena` | The parallel candidates and the cross-judge map to `spawn_agent`; substitute your configured Codex models for the runners and the cross-judge pool (see Model names above). Run Phase C only when the effective judge and provisional winner are known to be different families. If the judge's family is unknown or repeats the winner's family, report the skipped cross-family check and continue with Phase D scoring. |
+| `arena` | Resolve `arena runners` and `arena cross-judge pool` through `resolve-models.mjs --session codex --active`. Launch entries with a `harness` through [foreign-harness](foreign-harness.md); native entries map to `spawn_agent` using your configured Codex models (see Model names above). Run Phase C only when the effective judge and provisional winner are known to be different families. If the judge's family is unknown or repeats the winner's family, report the skipped cross-family check and continue with Phase D scoring. |
 | `how` | The one read-only subagent maps to `spawn_agent`. |
 | `reflect` | The transcript finder reads Claude Code's layout under `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/`, so work from the conversation in your context, as the skill allows when the finder finds nothing. For a pstack skill, never edit the installed plugin under `${CODEX_HOME:-~/.codex}/plugins/cache/`. Codex does not discover `.claude/skills/` or Claude Code's personal skills folder, so before approval show the destination in Codex's skill folders, and after approval copy the skill folder there: the repository's `.agents/skills/<skill>/` for a project copy, or `${CODEX_HOME:-~/.codex}/skills/<skill>/` for a personal one. In a skills-only install `~/.agents/skills/<skill>` is a link into a pstack checkout, so do not copy to or edit through it. Edit a project or personal skill where it already lives. Codex lists the plugin's copy as `pstack:<skill>` and the edited copy as `<skill>`, both enabled, and does not merge them. |
 | `recall` | Search this workspace's Codex rollouts (see Tool actions). Do not list or read `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/`. It holds Claude Code transcripts, not this session's history. In a rollout, chat messages are the `response_item` records whose `payload.type` is `message`, with the speaker in `payload.role`. Skip `developer` records, which are injected instructions. |

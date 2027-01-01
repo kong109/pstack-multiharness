@@ -49,7 +49,7 @@ describe("validateAgyManifest", () => {
     claude: { name: "pstack" },
     exclude: ["agents"],
     read: () => JSON.stringify(AGY_HOOKS),
-    statOf: (rel) => [manifest.logo, "hooks/session-start.sh"].includes(rel) ? { mode: 0o755, isFile: () => true } : null,
+    statOf: (rel) => [manifest.logo, "hooks/session-start.sh", "hooks/guard-foreign-dispatch.mjs"].includes(rel) ? { mode: 0o755, isFile: () => true } : null,
   };
 
   test("checks the native manifest and its routing command", () => {
@@ -67,6 +67,8 @@ describe("validateAgyManifest", () => {
     expect(() => validateAgyManifest(manifest, { ...plain, checkExecutable: false })).not.toThrow();
     const missing = { ...options, statOf: (rel) => rel === manifest.logo ? options.statOf(rel) : null };
     expect(() => validateAgyManifest(manifest, { ...missing, checkExecutable: false })).toThrow("hooks/session-start.sh is not a file");
+    const missingGuard = { ...options, statOf: (rel) => rel === "hooks/guard-foreign-dispatch.mjs" ? null : options.statOf(rel) };
+    expect(() => validateAgyManifest(manifest, missingGuard)).toThrow("hooks/guard-foreign-dispatch.mjs is not a file");
   });
 });
 

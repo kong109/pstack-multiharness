@@ -99,6 +99,22 @@ export default {
         },
       );
     });
+    await ctx.tool?.hook?.("execute.before", async (event) => {
+      if (!event || !/^(subagent|task)$/.test(event.tool ?? "")) return;
+      const input = event.input;
+      if (!input || typeof input !== "object") return;
+      const { checkNativeDispatch } = await import("../hooks/guard-foreign-dispatch.mjs");
+      const verdict = checkNativeDispatch({
+        session: "opencode",
+        cwd: ctx.directory,
+        description: input.description,
+        prompt: input.prompt,
+        subagentType: input.agent ?? input.subagent_type,
+        model: input.model,
+        toolName: event.tool,
+      });
+      if (!verdict.allow) throw new Error(verdict.reason);
+    });
     // Last, so a failure here cannot cost the routing hook. The agent editor has
     // no add: update creates an agent it does not have yet, as a primary agent
     // with allow-all permissions. OpenCode applies opencode.json after plugins,

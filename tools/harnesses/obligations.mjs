@@ -35,7 +35,10 @@ export const WINDOWS_HOOK_FORMS = {
     return hooks.some(startsPowerShell) ? [] : ["has no hook whose argv starts powershell.exe"];
   },
   polyglot: (text) => {
-    const commands = Object.values(JSON.parse(text)).flatMap((group) => Object.values(group).flat()).map((hook) => hook.command);
+    const commands = Object.values(JSON.parse(text))
+      .flatMap((group) => Object.values(group).flat())
+      .flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : [entry]))
+      .map((hook) => hook?.command);
     if (!commands.length) return ["has no command hook"];
     return commands.filter((command) => !/ # 2>NUL \|\| \S/.test(command ?? "")).map((command) => `has no cmd.exe half after "# 2>NUL ||" in: ${command}`);
   },

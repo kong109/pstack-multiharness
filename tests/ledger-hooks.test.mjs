@@ -260,7 +260,7 @@ if (process.versions.bun) {
       import {sessionHook} from ${JSON.stringify(pathToFileURL(join(plugin, "hooks/ledger-hook.mjs")).href)};
       import omp from ${JSON.stringify(pathToFileURL(join(plugin, "omp/index.mjs")).href)};
       await sessionHook("pi")({hookName:"session_start"}, async () => {throw new Error("Bearer private-value");});
-      omp({on: (key,handler) => handler({systemPrompt:{some(){throw new Error("TOKEN=secret");}}}, {agent:{kind:"main"}})});
+      omp({on: (key,handler) => { if (key === "before_agent_start") handler({systemPrompt:{some(){throw new Error("TOKEN=secret");}}}, {agent:{kind:"main"}}); }});
     `;
     assert.equal(
       command(process.execPath, ["--input-type=module", "-e", code], f),
@@ -793,7 +793,7 @@ if (process.versions.bun) {
       });
       await ocHooks.context({ sessionID: "oc-child", system: [] });
       let ompHandler;
-      omp({ on: (_name, fn) => { ompHandler = fn; } });
+      omp({ on: (name, fn) => { if (name === "before_agent_start") ompHandler = fn; } });
       ompHandler(
         { systemPrompt: [] },
         {
@@ -864,7 +864,7 @@ if (process.versions.bun) {
       });
       await ocHooks.context({ sessionID: "oc-child", system: [] });
       let ompHandler;
-      omp({ on: (_name, fn) => { ompHandler = fn; } });
+      omp({ on: (name, fn) => { if (name === "before_agent_start") ompHandler = fn; } });
       ompHandler(
         { systemPrompt: [] },
         {

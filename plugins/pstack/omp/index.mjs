@@ -24,6 +24,27 @@ function routingOff() {
   );
 }
 
+async function checkOmpTask(input, cwd) {
+  if (!input || typeof input !== "object") return undefined;
+  const { checkNativeDispatch } = await import("../hooks/guard-foreign-dispatch.mjs");
+  const items = Array.isArray(input.tasks) && input.tasks.length ? input.tasks : [input];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const verdict = checkNativeDispatch({
+      session: "omp",
+      cwd,
+      description: item.description ?? input.description,
+      taskName: item.id ?? item.name,
+      prompt: item.assignment ?? item.task ?? item.prompt ?? input.context ?? input.prompt,
+      subagentType: item.agent ?? input.agent,
+      model: item.model ?? input.model,
+      toolName: "task",
+    });
+    if (!verdict.allow) return { block: true, reason: verdict.reason };
+  }
+  return undefined;
+}
+
 export default function pstack(omp) {
   const hook = sessionHook("omp");
   omp.on("before_agent_start", (event, ctx) =>
@@ -46,4 +67,8 @@ export default function pstack(omp) {
       },
     ),
   );
+  omp.on("tool_call", async (event, ctx) => {
+    if (event?.toolName !== "task") return undefined;
+    return checkOmpTask(event.input, ctx?.cwd);
+  });
 }

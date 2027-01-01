@@ -273,6 +273,17 @@ describe("model resolution", () => {
     expect(w.invocations()).toEqual([]);
   });
 
+  test("blocks foreign-harness roles before launching a Pi child while allowing native aliases", async () => {
+    const { w, pi, ctx } = setup({ sheet: "feature, refactoring: gpt-6.3-astra@max\nbug-fix: opus\n" });
+    const err = await pi.call("agent", { description: "[feature] Implement widget", prompt: "Build it." }, ctx).catch((e) => e);
+    expect(err.message).toContain("foreign-harness guard");
+    expect(err.message).toContain("--harness codex --model gpt-6.3-astra --effort max");
+    expect(w.invocations()).toEqual([]);
+
+    await pi.call("agent", { description: "[bug-fix] Fix parser", prompt: "Fix it.", model: "opus" }, ctx);
+    expect(w.invocations().map(modelOf)).toEqual(["anthropic/fixture-opus"]);
+  });
+
   test("the agent host comes from the sheet committed in the agent's working directory", async () => {
     const { w, pi, ctx } = setup({ sheet: "pi agent host: hc\n" });
     mkdirSync(join(w.cwd, ".claude"));

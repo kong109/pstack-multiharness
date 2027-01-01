@@ -248,6 +248,10 @@ describe("Claude Code PreToolUse guard", () => {
         { home },
       );
       expect(wrongNativeSeat?.hookSpecificOutput?.permissionDecision).toBe("deny");
+      expect(wrongNativeSeat.hookSpecificOutput.permissionDecisionReason).toContain(
+        'requested model "sonnet" is not one of the native seats for role "arena runners"',
+      );
+      expect(wrongNativeSeat.hookSpecificOutput.permissionDecisionReason).toContain("native: opus@low");
 
       // All-foreign panel blocks native fallback even when model is omitted.
       const allForeignPanel = runGuard(

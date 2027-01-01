@@ -87,6 +87,7 @@ interface Sheet {
   orcaHost: boolean;
   rexHost: boolean;
   piModels: Map<string, string>;
+  path?: string;
 }
 
 export function parseSheet(text: string): Sheet {
@@ -118,25 +119,39 @@ export function parseSheet(text: string): Sheet {
 // directory itself when git cannot say (not a repository, or no git).
 // Cache successful lookups. A later git init or a recovered git process can
 // give the same directory a root. The sheet itself is read on every call.
-const gitRoots = new Map<string, string>();
-export function projectRoot(cwd: string): string {
+const gitRoots = new Map<string, { root: string; main?: string }>();
+function repoRoots(cwd: string): { root: string; main?: string } {
   const cached = gitRoots.get(cwd);
   if (cached !== undefined) return cached;
   try {
-    const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
-    gitRoots.set(cwd, root);
-    return root;
+    const [root, common] = execFileSync(
+      "git",
+      ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+      { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 },
+    )
+      .trim()
+      .split(/\r?\n/);
+    const main = common && /[\\/]\.git$/.test(common) ? dirname(common) : undefined;
+    const resolved = { root, main: main && main !== root ? main : undefined };
+    gitRoots.set(cwd, resolved);
+    return resolved;
   } catch {
-    return cwd;
+    return { root: cwd };
   }
 }
 
+export function projectRoot(cwd: string): string {
+  return repoRoots(cwd).root;
+}
+
 function projectSheetFile(cwd: string): string | undefined {
-  const root = projectRoot(cwd);
-  const shared = join(root, ".pstack", "models.md");
-  if (existsSync(shared)) return shared;
-  const file = join(root, ".claude", "pstack-models.md");
-  return existsSync(file) ? file : undefined;
+  const { root, main } = repoRoots(cwd);
+  const candidates = [
+    join(root, ".pstack", "models.md"),
+    join(root, ".claude", "pstack-models.md"),
+    ...(main ? [join(main, ".pstack", "models.md")] : []),
+  ];
+  return candidates.find((file) => existsSync(file));
 }
 
 export function readSheet(agentDir: string, cwd?: string): Sheet | undefined {
@@ -144,7 +159,7 @@ export function readSheet(agentDir: string, cwd?: string): Sheet | undefined {
   // An absent, unreadable, or invalid UTF-16 LE sheet leaves defaults in place,
   // as in the session hooks.
   const text = readSheetText(file);
-  return text === undefined ? undefined : parseSheet(text);
+  return text === undefined ? undefined : { ...parseSheet(text), path: file };
 }
 
 // The parts of models.json the extension reads; the generator checks the rest.

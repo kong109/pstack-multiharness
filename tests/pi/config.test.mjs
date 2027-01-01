@@ -228,3 +228,25 @@ test("a committed sheet in UTF-16 LE reads like a user's sheet", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a linked worktree without its own sheet inherits the main checkout's .pstack/models.md ahead of the user sheet", () => {
+  const { dir, agent, repo } = sheetDirs();
+  try {
+    rmSync(join(repo, ".claude"), { recursive: true, force: true });
+    expect(spawnSync("git", ["init", "-q", repo]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repo, "config", "user.email", "t@example.com"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repo, "config", "user.name", "t"]).status).toBe(0);
+    writeFileSync(join(repo, "README.md"), "hi\n");
+    expect(spawnSync("git", ["-C", repo, "add", "README.md"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repo, "commit", "-q", "-m", "init"]).status).toBe(0);
+
+    mkdirSync(join(repo, ".pstack"), { recursive: true });
+    writeFileSync(join(repo, ".pstack", "models.md"), "feature, refactoring: gpt-6.3-astra@max\n");
+
+    const worktree = join(dir, "wt");
+    expect(spawnSync("git", ["-C", repo, "worktree", "add", "-q", "-b", "wt-branch", worktree]).status).toBe(0);
+    expect(readSheet(agent, worktree)?.text).toContain("gpt-6.3-astra@max");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -282,6 +282,7 @@ export class AgentRunner {
       toolName: "agent",
       piAliases: sheet?.piModels,
       sheetText: sheet?.text,
+      sheetPath: sheet?.path,
       env: { ...process.env, PI_CODING_AGENT_DIR: this.settings.agentDir },
     });
     if (!guard.allow) throw new Error(guard.reason);

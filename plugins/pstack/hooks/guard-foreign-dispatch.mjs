@@ -146,6 +146,12 @@ function formatEntry(entry) {
   return `${name}${effort} on harness "${entry.harness}"`;
 }
 
+function formatNativeEntry(entry) {
+  const name = entry.model ?? "default";
+  const effort = entry.effort ? `@${entry.effort}` : "";
+  return `${name}${effort}`;
+}
+
 function formatDenyReason({
   session,
   toolName,
@@ -153,6 +159,7 @@ function formatDenyReason({
   explicitModel,
   sheetPath,
   entries,
+  nativeEntries,
   cwd,
 }) {
   const first = entries[0];
@@ -165,12 +172,16 @@ function formatDenyReason({
   const paneCmd =
     `node ${shellQuote(paneScript)} launch --session ${shellQuote(session)} --name <handle>${roleArg}` +
     ` --harness ${shellQuote(first.harness)}${modelArg}${effortArg} --access ${access} --brief <brief-file>${cwdArg}`;
-  const subject = explicitModel
-    ? `requested model "${explicitModel}"${role ? ` for role "${role}"` : ""} resolves to ${target}`
-    : `role "${role}" resolves in ${sheetPath} to ${target}`;
+  const subject = nativeEntries?.length
+    ? `requested model "${explicitModel}" is not one of the native seats for role "${role}" in ${sheetPath} (native: ${nativeEntries.map(formatNativeEntry).join(", ")}; foreign: ${target})`
+    : explicitModel
+      ? `requested model "${explicitModel}"${role ? ` for role "${role}"` : ""} resolves to ${target}`
+      : `role "${role}" resolves in ${sheetPath} to ${target}`;
+  const lead = nativeEntries?.length
+    ? `Blocked by pstack foreign-harness guard: ${subject}. Do not substitute another native model for a foreign seat.`
+    : `Blocked by pstack foreign-harness guard: ${subject}, which ${session}'s native ${toolName} tool cannot run. Do not fall back to ${session}'s built-in subagent tool or session model.`;
   return (
-    `Blocked by pstack foreign-harness guard: ${subject}, which ${session}'s native ${toolName} tool cannot run. ` +
-    `Do not fall back to ${session}'s built-in subagent tool or session model. ` +
+    `${lead} ` +
     `Read ${foreignGuide} and launch it via T3 Code (t3-task.mjs) or a multiplexer pane: ${paneCmd}`
   );
 }
@@ -339,6 +350,7 @@ export function checkNativeDispatch({
         explicitModel: resolvedExplicit.raw,
         sheetPath,
         entries: foreignEntries,
+        nativeEntries,
         cwd,
       }),
     };

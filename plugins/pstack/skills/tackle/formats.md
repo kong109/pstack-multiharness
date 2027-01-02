@@ -31,7 +31,7 @@ Set `projectId` to the established two-character lowercase project ID when it di
 
 The coordinator or lander runs `node "$T" update --run "$RUN"` with one operation.
 
-Each `review` and `update` then collects the lead's new usage and syncs the linked PRs from GitHub. A failure there prints a `pstack ledger:` warning, leaves the recorded transition in place, and is retried by the next command. `--final-json` also closes a run that `init` created. An aborted run stays active, because `--reset-issue` can resume it.
+Each `review` and `update` then collects the lead's new usage and syncs the linked PRs from GitHub. A failure there prints a `pstack ledger:` warning, leaves the recorded transition in place, and is retried by the next command. `--final-json` also closes a run that `init` created. So does a GitHub sync that finds the landing PR merged, whoever merged it. An aborted run stays active, because `--reset-issue` can resume it.
 
 | Operation | Effect |
 | --- | --- |

@@ -1310,8 +1310,6 @@ function groupStats(by, data, prs) {
 
 export function totals({ runId, agentId, by, runsDir }) {
   if (!sqliteAvailable()) return null;
-  if (by && !["coordinator", "writer", "role", "model"].includes(by))
-    throw new Error("Unknown ledger grouping");
   const data = snapshot(
     { runId, agentId, runsDir },
     {
@@ -1325,6 +1323,13 @@ export function totals({ runId, agentId, by, runsDir }) {
       ],
     }
   );
+  return totalsOf(data, { runId, agentId, by });
+}
+
+// Takes rows from readRun, so a caller can total several runs together.
+export function totalsOf(data, { runId, agentId, by }) {
+  if (by && !["coordinator", "writer", "role", "model"].includes(by))
+    throw new Error("Unknown ledger grouping");
   const owner = agentId ?? data.runs[0]?.root_agent_id;
   const prs = pullRequests(data);
   const missingHosts = data.sync_watermarks

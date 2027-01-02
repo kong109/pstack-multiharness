@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -11,27 +12,39 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { agentDbPath, runDbPath } from "../../poteto-mode/scripts/ledger.mjs";
-import { buildSnapshot, findActiveOrLatestRun, listRuns } from "./query.mjs";
+import {
+  buildSnapshot,
+  findActiveOrLatestRun,
+  laneRunIds,
+  listRuns,
+} from "./query.mjs";
 import { renderWorkgraphHtml } from "./render.mjs";
 
 const loopback = "127.0.0.1";
+const ledger = fileURLToPath(
+  new URL("../../poteto-mode/scripts/ledger.mjs", import.meta.url),
+);
 
-function watchRun(res, ctx) {
-  const root = runDbPath(ctx.runId, ctx);
-  const folder = dirname(root);
-  const leaves = join(folder, "leaves");
-  const files = [root];
-  if (ctx.agentId) files.push(agentDbPath(ctx.runId, ctx.agentId, ctx));
+function watchRun(res, ctx, refresh) {
+  const rootFiles = () =>
+    [ctx.runId, ...laneRunIds(ctx)].map((id) => runDbPath(id, ctx));
+  let roots = rootFiles();
   function fingerprint() {
-    const names = existsSync(leaves)
-      ? readdirSync(leaves)
+    const files = [...roots];
+    if (ctx.agentId) files.push(agentDbPath(ctx.runId, ctx.agentId, ctx));
+    const leaves = roots
+      .map((root) => join(dirname(root), "leaves"))
+      .filter(existsSync)
+      .flatMap((folder) =>
+        readdirSync(folder)
           .filter((f) => f.endsWith(".sqlite"))
           .sort()
-      : [];
-    return [...files, ...names.map((f) => join(leaves, f))]
+          .map((f) => join(folder, f)),
+      );
+    return [...files, ...leaves]
       .flatMap((file) =>
         [file, file + "-wal"].map((path) => {
           const stat = statSync(path, { throwIfNoEntry: false });
@@ -63,7 +76,11 @@ function watchRun(res, ctx) {
     }
   }
   const watchers = [];
-  for (const path of [folder, leaves, join(folder, "agents")]) {
+  for (const path of roots.map(dirname).flatMap((folder) => [
+    folder,
+    join(folder, "leaves"),
+    join(folder, "agents"),
+  ])) {
     try {
       const watcher = watch(path, () => {
         clearTimeout(timer);
@@ -76,8 +93,19 @@ function watchRun(res, ctx) {
     }
   }
   const interval = setInterval(check, 1500);
+  refresh?.(ctx);
+  const refreshing = setInterval(() => {
+    try {
+      // A lane can start its tackle run after this page opened.
+      roots = rootFiles();
+      refresh?.(ctx);
+    } catch {
+      // A ledger may be replaced during recovery. Try again next time.
+    }
+  }, 120_000);
   res.on("close", () => {
     clearInterval(interval);
+    clearInterval(refreshing);
     clearTimeout(timer);
     for (const watcher of watchers) watcher.close();
   });
@@ -117,6 +145,7 @@ function scope(defaults, params) {
 
 export function createMonitorServer(options = {}) {
   const defaults = select(options);
+  const refresh = options.refresh && refresher();
   const server = createServer((req, res) => {
     const origin = "http://" + loopback + ":" + server.address().port;
     const reply = (status, body, type = "application/json") => {
@@ -171,7 +200,7 @@ export function createMonitorServer(options = {}) {
       if (pathname === "/api/events") {
         res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
         if (req.method === "HEAD") return res.end();
-        return watchRun(res, ctx);
+        return watchRun(res, ctx, refresh);
       }
       const snapshot = buildSnapshot(ctx);
       if (pathname === "/api/snapshot") return reply(200, snapshot);
@@ -197,6 +226,26 @@ export function createMonitorServer(options = {}) {
     ),
   );
   return server;
+}
+
+// While a page shows an active run, a child process copies its remote lanes'
+// ledgers and refreshes PR results, so a slow host cannot stall the page.
+function refresher() {
+  const refreshed = new Map();
+  return (ctx) => {
+    if (Date.now() - (refreshed.get(ctx.runId) ?? 0) < 115_000) return;
+    if (!listRuns({ ...ctx, repo: undefined, since: undefined, includeAll: true })
+      .some((run) => run.runId === ctx.runId && run.active)) return;
+    refreshed.set(ctx.runId, Date.now());
+    execFile(
+      process.execPath,
+      [ledger, "pull", "--lanes", "--run", ctx.runId, "--runs-dir", ctx.runsDir],
+      { timeout: 110_000 },
+      (error) => {
+        if (error) console.error("Lane refresh failed: " + error.message);
+      },
+    );
+  };
 }
 
 async function main() {
@@ -225,6 +274,7 @@ async function main() {
       port: string,
       export: string,
       all: { type: "boolean" },
+      "no-refresh": { type: "boolean" },
     },
   });
   if (positionals.length > 1 || (positionals.length && values.run))
@@ -261,7 +311,10 @@ async function main() {
     values.port == null
       ? 49152 + (parseInt(ctx.projectKey.slice(0, 4), 16) % 16384)
       : Number(values.port);
-  const server = createMonitorServer(ctx);
+  const server = createMonitorServer({
+    ...ctx,
+    refresh: !values["no-refresh"],
+  });
   const url = (p) => "http://" + loopback + ":" + p + "/";
   const ready = (address) => console.log("PSTACK_MONITOR_READY " + address);
   server.once("listening", () => ready(url(server.address().port)));

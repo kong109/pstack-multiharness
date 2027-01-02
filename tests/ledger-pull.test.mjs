@@ -18,7 +18,7 @@ if (process.versions.bun) {
   const { DatabaseSync } = await import("node:sqlite");
   const scripts = new URL("../plugins/pstack/skills/poteto-mode/scripts/", import.meta.url);
   const ledger = fileURLToPath(new URL("ledger.mjs", scripts));
-  const { pullRemote } = await import(new URL("ledger-pull.mjs", scripts));
+  const { pullRemote, pullLanes } = await import(new URL("ledger-pull.mjs", scripts));
   const {
     startRun, record, exportDelta, leafDbPath, runDbPath, readRun, totals, setSyncWatermark, mergeDb,
   } = await import(new URL("ledger.mjs", scripts));
@@ -452,6 +452,44 @@ if (process.versions.bun) {
     assert.equal(cli("--live", "--final").status, 1);
     assert.equal(cli("--limit", "0").status, 1);
     assert.deepEqual(JSON.parse(cli("--host", "local").stdout), []);
+  });
+
+  test("pullLanes copies each remote lane's own tackle run and reports a host it cannot reach", async (t) => {
+    const local = controller(t);
+    const remote = store(t);
+    const lane = (handle, host) =>
+      record("agent.started", { parentId: "lead", kind: "lane", host, lane: handle, ts: at, updatedAt: at },
+        { ...local, agentId: handle, host });
+    lane("atlas1-a", "build");
+    lane("atlas2-b", "down");
+    lane("atlas3-c", "mac");
+    const tackle = (ctx, id, handle, startedAt) => {
+      const run = startRun({ runId: id, runsDir: ctx.runsDir, rootAgentId: id + "-lead", worktree: "/work/" + handle,
+        repo: "demo/atlas", startedAt, updatedAt: startedAt, writePointer: false });
+      record("tackle.run", { repo: "demo/atlas", runBranch: id, startedAt, issues: [{ number: 7 }] }, run);
+      mergeDb(leaf(run, run.agentId), root(run));
+    };
+    tackle(remote, "mine", "atlas1-a", newer);
+    tackle(remote, "before-the-lane", "atlas1-a", "2025-12-01T00:00:00.000Z");
+    tackle(remote, "other", "atlas9-z", newer);
+    tackle(local, "here", "atlas3-c", newer);
+
+    const synced = [];
+    const results = await pullLanes({
+      ...local,
+      syncPrs: ({ runId: id }) => synced.push(id),
+      ioFor(host) {
+        if (host === "down") throw new Error("connect timed out");
+        return driver(remote);
+      },
+    });
+    assert.deepEqual(results.map((r) => [r.host, r.runId, r.status]).sort(),
+      [["build", "mine", "ok"], ["down", undefined, "unreachable"]]);
+    assert.equal(readRun({ ...local, runId: "mine" }).tackle_runs.length, 1);
+    assert.deepEqual(readdirSync(local.runsDir).filter((f) => ["other", "before-the-lane"].includes(f)), []);
+    assert.deepEqual(synced.sort(), ["demo", "here", "mine"]);
+    assert.equal(wm(local, "build").status, "ok");
+    assert.equal(wm(local, "down").status, "unreachable");
   });
 
   test("oversized live delta pages automatically halve limit under a capped stdout stream", async (t) => {

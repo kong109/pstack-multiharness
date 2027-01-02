@@ -6,6 +6,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -20,8 +21,12 @@ import {
   runDbPath,
   setSyncWatermark,
 } from "./ledger.mjs";
+import { syncPullRequests } from "./ledger-github.mjs";
 import { scrubText } from "./ledger-redact.mjs";
 import { SCHEMA_VERSION, TABLES } from "./ledger-schema.mjs";
+
+// laneRuns also runs here, for the lanes on this machine.
+const require = createRequire(import.meta.url);
 
 // These functions run under the host's Node. Resolve paths there, including
 // drive letters, the host's home directory and any PSTACK_RUNS_DIR override.
@@ -85,6 +90,50 @@ function listLeaves(runDir) {
     .filter((entry) => entry.isFile() && entry.name.endsWith(".sqlite"))
     .map((entry) => entry.name.slice(0, -7))
     .sort();
+}
+
+// Each lane's tackle run has its own run ID on the lane's host. Its root agent
+// works in the lane's worktree, whose folder name is the lane handle.
+export function laneRuns(runsDir, lanes) {
+  const { DatabaseSync } = require("node:sqlite");
+  const { existsSync, readdirSync } = require("node:fs");
+  const { join, resolve } = require("node:path");
+  const home = require("node:os").homedir();
+  runsDir = resolve(
+    runsDir || process.env.PSTACK_RUNS_DIR || join(home, ".agents/pstack/runs")
+  );
+  const started = new Map(JSON.parse(lanes));
+  const found = [];
+  if (!existsSync(runsDir)) return found;
+  for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
+    const file = join(runsDir, entry.name, "run.sqlite");
+    if (!entry.isDirectory() || !existsSync(file)) continue;
+    try {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        db.exec("PRAGMA trusted_schema=OFF");
+        const row = db
+          .prepare(
+            `SELECT a.worktree, t.started_at, t.updated_at FROM tackle_runs t
+             JOIN runs r USING (run_id)
+             JOIN agents a ON a.agent_id = r.root_agent_id`
+          )
+          .get();
+        const handle = row?.worktree?.split(/[\\/]/).at(-1);
+        if (Date.parse(row?.started_at) >= Date.parse(started.get(handle)))
+          found.push({
+            runId: entry.name,
+            handle,
+            updatedAt: row.updated_at,
+          });
+      } finally {
+        db.close();
+      }
+    } catch {
+      // One damaged or older run must not hide the others.
+    }
+  }
+  return found;
 }
 
 // A host may retain just its SQLite store. Use the same v1 ordering as
@@ -415,6 +464,7 @@ export async function pullRemote({
   cwd,
   hosts,
   mode = "live",
+  collect = true,
   limit = 500,
   remoteRunsDir = "",
   remoteScriptsDir = "",
@@ -461,6 +511,7 @@ export async function pullRemote({
         remoteRunsDir,
         remoteScriptsDir
       );
+      if (!collect) delete paths.usage;
       await pullPages(
         remote,
         paths,
@@ -499,6 +550,78 @@ export async function pullRemote({
   return results;
 }
 
+// Copies the tackle run of every lane this run launched on another host, then
+// refreshes the PRs of all its lanes. It changes nothing on those hosts.
+export async function pullLanes({
+  runId,
+  runsDir,
+  cwd,
+  remoteRunsDir = "",
+  ioFor,
+  loadLaneApi = installedLane,
+  syncPrs = syncPullRequests,
+} = {}) {
+  const current = resolveCurrentRun({ runId, runsDir, cwd });
+  if (!current) throw new Error("No active ledger run");
+  const ctx = { runId: current.runId, runsDir: current.runsDir };
+  const data = readRun(ctx);
+  const lanes = data.agents.filter((agent) => agent.kind === "lane");
+  const local = new Set([null, "local", hostname(), data.runs[0]?.host]);
+  const byHost = Map.groupBy(lanes, (lane) => lane.host);
+  const transport = ioFor ?? (await laneTransport(loadLaneApi));
+  const results = [];
+  const runs = new Set([ctx.runId]);
+  for (const [host, rows] of byHost) {
+    const handles = JSON.stringify(
+      rows.map((row) => [row.lane ?? row.agent_id, row.started_at])
+    );
+    try {
+      if (local.has(host)) {
+        for (const run of laneRuns(ctx.runsDir, handles)) runs.add(run.runId);
+        continue;
+      }
+      const remote = remoteNode(await transport(host));
+      const found = await remote.probe(laneRuns, remoteRunsDir, handles);
+      // Each run has its own database, so the copies cannot collide.
+      await Promise.all(
+        found.map(async ({ runId: id }) => {
+          const [result] = await pullRemote({
+            runId: id,
+            runsDir: ctx.runsDir,
+            hosts: [host],
+            collect: false,
+            remoteRunsDir,
+            ioFor: transport,
+          });
+          results.push({ runId: id, ...result });
+          if (result.status === "ok") runs.add(id);
+        })
+      );
+      setSyncWatermark({ host, status: "ok" }, ctx);
+    } catch (error) {
+      const failure = {
+        host,
+        status: "unreachable",
+        error: scrubText(error?.message ?? String(error)),
+      };
+      if (!local.has(host)) setSyncWatermark(failure, ctx);
+      results.push(failure);
+    }
+  }
+  for (const id of runs) {
+    try {
+      await syncPrs({ runId: id, runsDir: ctx.runsDir });
+    } catch (error) {
+      results.push({
+        runId: id,
+        status: "sync-failed",
+        error: scrubText(error.message),
+      });
+    }
+  }
+  return results;
+}
+
 export function pullCli(args) {
   const string = { type: "string" };
   const boolean = { type: "boolean" };
@@ -514,11 +637,19 @@ export function pullCli(args) {
       host: { ...string, multiple: true },
       live: boolean,
       final: boolean,
+      lanes: boolean,
       json: boolean,
     },
   });
   if (values.live && values.final)
     throw new Error("Choose either --live or --final");
+  if (values.lanes)
+    return pullLanes({
+      runId: values.run,
+      cwd: values.cwd,
+      runsDir: values["runs-dir"],
+      remoteRunsDir: values["remote-runs-dir"],
+    });
   return pullRemote({
     runId: values.run,
     cwd: values.cwd,

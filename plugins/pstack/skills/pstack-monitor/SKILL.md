@@ -5,7 +5,7 @@ description: Opens a read-only replay of a pstack run. Use /pstack-monitor to fo
 
 # Pstack monitor
 
-Run [serve.mjs](scripts/serve.mjs) with Node 22.5 or newer with SQLite enabled. Stay in the caller's working directory. The monitor reads the [local ledger](../poteto-mode/references/ledger.md) without contacting a model or GitHub.
+Run [serve.mjs](scripts/serve.mjs) with Node 22.5 or newer with SQLite enabled. Stay in the caller's working directory. The monitor reads the [local ledger](../poteto-mode/references/ledger.md) without contacting a model.
 
 1. Run `node <absolute skill path>/scripts/serve.mjs` in the background. Pass the user's flags. Translate a positional run ID to `--run <id>`.
 2. Open the URL after `PSTACK_MONITOR_READY` and give the user the full link, including its query string. Keep the server running. It listens on 127.0.0.1 and reuses the project's server. Use `--port 0` for a separate instance.
@@ -17,7 +17,8 @@ Run [serve.mjs](scripts/serve.mjs) with Node 22.5 or newer with SQLite enabled. 
 - Use `--agent <id>` to override `PSTACK_AGENT_ID` or the nearest `.pstack/run.json` at any depth.
 - Use `--run <id>` to override `PSTACK_RUN` or the pointer. Outside a run, the monitor prefers an active run, then the latest matching run.
 - Use `--runs-dir <path>` for another ledger store and `--repo <owner/name>` to filter the run list.
-- Include plain sessions with `--all`. Use `--since <ISO date or timestamp>` to start replay later. Counts remain cumulative. Hourly usage appears at the bucket's last recorded update.
+- Open the run that launched your lanes to see them together. It includes the latest tackle run of each lane, so issues in different lanes show in work at the same time. While a page shows an active run, the monitor copies the tackle runs of remote lanes into the local ledger and refreshes PR results from GitHub every two minutes. It changes nothing on the remote hosts. A tackle run ends when its landing PR merges, whoever merges it. Use `--no-refresh` to stay offline.
+- Include plain sessions with `--all`. Use `--since <ISO date or timestamp>` to start replay later. Counts remain cumulative. Hourly usage appears at the end of its hour.
 
 ## Export offline
 

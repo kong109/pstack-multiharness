@@ -9,8 +9,9 @@ import {
   resolveCurrentRun,
   runDbPath,
   sqliteAvailable,
-  totals,
+  totalsOf,
 } from "../../poteto-mode/scripts/ledger.mjs";
+import { laneRuns } from "../../poteto-mode/scripts/ledger-pull.mjs";
 
 const defaultDirectory = (env) =>
   env.PSTACK_RUNS_DIR || join(homedir(), ".agents", "pstack", "runs");
@@ -69,6 +70,51 @@ function runHeader(file, runId) {
   } finally {
     db.close();
   }
+}
+
+// Every tackle run that belongs to a lane of this run, with that lane.
+function linkedRuns(data, runsDir) {
+  const lanes = new Map(
+    data.agents
+      .filter((agent) => agent.kind === "lane")
+      .map((agent) => [agent.lane ?? agent.agent_id, agent]),
+  );
+  if (!lanes.size) return [];
+  const started = [...lanes].map(([handle, lane]) => [handle, lane.started_at]);
+  return laneRuns(runsDir, JSON.stringify(started))
+    .filter((run) => run.runId !== data.runs[0].run_id)
+    .map((run) => ({ ...run, lane: lanes.get(run.handle) }));
+}
+
+export function laneRunIds({ runId, runsDir }) {
+  return linkedRuns(readRun({ runId, runsDir }), runsDir).map(
+    (run) => run.runId,
+  );
+}
+
+function withLanes(data, runsDir) {
+  const merged = { ...data };
+  // A lane that started over has several tackle runs. Keep the one updated last.
+  const latest = new Map();
+  for (const run of linkedRuns(data, runsDir)) {
+    const prior = latest.get(run.handle);
+    if (!prior || run.updatedAt > prior.updatedAt) latest.set(run.handle, run);
+  }
+  const linked = [...latest.values()];
+  for (const { runId, lane } of linked) {
+    const run = readRun({ runId, runsDir });
+    const rootId = run.runs[0].root_agent_id;
+    const root = run.agents.find((agent) => agent.agent_id === rootId);
+    // The lane and its tackle lead can be one session, counted once.
+    if (root.session_id && root.session_id === lane.session_id)
+      merged.usage_buckets = merged.usage_buckets.filter(
+        (row) => row.agent_id !== lane.agent_id,
+      );
+    root.parent_id ??= lane.agent_id;
+    for (const [table, rows] of Object.entries(run))
+      if (table !== "runs") merged[table] = [...merged[table], ...rows];
+  }
+  return { data: merged, runIds: linked.map((entry) => entry.runId) };
 }
 
 export function listRuns({
@@ -146,7 +192,19 @@ export function findActiveOrLatestRun({
     }
   }
   const runs = listRuns({ runsDir: directory, repo, includeAll, since });
-  const latest = runs.find((run) => run.active) ?? runs[0];
+  const newest = runs.find((run) => run.active) ?? runs[0];
+  // Prefer the run that launched the newest run's lane: it shows every lane.
+  const launcher =
+    newest?.active &&
+    runs.find(
+      (run) =>
+        run.active &&
+        linkedRuns(
+          readRun({ runId: run.runId, runsDir: directory }),
+          directory,
+        ).some((linked) => linked.runId === newest.runId),
+    );
+  const latest = launcher || newest;
   return latest
     ? {
         runId: latest.runId,
@@ -383,7 +441,7 @@ export function buildSnapshot({
   includeAll,
 } = {}) {
   const ctx = { runId, agentId, runsDir: resolve(runsDir) };
-  const data = readRun(ctx);
+  let data = readRun(ctx);
   if (!data)
     throw new Error("Use Node 22.5 or newer with node:sqlite enabled.");
   if (!data.runs.length) throw new Error("Run not found");
@@ -391,8 +449,11 @@ export function buildSnapshot({
     throw new Error("Agent not found");
   const run = describe(data.runs[0]);
   if (repo && repo !== run.repo) throw new Error("Run not found");
+  let laneRunIds = [];
+  if (!agentId || agentId === run.rootAgentId)
+    ({ data, runIds: laneRunIds } = withLanes(data, ctx.runsDir));
   const events = timeline(data);
-  const summary = totals(ctx);
+  const summary = totalsOf(data, ctx);
   const start = time(run.startedAt);
   const end = time(
     run.active
@@ -472,6 +533,7 @@ export function buildSnapshot({
     run,
     runs,
     tackleRuns,
+    laneRunIds,
     fullRunAvailable: summary.agentId !== run.rootAgentId,
     startTs,
     endTs,

@@ -597,4 +597,34 @@ if (process.versions.bun) {
     });
     assert.match(cGrab("ftitle").textContent, /Closed without merge after 4 min\./);
   });
+
+  test("the launching run shows the latest tackle run of every lane, and opens by default", async (t) => {
+    const ctx = fresh(t);
+    const at = (minute) => new Date(Date.parse("2026-01-01T00:00:00Z") + minute * 60_000).toISOString();
+    for (const lane of ["atlas1-a", "atlas2-b"])
+      record("agent.started", { parentId: "root", kind: "lane", lane, sessionId: "s-" + lane, ts: at(0) }, { ...ctx, agentId: lane });
+    const usage = { model: "m", effort: "high", hour: at(0), calls: 1, input: 1, output: 5 };
+    record("usage.bucket", usage, { ...ctx, agentId: "atlas1-a" });
+    const tackle = (runId, lane, number, minute, repo = "demo/atlas") => {
+      const run = startRun({ runsDir: ctx.runsDir, runId, repo, rootAgentId: runId + "-lead", worktree: "/work/" + lane,
+        workflowTag: "tackle", startedAt: at(minute), sessionId: "s-" + lane, writePointer: false });
+      record("agent.started", { kind: "root", sessionId: "s-" + lane, ts: at(minute) }, run);
+      record("tackle.run", { repo, runBranch: runId, startedAt: at(minute), updatedAt: at(minute), issues: [{ number }] }, run);
+      record("usage.bucket", usage, run);
+      mergeUpward(run);
+    };
+    tackle("first-try", "atlas1-a", 10, 1);
+    tackle("second-try", "atlas1-a", 11, 2);
+    tackle("other-lane", "atlas2-b", 20, 3);
+    tackle("unrelated", "elsewhere", 30, 1);
+
+    const snap = buildSnapshot(ctx);
+    assert.deepEqual([...snap.laneRunIds].sort(), ["other-lane", "second-try"]);
+    assert.deepEqual(frameAt(snap, at(5)).working.map((w) => w.number).sort(), [11, 20]);
+    // The first lane and its lead are one session, so its usage counts once.
+    assert.equal(snap.totals.subtree.output, 10);
+    assert.deepEqual(buildSnapshot({ ...ctx, agentId: "atlas1-a" }).laneRunIds, []);
+    const chosen = findActiveOrLatestRun({ runsDir: ctx.runsDir, cwd: tmpdir(), env: {}, repo: "demo/atlas" });
+    assert.equal(chosen.runId, ctx.runId);
+  });
 }

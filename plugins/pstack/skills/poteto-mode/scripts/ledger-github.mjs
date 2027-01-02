@@ -6,7 +6,9 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   applyDelta,
+  mergeUpward,
   readRun,
+  recordAgentFinished,
   recordPrLink,
   recordPrOutcome,
   resolveCurrentRun,
@@ -495,6 +497,34 @@ const prKey = (row) => `${row.repo}#${row.pr_num}`;
 
 // fetchPr({ repo, prNum }) returns PR dates plus gates, reviews and queue
 // events as in fetchHistory. fetchFlakes(repo) returns flake.mjs list --json.
+// Anyone can merge a landing PR, so the lander may never report the end of the
+// run. Close it at the merge time. A run that tackle joined belongs to the
+// session that started it.
+function closeLanded(ctx) {
+  const { runs, tackle_runs, pr_outcomes } = readRun(ctx);
+  const [run] = runs;
+  if (run.ended_at || run.workflow_tags !== '["tackle"]') return;
+  const landings = tackle_runs.map((row) =>
+    pr_outcomes.find(
+      (pr) =>
+        pr.repo === row.repo &&
+        pr.pr_num === JSON.parse(row.landing_json ?? "null")?.pr &&
+        pr.state?.toUpperCase() === "MERGED"
+    )
+  );
+  if (!landings.length || landings.some((pr) => !pr?.merged_at)) return;
+  const rootCtx = { ...ctx, agentId: run.root_agent_id };
+  recordAgentFinished(
+    {
+      outcome: "merged",
+      verdict: "merged",
+      finishedAt: landings.map((pr) => pr.merged_at).sort().at(-1),
+    },
+    rootCtx
+  );
+  mergeUpward(rootCtx);
+}
+
 export async function syncPullRequests({
   runId,
   runsDir,
@@ -568,6 +598,7 @@ export async function syncPullRequests({
     save(stub);
     outcomes.set(key, stub);
   }
+  closeLanded(ctx);
   return {
     runId,
     fetched,

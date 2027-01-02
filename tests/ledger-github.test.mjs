@@ -19,7 +19,7 @@ if (process.versions.bun) {
   const script = fileURLToPath(new URL("ledger-github.mjs", scripts));
   const { linkPullRequest, syncPullRequests, pullRequestTotals } = await import(new URL("ledger-github.mjs", scripts));
   const {
-    startRun, recordAgentStarted, recordAgentFinished, recordUsageBucket, readRun, totals, runDbPath,
+    startRun, recordAgentStarted, recordAgentFinished, recordUsageBucket, readRun, totals, runDbPath, record,
   } = await import(new URL("ledger.mjs", scripts));
   const { evaluateFlake, formatMarker } = await import(new URL("flake.mjs", scripts));
   const repo = "org/demo";
@@ -27,12 +27,12 @@ if (process.versions.bun) {
   const merged = { title: "Fix it", state: "MERGED", openedAt: at(1), mergedAt: at(9), closedAt: at(9) };
   const emptyEnv = { ...process.env, PSTACK_RUN: "", PSTACK_AGENT_ID: "", PSTACK_AGENT: "", PSTACK_RUNS_DIR: "" };
 
-  function start(t) {
+  function start(t, overrides = {}) {
     const cwd = mkdtempSync(join(tmpdir(), "pstack-pr-"));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
     const ctx = startRun({
       runId: "test", rootAgentId: "root", startedAt: at(0), model: "lead", effort: "high",
-      repo, runsDir: join(cwd, "runs"), worktree: cwd,
+      repo, runsDir: join(cwd, "runs"), worktree: cwd, ...overrides,
     });
     return { ...ctx, cwd, env: emptyEnv };
   }
@@ -495,5 +495,19 @@ printf . >> "${marker}"
     assert.equal(links13[1].writer_agent_id, "fixer");
     await sync(ctx, merged);
     assert.deepEqual(totals(ctx).firstPass, { passed: 1, n: 2 });
+  });
+
+  test("a run ends when its landing PR merges, whoever merges it", async (t) => {
+    const ctx = start(t, { workflowTag: "tackle" });
+    const end = () => { const [run] = readRun(ctx).runs; return [run.status, run.ended_at]; };
+    record("tackle.run", { repo, runBranch: "tackle/x/base", startedAt: at(0), issues: [{ number: 5 }], landing: { pr: 2 } }, ctx);
+    linkPullRequest({ ...ctx, prNum: 1 });
+    await sync(ctx, merged);
+    assert.deepEqual(end(), ["active", null]);
+    linkPullRequest({ ...ctx, prNum: 2, kind: "landing" });
+    await sync(ctx, { title: "Land", state: "OPEN", openedAt: at(10) });
+    assert.deepEqual(end(), ["active", null]);
+    await sync(ctx, { title: "Land", state: "MERGED", openedAt: at(10), mergedAt: at(20), closedAt: at(20) });
+    assert.deepEqual(end(), ["completed", at(20)]);
   });
 }

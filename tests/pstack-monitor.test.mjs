@@ -33,7 +33,8 @@ if (process.versions.bun) {
   const { test } = await import("node:test");
   const { startRun, record, mergeUpward } = await import(ledger);
   const { buildSnapshot, findActiveOrLatestRun, listRuns, snapshotVersion } = await import(join(scripts, "query.mjs"));
-  const { renderWorkgraphHtml, frameAt, gateClock } = await import(join(scripts, "render.mjs"));
+  const { frameAt, gateClock } = await import(join(scripts, "frame.mjs"));
+  const { renderWorkgraphHtml } = await import(join(scripts, "render.mjs"));
 
   function fresh(t, overrides = {}) {
     const cwd = mkdtempSync(join(tmpdir(), "monitor-"));
@@ -101,13 +102,14 @@ if (process.versions.bun) {
     assert.equal(at(11).prs.size, 0);
     assert.equal(at(12).totals.failedPrs, 0);
     const pr = at(13).prs.get("demo/atlas#81");
-    assert.equal(pr.stage, 1);
+    assert.equal(pr.stage, 0);
     assert.equal(pr.failed, true);
     assert.equal(pr.merged, false);
     assert.equal(pr.history.at(-1).data.merged_at, undefined);
     assert.equal(at(15).prs.get(pr.key).writer, "pane");
-    assert.equal(at(16).prs.get(pr.key).stage, 2);
-    assert.equal(at(18).prs.get(pr.key).stage, 5);
+    assert.equal(at(16).prs.get(pr.key).stage, 0);
+    // Its issue's tackle run has a run branch, and nothing landed that branch.
+    assert.equal(at(18).prs.get(pr.key).stage, 2);
     assert.equal(at(19).totals.subtree.input, null);
     assert.equal(at(20).totals.subtree.input, 100);
     assert.equal(at(25).totals.subtree.input, 2100);
@@ -409,7 +411,7 @@ if (process.versions.bun) {
     const snap = buildSnapshot(laneWithGates(t));
     const clock = gateClock(frameAt(snap, snap.endTs));
     const fill = (prNum, minute) =>
-      clock.round(frameAt(snap, time(minute)).prs.get("demo/atlas#" + prNum), Date.parse(time(minute))).fraction;
+      clock.round(frameAt(snap, time(minute)).prs.get("demo/atlas#" + prNum), Date.parse(time(minute)));
     // The one-minute check must not fill the ring that the slow one shares.
     assert.deepEqual([5, 6, 25, 45].map((minute) => fill(101, minute)), [0, 1 / 40, 0.5, 1]);
     // No end yet, so the usual 40 minutes set the pace. It never looks done.
@@ -537,6 +539,164 @@ if (process.versions.bun) {
     assert.match(html, /id="follow"/);
     assert.match(html, /id="fplay"/);
     assert.doesNotMatch(html, /\.innerHTML|insertAdjacentHTML|https?:\/\//i);
+  });
+
+  test("a failed check counts until it passes or a new push starts, and sends its PR back to work", (t) => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    const gate = (result, check, headSha, from, to) =>
+      ({ kind: "gate_" + result, check, headSha, startedAt: time(from), ts: time(to) });
+    record("pr.outcome", { prNum: 5, title: "Parse", state: "MERGED", openedAt: time(1), mergedAt: time(28), timeline: [
+      { kind: "opened", ts: time(1), baseBranch: "main" },
+      gate("failed", "lint", "a", 2, 4), gate("passed", "unit", "a", 2, 6),
+      { kind: "review_changes_requested", headSha: "a", ts: time(7) }, { kind: "review_commented", headSha: "a", ts: time(8) },
+      gate("failed", "lint", "b", 10, 12), gate("failed", "slow", "b", 10, 20),
+      gate("failed", "lint", "c", 14, 15), gate("passed", "lint", "c", 16, 17),
+      { kind: "review_approved", headSha: "c", ts: time(22) },
+      { kind: "queued", ts: time(23) }, { kind: "queue_dropped", reason: "merge_conflict", ts: time(25) },
+      { kind: "queued", ts: time(26) }, { kind: "merged", ts: time(28) },
+    ] }, ctx);
+    const snapshot = buildSnapshot(ctx);
+    const shown = (minute) => {
+      const { stage, status } = frameAt(snapshot, time(minute)).prs.get("demo/atlas#5");
+      return [minute, stage, status.text];
+    };
+    const expected = [
+      [1, 1, "Waiting for its gates"],
+      [3, 1, "unit running"],
+      // One check that passes does not hide that the other failed.
+      [5, 1, "lint failed · unit running"],
+      [6, 0, "lint failed"],
+      [8, 0, "lint failed · Review asks for changes"],
+      [11, 1, "slow running"],
+      [13, 1, "lint failed · slow running"],
+      [14, 1, "lint running"],
+      [15, 0, "lint failed"],
+      [17, 0, "In review"],
+      // The slow check of the push before fails late.
+      [21, 0, "In review"],
+      [22, 0, "Approved, not merged"],
+      [23, 4, "In the merge queue"],
+      [25, 0, "Left the merge queue: merge conflict"],
+      [26, 4, "In the merge queue"],
+      [28, 5, "On main"],
+    ];
+    assert.deepEqual(expected.map(([minute]) => shown(minute)), expected);
+  });
+
+  // A lane's tackle run, with PRs given as [number, issue or "landing", opened, merged, closed].
+  function tackleRun(ctx, lane, issues, prs, fields = {}) {
+    const branch = "tackle/" + lane + "/base";
+    record("tackle.run", { repo: "demo/atlas", baseBranch: "main", runBranch: branch, startedAt: time(0), updatedAt: time(0),
+      issues: issues.map((number) => ({ number, title: "Issue " + number })), ...fields }, ctx);
+    for (const [prNum, issueNum, opened, merged, closed, extra = []] of prs) {
+      const link = issueNum === "landing" ? { kind: "landing", branch } : { kind: "issue", issueNum };
+      record("pr.linked", { prNum, writerAgentId: ctx.agentId, ts: time(opened), ...link }, ctx);
+      record("pr.outcome", { prNum, title: "PR " + prNum, openedAt: time(opened),
+        ...(merged && { state: "MERGED", mergedAt: time(merged) }), ...(closed && { state: "CLOSED", closedAt: time(closed) }),
+        timeline: [{ kind: "opened", ts: time(opened), baseBranch: link.branch ? "main" : branch }, ...extra] }, ctx);
+    }
+  }
+
+  test("a landing takes the changes that merged before it, and gives them back if it closes", (t) => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    tackleRun(ctx, "atlas1-a", [1, 2, 3], [
+      [11, 1, 1, 5], [50, "landing", 6, null, 9], [51, "landing", 10, 14], [12, 2, 11, 12], [13, 3, 15, 16], [52, "landing", 20],
+    ]);
+    const snapshot = buildSnapshot(ctx);
+    const at = (minute) => frameAt(snapshot, time(minute));
+    const stages = (number) => [5, 7, 9, 10, 13, 14, 16, 20].map((minute) => at(minute).prs.get("demo/atlas#" + number)?.stage);
+    assert.deepEqual(stages(11), [2, 3, 2, 3, 3, 5, 5, 5]);
+    assert.deepEqual(stages(12).slice(4), [3, 5, 5, 5]);
+    assert.deepEqual(stages(13).slice(6), [2, 3]);
+    assert.equal(at(9).prs.get("demo/atlas#50").stage, null);
+    assert.deepEqual([4, 5, 7, 9, 10, 14, 16, 20].map((minute) => at(minute).lanes[0].text), [
+      "#1 in PR #11: Waiting for its gates",
+      "Working on #2 Issue 2",
+      "Landing PR #50: Waiting for its gates",
+      "Landing PR #50 closed without merging",
+      "Landing PR #51: Waiting for its gates",
+      // The lane goes on after a landing that left an issue out.
+      "Working on #3 Issue 3",
+      "All merged, no landing PR yet",
+      "Landing PR #52: Waiting for its gates",
+    ]);
+    assert.deepEqual([9, 16].map((minute) => at(minute).counters), [
+      { gatesStarted: 0, gatesRunning: 0, waitingInRunBranch: 1, changesOnMain: 0 },
+      { gatesStarted: 0, gatesRunning: 0, waitingInRunBranch: 1, changesOnMain: 2 },
+    ]);
+  });
+
+  test("each lane says what it is doing after its launcher ended, and the ones that need their owner come first", (t) => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    const lane = (name) => {
+      record("agent.started", { parentId: "root", kind: "lane", lane: name, ts: time(0) }, { ...ctx, agentId: name });
+      return startRun({ runsDir: ctx.runsDir, runId: name + "-run", repo: "demo/atlas", rootAgentId: name + "-lead",
+        worktree: "/work/" + name, workflowTag: "tackle", startedAt: time(0), updatedAt: time(0), writePointer: false });
+    };
+    const runs = Object.fromEntries(["atlas1-a", "atlas2-b", "atlas3-c", "atlas4-d", "atlas6-f"].map((name) => [name, lane(name)]));
+    record("agent.started", { parentId: "root", kind: "lane", lane: "atlas5-e", ts: time(0) }, { ...ctx, agentId: "atlas5-e" });
+    tackleRun(runs["atlas1-a"], "atlas1-a", [1, 2], [[11, 1, 2, 5]]);
+    tackleRun(runs["atlas2-b"], "atlas2-b", [3], []);
+    record("tackle.round", { issueNum: 3, round: 1, kind: "handin", ts: time(8),
+      payload: { round: 1, blocked: { reason: "Which port?", needsHuman: true } } }, runs["atlas2-b"]);
+    tackleRun(runs["atlas3-c"], "atlas3-c", [4], [[14, 4, 2, 5], [54, "landing", 6, 9]]);
+    tackleRun(runs["atlas4-d"], "atlas4-d", [5], [[15, 5, 2, 5], [55, "landing", 6, null, null,
+      [{ kind: "queued", ts: time(7) }, { kind: "queue_dropped", reason: "failed_checks", ts: time(12) }]]]);
+    tackleRun(runs["atlas6-f"], "atlas6-f", [6], []);
+    record("lane.status", { handle: "atlas6-f", kind: "QUESTION", detail: "Keep the old flag?", ts: time(10) }, ctx);
+    record("lane.status", { handle: "atlas6-f", kind: "PR", ts: time(20) }, ctx);
+    // Both lanes are on one host, and only one of them was copied.
+    record("sync.watermark", { host: "build-host", status: "unreachable", error: "offline", updatedAt: time(13) }, runs["atlas1-a"]);
+    record("sync.watermark", { host: "build-host", status: "ok", lastSyncAt: time(14), updatedAt: time(14) }, runs["atlas2-b"]);
+    record("agent.finished", { outcome: "done", ts: time(15) }, ctx);
+    record("decision", { phase: "fix", decision: "Go on", why: "test", evidence: "none", result: "none", ts: time(59) }, runs["atlas1-a"]);
+    Object.values(runs).forEach(mergeUpward);
+
+    const snapshot = buildSnapshot(ctx);
+    const rows = (minute) => frameAt(snapshot, time(minute)).lanes.map(({ lane, state, text }) => [lane, state, text]);
+    const calm = [
+      ["atlas1-a", "active", "Working on #2 Issue 2"],
+      ["atlas5-e", "active", "Started, no tackle run yet"],
+    ];
+    const landed = ["atlas3-c", "landed", "Landed in #54"];
+    assert.deepEqual(rows(14), [
+      ["atlas2-b", "help", "Stopped at #3: Which port?"],
+      ["atlas4-d", "help", "Landing PR #55: Left the merge queue: failed checks"],
+      ["atlas6-f", "help", "QUESTION: Keep the old flag?"],
+      ...calm,
+      landed,
+    ]);
+    assert.deepEqual(rows(20).slice(2), [calm[0], calm[1], ["atlas6-f", "active", "Working on #6 Issue 6"], landed]);
+    const last = frameAt(snapshot, time(20));
+    assert.deepEqual(last.lanes.filter((row) => row.stale).map((row) => row.lane), ["atlas1-a"]);
+    assert.deepEqual(last.missing.unreachableHosts.map((host) => host.lane), ["atlas1-a"]);
+    assert.deepEqual(last.working.map((issue) => issue.number), [2, 6]);
+    const { merged, total, issue, prKey } = last.lanes.find((row) => row.lane === "atlas1-a");
+    assert.deepEqual([merged, total, issue, prKey], [1, 2, 2, null]);
+    assert.equal(snapshot.active, true);
+  });
+
+  test("an agent without a finish ends with its run or its parent, and quiet hours stay on the chart", (t) => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    const start = (agentId, minute, fields) => record("agent.started", { ts: time(minute), ...fields }, { ...ctx, agentId });
+    start("pane", 1, { parentId: "root", kind: "pane" });
+    start("helper", 2, { parentId: "pane", kind: "subagent" });
+    start("writer", 3, { parentId: "root", kind: "t3", issueNum: 2 });
+    record("tool.call", { callId: "one", toolName: "shell", status: "pass", ts: time(30) }, { ...ctx, agentId: "writer" });
+    record("agent.finished", { outcome: "done", ts: time(20) }, { ...ctx, agentId: "pane" });
+    record("tackle.run", { repo: "demo/atlas", runBranch: "tackle/atlas1-a/base", startedAt: time(0), updatedAt: time(0),
+      issues: [{ number: 1, title: "First" }, { number: 2, title: "Second" }] }, ctx);
+    record("agent.finished", { outcome: "done", ts: time(200) }, ctx);
+    const snapshot = buildSnapshot(ctx);
+    const status = (minute, id) => frameAt(snapshot, time(minute)).agents.get(id).status;
+    assert.deepEqual([10, 20].map((minute) => status(minute, "helper")), ["active", "ended"]);
+    assert.deepEqual([10, 30, 200].map((minute) => status(minute, "writer")), ["requested", "active", "ended"]);
+    assert.deepEqual(frameAt(snapshot, time(200)).hours.map((slot) => slot.hour.slice(11)), ["12", "13", "14", "15"]);
+    assert.deepEqual(frameAt(snapshot, time(200)).lanes.map((row) => [row.state, row.text]), [["ended", "0 of 2 merged"]]);
+
+    // The writer's own view knows the run's issues, but only when it worked on them.
+    const scoped = buildSnapshot({ ...ctx, agentId: "writer" });
+    assert.deepEqual([2, 10].map((minute) => frameAt(scoped, time(minute)).working.map((issue) => issue.number)), [[], [2]]);
   });
 
   test("usage and PR results collected late replay when they happened, and do not extend an ended run", t => {

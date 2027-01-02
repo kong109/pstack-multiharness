@@ -235,6 +235,7 @@ function codeVersion() {
     "./serve.mjs",
     "./query.mjs",
     "./render.mjs",
+    "./frame.mjs",
     "../template.html",
     "../../poteto-mode/scripts/ledger.mjs",
     "../../poteto-mode/scripts/ledger-pull.mjs",

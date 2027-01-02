@@ -172,7 +172,7 @@ if (process.versions.bun) {
     assert.equal(at(5).prs.get("demo/atlas#42").stage, 4);
     assert.equal(at(6).hours[0].queue, 1);
     assert.equal(at(6).hours[0].failures, 1);
-    assert.equal(at(8).prs.get("demo/atlas#42").history.length, 8);
+    assert.equal(at(8).prs.get("demo/atlas#42").history.length, 9);
   });
 
   test("untrusted titles and previews round trip as data without adding markup", t => {
@@ -406,6 +406,12 @@ if (process.versions.bun) {
     assert.equal(snap.tackleRuns.length, 1);
     assert.equal(snap.tackleRuns[0].issues.length, 2);
 
+    // Each issue is in work from the previous merge until its own PR opens.
+    const inWork = (minute) => frameAt(snap, time(minute)).working.map((w) => [w.number, w.key, w.startedAt]);
+    assert.deepEqual(inWork(1), [[10, "demo/atlas#101", time(0)]]);
+    assert.deepEqual(inWork(7), []);
+    assert.deepEqual(inWork(13), [[11, "demo/atlas#issue-11", time(12)]]);
+
     // Mid-gate at minute 7: Windows gate is running without leaking pass, and cancelled gate stayed counted.
     const midGate = frameAt(snap, time(7));
     assert.equal(midGate.counters.gatesStarted, 2);
@@ -444,6 +450,19 @@ if (process.versions.bun) {
     assert.match(html, /id="follow"/);
     assert.match(html, /id="fplay"/);
     assert.doesNotMatch(html, /\.innerHTML|insertAdjacentHTML|https?:\/\//i);
+  });
+
+  test("usage and PR results collected late replay when they happened, and do not extend an ended run", t => {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    const late = new Date(Date.parse(time(0)) + 20 * 3600000).toISOString();
+    record("usage.bucket", { model: "claude-opus-5-6", output: 9, calls: 1, hour: time(0), ts: late }, { ...ctx, agentId: "root" });
+    record("pr.outcome", { prNum: 5, state: "MERGED", openedAt: time(2), mergedAt: time(12), fetchedAt: late, timeline: [] }, ctx);
+    record("agent.finished", { agentId: "root", outcome: "merged", finishedAt: time(30) }, ctx);
+    const snap = buildSnapshot(ctx);
+    assert.equal(snap.endTs, time(30));
+    assert.equal(frameAt(snap, time(20)).totals.mergedPrs, 1);
+    assert.equal(frameAt(snap, time(20)).totals.own.output ?? 0, 0);
+    assert.equal(frameAt(snap, time(30)).hours[0].tokens.output, 9);
   });
 
   test("GitHub second-precision timestamps, direct issue PRs, stale running gates and landing fix links stay accurate", t => {

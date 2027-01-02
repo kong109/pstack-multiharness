@@ -471,6 +471,35 @@ export function frameAt(snapshot, at) {
     }
   }
 
+  // Tackle works its issues in order and opens a PR late in each one, so the
+  // issue after the last merge is in work before any PR shows it.
+  const working = [];
+  const ended = snapshot.run.endedAt && snapshot.run.endedAt <= instant;
+  for (const tr of tackleRuns) {
+    if (ended || tr.aborted) continue;
+    let startedAt = tr.startedAt;
+    for (const issue of tr.issues) {
+      const pr = [...prs.values()].find(
+        (p) =>
+          p.repo === tr.repo &&
+          p.kind !== "landing" &&
+          (p.number === issue.pr || p.issueNum === issue.number),
+      );
+      if (pr?.merged) {
+        startedAt = pr.mergedAt;
+        continue;
+      }
+      if (!pr)
+        working.push({
+          key: tr.repo + "#" + (issue.pr ?? "issue-" + issue.number),
+          number: issue.number,
+          title: issue.title,
+          startedAt,
+        });
+      break;
+    }
+  }
+
   // Live workgraph counters and stage medians.
   let gatesStarted = 0,
     gatesRunning = 0,
@@ -679,6 +708,7 @@ export function frameAt(snapshot, at) {
       waitingInRunBranch,
       changesOnMain,
     },
+    working,
     runBranches: [...runBranchMap.values()],
     stageMedians: {
       openToBranch: summarizeStage(openToBranch),

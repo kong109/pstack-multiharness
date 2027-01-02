@@ -177,6 +177,18 @@ const eventTables = {
   sync_watermarks: "sync.watermark",
 };
 
+// Usage is often collected long after it was spent. Place each hourly bucket at
+// the end of its hour, never later than it was recorded or the run ended.
+function spentAt(bucket, endedAt) {
+  const hour = Date.parse(bucket.hour);
+  const recorded = bucket.ts ?? bucket.updated_at;
+  if (!Number.isFinite(hour)) return recorded;
+  const limits = [recorded, endedAt]
+    .map((ts) => Date.parse(ts))
+    .filter((ms) => ms >= hour);
+  return new Date(Math.min(hour + 3600000, ...limits)).toISOString();
+}
+
 function timeline(data) {
   const events = [];
   function add(type, ts, record) {
@@ -197,7 +209,14 @@ function timeline(data) {
       });
   }
   for (const [table, type] of Object.entries(eventTables)) {
-    for (const row of data[table]) add(type, row.ts ?? row.updated_at, row);
+    for (const row of data[table])
+      add(
+        type,
+        table === "usage_buckets"
+          ? spentAt(row, data.runs[0].ended_at)
+          : (row.ts ?? row.updated_at),
+        row,
+      );
   }
   for (const row of data.pr_outcomes) {
     const {
@@ -253,7 +272,7 @@ function timeline(data) {
     }
     change(merged_at, "merge", "merged");
     if (!merged_at) change(closed_at, "close", "closed");
-    add("pr.outcome", row.fetched_at, {
+    add("pr.outcome", merged_at ?? closed_at ?? row.fetched_at, {
       ...pr,
       ...result,
       opened_at,
@@ -402,6 +421,11 @@ export function buildSnapshot({
         "sync.watermark",
       ].includes(e.type),
     );
+  const issuePrs = new Map(
+    data.pr_links
+      .filter((link) => link.issue_num != null)
+      .map((link) => [link.repo + "#" + link.issue_num, link.pr_num]),
+  );
   const tackleRuns = (data.tackle_runs ?? []).map((tackle) => {
     let issues = [],
       landing = null,
@@ -427,12 +451,17 @@ export function buildSnapshot({
       branch: tackle.run_branch || null,
       base: tackle.base_branch || null,
       startedAt: safeTime(tackle.started_at),
+      aborted: tackle.abort_json != null,
       landingPr: landing?.pr ?? final?.pr ?? null,
       issues: Array.isArray(issues)
         ? issues.map((it) => ({
             number: it?.number ?? it?.issue ?? null,
             title: it?.title ?? null,
-            pr: it?.pr ?? it?.merged?.pr ?? null,
+            pr:
+              it?.pr ??
+              it?.merged?.pr ??
+              issuePrs.get(tackle.repo + "#" + it?.number) ??
+              null,
           }))
         : [],
     };

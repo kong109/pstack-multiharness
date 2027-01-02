@@ -1363,6 +1363,10 @@
           if (!slotCache.prA.has(p.key))
             slotCache.prA.set(p.key, slotCache.prA.size);
         }
+        for (const issue of f.working) {
+          if (!slotCache.prA.has(issue.key))
+            slotCache.prA.set(issue.key, slotCache.prA.size);
+        }
         for (const b of f.runBranches) {
           const bk = (b.repo || "") + "\0" + b.name;
           if (!slotCache.branchC.has(bk))
@@ -1610,7 +1614,30 @@
         const workPrs = [...frame.prs.values()].filter(
           (p) => p.kind !== "landing",
         );
-        if (!workPrs.length) {
+        const workSlot = (rect, key) => {
+          const rows = Math.max(1, Math.floor((rect.h - TOP + 6) / 20));
+          const slot = slotCache.prA.get(key) ?? 0;
+          const cw = (rect.w - 12) / Math.max(1, Math.ceil(nA / rows));
+          return {
+            x: rect.x + 16 + Math.floor(slot / rows) * cw,
+            y: rect.y + TOP + 6 + (slot % rows) * 20,
+            lab: cw > 52,
+          };
+        };
+        for (const issue of frame.working) {
+          const { x, y, lab } = workSlot(R.A, issue.key);
+          // The PR's dot starts here when it opens.
+          dotAnim.set(issue.key, { x, y });
+          cx.strokeStyle = col.ink;
+          cx.lineWidth = 2;
+          cx.beginPath();
+          cx.arc(x, y, 5, 0, Math.PI * 2);
+          cx.stroke();
+          cx.lineWidth = 1;
+          if (lab)
+            drawText("Issue " + issue.number, x + 12, y + 4, col.ink, "12px");
+        }
+        if (!workPrs.length && !frame.working.length) {
           drawText(
             "No pull requests recorded at this point in the run.",
             R.C.x + 12,
@@ -1684,15 +1711,10 @@
             } else {
               const activeGate = pr.runningGate;
               const colRect = activeGate || pr.stage === 1 ? R.B : R.A;
-              const rows = Math.max(1, Math.floor((colRect.h - TOP + 6) / 20));
-              const sa = slotCache.prA.get(pr.key) ?? 0;
-              const cw = (colRect.w - 12) / Math.max(1, Math.ceil(nA / rows));
               target = {
                 st: activeGate || pr.stage === 1 ? "B" : "A",
                 g: activeGate,
-                x: colRect.x + 16 + Math.floor(sa / rows) * cw,
-                y: colRect.y + TOP + 6 + (sa % rows) * 20,
-                lab: cw > 52,
+                ...workSlot(colRect, pr.key),
               };
             }
           }
@@ -1777,6 +1799,7 @@
         let best = null,
           dist = 400;
         for (const [key, pos] of dotAnim) {
+          if (!frame.prs.has(key)) continue;
           const d = (pos.x - x) ** 2 + (pos.y - y) ** 2;
           if (d < dist) {
             dist = d;
@@ -3163,7 +3186,9 @@
         lastTick = now;
         if (mode === "playing") {
           playhead += elapsedMs * Number($("speed").value);
-          if (playhead >= end()) return goToEnd();
+          // Nothing is recorded after the last event, so skip the idle time.
+          const last = Date.parse(snapshot.events.at(-1)?.ts ?? snapshot.endTs);
+          if (playhead >= Math.min(last, end())) return goToEnd();
           update();
         } else if (liveRun()) {
           update();

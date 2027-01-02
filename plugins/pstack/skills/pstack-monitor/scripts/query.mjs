@@ -48,7 +48,7 @@ function parsed(json) {
 }
 
 // The databases that hold a run: the run itself and every live leaf.
-export function runFiles({ runId, runsDir }) {
+function runFiles({ runId, runsDir }) {
   const root = runDbPath(runId, { runsDir });
   const leaves = join(dirname(root), "leaves");
   const live = existsSync(leaves) ? readdirSync(leaves) : [];
@@ -62,7 +62,7 @@ export function runFiles({ runId, runsDir }) {
 }
 
 // Changes whenever one of these databases, or its write-ahead log, does.
-export function fileVersion(files) {
+function fileVersion(files) {
   return files
     .flatMap((file) => [file, file + "-wal"])
     .map((path) => {
@@ -128,6 +128,7 @@ function laneName(runId, branch, worktree) {
 
 function describe(run) {
   const tags = JSON.parse(run.workflow_tags);
+  const issues = [].concat(parsed(run.issues_json) ?? []);
   return {
     runId: run.run_id,
     rootAgentId: run.root_agent_id,
@@ -142,6 +143,7 @@ function describe(run) {
     name: run.lanes
       ? null
       : laneName(run.run_id, run.run_branch, run.worktree),
+    issue: issues.find((issue) => !issue?.merged)?.number ?? null,
   };
 }
 
@@ -157,7 +159,7 @@ function runHeader(file, runId) {
     db.exec("PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=2000");
     return db
       .prepare(
-        `SELECT runs.*, tackle_runs.run_branch, agents.worktree,
+        `SELECT runs.*, run_branch, issues_json, agents.worktree,
            (SELECT COUNT(*) FROM agents WHERE kind = 'lane') AS lanes
          FROM runs LEFT JOIN tackle_runs USING (run_id)
          LEFT JOIN agents ON agents.agent_id = runs.root_agent_id
@@ -180,6 +182,7 @@ function headerOf(runId, runsDir) {
     ...(leaf.updated_at >= run.updated_at ? leaf : run),
     worktree: leaf.worktree ?? run.worktree,
     run_branch: leaf.run_branch ?? run.run_branch,
+    issues_json: leaf.issues_json ?? run.issues_json,
     lanes: run.lanes,
   };
 }
@@ -848,8 +851,9 @@ function stopsOf(tackle, rounds) {
 
 // One entry for each tackle run in this scope. Tackle works its issues in
 // order, so a scope without the lead shows only the issues its agents have.
-function tackleRunsOf({ data, full, lanes, ends, parts }) {
+function tackleRunsOf({ data, full, lanes, ends, parts }, ctx) {
   const shown = new Set(data.agents.map((agent) => agent.agent_id));
+  const agents = new Map(full.agents.map((agent) => [agent.agent_id, agent]));
   const issuePrs = new Map(
     full.pr_links
       .filter((link) => link.issue_num != null)
@@ -923,6 +927,11 @@ function tackleRunsOf({ data, full, lanes, ends, parts }) {
                 .map((agent) => [agent.started_at, agent.finished_at]),
             })),
       partial: !whole,
+      commands: commandsFor(
+        { data: { agent_id: lead?.agent_id, handle: name, run_id: runId } },
+        agents,
+        ctx,
+      ),
     };
   });
 }
@@ -948,6 +957,7 @@ export function buildSnapshot({
   const run = describe({
     ...data.runs[0],
     run_branch: loaded.data.tackle_runs[0]?.run_branch,
+    issues_json: loaded.data.tackle_runs[0]?.issues_json,
     worktree: rootOf(loaded.data)?.worktree,
     lanes: loaded.data.agents.filter((agent) => agent.kind === "lane").length,
   });
@@ -1007,7 +1017,7 @@ export function buildSnapshot({
     run,
     runs,
     active,
-    tackleRuns: tackleRunsOf(joined),
+    tackleRuns: tackleRunsOf(joined, ctx),
     laneRunIds: [...laneOf.keys()].filter((id) => shown.has(id)),
     runEnds: Object.fromEntries(joined.ends),
     fullRunAvailable: summary.agentId !== run.rootAgentId,

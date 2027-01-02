@@ -525,7 +525,7 @@ function asksFor({ ts, kind, data }, say) {
   return say("help", kind + (data.detail ? ": " + data.detail : ""), ts);
 }
 
-const order = ["help", "active", "landing", "landed", "ended"];
+const order = ["help", "stale", "active", "landing", "landed", "ended"];
 
 // One row for each lane, those that need their owner first.
 function laneRows(turns, { branches, prs, agents, hosts, alerts, at }) {
@@ -555,9 +555,14 @@ function laneRows(turns, { branches, prs, agents, hosts, alerts, at }) {
         !current?.pr?.runningGate &&
         active != null &&
         at - active > QUIET,
-      stale: [...hosts.values()].find(
-        (host) => host.run_id === run.runId && host.status !== "ok",
-      ),
+      // Its host did not answer the last time, so this can be out of date.
+      stale:
+        (!/^(landed|ended)$/.test(state.state) &&
+          [...hosts.values()].find(
+            (host) => host.run_id === run.runId && host.status !== "ok",
+          )) ||
+        null,
+      row: branch?.key ?? null,
       ...state,
     };
   });
@@ -582,9 +587,11 @@ function laneRows(turns, { branches, prs, agents, hosts, alerts, at }) {
   }
   for (const [lane, alert] of asking)
     rows.push({ ...blank, lane, ...asksFor(alert, say) });
+  const rank = ({ state, stale }) =>
+    order.indexOf(stale && state !== "help" ? "stale" : state);
   return rows.sort(
     (a, b) =>
-      order.indexOf(a.state) - order.indexOf(b.state) ||
+      rank(a) - rank(b) ||
       a.lane.localeCompare(b.lane, "en", { numeric: true }),
   );
 }
@@ -837,6 +844,7 @@ export function frameAt(snapshot, at) {
     totals,
     missing,
     alerts,
+    changes,
     lanes: laneRows(turns, {
       branches,
       prs,

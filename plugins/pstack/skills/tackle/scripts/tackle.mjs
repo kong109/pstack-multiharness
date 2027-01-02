@@ -295,6 +295,9 @@ function assess(meta, rounds) {
   };
 }
 
+const readTackle = (scope) =>
+  readRun(scope, { only: ["runs", "tackle_runs", "tackle_rounds", "pr_links"] });
+
 function load({ tackle_runs: [row], tackle_rounds: rows }) {
   if (!row)
     fail(
@@ -879,7 +882,7 @@ async function queue(repo, runsDir) {
     if (!probe.ok) continue;
     if (probe.repo && probe.repo.toLowerCase() !== repo.toLowerCase()) continue;
     try {
-      const data = readRun({ runId, runsDir });
+      const data = readTackle({ runId, runsDir });
       const row = data.tackle_runs[0];
       if (
         !row ||
@@ -1587,7 +1590,7 @@ async function main([command, ...args]) {
       ? input(flags)
       : undefined;
     const runOp = () => {
-      const data = readRun(scope);
+      const data = readTackle(scope);
       if (command === "init") {
         init(scope, data, payload);
         return;
@@ -1632,7 +1635,7 @@ async function main([command, ...args]) {
       if (flags.harness && !getAdapter(flags.harness))
         fail("init", `unknown harness "${flags.harness}"`);
       // Validate before creating runsDir so rejected specs leave no directory behind.
-      const pre = readRun(scope);
+      const pre = readTackle(scope);
       if (!pre.tackle_runs.length) {
         need(payload, "init");
         const candidate = { runId, ...payload };
@@ -1652,7 +1655,7 @@ async function main([command, ...args]) {
       }
     }
     await withRunLock(current.runsDir, runOp);
-    const state = load(readRun(scope));
+    const state = load(readTackle(scope));
     // Each transition before the landing comes from the lead, so a run that
     // missed it at init catches up. A lander can be any session.
     if (command !== "handin" && !state.run.landing) {
@@ -1688,7 +1691,7 @@ async function main([command, ...args]) {
       : await queue(target, runsDir);
   }
   const scope = scopeFor(target, root);
-  const state = load(readRun(scope));
+  const state = load(readTackle(scope));
   if (command === "status") return status(state);
   const dir = dirname(runDbPath(scope.runId, scope));
   const out = resolve(flags.out ?? join(dir, "presentation.html"));

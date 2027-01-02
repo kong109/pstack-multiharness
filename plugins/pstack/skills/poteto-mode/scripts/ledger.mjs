@@ -1036,7 +1036,7 @@ function snapshot({ runId, agentId, runsDir }, { since, only } = {}) {
   }
 }
 
-function descendants(agents, agentId) {
+export function descendants(agents, agentId) {
   const children = new Map();
   for (const { agent_id, parent_id } of agents) {
     if (!children.has(parent_id)) children.set(parent_id, []);
@@ -1050,7 +1050,7 @@ function descendants(agents, agentId) {
 
 const prKey = (row) => JSON.stringify([row.repo, row.pr_num]);
 
-function subtree(tables, agentId) {
+export function subtree(tables, agentId) {
   if (!agentId || tables.runs[0]?.root_agent_id === agentId) return tables;
   const ids = descendants(tables.agents, agentId);
   for (const [name, { columns }] of Object.entries(TABLES)) {

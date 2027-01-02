@@ -37,7 +37,7 @@ export function identifyLead(
   ctx,
   { harness, sessionId, env = process.env } = {},
 ) {
-  const { runs, agents } = readRun(ctx);
+  const { runs, agents } = readRun(ctx, { only: ["runs", "agents"] });
   const rootId = runs[0]?.root_agent_id;
   const root = agents.find((agent) => agent.agent_id === rootId);
   if (!root) return false;
@@ -74,7 +74,7 @@ export async function captureRun(
       warn(`pstack ledger: ${label} failed: ${scrubText(error.message)}`);
     }
   };
-  const { runs, agents } = readRun(ctx);
+  const { runs, agents } = readRun(ctx, { only: ["runs", "agents"] });
   const [run] = runs;
   const root = agents.find((agent) => agent.agent_id === run?.root_agent_id);
   if (!root) return;
@@ -91,6 +91,7 @@ export async function captureRun(
         ...rootCtx,
         cwd: root.worktree ?? undefined,
         home: env.HOME || homedir(),
+        finishedAt: final?.finishedAt,
         // The lander can be a different Codex thread from the lead.
         env: { ...env, CODEX_THREAD_ID: undefined },
       }),

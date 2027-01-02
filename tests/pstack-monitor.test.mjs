@@ -318,6 +318,29 @@ if (process.versions.bun) {
     }
   });
 
+  test("a page that does not refresh still follows its run, and no server of another version is reused", { timeout: 15000 }, async (t) => {
+    const ctx = fresh(t);
+    const url = await launch(t, "--runs-dir", ctx.runsDir, "--run", ctx.runId, "--port", "0", "--no-refresh");
+    const page = embedded(await (await fetch(url)).text());
+    const stream = await fetch(url + "api/events", { signal: AbortSignal.timeout(8000) });
+    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+    const message = async () => JSON.parse((await reader.read()).value.split("data: ")[1]);
+    try {
+      // The first message names what the page already shows.
+      assert.equal((await message()).version, page.version);
+      record("lane.status", { handle: "atlas1-a", kind: "PR" }, ctx);
+      const changed = await message();
+      assert.notEqual(changed.version, page.version);
+      assert.equal((await (await fetch(url + "api/snapshot")).json()).version, changed.version);
+    } finally {
+      await reader.cancel();
+    }
+    const again = spawnSync("node", [server, "--runs-dir", ctx.runsDir, "--run", ctx.runId, "--port", new URL(url).port],
+      { env, encoding: "utf8", timeout: 8000 });
+    assert.equal(again.status, 1);
+    assert.match(again.stderr, /monitor of another version or project/);
+  });
+
   // Runs the page's own script on a stub document.
   function openPage(snapshot, { liveMode = true, canvas } = {}) {
     const html = renderWorkgraphHtml(snapshot(), { liveMode });

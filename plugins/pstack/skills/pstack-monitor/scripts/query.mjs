@@ -206,6 +206,13 @@ export function laneRunIds({ runId, runsDir }) {
   );
 }
 
+// A run goes on for as long as the tackle run of one of its lanes does.
+export function isActive({ runId, runsDir }) {
+  return [runId, ...laneRunIds({ runId, runsDir })].some(
+    (id) => describe(headerOf(id, runsDir)).active,
+  );
+}
+
 // Names what a page would show, so it can ask again only when that changes.
 export function snapshotVersion(ctx) {
   const files = [ctx.runId, ...laneRunIds(ctx)].flatMap((runId) =>

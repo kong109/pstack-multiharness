@@ -299,7 +299,6 @@ function linkBranches(prs, runs) {
     const key = branchKey(pr.repo, name);
     if (!landings.has(key)) landings.set(key, []);
     landings.get(key).push(pr);
-    if (run) Object.assign(pr, { lane: run.lane, row: key });
   }
   for (const pr of prs.values()) {
     pr.landedAt = pr.merged ? pr.mergedAt : null;
@@ -332,7 +331,8 @@ function linkBranches(prs, runs) {
       (a.openedAt ?? "~") < (b.openedAt ?? "~") ? -1 : 1,
     );
     const open = batches.findLast((l) => !l.merged && !l.closed);
-    for (const landing of batches) landing.row = entry.key;
+    for (const landing of batches)
+      Object.assign(landing, { row: entry.key, lane: entry.lane });
     for (const key of entry.mergedKeys) {
       const pr = prs.get(key);
       // A change goes with the next landing that merges, or the one still open.
@@ -370,7 +370,8 @@ function stageOf(pr, landing) {
 // What a PR is doing and since when. `ago` marks what is over.
 function statusOf(pr, landing) {
   const entered = (queued) => queued.queueSpans.at(-1).entered;
-  if (pr.landedAt) return { text: "On main", since: pr.landedAt };
+  if (pr.landedAt)
+    return { text: "On main", since: pr.landedAt, ago: true };
   if (pr.closed)
     return { text: "Closed without merging", since: pr.closedAt, ago: true };
   if (pr.merged && landing)
@@ -448,6 +449,7 @@ function turnsOf(run, prs, instant) {
       number,
       title,
       startedAt: null,
+      stop: stop?.issue === number ? stop : null,
     };
     if (crew)
       issue.startedAt =

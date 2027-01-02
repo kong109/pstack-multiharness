@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
+import { openMonitorPage, recorder, time } from "./fixtures/monitor.mjs";
 
 const here = fileURLToPath(import.meta.url);
 const scripts = fileURLToPath(new URL("../plugins/pstack/skills/pstack-monitor/scripts/", import.meta.url));
@@ -13,7 +14,6 @@ const fixture = fileURLToPath(new URL("./fixtures/ledger/", import.meta.url));
 const sample = { runsDir: fixture, runId: "sample" };
 const ledger = join(scripts, "../../poteto-mode/scripts/ledger.mjs");
 const server = join(scripts, "serve.mjs");
-const time = minute => new Date(Date.UTC(2026, 10, 5, 12, minute)).toISOString();
 const env = { ...process.env, PSTACK_AGENT_ID: "", PSTACK_AGENT: "", PSTACK_RUN: "", PSTACK_RUNS_DIR: "" };
 
 function embedded(html) {
@@ -36,12 +36,7 @@ if (process.versions.bun) {
   const { frameAt, gateClock } = await import(join(scripts, "frame.mjs"));
   const { renderWorkgraphHtml } = await import(join(scripts, "render.mjs"));
 
-  function fresh(t, overrides = {}) {
-    const cwd = mkdtempSync(join(tmpdir(), "monitor-"));
-    t.after(() => rmSync(cwd, { recursive: true, force: true }));
-    return startRun({ runsDir: join(cwd, "runs"), worktree: cwd, runId: "live", repo: "demo/atlas",
-      rootAgentId: "root", workflowTag: "tackle", ...overrides });
-  }
+  const { fresh, tackleRun } = recorder({ startRun, record });
   function fromCli(agentId, by) {
     return JSON.parse(execFileSync("node", [ledger, "totals", "--runs-dir", fixture, "--run", "sample", "--json",
       ...(agentId ? ["--agent", agentId] : []), ...(by ? ["--by", by] : [])], { env, encoding: "utf8" }));
@@ -82,7 +77,7 @@ if (process.versions.bun) {
     assert.match(html, /not reported/);
     assert.match(html, /connect-src 'none'/);
     assert.doesNotMatch(html, /https?:\/\/|\bfetch\s*\(|EventSource|XMLHttpRequest|WebSocket|\bsrc\s*=/i);
-    assert.match(html, /contains pull request titles/);
+    assert.match(html, /contains\s+pull\s+request\s+titles/);
   });
 
   test("a rewind hides future PR results, agent verdicts, alerts, usage and transcript details", () => {
@@ -194,7 +189,7 @@ if (process.versions.bun) {
   test("responsive controls, reduced motion, keyboard access and accessible chart data", () => {
     const html = renderWorkgraphHtml(buildSnapshot(sample));
     for (const pattern of [/max-width: 390px/, /prefers-color-scheme: dark/, /data-theme/, /prefers-reduced-motion: reduce/,
-      /type="range".*aria-label=/, /aria-keyshortcuts="Space"/, /ArrowLeft/, /ArrowRight/, /role="tablist"/,
+      /type="range"[^>]*aria-label=/, /aria-keyshortcuts="Space"/, /ArrowLeft/, /ArrowRight/, /role="tablist"/,
       /Show gate counts by hour/, /Show token counts by hour/, /Copy CLI/, /do not rank models/]) {
       assert.match(html, pattern);
     }
@@ -208,8 +203,7 @@ if (process.versions.bun) {
     await stream.onopen();
     assert.equal(get("live").textContent, "LIVE");
     assert.equal(get("mode").textContent, "Following live");
-    const rows = get("groups").children[0].children[0].children;
-    assert.equal(rows[1].children.at(-1).textContent, "not reported");
+    assert.match(get("groups").text, /not reported/);
     get("play").onclick();
     const position = get("scrubber").value;
     advance(5000);
@@ -343,45 +337,9 @@ if (process.versions.bun) {
     assert.match(again.stderr, /monitor of another version or project/);
   });
 
-  // Runs the page's own script on a stub document.
-  function openPage(snapshot, { liveMode = true, canvas } = {}) {
+  function openPage(snapshot, { liveMode = true, ...options } = {}) {
     const html = renderWorkgraphHtml(snapshot(), { liveMode });
-    const stream = {};
-    const elements = new Map();
-    class Element {
-      children = [];
-      dataset = {};
-      style = { setProperty() {} };
-      get text() { return [this.textContent, ...this.children.map((node) => node?.text ?? node)].filter(Boolean).join(" "); }
-      append(...nodes) { this.children.push(...nodes); }
-      replaceChildren(...nodes) { this.children = nodes; }
-      remove() {}
-      setAttribute(name, value) { this[name] = value; }
-      closest() { return this; }
-      querySelector() { return this; }
-      querySelectorAll() { return []; }
-      createTHead() { return this; }
-      createTBody() { return this; }
-      insertRow() { const row = new Element(); this.append(row); return row; }
-      insertCell() { return this.insertRow(); }
-    }
-    const get = id => {
-      if (!elements.has(id)) elements.set(id, new Element());
-      return elements.get(id);
-    };
-    get("snapshot").textContent = JSON.stringify(embedded(html));
-    if (canvas) get("map").getContext = () => canvas;
-    let tick, now = Date.now();
-    new Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
-      document: { getElementById: get, createElement: () => new Element(), addEventListener() {}, body: new Element() },
-      window: { addEventListener() {} }, performance: { now: () => now }, URLSearchParams, Option: Element,
-      getComputedStyle: () => ({ getPropertyValue: () => "" }),
-      Date: class extends Date { static now() { return now; } },
-      EventSource: class { constructor() { return stream; } },
-      fetch: async () => ({ ok: true, json: async () => snapshot() }),
-      setInterval: fn => { tick = fn; },
-    });
-    return { get, stream, advance(ms) { now += ms; tick?.(); } };
+    return openMonitorPage(html, { snapshot, ...options });
   }
 
   // Two issues in one lane: #10 went through a short gate and a long one, and
@@ -420,10 +378,8 @@ if (process.versions.bun) {
 
   test("pointing at a dot names its lane, issue and state", async (t) => {
     const ctx = laneWithGates(t);
-    const nothing = () => {};
-    const canvas = new Proxy({}, { get: (_, key) => (key === "measureText" ? () => ({ width: 1 }) : nothing), set: () => true });
-    const { get, stream } = openPage(() => buildSnapshot(ctx), { canvas });
-    await stream.onopen();
+    const { get, advance } = openPage(() => buildSnapshot(ctx));
+    advance(0);
     const map = get("map");
     const tips = new Set();
     for (let y = 0; y < parseInt(map.style.height); y += 5)
@@ -533,7 +489,7 @@ if (process.versions.bun) {
     assert.equal(final.stageMedians.landingToMain.medianMs, 15 * 60000);
 
     const html = renderWorkgraphHtml(snap);
-    assert.match(html, /<canvas id="map"/);
+    assert.match(html, /<canvas\s+id="map"/);
     assert.match(html, /id="scrubGates"/);
     assert.match(html, /id="scrubToks"/);
     assert.match(html, /id="follow"/);
@@ -584,19 +540,6 @@ if (process.versions.bun) {
   });
 
   // A lane's tackle run, with PRs given as [number, issue or "landing", opened, merged, closed].
-  function tackleRun(ctx, lane, issues, prs, fields = {}) {
-    const branch = "tackle/" + lane + "/base";
-    record("tackle.run", { repo: "demo/atlas", baseBranch: "main", runBranch: branch, startedAt: time(0), updatedAt: time(0),
-      issues: issues.map((number) => ({ number, title: "Issue " + number })), ...fields }, ctx);
-    for (const [prNum, issueNum, opened, merged, closed, extra = []] of prs) {
-      const link = issueNum === "landing" ? { kind: "landing", branch } : { kind: "issue", issueNum };
-      record("pr.linked", { prNum, writerAgentId: ctx.agentId, ts: time(opened), ...link }, ctx);
-      record("pr.outcome", { prNum, title: "PR " + prNum, openedAt: time(opened),
-        ...(merged && { state: "MERGED", mergedAt: time(merged) }), ...(closed && { state: "CLOSED", closedAt: time(closed) }),
-        timeline: [{ kind: "opened", ts: time(opened), baseBranch: link.branch ? "main" : branch }, ...extra] }, ctx);
-    }
-  }
-
   test("a landing takes the changes that merged before it, and gives them back if it closes", (t) => {
     const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
     tackleRun(ctx, "atlas1-a", [1, 2, 3], [
@@ -782,34 +725,9 @@ if (process.versions.bun) {
         { kind: "merged", ts: gh(5) },
       ],
     }, rbCtx);
-    const rbHtml = renderWorkgraphHtml(buildSnapshot(rbCtx));
-    const rbEls = new Map();
-    class FakeEl {
-      children = []; dataset = {}; style = { setProperty() {} };
-      append(...n) { this.children.push(...n); }
-      replaceChildren(...n) { this.children = n; }
-      setAttribute(k, v) { this[k] = v; }
-      closest() { return this; }
-      querySelector() { return this; }
-      querySelectorAll() { return []; }
-      createTHead() { return this; }
-      createTBody() { return this; }
-      insertRow() { const r = new FakeEl(); this.append(r); return r; }
-      insertCell() { return this.insertRow(); }
-    }
-    const grab = id => (rbEls.has(id) || rbEls.set(id, new FakeEl()), rbEls.get(id));
-    grab("snapshot").textContent = JSON.stringify(embedded(rbHtml));
-    new Script(rbHtml.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
-      document: { getElementById: grab, createElement: () => new FakeEl(), addEventListener() {} },
-      window: { addEventListener() {} },
-      performance: { now: () => Date.parse(time(20)) },
-      URLSearchParams,
-      Option: FakeEl,
-      Date: class extends Date { static now() { return Date.parse(time(20)); } },
-      setInterval() {},
-    });
-    const ftitle = grab("ftitle").textContent;
-    const stepTexts = grab("steps").children.map(li => li.children.map(c => c.textContent).join(" "));
+    const waiting = openPage(() => buildSnapshot(rbCtx), { liveMode: false });
+    const ftitle = waiting.get("ftitle").text;
+    const stepTexts = waiting.get("steps").children.map((step) => step.text);
     assert.doesNotMatch(ftitle, /straight to main/);
     assert.match(ftitle, /waiting in run branch/);
     assert.ok(stepTexts.some(s => /Merged into run branch/.test(s)), stepTexts.join(" | "));
@@ -829,20 +747,8 @@ if (process.versions.bun) {
         { kind: "closed", ts: gh(5) },
       ],
     }, closedCtx);
-    const closedHtml = renderWorkgraphHtml(buildSnapshot(closedCtx));
-    const cEls = new Map();
-    const cGrab = id => (cEls.has(id) || cEls.set(id, new FakeEl()), cEls.get(id));
-    cGrab("snapshot").textContent = JSON.stringify(embedded(closedHtml));
-    new Script(closedHtml.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
-      document: { getElementById: cGrab, createElement: () => new FakeEl(), addEventListener() {} },
-      window: { addEventListener() {} },
-      performance: { now: () => Date.parse(time(20)) },
-      URLSearchParams,
-      Option: FakeEl,
-      Date: class extends Date { static now() { return Date.parse(time(20)); } },
-      setInterval() {},
-    });
-    assert.match(cGrab("ftitle").textContent, /Closed without merge after 4 min\./);
+    const closed = openPage(() => buildSnapshot(closedCtx), { liveMode: false });
+    assert.match(closed.get("ftitle").text, /Closed without merge after 4 min\./);
   });
 
   test("the launching run shows the latest tackle run of every lane, and opens by default", async (t) => {

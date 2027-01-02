@@ -52,7 +52,7 @@
         min-width: 0;
       }
       [hidden],
-      :empty:is(#network, #notice, #badge) {
+      :empty:is(#network, #notice, #badge, #stale, #lead, #lanes) {
         display: none !important;
       }
       body {
@@ -178,10 +178,14 @@
         max-width: 230px;
       }
       #network,
-      #notice {
+      #notice,
+      #stale {
         color: var(--bad);
-        padding: 6px 0;
         font-weight: 600;
+      }
+      #network,
+      #notice {
+        padding: 6px 0;
       }
       #warning {
         display: flex;
@@ -227,7 +231,7 @@
       .player {
         position: sticky;
         top: 6px;
-        z-index: 4;
+        z-index: 6;
         box-shadow: 0 4px 16px #00000022;
         padding: 12px 16px;
       }
@@ -255,13 +259,38 @@
         font-size: 12px;
         font-weight: 650;
       }
-      #scrubber {
+      #track {
+        position: relative;
         flex: 1;
         min-width: 60px;
+      }
+      #scrubber {
+        display: block;
+        width: 100%;
         height: 28px;
         margin: 0;
         accent-color: var(--green);
         cursor: pointer;
+      }
+      /* The slider's thumb stops half its width from each end. */
+      #marks {
+        position: absolute;
+        left: 8px;
+        bottom: -3px;
+        width: calc(100% - 16px);
+        height: 6px;
+        pointer-events: none;
+      }
+      #marks path {
+        stroke: var(--mid);
+        stroke-width: 1.5;
+        vector-effect: non-scaling-stroke;
+      }
+      #marks .good {
+        stroke: var(--green);
+      }
+      #marks .bad {
+        stroke: var(--bad);
       }
       #clock,
       #edge {
@@ -279,11 +308,53 @@
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
-        max-width: 52ch;
+        flex: 1 1 30ch;
       }
       #meta {
-        justify-content: space-between;
         margin-top: 6px;
+      }
+      .check {
+        display: inline-flex;
+        gap: 6px;
+        align-items: center;
+        cursor: pointer;
+      }
+
+      /* One row for each lane */
+      #lead {
+        max-width: none;
+        margin-bottom: 8px;
+        font-weight: 650;
+      }
+      #lanes {
+        max-height: 440px;
+        overflow: auto;
+        margin-bottom: 18px;
+        border-top: 1px solid var(--line);
+      }
+      .lane {
+        display: grid;
+        grid-template-columns: minmax(0, 190px) 86px minmax(0, 1fr);
+        gap: 2px 12px;
+        align-items: center;
+        width: 100%;
+        padding: 7px 6px;
+        border-bottom: 1px solid var(--line);
+        border-radius: 0;
+      }
+      .lane .pill {
+        justify-self: start;
+      }
+      .lane :nth-child(3) {
+        font-weight: 400;
+      }
+      .lane small {
+        grid-column: 3;
+        font-weight: 400;
+      }
+      .quiet.pill {
+        background: var(--tint);
+        color: var(--muted);
       }
 
       /* Writer color key + 6-column canvas */
@@ -311,9 +382,11 @@
       #key b {
         font-weight: 800;
       }
+      #mapScroll {
+        overflow-x: auto;
+      }
       #map {
         display: block;
-        width: 100%;
         cursor: pointer;
         border-radius: 6px;
       }
@@ -333,6 +406,13 @@
         box-shadow: 0 4px 16px rgb(0 0 0 / 25%);
         font-size: 13px;
         pointer-events: none;
+      }
+      #tip.pinned {
+        border-color: var(--accent);
+        pointer-events: auto;
+      }
+      #tip button {
+        margin-top: 8px;
       }
       #tip dl {
         display: grid;
@@ -405,11 +485,15 @@
       }
       .agent {
         display: grid;
-        grid-template-columns: 1fr auto;
+        grid-template-columns: 30px minmax(0, 1fr);
+        align-items: start;
+      }
+      .agent .plain:last-child {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
         align-items: start;
         gap: 0 8px;
         width: 100%;
-        padding: 6px 8px;
       }
       .agent small {
         grid-column: 1/-1;
@@ -424,9 +508,6 @@
         justify-content: start;
         overflow-wrap: anywhere;
       }
-      .writer {
-        color: var(--writer, var(--ink));
-      }
       .bad {
         color: var(--bad);
       }
@@ -438,7 +519,7 @@
       /* Draggable synced SVG chart strips */
       .strip {
         position: relative;
-        height: 104px;
+        height: 114px;
         margin-top: 8px;
       }
       .strip.tok {
@@ -601,10 +682,19 @@
         top: 0;
         bottom: 0;
         right: 0;
-        left: var(--p, 100%);
+        left: var(--wipe);
+        visibility: var(--cover);
         background: color-mix(in srgb, var(--pink) 84%, transparent);
         border-left: 3px solid var(--onpink);
         text-decoration: none;
+      }
+      .head b {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: var(--now);
+        visibility: var(--mark);
+        border-left: 2px dashed var(--accent);
       }
       #steps {
         columns: 2 340px;
@@ -741,12 +831,22 @@
       .commands code {
         white-space: pre-wrap;
       }
-      #timeline > button {
+      .event {
         display: grid;
         width: 100%;
-        grid-template-columns: 66px minmax(90px, 112px) 1fr;
+        grid-template-columns: 70px minmax(90px, 112px) 1fr;
         gap: 6px;
         padding: 7px 8px;
+      }
+      .event > strong + span {
+        grid-column: 2/-1;
+      }
+      #timeline > h3 {
+        position: sticky;
+        top: -3px;
+        margin: 0;
+        padding: 6px 8px;
+        background: var(--card);
       }
       #detail {
         background: var(--tint);
@@ -822,17 +922,23 @@
           flex-wrap: wrap;
           gap: 6px;
         }
-        #scrubber {
+        #track {
           flex-basis: 100%;
           order: 6;
+        }
+        .lane {
+          grid-template-columns: minmax(0, 1fr) auto;
+        }
+        .lane :nth-child(n + 3) {
+          grid-column: 1/-1;
         }
         #edge {
           margin-left: auto;
         }
-        #timeline > button {
-          grid-template-columns: 64px minmax(0, 1fr);
+        .event {
+          grid-template-columns: 70px minmax(0, 1fr);
         }
-        #timeline > button > :last-child {
+        .event > :last-child {
           grid-column: 2;
         }
         html {
@@ -911,7 +1017,12 @@
           </button>
         </div>
       </header>
-      <p id="warning"><span><strong>Before sharing</strong> · Exported HTML contains pull request titles, local paths and scrubbed forensic details.</span></p>
+      <p id="warning">
+        <span
+          ><strong>Before sharing</strong> · Exported HTML contains pull request
+          titles, local paths and scrubbed forensic details.</span
+        >
+      </p>
       <p id="network" role="status"></p>
       <div class="player" aria-label="Replay controls">
         <div class="toolbar">
@@ -926,41 +1037,85 @@
             <option value="300">300x</option>
             <option value="900">900x</option>
           </select>
+          <button
+            id="prev"
+            aria-label="Previous milestone"
+            aria-keyshortcuts="["
+          >
+            ⏮
+          </button>
+          <button id="next" aria-label="Next milestone" aria-keyshortcuts="]">
+            ⏭
+          </button>
           <output id="clock" for="scrubber" aria-live="off">0:00</output>
-          <input type="range" id="scrubber" aria-label="Replay time" min="0" step="1" value="0" />
+          <div id="track">
+            <input
+              type="range"
+              id="scrubber"
+              aria-label="Replay time"
+              min="0"
+              step="1"
+              value="0"
+            />
+            <svg
+              id="marks"
+              viewBox="0 0 1000 6"
+              preserveAspectRatio="none"
+              aria-hidden="true"
+            ></svg>
+          </div>
           <span id="edge"></span>
           <button id="live" aria-pressed="false">LIVE</button>
         </div>
         <div id="meta" class="row hint">
-          <span id="timestamp"></span><span id="cap"></span
+          <strong id="timestamp"></strong><span id="cap"></span
           ><span id="badge" role="status"></span>
+          <label class="check"
+            ><input type="checkbox" id="skip" /> Skip quiet times</label
+          >
           <span
-            ><span id="mode"></span> · <a href="#follow">Follow a PR</a> ·
+            ><span id="mode"></span> · <a href="#follow">Follow a change</a> ·
             <a href="#inspect">Inspect events</a></span
           >
         </div>
+        <p id="stale" role="status"></p>
       </div>
 
       <section class="panel">
-        <h2>Replay &amp; agent tree</h2>
-        <ul id="key" aria-label="Dot color by agent"></ul>
+        <h2>Lanes and changes</h2>
+        <p id="lead"></p>
+        <div id="lanes"></div>
+        <ul id="key" aria-label="Dot color by the writer's model"></ul>
         <div class="map-wrap">
-          <canvas id="map" role="img" aria-label="Pull requests moving from work and PR gates through run branches, landing PRs, and the merge queue to main"></canvas>
-          <div id="tip" role="tooltip" hidden></div>
+          <div id="mapScroll">
+            <canvas
+              id="map"
+              role="img"
+              tabindex="0"
+              aria-describedby="tip"
+              aria-label="Changes moving from work and PR gates through run branches, landing PRs and the merge queue to main. Arrow keys go through them."
+            ></canvas>
+          </div>
+          <div id="tip" role="tooltip" aria-live="polite" hidden></div>
         </div>
         <p class="hint" style="margin-top: 8px">
-          Each circle is an issue PR; squares went straight to main. Color shows
-          the writer's model and role. A green ring fills while a push's gates
-          run. Until they finish, it shows an estimate from the usual time. A
-          red ring and number means a gate or review sent the PR back. Hollow
-          dots are changes a run branch is still waiting for. Point at a dot to
-          see its lane and issue, or click it to follow it below.
+          Each row is a lane. A circle is an issue's PR, and a square went
+          straight to main. Its color is the model that wrote it. A green ring
+          fills while a push's gates run, by the usual time until they finish. A
+          red ring means a gate or a review sent the PR back. Hollow dots are
+          changes a run branch still waits for. The large dot is the change
+          shown under “Follow one change”. Point at a dot for its details, or
+          select it to keep them open.
         </p>
         <div class="read" id="counters"></div>
         <div class="stats-inline" id="stats"></div>
         <div class="tree-wrap">
           <div class="row">
-            <strong>Agent tree</strong><small>Model × effort · role</small>
+            <strong>Agents</strong><small>Model × effort · role</small>
+            <label class="check hint"
+              ><input type="checkbox" id="activeOnly" />
+              <span id="activeCount"></span
+            ></label>
           </div>
           <div id="tree"></div>
         </div>
@@ -968,6 +1123,7 @@
 
       <section class="panel">
         <h2>Gates per hour</h2>
+        <p class="hint" id="gateHour"></p>
         <div class="strip">
           <svg id="gateSvg" aria-hidden="true"></svg
           ><input
@@ -980,9 +1136,9 @@
           />
         </div>
         <p class="hint" style="margin-top: 6px">
-          PR gates below in ink; merge queue gates in green on top. Red ticks
-          above mark hours a gate failed (upper row: landing PRs; lower row:
-          merge queue). Drag across the chart to scrub the replay.
+          PR gates are in ink, with merge queue gates in green on top. Red ticks
+          mark the hours a gate failed, in three rows: issue PRs, landing PRs
+          and the merge queue. Drag across the chart to move the replay.
         </p>
         <details>
           <summary>Show gate counts by hour</summary>
@@ -1006,9 +1162,8 @@
         <div class="lg" id="vendorLegend"></div>
         <p class="hint">
           Each row has its own scale because cache reads are much larger than
-          input or output. Usage appears at the last update to each hourly
-          bucket. * Some counts were not reported. Drag across the chart to
-          scrub.
+          input or output. An hour's usage appears when that hour ends. * Some
+          counts were not reported. Drag across the chart to move the replay.
         </p>
         <details>
           <summary>Show token counts by hour</summary>
@@ -1018,22 +1173,23 @@
 
       <section class="panel pink" id="follow">
         <h2>Follow one change from PR to main</h2>
+        <p class="hint">
+          This covers the change's whole life, whatever time the replay above
+          shows. The dashed line marks that time.
+        </p>
         <p id="ftitle"></p>
         <p id="fagent"></p>
         <div class="follow-bar">
           <label for="pick">Change</label>
-          <select
-            id="pick"
-            aria-label="Choose a pull request to follow"
-          ></select>
-          <button class="primary" id="fplay">▶ Replay</button>
+          <select id="pick" aria-label="Choose a change to follow"></select>
+          <button class="primary" id="fplay">▶ Play this change</button>
         </div>
         <div class="tl" id="tl"></div>
         <p class="hint">
-          Green blocks are gates that passed, red failed, grey were cancelled,
-          ink are still running. Dashed bars show waiting in a run branch.
-          Upright marks are review verdicts (red for changes requested, grey for
-          dismissed).
+          Green blocks are gates that passed, red failed, gray were cancelled,
+          and ink are still running. Striped bars show waiting in a run branch.
+          Upright marks are review verdicts, red for changes requested and gray
+          for dismissed.
         </p>
         <ol id="steps"></ol>
         <div class="stage-times" id="stageTimes"></div>
@@ -1095,6 +1251,9 @@
           </button>
         </div>
         <p id="notice" role="status"></p>
+        <label class="check hint" id="callsLabel"
+          ><input type="checkbox" id="calls" /> <span id="callsText"></span
+        ></label>
         <div class="split">
           <div role="tabpanel" id="records" aria-labelledby="eventsTab">
             <div id="timeline"></div>
@@ -1122,21 +1281,26 @@
       /*__FRAME__*/
       const $ = (id) => document.getElementById(id);
       let snapshot = JSON.parse($("snapshot").textContent);
-      const liveMode = snapshot.liveMode;
-      const start = Date.parse(snapshot.startTs);
+      const { liveMode } = snapshot;
+      let start = Date.parse(snapshot.startTs);
+      const HOUR = 3_600_000;
+      const MINUTE = 60_000;
+
+      // Each stage's name, its note and its share of the map's width.
       const stages = [
-        "In Work",
-        "PR Gate",
-        "Run Branch",
-        "Landing PR",
-        "Merge Queue",
-        "Main",
+        ["In work", "Fixes and reviews", 0.15],
+        ["PR gate", "Each push to a PR", 0.15],
+        ["Run branch", "Merged, waiting for the rest", 0.26],
+        ["Landing PR", "Whole batch", 0.13],
+        ["Merge queue", "On top of main", 0.13],
+        ["Main", "Done", 0.18],
       ];
-      const labels = {
-        input: "Input, not cached",
-        output: "Output",
-        cacheRead: "Cache read",
-        cacheWrite: "Cache write",
+      const laneStates = {
+        help: "Needs you",
+        active: "Working",
+        landing: "Landing",
+        landed: "Landed",
+        ended: "Ended",
       };
       const shortLabels = {
         input: "Input",
@@ -1144,15 +1308,16 @@
         cacheRead: "Cache read",
         cacheWrite: "Cache write",
       };
+      const labels = { ...shortLabels, input: "Input, not cached" };
       const vendorSpec = [
         ["claude", "Claude", "var(--ink)"],
         ["gemini", "Gemini", "var(--a3)"],
         ["gpt", "GPT", "var(--a4)"],
         ["other", "Other", "var(--other)"],
       ];
+
       const show = (value) =>
         value == null || value === "" ? "not reported" : String(value);
-      const stamp = (ts) => ts.slice(0, 19).replace("T", " ") + " UTC";
       const num = (x) =>
         x == null
           ? "not reported"
@@ -1165,47 +1330,89 @@
                 : x >= 1e3
                   ? Math.round(x / 1e3) + "K"
                   : String(x);
+      const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
       const durMs = (ms) => {
-        const m = Math.max(0, ms / 60000);
+        const m = Math.max(0, ms / MINUTE);
         if (m < 1) return Math.round(Math.max(0, ms / 1000)) + " s";
         if (m < 60) return Math.round(m) + " min";
         if (m < 600) return (m / 60).toFixed(1) + " h";
         return Math.round(m / 60) + " h";
       };
-      const liveRun = () => liveMode && snapshot.run.active;
-      const end = () =>
-        Math.max(Date.parse(snapshot.endTs), liveRun() ? Date.now() : start);
-      const reducedMotion = () =>
-        typeof matchMedia === "function" &&
-        matchMedia("(prefers-reduced-motion: reduce)").matches;
       function duration(ms) {
         const s = Math.max(0, Math.floor(ms / 1000));
         const pad = (n) => String(n).padStart(2, "0");
+        const minutes = Math.floor(s / 60);
         return (
           (s >= 3600
-            ? Math.floor(s / 3600) + ":" + pad(Math.floor(s / 60) % 60)
-            : Math.floor(s / 60)) +
+            ? Math.floor(minutes / 60) + ":" + pad(minutes % 60)
+            : minutes) +
           ":" +
           pad(s % 60)
         );
       }
+
+      // Times are in the reader's own time zone.
+      const format = (options) => {
+        const { format } = new Intl.DateTimeFormat(undefined, options);
+        return (at) => format(new Date(at));
+      };
+      const hourAndMinute = { hour: "numeric", minute: "2-digit" };
+      const monthAndDay = { month: "short", day: "numeric" };
+      const clockOf = format(hourAndMinute);
+      const hourOf = format({ hour: "numeric" });
+      const dateOf = format(monthAndDay);
+      const dayOf = format({ weekday: "short", ...monthAndDay });
+      const exactly = format({
+        ...monthAndDay,
+        ...hourAndMinute,
+        second: "2-digit",
+        timeZoneName: "short",
+      });
+      const zone = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" })
+        .formatToParts()
+        .find((part) => part.type === "timeZoneName").value;
+      const when = (at) =>
+        (dayOf(at) === dayOf(playhead) ? "" : dayOf(at) + ", ") + clockOf(at);
+      const since = (at) => durMs(playhead - Date.parse(at));
+
+      // A browser can refuse storage to a page opened from a file.
+      const saved = {
+        get(key) {
+          try {
+            return localStorage.getItem("pstack-monitor-" + key);
+          } catch {
+            return null;
+          }
+        },
+        set(key, value) {
+          try {
+            localStorage.setItem("pstack-monitor-" + key, value);
+          } catch {
+            // The choice then lasts as long as the page.
+          }
+        },
+      };
+      const reducedMotion = () =>
+        matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const reveal = (id, block = "start") =>
+        $(id).scrollIntoView({
+          behavior: reducedMotion() ? "auto" : "smooth",
+          block,
+        });
+
       function el(tag, text, css) {
         const node = document.createElement(tag);
         if (text != null) node.textContent = text;
         if (css) node.className = css;
         return node;
       }
-      const textNode = (s) =>
-        typeof document.createTextNode === "function"
-          ? document.createTextNode(s)
-          : el("span", s);
-      function svgEl(tag, attrs = {}, text) {
-        const ns = $("gateSvg")?.namespaceURI;
-        if (!ns || typeof document.createElementNS !== "function")
-          return el(tag, text);
-        const node = document.createElementNS(ns, tag);
-        for (const [k, v] of Object.entries(attrs))
-          if (v != null) node.setAttribute(k, String(v));
+      function svgEl(tag, attrs, text) {
+        const node = document.createElementNS($("gateSvg").namespaceURI, tag);
+        for (const [name, value] of Object.entries(attrs))
+          node.setAttribute(
+            name,
+            typeof value === "number" ? +value.toFixed(1) : value,
+          );
         if (text != null) node.textContent = text;
         return node;
       }
@@ -1214,182 +1421,125 @@
         node.onclick = click;
         return node;
       }
-      function table(id, headers, rows, barCol = -1) {
-        if (!rows.length)
-          return $(id).replaceChildren(
-            el("p", "No records at this time.", "hint"),
-          );
-        const wrapper = el("div", null, "horizontal");
-        wrapper.tabIndex = 0;
-        const grid = el("table");
-        const title = $(id)
-          .closest?.("section")
-          ?.querySelector?.("h2")?.textContent;
-        if (title) grid.setAttribute("aria-label", title);
-        const header = grid.createTHead().insertRow();
-        for (const h of headers) header.append(el("th", h));
-        const body = grid.createTBody();
-        for (const row of rows) {
-          const tr = body.insertRow();
-          for (const [idx, value] of row.entries()) {
-            const td = tr.insertCell();
-            if (idx === barCol && value && typeof value === "object") {
-              td.textContent = value.text;
-              if (value.pct != null) {
-                const track = el("span", null, "rate-bar");
-                const fill = el("i");
-                fill.style.width = Math.max(0, Math.min(100, value.pct)) + "%";
-                track.append(fill);
-                td.append(track);
-              }
-            } else {
-              td.textContent = show(value);
+      function swatch(color) {
+        const node = el("i");
+        node.style.background = color;
+        return node;
+      }
+
+      // Rebuilds a part of the page only when what it shows has changed, and leaves
+      // the keyboard focus and an open menu alone.
+      const shown = new Map();
+      const nameOf = (node) => node.dataset.key ?? node.textContent;
+      function fill(id, data, build) {
+        const node = $(id);
+        const text = JSON.stringify(data);
+        const active = document.activeElement;
+        if (
+          shown.get(id) === text ||
+          (node.tagName === "SELECT" && node === active)
+        )
+          return;
+        shown.set(id, text);
+        const focused = node.contains(active) && nameOf(active);
+        node.replaceChildren(...build());
+        if (focused)
+          [...node.querySelectorAll("button, summary")]
+            .find((other) => nameOf(other) === focused)
+            ?.focus({ preventScroll: true });
+      }
+
+      function table(id, title, headers, rows, barCol = -1) {
+        fill(id, [headers, rows], () => {
+          if (!rows.length)
+            return [el("p", "No records at this time.", "hint")];
+          const wrapper = el("div", null, "horizontal");
+          wrapper.tabIndex = 0;
+          const grid = el("table");
+          grid.setAttribute("aria-label", title);
+          const header = grid.createTHead().insertRow();
+          for (const name of headers) header.append(el("th", name));
+          const body = grid.createTBody();
+          for (const row of rows) {
+            const line = body.insertRow();
+            for (const [i, value] of row.entries()) {
+              const cell = line.insertCell();
+              cell.textContent = i === barCol ? value.text : show(value);
+              if (i !== barCol || value.pct == null) continue;
+              const track = el("span", null, "rate-bar");
+              const bar = el("i");
+              bar.style.width = value.pct + "%";
+              track.append(bar);
+              cell.append(track);
             }
           }
-        }
-        wrapper.append(grid);
-        $(id).replaceChildren(wrapper);
+          wrapper.append(grid);
+          return [wrapper];
+        });
       }
-      function counts(row) {
-        return Object.keys(shortLabels).map(
-          (k) =>
-            show(row[k]) +
-            (row[k] != null && row.unreportedFields.includes(k) ? "*" : ""),
+      const counts = (row) =>
+        Object.keys(shortLabels).map(
+          (key) =>
+            show(row[key]) +
+            (row[key] != null && row.unreportedFields.includes(key) ? "*" : ""),
         );
-      }
-      function label(values) {
-        return values.map(show).join(" × ");
-      }
-      function firstPass({ n, passed, percentage }) {
-        return (
-          passed +
-          "/" +
-          n +
-          (percentage == null ? "" : " (" + percentage.toFixed(1) + "%)")
-        );
-      }
+      const label = (values) => values.map(show).join(" × ");
+      const firstPass = ({ n, passed, percentage }) =>
+        passed +
+        "/" +
+        n +
+        (percentage == null ? "" : " (" + percentage.toFixed(1) + "%)");
 
-      // Dynamic writer class palette (--a0..--a5) derived from model + role.
-      let writerPalette = new Map();
-      function writerClassFor(agent) {
-        if (!agent) return { label: "Role not recorded", colorIdx: 5 };
-        const model =
-          agent.actual_model || agent.actual_harness || "Unknown model";
-        const role = agent.role || "role not recorded";
-        const key = model + " · " + role;
-        if (!writerPalette.has(key)) {
-          const idx =
-            role === "role not recorded"
-              ? 5
-              : Math.min(4, writerPalette.size % 5);
-          writerPalette.set(key, {
-            key,
-            label: model + ", " + role,
-            colorIdx: idx,
-          });
-        }
-        return writerPalette.get(key);
-      }
-      function colorVar(idx) {
-        return "var(--a" + (idx % 6) + ")";
-      }
-
-      $("warning").hidden = !snapshot.shareWarning;
-      $("identity").textContent = [
-        snapshot.run.repo,
-        snapshot.runId,
-        snapshot.fullRunAvailable ? snapshot.agentId : "Full run",
-        liveMode ? "Read only" : "Offline snapshot",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      $("theme").onclick = () => {
-        const root = document.documentElement;
-        if (!root || typeof getComputedStyle !== "function") return;
-        root.dataset.theme =
-          getComputedStyle(root).colorScheme === "dark" ? "light" : "dark";
-        resizeCanvas();
-      };
-
-      // Default speed scales smoothly for long multi-day runs while keeping 1x/4x/16x/60x intact.
-      const totalSpanMs = end() - start;
-      if (totalSpanMs > 12 * 3600000) $("speed").value = "900";
-      else if (totalSpanMs > 2 * 3600000) $("speed").value = "300";
-      else if (totalSpanMs > 15 * 60000) $("speed").value = "60";
-
-      let frame,
-        fullFrame,
-        selected,
-        followedKey = null,
-        followPct = 100,
-        followModel = null,
-        tab = "eventsTab",
-        limit = 100;
+      // The frame at the replay's time, and the one that holds the whole run.
+      let frame, fullFrame, gates;
       let mode = liveRun() ? "live" : "end",
-        playhead = end(),
-        lastTick = performance.now(),
-        buffered = 0;
-      let snapPos = true;
-      let refreshScope = () => {};
+        playhead = end();
 
-      // Canvas flow board. A lane keeps one row across every column.
+      // Each model keeps one color for the whole run. Gray means it is not known.
+      let colors = new Map();
+      function assignColors() {
+        colors = new Map();
+        for (const agent of fullFrame.agents.values()) {
+          const model = agent.actual_model ?? agent.actual_harness;
+          if (model && !colors.has(model)) colors.set(model, colors.size % 5);
+        }
+      }
+      const modelOf = (agent) =>
+        agent?.actual_model ?? agent?.actual_harness ?? null;
+      const colorOf = (agent) => colors.get(modelOf(agent)) ?? 5;
+      const colorVar = (agent) => "var(--a" + colorOf(agent) + ")";
+      const writerOf = (pr) =>
+        fullFrame.agents.get(pr.owner?.writer_agent_id ?? pr.writer);
+      const writerText = (agent) =>
+        (modelOf(agent) ?? "Unknown model") +
+        ", " +
+        (agent.role || "role not recorded");
+
+      // The map. A lane keeps one row across every column.
       const TOP = 64,
         CELL_W = 64,
-        LOOSE_H = 20;
+        LOOSE_H = 20,
+        DOT_GAP = 14,
+        LABEL_H = 18;
       const cv = $("map");
-      const cx = cv.getContext ? cv.getContext("2d") : null;
+      const cx = cv.getContext("2d");
+      const ink = {};
       let W = 0,
         H = 0,
-        R = {},
-        col = {},
         laneH = 0,
         laneRows = 0,
         looseRows = 0;
-      const colNames = {
-        A: ["In work", "Fixes and reviews"],
-        B: ["PR gate", "Each push to a PR"],
-        C: ["Run branch", "Merged, waiting for the rest"],
-        D: ["Landing PR", "Whole batch"],
-        E: ["Merge queue", "On top of main"],
-        F: ["Main", "Done"],
-      };
+      let columns = [],
+        rowOf = new Map(),
+        batches = [],
+        mainSpot = new Map();
       const dotAnim = new Map();
-      let gates;
       // What the last drawing put on the canvas, for the pointer to find.
       let nodes = [];
-      let pointer = null;
-      let rowOf = new Map(),
-        mainIdx = new Map();
-
-      function readColors() {
-        if (!cx || !document.body || typeof getComputedStyle !== "function")
-          return;
-        const probe = document.createElement("i");
-        document.body.append(probe);
-        for (const k of [
-          "paper",
-          "card",
-          "ink",
-          "muted",
-          "line",
-          "pink",
-          "onpink",
-          "green",
-          "ongreen",
-          "bad",
-          "mid",
-          "a0",
-          "a1",
-          "a2",
-          "a3",
-          "a4",
-          "a5",
-        ]) {
-          probe.style.color = "var(--" + k + ")";
-          col[k] = getComputedStyle(probe).color;
-        }
-        probe.remove();
-      }
+      // The pointer shows a node's details. A click, a tap or Enter keeps them.
+      let pointer = null,
+        pinned = null;
+      let snapPos = true;
 
       const platform = (check) =>
         /mac|darwin|osx/i.test(check || "")
@@ -1398,12 +1548,12 @@
             ? "Win"
             : "CI";
 
-      // A lane holds its row from its start until it lands, and a PR outside a
-      // lane holds its place while it is open. The next one reuses it, so a long
-      // run stays compact and nothing jumps when you scrub.
-      function assignRows(full) {
+      // A lane holds its row from its start until it lands, and a PR outside a lane
+      // holds its place while it is open. The next one reuses it, so a long run stays
+      // compact and nothing jumps when you scrub.
+      function assignRows() {
+        const all = [...fullFrame.prs.values()];
         const ms = (ts, fallback) => (ts ? Date.parse(ts) : fallback);
-        const all = [...full.prs.values()];
         rowOf = new Map();
         const place = (items) => {
           const freeAt = [];
@@ -1416,9 +1566,8 @@
           }
           return freeAt.length;
         };
-        const before = [laneRows, looseRows, laneH].join();
         laneRows = place(
-          full.runBranches.map((b) => ({
+          fullFrame.runBranches.map((b) => ({
             key: b.key,
             from: ms(b.startedAt, start),
             to: ms(b.landedAt, Infinity),
@@ -1426,293 +1575,312 @@
         );
         looseRows = place(
           all
-            .filter((p) => !p.row)
-            .map((p) => ({
-              key: p.key,
-              from: ms(p.openedAt, start),
-              to: ms(p.mergedAt ?? p.closedAt, Infinity),
+            .filter((pr) => !pr.row)
+            .map((pr) => ({
+              key: pr.key,
+              from: ms(pr.openedAt, start),
+              to: ms(pr.mergedAt ?? pr.closedAt, Infinity),
             })),
         );
         // The merge queue shows a meter for each platform it tests on.
-        const meters = all.map(
-          (p) =>
-            new Set(
-              p.gates.filter((g) => g.isQueue).map((g) => platform(g.check)),
-            ).size,
-        );
+        const meters = all.map((pr) => {
+          const queue = pr.gates.filter((gate) => gate.isQueue);
+          return new Set(queue.map((gate) => platform(gate.check))).size;
+        });
         laneH = 48 + 14 * Math.max(0, ...meters.map((n) => n - 1));
-        mainIdx = new Map(
-          all
-            .filter((p) => p.kind !== "landing" && p.landedAt)
+
+        // Main lists what each landing PR brought, in the order it landed.
+        const landed = Map.groupBy(
+          fullFrame.changes
+            .filter((pr) => pr.landedAt)
             .sort(
               (a, b) =>
                 Date.parse(a.landedAt) - Date.parse(b.landedAt) ||
                 a.number - b.number,
-            )
-            .map((p, i) => [p.key, i]),
+            ),
+          (pr) => pr.landingKey,
         );
-        if (!W || before !== [laneRows, looseRows, laneH].join())
-          resizeCanvas();
+        batches = [...landed].map(([key, prs]) => ({ key, prs }));
+        layout();
       }
 
-      const perLine = (rect) =>
-        Math.max(1, Math.floor((rect.w - 12) / CELL_W));
+      const perLine = (column) =>
+        Math.max(1, Math.floor((column.w - 12) / CELL_W));
 
-      function resizeCanvas() {
-        if (!cx) return;
-        W = cv.clientWidth || 960;
+      function layout() {
+        W = Math.max(760, $("mapScroll").clientWidth || 960);
         let x = 0;
-        for (const [k, frac] of Object.entries({
-          A: 0.15,
-          B: 0.15,
-          C: 0.27,
-          D: 0.13,
-          E: 0.13,
-          F: 0.17,
-        })) {
-          R[k] = { x, w: frac * W };
-          x += frac * W;
+        columns = stages.map(([, , share]) => {
+          const column = { x, w: share * W };
+          x += column.w;
+          return column;
+        });
+        const main = columns[5];
+        const perRow = Math.max(1, Math.floor((main.w - 20) / DOT_GAP));
+        let y = TOP;
+        mainSpot = new Map();
+        for (const batch of batches) {
+          batch.y = y + 8;
+          batch.prs.forEach((pr, i) =>
+            mainSpot.set(pr.key, {
+              x: main.x + 16 + (i % perRow) * DOT_GAP,
+              y: y + LABEL_H + 8 + Math.floor(i / perRow) * DOT_GAP,
+            }),
+          );
+          y += LABEL_H + Math.ceil(batch.prs.length / perRow) * DOT_GAP + 10;
         }
-        H = Math.max(
-          260,
-          TOP +
-            laneRows * laneH +
-            Math.ceil(looseRows / perLine(R.D)) * LOOSE_H +
-            16,
-        );
-        const dpr =
-          (typeof devicePixelRatio === "number" && devicePixelRatio) || 1;
+        const loose = Math.ceil(looseRows / perLine(columns[3])) * LOOSE_H;
+        H = Math.max(260, TOP + laneRows * laneH + loose + 16, y + 8);
+        const scale = devicePixelRatio || 1;
+        cv.style.width = W + "px";
         cv.style.height = H + "px";
-        cv.width = Math.round(W * dpr);
-        cv.height = Math.round(H * dpr);
-        cx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        readColors();
+        cv.width = Math.round(W * scale);
+        cv.height = Math.round(H * scale);
+        cx.setTransform(scale, 0, 0, scale, 0, 0);
+        const probe = el("i");
+        document.body.append(probe);
+        for (const name of "ink muted line pink onpink green ongreen bad mid a0 a1 a2 a3 a4 a5".split(
+          " ",
+        )) {
+          probe.style.color = "var(--" + name + ")";
+          ink[name] = getComputedStyle(probe).color;
+        }
+        probe.remove();
         snapPos = true;
       }
 
-      function drawText(str, x, y, fill, font) {
-        cx.fillStyle = fill;
+      function drawText(text, x, y, color, font, room = Infinity) {
+        cx.fillStyle = color;
         cx.font = font + " system-ui, -apple-system, sans-serif";
-        cx.fillText(str, x, y);
+        let fitted = text;
+        while (fitted.length > 3 && cx.measureText(fitted).width > room)
+          fitted = fitted.slice(0, -2) + "…";
+        cx.fillText(fitted, x, y);
+        return cx.measureText(fitted).width;
       }
-      function fitText(str, maxW) {
-        let out = str;
-        while (out.length > 3 && cx.measureText(out).width > maxW)
-          out = out.slice(0, -2) + "…";
-        return out;
+      function drawMeter(x, y, w, done, name) {
+        const room = Math.max(10, w - 34);
+        cx.fillStyle = ink.line;
+        cx.fillRect(x + 34, y - 6, room, 6);
+        cx.fillStyle = ink.green;
+        cx.fillRect(x + 34, y - 6, room * Math.max(0.05, Math.min(1, done)), 6);
+        drawText(name, x, y, ink.ink, "600 12px");
       }
-      function drawMeter(x, y, w, frac, lab) {
-        const f = Math.max(0.05, Math.min(1, frac));
-        cx.fillStyle = col.line;
-        cx.fillRect(x + 34, y - 6, Math.max(10, w - 34), 6);
-        cx.fillStyle = col.green;
-        cx.fillRect(x + 34, y - 6, Math.max(10, w - 34) * f, 6);
-        drawText(lab, x, y, col.ink, "600 12px");
-      }
-      function drawRing(x, y, color, width, frac = 1) {
+      function drawRing(x, y, radius, color, width, done = 1) {
         cx.strokeStyle = color;
         cx.lineWidth = width;
         cx.beginPath();
-        cx.arc(x, y, 8.5, -Math.PI / 2, Math.PI * (2 * frac - 0.5));
+        cx.arc(x, y, radius, -Math.PI / 2, Math.PI * (2 * done - 0.5));
         cx.stroke();
         cx.lineWidth = 1;
       }
 
-      const laneName = (b) => b.lane || b.name.replace(/^tackle\//, "");
+      const branchName = (b) => b.lane || b.name.replace(/^tackle\//, "");
       const laneY = (key) => TOP + (rowOf.get(key) ?? 0) * laneH;
+      const hollowGap = (n) =>
+        Math.min(13, (columns[2].w - 28) / Math.max(1, n - 1));
 
-      // The column a PR is in, or null once it has left the board.
-      function columnOf(pr) {
-        if (pr.landedAt) return "F";
-        if (pr.closed) return null;
-        if (pr.merged) {
-          const landing = frame.prs.get(pr.landingKey);
-          if (!landing?.openedAt || landing.closed) return "C";
-          return landing.queued ? "E" : "D";
+      function drawColumns() {
+        for (const [i, { x, w }] of columns.entries()) {
+          const filled = {
+            2: [ink.pink, ink.onpink],
+            5: [ink.green, ink.ongreen],
+          }[i];
+          if (filled) {
+            cx.fillStyle = filled[0];
+            cx.fillRect(x, 0, w, 52);
+          }
+          cx.strokeStyle = i === 5 ? ink.green : ink.line;
+          cx.strokeRect(x + 0.5, 0.5, w - 1, H - 1);
+          const [name, note] = stages[i];
+          const font = W < 900 ? "800 13px" : "800 15px";
+          drawText(name, x + 9, 23, filled?.[1] ?? ink.ink, font, w - 14);
+          drawText(note, x + 9, 41, filled?.[1] ?? ink.muted, "12px", w - 14);
         }
-        if (pr.queued) return "E";
-        if (pr.kind === "landing") return "D";
-        return pr.runningGate || pr.stage === 1 ? "B" : "A";
+      }
+
+      // A lane's landing PR: its number, and how far its gates are.
+      function drawLanding(landing, y) {
+        const { x, w } = columns[landing.queued ? 4 : 3];
+        const color = landing.problems.length ? ink.bad : ink.ink;
+        drawText("#" + landing.number, x + 10, y + 12, color, "600 12px");
+        nodes.push({
+          x: x + 10,
+          y: y + 8,
+          w: 34,
+          pr: landing,
+          key: landing.key,
+        });
+        const meters = new Map();
+        if (landing.queued)
+          for (const gate of landing.gates.filter((g) => g.result === "R")) {
+            const name = platform(gate.check);
+            const done = gates.check(landing, gate, playhead);
+            meters.set(name, Math.min(done, meters.get(name) ?? 1));
+          }
+        else if (landing.runningGate)
+          meters.set("Gate", gates.round(landing, playhead));
+        [...meters].forEach(([name, done], i) =>
+          i
+            ? drawMeter(x + 10, y + 32 + i * 14, w - 22, done, name)
+            : drawMeter(x + 52, y + 12, w - 64, done, name),
+        );
+      }
+
+      function drawLane(b) {
+        const y = laneY(b.key);
+        const branchX = columns[2].x;
+        cx.fillStyle = ink.line;
+        if (rowOf.get(b.key)) cx.fillRect(1, y - 3, columns[5].x - 2, 1);
+        const w = drawText(
+          branchName(b) + (b.stopped ? " · stopped" : ""),
+          10,
+          y + 12,
+          b.stopped ? ink.bad : ink.ink,
+          "600 12px",
+          branchX - 20,
+        );
+        nodes.push({ x: 10, y: y + 8, w, branch: b, key: b.key });
+        const landing = frame.prs.get(b.landingKey);
+        if (landing?.openedAt && !landing.closed)
+          return drawLanding(landing, y);
+        const merged = b.mergedKeys.length;
+        const total = b.totalExpected;
+        drawText(
+          merged + (total > merged ? " of " + total : " so far"),
+          branchX + 11,
+          y + 12,
+          ink.ink,
+          "600 12px",
+        );
+        cx.strokeStyle = ink.mid;
+        for (let i = merged; i < total; i++) {
+          const x = branchX + 16 + i * hollowGap(total);
+          cx.beginPath();
+          cx.arc(x, y + 30, 3.5, 0, Math.PI * 2);
+          cx.stroke();
+          const waiting = b.waiting[i - merged];
+          if (waiting)
+            nodes.push({
+              x,
+              y: y + 30,
+              ...waiting,
+              key: (waiting.pr ?? waiting.issue).key,
+            });
+        }
+      }
+
+      function drawBatches(onMain) {
+        const { x, w } = columns[5];
+        for (const { key, prs, y } of batches) {
+          const there = prs.filter((pr) => onMain.has(pr.key)).length;
+          if (!there) continue;
+          const landing = frame.prs.get(key);
+          const text = landing
+            ? ["#" + landing.number, there, landing.lane]
+                .filter(Boolean)
+                .join(" · ")
+            : "Straight to main · " + there;
+          const width = drawText(
+            text,
+            x + 10,
+            y + 4,
+            ink.ink,
+            "600 12px",
+            w - 18,
+          );
+          if (landing) nodes.push({ x: x + 10, y, w: width, pr: landing, key });
+        }
       }
 
       // Draws one frame and returns whether a dot is still moving.
-      function renderCanvas(dt) {
-        if (!cx || !frame || !W) return false;
+      function renderMap(dt) {
         cx.clearRect(0, 0, W, H);
         nodes = [];
-        for (const k in R) {
-          const r = R[k];
-          if (k === "C" || k === "F") {
-            cx.fillStyle = k === "C" ? col.pink : col.green;
-            cx.fillRect(r.x, 0, r.w, 52);
-          }
-          cx.strokeStyle = k === "F" ? col.green : col.line;
-          cx.strokeRect(r.x + 0.5, 0.5, r.w - 1, H - 1);
-          const headerColor =
-            k === "F" ? col.ongreen : k === "C" ? col.onpink : col.ink;
-          drawText(colNames[k][0], r.x + 10, 23, headerColor, "800 15px");
-          cx.font = "12px system-ui, sans-serif";
-          drawText(
-            fitText(colNames[k][1], r.w - 16),
-            r.x + 10,
-            41,
-            k === "F" || k === "C" ? headerColor : col.muted,
-            "12px",
-          );
-        }
+        drawColumns();
 
-        // Group what is on the board by lane row and column.
+        // What is on the board, by lane row and column.
         const cells = new Map();
-        const put = (column, item) => {
-          const key = item.row + "\0" + column;
+        const cellOf = (row, stage) => {
+          const key = row + "\0" + stage;
           if (!cells.has(key)) cells.set(key, []);
-          cells.get(key).push(item);
+          return cells.get(key);
         };
         const dots = [];
-        for (const issue of frame.working) put("A", issue);
+        for (const issue of frame.working) cellOf(issue.row, 0).push(issue);
         for (const pr of frame.prs.values()) {
-          const column = columnOf(pr);
-          if (!column) {
+          if (pr.stage == null) {
             dotAnim.delete(pr.key);
             continue;
           }
-          // A lane's landing PR shows as a label above the changes it carries.
-          if (pr.kind === "landing" && pr.row) continue;
-          dots.push({ pr, column });
-          put(column, pr);
+          // A lane's landing PR is a label above the changes it carries.
+          if (
+            pr.stage === 5
+              ? !mainSpot.has(pr.key)
+              : pr.kind === "landing" && pr.row
+          )
+            continue;
+          dots.push(pr);
+          cellOf(pr.row, pr.stage).push(pr);
         }
-        const spotFor = (column, item) => {
-          const r = R[column];
-          if (column === "F") {
-            const room = Math.sqrt(
-              ((r.w - 20) * (H - TOP - 12)) / mainIdx.size,
-            );
-            const gap = Math.min(14, room);
-            const per = Math.max(1, Math.floor((r.w - 20) / gap));
-            const i = mainIdx.get(item.key) ?? 0;
-            return {
-              x: r.x + 16 + (i % per) * gap,
-              y: H - 16 - Math.floor(i / per) * gap,
-            };
-          }
-          const labelled = "ABE".includes(column) || item.kind === "landing";
+        const branches = new Map(frame.runBranches.map((b) => [b.key, b]));
+        const spotFor = (stage, item) => {
+          const column = columns[stage];
+          if (stage === 5) return mainSpot.get(item.key);
           if (!item.row) {
             const i = rowOf.get(item.key) ?? 0;
-            const per = perLine(R.D);
+            const per = perLine(columns[3]);
             return {
-              x: r.x + 16 + (i % per) * CELL_W,
+              x: column.x + 16 + (i % per) * CELL_W,
               y: TOP + laneRows * laneH + 14 + Math.floor(i / per) * LOOSE_H,
               label: true,
             };
           }
           const y = laneY(item.row) + 30;
-          const peers = cells.get(item.row + "\0" + column);
+          const peers = cellOf(item.row, stage);
           const i = peers.indexOf(item);
-          if (column === "C") {
-            const { totalExpected } = branches.get(item.row);
-            return { x: r.x + 16 + i * hollowGap(totalExpected), y };
+          if (stage === 2) {
+            const gap = hollowGap(branches.get(item.row).totalExpected);
+            return { x: column.x + 16 + i * gap, y };
           }
-          const label = labelled && !item.merged && peers.length <= perLine(r);
+          const label =
+            (stage < 2 || stage === 4) &&
+            !item.merged &&
+            peers.length <= perLine(column);
           const gap = label
             ? CELL_W
-            : Math.min(13, (r.w - 28) / Math.max(1, peers.length - 1));
-          return { x: r.x + 16 + i * gap, y, label };
+            : Math.min(13, (column.w - 28) / Math.max(1, peers.length - 1));
+          return { x: column.x + 16 + i * gap, y, label };
         };
-        const hollowGap = (n) => Math.min(13, (R.C.w - 28) / Math.max(1, n - 1));
-        const branches = new Map(frame.runBranches.map((b) => [b.key, b]));
 
-        for (const b of frame.runBranches) {
-          if (b.landedAt) continue;
-          const y = laneY(b.key);
-          cx.fillStyle = col.line;
-          if (rowOf.get(b.key)) cx.fillRect(1, y - 3, R.F.x - 2, 1);
-          const name = fitText(
-            laneName(b) + (b.stopped ? " · stopped" : ""),
-            R.C.x - 20,
-          );
-          const color = b.stopped ? col.bad : col.ink;
-          drawText(name, 10, y + 12, color, "600 12px");
-          nodes.push({
-            x: 10,
-            y: y + 8,
-            w: cx.measureText(name).width,
-            branch: b,
-          });
-          const landing = frame.prs.get(b.landingKey);
-          if (landing?.openedAt && !landing.closed) {
-            const r = landing.queued ? R.E : R.D;
-            nodes.push({ x: r.x + 10, y: y + 8, w: 34, pr: landing });
-            drawText(
-              "#" + landing.number,
-              r.x + 10,
-              y + 12,
-              landing.latestBad ? col.bad : col.ink,
-              "600 12px",
-            );
-            const meters = new Map();
-            if (landing.queued)
-              for (const g of landing.gates.filter((g) => g.result === "R")) {
-                const tag = platform(g.check);
-                const done = gates.check(landing, g, playhead);
-                meters.set(tag, Math.min(done, meters.get(tag) ?? 1));
-              }
-            else if (landing.runningGate)
-              meters.set("Gate", gates.round(landing, playhead).fraction);
-            [...meters].forEach(([tag, done], i) =>
-              i
-                ? drawMeter(r.x + 10, y + 32 + i * 14, r.w - 22, done, tag)
-                : drawMeter(r.x + 52, y + 12, r.w - 64, done, tag),
-            );
-            continue;
-          }
-          const merged = b.mergedKeys.length;
-          const total = b.totalExpected;
-          drawText(
-            merged + (total > merged ? " of " + total : " so far"),
-            R.C.x + 11,
-            y + 12,
-            col.ink,
-            "600 12px",
-          );
-          cx.strokeStyle = col.mid;
-          for (let i = merged; i < total; i++) {
-            const x = R.C.x + 16 + i * hollowGap(total);
-            cx.beginPath();
-            cx.arc(x, y + 30, 3.5, 0, Math.PI * 2);
-            cx.stroke();
-            const waiting = b.waiting[i - merged];
-            if (waiting) nodes.push({ x, y: y + 30, ...waiting });
-          }
-        }
+        for (const b of frame.runBranches) if (!b.landedAt) drawLane(b);
+        drawBatches(
+          new Set(dots.filter((pr) => pr.stage === 5).map((pr) => pr.key)),
+        );
 
         for (const issue of frame.working) {
-          const { x, y, label } = spotFor("A", issue);
+          const { x, y, label } = spotFor(0, issue);
           // The PR's dot starts here when it opens.
           dotAnim.set(issue.key, { x, y });
-          cx.strokeStyle = col.ink;
-          cx.lineWidth = 2;
-          cx.beginPath();
-          cx.arc(x, y, 5, 0, Math.PI * 2);
-          cx.stroke();
-          cx.lineWidth = 1;
-          nodes.push({ x, y, issue });
+          drawRing(x, y, 5, ink.ink, 2);
+          nodes.push({ x, y, issue, key: issue.key });
           if (label)
-            drawText("Issue " + issue.number, x + 12, y + 4, col.ink, "12px");
+            drawText("Issue " + issue.number, x + 12, y + 4, ink.ink, "12px");
         }
         if (!dots.length && !frame.working.length)
           drawText(
             "No pull requests recorded at this point in the run.",
-            R.C.x + 12,
+            columns[2].x + 12,
             H - 24,
-            col.muted,
+            ink.muted,
             "13px",
           );
 
-        // Place and animate each PR dot, or square for a direct PR.
-        const ease = snapPos ? 1 : 1 - Math.exp(-dt * 9);
+        // Place and animate each PR's dot, or the square of a PR straight to main.
+        const ease = snapPos || reducedMotion() ? 1 : 1 - Math.exp(-dt * 9);
         let moving = false;
-        for (const { pr, column } of dots) {
-          const spot = spotFor(column, pr);
+        for (const pr of dots) {
+          const spot = spotFor(pr.stage, pr);
           let pos = dotAnim.get(pr.key);
           if (!pos) {
             pos = { x: snapPos ? spot.x : spot.x - 26, y: spot.y };
@@ -1723,11 +1891,8 @@
           if (Math.abs(spot.x - pos.x) + Math.abs(spot.y - pos.y) > 0.5)
             moving = true;
           const { x, y } = pos;
-          nodes.push({ x, y, pr });
-          const wc = writerClassFor(
-            frame.agents.get(pr.writer ?? pr.owner?.writer_agent_id),
-          );
-          cx.fillStyle = col["a" + wc.colorIdx] || col.ink;
+          nodes.push({ x, y, pr, key: pr.key });
+          cx.fillStyle = ink["a" + colorOf(writerOf(pr))];
           const size = pr.key === followedKey ? 7.25 : 5;
           if (!pr.inRunBranch && pr.issueNum == null) {
             cx.fillRect(x - size * 0.9, y - size * 0.9, size * 1.8, size * 1.8);
@@ -1736,21 +1901,28 @@
             cx.arc(x, y, size, 0, Math.PI * 2);
             cx.fill();
           }
-          const open = !pr.merged;
-          if (open && pr.runningGate)
-            drawRing(x, y, col.green, 2.5, gates.round(pr, playhead).fraction);
-          else if (open && pr.latestBad) drawRing(x, y, col.bad, 2);
+          const sentBack = !pr.merged && pr.problems.length > 0;
+          if (!pr.merged && pr.runningGate)
+            drawRing(
+              x,
+              y,
+              size + 3.5,
+              ink.green,
+              2.5,
+              gates.round(pr, playhead),
+            );
+          else if (sentBack) drawRing(x, y, size + 3.5, ink.bad, 2);
           if (spot.label)
             drawText(
               "#" + pr.number,
               x + 12,
               y + 4,
-              open && pr.latestBad && !pr.runningGate ? col.bad : col.ink,
+              sentBack && !pr.runningGate ? ink.bad : ink.ink,
               "12px",
             );
         }
         snapPos = false;
-        if (pointer) renderTip();
+        if (pointer || pinned) renderTip();
         return moving;
       }
 
@@ -1769,37 +1941,30 @@
         return best;
       }
 
-      function prStatus(pr, since) {
-        const landing = pr.landingKey ? frame.prs.get(pr.landingKey) : null;
-        if (pr.landedAt && Date.parse(pr.landedAt) <= playhead)
-          return "On main for " + since(pr.landedAt);
-        if (pr.merged)
-          return landing?.openedAt && Date.parse(landing.openedAt) <= playhead
-            ? "In landing PR #" + landing.number
-            : "Merged to the run branch " + since(pr.mergedAt) + " ago";
-        if (pr.runningGate)
-          return (
-            (pr.runningGate.check || "Gate") +
-            " running, " +
-            since(gates.round(pr, playhead).startedAt) +
-            " since this push's gates started"
-          );
-        if (pr.queued) return "In the merge queue";
-        if (pr.latestBad) return "Sent back by a gate or a review";
-        return "PR open, no gate running";
-      }
+      // Two nodes can show one PR. The one drawn last is its own dot.
+      const nodeNamed = (key) => nodes.findLast((node) => node.key === key);
+
+      const statusText = ({ text, since: from, ago }) =>
+        text + (from ? " · " + since(from) + (ago ? " ago" : "") : "");
+
+      const issueText = ({ startedAt, stop }) =>
+        stop
+          ? "Stopped: " + stop.reason + " · " + since(stop.from)
+          : startedAt
+            ? "In work · " + since(startedAt)
+            : "Waiting for its turn in the lane";
 
       function nodeDetails({ pr, issue, branch }) {
-        const since = (from) =>
-          durMs(Math.max(0, playhead - new Date(from).getTime()));
         if (branch) {
+          const lane = frame.lanes.find((row) => row.row === branch.key);
           const landing = frame.prs.get(branch.landingKey);
-          const now = frame.working.find((i) => i.row === branch.key);
           return {
-            title: laneName(branch),
+            title: branchName(branch),
             rows: [
-              ["Status", branch.stopped],
-              ["Working on", now && "#" + now.number + " " + show(now.title)],
+              [
+                "Status",
+                lane ? laneStates[lane.state] + " · " + lane.text : "",
+              ],
               [
                 "Merged",
                 branch.mergedKeys.length + " of " + branch.totalExpected,
@@ -1816,15 +1981,11 @@
             rows: [
               ["Lane", issue.lane],
               ["Issue", "#" + issue.number],
-              [
-                "Status",
-                issue.startedAt
-                  ? "In work for " + since(issue.startedAt)
-                  : "Waiting for its turn in the lane",
-              ],
+              ["Status", issueText(issue)],
             ],
           };
-        const writer = frame.agents.get(pr.writer ?? pr.owner?.writer_agent_id);
+        const first = writerOf(pr);
+        const latest = fullFrame.agents.get(pr.writer);
         return {
           title: pr.issueTitle || pr.title || "PR #" + pr.number,
           rows: [
@@ -1832,982 +1993,874 @@
             ["Issue", pr.issueNum && "#" + pr.issueNum],
             [pr.kind === "landing" ? "Landing PR" : "PR", "#" + pr.number],
             ["PR title", pr.issueTitle && pr.title],
-            ["Carries", pr.kind === "landing" && pr.kids.length + " changes"],
-            ["Status", prStatus(pr, since)],
+            ["Carries", pr.kids.length && plural(pr.kids.length, "change")],
+            ["Status", statusText(pr.status)],
             ["Opened", pr.openedAt && since(pr.openedAt) + " ago"],
-            ["Writer", writer && writerClassFor(writer).label],
+            ["Writer", first && writerText(first)],
+            ["Latest round", latest && latest !== first && writerText(latest)],
           ],
         };
       }
 
       function renderTip() {
         const tip = $("tip");
-        const node = pointer && nodeAt(pointer.x, pointer.y, 14);
+        const node = pinned
+          ? nodeNamed(pinned)
+          : pointer && nodeAt(pointer.x, pointer.y, 14);
         tip.hidden = !node;
         if (!node) return;
-        const { title, rows } = nodeDetails(node);
-        const list = el("dl");
-        for (const [name, value] of rows)
-          if (value) list.append(el("dt", name), el("dd", value));
-        tip.replaceChildren(el("strong", title), list);
-        const right = node.x + 16;
+        tip.className = pinned ? "pinned" : "";
+        const details = nodeDetails(node);
+        fill("tip", [details, pinned], () => {
+          const list = el("dl");
+          for (const [name, value] of details.rows)
+            if (value) list.append(el("dt", name), el("dd", value));
+          const parts = [el("strong", details.title), list];
+          if (pinned && node.pr)
+            parts.push(
+              button("Follow this change ↓", () => reveal("follow"), "primary"),
+            );
+          return parts;
+        });
+        const x = node.x - $("mapScroll").scrollLeft;
+        const room = $("mapScroll").clientWidth || W;
+        const right = x + 16;
+        const below = node.y + 12;
         tip.style.left =
-          (right + tip.offsetWidth > W
-            ? Math.max(0, node.x - 16 - tip.offsetWidth)
+          (right + tip.offsetWidth > room
+            ? Math.max(0, x - 16 - tip.offsetWidth)
             : right) + "px";
-        tip.style.top = node.y + 12 + "px";
+        tip.style.top =
+          (below + tip.offsetHeight > H
+            ? Math.max(0, node.y - 12 - tip.offsetHeight)
+            : below) + "px";
       }
-      cv.onpointermove = (e) => {
-        pointer = { x: e.offsetX, y: e.offsetY };
+
+      // Keeps a node's details open, and shows its PR in the chart further down.
+      function pin(node) {
+        pinned = node?.key ?? null;
+        if (node?.pr) followPr(node.pr.key);
+        renderTip();
+        wake();
+      }
+      cv.onpointermove = (event) => {
+        pointer = { x: event.offsetX, y: event.offsetY };
         renderTip();
       };
       cv.onpointerleave = () => {
         pointer = null;
         renderTip();
       };
-
-      cv.onclick = (e) => {
-        if (!cv.getBoundingClientRect) return;
-        const b = cv.getBoundingClientRect();
-        const node = nodeAt(e.clientX - b.left, e.clientY - b.top, 20);
-        if (node?.pr) {
-          followPr(node.pr.key, true);
-          $("follow").scrollIntoView?.({ behavior: "smooth" });
-        }
+      $("mapScroll").onscroll = renderTip;
+      cv.onclick = (event) => pin(nodeAt(event.offsetX, event.offsetY, 20));
+      cv.onkeydown = (event) => {
+        const step = {
+          ArrowRight: 1,
+          ArrowDown: 1,
+          ArrowLeft: -1,
+          ArrowUp: -1,
+        }[event.key];
+        if (event.key === "Enter" && pinned) return reveal("follow");
+        if (!step || !nodes.length) return;
+        event.preventDefault();
+        const inOrder = nodes
+          .filter((node) => node === nodeNamed(node.key))
+          .sort((a, b) => a.y - b.y || a.x - b.x);
+        const i = inOrder.findIndex((node) => node.key === pinned);
+        const next = inOrder.at(
+          i < 0 && step < 0 ? -1 : (i + step) % inOrder.length,
+        );
+        pin(next);
+        $("mapScroll").scrollLeft = next.x - $("mapScroll").clientWidth / 2;
       };
 
-      function renderWriterKey() {
-        const countsByKey = new Map();
-        for (const pr of frame.prs.values()) {
-          if (pr.kind === "landing") continue;
-          const wc = writerClassFor(
-            frame.agents.get(pr.writer ?? pr.owner?.writer_agent_id),
+      // What the whole scope has done and is waiting for, in one line.
+      function renderLead() {
+        const { changes, working, lanes, prs } = frame;
+        const at = (...wanted) =>
+          changes.filter((pr) => wanted.includes(pr.stage));
+        const part = (list, text, join) => {
+          const keys = new Set(list.map((pr) => pr.landingKey).filter(Boolean));
+          const carriers = [...keys].map((key) => "#" + prs.get(key).number);
+          return (
+            list.length > 0 &&
+            list.length +
+              text +
+              (carriers.length ? join + carriers.join(", ") : "")
           );
-          countsByKey.set(wc.key, {
-            ...wc,
-            n: (countsByKey.get(wc.key)?.n ?? 0) + 1,
-          });
+        };
+        const inWork = working.length + at(0, 1).length;
+        const asking = lanes.filter((lane) => lane.state === "help").length;
+        const parts = [
+          part(at(5), " on main", " in "),
+          part(at(4), " in the merge queue", " with "),
+          part(at(3), " in a landing PR", ", "),
+          part(at(2), " merged, waiting to land", ""),
+          inWork > 0 && inWork + " in work",
+        ].filter(Boolean);
+        const help =
+          asking &&
+          plural(asking, "lane") + (asking > 1 ? " need" : " needs") + " you";
+        fill("lead", [parts, help], () => [
+          parts.join(" · "),
+          ...(help
+            ? [parts.length ? " · " : "", el("strong", help, "bad")]
+            : []),
+        ]);
+      }
+
+      let showFinished = null;
+      const isFinished = ({ state }) => state === "landed" || state === "ended";
+
+      function laneRow(lane, notes) {
+        const row = button(null, () => openLane(lane), "lane plain");
+        row.dataset.key = lane.lane;
+        row.append(
+          el("strong", lane.lane),
+          el(
+            "span",
+            laneStates[lane.state],
+            lane.state === "help"
+              ? "bad pill"
+              : isFinished(lane)
+                ? "quiet pill"
+                : "pill",
+          ),
+          el("span", lane.text),
+        );
+        const line = el("small");
+        for (const [i, [text, bad]] of notes.entries())
+          line.append(i ? " · " : "", bad ? el("span", text, "bad") : text);
+        row.append(line);
+        return row;
+      }
+
+      // Who works on what, and who waits for the owner.
+      function renderLanes() {
+        const rows = frame.lanes.map((lane) => {
+          const over = isFinished(lane);
+          const notes = [
+            lane.since && [
+              over ? since(lane.since) + " ago" : "for " + since(lane.since),
+            ],
+            !over &&
+              lane.activeAt && [
+                "last activity " + since(lane.activeAt) + " ago",
+                lane.quiet,
+              ],
+            lane.total > 0 && [lane.merged + " of " + lane.total + " merged"],
+            lane.stale && [
+              "no news from " +
+                lane.stale.host +
+                (lane.stale.last_sync_at
+                  ? " since " + when(lane.stale.last_sync_at)
+                  : ""),
+              true,
+            ],
+          ].filter(Boolean);
+          return { lane, notes };
+        });
+        const finished = rows.filter(({ lane }) => isFinished(lane));
+        const current = rows.filter(({ lane }) => !isFinished(lane));
+        fill("lanes", rows, () => {
+          const draw = ({ lane, notes }) => laneRow(lane, notes);
+          if (!finished.length) return current.map(draw);
+          const rest = el("details");
+          const summary = el(
+            "summary",
+            plural(finished.length, "finished lane"),
+          );
+          rest.open = showFinished ?? !current.length;
+          summary.onclick = () => {
+            showFinished = !rest.open;
+          };
+          rest.append(summary, ...finished.map(draw));
+          return [...current.map(draw), rest];
+        });
+      }
+
+      // A lane's row opens it on the map, what it asks or else its agent, and its
+      // current change.
+      function openLane({ lane, row, prKey, agentId }) {
+        const node = nodeNamed(row) ?? nodeNamed(prKey);
+        const request = requestOf(lane);
+        if (request) selected = { event: eventOf(request) };
+        else if (agentId) selected = { agent: agentId };
+        details();
+        if (prKey) followPr(prKey);
+        if (!node) return reveal("inspect");
+        pinned = node.key;
+        renderTip();
+        reveal("mapScroll", "nearest");
+      }
+
+      function renderKey() {
+        const models = new Map();
+        for (const pr of frame.changes) {
+          const agent = writerOf(pr);
+          const name = modelOf(agent) ?? "Writer not recorded";
+          const entry = models.get(name) ?? {
+            name,
+            color: colorVar(agent),
+            n: 0,
+          };
+          entry.n++;
+          models.set(name, entry);
         }
-        const items = [...countsByKey.values()]
-          .sort((a, b) => b.n - a.n)
-          .map((c) => {
-            const li = el("li");
-            const swatch = el("i");
-            swatch.style.background = colorVar(c.colorIdx);
-            li.append(swatch, textNode(c.label + " "), el("b", String(c.n)));
-            return li;
-          });
-        $("key").replaceChildren(...items);
+        const items = [...models.values()].sort((a, b) => b.n - a.n);
+        fill("key", items, () =>
+          items.map(({ name, color, n }) => {
+            const item = el("li");
+            item.append(swatch(color), name + " ", el("b", String(n)));
+            return item;
+          }),
+        );
       }
 
       function renderCounters() {
-        const c = frame.counters;
-        const items = [
+        const { counters: c, totals: t } = frame;
+        const boxes = [
           [c.gatesStarted, "gates started"],
           [c.gatesRunning, "gates running now"],
           [c.waitingInRunBranch, "changes waiting in run branches"],
           [c.changesOnMain, "changes on main"],
         ];
-        $("counters").replaceChildren(
-          ...items.map(([val, text]) => {
+        fill("counters", boxes, () =>
+          boxes.map(([value, text]) => {
             const box = el("div");
-            box.append(el("b", String(val)), el("small", text));
+            box.append(el("b", String(value)), el("small", text));
             return box;
           }),
         );
-        const t = frame.totals;
-        const summary = [
-          ["Agents", t.agents],
-          ["Pull requests", t.prs],
-          ["Merged", t.mergedPrs],
-          ["Failed PRs", t.failedPrs],
+        const stats = [
+          [t.agents, "agents"],
+          [t.prs, "pull requests"],
+          [t.mergedPrs, "PR merges to any branch"],
+          [t.failedPrs, "PRs ever sent back"],
         ];
-        $("stats").replaceChildren(
-          ...summary.map(([lbl, val]) => {
-            const span = el("span");
-            span.append(el("strong", String(val)), textNode(" " + lbl));
-            return span;
+        fill("stats", stats, () =>
+          stats.map(([value, text]) => {
+            const item = el("span");
+            item.append(el("strong", String(value)), " " + text);
+            return item;
           }),
         );
+
+        const landings = new Set(
+          frame.changes
+            .filter((pr) => pr.stage === 5)
+            .map((pr) => pr.landingKey),
+        );
+        landings.delete(null);
+        const span = end() - start;
+        $("headline").textContent = [
+          snapshot.run.repo,
+          span >= 24 * HOUR &&
+            plural(Math.round(span / (24 * HOUR)), "day") + " of pstack",
+          c.changesOnMain
+            ? plural(c.changesOnMain, "change") +
+              " on main" +
+              (landings.size
+                ? " (" + plural(landings.size, "landing PR") + ")"
+                : "")
+            : c.waitingInRunBranch
+              ? c.waitingInRunBranch + " waiting in run branches"
+              : "Workgraph",
+        ]
+          .filter(Boolean)
+          .join(" · ");
       }
 
-      function agentTree() {
-        const children = new Map(),
-          seen = new Set();
-        for (const agent of frame.agents.values()) {
-          const parent = frame.agents.has(agent.parent_id)
-            ? agent.parent_id
-            : null;
-          if (!children.has(parent)) children.set(parent, []);
-          children.get(parent).push(agent);
+      // Agent IDs end in a UUID, which says nothing to a reader.
+      const uuid = /[-_]?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+      function agentName({ agent_id: id, kind, lane }) {
+        if (kind === "lane") return lane ?? id;
+        const name = id.replace(uuid, "").replace(/^(pane|t3)-/, "");
+        return name && name !== id
+          ? name
+          : /^[0-9a-f-]{12,}$/i.test(id)
+            ? kind + " " + id.slice(0, 8)
+            : id;
+      }
+      const agentStatus = (agent) =>
+        el(
+          "span",
+          agent.status,
+          /fail|block|stall|needs/i.test(agent.status)
+            ? "bad pill"
+            : agent.over
+              ? "quiet pill"
+              : "pill",
+        );
+
+      // A branch opens by itself while someone in it is at work.
+      const openAgents = new Map();
+      function renderTree() {
+        const activeOnly = $("activeOnly").checked;
+        const children = Map.groupBy(frame.agents.values(), (agent) =>
+          frame.agents.has(agent.parent_id) ? agent.parent_id : null,
+        );
+        const seen = new Set();
+        function nodeOf(agent) {
+          seen.add(agent.agent_id);
+          const inside = (children.get(agent.agent_id) ?? [])
+            .filter((child) => !seen.has(child.agent_id))
+            .map(nodeOf);
+          const active = inside.reduce((n, node) => n + node.active, 0);
+          return {
+            id: agent.agent_id,
+            name: agentName(agent),
+            status: agent.status,
+            over: agent.over,
+            about: [
+              [agent.actual_model ?? "Model not reported", agent.actual_effort]
+                .filter(Boolean)
+                .join(" × "),
+              agent.role || agent.kind,
+            ].join(" · "),
+            color: colorVar(agent),
+            total: inside.reduce((n, node) => n + node.total, 1),
+            inside: active,
+            active: active + (agent.over ? 0 : 1),
+            open: openAgents.get(agent.agent_id) ?? active > 0,
+            children: inside.filter((node) => !activeOnly || node.active),
+          };
         }
-        function branch(id) {
+        const roots = (children.get(null) ?? []).map(nodeOf);
+        const total = roots.reduce((n, node) => n + node.total, 0);
+        const active = roots.reduce((n, node) => n + node.active, 0);
+        $("activeCount").textContent =
+          "Active only (" + active + " of " + total + ")";
+
+        const draw = (node) => {
+          const item = el("li");
+          const line = el("div", null, "agent");
+          if (node.children.length) {
+            const toggle = button(node.open ? "▾" : "▸", () => {
+              openAgents.set(node.id, !node.open);
+              renderTree();
+            });
+            toggle.dataset.key = "toggle " + node.id;
+            toggle.setAttribute("aria-expanded", String(node.open));
+            toggle.setAttribute("aria-label", "Agents under " + node.name);
+            line.append(toggle);
+          } else line.append(el("span"));
+          const pick = button(null, () => inspect({ agent: node.id }));
+          pick.dataset.key = node.id;
+          const name = el("strong", node.name);
+          name.style.color = node.color;
+          const more =
+            node.total > 1
+              ? " · " +
+                plural(node.total - 1, "agent") +
+                " below, " +
+                node.inside +
+                " active"
+              : "";
+          pick.append(name, agentStatus(node), el("small", node.about + more));
+          line.append(pick);
+          item.append(line);
+          if (node.open && node.children.length) {
+            const list = el("ul");
+            list.append(...node.children.map(draw));
+            item.append(list);
+          }
+          return item;
+        };
+        const top = roots.filter((node) => !activeOnly || node.active);
+        fill("tree", top, () => {
+          if (!top.length)
+            return [
+              el("p", total ? "No active agents." : "No agents yet.", "hint"),
+            ];
           const list = el("ul");
-          for (const a of children.get(id) ?? []) {
-            if (seen.has(a.agent_id)) continue;
-            seen.add(a.agent_id);
-            const item = el("li");
-            const pick = button(
-              null,
-              () => inspect({ agent: a.agent_id }),
-              "agent plain",
-            );
-            pick.dataset.key = a.agent_id;
-            const wc = writerClassFor(a);
-            pick.style.setProperty("--writer", colorVar(wc.colorIdx));
-            pick.append(
-              el("strong", a.agent_id, "writer"),
-              el(
-                "span",
-                a.status,
-                /fail|block|stall/i.test(a.status) ? "bad pill" : "pill",
-              ),
-              el(
-                "small",
-                label([a.actual_model, a.actual_effort]) +
-                  " · " +
-                  (a.role || a.kind),
-              ),
-            );
-            item.append(pick);
-            if (children.has(a.agent_id)) item.append(branch(a.agent_id));
-            list.append(item);
-          }
-          return list;
-        }
-        $("tree").replaceChildren(
-          frame.agents.size ? branch(null) : el("p", "No agents yet.", "hint"),
-        );
-      }
-
-      // Draggable synced SVG charts (Gates per hour + Vendor-stacked Tokens per hour).
-      function dayMarkers(svg, width, height, spanStart, spanEnd) {
-        const out = [];
-        const d0 = new Date(spanStart);
-        const firstDay = Date.UTC(
-          d0.getUTCFullYear(),
-          d0.getUTCMonth(),
-          d0.getUTCDate() + 1,
-        );
-        const fmt = new Intl.DateTimeFormat("en-US", {
-          timeZone: "UTC",
-          month: "short",
-          day: "numeric",
+          list.append(...top.map(draw));
+          return [list];
         });
-        const span = Math.max(1, spanEnd - spanStart);
-        for (let ms = firstDay; ms < spanEnd; ms += 86400000) {
-          const x = ((ms - spanStart) / span) * width;
-          out.push(
-            svgEl("path", {
-              d: "M" + x.toFixed(1) + " 0V" + (height - 16),
-              stroke: "var(--line)",
-            }),
-          );
-          out.push(
-            svgEl(
-              "text",
-              {
-                x: (x + 4).toFixed(1),
-                y: height - 3,
-                fill: "var(--muted)",
-                "font-size": "12",
-              },
-              fmt.format(ms),
-            ),
-          );
-        }
-        return out;
       }
 
-      function renderCharts() {
-        const allBins = fullFrame.hours;
-        const hourName = (b) => b.hour.replace("T", " ") + ":00";
-        const edge = end();
-        const span = Math.max(1, edge - start);
-        const w = $("gateSvg").clientWidth || 960;
-        const phX = Math.max(
-          0,
-          Math.min(w - 2, ((playhead - start) / span) * w),
-        );
-        const binRect = (b) => {
-          const ms = Date.parse(b.hour + ":00:00Z");
-          if (!Number.isFinite(ms)) return { x: 0, bw: w };
-          const x0 = Math.max(0, ((ms - start) / span) * w);
-          const x1 = Math.min(w, ((ms + 3600000 - start) / span) * w);
-          return { x: x0, bw: Math.max(1.5, x1 - x0) };
-        };
-
-        // Gates per hour SVG: upper row landing failures, lower row merge queue failures, stacked bars below.
-        const gNodes = [];
-        const maxGates = Math.max(1, ...allBins.map((b) => b.gates + b.queue));
-        const barScale = 54 / maxGates;
-        allBins.forEach((b) => {
-          const { x, bw } = binRect(b);
-          const barW = Math.max(1, bw - 1);
-          if (b.landingFailures)
-            gNodes.push(
-              svgEl("rect", {
-                x: (x + bw / 2 - 1.5).toFixed(1),
-                y: 0,
-                width: 3,
-                height: 9,
-                fill: "var(--bad)",
-              }),
-            );
-          if (b.queueFailures)
-            gNodes.push(
-              svgEl("rect", {
-                x: (x + bw / 2 - 1.5).toFixed(1),
-                y: 12,
-                width: 3,
-                height: 9,
-                fill: "var(--bad)",
-              }),
-            );
-          if (b.gates) {
-            const h = b.gates * barScale;
-            gNodes.push(
-              svgEl("rect", {
-                x: x.toFixed(1),
-                y: (80 - h).toFixed(1),
-                width: barW.toFixed(1),
-                height: h.toFixed(1),
-                fill: "var(--ink)",
-              }),
-            );
-          }
-          if (b.queue) {
-            const h = b.queue * barScale;
-            const top = 80 - (b.gates + b.queue) * barScale;
-            gNodes.push(
-              svgEl("rect", {
-                x: x.toFixed(1),
-                y: top.toFixed(1),
-                width: barW.toFixed(1),
-                height: h.toFixed(1),
-                fill: "var(--green)",
-              }),
-            );
-          }
-        });
-        gNodes.push(
-          svgEl("path", { d: "M0 80.5H" + w, stroke: "var(--line)" }),
-        );
-        gNodes.push(...dayMarkers($("gateSvg"), w, 100, start, edge));
-        gNodes.push(
-          svgEl("rect", {
-            id: "ph1",
-            x: phX.toFixed(1),
-            y: 24,
-            width: 2,
-            height: 74,
-            fill: "var(--muted)",
-          }),
-        );
-        $("gateSvg").setAttribute("viewBox", "0 0 " + w + " 104");
-        $("gateSvg").replaceChildren(...gNodes);
-
-        // Tokens per hour SVG: 4 vendor-stacked rows with live "this hour" readout + peak.
-        const tNodes = [];
-        const rowH = 64;
-        const activeHourKey = new Date(playhead).toISOString().slice(0, 13);
-        const exactBin = allBins.find((b) => b.hour === activeHourKey);
-        const activeVendors = new Set();
-        Object.entries(labels).forEach(([key, title], rowIdx) => {
-          const y = rowIdx * rowH;
-          const totalsPerBin = allBins.map((b) => b.tokens[key] ?? 0);
-          const peak = Math.max(0, ...totalsPerBin);
-          if (peak > 0) {
-            allBins.forEach((b) => {
-              const { x, bw } = binRect(b);
-              const barW = Math.max(1, bw - 1);
-              let base = y + 60;
-              for (const [vKey, , vFill] of vendorSpec) {
-                const val = b.byVendor?.[vKey]?.[key] ?? 0;
-                if (val > 0) {
-                  activeVendors.add(vKey);
-                  const h = (val / peak) * 36;
-                  base -= h;
-                  tNodes.push(
-                    svgEl("rect", {
-                      x: x.toFixed(1),
-                      y: base.toFixed(1),
-                      width: barW.toFixed(1),
-                      height: Math.max(1, h).toFixed(1),
-                      fill: vFill,
-                    }),
-                  );
-                }
-              }
-            });
-          }
-          tNodes.push(
-            svgEl("path", {
-              d: "M0 " + (y + 60.5) + "H" + w,
-              stroke: "var(--line)",
-            }),
-          );
-          tNodes.push(
-            svgEl(
-              "text",
-              {
-                x: 0,
-                y: y + 16,
-                fill: "var(--ink)",
-                "font-size": "13",
-                "font-weight": "700",
-              },
-              title,
-            ),
-          );
-          const rawVal = exactBin?.tokens?.[key];
-          const thisHourText =
-            rawVal != null
-              ? num(rawVal) + " this hour"
-              : exactBin && exactBin.tokens?.calls > 0
-                ? "not reported"
-                : peak > 0
-                  ? "0 this hour"
-                  : "not reported";
-          tNodes.push(
-            svgEl(
-              "text",
-              {
-                x: w < 520 ? 128 : 156,
-                y: y + 16,
-                fill: "var(--ink)",
-                "font-size": "13",
-              },
-              thisHourText,
-            ),
-          );
-          const peakText = peak > 0 ? "peak " + num(peak) : "not reported";
-          tNodes.push(
-            svgEl(
-              "text",
-              {
-                x: w,
-                y: y + 16,
-                "text-anchor": "end",
-                fill: "var(--muted)",
-                "font-size": "12",
-              },
-              peakText,
-            ),
-          );
-        });
-        tNodes.push(...dayMarkers($("tokSvg"), w, 274, start, edge));
-        tNodes.push(
-          svgEl("rect", {
-            id: "ph2",
-            x: phX.toFixed(1),
-            y: 0,
-            width: 2,
-            height: 256,
-            fill: "var(--muted)",
-          }),
-        );
-        $("tokSvg").setAttribute("viewBox", "0 0 " + w + " 278");
-        $("tokSvg").replaceChildren(...tNodes);
-
-        // Vendor legend.
-        const shownVendors = vendorSpec.filter(
-          ([k]) => k !== "other" || activeVendors.has("other"),
-        );
-        $("vendorLegend").replaceChildren(
-          ...shownVendors.map(([, name, fill]) => {
-            const span = el("span");
-            const box = el("i");
-            box.style.background = fill;
-            span.append(box, textNode(name));
-            return span;
-          }),
-        );
-
-        // Accessible tables use the current frame prefix.
-        const bins = frame.hours;
-        table(
-          "gateTable",
-          ["Hour (UTC)", "PR gates", "Merge queue", "Failures"],
-          bins.map((b) => [hourName(b), b.gates, b.queue, b.failures]),
-        );
-        table(
-          "tokenTable",
-          ["Hour (UTC)", ...Object.values(shortLabels)],
-          bins.map((b) => [hourName(b), ...counts(b.tokens)]),
-        );
+      function describe({ type, data: d }) {
+        const pr = d.pr_num ? "#" + d.pr_num + " " : "";
+        const joined = (...parts) => parts.filter(Boolean).join(" · ");
+        const agent = d.agent_id && fullFrame.agents.get(d.agent_id);
+        const text = {
+          "tool.call": joined(d.tool_name, d.target_summary, d.status),
+          error: d.message_preview,
+          "hook.event": d.hook_name + " · " + d.status,
+          "pr.linked": pr + "round " + d.round,
+          "pr.outcome":
+            pr + joined(d.kind, d.check, d.status ?? d.state, d.reason),
+          "lane.status": joined(d.handle, d.kind, d.detail),
+          "issue.synopsis":
+            "#" + d.issue_num + " " + (d.title || d.problem || ""),
+          "tackle.round": joined(d.issue_num && "#" + d.issue_num, d.kind),
+          decision: d.decision,
+          "sync.watermark": joined(d.host, d.status, d.error),
+          "agent.finished": d.outcome,
+          "usage.bucket": d.model + " · " + d.calls + " calls",
+        }[type];
+        return joined(agent ? agentName(agent) : d.agent_id, text ?? d.role);
       }
+      const short = (text, length = 220) =>
+        text.length > length ? text.slice(0, length - 1) + "…" : text;
 
-      // Follow one change from PR to main (proportional Gantt + Replay wipe + two-column step log).
-      function platformQueueLane(check) {
-        const name = String(check || "");
-        if (/win/i.test(name)) return "Queue, Windows";
-        if (/mac|darwin|osx/i.test(name)) return "Queue, macOS";
-        if (/linux|ubuntu/i.test(name)) return "Queue, Linux";
-        return "Merge queue";
-      }
-
-      function populateFollowPicker() {
-        const pick = $("pick");
-        const allPrs = [...fullFrame.prs.values()];
-        const landings = allPrs
-          .filter((p) => p.kind === "landing")
-          .sort((a, b) => a.number - b.number);
-        const workPrs = allPrs.filter((p) => p.kind !== "landing");
-        const groups = [];
-        const added = new Set();
-        for (const l of landings) {
-          const kids = l.kids.map((k) => fullFrame.prs.get(k)).filter(Boolean);
-          if (!kids.length) continue;
-          const og = document.createElement("optgroup");
-          og.label = "Landed in #" + l.number + " (" + kids.length + ")";
-          for (const pr of kids) {
-            added.add(pr.key);
-            const labelText =
-              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
-              (pr.title || "Pull request").slice(0, 64);
-            og.append(
-              new Option(labelText, pr.key, false, pr.key === followedKey),
-            );
-          }
-          groups.push(og);
-        }
-        const directMerged = workPrs.filter(
-          (p) => !added.has(p.key) && p.landedAt,
-        );
-        if (directMerged.length) {
-          const og = document.createElement("optgroup");
-          og.label = "Straight to main (" + directMerged.length + ")";
-          for (const pr of directMerged) {
-            added.add(pr.key);
-            const labelText =
-              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
-              (pr.title || "Pull request").slice(0, 64);
-            og.append(
-              new Option(labelText, pr.key, false, pr.key === followedKey),
-            );
-          }
-          groups.push(og);
-        }
-        const waitingBranch = workPrs.filter(
-          (p) => !added.has(p.key) && p.merged && p.inRunBranch,
-        );
-        if (waitingBranch.length) {
-          const og = document.createElement("optgroup");
-          og.label = "Waiting in run branch (" + waitingBranch.length + ")";
-          for (const pr of waitingBranch) {
-            added.add(pr.key);
-            const labelText =
-              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
-              (pr.title || "Pull request").slice(0, 64);
-            og.append(
-              new Option(labelText, pr.key, false, pr.key === followedKey),
-            );
-          }
-          groups.push(og);
-        }
-        const inProgress = workPrs.filter((p) => !added.has(p.key));
-        if (inProgress.length) {
-          const og = document.createElement("optgroup");
-          og.label = "In progress / unmerged (" + inProgress.length + ")";
-          for (const pr of inProgress) {
-            added.add(pr.key);
-            const labelText =
-              (pr.issueNum ? "#" + pr.issueNum + " " : "#" + pr.number + " ") +
-              (pr.title || "Pull request").slice(0, 64);
-            og.append(
-              new Option(labelText, pr.key, false, pr.key === followedKey),
-            );
-          }
-          groups.push(og);
-        }
-        pick.replaceChildren(...groups);
-        if (!followedKey || !fullFrame.prs.has(followedKey)) {
-          const preferred =
-            workPrs.find(
-              (p) => p.landedAt && (p.failed || p.gates.length > 1),
-            ) ||
-            workPrs.find((p) => p.landedAt) ||
-            workPrs[0] ||
-            allPrs[0];
-          followedKey = preferred?.key ?? null;
-        }
-        if (followedKey) pick.value = followedKey;
-      }
-
-      function followPr(key, restartReplay = false) {
-        const changed = key !== followedKey;
-        followedKey = key;
-        const pick = $("pick");
-        if (pick && key) pick.value = key;
-        const pr = key ? fullFrame.prs.get(key) : null;
-        if (!pr) {
-          $("ftitle").textContent =
-            "No pull requests recorded in this run yet.";
-          $("fagent").replaceChildren();
-          $("tl").replaceChildren();
-          $("steps").replaceChildren();
-          followModel = null;
-          renderStageMedians();
-          return;
-        }
-        const landing = pr.landingKey ? fullFrame.prs.get(pr.landingKey) : null;
-        const queueHost = landing || pr;
-        const writerAgent = fullFrame.agents.get(
-          pr.writer ?? pr.owner?.writer_agent_id,
-        );
-        const prOpenMs = Date.parse(
-          pr.openedAt || pr.history[0]?.ts || snapshot.startTs,
-        );
-        const agentStartMs = writerAgent?.started_at
-          ? Date.parse(writerAgent.started_at)
-          : null;
-        const showCoding =
-          Number.isFinite(agentStartMs) &&
-          agentStartMs < prOpenMs &&
-          prOpenMs - agentStartMs < 7 * 86400000;
-        const aMs = showCoding ? agentStartMs : prOpenMs;
-        const endTs =
-          pr.landedAt ||
-          (pr.inRunBranch && !pr.closed
-            ? landing?.closed && landing.closedAt
-              ? landing.closedAt
-              : snapshot.endTs
-            : pr.mergedAt || pr.closedAt || snapshot.endTs);
-        const zMs = Math.max(aMs + 1000, Date.parse(endTs));
-        const span = zMs - aMs;
-        const pc = (ms) =>
-          Math.max(0, Math.min(100, ((ms - aMs) / span) * 100));
-
-        const titlePrefix = pr.issueNum
-          ? "Issue #" + pr.issueNum + ", PR #" + pr.number + ": "
-          : "PR #" +
-            pr.number +
-            (pr.inRunBranch || landing ? ": " : ", straight to main: ");
-        const elapsed = durMs(zMs - prOpenMs);
-        $("ftitle").textContent =
-          titlePrefix +
-          (pr.title || "Pull request") +
-          ". " +
-          (pr.landedAt
-            ? elapsed + " from opening the PR to main."
-            : pr.merged && pr.inRunBranch
-              ? landing
-                ? landing.closed
-                  ? elapsed +
-                    " (landing PR #" +
-                    landing.number +
-                    " closed without merge)."
-                  : elapsed +
-                    " so far (landing PR #" +
-                    landing.number +
-                    " open)."
-                : elapsed + " so far (waiting in run branch for landing PR)."
-              : pr.closed
-                ? "Closed without merge after " + elapsed + "."
-                : "Open for " + elapsed + " so far.");
-
-        const wc = writerClassFor(writerAgent);
-        const dot = el("i");
-        dot.style.background = colorVar(wc.colorIdx);
-        const whoText = writerAgent
-          ? "Written by " +
-            (writerAgent.actual_model ||
-              writerAgent.actual_harness ||
-              "unknown model") +
-            (writerAgent.role
-              ? ", assigned as " + writerAgent.role
-              : ", role not recorded") +
-            (writerAgent.actual_effort
-              ? " at " + writerAgent.actual_effort + " effort."
-              : ".")
-          : "Writer agent not recorded in ledger.";
-        $("fagent").replaceChildren(dot, textNode(whoText));
-
-        const tl = $("tl");
-        tl.replaceChildren();
-        const addRow = (rowLabel, items) => {
-          tl.append(el("div", rowLabel, "tl-label"));
-          const track = el("div", null, "t");
-          for (const node of items) track.append(node);
-          tl.append(track);
-        };
-        const makeBox = (sMs, eMs, cls, tip) => {
-          const box = el("i", null, cls);
-          const left = pc(sMs),
-            right = pc(Math.max(sMs, eMs));
-          box.style.left = left + "%";
-          box.style.width = Math.max(0.3, right - left) + "%";
-          if (tip) box.title = tip;
-          return box;
-        };
-        const gateBoxes = (target, filterFn) =>
-          target.gates
-            .filter((g) => filterFn(g) && Date.parse(g.startedAt) < zMs)
-            .map((g) => {
-              const gs = Date.parse(g.startedAt);
-              const ge = g.endAt ? Math.min(Date.parse(g.endAt), zMs) : zMs;
-              return makeBox(
-                gs,
-                ge,
-                g.result,
-                (g.check || "Gate") + " · " + g.result + " · " + durMs(ge - gs),
-              );
-            });
-        const reviewMarks = (target) =>
-          target.reviews
-            .filter((r) => r.verdict !== "commented")
-            .map((r) => {
-              const mark = el(
-                "u",
-                null,
-                r.verdict === "changes_requested"
-                  ? "no"
-                  : r.verdict === "dismissed"
-                    ? "dis"
-                    : "",
-              );
-              mark.style.left = pc(Date.parse(r.ts)) + "%";
-              mark.title = "Review: " + r.verdict.replace("_", " ");
-              return mark;
-            });
-
-        if (showCoding) {
-          addRow("Coding", [
-            makeBox(
-              agentStartMs,
-              prOpenMs,
-              "coding",
-              "Agent coding before PR opened: " +
-                durMs(prOpenMs - agentStartMs),
-            ),
-          ]);
-        }
-        const ownEndMs = pr.mergedAt
-          ? Date.parse(pr.mergedAt)
-          : pr.closedAt
-            ? Date.parse(pr.closedAt)
-            : zMs;
-        addRow("Its own PR", [
-          makeBox(
-            prOpenMs,
-            ownEndMs,
-            "span",
-            "PR #" + pr.number + " open: " + durMs(ownEndMs - prOpenMs),
-          ),
-          ...gateBoxes(pr, (g) => !g.isQueue),
-          ...reviewMarks(pr),
-        ]);
-        if (landing) {
-          const landOpenMs = Date.parse(
-            landing.openedAt || landing.history[0]?.ts || endTs,
-          );
-          const landEndMs = landing.mergedAt
-            ? Date.parse(landing.mergedAt)
-            : zMs;
-          const waitNodes =
-            pr.mergedAt && landOpenMs > Date.parse(pr.mergedAt)
-              ? [
-                  makeBox(
-                    Date.parse(pr.mergedAt),
-                    landOpenMs,
-                    "wait",
-                    "Waiting in run branch: " +
-                      durMs(landOpenMs - Date.parse(pr.mergedAt)),
-                  ),
-                ]
-              : [];
-          addRow("Run branch", waitNodes);
-          addRow("Landing PR", [
-            makeBox(
-              landOpenMs,
-              landEndMs,
-              "span",
-              "Landing PR #" +
-                landing.number +
-                ": " +
-                durMs(landEndMs - landOpenMs),
-            ),
-            ...gateBoxes(landing, (g) => !g.isQueue),
-            ...reviewMarks(landing),
-          ]);
-        } else if (pr.merged && pr.inRunBranch && pr.mergedAt) {
-          const waitStart = Date.parse(pr.mergedAt);
-          addRow(
-            "Run branch",
-            zMs > waitStart
-              ? [
-                  makeBox(
-                    waitStart,
-                    zMs,
-                    "wait",
-                    "Waiting in run branch: " + durMs(zMs - waitStart),
-                  ),
-                ]
-              : [],
-          );
-        }
-        const queueGates = queueHost.gates.filter((g) => g.isQueue);
-        const queueLanes = new Map();
-        for (const g of queueGates) {
-          const laneName = platformQueueLane(g.check);
-          if (!queueLanes.has(laneName)) queueLanes.set(laneName, []);
-          queueLanes.get(laneName).push(g);
-        }
-        if (queueLanes.size) {
-          for (const [laneName, list] of queueLanes) {
-            addRow(
-              laneName,
-              list.map((g) => {
-                const gs = Date.parse(g.startedAt);
-                const ge = g.endAt ? Math.min(Date.parse(g.endAt), zMs) : zMs;
-                return makeBox(
-                  gs,
-                  ge,
-                  g.result,
-                  (g.check || laneName) + " · " + durMs(ge - gs),
-                );
-              }),
-            );
-          }
-        } else if (queueHost.queueSpans.length) {
-          addRow(
-            "Merge queue",
-            queueHost.queueSpans.map((q) => {
-              const qs = Date.parse(q.entered);
-              const qe = q.left ? Math.min(Date.parse(q.left), zMs) : zMs;
-              const cls = q.reason === "merged" ? "S" : q.reason ? "F" : "R";
-              return makeBox(qs, qe, cls, "Merge queue · " + durMs(qe - qs));
-            }),
-          );
-        }
-
-        const head = el("div", null, "head");
-        head.append(el("s"));
-        tl.append(head);
-
-        // Two-column relative-offset step log.
-        const resText = {
-          S: "passed",
-          F: "failed",
-          C: "cancelled",
-          R: "still running",
-        };
-        const steps = [];
-        if (showCoding)
-          steps.push([
-            agentStartMs,
-            "Agent started work (" +
-              durMs(prOpenMs - agentStartMs) +
-              " before PR opened)",
-          ]);
-        steps.push([prOpenMs, "PR #" + pr.number + " opens"]);
-        const collectSteps = (target, who) => {
-          for (const g of target.gates) {
-            const gs = Date.parse(g.startedAt);
-            const ge = g.endAt ? Date.parse(g.endAt) : zMs;
-            if (gs > zMs) continue;
-            const durText = ge > gs ? " after " + durMs(ge - gs) : "";
-            steps.push([
-              gs,
-              (g.check || (g.isQueue ? "Merge queue" : "PR gate")) +
-                " on " +
-                who +
-                ": " +
-                resText[g.result] +
-                durText,
-            ]);
-          }
-          for (const r of target.reviews) {
-            if (r.verdict === "commented") continue;
-            const labelRev =
-              r.verdict === "changes_requested"
-                ? "asks for changes"
-                : r.verdict === "dismissed"
-                  ? "was dismissed"
-                  : "approves";
-            steps.push([Date.parse(r.ts), "Review of " + who + " " + labelRev]);
-          }
-          for (const q of target.queueSpans) {
-            steps.push([
-              Date.parse(q.entered),
-              who + " enters the merge queue",
-            ]);
-            if (q.left && q.reason && q.reason !== "merged") {
-              steps.push([
-                Date.parse(q.left),
-                who +
-                  " drops out of the queue: " +
-                  q.reason.replaceAll("_", " "),
-              ]);
+      function commandButtons(commands) {
+        const actions = el("div", null, "commands");
+        for (const command of commands) {
+          const code = el("code", command);
+          const copy = button("Copy CLI ", async () => {
+            try {
+              await navigator.clipboard.writeText(command);
+              $("notice").textContent = "Copied " + command;
+            } catch {
+              getSelection().selectAllChildren(code);
+              $("notice").textContent = "Command selected. Press Ctrl+C or ⌘C.";
             }
-          }
-        };
-        collectSteps(pr, "#" + pr.number);
-        if (pr.merged && pr.inRunBranch && pr.mergedAt) {
-          steps.push([
-            Date.parse(pr.mergedAt),
-            "Merged into run branch" +
-              (pr.baseBranch ? " (" + pr.baseBranch + ")" : ""),
-          ]);
+          });
+          copy.append(code);
+          actions.append(copy);
         }
-        if (landing) {
-          if (landing.openedAt)
-            steps.push([
-              Date.parse(landing.openedAt),
-              "Landing PR #" +
-                landing.number +
-                " opens with " +
-                Math.max(1, landing.kids.length) +
-                " change" +
-                (landing.kids.length === 1 ? "" : "s"),
-            ]);
-          collectSteps(landing, "#" + landing.number);
-          if (landing.closed && landing.closedAt)
-            steps.push([
-              Date.parse(landing.closedAt),
-              "Landing PR #" + landing.number + " closed without merge",
-            ]);
-        }
-        if (pr.landedAt) steps.push([Date.parse(pr.landedAt), "On main"]);
-        else if (pr.closed && pr.closedAt)
-          steps.push([Date.parse(pr.closedAt), "Closed without merge"]);
-        steps.sort((x, y) => x[0] - y[0]);
-
-        followModel = { aMs, zMs, steps };
-        const list = $("steps");
-        list.replaceChildren(
-          ...steps.map(([ms, text]) => {
-            const li = el("li");
-            const offset = ms - prOpenMs;
-            const prefix =
-              offset < 0 ? "-" + durMs(-offset) : "+" + durMs(offset);
-            li.append(el("b", prefix), el("span", text));
-            return li;
-          }),
-        );
-        if (restartReplay) followPct = reducedMotion() ? 100 : 0;
-        else if (changed) followPct = 100;
-        updateFollowWipe();
-        renderStageMedians();
+        return actions;
       }
 
-      function updateFollowWipe() {
-        if (!followModel) return;
-        const head = $("tl").querySelector?.(".head");
-        if (head) {
-          head.style.setProperty("--p", followPct + "%");
-          head.style.visibility = followPct >= 100 ? "hidden" : "visible";
-        }
-        const cutoff =
-          followModel.aMs +
-          ((followModel.zMs - followModel.aMs) * followPct) / 100;
-        [...$("steps").children].forEach((li, i) => {
-          li.classList?.toggle(
-            "off",
-            followModel.steps[i] && followModel.steps[i][0] > cutoff + 100,
+      const eventOf = (alert) => alert.event ?? snapshot.events[alert.index];
+      // What a lane asked and has not gone on from yet.
+      const requestOf = (lane) =>
+        frame.alerts.findLast(
+          (alert) =>
+            alert.group === "help" && eventOf(alert).data.handle === lane,
+        );
+      function alertCard({ title, note, commands = [], item, lane }) {
+        const card = el("div", null, "alert");
+        card.append(
+          button(short(title), () =>
+            lane ? openLane(laneNamed(lane)) : inspect(item),
+          ),
+        );
+        if (note) card.append(el("small", note));
+        if (commands.length) card.append(commandButtons(commands));
+        return card;
+      }
+
+      const laneNamed = (name) => frame.lanes.find((row) => row.lane === name);
+      const tackleRun = (runId) =>
+        snapshot.tackleRuns.find((run) => run.runId === runId);
+      const sourceOf = ({ runId, lane, host, error }) =>
+        [lane ?? tackleRun(runId)?.lane, host, error]
+          .filter(Boolean)
+          .join(" · ");
+
+      // What waits for the owner now: lanes that ask, and sources gone silent.
+      function needs() {
+        const asking = frame.lanes
+          .filter((lane) => lane.state === "help")
+          .map((lane) => ({
+            title: lane.lane + " · " + lane.text,
+            note: lane.since && "Waiting for " + since(lane.since),
+            lane: lane.lane,
+            commands:
+              tackleRun(lane.runId)?.commands ?? requestOf(lane.lane)?.commands,
+          }));
+        const silent = frame.missing.unreachableHosts.map((source) => ({
+          title: "No news · " + sourceOf(source),
+          note:
+            source.lastSyncAt &&
+            "Last answer " + since(source.lastSyncAt) + " ago",
+          item: {
+            event: frame.events.findLast(
+              ({ type, data }) =>
+                type === "sync.watermark" && data.host === source.host,
+            ),
+          },
+        }));
+        return [...asking, ...silent];
+      }
+
+      let showCommands = false;
+      function alertSections() {
+        const now = new Date(playhead).toISOString();
+        const newest = (alerts) =>
+          alerts
+            .toSorted((a, b) => (a.ts < b.ts ? 1 : -1))
+            .map((alert) => ({
+              title: describe(eventOf(alert)),
+              note: alert.kind + " · " + when(alert.ts),
+              commands: alert.commands,
+              item: { event: eventOf(alert) },
+            }));
+        const commands = frame.alerts.filter(
+          (alert) => alert.group === "command",
+        );
+        return {
+          needs: needs(),
+          failures: newest(
+            frame.alerts.filter((alert) => alert.group === "failure"),
+          ),
+          earlier: newest(
+            snapshot.alerts.filter(
+              (alert) =>
+                alert.group === "help" && alert.until && alert.until <= now,
+            ),
+          ),
+          commands: showCommands ? newest(commands) : [],
+          failed: commands.length,
+        };
+      }
+      function alertRows(sections) {
+        const { failed } = sections;
+        const part = (title, cards, empty) => [
+          () => el("h3", title),
+          ...(cards.length
+            ? cards.map((card) => () => alertCard(card))
+            : empty
+              ? [() => el("p", empty, "hint")]
+              : []),
+        ];
+        const toggle = () =>
+          button(
+            (showCommands ? "Hide " : "Show ") +
+              plural(failed, "failed command"),
+            () => {
+              showCommands = !showCommands;
+              records();
+            },
           );
+        return [
+          ...part("Needs you", sections.needs, "Nothing is waiting for you."),
+          ...part("Failures", sections.failures, "None."),
+          ...(sections.earlier.length
+            ? part("Earlier requests", sections.earlier)
+            : []),
+          ...(failed
+            ? [
+                toggle,
+                ...sections.commands.map((card) => () => alertCard(card)),
+              ]
+            : []),
+        ];
+      }
+
+      const routine = (event, index, alerts) =>
+        event.type === "tool.call" && !alerts.has(index);
+      function recentEvents() {
+        const alerts = new Set(frame.alerts.map((alert) => alert.index));
+        const list = [];
+        for (
+          let i = frame.events.length - 1;
+          i >= 0 && list.length <= limit;
+          i--
+        )
+          if ($("calls").checked || !routine(frame.events[i], i, alerts))
+            list.push(frame.events[i]);
+        return list;
+      }
+
+      function timelineRows(events) {
+        let day;
+        return events.flatMap((event) => {
+          const pick = button(null, () => inspect({ event }), "event plain");
+          pick.append(
+            el("small", clockOf(event.ts)),
+            el("span", event.type),
+            el("span", short(describe(event))),
+          );
+          pick.dataset.key = event.ts + event.type + describe(event);
+          const date = dayOf(event.ts);
+          if (date === day) return [pick];
+          day = date;
+          return [el("h3", date), pick];
         });
       }
 
-      function renderStageMedians() {
-        const sm = fullFrame?.stageMedians;
-        const box = $("stageTimes");
-        if (
-          !sm ||
-          (!sm.openToBranch.count &&
-            !sm.waitingInBranch.count &&
-            !sm.landingToMain.count)
-        ) {
-          box.replaceChildren();
-          return;
-        }
-        const rows = [
-          ["Issue PR open to merged into run branch", sm.openToBranch, false],
-          ["Merged, waiting for the landing PR", sm.waitingInBranch, true],
-          ["Landing PR open to main", sm.landingToMain, false],
-        ].filter(([, s]) => s.count > 0 && s.medianMs != null);
-        const maxMed = Math.max(1, ...rows.map(([, s]) => s.medianMs));
-        box.replaceChildren(
-          el("strong", "Median time per stage across this run"),
-          ...rows.map(([title, s, highlight]) => {
-            const row = el("div", null, "st-row");
-            const bar = el("div", null, "st-bar");
-            const fill = el("i", null, highlight ? "w" : "");
-            fill.style.width = Math.max(4, (s.medianMs / maxMed) * 55) + "%";
-            const tail =
-              s.p90Ms != null && s.count >= 4
-                ? " (slowest tenth over " + durMs(s.p90Ms) + ")"
-                : "";
-            bar.append(fill, textNode(durMs(s.medianMs) + tail));
-            row.append(el("span", title), bar);
-            return row;
-          }),
+      // Open pull requests first, then the newest.
+      function prRows() {
+        const waiting = frame.runBranches
+          .flatMap((b) => b.waiting)
+          .filter(({ issue }) => issue)
+          .map(({ issue }) => issue);
+        const issues = [
+          ...new Map(
+            [...frame.working, ...waiting].map((issue) => [issue.key, issue]),
+          ).values(),
+        ].map((issue) => ({
+          key: issue.key,
+          open: 1,
+          at: issue.startedAt ?? "",
+          name: "Issue #" + issue.number,
+          text: [issue.lane, issueText(issue), issue.title],
+        }));
+        const prs = [...frame.prs.values()].map((pr) => ({
+          key: pr.key,
+          pr: true,
+          open: pr.stage === 5 || pr.stage == null ? 0 : 2,
+          at: pr.history.at(-1)?.ts ?? "",
+          name: "#" + pr.number,
+          text: [
+            pr.lane,
+            pr.issueNum && "#" + pr.issueNum,
+            statusText(pr.status),
+            pr.issueTitle || pr.title,
+          ],
+        }));
+        return [...prs, ...issues].sort(
+          (a, b) => b.open - a.open || (a.at < b.at ? 1 : -1),
         );
       }
 
-      $("pick").onchange = (e) => followPr(e.target.value, true);
-      $("fplay").onclick = () => {
-        if (!followModel) return;
-        followPct = 0;
-        updateFollowWipe();
-      };
+      let selected,
+        tab = "eventsTab",
+        limit = 100;
+      function records() {
+        const sections = alertSections();
+        const asking = sections.needs.length;
+        $("alertsTab").textContent =
+          "Alerts (" +
+          (asking
+            ? asking + (asking > 1 ? " need you, " : " needs you, ")
+            : "") +
+          plural(sections.failures.length, "failure") +
+          ")";
+        $("callsLabel").hidden = tab !== "eventsTab";
+        let more = false;
+        if (tab === "eventsTab") {
+          const events = recentEvents();
+          more = events.length > limit;
+          const rows = events.slice(0, limit);
+          fill("timeline", [tab, rows], () =>
+            rows.length
+              ? timelineRows(rows)
+              : [el("p", "No records yet.", "hint")],
+          );
+          $("more").textContent = "Show earlier events";
+        } else if (tab === "alertsTab") {
+          const rows = alertRows(sections);
+          more = rows.length > limit;
+          fill("timeline", [tab, sections, showCommands, limit], () =>
+            rows.slice(0, limit).map((draw) => draw()),
+          );
+          $("more").textContent = "Show more alerts";
+        } else {
+          const rows = prRows();
+          fill("timeline", [tab, rows], () =>
+            rows.length
+              ? rows.map(({ key, pr, name, text }) => {
+                  const pick = button(
+                    null,
+                    () => (pr ? inspect({ pr: key }) : openLane({ row: key })),
+                    "event plain",
+                  );
+                  pick.dataset.key = key;
+                  pick.append(
+                    el("strong", name),
+                    el("span", short(text.filter(Boolean).join(" · "))),
+                  );
+                  return pick;
+                })
+              : [el("p", "No pull requests yet.", "hint")],
+          );
+        }
+        $("more").hidden = !more;
+      }
 
-      function summaries() {
-        const t = frame.totals;
-        const mergesToMain = [...frame.prs.values()].filter(
-          (p) => p.merged && !p.inRunBranch,
-        ).length;
-        const headlineRepo = snapshot.run.repo ? snapshot.run.repo + " · " : "";
-        const spanDays =
-          end() - start >= 86400000
-            ? Math.max(1, Math.round((end() - start) / 86400000)) +
-              "d of pstack · "
-            : "";
-        const headlineTail = mergesToMain
-          ? mergesToMain +
-            " merge" +
-            (mergesToMain === 1 ? "" : "s") +
-            " to main"
-          : frame.counters.waitingInRunBranch
-            ? frame.counters.waitingInRunBranch + " waiting in run branches"
-            : "Workgraph";
-        $("headline").textContent = headlineRepo + spanDays + headlineTail;
-        for (const group of ["coordinators", "writers"]) {
-          table(
-            group,
-            [
-              "Model",
-              "PRs",
-              "Failed",
-              "Gate",
-              "Review",
-              "Merge queue",
-              "First pass",
-            ],
-            frame[group].map((g) => [
-              label(g.label),
-              g.prs,
+      function inspect(item) {
+        selected = item;
+        details();
+        $("detail").focus();
+      }
+
+      // The selected event, as the newest snapshot has it. An alert brings its own
+      // event when that is older than what the page shows.
+      function selectedEvent() {
+        const wanted = selected?.event;
+        if (!wanted || frame.events.includes(wanted)) return wanted;
+        const text = JSON.stringify(wanted);
+        const older = snapshot.alerts.flatMap((alert) => alert.event ?? []);
+        return [...older, ...frame.events].find(
+          (event) => event.ts === wanted.ts && JSON.stringify(event) === text,
+        );
+      }
+
+      function details() {
+        const agent = frame.agents.get(selected?.agent);
+        const event = selectedEvent() ?? null;
+        const pr =
+          frame.prs.get(
+            selected?.pr ?? event?.data.repo + "#" + event?.data.pr_num,
+          ) ?? null;
+        const first = frame.prs.values().next().value;
+        const alert =
+          event &&
+          frame.alerts.find((candidate) => eventOf(candidate) === event);
+        const goTo = (at) =>
+          button("Go to this moment", () => seek(Date.parse(at)), "moment");
+        const status = pr && statusText(pr.status);
+        const data = [agent, event, alert, pr?.history, status, first?.key];
+        fill("detail", data, () => {
+          const parts = [];
+          const fields = (row) => {
+            const list = el("dl");
+            for (const [key, value] of Object.entries(row))
+              list.append(
+                el("dt", key),
+                el(
+                  "dd",
+                  typeof value === "object" && value != null
+                    ? JSON.stringify(value, null, 2)
+                    : show(value),
+                ),
+              );
+            parts.push(list);
+          };
+          if (agent) {
+            parts.push(el("h3", agentName(agent) + " · " + agent.status));
+            fields(agent);
+          } else if (event) {
+            const path = frame.agents.get(event.data.agent_id)?.transcript_path;
+            parts.push(
+              el("h3", event.type + " · " + exactly(event.ts)),
+              goTo(event.ts),
+            );
+            if (alert?.commands.length)
+              parts.push(commandButtons(alert.commands));
+            fields(
+              path && !event.data.transcript_path
+                ? { ...event.data, transcript_path: path }
+                : event.data,
+            );
+          }
+          if (pr) {
+            const writers = [
+              ["Written by ", writerOf(pr)],
+              ["Latest round by ", fullFrame.agents.get(pr.writer)],
+            ]
+              .filter(([, by], i, list) => by && (!i || by !== list[0][1]))
+              .map(([role, by]) =>
+                button(role + agentName(by), () =>
+                  inspect({ agent: by.agent_id }),
+                ),
+              );
+            const walk = el("ol");
+            for (const entry of pr.history) {
+              const item = el("li");
+              item.append(
+                button(exactly(entry.ts) + " · " + short(describe(entry)), () =>
+                  inspect({ event: entry }),
+                ),
+              );
+              walk.append(item);
+            }
+            parts.push(
+              el("h3", "#" + pr.number + " · " + (pr.title || "Pull request")),
+              el(
+                "p",
+                [pr.lane, pr.issueNum && "#" + pr.issueNum, status]
+                  .filter(Boolean)
+                  .join(" · "),
+              ),
+              ...writers,
+              button(
+                "Follow #" + pr.number + " ↑",
+                () => {
+                  followPr(pr.key, true);
+                  reveal("follow");
+                },
+                "primary",
+              ),
+              walk,
+            );
+          }
+          if (parts.length) return parts;
+          return [
+            el("h3", "Inspect an event"),
+            el(
+              "p",
+              "Select an event, agent or pull request to see everything recorded about it.",
+              "hint",
+            ),
+            ...(first
+              ? [
+                  button("Inspect #" + first.number + " →", () =>
+                    inspect({ pr: first.key }),
+                  ),
+                ]
+              : []),
+          ];
+        });
+      }
+
+      const tabs = [...$("tabs").children];
+      for (const [i, item] of tabs.entries()) {
+        item.onclick = () => {
+          tab = item.id;
+          limit = 100;
+          for (const other of tabs) {
+            other.setAttribute("aria-selected", String(other === item));
+            other.tabIndex = other === item ? 0 : -1;
+          }
+          $("records").setAttribute("aria-labelledby", tab);
+          records();
+        };
+        item.onkeydown = (event) => {
+          const index = {
+            ArrowLeft: i - 1,
+            ArrowRight: i + 1,
+            Home: 0,
+            End: tabs.length - 1,
+          }[event.key];
+          if (index == null) return;
+          event.preventDefault();
+          const next = tabs[(index + tabs.length) % tabs.length];
+          next.focus();
+          next.click();
+        };
+      }
+      $("more").onclick = () => {
+        limit += 100;
+        records();
+      };
+      $("activeOnly").onchange = renderTree;
+
+      function renderModels() {
+        const heads = [
+          "Model",
+          "PRs",
+          "Failed",
+          "Gate",
+          "Review",
+          "Merge queue",
+          "First pass",
+        ];
+        const titles = {
+          coordinators: "Coordinating model × effort",
+          writers: "Writing model × effort × role",
+        };
+        for (const [id, title] of Object.entries(titles)) {
+          const rows = frame[id].map((group) => {
+            const share =
+              group.prs >= 10 ? (100 * group.failedPrs) / group.prs : null;
+            return [
+              label(group.label),
+              group.prs,
               {
                 text:
-                  g.failedPrs +
+                  group.failedPrs +
                   " of " +
-                  g.prs +
-                  (g.prs >= 10
-                    ? " (" + Math.round((100 * g.failedPrs) / g.prs) + "%)"
-                    : ""),
-                pct: g.prs >= 10 ? (100 * g.failedPrs) / g.prs : null,
+                  group.prs +
+                  (share == null ? "" : " (" + Math.round(share) + "%)"),
+                pct: share,
               },
-              g.failures.gate,
-              g.failures.review,
-              g.failures.queue,
-              firstPass(g.firstPass),
-            ]),
-            2,
-          );
+              group.failures.gate,
+              group.failures.review,
+              group.failures.queue,
+              firstPass(group.firstPass),
+            ];
+          });
+          table(id, title, heads, rows, 2);
         }
+        const t = frame.totals;
         table(
           "groups",
+          "Tokens and agents",
           [
             "Model × effort × role",
             "Agents",
@@ -2815,11 +2868,11 @@
             ...Object.values(shortLabels),
           ],
           [
-            ...frame.tokenGroups.map((g) => [
-              label(g.label),
-              g.agents,
-              g.calls,
-              ...counts(g),
+            ...frame.tokenGroups.map((group) => [
+              label(group.label),
+              group.agents,
+              group.calls,
+              ...counts(group),
             ]),
             ["Subtree total", t.agents, t.subtree.calls, ...counts(t.subtree)],
             [
@@ -2830,359 +2883,902 @@
             ],
           ],
         );
-        const m = frame.missing;
-        $("missing").replaceChildren(
-          el("p", "Unlinked PRs · " + m.unlinkedPrs),
-          el("p", "Unreachable hosts · " + m.unreachableHosts.length),
-          ...m.unreachableHosts.map((h) =>
-            el(
-              "p",
-              h.host +
-                " · " +
-                h.status +
-                " · last sync " +
-                show(h.lastSyncAt) +
-                (h.error ? " · " + h.error : ""),
-              "bad",
-            ),
-          ),
-          el("p", "Agents with missing token counts · " + m.unreported.length),
-          ...m.unreported.map((a) =>
-            el(
-              "p",
-              a.agentId +
-                " · " +
-                show(a.harness) +
-                " · " +
-                a.fields.map((k) => shortLabels[k]).join(", ") +
-                " not reported",
-              "hint",
-            ),
-          ),
+      }
+
+      function renderMissing() {
+        const { unlinkedPrs, unreachableHosts, unreported } = frame.missing;
+        const lines = [
+          ["Unlinked PRs · " + unlinkedPrs],
+          ["Unreachable hosts · " + unreachableHosts.length],
+          ...unreachableHosts.map((host) => [
+            [
+              host.host,
+              host.lane,
+              host.status,
+              "last sync " +
+                (host.lastSyncAt ? when(host.lastSyncAt) : "not reported"),
+              host.error,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            "bad",
+          ]),
+          ["Agents with missing token counts · " + unreported.length],
+          ...unreported.map(({ agentId, harness, fields }) => [
+            agentName(frame.agents.get(agentId) ?? { agent_id: agentId }) +
+              " · " +
+              show(harness) +
+              " · " +
+              fields.map((key) => shortLabels[key]).join(", ") +
+              " not reported",
+            "hint",
+          ]),
+        ];
+        fill("missing", lines, () =>
+          lines.map(([text, css]) => el("p", text, css)),
         );
       }
 
-      function describe({ type, data: d }) {
-        const pr = d.pr_num ? "#" + d.pr_num + " " : "";
-        const text = {
-          "tool.call": [d.tool_name, d.target_summary, d.status]
-            .filter(Boolean)
-            .join(" · "),
-          error: d.message_preview,
-          "hook.event": d.hook_name + " · " + d.status,
-          "pr.linked": pr + "round " + d.round,
-          "pr.outcome":
-            pr +
-            [d.kind, d.check, d.status ?? d.state].filter(Boolean).join(" · "),
-          "lane.status": [d.handle, d.kind, d.detail]
-            .filter(Boolean)
-            .join(" · "),
-          "issue.synopsis":
-            "#" + d.issue_num + " " + (d.title || d.problem || ""),
-          "tackle.round": "#" + d.issue_num + " · " + d.kind,
-          decision: d.decision,
-          "sync.watermark": d.host + " · " + d.status,
-          "agent.finished": d.outcome,
-          "usage.bucket": d.model + " · " + d.calls + " calls",
-        }[type];
-        return [d.agent_id, text ?? d.role].filter(Boolean).join(" · ");
+      // The charts show the whole run. Only the marks for the replay's time move.
+      const markers = ["gateSvg", "tokSvg"].map(() =>
+        svgEl("rect", { width: 2, y: 0, fill: "var(--muted)" }),
+      );
+      let hourTexts = [];
+      const timeOf = (bin) => Date.parse(bin.hour + ":00:00Z");
+
+      // Local hours, or midnights, far enough apart to label.
+      function timeTicks(width, height) {
+        const span = end() - start;
+        const step =
+          [1, 2, 3, 6, 12, 24, 48, 168].find(
+            (hours) => (span / (hours * HOUR)) * 72 < width,
+          ) ?? 720;
+        const ticks = [];
+        const at = new Date(start);
+        at.setHours(0, 0, 0, 0);
+        for (; +at < end(); at.setHours(at.getHours() + step)) {
+          if (+at <= start) continue;
+          const x = ((at - start) / span) * width;
+          const midnight = at.getHours() === 0;
+          ticks.push(
+            svgEl("path", {
+              d: "M" + x.toFixed(1) + " 0V" + (height - 16),
+              stroke: "var(--line)",
+            }),
+          );
+          if (x < width - 46)
+            ticks.push(
+              svgEl(
+                "text",
+                {
+                  x: x + 4,
+                  y: height - 3,
+                  fill: midnight ? "var(--ink)" : "var(--muted)",
+                  "font-size": "12",
+                },
+                midnight ? dateOf(at) : hourOf(at),
+              ),
+            );
+        }
+        return ticks;
       }
 
-      function alertRow(a) {
-        const item = el("div", null, "alert");
-        const event = frame.events[a.index];
-        item.append(
-          button(
-            a.kind + (event ? " · " + describe(event) : ""),
-            () => event && inspect({ event }),
-          ),
-        );
-        const actions = el("div", null, "commands");
-        for (const command of a.commands) {
-          const code = el("code", command);
-          const copy = button(
-            "Copy CLI ",
-            async () => {
-              try {
-                await navigator.clipboard.writeText(command);
-                $("notice").textContent = "Copied " + command;
-              } catch {
-                const range = document.createRange();
-                range.selectNodeContents(code);
-                const selection = getSelection();
-                selection.removeAllRanges();
-                selection.addRange(range);
-                $("notice").textContent =
-                  "Command selected. Press Ctrl+C or ⌘C.";
+      function renderCharts() {
+        const w = $("gateSvg").clientWidth || 960;
+        const span = Math.max(1, end() - start);
+        // An hour that began before the start of what this page shows is cut there.
+        const bins = fullFrame.hours.flatMap((bin) => {
+          const from = ((timeOf(bin) - start) / span) * w;
+          const x = Math.max(0, from);
+          const room = Math.min(w, from + (HOUR / span) * w) - x;
+          return room > 0 ? [{ ...bin, x, w: Math.max(1, room - 1) }] : [];
+        });
+        const bar = (bin, y, height, fill) =>
+          svgEl("rect", { x: bin.x, y, width: bin.w, height, fill });
+        const line = (y) =>
+          svgEl("path", { d: "M0 " + y + "H" + w, stroke: "var(--line)" });
+        const text = (x, y, content, more) =>
+          svgEl(
+            "text",
+            { x, y, fill: "var(--ink)", "font-size": "13", ...more },
+            content,
+          );
+        const finish = (id, i, height, nodes) => {
+          markers[i].setAttribute("height", height - 16);
+          $(id).setAttribute("viewBox", "0 0 " + w + " " + height);
+          $(id).replaceChildren(...timeTicks(w, height), ...nodes, markers[i]);
+        };
+
+        const most = Math.max(1, ...bins.map((bin) => bin.gates + bin.queue));
+        const gateBars = bins.flatMap((bin) => {
+          const parts = [];
+          const failures = [
+            bin.failures - bin.landingFailures - bin.queueFailures,
+            bin.landingFailures,
+            bin.queueFailures,
+          ];
+          for (const [row, count] of failures.entries())
+            if (count > 0)
+              parts.push(
+                svgEl("rect", {
+                  x: bin.x + bin.w / 2 - 1.5,
+                  y: row * 11,
+                  width: 3,
+                  height: 8,
+                  fill: "var(--bad)",
+                }),
+              );
+          const scale = 54 / most;
+          const own = bin.gates * scale;
+          const queue = bin.queue * scale;
+          if (own) parts.push(bar(bin, 90 - own, own, "var(--ink)"));
+          if (queue)
+            parts.push(bar(bin, 90 - own - queue, queue, "var(--green)"));
+          return parts;
+        });
+        finish("gateSvg", 0, 114, [...gateBars, line(90.5)]);
+
+        const vendors = new Set();
+        hourTexts = [];
+        const tokenRows = Object.entries(labels).flatMap(
+          ([key, title], row) => {
+            const y = row * 64;
+            const peak = Math.max(
+              0,
+              ...bins.map((bin) => bin.tokens[key] ?? 0),
+            );
+            const parts = [];
+            for (const bin of peak ? bins : []) {
+              let base = y + 60;
+              for (const [vendor, , color] of vendorSpec) {
+                const height = ((bin.byVendor[vendor]?.[key] ?? 0) / peak) * 36;
+                if (!height) continue;
+                vendors.add(vendor);
+                base -= height;
+                parts.push(bar(bin, base, Math.max(1, height), color));
               }
-            },
-            "copy",
-          );
-          copy.append(code);
-          actions.append(copy);
-        }
-        item.append(actions);
-        return item;
+            }
+            const thisHour = text(w < 520 ? 128 : 156, y + 16, "");
+            if (peak) hourTexts.push([key, thisHour]);
+            return [
+              ...parts,
+              line(y + 60.5),
+              text(0, y + 16, title, { "font-weight": "700" }),
+              thisHour,
+              text(w, y + 16, peak ? "peak " + num(peak) : "not reported", {
+                "text-anchor": "end",
+                fill: "var(--muted)",
+                "font-size": "12",
+              }),
+            ];
+          },
+        );
+        finish("tokSvg", 1, 278, tokenRows);
+        const legend = vendorSpec.filter(
+          ([key]) => key !== "other" || vendors.has(key),
+        );
+        fill("vendorLegend", legend, () =>
+          legend.map(([, name, color]) => {
+            const item = el("span");
+            item.append(swatch(color), name);
+            return item;
+          }),
+        );
       }
 
-      function records() {
-        const list = $("timeline");
-        $("alertsTab").textContent = "Alerts (" + frame.alerts.length + ")";
-        $("more").hidden = tab !== "eventsTab" || frame.events.length <= limit;
+      // Keeps both charts at the replay's time between two drawings of the page.
+      function moveMarkers() {
+        const w = $("gateSvg").clientWidth || 960;
+        const share = (playhead - start) / Math.max(1, end() - start);
+        for (const marker of markers)
+          marker.setAttribute(
+            "x",
+            Math.max(0, Math.min(w - 2, share * w)).toFixed(1),
+          );
+        const hour = new Date(playhead).toISOString().slice(0, 13);
+        const bin = frame.hours.findLast((other) => other.hour === hour);
+        const from = Date.parse(hour + ":00:00Z");
+        $("gateHour").textContent =
+          hourOf(from) +
+          "–" +
+          hourOf(from + HOUR) +
+          ": " +
+          [
+            plural(bin?.gates ?? 0, "PR gate"),
+            (bin?.queue ?? 0) + " in the merge queue",
+            (bin?.failures ?? 0) + " failed",
+          ].join(", ");
+        for (const [key, node] of hourTexts) {
+          const value = bin?.tokens[key];
+          node.textContent =
+            value == null && bin?.tokens.calls
+              ? "not reported"
+              : num(value ?? 0) + " this hour";
+        }
+      }
+
+      function renderHourTables() {
+        const name = (bin) => dayOf(timeOf(bin)) + ", " + hourOf(timeOf(bin));
+        const heading = "Hour (" + zone + ")";
+        table(
+          "gateTable",
+          "Gates per hour",
+          [heading, "PR gates", "Merge queue", "Failures"],
+          frame.hours.map((bin) => [
+            name(bin),
+            bin.gates,
+            bin.queue,
+            bin.failures,
+          ]),
+        );
+        table(
+          "tokenTable",
+          "Tokens per hour",
+          [heading, ...Object.values(shortLabels)],
+          frame.hours.map((bin) => [name(bin), ...counts(bin.tokens)]),
+        );
+      }
+
+      // One change from PR to main, over the whole run.
+      let followedKey = null,
+        followPct = 100,
+        followed = null;
+
+      function queueName(check) {
+        if (/win/i.test(check)) return "Queue, Windows";
+        if (/mac|darwin|osx/i.test(check)) return "Queue, macOS";
+        if (/linux|ubuntu/i.test(check)) return "Queue, Linux";
+        return "Merge queue";
+      }
+
+      function renderPicker() {
+        const { prs, changes } = fullFrame;
+        const groupOf = (pr) => {
+          if (pr.stage == null) return "Closed";
+          const landing = prs.get(pr.landingKey);
+          if (pr.stage === 5)
+            return landing
+              ? "Landed in #" + landing.number
+              : "Straight to main";
+          if (landing)
+            return (
+              (landing.queued ? "Queued in #" : "In landing PR #") +
+              landing.number
+            );
+          return pr.stage === 2 ? "Waiting in a run branch" : "In progress";
+        };
+        const newest = [...changes].sort((a, b) => b.number - a.number);
+        const order = [0, 1, 4, 3, 2, 5, null];
+        newest.sort((a, b) => order.indexOf(a.stage) - order.indexOf(b.stage));
+        const groups = [
+          ...Map.groupBy(newest, groupOf),
+          [
+            "Landing PRs",
+            [...prs.values()].filter((pr) => !changes.includes(pr)).reverse(),
+          ],
+        ]
+          .filter(([, list]) => list.length)
+          .map(([name, list]) => [
+            name + " (" + list.length + ")",
+            list.map((pr) => [
+              pr.key,
+              [
+                pr.issueNum && "#" + pr.issueNum,
+                "PR #" + pr.number,
+                short(pr.title || pr.issueTitle || "", 64),
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ]),
+          ]);
+        if (!prs.has(followedKey)) {
+          const landed = newest.filter((pr) => pr.landedAt);
+          followedKey =
+            (landed.find((pr) => pr.failed) ?? landed[0] ?? newest[0])?.key ??
+            null;
+        }
+        fill("pick", groups, () =>
+          groups.map(([name, list]) => {
+            const group = el("optgroup");
+            group.label = name;
+            group.append(...list.map(([key, text]) => new Option(text, key)));
+            return group;
+          }),
+        );
+        $("pick").value = followedKey ?? "";
+      }
+
+      // When work on a change began: with its own writer, or with its issue's turn.
+      function startOfWork(pr, opened) {
+        const writer = writerOf(pr);
+        const turn = Date.parse(pr.turnAt ?? "");
+        const verified =
+          writer &&
+          pr.owner &&
+          writer.agent_id !== pr.owner.coordinator_agent_id &&
+          (writer.issue_num == null || writer.issue_num === pr.issueNum);
+        const from = verified
+          ? Math.max(Date.parse(writer.started_at), turn || 0)
+          : turn;
+        return from < opened
+          ? { from, name: verified ? "Coding" : "Before the PR" }
+          : null;
+      }
+
+      function followPr(key, play = false) {
+        const pr = fullFrame.prs.get(key);
+        const changed = key !== followedKey;
+        followedKey = pr?.key ?? null;
+        $("pick").value = followedKey ?? "";
+        $("fplay").disabled = !pr;
+        if (!pr) {
+          followed = null;
+          $("ftitle").textContent =
+            "No pull requests recorded in this run yet.";
+          for (const id of ["fagent", "tl", "steps"]) $(id).replaceChildren();
+          return;
+        }
+        const ms = (ts) => Date.parse(ts);
+        const edge = ms(snapshot.endTs);
+        const landing = fullFrame.prs.get(pr.landingKey);
+        const opened = ms(pr.openedAt ?? pr.history[0]?.ts ?? snapshot.startTs);
+        const before = startOfWork(pr, opened);
+        const from = before?.from ?? opened;
+        const over =
+          pr.landedAt ??
+          (pr.closed
+            ? pr.closedAt
+            : landing?.closed
+              ? landing.closedAt
+              : pr.merged && !pr.inRunBranch
+                ? pr.mergedAt
+                : null);
+        const to = Math.max(from + 1000, over ? ms(over) : edge);
+        const merged = pr.mergedAt ? ms(pr.mergedAt) : null;
+
+        const elapsed = durMs(to - opened);
+        const outcome = pr.landedAt
+          ? elapsed + " from opening the PR to main."
+          : pr.closed
+            ? "Closed without merge after " + elapsed + "."
+            : !pr.merged
+              ? "Open for " + elapsed + " so far."
+              : landing
+                ? elapsed +
+                  (landing.closed ? "" : " so far") +
+                  " (landing PR #" +
+                  landing.number +
+                  (landing.closed ? " closed without merge)." : " open).")
+                : elapsed + " so far (waiting in run branch for landing PR).";
+        const carries = pr.kids.length;
+        $("ftitle").textContent =
+          (pr.kind === "landing"
+            ? "Landing PR #" +
+              pr.number +
+              (carries ? " with " + plural(carries, "change") : "")
+            : (pr.issueNum ? "Issue #" + pr.issueNum + ", " : "") +
+              "PR #" +
+              pr.number +
+              (pr.inRunBranch || landing ? "" : ", straight to main")) +
+          ": " +
+          (pr.title || pr.issueTitle || "Pull request") +
+          ". " +
+          outcome;
+
+        const first = writerOf(pr);
+        const latest = fullFrame.agents.get(pr.writer);
+        const about = (agent) =>
+          writerText(agent) +
+          (agent.actual_effort ? " at " + agent.actual_effort + " effort" : "");
+        $("fagent").replaceChildren(
+          swatch(colorVar(first)),
+          first
+            ? "Written by " +
+                about(first) +
+                "." +
+                (latest && latest !== first
+                  ? " Latest round by " + about(latest) + "."
+                  : "")
+            : "The writer is not in the ledger.",
+        );
+
+        const share = (at) =>
+          Math.max(0, Math.min(100, ((at - from) / (to - from)) * 100));
+        const box = (a, b, css, text) => {
+          const node = el("i", null, css);
+          node.style.left = share(a) + "%";
+          node.style.width =
+            Math.max(0.3, share(Math.max(a, b)) - share(a)) + "%";
+          node.title = text + " · " + durMs(b - a);
+          return node;
+        };
+        const results = {
+          S: "passed",
+          F: "failed",
+          C: "cancelled",
+          R: "still running",
+        };
+        const endOf = (span) => (span ? Math.min(ms(span), to) : to);
+        const gateBoxes = (list) =>
+          list
+            .filter((gate) => ms(gate.startedAt) < to)
+            .map((gate) =>
+              box(
+                ms(gate.startedAt),
+                endOf(gate.endAt),
+                gate.result,
+                (gate.check || "Gate") + " " + results[gate.result],
+              ),
+            );
+        const verdicts = (target) =>
+          target.reviews
+            .filter((review) => review.verdict !== "commented")
+            .map(({ ts, verdict }) => {
+              const mark = el(
+                "u",
+                null,
+                { changes_requested: "no", dismissed: "dis" }[verdict],
+              );
+              mark.style.left = share(ms(ts)) + "%";
+              mark.title = "Review: " + verdict.replace("_", " ");
+              return mark;
+            });
         const rows = [];
-        if (tab === "eventsTab") {
-          for (const event of frame.events.slice(-limit).reverse()) {
-            const pick = button(null, () => inspect({ event }));
-            pick.append(
-              el("small", event.ts.slice(11, 19)),
-              el("span", event.type),
-              el("span", describe(event)),
-            );
-            pick.dataset.key = event.ts + event.type + describe(event);
-            rows.push(pick);
-          }
-        } else if (tab === "alertsTab") {
-          rows.push(...frame.alerts.map(alertRow));
-        } else {
-          for (const pr of frame.prs.values()) {
-            const pick = button(null, () => inspect({ pr: pr.key }));
-            pick.append(
-              el("strong", "#" + pr.number),
-              el("span", stages[pr.stage]),
-              el("span", show(pr.title)),
-            );
-            rows.push(pick);
-          }
+        const own = (target, a, b) => [
+          box(a, b, "span", "#" + target.number + " open"),
+          ...gateBoxes(target.gates.filter((gate) => !gate.isQueue)),
+          ...verdicts(target),
+        ];
+        if (before)
+          rows.push([before.name, [box(from, opened, "coding", before.name)]]);
+        rows.push([
+          pr.kind === "landing" ? "Landing PR" : "Its own PR",
+          own(pr, opened, merged ?? (pr.closedAt ? ms(pr.closedAt) : to)),
+        ]);
+        const landingAt =
+          landing && ms(landing.openedAt ?? landing.history[0]?.ts);
+        if (pr.merged && pr.inRunBranch) {
+          const until = landing ? landingAt : to;
+          rows.push([
+            "Run branch",
+            until > merged
+              ? [box(merged, until, "wait", "Waiting in the run branch")]
+              : [],
+          ]);
         }
-        list.replaceChildren(
-          ...(rows.length
-            ? rows
-            : [el("p", "No records at this time.", "hint")]),
-        );
-      }
-
-      function inspect(item) {
-        selected = item;
-        details();
-        $("detail").focus?.();
-      }
-
-      function details() {
-        const detail = $("detail");
-        detail.replaceChildren();
-        function fields(data) {
-          const dl = el("dl");
-          for (const [key, value] of Object.entries(data)) {
-            const text =
-              typeof value === "object" && value != null
-                ? JSON.stringify(value, null, 2)
-                : show(value);
-            dl.append(el("dt", key), el("dd", text));
-          }
-          detail.append(dl);
-        }
-        const agent = frame.agents.get(selected?.agent);
-        const event =
-          selected?.event &&
-          frame.events.find(
-            (e) =>
-              e === selected.event ||
-              (e.ts === selected.event.ts &&
-                e.type === selected.event.type &&
-                JSON.stringify(e.data) === JSON.stringify(selected.event.data)),
-          );
-        const pr = frame.prs.get(
-          selected?.pr ?? event?.data.repo + "#" + event?.data.pr_num,
-        );
-        if (agent) {
-          detail.append(el("h3", agent.agent_id + " · " + agent.status));
-          fields(agent);
-        } else if (event) {
-          detail.append(el("h3", event.type + " · " + stamp(event.ts)));
-          const path = frame.agents.get(event.data.agent_id)?.transcript_path;
-          fields(
-            path && !event.data.transcript_path
-              ? { ...event.data, transcript_path: path }
-              : event.data,
-          );
-          const alert = frame.alerts.find(
-            (a) => frame.events[a.index] === event,
-          );
-          if (alert) detail.append(alertRow(alert));
-        }
-        if (pr) {
-          detail.append(
-            el("h3", pr.key + " · " + (pr.title || stages[pr.stage])),
-          );
-          detail.append(
-            button(
-              "Follow #" + pr.number + " in Gantt ↑",
-              () => {
-                followPr(pr.key, true);
-                $("follow").scrollIntoView?.({ behavior: "smooth" });
-              },
-              "primary",
+        if (landing)
+          rows.push([
+            "Landing PR",
+            own(landing, landingAt, endOf(landing.mergedAt)),
+          ]);
+        const queued = landing ?? pr;
+        const inQueue = queued.gates.filter((gate) => gate.isQueue);
+        if (inQueue.length)
+          for (const [name, list] of Map.groupBy(inQueue, (gate) =>
+            queueName(gate.check),
+          ))
+            rows.push([name, gateBoxes(list)]);
+        else if (queued.queueSpans.length)
+          rows.push([
+            "Merge queue",
+            queued.queueSpans.map(({ entered, left, reason }) =>
+              box(
+                ms(entered),
+                endOf(left),
+                reason === "merged" ? "S" : reason ? "F" : "R",
+                "Merge queue",
+              ),
             ),
+          ]);
+        const head = el("div", null, "head");
+        head.append(el("s"), el("b"));
+        $("tl").replaceChildren(
+          ...rows.flatMap(([name, items]) => {
+            const track = el("div", null, "t");
+            track.append(...items);
+            return [el("div", name, "tl-label"), track];
+          }),
+          head,
+        );
+
+        const steps = [[opened, "PR #" + pr.number + " opens"]];
+        const step = (ts, text) => ts && steps.push([ms(ts), text]);
+        if (before)
+          steps.push([
+            from,
+            (before.name === "Coding"
+              ? "Writer starts"
+              : "Work on the issue starts") +
+              " (" +
+              durMs(opened - from) +
+              " before the PR opened)",
+          ]);
+        const asked = {
+          changes_requested: "asks for changes",
+          dismissed: "was dismissed",
+          approved: "approves",
+        };
+        const follow = (target) => {
+          const name = "#" + target.number;
+          for (const gate of target.gates)
+            step(
+              gate.startedAt,
+              (gate.check || (gate.isQueue ? "Merge queue" : "PR gate")) +
+                " on " +
+                name +
+                ": " +
+                results[gate.result] +
+                " after " +
+                durMs(endOf(gate.endAt) - ms(gate.startedAt)),
+            );
+          for (const { ts, verdict } of target.reviews)
+            if (asked[verdict])
+              step(ts, "Review of " + name + " " + asked[verdict]);
+          for (const { entered, left, reason } of target.queueSpans) {
+            step(entered, name + " enters the merge queue");
+            if (reason && reason !== "merged")
+              step(
+                left,
+                name +
+                  " leaves the merge queue: " +
+                  reason.replaceAll("_", " "),
+              );
+          }
+        };
+        follow(pr);
+        if (pr.merged && pr.inRunBranch)
+          step(
+            pr.mergedAt,
+            "Merged into run branch" +
+              (pr.baseBranch ? " (" + pr.baseBranch + ")" : ""),
           );
-          const walk = el("ol");
-          for (const entry of pr.history) {
+        if (landing) {
+          step(
+            landing.openedAt,
+            "Landing PR #" +
+              landing.number +
+              " opens with " +
+              plural(landing.kids.length, "change"),
+          );
+          follow(landing);
+          if (landing.closed)
+            step(
+              landing.closedAt,
+              "Landing PR #" + landing.number + " closed without merge",
+            );
+        }
+        step(pr.landedAt, "On main");
+        if (pr.closed) step(pr.closedAt, "Closed without merge");
+        const inTime = steps
+          .filter(([at]) => at <= to)
+          .sort((a, b) => a[0] - b[0]);
+        $("steps").replaceChildren(
+          ...inTime.map(([at, text]) => {
+            const offset = at - opened;
             const item = el("li");
             item.append(
-              button(stamp(entry.ts) + " · " + describe(entry), () =>
-                inspect({ event: entry }),
-              ),
+              el("b", (offset < 0 ? "−" : "+") + durMs(Math.abs(offset))),
+              el("span", text),
             );
-            walk.append(item);
+            item.title = exactly(at);
+            return item;
+          }),
+        );
+        followed = { from, to, steps: inTime.map(([at]) => at) };
+        if (changed) followPct = 100;
+        renderWipe();
+        moveFollowMark();
+        if (play && !reducedMotion()) playFollowed();
+      }
+
+      // Covers what the playback of this one change has not reached yet.
+      function renderWipe() {
+        if (!followed) return;
+        const { from, to, steps } = followed;
+        const style = $("tl").lastElementChild.style;
+        style.setProperty("--wipe", followPct + "%");
+        style.setProperty("--cover", followPct < 100 ? "visible" : "hidden");
+        const cutoff = from + ((to - from) * followPct) / 100 + 100;
+        [...$("steps").children].forEach((item, i) =>
+          item.classList.toggle("off", steps[i] > cutoff),
+        );
+      }
+      function moveFollowMark() {
+        if (!followed) return;
+        const { from, to } = followed;
+        const style = $("tl").lastElementChild.style;
+        style.setProperty(
+          "--now",
+          ((playhead - from) / (to - from)) * 100 + "%",
+        );
+        const inside = playhead >= from && playhead <= to;
+        style.setProperty("--mark", inside ? "visible" : "hidden");
+      }
+      function playFollowed() {
+        followPct = 0;
+        renderWipe();
+        wake();
+      }
+      $("pick").onchange = () => followPr($("pick").value, true);
+      $("fplay").onclick = playFollowed;
+
+      function renderStageTimes() {
+        const medians = fullFrame.stageMedians;
+        const rows = [
+          ["Issue PR open to merged into run branch", medians.openToBranch],
+          ["Merged, waiting for the landing PR", medians.waitingInBranch, "w"],
+          ["Landing PR open to main", medians.landingToMain],
+        ].filter(([, { count }]) => count);
+        const most = Math.max(1, ...rows.map(([, { medianMs }]) => medianMs));
+        fill("stageTimes", rows, () => [
+          ...(rows.length
+            ? [el("strong", "Median time per stage across this run")]
+            : []),
+          ...rows.map(([title, { count, medianMs, p90Ms }, css]) => {
+            const row = el("div", null, "st-row");
+            const line = el("div", null, "st-bar");
+            const bar = el("i", null, css);
+            bar.style.width = Math.max(4, (medianMs / most) * 55) + "%";
+            line.append(
+              bar,
+              durMs(medianMs) +
+                (count >= 4
+                  ? " (slowest tenth over " + durMs(p90Ms) + ")"
+                  : ""),
+            );
+            row.append(el("span", title), line);
+            return row;
+          }),
+        ]);
+      }
+
+      // The moments to jump between, in order. Red ones went wrong, green ones landed.
+      let milestones = [];
+      function findMilestones() {
+        const list = [];
+        const add = (lane, ts, text, tone = "ink") =>
+          ts && list.push({ at: Date.parse(ts), lane, text, tone });
+        for (const { lane, startedAt, stops } of snapshot.tackleRuns) {
+          add(lane, startedAt, "starts");
+          for (const { issue, from, until, reason } of stops) {
+            const where = issue ? " at #" + issue : " before landing";
+            add(
+              lane,
+              from,
+              "stops" + where + (reason ? ": " + reason : ""),
+              "bad",
+            );
+            add(lane, until, "goes on" + where);
           }
-          detail.append(walk);
-          const issue = pr.owner?.issue_num;
-          const synopsis =
-            issue &&
-            frame.events.find(
-              (e) => e.type === "issue.synopsis" && e.data.issue_num === issue,
-            );
-          if (synopsis)
-            detail.append(
-              button(describe(synopsis), () => inspect({ event: synopsis })),
+        }
+        for (const alert of snapshot.alerts) {
+          const { type, data } = eventOf(alert);
+          if (alert.group === "help" && type === "lane.status")
+            add(
+              data.handle,
+              alert.ts,
+              data.kind + (data.detail ? ": " + data.detail : ""),
+              "bad",
             );
         }
-        if (!detail.childElementCount) {
-          detail.append(
-            el("h3", "Inspect an event"),
-            el(
-              "p",
-              "Select an event, agent or pull request to inspect its recorded details.",
-              "hint",
-            ),
+        for (const { startedAt, number, lane } of fullFrame.working)
+          add(lane, startedAt, "work starts on #" + number);
+        for (const pr of fullFrame.prs.values()) {
+          const { lane } = pr;
+          const name = "#" + pr.number;
+          const carries = pr.kids.length
+            ? " with " + plural(pr.kids.length, "change")
+            : "";
+          if (pr.issueNum)
+            add(lane, pr.turnAt, "work starts on #" + pr.issueNum);
+          add(
+            lane,
+            pr.openedAt,
+            (pr.kind === "landing" ? "landing PR " : "") +
+              name +
+              " opens" +
+              (pr.issueNum ? " for #" + pr.issueNum : carries),
           );
-          const first = frame.prs.values().next().value;
-          if (first)
-            detail.append(
-              button("Inspect #" + first.number + " →", () =>
-                inspect({ pr: first.key }),
-              ),
-            );
-        }
-      }
-
-      const tabs = [...$("tabs").children];
-      for (const [i, item] of tabs.entries()) {
-        item.onclick = () => {
-          tab = item.id;
-          for (const other of tabs) {
-            other.setAttribute("aria-selected", String(other === item));
-            other.tabIndex = other === item ? 0 : -1;
+          for (const gate of pr.gates)
+            if (gate.result === "F")
+              add(
+                lane,
+                gate.endAt,
+                (gate.check || "a gate") + " fails on " + name,
+                "bad",
+              );
+          for (const { ts, verdict } of pr.reviews)
+            if (verdict === "changes_requested")
+              add(lane, ts, "review sends " + name + " back", "bad");
+            else if (verdict === "approved")
+              add(lane, ts, "review approves " + name);
+          for (const { entered, left, reason } of pr.queueSpans) {
+            add(lane, entered, name + " enters the merge queue");
+            if (reason && !/^(merged|closed)$/.test(reason))
+              add(
+                lane,
+                left,
+                name +
+                  " leaves the merge queue: " +
+                  reason.replaceAll("_", " "),
+                "bad",
+              );
           }
-          $("records").setAttribute("aria-labelledby", tab);
-          records();
-        };
-        item.onkeydown = (e) => {
-          const index = {
-            ArrowLeft: i - 1,
-            ArrowRight: i + 1,
-            Home: 0,
-            End: tabs.length - 1,
-          }[e.key];
-          if (index == null) return;
-          e.preventDefault();
-          const next = tabs[(index + tabs.length) % tabs.length];
-          next.focus();
-          next.click();
-        };
-      }
-      $("more").onclick = () => {
-        limit += 100;
-        records();
-      };
-
-      function captionAt() {
-        for (let i = frame.events.length - 1; i >= 0; i--) {
-          const e = frame.events[i];
-          if (e.type === "lane.status" || e.type === "decision")
-            return describe(e);
+          if (pr.merged && pr.inRunBranch)
+            add(lane, pr.mergedAt, name + " merges to the run branch");
+          else if (pr.merged)
+            add(lane, pr.mergedAt, name + " is on main" + carries, "good");
+          else if (pr.closed)
+            add(lane, pr.closedAt, name + " closes without merging");
         }
-        return "";
+        milestones = list
+          .filter(({ at }) => at >= start && at <= end())
+          .sort((a, b) => a.at - b.at);
+        const span = Math.max(1, end() - start);
+        fill("marks", [start, span, milestones], () =>
+          ["ink", "good", "bad"].map((tone) =>
+            svgEl("path", {
+              class: tone,
+              d: milestones
+                .filter((m) => m.tone === tone)
+                .map(
+                  (m) =>
+                    "M" + (((m.at - start) / span) * 1000).toFixed(1) + " 0V6",
+                )
+                .join(""),
+            }),
+          ),
+        );
       }
 
-      function draw() {
-        const focused = document.activeElement;
-        const key = focused?.dataset?.key ?? focused?.textContent;
-        const owner = focused?.closest?.("#timeline,#tree,#detail");
-        fullFrame = frameAt(snapshot, end());
+      // What happened last, and where.
+      function caption() {
+        const last = milestones.findLast(({ at }) => at <= playhead);
+        if (!last) return "";
+        const together = milestones.filter(({ at }) => at === last.at);
+        const byLane = Map.groupBy(together, ({ lane }) => lane);
+        const texts = [...byLane].map(([lane, list]) =>
+          [lane, [...new Set(list.map(({ text }) => text))].join(", ")]
+            .filter(Boolean)
+            .join(" · "),
+        );
+        return when(last.at) + " · " + texts.join(" · ");
+      }
+
+      let derivedAt = 0,
+        drawnAt = 0,
+        heavyAt = -Infinity,
+        buffered = 0,
+        lastTick = performance.now();
+      let poll = () => {},
+        reload = () => records(),
+        renderMenus = () => {};
+
+      function liveRun() {
+        return liveMode && snapshot.active;
+      }
+      function end() {
+        return Math.max(
+          Date.parse(snapshot.endTs),
+          liveRun() ? Date.now() : start,
+        );
+      }
+
+      // Everything that stays the same while the replay moves.
+      function derive(edge) {
+        derivedAt = edge;
+        fullFrame = frameAt(snapshot, edge);
         gates = gateClock(fullFrame);
-        assignRows(fullFrame);
-        frame = frameAt(snapshot, playhead);
-        renderWriterKey();
-        renderCounters();
-        agentTree();
+        assignColors();
+        assignRows();
         renderCharts();
-        populateFollowPicker();
-        followPr(followedKey, false);
-        summaries();
-        records();
-        details();
-        renderCanvas(0);
-        refreshScope();
-        $("cap").textContent = captionAt();
-        if (owner && key)
-          [...owner.querySelectorAll("button")]
-            .find((b) => (b.dataset.key ?? b.textContent) === key)
-            ?.focus({ preventScroll: true });
+        renderPicker();
+        followPr(followedKey);
+        renderStageTimes();
+        findMilestones();
+        renderMenus();
       }
 
-      function syncSliders(elapsed, maxSpan) {
-        for (const id of ["scrubber", "scrubGates", "scrubToks"]) {
-          const slider = $(id);
-          if (!slider) continue;
-          slider.max = maxSpan;
-          slider.value = elapsed;
-          slider.setAttribute(
-            "aria-valuetext",
-            duration(elapsed) + " of " + duration(maxSpan),
-          );
+      // Draws the page at the replay's time. A replay updates the long lists less
+      // often, because nobody reads them while they move.
+      function draw() {
+        frame = playhead >= derivedAt ? fullFrame : frameAt(snapshot, playhead);
+        drawnAt = playhead;
+        renderLead();
+        renderLanes();
+        renderKey();
+        renderCounters();
+        if (mode !== "playing" || performance.now() - heavyAt >= 500) {
+          heavyAt = performance.now();
+          renderTree();
+          renderHourTables();
+          renderModels();
+          records();
+          details();
+          renderMissing();
         }
+        wake();
       }
 
+      // Moves the clock, the sliders and the marks. The page below is drawn again
+      // only when something happened, or a minute has passed.
       function update(force = false) {
         const edge = end();
-        const followingLive = mode === "live";
-        if (followingLive || mode === "end") playhead = edge;
+        if (mode === "live" || mode === "end") playhead = edge;
+        const stale = !fullFrame || edge - derivedAt >= MINUTE;
+        if (stale) derive(edge);
         const elapsed = playhead - start;
-        const maxSpan = Math.max(0, edge - start);
-        syncSliders(elapsed, maxSpan);
+        const span = Math.max(0, edge - start);
+        for (const slider of sliders) {
+          slider.max = span;
+          slider.value = elapsed;
+          slider.setAttribute("aria-valuetext", exactly(playhead));
+        }
         $("clock").textContent = duration(elapsed);
-        $("edge").textContent = duration(maxSpan);
+        $("edge").textContent = duration(span);
         $("play").textContent =
-          followingLive || mode === "playing" ? "Ⅱ Pause" : "▶ Play";
+          mode === "live" || mode === "playing" ? "Ⅱ Pause" : "▶ Play";
         $("live").textContent = liveRun() ? "LIVE" : "END";
         $("live").setAttribute(
           "aria-pressed",
-          String(followingLive || mode === "end"),
+          String(mode === "live" || mode === "end"),
         );
-        const ts = new Date(playhead).toISOString();
         $("timestamp").textContent =
-          stamp(ts) + (snapshot.since ? " · Cumulative totals" : "");
+          dayOf(playhead) +
+          ", " +
+          clockOf(playhead) +
+          (snapshot.since ? " · Cumulative totals" : "");
         $("mode").textContent = {
           live: "Following live",
           paused: "Paused",
           playing: "Replay",
           end: "End of snapshot",
         }[mode];
-        if (mode === "paused" && !force) return;
+        $("badge").textContent = buffered ? plural(buffered, "new event") : "";
+        const next = frame && snapshot.events[frame.events.length];
         if (
           force ||
-          !frame ||
-          frame.events.at(-1)?.ts > ts ||
-          snapshot.events[frame.events.length]?.ts <= ts ||
-          frame.hours.at(-1)?.hour !== ts.slice(0, 13)
+          stale ||
+          playhead < drawnAt ||
+          playhead - drawnAt >= MINUTE ||
+          next?.ts <= new Date(playhead).toISOString()
         )
           draw();
+        moveMarkers();
+        moveFollowMark();
+        $("cap").textContent = caption();
+      }
+
+      // The map moves only while a dot is on its way, a ring fills or a change plays.
+      let moving = false,
+        movedAt = 0;
+      function wake() {
+        if (moving) return;
+        moving = true;
+        movedAt = performance.now();
+        requestAnimationFrame(step);
+      }
+      function step(now) {
+        const passed = Math.min(0.1, Math.max(0, (now - movedAt) / 1000));
+        movedAt = now;
+        if (followPct < 100) {
+          followPct = Math.min(100, followPct + passed * 8);
+          renderWipe();
+        }
+        moving = renderMap(passed) || followPct < 100;
+        if (moving) requestAnimationFrame(step);
       }
 
       function goToEnd() {
         mode = liveRun() ? "live" : "end";
         buffered = 0;
-        $("badge").textContent = "";
+        update(true);
+      }
+      function seek(at) {
+        if (at >= end()) return goToEnd();
+        if (Math.abs(at - playhead) > 0.02 * (end() - start)) snapPos = true;
+        mode = "paused";
+        playhead = Math.max(start, at);
         update(true);
       }
       function toggle() {
@@ -3197,18 +3793,32 @@
         }
         update(true);
       }
-      function bindScrubber(slider) {
-        if (!slider) return;
-        slider.oninput = () => {
-          mode = "paused";
-          playhead = start + Number(slider.value);
-          if (
-            Number(slider.value) >= Number(slider.max) &&
-            Number(slider.max) > 0
-          )
-            goToEnd();
-          else update(true);
-        };
+      function jump(direction) {
+        const next =
+          direction > 0
+            ? milestones.find(({ at }) => at > playhead)
+            : milestones.findLast(({ at }) => at < playhead);
+        if (next) seek(next.at);
+        else if (direction > 0) goToEnd();
+        else seek(start);
+      }
+      function playOn(passed) {
+        const second = 1000 * Number($("speed").value);
+        playhead += (passed / 1000) * second;
+        // Nothing is recorded after the last event, so the replay ends there.
+        const last = Date.parse(snapshot.events.at(-1)?.ts ?? snapshot.endTs);
+        if ($("skip").checked && !frame.counters.gatesRunning) {
+          const next = milestones.find(({ at }) => at > playhead)?.at ?? last;
+          if (next - playhead > 4 * second) playhead = next - second;
+        }
+        if (playhead >= Math.min(last, end())) return goToEnd();
+        update();
+        wake();
+      }
+
+      const sliders = ["scrubber", "scrubGates", "scrubToks"].map($);
+      for (const slider of sliders) {
+        slider.oninput = () => seek(start + Number(slider.value));
         slider.onkeydown = (event) => {
           const step = {
             ArrowRight: 1,
@@ -3218,198 +3828,266 @@
           }[event.key];
           if (!step) return;
           event.preventDefault();
-          slider.value =
-            Number(slider.value) + step * (event.shiftKey ? 60000 : 1000);
-          slider.oninput();
+          seek(playhead + step * (event.shiftKey ? MINUTE : 1000));
         };
       }
-      bindScrubber($("scrubber"));
-      bindScrubber($("scrubGates"));
-      bindScrubber($("scrubToks"));
       $("play").onclick = toggle;
       $("live").onclick = goToEnd;
-      document.addEventListener("keydown", (e) => {
+      $("prev").onclick = () => jump(-1);
+      $("next").onclick = () => jump(1);
+      $("calls").onchange = () => {
+        limit = 100;
+        reload();
+      };
+      document.addEventListener("keydown", (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        const inField = event.target.closest("select, input:not([type=range])");
+        const direction = { "[": -1, "]": 1 }[event.key];
+        if (event.key === "Escape" && pinned) return pin(null);
+        if (direction && !inField) return jump(direction);
         if (
-          e.code !== "Space" ||
-          e.repeat ||
-          e.altKey ||
-          e.ctrlKey ||
-          e.metaKey ||
-          e.target.closest(
-            "button,select,summary,a,textarea,input:not([type=range])",
-          )
+          event.code !== "Space" ||
+          event.repeat ||
+          inField ||
+          event.target.closest("button, summary, a")
         )
           return;
-        e.preventDefault();
+        event.preventDefault();
         toggle();
       });
 
+      $("warning").hidden = !snapshot.shareWarning;
+      $("identity").textContent = [
+        snapshot.run.repo,
+        snapshot.runId,
+        snapshot.fullRunAvailable ? snapshot.agentId : "Full run",
+        liveMode ? "Read only" : "Offline snapshot",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const routineCalls =
+        snapshot.omittedCalls ||
+        snapshot.events.filter(({ type }) => type === "tool.call").length;
+      $("callsText").textContent = "Tool calls (" + num(routineCalls) + ")";
+      const hours = (end() - start) / HOUR;
+      $("speed").value =
+        hours > 12 ? "900" : hours > 2 ? "300" : hours > 0.25 ? "60" : "1";
+      $("skip").checked = saved.get("skip") === "1";
+      $("skip").onchange = () =>
+        saved.set("skip", $("skip").checked ? "1" : "0");
+
+      const root = document.documentElement;
+      if (saved.get("theme")) root.dataset.theme = saved.get("theme");
+      $("theme").onclick = () => {
+        const dark = getComputedStyle(root).colorScheme === "dark";
+        root.dataset.theme = dark ? "light" : "dark";
+        saved.set("theme", root.dataset.theme);
+      };
+      function repaint() {
+        layout();
+        renderCharts();
+        moveMarkers();
+        wake();
+      }
+      new ResizeObserver(() => {
+        const wide = Math.max(760, $("mapScroll").clientWidth);
+        if (wide !== W) repaint();
+      }).observe($("mapScroll"));
+      new MutationObserver(repaint).observe(root, {
+        attributeFilter: ["data-theme"],
+      });
+      matchMedia("(prefers-color-scheme: dark)").addEventListener(
+        "change",
+        repaint,
+      );
+
       setInterval(() => {
         const now = performance.now();
-        const elapsedMs = Math.max(0, now - lastTick);
-        lastTick = now;
+        const passed = Math.max(0, now - lastTick);
         if (mode === "playing") {
-          playhead += elapsedMs * Number($("speed").value);
-          // Nothing is recorded after the last event, so skip the idle time.
-          const last = Date.parse(snapshot.events.at(-1)?.ts ?? snapshot.endTs);
-          if (playhead >= Math.min(last, end())) return goToEnd();
-          update();
-        } else if (liveRun()) {
-          update();
-        }
-        if (typeof requestAnimationFrame !== "function") {
-          const dt = Math.min(0.1, elapsedMs / 1000);
-          if (followPct < 100) {
-            followPct = Math.min(100, followPct + dt * 8);
-            updateFollowWipe();
+          lastTick = now;
+          playOn(passed);
+        } else if (passed >= 1000) {
+          lastTick = now;
+          if (liveRun() && !document.hidden) {
+            update();
+            if (mode === "live" && frame.counters.gatesRunning) wake();
           }
-          renderCanvas(dt);
         }
+        poll();
       }, 125);
 
-      if (typeof requestAnimationFrame === "function") {
-        let animLast = performance.now();
-        const animStep = (now) => {
-          const dt = Math.min(0.1, Math.max(0, (now - animLast) / 1000));
-          animLast = now;
-          if (followPct < 100) {
-            followPct = Math.min(100, followPct + dt * 8);
-            updateFollowWipe();
-          }
-          renderCanvas(dt);
-          requestAnimationFrame(animStep);
-        };
-        requestAnimationFrame(animStep);
-      }
-
-      if (typeof ResizeObserver === "function") {
-        new ResizeObserver(() => {
-          resizeCanvas();
-          if (frame) {
-            renderCharts();
-            renderCanvas(0);
-          }
-        }).observe(cv);
-      }
-      if (typeof MutationObserver === "function" && document.documentElement) {
-        new MutationObserver(() => {
-          resizeCanvas();
-          if (frame) {
-            renderCharts();
-            renderCanvas(0);
-          }
-        }).observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ["data-theme"],
-        });
-      }
-      if (typeof matchMedia === "function") {
-        matchMedia("(prefers-color-scheme: dark)").addEventListener?.(
-          "change",
-          () => {
-            resizeCanvas();
-            if (frame) {
-              renderCharts();
-              renderCanvas(0);
-            }
-          },
-        );
-      }
-
       <!--live-->
-      function params(
-        run = snapshot.runId,
-        agent = snapshot.fullRunAvailable ? snapshot.agentId : "",
-      ) {
-        return new URLSearchParams({
-          run,
-          agent,
+      const runParams = () =>
+        new URLSearchParams({
+          run: snapshot.runId,
+          agent: snapshot.fullRunAvailable ? snapshot.agentId : "",
           since: snapshot.since || "",
           all: snapshot.includeAll ? "1" : "0",
         });
+      function openRun(run, agent) {
+        const params = runParams();
+        if (run !== snapshot.runId) params.delete("since");
+        params.set("run", run);
+        params.set("agent", agent);
+        location.search = params;
       }
-      function runChoices() {
-        $("runs").replaceChildren(
-          ...snapshot.runs.map(
-            (r) =>
-              new Option(
-                r.runId + " · " + r.status,
-                r.runId,
-                false,
-                r.runId === snapshot.runId,
-              ),
-          ),
-        );
-      }
-      refreshScope = () => {
-        const choices = new Set([snapshot.agentId, ...frame.agents.keys()]);
-        choices.delete(snapshot.run.rootAgentId);
-        $("scope").replaceChildren(
-          new Option("Full run", "", false, !snapshot.fullRunAvailable),
-          ...[...choices].map(
-            (id) =>
-              new Option("Subtree · " + id, id, false, id === snapshot.agentId),
-          ),
-        );
-      };
-      $("runs").onchange = () => {
-        location.search = params($("runs").value, "");
-      };
-      $("scope").onchange = () => {
-        location.search = params(snapshot.runId, $("scope").value);
-      };
-      $("export").href = "/api/export?" + params();
-      runChoices();
+      $("runs").onchange = () => openRun($("runs").value, "");
+      $("scope").onchange = () => openRun(snapshot.runId, $("scope").value);
+      $("export").href = "/api/export?" + runParams();
 
-      let busy = false,
-        queued = false;
-      async function sync() {
-        if (busy) {
-          queued = true;
+      function choices(id, groups, chosen) {
+        fill(id, [groups, chosen], () =>
+          groups
+            .filter(([, list]) => list.length)
+            .map(([name, list]) => {
+              const group = el("optgroup");
+              group.label = name;
+              group.append(
+                ...list.map(
+                  ([value, text]) =>
+                    new Option(text, value, false, value === chosen),
+                ),
+              );
+              return group;
+            }),
+        );
+      }
+      renderMenus = () => {
+        const runText = (run) =>
+          [
+            run.name ?? (run.lanes ? plural(run.lanes, "lane") : "Run"),
+            run.active && run.issue && "on #" + run.issue,
+            "started " + dayOf(run.startedAt) + ", " + clockOf(run.startedAt),
+            run.active || run.status === "completed" ? "" : run.status,
+            run.runId.replace(uuid, "") ? run.runId : run.runId.slice(0, 8),
+          ]
+            .filter(Boolean)
+            .join(" · ");
+        const runs = (active) =>
+          snapshot.runs
+            .filter((run) => run.active === active)
+            .map((run) => [run.runId, runText(run)]);
+        choices(
+          "runs",
+          [
+            ["Active", runs(true)],
+            ["Ended", runs(false)],
+          ],
+          snapshot.runId,
+        );
+
+        const laneOf = (agent) => {
+          for (const seen = new Set(); agent && !seen.has(agent);) {
+            if (agent.kind === "lane") return agentName(agent);
+            seen.add(agent);
+            agent = fullFrame.agents.get(agent.parent_id);
+          }
+          return "Other agents";
+        };
+        const others = [...fullFrame.agents.values()].filter(
+          (agent) => agent.agent_id !== snapshot.run.rootAgentId,
+        );
+        const byLane = Map.groupBy(others, laneOf);
+        choices(
+          "scope",
+          [
+            ["Whole run", [["", "Full run"]]],
+            ...[...byLane].map(([name, agents]) => [
+              name,
+              agents.map((agent) => [
+                agent.agent_id,
+                [agentName(agent), agent.role, agent.over ? "" : "active"]
+                  .filter(Boolean)
+                  .join(" · "),
+              ]),
+            ]),
+          ],
+          snapshot.fullRunAvailable ? snapshot.agentId : "",
+        );
+      };
+
+      // What the page cannot know right now, next to LIVE.
+      function renderStale() {
+        const { failures = [], okAt } = snapshot.refresh ?? {};
+        const [first] = failures;
+        $("stale").textContent = first
+          ? "Not up to date · " +
+            sourceOf(first) +
+            (failures.length > 1
+              ? " · and " + (failures.length - 1) + " more"
+              : "") +
+            (okAt ? " · Last complete refresh " + when(okAt) : "")
+          : "";
+      }
+
+      let wanted = false,
+        busy = false,
+        nextAt = 0,
+        withCalls = false;
+      function showSnapshot(next, calls) {
+        if ((mode === "paused" || mode === "playing") && calls === withCalls)
+          buffered += Math.max(0, next.events.length - snapshot.events.length);
+        withCalls = calls;
+        snapshot = next;
+        start = Date.parse(snapshot.startTs);
+        if (mode === "live" && !liveRun()) mode = "end";
+        derive(end());
+        renderStale();
+        update(true);
+      }
+      // Asks again only after a pause that grows with what an answer costs.
+      poll = async () => {
+        if (!wanted || busy || document.hidden || performance.now() < nextAt)
           return;
-        }
+        wanted = false;
         busy = true;
+        const began = performance.now();
         try {
-          const response = await fetch("/api/snapshot?" + params(), {
+          const calls = $("calls").checked;
+          const params = runParams();
+          if (calls) params.set("calls", "1");
+          const response = await fetch("/api/snapshot?" + params, {
             cache: "no-store",
           });
           if (!response.ok) throw new Error("Snapshot unavailable.");
-          const next = await response.json();
-          if (mode === "paused" || mode === "playing") {
-            const known = new Set(
-              snapshot.events.map((e) => JSON.stringify(e)),
-            );
-            buffered += next.events.filter(
-              (e) => !known.has(JSON.stringify(e)),
-            ).length;
-            if (buffered)
-              $("badge").textContent =
-                buffered + " new event" + (buffered === 1 ? "" : "s");
-          } else buffered = 0;
-          snapshot = next;
-          if (mode === "live" && !liveRun()) mode = "end";
+          showSnapshot(await response.json(), calls);
           $("network").textContent = "";
-          runChoices();
-          update(mode !== "paused");
         } catch {
+          wanted = true;
           $("network").textContent =
             "Could not refresh the ledger. Showing the last snapshot.";
         } finally {
           busy = false;
-          if (queued) {
-            queued = false;
-            sync();
-          }
+          nextAt =
+            performance.now() + Math.max(3000, 4 * (performance.now() - began));
         }
-      }
-      const stream = new EventSource("/api/events?" + params());
-      stream.onopen = sync;
-      stream.onmessage = sync;
+      };
+      reload = () => {
+        wanted = true;
+        nextAt = 0;
+        poll();
+      };
+      const stream = new EventSource("/api/events?" + runParams());
+      stream.onopen = () => {
+        $("network").textContent = "";
+      };
+      stream.onmessage = (message) => {
+        const news = message && JSON.parse(message.data);
+        if (news) {
+          snapshot.refresh = news.refresh;
+          renderStale();
+          if (news.version === snapshot.version) return;
+        }
+        wanted = true;
+        return poll();
+      };
       stream.onerror = () => {
         $("network").textContent = "Connection lost. Retrying…";
       };
       window.addEventListener("pagehide", () => stream.close());
       <!--/live-->
+
       update(true);
     </script>
   </body>

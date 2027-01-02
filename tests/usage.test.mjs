@@ -162,6 +162,54 @@ if (process.versions.bun) {
     assert.deepEqual(readRun(ctx), data);
   });
 
+  test("a Claude subagent keeps its own times and issue although records repeat its messages undated", (t) => {
+    const ctx = run(t, "claude");
+    const at = (second) => new Date(Date.parse(hour) + second * 1000).toISOString();
+    const root = join(ctx.worktree, "lead.jsonl");
+    const dir = join(ctx.worktree, "lead", "subagents");
+    mkdirSync(dir, { recursive: true });
+    const write = (path, ...rows) => writeFileSync(path, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+    const turn = (id, name, input, from, to) => {
+      const use = { content: [{ type: "tool_use", id, name, input }] };
+      const result = { content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] };
+      return [
+        { type: "assistant", timestamp: at(from), message: use },
+        { type: "user", timestamp: at(to), message: result },
+        { type: "api-request-blob", message: use },
+        { type: "api-request-blob", message: result },
+      ];
+    };
+    const description = "[bug-fix] Own #12 slow axis";
+    write(root, ...turn("launch", "Agent", { description }, 600, 601));
+    write(join(dir, "agent-owner.jsonl"), ...turn("read", "Read", {}, 660, 690));
+    writeFileSync(join(dir, "agent-owner.meta.json"), JSON.stringify({ toolUseId: "launch", description, finished: true }));
+    collectAgent({ ...ctx, transcriptPath: root });
+    const data = readRun(ctx);
+    const owner = data.agents.find((a) => a.agent_id === "owner");
+    assert.deepEqual(
+      [owner.role, owner.issue_num, owner.started_at, owner.finished_at],
+      ["bug-fix", 12, at(600), at(690)]
+    );
+    assert.deepEqual(
+      data.tool_calls.map((c) => [c.tool_name, c.ts, c.duration_ms]),
+      [["Read", at(660), 30000], ["Agent", at(600), 1000]]
+    );
+  });
+
+  test("an undated record takes the time of the one before it, also after a restart", (t) => {
+    const path = join(temp(t), "log.jsonl");
+    const call = (call_id, timestamp) =>
+      JSON.stringify({ type: "response_item", timestamp, payload: { type: "custom_tool_call", call_id, name: "patch" } }) + "\n";
+    writeFileSync(path, call("a", "2026-01-01T01:00:00Z") + call("b"));
+    const first = getAdapter("codex").parseIncremental(path, null, { startedAt: hour });
+    appendFileSync(path, call("c"));
+    const second = getAdapter("codex").parseIncremental(path, first.nextCursor, { startedAt: hour });
+    assert.deepEqual(
+      [...first.toolCalls, ...second.toolCalls].map((c) => [c.callId, c.ts]),
+      ["a", "b", "c"].map((id) => [id, "2026-01-01T01:00:00.000Z"])
+    );
+  });
+
   test("late child logs reuse the parent's claims and do not leave unavailable hours behind", (t) => {
     const first = run(t, "claude"),
       once = run(t, "claude");

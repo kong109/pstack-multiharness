@@ -115,6 +115,12 @@ export function roleTag(description) {
     : null;
 }
 
+// The issue an agent was launched for, as in "[bug-fix] Own #12 slow axis".
+export function issueTag(description) {
+  const issue = /(?<!\bPR )#(\d+)\b/i.exec(description ?? "");
+  return issue ? Number(issue[1]) : undefined;
+}
+
 export function timestamp(value, fallback) {
   if (value == null) return fallback;
   if (typeof value === "number") {
@@ -355,13 +361,14 @@ export function parseLog(path, cursor, ctx, visit, { snapshot } = {}) {
   function accept(row, ref) {
     if (!row || typeof row !== "object") return;
     log.ref = String(ref);
-    log.ts = timestamp(
+    // An undated record belongs with the one before it, not with the start.
+    log.ts = state.ts = timestamp(
       row.timestamp ??
         row.ts ??
         row.created_at ??
         row.recorded_at ??
         row.time?.created,
-      ctx.startedAt ?? "1970-01-01T00:00:00.000Z"
+      state.ts ?? ctx.startedAt ?? "1970-01-01T00:00:00.000Z"
     );
     visit(row, log);
   }

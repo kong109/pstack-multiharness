@@ -181,6 +181,8 @@ export function parseIncremental(path, cursor, ctx = {}) {
   const isFork = resolveSubagentContext(path, claimed, ctx);
   let replies;
   const result = parseLog(path, cursor, ctx, (row, log) => {
+    // Other records, such as api-request-blob, repeat these messages undated.
+    if (row.type !== "assistant" && row.type !== "user") return;
     const m = row.message;
     if (!m || m.model === "<synthetic>") return;
     if (row.type === "assistant") {

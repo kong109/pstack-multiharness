@@ -2,7 +2,12 @@
 import { existsSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { getAdapter, roleTag, unavailable } from "./adapters/index.mjs";
+import {
+  getAdapter,
+  issueTag,
+  roleTag,
+  unavailable,
+} from "./adapters/index.mjs";
 import {
   readRun,
   record,
@@ -261,6 +266,7 @@ function collector(options) {
           parentId: item.parentId,
           kind: item.kind,
           role: item.role,
+          issueNum: issueTag(item.meta?.description),
           requestedModel: item.requestedModel,
           requestedEffort: item.requestedEffort,
           harness,
@@ -274,6 +280,10 @@ function collector(options) {
         ctx
       );
       persist(result, ctx, path, started ?? prior, cursor);
+      const finishedAt =
+        item.meta?.finished === true && result.nextCursor?.extra.ts;
+      if (finishedAt && finishedAt !== prior?.finished_at)
+        record("agent.finished", { finishedAt }, ctx);
       if (id === agentId)
         report = {
           agentId: id,

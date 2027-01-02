@@ -39,6 +39,8 @@ function installLaneMap() {
     const pointer = JSON.parse(Buffer.from(process.argv[2], 'base64').toString('utf8'));
     pointer.agentId = pointer.agentId || process.env.LANE_HANDLE;
     if (!pointer.agentId || pointer.agentId === pointer.parentId) return;
+    // Another host keeps its runs in its own folder.
+    if (pointer.runsDir && !fs.existsSync(pointer.runsDir)) delete pointer.runsDir;
     const path = '.pstack/run.json';
     const leaves = '.pstack/leaves';
     if (git('ls-files', '--', path, leaves)) return;

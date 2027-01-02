@@ -34,9 +34,10 @@ if (process.versions.bun) {
     "../plugins/pstack/skills/poteto-mode/scripts/adapters/index.mjs"
   );
   const { collectAgent, collectRun } = await import("../plugins/pstack/skills/poteto-mode/scripts/usage.mjs");
-  const { startRun, record, readRun, leafDbPath, totals, exportDelta } = await import(
+  const { startRun, record, readRun, leafDbPath, totals, exportDelta, mergeUpward, tagWorkflow } = await import(
     "../plugins/pstack/skills/poteto-mode/scripts/ledger.mjs"
   );
+  const { captureRun } = await import("../plugins/pstack/skills/poteto-mode/scripts/ledger-capture.mjs");
   function temp(t) {
     const dir = mkdtempSync(join(tmpdir(), "pstack-usage-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -160,6 +161,54 @@ if (process.versions.bun) {
     assert.ok(existsSync(leafDbPath(ctx.runId, "fork", ctx)));
     collectRun(ctx);
     assert.deepEqual(readRun(ctx), data);
+  });
+
+  test("a Claude subagent keeps its own times and issue although records repeat its messages undated", (t) => {
+    const ctx = run(t, "claude");
+    const at = (second) => new Date(Date.parse(hour) + second * 1000).toISOString();
+    const root = join(ctx.worktree, "lead.jsonl");
+    const dir = join(ctx.worktree, "lead", "subagents");
+    mkdirSync(dir, { recursive: true });
+    const write = (path, ...rows) => writeFileSync(path, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+    const turn = (id, name, input, from, to) => {
+      const use = { content: [{ type: "tool_use", id, name, input }] };
+      const result = { content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] };
+      return [
+        { type: "assistant", timestamp: at(from), message: use },
+        { type: "user", timestamp: at(to), message: result },
+        { type: "api-request-blob", message: use },
+        { type: "api-request-blob", message: result },
+      ];
+    };
+    const description = "[bug-fix] Own #12 slow axis";
+    write(root, ...turn("launch", "Agent", { description }, 600, 601));
+    write(join(dir, "agent-owner.jsonl"), ...turn("read", "Read", {}, 660, 690));
+    writeFileSync(join(dir, "agent-owner.meta.json"), JSON.stringify({ toolUseId: "launch", description, finished: true }));
+    collectAgent({ ...ctx, transcriptPath: root });
+    const data = readRun(ctx);
+    const owner = data.agents.find((a) => a.agent_id === "owner");
+    assert.deepEqual(
+      [owner.role, owner.issue_num, owner.started_at, owner.finished_at],
+      ["bug-fix", 12, at(600), at(690)]
+    );
+    assert.deepEqual(
+      data.tool_calls.map((c) => [c.tool_name, c.ts, c.duration_ms]),
+      [["Read", at(660), 30000], ["Agent", at(600), 1000]]
+    );
+  });
+
+  test("an undated record takes the time of the one before it, also after a restart", (t) => {
+    const path = join(temp(t), "log.jsonl");
+    const call = (call_id, timestamp) =>
+      JSON.stringify({ type: "response_item", timestamp, payload: { type: "custom_tool_call", call_id, name: "patch" } }) + "\n";
+    writeFileSync(path, call("a", "2026-01-01T01:00:00Z") + call("b"));
+    const first = getAdapter("codex").parseIncremental(path, null, { startedAt: hour });
+    appendFileSync(path, call("c"));
+    const second = getAdapter("codex").parseIncremental(path, first.nextCursor, { startedAt: hour });
+    assert.deepEqual(
+      [...first.toolCalls, ...second.toolCalls].map((c) => [c.callId, c.ts]),
+      ["a", "b", "c"].map((id) => [id, "2026-01-01T01:00:00.000Z"])
+    );
   });
 
   test("late child logs reuse the parent's claims and do not leave unavailable hours behind", (t) => {
@@ -533,6 +582,41 @@ if (process.versions.bun) {
     assert.deepEqual([b.input, b.output, b.cacheRead, b.cacheWrite, b.calls], [8, 4, 2, null, 2]);
   });
 
+  test("Codex agents that reuse a checkout each get the session created during their lifetime", (t) => {
+    const ctx = run(t, "claude");
+    const home = ctx.worktree;
+    const first = install("codex", join(home, "sessions", "rollout-first.jsonl"));
+    const second = install("codex", join(home, "sessions", "rollout-second.jsonl"));
+    const at = (minute) => `2026-01-01T00:${minute}:00.500Z`;
+    const lone = join(home, "lone");
+    const db = new DatabaseSync(join(home, "state_5.sqlite"));
+    try {
+      db.exec("CREATE TABLE threads(id TEXT,rollout_path TEXT,cwd TEXT,created_at INTEGER,source TEXT)");
+      const add = db.prepare("INSERT INTO threads VALUES(?,?,?,?,?)");
+      const seconds = (minute) => Math.floor(Date.parse(at(minute)) / 1000);
+      add.run("old", first, lone, seconds("10"), "cli");
+      add.run("first", first, home, seconds("10"), "cli");
+      add.run("second", second, home, seconds("30"), "cli");
+      add.run("child", second, home, seconds("31"), '{"subagent":{"other":"x"}}');
+    } finally {
+      db.close();
+    }
+    const pane = (agentId, from, to) => {
+      const row = { agentId, parentId: "root", kind: "pane", harness: "codex", worktree: home };
+      record("agent.started", { ...row, startedAt: at(from) }, ctx);
+      record("agent.finished", { agentId, finishedAt: at(to) }, ctx);
+    };
+    pane("writer", "10", "20");
+    pane("fixer", "29", "40");
+    pane("unclear", "05", "50");
+    pane("early", "01", "02");
+    for (const agentId of ["early", "writer", "fixer", "unclear"]) collectAgent({ ...ctx, agentId, env: { CODEX_HOME: home } });
+    record("agent.started", { agentId: "late", parentId: "root", kind: "pane", harness: "codex", worktree: lone, startedAt: at("45") }, ctx);
+    collectAgent({ ...ctx, agentId: "late", env: { CODEX_HOME: home } });
+    const found = Object.fromEntries(readRun(ctx).agents.map((a) => [a.agent_id, a.transcript_path]));
+    assert.deepEqual([found.early, found.writer, found.fixer, found.unclear, found.late], [null, first, second, null, null]);
+  });
+
   test("collectRun never double-counts a Codex rollout or shared OpenCode directory across agents without session IDs", (t) => {
     const ctx = run(t, "codex");
     const home = ctx.worktree;
@@ -614,6 +698,95 @@ if (process.versions.bun) {
     assert.deepEqual(rows(early), rows(once));
     assert.equal(totals(early).subtree.partialMissing, false);
     assert.deepEqual(totals(early).subtree.unreportedFields, []);
+  });
+
+  // One Claude session in its own folder, and the tackle runs that it leads.
+  function led(t) {
+    const cwd = temp(t);
+    const path = join(cwd, "lead.jsonl");
+    const dir = join(cwd, "lead", "subagents");
+    mkdirSync(dir, { recursive: true });
+    const at = (minute) => new Date(Date.parse(hour) + minute * 60_000).toISOString();
+    const log = (file, ...rows) => appendFileSync(file, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+    const turn = (minute) => ({
+      type: "assistant",
+      timestamp: at(minute),
+      message: { id: "m" + minute, model: "claude-opus-5-5", content: [], usage: { input_tokens: 1, output_tokens: minute } },
+    });
+    const tackle = (runId, minute) => {
+      const ctx = startRun({
+        cwd, worktree: cwd, runsDir: join(cwd, "runs"), runId, rootAgentId: "root", harness: "claude",
+        startedAt: at(minute), workflowTag: "tackle", writePointer: false,
+      });
+      record("agent.started", { sessionId: "lead", transcriptPath: path }, ctx);
+      record("tackle.run", { repo: "a/b", runBranch: runId, startedAt: at(minute), issues: [{ number: 1 }] }, ctx);
+      mergeUpward(ctx);
+      return ctx;
+    };
+    const output = (ctx, id) => readRun(ctx).usage_buckets.filter((b) => b.agent_id === id).reduce((n, b) => n + b.output_tokens, 0);
+    const end = (ctx, minute) => record("agent.finished", { finishedAt: at(minute), outcome: "merged" }, ctx);
+    return { path, dir, at, log, turn, tackle, output, end };
+  }
+
+  test("a tackle run stops counting its lead's session at its own end and at the next run that the session leads", (t) => {
+    const { path, dir, at, log, turn, tackle, output, end } = led(t);
+    const [first, second] = [tackle("first", 0), tackle("second", 60)];
+    log(path, turn(10), turn(30), { type: "user" }, turn(60), turn(70));
+    log(join(dir, "agent-helper.jsonl"), turn(15), turn(25));
+    writeFileSync(join(dir, "agent-helper.meta.json"), JSON.stringify({ finished: true }));
+    log(join(dir, "agent-late.jsonl"), turn(65));
+    end(first, 20);
+    const helper = () => readRun(first).agents.find((a) => a.agent_id === "helper").finished_at;
+    for (const again of [1, 2]) {
+      collectRun(first);
+      assert.deepEqual([output(first, "root"), output(first, "helper"), helper()], [10, 15, null], String(again));
+    }
+    end(first, 90);
+    collectRun(first);
+    assert.deepEqual([output(first, "root"), output(first, "helper"), helper()], [40, 40, at(25)]);
+    assert.ok(!readRun(first).agents.some((a) => a.agent_id === "late"));
+    collectRun(second);
+    assert.deepEqual([output(second, "root"), output(second, "late")], [130, 65]);
+    log(path, turn(80));
+    collectRun(first);
+    collectRun(second);
+    assert.deepEqual([output(first, "root"), output(second, "root")], [40, 210]);
+  });
+
+  test("a later end reported by the lander extends the collection up to that end", async (t) => {
+    const { path, at, log, turn, tackle, output, end } = led(t);
+    const ctx = tackle("landed", 0);
+    log(path, turn(10), turn(30), turn(50));
+    end(ctx, 20);
+    await captureRun({ runId: ctx.runId, runsDir: ctx.runsDir }, { env: {}, final: { finishedAt: at(40) } });
+    assert.equal(output(ctx, "root"), 40);
+    assert.equal(readRun(ctx).runs[0].ended_at, at(40));
+  });
+
+  test("a document that is read as a whole leaves out what came after the end", () => {
+    const parseUntil = (until) => getAdapter("opencode").parseIncremental(fixture("opencode"), null, { until });
+    assert.equal(parseUntil("2999-01-01T00:00:00Z").usageBuckets.length, 1);
+    const early = parseUntil("2001-01-01T00:00:00Z");
+    assert.deepEqual([early.usageBuckets, early.toolCalls, early.errors], [[], [], []]);
+  });
+
+  test("a new child of a tackle run that only failed or only launched a child is kept, and an idle one is not", (t) => {
+    const ctx = run(t, "pi");
+    tagWorkflow("tackle", ctx);
+    const write = (dir, name, ...rows) => {
+      mkdirSync(join(ctx.worktree, dir), { recursive: true });
+      const file = join(ctx.worktree, dir, name + ".jsonl");
+      writeFileSync(file, rows.map((row) => JSON.stringify({ timestamp: hour, ...row }) + "\n").join(""));
+    };
+    const agents = "pstack/lead/agents";
+    write("sessions/--x--", "lead", { type: "session", id: "lead" });
+    write(agents, "idle", { type: "session", id: "idle" });
+    write(agents, "failed", { type: "error", message: "no credit" });
+    write(agents, "parent", { type: "custom", customType: "pstack-agents", data: { agent: { id: "nested", sessionId: "nested" } } });
+    collectAgent({ ...ctx, sessionId: "lead", env: { PI_CODING_AGENT_DIR: ctx.worktree } });
+    const data = readRun(ctx);
+    assert.deepEqual(data.agents.map((a) => a.agent_id).sort(), ["failed", "nested", "parent", "root"]);
+    assert.deepEqual(data.errors.map((e) => [e.agent_id, e.message_preview]), [["failed", "no credit"]]);
   });
 
   test("late-collected historical transcript rows advance updated_at so live exportDelta emits them", (t) => {

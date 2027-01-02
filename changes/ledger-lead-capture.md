@@ -1,0 +1,13 @@
+`/pstack-monitor` now opens with one row per lane that says what the lane is doing, since when and when it was last active. Lanes that need you come first, with what they ask and the commands to answer. The rows, the map, the alerts and the charts all follow the replay's time. Alerts separate what waits for you from failures, and commands that an agent expects to fail stay behind a count. Milestones mark the time slider, and the `[` and `]` keys jump between them. A replay can skip quiet times. Point at a dot on the map to see its lane, issue, PR, state and writer, and click it or use the arrow keys to keep that open. Times are in your time zone.
+
+Opening the run that launched a set of lanes shows every lane's tackle run together, including lanes on other hosts. `ledger.mjs pull --lanes` copies the remote runs and refreshes PR results. The monitor does this every two minutes while a page shows an active run, unless you pass `--no-refresh`, and it names any lane or host that did not answer. A page costs far less to keep open. It reads a run again only after that run changes, and it draws only while something moves.
+
+Tackle runs now record their lead. `tackle init` stores the lead's harness and session, and each `review` and `update` collects the lead's usage, including its native subagents, and syncs the linked PRs from GitHub. Before this, a tackle run showed no lead usage, no native subagents and no merged PRs. Each tackle issue now shows as in work from the previous merge until its PR opens. Each stop, restart, merge and block keeps its time, so a replay shows it when it happened. Usage and PR results that arrive late also replay at their own time.
+
+A tackle run now ends when its landing PR merges, whoever merges it. Before, the run stayed active and its timeline kept growing. Usage that a lead spends after its run ended no longer counts toward that run.
+
+The ring around a PR in the gate now fills over that push's whole gate run. It used to look full after about a minute, because the shortest check paced it. A red ring clears once that check passes or a new push starts.
+
+Pane, lane and T3 agents join the tackle run of the session that launched them. An agent launched from a worktree that held another session's run used to be recorded under that other run. Codex agents that run one after another in one checkout are now told apart by their start times, where the second agent's usage used to be lost.
+
+The ledger no longer loses a row that lands while a pull is reading, no longer puts back an older GitHub answer, and finishes a sync when one pull request cannot be read.

@@ -1673,6 +1673,7 @@ function defaultGh(args, input) {
     input,
     encoding: "utf8",
     maxBuffer: GH_OUTPUT_LIMIT_BYTES,
+    timeout: 30_000,
   });
   return {
     status: result.status ?? 1,

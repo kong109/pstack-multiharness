@@ -1,8 +1,15 @@
 #!/usr/bin/env node
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { getAdapter, roleTag, unavailable } from "./adapters/index.mjs";
+import {
+  getAdapter,
+  issueTag,
+  query,
+  roleTag,
+  unavailable,
+} from "./adapters/index.mjs";
 import {
   readRun,
   record,
@@ -70,6 +77,19 @@ function ownershipKey(harness, path, sessionId) {
   return `file:${path}`;
 }
 
+// Reused checkouts hold one session per agent that ran there. Take the only one
+// created during this agent's own lifetime, and guess nothing when two fit.
+function sessionDuring(roots, agent) {
+  const from = Date.parse(agent?.started_at);
+  const to = agent?.finished_at ? Date.parse(agent.finished_at) : Infinity;
+  const matches = roots.filter(({ createdAt }) => {
+    const at = Date.parse(createdAt);
+    // Codex stores whole seconds.
+    return at >= Math.floor(from / 1000) * 1000 && at <= to;
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function discover(adapter, harness, context, item, queue, owned, reserved) {
   const id = item.agentId;
   const sessions =
@@ -80,7 +100,10 @@ function discover(adapter, harness, context, item, queue, owned, reserved) {
       ambient: Boolean(item.ambient),
     }) ?? [];
   const roots = sessions.filter((s) => !s.agentId);
-  let session = roots.length === 1 ? roots[0] : null;
+  let session =
+    roots.length === 1 && !roots[0].createdAt
+      ? roots[0]
+      : sessionDuring(roots, item.agent);
   if (!item.path && session) {
     const key = ownershipKey(harness, session.path, session.sessionId);
     const owner = key && owned.get(key);
@@ -143,12 +166,51 @@ function linkChildren(queue, id, launches) {
   }
 }
 
+// The next tackle run that this session leads takes over from its start.
+function nextRunStart({ runId, runsDir }, { started_at }, { session_id }) {
+  if (!session_id) return Infinity;
+  const startedAt = Date.parse(started_at);
+  const starts = readdirSync(runsDir, { withFileTypes: true }).flatMap(
+    (entry) => {
+      const file = join(runsDir, entry.name, "run.sqlite");
+      const stat =
+        entry.isDirectory() &&
+        entry.name !== runId &&
+        statSync(file, { throwIfNoEntry: false });
+      // A file that last changed before this run started is an older run.
+      if (!(stat?.mtimeMs >= startedAt)) return [];
+      return query(
+        file,
+        `SELECT r.started_at FROM runs r JOIN tackle_runs t USING (run_id)
+         JOIN agents a ON a.agent_id = r.root_agent_id WHERE a.session_id = ?`,
+        session_id
+      ).map((row) => Date.parse(row.started_at));
+    }
+  );
+  return Math.min(...starts.filter((start) => start > startedAt));
+}
+
+// The end of a tackle run's share of its lead's session. A run that tackle
+// joined belongs to that whole session, so it has no such end.
+function shareEnd(current, run, root, finishedAt) {
+  if (run.workflow_tags !== '["tackle"]') return;
+  const end = Math.max(
+    Date.parse(run.ended_at) || 0,
+    Date.parse(finishedAt) || 0
+  );
+  const until = Math.min(end || Infinity, nextRunStart(current, run, root) - 1);
+  return until === Infinity ? undefined : new Date(until).toISOString();
+}
+
 function collector(options) {
   if (!sqliteAvailable()) return;
   const current = resolveCurrentRun(options);
   if (!current) return;
   const { runId, runsDir } = current;
-  const data = readRun({ runId, runsDir });
+  const data = readRun(
+    { runId, runsDir },
+    { only: ["runs", "agents", "ingest_cursors"] }
+  );
   const agents = new Map(data.agents.map((a) => [a.agent_id, a]));
   const currentAgentId = current.agentId ?? data.runs[0]?.root_agent_id;
   const owned = new Map();
@@ -167,6 +229,9 @@ function collector(options) {
     ])
   );
   const visited = new Set();
+  // One session can lead several tackle runs, one after another.
+  const [run] = data.runs;
+  const tackled = JSON.parse(run?.workflow_tags ?? "[]").includes("tackle");
 
   function collect(agentId, override = {}) {
     if (visited.has(agentId)) return;
@@ -178,12 +243,18 @@ function collector(options) {
     const cwd =
       override.cwd ?? root?.worktree ?? (isCurrent ? process.cwd() : undefined);
     const claimed = new Set();
+    const leads = tackled && root && agentId === run.root_agent_id;
+    const since = leads ? run.started_at : undefined;
+    const until = leads
+      ? shareEnd(current, run, root, options.finishedAt)
+      : undefined;
     const queue = [
       {
         agentId,
         path: override.transcriptPath ?? root?.transcript_path,
         sessionId: override.sessionId ?? root?.session_id,
         ambient: isCurrent,
+        agent: root,
       },
     ];
     const context = { cwd, home: options.home, env: options.env };
@@ -217,6 +288,8 @@ function collector(options) {
               agentId: id,
               sessionId,
               claimed,
+              since,
+              until,
               claimedSeeded: Boolean(item.claimedSeeded),
               isFork: item.isFork,
               sessions: queue,
@@ -226,6 +299,13 @@ function collector(options) {
                 item.startedAt ?? prior?.started_at ?? root?.started_at,
             })
           : unavailable();
+      const idle =
+        result.nextCursor &&
+        !result.usageBuckets.length &&
+        !result.toolCalls.length &&
+        !result.errors.length &&
+        !result.subagents.length;
+      if (since && id !== agentId && !prior && idle) continue;
       const ctx = { ...current, agentId: id, env: options.env, cwd };
       const started = record(
         "agent.started",
@@ -233,6 +313,7 @@ function collector(options) {
           parentId: item.parentId,
           kind: item.kind,
           role: item.role,
+          issueNum: issueTag(item.meta?.description),
           requestedModel: item.requestedModel,
           requestedEffort: item.requestedEffort,
           harness,
@@ -246,6 +327,12 @@ function collector(options) {
         ctx
       );
       persist(result, ctx, path, started ?? prior, cursor);
+      const finishedAt =
+        item.meta?.finished === true &&
+        !result.clipped &&
+        result.nextCursor?.extra.ts;
+      if (finishedAt && finishedAt !== prior?.finished_at)
+        record("agent.finished", { finishedAt }, ctx);
       if (id === agentId)
         report = {
           agentId: id,

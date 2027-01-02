@@ -74,12 +74,23 @@ function pointerAt(cwd) {
     if (existsSync(file)) {
       try {
         const pointer = JSON.parse(readFileSync(file, "utf8"));
-        if (pointer.v === 1 && pointer.runId) return pointer;
+        if (pointer.v === 1 && pointer.runId)
+          return { ...pointer, worktree: dir };
       } catch {
         return null;
       }
     }
     if (existsSync(join(dir, ".git")) || dirname(dir) === dir) return null;
+  }
+}
+
+// A lane's pointer can name the runs folder of the machine that launched it. A
+// folder that this process may not look at still counts as there.
+function missing(dir) {
+  try {
+    return !statSync(dir, { throwIfNoEntry: false });
+  } catch {
+    return false;
   }
 }
 
@@ -93,6 +104,8 @@ export function resolveCurrentRun({
   const current = runId || env.PSTACK_RUN || pointer?.runId;
   if (!current) return null;
   const match = current === pointer?.runId ? pointer : null;
+  const shared =
+    match?.runsDir && !missing(match.runsDir) ? match.runsDir : null;
   return {
     v: 1,
     runId: id(current),
@@ -103,8 +116,7 @@ export function resolveCurrentRun({
     parentId: match?.parentId ?? null,
     repo: match?.repo,
     host: match?.host,
-    runsDir:
-      runsDir || env.PSTACK_RUNS_DIR || match?.runsDir || defaultRoot(env),
+    runsDir: runsDir || env.PSTACK_RUNS_DIR || shared || defaultRoot(env),
   };
 }
 
@@ -278,7 +290,11 @@ const defaultLists = new Set([
 
 function conflict(name) {
   const { keys, columns } = TABLES[name];
-  const newer = `(excluded.updated_at, excluded.seq_ms) >= (${name}.updated_at, ${name}.seq_ms)`;
+  // Two syncs can overlap, so the later GitHub answer wins, not the later write.
+  const version = name === "pr_outcomes" ? ["fetched_at"] : [];
+  version.push("updated_at", "seq_ms");
+  const side = (table) => version.map((column) => `${table}.${column}`);
+  const newer = `(${side("excluded")}) >= (${side(name)})`;
   function value(column) {
     const incoming = "excluded." + column;
     if (!sharedTables.has(name)) return incoming;
@@ -297,11 +313,12 @@ function conflict(name) {
     }
     return `CASE WHEN ${newer} THEN ${prefer(incoming, current)} ELSE ${prefer(current, incoming)} END`;
   }
-  const updates = columns
-    .filter((c) => !keys.includes(c))
-    .map((c) => `${c}=${value(c)}`);
-  const where = sharedTables.has(name) ? "" : " WHERE " + newer;
-  return `ON CONFLICT (${keys}) DO UPDATE SET ${updates}${where}`;
+  const fields = columns.filter((c) => !keys.includes(c));
+  const updates = fields.map((c) => `${c}=${value(c)}`);
+  // Every write makes an open monitor page reload, so skip a row that matches.
+  const changed = `(${fields.map((c) => `${name}.${c}`)}) IS NOT (${fields.map(value)})`;
+  const where = sharedTables.has(name) ? changed : `${newer} AND ${changed}`;
+  return `ON CONFLICT (${keys}) DO UPDATE SET ${updates} WHERE ${where}`;
 }
 
 function upsert(db, name, row) {
@@ -545,6 +562,22 @@ function coordinatorFor(db, writer, { runId, runsDir, parentId }) {
   return runs[0]?.root_agent_id ?? writer;
 }
 
+// A run copied from another host has its header in run.sqlite only. That copy
+// can also be newer than the leaf's, when the source sent its header again.
+function rootHeader(db, agentId, ctx) {
+  const own = db
+    .prepare("SELECT * FROM runs WHERE root_agent_id=?")
+    .get(agentId);
+  let central;
+  try {
+    central = rootInfo(ctx);
+  } catch {
+    // A damaged run.sqlite must not stop the finish. The leaf can rebuild it.
+  }
+  if (central?.root_agent_id !== agentId) return own;
+  return own && own.updated_at >= central.updated_at ? own : central;
+}
+
 function recordRow(db, name, kind, row, ctx) {
   const now = row.updated_at || new Date().toISOString();
   const defaults = {
@@ -569,16 +602,26 @@ function recordRow(db, name, kind, row, ctx) {
         kind: "agent",
         started_at: defaults.started_at,
       });
-      const root = db
-        .prepare("SELECT * FROM runs WHERE root_agent_id=?")
-        .get(row.agent_id);
-      if (root && agent.finished_at)
+      const root = rootHeader(db, row.agent_id, ctx);
+      const end = {
+        ended_at: agent.finished_at,
+        status: row.status || "completed",
+      };
+      if (
+        root &&
+        agent.finished_at &&
+        Object.keys(end).some((key) => root[key] !== end[key])
+      ) {
+        const after = Date.parse(root.updated_at) + 1;
+        const updated_at =
+          row.updated_at ?? new Date(Math.max(Date.now(), after)).toISOString();
         save(db, "runs", {
-          run_id: row.run_id,
-          ended_at: agent.finished_at,
-          status: row.status || "completed",
-          updated_at: row.updated_at,
+          ...root,
+          ...end,
+          updated_at,
+          seq_ms: Date.parse(updated_at),
         });
+      }
       return agent;
     }
     defaults.kind = "agent";
@@ -648,6 +691,20 @@ function recordRow(db, name, kind, row, ctx) {
   return save(db, name, row, defaults);
 }
 
+// A lane whose pointer names a missing folder wrote to its drop-box until it
+// learned to use this machine's store. Nobody merges a lane on its own host, so
+// its next record brings the earlier ones along.
+function drainStranded(cwd, { runId, runsDir }) {
+  const pointer = pointerAt(cwd ?? process.cwd());
+  if (pointer?.runId !== runId || !pointer.runsDir || !missing(pointer.runsDir))
+    return;
+  try {
+    drainDropBoxes({ worktree: pointer.worktree, runId, runsDir });
+  } catch {
+    // A sandbox cannot write to the store. Its drop-box waits for the next one.
+  }
+}
+
 export function record(kind, payload, ctx = {}) {
   if (!sqliteAvailable()) return null;
   kind = kind.replace(/[_-]/g, ".");
@@ -684,10 +741,10 @@ export function record(kind, payload, ctx = {}) {
   };
   if (name === "sync_watermarks")
     return withDb(runDbPath(context.runId, context), write, context);
-  return withLeaf(
-    { ...context, agentId: row.agent_id, cwd: ctx.cwd ?? row.cwd },
-    write
-  );
+  const cwd = ctx.cwd ?? row.cwd;
+  const saved = withLeaf({ ...context, agentId: row.agent_id, cwd }, write);
+  drainStranded(cwd, context);
+  return saved;
 }
 
 const recorder = (kind) => (payload, ctx) => record(kind, payload, ctx);
@@ -955,6 +1012,23 @@ export function mergeUpward({ runId, agentId, runsDir, worktree }) {
   return rollUp(ctx, ctx);
 }
 
+// Folds every agent into run.sqlite once a run ends. Agents pulled from
+// another host have rows there already but no leaf here.
+export function mergeLeaves({ runId, runsDir }) {
+  if (!sqliteAvailable()) return null;
+  const ctx = { runId, runsDir };
+  const failures = [];
+  for (const file of dbFiles(join(dirname(runDbPath(runId, ctx)), "leaves"))) {
+    try {
+      rollUp({ ...ctx, agentId: basename(file, ".sqlite") }, ctx);
+    } catch (error) {
+      failures.push(error.message);
+    }
+  }
+  if (failures.length)
+    throw new Error(`${failures.length} leaves not merged: ${failures[0]}`);
+}
+
 export function recoverRunFromLeaves({ runId, runsDir }) {
   if (!sqliteAvailable()) return null;
   const file = runDbPath(runId, { runsDir });
@@ -1019,7 +1093,7 @@ function snapshot({ runId, agentId, runsDir }, { since, only } = {}) {
   }
 }
 
-function descendants(agents, agentId) {
+export function descendants(agents, agentId) {
   const children = new Map();
   for (const { agent_id, parent_id } of agents) {
     if (!children.has(parent_id)) children.set(parent_id, []);
@@ -1033,7 +1107,7 @@ function descendants(agents, agentId) {
 
 const prKey = (row) => JSON.stringify([row.repo, row.pr_num]);
 
-function subtree(tables, agentId) {
+export function subtree(tables, agentId) {
   if (!agentId || tables.runs[0]?.root_agent_id === agentId) return tables;
   const ids = descendants(tables.agents, agentId);
   for (const [name, { columns }] of Object.entries(TABLES)) {
@@ -1061,9 +1135,9 @@ function subtree(tables, agentId) {
   return tables;
 }
 
-export function readRun(ctx) {
+export function readRun(ctx, { only } = {}) {
   if (!sqliteAvailable()) return null;
-  return snapshot(ctx);
+  return snapshot(ctx, { only });
 }
 
 function cursorParts(cursor) {
@@ -1091,10 +1165,10 @@ export function exportDelta({ runId, since, runsDir, agentId, limit = 1000 }) {
   if (!Number.isSafeInteger(limit) || limit <= 0)
     throw new Error("Invalid ledger delta limit");
   const start = since ? cursorParts(since) : null;
-  const ctx = { runId, agentId, runsDir };
-  for (const file of dbFiles(join(dirname(runDbPath(runId, ctx)), "leaves")))
-    checkpoint(file);
-  const data = snapshot(ctx, { since: start?.[0] });
+  // A row can land in a file after this read it and be older than the cursor.
+  // A puller must not remember a cursor past this time.
+  const horizon = new Date(Date.now() - 30_000).toISOString();
+  const data = snapshot({ runId, agentId, runsDir }, { since: start?.[0] });
   const rows = [];
   for (const [name, records] of Object.entries(data)) {
     for (const row of records) {
@@ -1116,12 +1190,22 @@ export function exportDelta({ runId, since, runsDir, agentId, limit = 1000 }) {
     v: SCHEMA_VERSION,
     runId,
     cursor,
+    horizon,
     hasMore: rows.length > limit,
     tables,
   };
 }
 
-export function applyDelta({ runId, delta, runsDir, host }) {
+// A pull of several pages is partial: each page stores the cursor it may
+// resume from, and the pull itself records the success at its end.
+export function applyDelta({
+  runId,
+  delta,
+  runsDir,
+  host,
+  cursor = delta?.cursor,
+  partial = false,
+}) {
   if (!sqliteAvailable()) return null;
   if (delta?.v !== SCHEMA_VERSION || delta.runId !== runId || !delta.tables)
     throw new Error("Invalid ledger delta");
@@ -1148,18 +1232,19 @@ export function applyDelta({ runId, delta, runsDir, host }) {
             .prepare("SELECT * FROM sync_watermarks WHERE run_id=? AND host=?")
             .get(runId, host);
           const advance = compareParts(
-            cursorParts(delta.cursor),
+            cursorParts(cursor),
             cursorParts(prior?.last_cursor)
           );
-          if (
+          const row = { run_id: runId, host, last_cursor: cursor };
+          if (partial) {
+            if (advance > 0) save(db, "sync_watermarks", row);
+          } else if (
             !prior ||
             advance > 0 ||
             (advance === 0 && prior.status !== "ok")
           ) {
             save(db, "sync_watermarks", {
-              run_id: runId,
-              host,
-              last_cursor: delta.cursor,
+              ...row,
               last_sync_at: new Date().toISOString(),
               status: "ok",
               error: null,
@@ -1310,8 +1395,6 @@ function groupStats(by, data, prs) {
 
 export function totals({ runId, agentId, by, runsDir }) {
   if (!sqliteAvailable()) return null;
-  if (by && !["coordinator", "writer", "role", "model"].includes(by))
-    throw new Error("Unknown ledger grouping");
   const data = snapshot(
     { runId, agentId, runsDir },
     {
@@ -1325,6 +1408,13 @@ export function totals({ runId, agentId, by, runsDir }) {
       ],
     }
   );
+  return totalsOf(data, { runId, agentId, by });
+}
+
+// Takes rows from readRun, so a caller can total several runs together.
+export function totalsOf(data, { runId, agentId, by }) {
+  if (by && !["coordinator", "writer", "role", "model"].includes(by))
+    throw new Error("Unknown ledger grouping");
   const owner = agentId ?? data.runs[0]?.root_agent_id;
   const prs = pullRequests(data);
   const missingHosts = data.sync_watermarks

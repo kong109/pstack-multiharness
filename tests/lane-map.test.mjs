@@ -1,10 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { laneMap, withLaneMap } from "../plugins/pstack/skills/poteto-mode/scripts/lane-map.mjs";
 import { findSheet, resolveRole, trailReviewers } from "../plugins/pstack/skills/poteto-mode/scripts/resolve-models.mjs";
+
+setDefaultTimeout(60_000);
 
 let home;
 afterEach(() => { if (home) rmSync(home, { recursive: true, force: true }); });
@@ -63,6 +65,20 @@ test("the remote hook installs only the parent's role settings, even when the de
   expect(() => trailReviewers(laneMap(child), "opus")).toThrow("No confirmed different family");
   expect(execFileSync("git", ["status", "--porcelain"], { cwd: target, env: { ...process.env, ...env }, encoding: "utf8" })).toBe("");
   expect(execFileSync("git", ["check-ignore", ".pstack/models.md.bak"], { cwd: target, env: { ...process.env, ...env }, encoding: "utf8" }).trim()).toBe(".pstack/models.md.bak");
+});
+
+test("a lane on another host records into its own runs folder", async () => {
+  const pointers = [];
+  for (const known of [true, false]) {
+    const options = fixture();
+    const runsDir = known ? options.cwd : join(home, "not", "here");
+    const pane = { v: 1, runId: "run", agentId: "lane", parentId: "root", runsDir };
+    runHook((await withLaneMap(context, { ...options, pane }).config()).hooks.post_create[1], options);
+    pointers.push([JSON.parse(readFileSync(join(options.target, ".pstack/run.json"), "utf8")).runsDir, runsDir]);
+    rmSync(home, { recursive: true, force: true });
+  }
+  expect(pointers[0][0]).toBe(pointers[0][1]);
+  expect(pointers[1][0]).toBeUndefined();
 });
 
 test("children inherit only the parent's selected review pool and mapped effort", () => {

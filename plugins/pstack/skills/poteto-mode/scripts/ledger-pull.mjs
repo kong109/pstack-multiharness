@@ -6,6 +6,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -20,8 +21,16 @@ import {
   runDbPath,
   setSyncWatermark,
 } from "./ledger.mjs";
+import {
+  fetchHistory,
+  fetchKnownFlakes,
+  syncPullRequests,
+} from "./ledger-github.mjs";
 import { scrubText } from "./ledger-redact.mjs";
 import { SCHEMA_VERSION, TABLES } from "./ledger-schema.mjs";
+
+// laneRuns also runs here, for the lanes on this machine.
+const require = createRequire(import.meta.url);
 
 // These functions run under the host's Node. Resolve paths there, including
 // drive letters, the host's home directory and any PSTACK_RUNS_DIR override.
@@ -87,6 +96,75 @@ function listLeaves(runDir) {
     .sort();
 }
 
+// Each lane's tackle run has its own run ID on the lane's host. Its root agent
+// works in the lane's worktree, whose folder name is the lane handle. A newer
+// run names the run and the agent that launched it. `launcher` is the JSON of
+// { runId, endedAt, lanes: [[handle, startedAt]] }. The result also names the
+// launcher's own run, without a handle, when this host holds records of it.
+// A caller that asks often can keep what `read` returned for an unchanged file.
+export function laneRuns(runsDir, launcher, keep = (file, read) => read()) {
+  const { DatabaseSync } = require("node:sqlite");
+  const { existsSync, readdirSync } = require("node:fs");
+  const { join, resolve } = require("node:path");
+  const home = require("node:os").homedir();
+  runsDir = resolve(
+    runsDir || process.env.PSTACK_RUNS_DIR || join(home, ".agents/pstack/runs")
+  );
+  const { runId, endedAt, lanes } = JSON.parse(launcher);
+  const started = new Map(lanes);
+  const found = [];
+  if (!existsSync(runsDir)) return found;
+  function read(file) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      db.exec("PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=5000");
+      return db
+        .prepare(
+          `SELECT a.worktree, t.started_at, t.updated_at,
+             (SELECT payload_json FROM tackle_rounds
+              WHERE kind = 'meta' AND issue_num = 0 AND round = 0) AS meta
+           FROM tackle_runs t
+           JOIN runs r USING (run_id)
+           JOIN agents a ON a.agent_id = r.root_agent_id`
+        )
+        .get();
+    } finally {
+      db.close();
+    }
+  }
+  for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
+    const file = join(runsDir, entry.name, "run.sqlite");
+    if (!entry.isDirectory()) continue;
+    if (entry.name === runId) {
+      if (existsSync(file) || existsSync(join(runsDir, runId, "leaves")))
+        found.push({ runId });
+      continue;
+    }
+    if (!existsSync(file)) continue;
+    try {
+      const row = keep(file, () => read(file));
+      const link = JSON.parse(row?.meta ?? "{}").launcher;
+      const handle = started.has(link?.agentId)
+        ? link.agentId
+        : row?.worktree?.split(/[\\/]/).at(-1);
+      // The lane's host keeps its own clock. Allow a difference of 5 minutes.
+      const at = Date.parse(row?.started_at);
+      const inTime =
+        at + 300_000 >= Date.parse(started.get(handle)) &&
+        !(at - 300_000 > Date.parse(endedAt));
+      if (link ? link.runId === runId && started.has(handle) : inTime)
+        found.push({
+          runId: entry.name,
+          handle,
+          updatedAt: row.updated_at,
+        });
+    } catch {
+      // One damaged or older run must not hide the others.
+    }
+  }
+  return found;
+}
+
 // A host may retain just its SQLite store. Use the same v1 ordering as
 // exportDelta, including the primary key for ties across page boundaries.
 function sqlitePage(runDir, runId, options) {
@@ -94,6 +172,7 @@ function sqlitePage(runDir, runId, options) {
   const { existsSync } = require("node:fs");
   const { join } = require("node:path");
   const { keys, start, since, limit, v } = JSON.parse(options);
+  const horizon = new Date(Date.now() - 30_000).toISOString();
   const files = listLeaves(runDir).map((id) =>
     join(runDir, "leaves", id + ".sqlite")
   );
@@ -139,7 +218,7 @@ function sqlitePage(runDir, runId, options) {
     ? "v1." +
       Buffer.from(JSON.stringify(page.at(-1).split("\0"))).toString("base64url")
     : since;
-  return { v, runId, cursor, hasMore: rows.size > limit, tables };
+  return { v, runId, cursor, horizon, hasMore: rows.size > limit, tables };
 }
 
 function snapshotChunk(runDir, agentId, offset, chunkSize) {
@@ -231,6 +310,7 @@ async function pullPages(remote, paths, ctx, summary, since, limit) {
     });
   }
   let pageLimit = limit;
+  let horizon;
   for (;;) {
     const start = cursorParts(since);
     let delta;
@@ -291,7 +371,16 @@ async function pullPages(remote, paths, ctx, summary, since, limit) {
     for (const row of rows) {
       if (row.agent_id != null) leafDbPath(runId, row.agent_id, ctx);
     }
-    since = applyDelta({ ...ctx, delta, host: summary.host });
+    // Older hosts report no horizon.
+    if (delta.horizon && !(delta.horizon >= horizon)) horizon = delta.horizon;
+    const late = horizon && cursorParts(delta.cursor)[0] > horizon;
+    since = applyDelta({
+      ...ctx,
+      delta,
+      host: summary.host,
+      cursor: late ? horizon : delta.cursor,
+      partial: true,
+    });
     summary.pages++;
     summary.rowsApplied += rows.length;
     if (!delta.hasMore) return;
@@ -388,6 +477,17 @@ async function archiveLeaf(remote, runDir, ctx, agentId) {
   }
 }
 
+// Returns the last success. A pull that started later may have had one since,
+// and then this failure is old news.
+function recordFailure(ctx, host, startedAt, { status, error }) {
+  const { sync_watermarks } = readRun(ctx, { only: ["sync_watermarks"] });
+  const lastSyncAt =
+    sync_watermarks.find((row) => row.host === host)?.last_sync_at ?? null;
+  if (!(lastSyncAt > startedAt))
+    setSyncWatermark({ host, status, error }, ctx);
+  return lastSyncAt;
+}
+
 async function laneTransport(loadLaneApi) {
   const api = await loadLaneApi();
   const ctx = api.defaultContext();
@@ -415,6 +515,7 @@ export async function pullRemote({
   cwd,
   hosts,
   mode = "live",
+  collect = true,
   limit = 500,
   remoteRunsDir = "",
   remoteScriptsDir = "",
@@ -428,9 +529,13 @@ export async function pullRemote({
   if (!Number.isSafeInteger(limit) || limit <= 0)
     throw new Error("Invalid ledger delta limit");
   const ctx = { runId: current.runId, runsDir: current.runsDir };
-  const data = readRun(ctx);
+  const data = readRun(ctx, {
+    only: ["runs", "agents", "lane_status", "sync_watermarks"],
+  });
   ctx.rootAgentId = data.runs[0]?.root_agent_id;
-  const local = new Set(["local", hostname(), data.runs[0]?.host]);
+  const local = new Set(["local", hostname()]);
+  // A copied run names the machine it came from, so only a guess skips it.
+  if (!hosts?.length) local.add(data.runs[0]?.host);
   const names = hosts?.length
     ? [hosts].flat()
     : [...data.agents, ...data.lane_status, ...data.sync_watermarks].map(
@@ -452,6 +557,7 @@ export async function pullRemote({
       lastSyncAt: prior?.last_sync_at ?? null,
       error: null,
     };
+    const startedAt = new Date().toISOString();
     try {
       const connect = await transport;
       const remote = remoteNode(await connect(host));
@@ -461,6 +567,7 @@ export async function pullRemote({
         remoteRunsDir,
         remoteScriptsDir
       );
+      if (!collect) delete paths.usage;
       await pullPages(
         remote,
         paths,
@@ -483,18 +590,138 @@ export async function pullRemote({
     } catch (error) {
       summary.status = "unreachable";
       summary.error = scrubText(error?.message ?? String(error));
-      setSyncWatermark(
-        {
-          host,
-          status: summary.status,
-          error: summary.error,
-          lastSyncAt: summary.lastSyncAt,
-          lastCursor: prior?.last_cursor ?? null,
-        },
-        ctx
-      );
+      summary.lastSyncAt = recordFailure(ctx, host, startedAt, summary);
     }
     results.push(summary);
+  }
+  return results;
+}
+
+// Several runs can need the same answer. Ask once, and keep a failure too.
+function once(load) {
+  const kept = new Map();
+  return (arg) => {
+    const key = JSON.stringify(arg);
+    if (!kept.has(key)) kept.set(key, (async () => load(arg))());
+    return kept.get(key);
+  };
+}
+
+// Refreshes what this run's page shows: the run itself when another host holds
+// records of it, the tackle run of every lane it launched, and their PRs. It
+// changes nothing on those hosts. Every failure is in the returned array.
+export async function pullLanes({
+  runId,
+  runsDir,
+  cwd,
+  remoteRunsDir = "",
+  ioFor,
+  loadLaneApi = installedLane,
+  syncPrs = syncPullRequests,
+  fetchPr = fetchHistory,
+  fetchFlakes = fetchKnownFlakes,
+} = {}) {
+  const current = resolveCurrentRun({ runId, runsDir, cwd });
+  if (!current) throw new Error("No active ledger run");
+  const ctx = { runId: current.runId, runsDir: current.runsDir };
+  const data = readRun(ctx, { only: ["runs", "agents", "sync_watermarks"] });
+  const [run] = data.runs;
+  const lanes = data.agents.filter((agent) => agent.kind === "lane");
+  const query = (rows) =>
+    JSON.stringify({
+      runId: ctx.runId,
+      endedAt: run?.ended_at,
+      lanes: rows.map((row) => [row.lane ?? row.agent_id, row.started_at]),
+    });
+  // Only a pull stores a cursor, so these hosts hold records of this run. A
+  // copied run came from one of them, and its header can carry that name.
+  const sources = new Set(
+    data.sync_watermarks.filter((row) => row.last_cursor).map((row) => row.host)
+  );
+  const local = new Set([null, "local", hostname()]);
+  if (!sources.has(run?.host)) local.add(run?.host);
+  const byHost = Map.groupBy(lanes, (lane) => lane.host);
+  for (const host of sources) if (!byHost.has(host)) byHost.set(host, []);
+
+  const results = [];
+  const message = (error) => scrubText(error?.message ?? String(error));
+  const runs = new Set([ctx.runId]);
+  try {
+    // Lanes on this machine, and earlier copies of the others.
+    for (const { runId: id } of laneRuns(ctx.runsDir, query(lanes)))
+      runs.add(id);
+  } catch (error) {
+    results.push({
+      runId: ctx.runId,
+      status: "unreachable",
+      error: message(error),
+    });
+  }
+
+  let transport;
+  const connect = async (host) => {
+    transport ??= ioFor ?? laneTransport(loadLaneApi);
+    return (await transport)(host);
+  };
+  async function copy(id, host) {
+    const options = { runId: id, runsDir: ctx.runsDir, remoteRunsDir };
+    try {
+      const [result] = await pullRemote({
+        ...options,
+        hosts: [host],
+        collect: false,
+        ioFor: connect,
+      });
+      return { runId: id, ...result };
+    } catch (error) {
+      const status = "unreachable";
+      return { runId: id, host, status, error: message(error) };
+    }
+  }
+  for (const [host, rows] of byHost) {
+    if (local.has(host)) continue;
+    const startedAt = new Date().toISOString();
+    try {
+      const found = rows.length
+        ? await remoteNode(await connect(host)).probe(
+            laneRuns,
+            remoteRunsDir,
+            query(rows)
+          )
+        : [ctx];
+      // Each run has its own database, so the copies cannot collide.
+      const copies = await Promise.all(found.map((r) => copy(r.runId, host)));
+      results.push(...copies);
+      for (const { runId: id, status } of copies)
+        if (status === "ok") runs.add(id);
+      const failed = copies.find((result) => result.status !== "ok");
+      const { status, error } = failed ?? { status: "ok" };
+      setSyncWatermark({ host, status, error }, ctx);
+    } catch (error) {
+      const failure = { host, status: "unreachable", error: message(error) };
+      results.push({ runId: ctx.runId, ...failure });
+      try {
+        recordFailure(ctx, host, startedAt, failure);
+      } catch {
+        // The result carries the failure when the store is busy.
+      }
+    }
+  }
+
+  const github = {
+    // Every run must date a shared answer by its one request.
+    fetchPr: once(async (ref) => {
+      const fetchedAt = new Date().toISOString();
+      return { fetchedAt, ...(await fetchPr(ref)) };
+    }),
+    fetchFlakes: once(fetchFlakes),
+  };
+  for (const id of runs) {
+    try {
+      await syncPrs({ runId: id, runsDir: ctx.runsDir, ...github });
+    } catch (error) {
+      results.push({ runId: id, status: "sync-failed", error: message(error) });
+    }
   }
   return results;
 }
@@ -514,11 +741,19 @@ export function pullCli(args) {
       host: { ...string, multiple: true },
       live: boolean,
       final: boolean,
+      lanes: boolean,
       json: boolean,
     },
   });
   if (values.live && values.final)
     throw new Error("Choose either --live or --final");
+  if (values.lanes)
+    return pullLanes({
+      runId: values.run,
+      cwd: values.cwd,
+      runsDir: values["runs-dir"],
+      remoteRunsDir: values["remote-runs-dir"],
+    });
   return pullRemote({
     runId: values.run,
     cwd: values.cwd,

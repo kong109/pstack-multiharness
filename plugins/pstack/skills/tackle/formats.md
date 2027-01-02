@@ -6,6 +6,8 @@ Use `T="<skill>/scripts/tackle.mjs"`. Every command accepts `--runs-dir <dir>` t
 
 The coordinator pipes this run spec to `node "$T" init --run "$RUN"`. If the spec includes `runId`, it must match `--run`. Start with open issues. Use `update` for resets, merges, aborts, and landings. The command starts or joins the ledger run and adds the `tackle` workflow tag.
 
+`init` also records the lead's harness and session, so the ledger can collect the usage of the lead and its subagents. It reads `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. On any other harness, always pass the flags, because it can inherit one of these variables from the program that launched it. Pass them too when both are set: `--harness <id> --session <id>`. Work the session did before the run started is not counted. If `init` prints `lead session unknown`, rerun it with the same spec and both flags.
+
 ```json
 {
   "repo": "owner/name",
@@ -28,6 +30,8 @@ Set `projectId` to the established two-character lowercase project ID when it di
 ## Update
 
 The coordinator or lander runs `node "$T" update --run "$RUN"` with one operation.
+
+Each `review` and `update` then collects the lead's new usage and syncs the linked PRs from GitHub. A failure there prints a `pstack ledger:` warning, leaves the recorded transition in place, and is retried by the next command. `--final-json` also closes a run that `init` created. So does a GitHub sync that finds the landing PR merged, whoever merged it. An aborted run stays active, because `--reset-issue` can resume it.
 
 | Operation | Effect |
 | --- | --- |

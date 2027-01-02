@@ -141,6 +141,24 @@ if (process.versions.bun) {
     assert.deepEqual(JSON.parse(readRun(ctx).runs[0].workflow_tags), ["tackle"]);
   });
 
+  test("a pointer to a runs folder from another machine falls back to this one and brings its drop-boxes along", () => {
+    const ctx = start();
+    const lane = { ...ctx, agentId: "lane" };
+    recordAgentStarted({ kind: "lane", parentId: "root" }, lane);
+    recordLaneStatus({ handle: "lane", kind: "BLOCKED", eventId: "before" }, lane);
+    recordDecision({ ...decision, decisionId: "child" }, { ...ctx, agentId: "child" });
+    const boxes = [lane, { ...ctx, agentId: "child" }].map(moveToDrop);
+    fs.renameSync(ctx.runsDir, ctx.runsDir + "-on-the-other-machine");
+    const home = temp();
+    const env = { ...process.env, HOME: home, USERPROFILE: home, PSTACK_RUN: "", PSTACK_RUNS_DIR: "", PSTACK_AGENT_ID: "lane", PSTACK_AGENT: "" };
+    execFileSync("node", [script, "status", "lane", "QUESTION", "which base?"], { cwd: ctx.worktree, env });
+    const rows = readRun({ runId: ctx.runId, runsDir: join(home, ".agents", "pstack", "runs") });
+    assert.deepEqual(rows.lane_status.map((row) => row.kind).sort(), ["BLOCKED", "QUESTION"]);
+    assert.deepEqual(rows.decisions.map((row) => row.decision_id), ["child"]);
+    assert.deepEqual(boxes.map((file) => existsSync(file)), [false, false]);
+    assert(!existsSync(ctx.runsDir));
+  });
+
   test("the root starts a versioned WAL ledger and finish preserves agent metadata", () => {
     assert.equal(sqliteAvailable(), true);
     const ctx = start({ harness: "codex", model: "gpt", effort: "high", role: "lead" });
@@ -662,7 +680,7 @@ if (process.versions.bun) {
     const pages = [];
     do {
       const page = exportDelta({ ...ctx, since, limit: 2 });
-      assert.deepEqual(exportDelta({ ...ctx, since, limit: 2 }), page);
+      assert.deepEqual({ ...exportDelta({ ...ctx, since, limit: 2 }), horizon: page.horizon }, page);
       pages.push(page);
       assert(Object.values(page.tables).flat().length <= 2);
       assert.notEqual(page.cursor, since);
@@ -691,6 +709,44 @@ if (process.versions.bun) {
     assert.throws(() => applyDelta({ ...target, delta: { ...delta, v: 10 } }));
     assert.throws(() => mergeDb(root(ctx), root(start({ runId: "wrong" }))));
     assert.throws(() => exportDelta({ ...ctx, limit: 0 }));
+  });
+
+  test("applying a delta again writes nothing, and a later answer from GitHub wins whatever arrives last", () => {
+    const ctx = start({ startedAt: hour, updatedAt: hour });
+    const target = { runId: ctx.runId, runsDir: temp() };
+    recordUsageBucket({ ...bucket, updatedAt: hour }, ctx);
+    recordPrOutcome({ prNum: 9, state: "MERGED", mergedAt: later, fetchedAt: later, updatedAt: hour }, ctx);
+    const delta = exportDelta(ctx);
+    applyDelta({ ...target, delta });
+    const reader = new DatabaseSync(root(target));
+    try {
+      const version = () => reader.prepare("PRAGMA data_version").get().data_version;
+      const before = version();
+      applyDelta({ ...target, delta });
+      assert.equal(version(), before);
+      const stale = { ...delta.tables.pr_outcomes[0], state: "OPEN", fetched_at: hour, updated_at: "2030-01-01T00:00:00.000Z" };
+      applyDelta({ ...target, delta: { ...delta, tables: { pr_outcomes: [stale] } } });
+      assert.equal(readRun(target).pr_outcomes[0].state, "MERGED");
+      assert.equal(readRun(target).pr_outcomes[0].fetched_at, later);
+    } finally {
+      reader.close();
+    }
+  });
+
+  test("a live export leaves another process's database journal alone", () => {
+    const ctx = start();
+    const writer = new DatabaseSync(leaf(ctx));
+    try {
+      writer.exec("PRAGMA wal_autocheckpoint=0; SELECT count(*) FROM decisions");
+      recordDecision({ ...decision, decisionId: "late" }, ctx);
+      const files = [leaf(ctx), leaf(ctx) + "-wal"];
+      const before = files.map((file) => readFileSync(file));
+      assert(before[1].length > 0);
+      assert.equal(exportDelta(ctx).tables.decisions.length, 1);
+      assert.deepEqual(files.map((file) => readFileSync(file)), before);
+    } finally {
+      writer.close();
+    }
   });
 
   test("a failed sync keeps the last successful timestamp and cursor", () => {

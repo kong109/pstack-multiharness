@@ -1,0 +1,110 @@
+import { homedir, hostname } from "node:os";
+import { basename, join } from "node:path";
+import { callerSession } from "../../../hooks/ledger-hook.mjs";
+import { files, getAdapter } from "./adapters/index.mjs";
+import {
+  mergeLeaves,
+  mergeUpward,
+  readRun,
+  recordAgentFinished,
+  recordAgentStarted,
+} from "./ledger.mjs";
+import { syncPullRequests } from "./ledger-github.mjs";
+import { scrubText } from "./ledger-redact.mjs";
+import { collectAgent } from "./usage.mjs";
+
+function transcriptFor({ harness, sessionId }, env) {
+  // Claude files a transcript under its launch folder, which can differ from
+  // the folder that ran this command. The session ID is unique across them.
+  if (harness === "claude") {
+    const config =
+      env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+    const matches = files(join(config, "projects"), 1).filter(
+      (path) => basename(path) === `${sessionId}.jsonl`,
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  const found = getAdapter(harness)?.locateSessions({
+    sessionId,
+    env,
+    home: env.HOME || homedir(),
+  });
+  return found?.find((session) => !session.agentId)?.path;
+}
+
+// Returns false when the lead is still unknown, so the caller can say so.
+export function identifyLead(
+  ctx,
+  { harness, sessionId, env = process.env } = {},
+) {
+  const { runs, agents } = readRun(ctx, { only: ["runs", "agents"] });
+  const rootId = runs[0]?.root_agent_id;
+  const root = agents.find((agent) => agent.agent_id === rootId);
+  if (!root) return false;
+  if (root.session_id || root.transcript_path) return true;
+  // Any other agent of the run can relay a command. Only a named session
+  // proves that the command speaks for the lead.
+  const caller = env.PSTACK_AGENT_ID || env.PSTACK_AGENT;
+  if (!sessionId && caller && caller !== rootId)
+    return Boolean(root.actual_harness);
+  harness ??= root.actual_harness ?? undefined;
+  const found = callerSession(env, harness);
+  const session = {
+    harness: harness ?? found?.harness,
+    sessionId: sessionId ?? found?.sessionId,
+  };
+  if (!session.harness || !session.sessionId) return false;
+  recordAgentStarted(
+    { ...session, transcriptPath: transcriptFor(session, env) },
+    { ...ctx, agentId: rootId },
+  );
+  return true;
+}
+
+// Telemetry must never refuse a tackle transition. Report each failed part and
+// let the next transition retry it: every step converges on the same rows.
+export async function captureRun(
+  ctx,
+  { env = process.env, syncPrs = false, final, warn = console.error } = {},
+) {
+  const attempt = async (label, work) => {
+    try {
+      await work();
+    } catch (error) {
+      warn(`pstack ledger: ${label} failed: ${scrubText(error.message)}`);
+    }
+  };
+  const { runs, agents } = readRun(ctx, { only: ["runs", "agents"] });
+  const [run] = runs;
+  const root = agents.find((agent) => agent.agent_id === run?.root_agent_id);
+  if (!root) return;
+  const rootCtx = { ...ctx, agentId: root.agent_id };
+  const known = root.session_id || root.transcript_path;
+  // A GitHub sync can close the run at the landing merge, before the lander
+  // reports a later end. Collect and close again up to that end.
+  const done =
+    run.ended_at &&
+    !(Date.parse(final?.finishedAt) > Date.parse(run.ended_at));
+  if (known && !done && root.host === hostname())
+    await attempt("lead usage", () =>
+      collectAgent({
+        ...rootCtx,
+        cwd: root.worktree ?? undefined,
+        home: env.HOME || homedir(),
+        finishedAt: final?.finishedAt,
+        // The lander can be a different Codex thread from the lead.
+        env: { ...env, CODEX_THREAD_ID: undefined },
+      }),
+    );
+  if (syncPrs) await attempt("GitHub sync", () => syncPullRequests(ctx));
+  // A run that tackle joined belongs to the session that started it.
+  if (final && !done && run.workflow_tags === '["tackle"]')
+    await attempt("run close", () =>
+      recordAgentFinished(
+        { outcome: "merged", verdict: "merged", finishedAt: final.finishedAt },
+        rootCtx,
+      ),
+    );
+  await attempt("merge", () => mergeUpward(rootCtx));
+  if (final) await attempt("merge", () => mergeLeaves(ctx));
+}

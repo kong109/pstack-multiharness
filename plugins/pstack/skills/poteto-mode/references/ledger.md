@@ -160,6 +160,12 @@ A retry cannot move the cursor backward. Record a failed poll with
 `setSyncWatermark({ host, status: "unreachable", error }, ctx)` to preserve
 the last successful timestamp and cursor.
 
+A lane that runs tackle has its own run ID on its host, so a pull of the
+launching run does not include it. `ledger.mjs pull --lanes --run <id>`
+finds the tackle run of each lane that run launched, copies the remote ones
+under their own IDs, and refreshes PR results for all of them.
+It changes nothing on the remote hosts.
+
 At wrap-up, stop the writers and drain all drop-boxes on each host.
 Run a final full sync for each host. Omit `since` and `agentId` on the
 first `exportDelta` call. Apply each page and pass its cursor as `since`

@@ -6,7 +6,9 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   applyDelta,
+  mergeLeaves,
   readRun,
+  recordAgentFinished,
   recordPrLink,
   recordPrOutcome,
   resolveCurrentRun,
@@ -14,7 +16,7 @@ import {
   totals,
 } from "./ledger.mjs";
 import { SCHEMA_VERSION } from "./ledger-schema.mjs";
-import { scrubText } from "./ledger-redact.mjs";
+import { scrubJson, scrubText } from "./ledger-redact.mjs";
 import { fetchFailedRuns, parsePrRef } from "./pr-landing.mjs";
 import { main as flake, parseActionsUrl, sameOccurrence } from "./flake.mjs";
 
@@ -38,6 +40,52 @@ function resolveCoordinator(writerId, agents, rootAgentId) {
   return rootAgentId ?? writerId;
 }
 
+const codeRoles = /^(feature|refactoring|bug-fix|perf-issue|hillclimb)\b/;
+
+// A lead links most pull requests itself, but the agent it gave the issue to
+// wrote them. Take the first one at work on the issue since the last round.
+function issueWriter(agents, links, link) {
+  const ms = (ts, fallback) => (ts ? Date.parse(ts) : fallback);
+  const before = links.find(
+    (row) =>
+      row.repo === link.repo &&
+      row.pr_num === link.pr_num &&
+      row.round === link.round - 1
+  );
+  const workers = agents
+    .filter(
+      (agent) =>
+        agent.issue_num === link.issue_num &&
+        ms(agent.started_at) <= ms(link.ts) &&
+        ms(agent.finished_at, Infinity) >= ms(before?.ts, -Infinity)
+    )
+    .sort((a, b) => ms(a.started_at) - ms(b.started_at));
+  return (
+    workers.find((agent) => codeRoles.test(agent.role)) ??
+    workers.find((agent) => agent.role === "coordinators")
+  )?.agent_id;
+}
+
+// Links made before the ledger knew who worked on the issue name the lead.
+function withWriters({ runs, agents, pr_links }, now) {
+  const rootId = runs[0].root_agent_id;
+  return pr_links.map((link) => {
+    const writer =
+      link.kind === "issue" &&
+      link.writer_agent_id === rootId &&
+      issueWriter(agents, pr_links, link);
+    return writer
+      ? {
+          ...link,
+          writer_agent_id: writer,
+          coordinator_agent_id: resolveCoordinator(writer, agents, rootId),
+          updated_at: now,
+          seq_ms: Date.parse(now),
+        }
+      : link;
+  });
+}
+
 export function linkPullRequest({
   runId,
   runsDir,
@@ -59,10 +107,10 @@ export function linkPullRequest({
   const resolved = resolveCurrentRun({ runId, runsDir, cwd, env });
   if (!resolved) return null;
   const current = agentId ? { ...resolved, agentId } : resolved;
-  const { runs, agents, pr_links } = readRun({
-    runId: current.runId,
-    runsDir: current.runsDir,
-  });
+  const { runs, agents, pr_links } = readRun(
+    { runId: current.runId, runsDir: current.runsDir },
+    { only: ["runs", "agents", "pr_links"] }
+  );
   const run = runs[0];
   repo ??= current.repo ?? run?.repo;
   prNum = positive(prNum, "PR number");
@@ -97,6 +145,7 @@ export function linkPullRequest({
   if (!writerAgentId) throw new Error("No ledger writer for this run");
 
   const round1 = links.find((link) => link.round === 1);
+  const byLead = !explicitWriter && writerAgentId === run?.root_agent_id;
   const round1Writer = round1
     ? agents.find((agent) => agent.agent_id === round1.writer_agent_id)
     : null;
@@ -116,7 +165,7 @@ export function linkPullRequest({
     if (
       round1 &&
       links.length === 1 &&
-      round1.writer_agent_id === writerAgentId &&
+      (byLead || round1.writer_agent_id === writerAgentId) &&
       sameOrMissingHead
     ) {
       return round1;
@@ -137,7 +186,18 @@ export function linkPullRequest({
     return previous;
   }
 
-  if (replacingRound1 && coordinatorAgentId == null) {
+  const author =
+    byLead &&
+    issueNum &&
+    issueWriter(agents, links, {
+      repo,
+      pr_num: prNum,
+      issue_num: issueNum,
+      round,
+      ts: new Date().toISOString(),
+    });
+  if (author) writerAgentId = author;
+  if ((author || replacingRound1) && coordinatorAgentId == null) {
     coordinatorAgentId = resolveCoordinator(
       writerAgentId,
       agents,
@@ -223,6 +283,7 @@ function github(repo, query, variables) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 32 * 1024 * 1024,
+      timeout: 30_000,
     })
   );
   if (result.errors?.length || !result.data?.repository)
@@ -242,7 +303,7 @@ function* pages(load) {
   }
 }
 
-function fetchHistory({ repo, prNum }) {
+export function fetchHistory({ repo, prNum }) {
   const ref = parsePrRef(`${repo}#${prNum}`);
   if (!ref) throw new Error("Invalid linked PR");
   const heads = new Map();
@@ -329,7 +390,7 @@ function fetchHistory({ repo, prNum }) {
   };
 }
 
-function fetchKnownFlakes(repo) {
+export function fetchKnownFlakes(repo) {
   let output, error;
   const code = flake(
     ["list", "--repo", repo, "--since", "1970-01-01", "--json"],
@@ -494,6 +555,56 @@ const prKey = (row) => `${row.repo}#${row.pr_num}`;
 
 // fetchPr({ repo, prNum }) returns PR dates plus gates, reviews and queue
 // events as in fetchHistory. fetchFlakes(repo) returns flake.mjs list --json.
+// Anyone can merge a landing PR, so the lander may never report the end of the
+// run. Close it at the merge time. A run that tackle joined belongs to the
+// session that started it.
+function closeLanded(ctx) {
+  const { runs, tackle_runs, pr_outcomes } = readRun(ctx, {
+    only: ["runs", "tackle_runs", "pr_outcomes"],
+  });
+  const [run] = runs;
+  if (run.ended_at || run.workflow_tags !== '["tackle"]') return;
+  const landings = tackle_runs.map((row) =>
+    pr_outcomes.find(
+      (pr) =>
+        pr.repo === row.repo &&
+        pr.pr_num === JSON.parse(row.landing_json ?? "null")?.pr &&
+        pr.state?.toUpperCase() === "MERGED"
+    )
+  );
+  if (!landings.length || landings.some((pr) => !pr?.merged_at)) return;
+  recordAgentFinished(
+    {
+      outcome: "merged",
+      verdict: "merged",
+      finishedAt: landings.map((pr) => pr.merged_at).sort().at(-1),
+    },
+    { ...ctx, agentId: run.root_agent_id }
+  );
+  mergeLeaves(ctx);
+}
+
+const outcomeFields = {
+  title: "title",
+  state: "state",
+  openedAt: "opened_at",
+  mergedAt: "merged_at",
+  closedAt: "closed_at",
+};
+
+// Another request for the same history is no news, only a later fetched_at.
+function sameOutcome(row, next) {
+  return (
+    row &&
+    Object.entries(outcomeFields).every(
+      ([key, column]) => (scrubText(next[key]) ?? null) === row[column]
+    ) &&
+    scrubJson(next.timeline) === row.timeline_json &&
+    scrubJson(next.failureCauses) === row.failure_causes_json
+  );
+}
+
+// Does everything it can. It throws at the end when some of it failed.
 export async function syncPullRequests({
   runId,
   runsDir,
@@ -505,12 +616,24 @@ export async function syncPullRequests({
 }) {
   if (!sqliteAvailable()) return null;
   const ctx = { runId, runsDir };
-  const data = readRun(ctx);
+  const data = readRun(ctx, {
+    only: ["runs", "agents", "pr_links", "pr_outcomes"],
+  });
   const run = data.runs[0];
   if (!run) throw new Error("Unknown ledger run");
-  const fetchedAt = new Date(
-    typeof now === "function" ? now() : now
-  ).toISOString();
+  const time = () =>
+    new Date(typeof now === "function" ? now() : now).toISOString();
+  const failures = [];
+  const attempt = async (label, work) => {
+    try {
+      return await work();
+    } catch (error) {
+      // The message of a failed gh command repeats its whole query.
+      const why = error.stderr?.toString().trim() || error.message;
+      failures.push(`${label}: ${why}`);
+    }
+  };
+  data.pr_links = withWriters(data, new Date().toISOString());
   const links = new Map(data.pr_links.map((row) => [prKey(row), row]));
   const outcomes = new Map(data.pr_outcomes.map((row) => [prKey(row), row]));
   const flakes = new Map();
@@ -530,17 +653,30 @@ export async function syncPullRequests({
   for (const [key, { repo, pr_num: prNum }] of links) {
     const previous = outcomes.get(key);
     if (["MERGED", "CLOSED"].includes(previous?.state?.toUpperCase())) continue;
-    const ref = { repo, prNum };
-    const pr = await fetchPr(ref);
-    const hasFailure =
-      pr.gates?.some(failedGate) ||
-      pr.queue?.some((event) => event.kind === "queue_dropped");
-    if (hasFailure && !flakes.has(repo))
-      flakes.set(repo, await fetchFlakes(repo));
-    save(outcome(ref, pr, flakes.get(repo) ?? [], previous, fetchedAt));
-    fetched++;
+    await attempt(key, async () => {
+      const ref = { repo, prNum };
+      const asked = time();
+      const pr = await fetchPr(ref);
+      const hasFailure =
+        pr.gates?.some(failedGate) ||
+        pr.queue?.some((event) => event.kind === "queue_dropped");
+      if (hasFailure && !flakes.has(repo)) {
+        const list = await attempt(`${repo} flakes`, () => fetchFlakes(repo));
+        flakes.set(repo, list ?? []);
+      }
+      const next = outcome(
+        ref,
+        pr,
+        flakes.get(repo) ?? [],
+        previous,
+        pr.fetchedAt ?? asked
+      );
+      if (!sameOutcome(previous, next)) save(next);
+      fetched++;
+    });
   }
-  for (const item of repoPrs ?? (discover ? openings(run) : [])) {
+  const fetchedAt = time();
+  const unlinked = (item) => {
     const repo = item.repo ?? run.repo;
     const prNum = positive(item.prNum ?? item.number, "PR number");
     const key = `${repo}#${prNum}`;
@@ -554,7 +690,7 @@ export async function syncPullRequests({
         ts <= Date.parse(run.ended_at ?? fetchedAt)
       )
     )
-      continue;
+      return;
     // A discovery row is deliberately incomplete. A later link still needs full history.
     const stub = {
       repo,
@@ -566,7 +702,13 @@ export async function syncPullRequests({
     };
     save(stub);
     outcomes.set(key, stub);
-  }
+  };
+  await attempt("open pull requests", () => {
+    for (const item of repoPrs ?? (discover ? openings(run) : []))
+      unlinked(item);
+  });
+  await attempt("run close", () => closeLanded(ctx));
+  if (failures.length) throw new Error(failures.join("; "));
   return {
     runId,
     fetched,
@@ -628,7 +770,9 @@ export async function pullRequestTotals({ runId, runsDir, by }) {
   const ctx = { runId, runsDir };
   const summary = totals({ ...ctx, by });
   if (!summary) return null;
-  const data = readRun(ctx);
+  const data = readRun(ctx, {
+    only: ["runs", "agents", "pr_links", "pr_outcomes", "usage_buckets"],
+  });
   const agents = new Map(data.agents.map((agent) => [agent.agent_id, agent]));
   const owners = new Map(
     data.pr_links

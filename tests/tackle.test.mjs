@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ if (process.versions.bun) {
   test("tackle SQLite lifecycle and CLI under Node", () => {
     const result = spawnSync("node", ["--test", fileURLToPath(import.meta.url)], { encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-  }, 60000);
+  }, 120000);
 } else {
   const { test } = await import("node:test");
   const { DatabaseSync } = await import("node:sqlite");
@@ -94,6 +94,13 @@ if (process.versions.bun) {
       PSTACK_RUN: "",
       PSTACK_AGENT: "",
       PSTACK_AGENT_ID: "",
+      CLAUDE_CODE_SESSION_ID: "",
+      CLAUDE_CONFIG_DIR: "",
+      CODEX_THREAD_ID: "",
+      // Keep the GitHub sync signed out and offline.
+      GH_TOKEN: "",
+      GITHUB_TOKEN: "",
+      GH_CONFIG_DIR: join(cwd, "gh"),
     };
     const run = (args, input = "") =>
       spawnSync(process.execPath, [script, ...args], { cwd, env, encoding: "utf8", input });
@@ -208,7 +215,7 @@ if (process.versions.bun) {
       const row = db.prepare("SELECT * FROM tackle_runs").get();
       assert.equal(JSON.parse(row.issues_json)[0].merged.commit, sha("c"));
       assert.deepEqual(JSON.parse(row.noteworthy_json), []);
-      assert.equal(db.prepare("SELECT count(*) n FROM tackle_rounds").get().n, 4);
+      assert.equal(db.prepare("SELECT count(*) n FROM tackle_rounds").get().n, 5);
       const syn = db.prepare("SELECT * FROM issue_synopses").get();
       assert.deepEqual(
         [syn.issue_num, syn.agent_id, syn.repo, syn.title, syn.source],
@@ -284,6 +291,131 @@ if (process.versions.bun) {
       readdirSync(runsDir, { recursive: true }).filter((name) => name.endsWith(".json")),
       [],
     );
+  });
+
+  const claudeLog = (file, id, timestamp = "2099-01-01T00:00:00Z") => {
+    mkdirSync(join(file, ".."), { recursive: true });
+    appendFileSync(
+      file,
+      JSON.stringify({
+        type: "assistant",
+        timestamp,
+        message: {
+          id,
+          role: "assistant",
+          model: "claude-opus-5-6",
+          content: [],
+          usage: { input_tokens: 3, output_tokens: 5, cache_read_input_tokens: 7, cache_creation_input_tokens: 2 },
+        },
+      }) + "\n",
+    );
+  };
+
+  test("a tackle run records its lead, the lead's subagents, PR outcomes and its own end", (t) => {
+    const { cwd, env, plan } = fixture(t);
+    const session = "0b0e6f0e-lead";
+    const project = join(cwd, ".claude", "projects", "-launched-elsewhere");
+    claudeLog(join(project, session + ".jsonl"), "m0", "2001-01-01T00:00:00Z");
+    claudeLog(join(project, session + ".jsonl"), "m1");
+    claudeLog(join(project, session, "subagents", "agent-before.jsonl"), "m3", "2001-01-01T00:00:00Z");
+    claudeLog(join(project, session, "subagents", "agent-helper.jsonl"), "m2");
+    env.CLAUDE_CODE_SESSION_ID = session;
+    if (process.platform !== "win32") {
+      const bin = join(cwd, "bin");
+      mkdirSync(bin);
+      const pullRequest = {
+        title: "Fix",
+        state: "MERGED",
+        baseRefName: "main",
+        createdAt: "2026-10-14T16:00:00Z",
+        mergedAt: "2026-10-14T17:00:00Z",
+        closedAt: "2026-10-14T17:00:00Z",
+        commits: { nodes: [] },
+        timelineItems: { nodes: [], pageInfo: { hasNextPage: false } },
+      };
+      const reply = JSON.stringify({ data: { repository: { pullRequest } } });
+      writeFileSync(join(bin, "gh"), `#!/bin/sh\ncat <<'JSON'\n${reply}\nJSON\n`, { mode: 0o755 });
+      env.PATH = bin + ":" + env.PATH;
+    }
+    const r = plan();
+    r.approve();
+    const open = readRun(r.scope);
+    const root = open.agents.find((a) => a.kind === "root");
+    assert.deepEqual([root.actual_harness, root.session_id], ["claude", session]);
+    // The landing PR is already merged on GitHub, so the sync ends the run there.
+    // The lander's later report below moves the end.
+    const windows = process.platform === "win32";
+    assert.equal(open.runs[0].ended_at, windows ? null : "2026-10-14T17:00:00Z");
+    assert.deepEqual(open.agents.filter((a) => a.kind === "subagent").map((a) => a.agent_id), ["helper"]);
+    assert.equal(totals(r.scope).own.output, 5);
+    assert.equal(totals(r.scope).subtree.output, 10);
+    if (process.platform !== "win32") assert.equal(totals(r.scope).mergedPrs, 2);
+    rmSync(join(r.scope.runsDir, r.scope.runId, "leaves", "helper.sqlite"));
+    r.update("--final-json", JSON.stringify(final()));
+    r.update("--final-json", JSON.stringify(final()));
+    const db = new DatabaseSync(join(r.scope.runsDir, r.scope.runId, "run.sqlite"), { readOnly: true });
+    try {
+      assert.ok(db.prepare("SELECT ended_at FROM runs").get().ended_at);
+    } finally {
+      db.close();
+    }
+    const [done] = readRun(r.scope).runs;
+    assert.equal(Date.parse(done.ended_at), Date.parse(final().finishedAt));
+    assert.equal(done.status, "completed");
+    assert.equal(totals(r.scope).subtree.output, 10);
+  });
+
+  test("an unknown lead is reported, and rerunning init with flags fills it in", (t) => {
+    const { cwd, runsDir, env, plan, cli, reject } = fixture(t);
+    env.CLAUDE_CODE_SESSION_ID = "one";
+    env.CODEX_THREAD_ID = "two";
+    const r = plan();
+    const args = r.command("init", "--json", JSON.stringify(r.spec));
+    const first = spawnSync(process.execPath, [script, ...args, "--runs-dir", runsDir], { cwd, env, encoding: "utf8" });
+    assert.equal(first.status, 0);
+    assert.match(first.stderr, /lead session unknown/);
+    const root = () => readRun(r.scope).agents.find((a) => a.kind === "root");
+    assert.equal(root().session_id, null);
+    reject([...args, "--harness", "nope"], /unknown harness/);
+    env.CODEX_THREAD_ID = "";
+    cli(...args, "--harness", "codex");
+    assert.equal(root().session_id, null);
+    cli(...args, "--harness", "codex", "--session", "three");
+    assert.deepEqual([root().actual_harness, root().session_id], ["codex", "three"]);
+  });
+
+  test("a run that started without its lead learns it at the lead's next transition, never from an owner or the lander", (t) => {
+    const { env, plan } = fixture(t);
+    const learned = (runId, act) => {
+      const r = plan(runId);
+      env.CLAUDE_CODE_SESSION_ID = "";
+      r.init();
+      act(r);
+      return readRun(r.scope).agents.find((a) => a.kind === "root").session_id;
+    };
+    const as = (session, ...acts) => {
+      env.CLAUDE_CODE_SESSION_ID = session;
+      for (const act of acts) act();
+    };
+    assert.equal(learned("owner", (r) => as("owner", r.send)), null);
+    assert.equal(learned("lead", (r) => { r.send(); as("lead", r.verdict); }), "lead");
+    const landed = (r) => {
+      r.send();
+      r.verdict();
+      r.update(...merge());
+      r.update("--landing-json", JSON.stringify(landing()));
+      as("lander", () => r.update("--final-json", JSON.stringify(final())));
+    };
+    assert.equal(learned("landed", landed), null);
+  });
+
+  test("finishing tackle leaves a joined session's run open", (t) => {
+    const { cwd, plan } = fixture(t);
+    const r = plan();
+    startRun({ ...r.scope, repo, rootAgentId: "root", cwd, workflowTag: "session-only", writePointer: false });
+    r.approve();
+    r.update("--final-json", JSON.stringify(final()));
+    assert.equal(readRun(r.scope).runs[0].ended_at, null);
   });
 
   test("default Run DB, project ID override and existing worktree paths survive resume", (t) => {
@@ -394,6 +526,89 @@ if (process.versions.bun) {
       reject(r.write("review", 11, bad), pattern);
     assert.equal(readRun(r.scope).tackle_rounds.length, 1);
     assert.equal(r.verdict(review(1, "FAIL", [], failLane)).next, "rework");
+  });
+
+  test("init records which run launched it, from the environment or the worktree's pointer", (t) => {
+    const { cwd, env, plan } = fixture(t);
+    const init = (id, extra) => {
+      const r = plan(id, [11], extra);
+      r.init();
+      r.init();
+      assert.equal(r.status().next, "fix");
+      const meta = readRun(r.scope).tackle_rounds.find((row) => row.kind === "meta");
+      return meta && [meta.issue_num, meta.round, JSON.parse(meta.payload_json)];
+    };
+    const link = (runId, agentId) => ({ runId, agentId });
+    assert.equal(init("alone"), undefined);
+    Object.assign(env, { PSTACK_RUN: "wave", PSTACK_AGENT_ID: "sa11-a" });
+    assert.deepEqual(init("by-env"), [0, 0, { launcher: link("wave", "sa11-a") }]);
+    assert.deepEqual(init("with-id", { projectId: "x2" }), [0, 0, { projectId: "x2", launcher: link("wave", "sa11-a") }]);
+    mkdirSync(join(cwd, ".pstack"));
+    writeFileSync(join(cwd, ".pstack/run.json"), JSON.stringify({ v: 1, runId: "wave-2", agentId: "sa11-b" }));
+    env.PSTACK_RUN = "by-pointer";
+    assert.deepEqual(init("by-pointer"), [0, 0, { launcher: link("wave-2", "sa11-b") }]);
+    env.PSTACK_RUN = "";
+    assert.equal(init("wave-2"), undefined);
+  });
+
+  test("each transition leaves one dated row, and a repeated command neither adds nor moves one", (t) => {
+    const { runsDir, plan } = fixture(t);
+    const r = plan("dated", [11, 12]);
+    const kinds = ["merge", "abort", "reset", "block", "unblock"];
+    const rows = () => readRun(r.scope).tackle_rounds.filter((row) => kinds.includes(row.kind))
+      .sort((a, b) => a.ts.localeCompare(b.ts));
+    const twice = (...args) => {
+      const start = new Date().toISOString();
+      r.update(...args);
+      const first = rows();
+      r.update(...args);
+      assert.deepEqual(rows(), first);
+      const { ts, issue_num, round, kind, payload_json } = first.at(-1);
+      assert.ok(ts >= start && ts <= new Date().toISOString(), `${kind} ${ts}`);
+      return [first.length, kind, issue_num, round, JSON.parse(payload_json)];
+    };
+    const merged = (pr) => ({ pr, url: `https://github.com/${repo}/pull/${pr}`, commit: sha("c") });
+    r.init();
+    r.send();
+    r.verdict();
+    assert.deepEqual(twice(...merge()), [1, "merge", 11, 1, merged(101)]);
+    for (const k of [1, 2, 3]) {
+      r.send(handin(k, { pr: 102 }), 12);
+      r.verdict(review(k, "FAIL", [actOn]), 12);
+    }
+    assert.deepEqual(twice("--abort-issue", "12", "--reason", "stuck"), [2, "abort", 12, 3, { reason: "stuck" }]);
+    const stopped = rows().at(-1).ts;
+    r.update("--abort-issue", "12", "--reason", "needs a human");
+    assert.deepEqual([rows().at(-1).ts, JSON.parse(rows().at(-1).payload_json).reason], [stopped, "needs a human"]);
+    assert.deepEqual(twice("--reset-issue", "12", "--round", "3"), [3, "reset", 12, 3, {}]);
+    r.send(handin(4, { pr: 102 }), 12);
+    r.verdict(review(4), 12);
+    assert.deepEqual(twice(...merge(12, 102)), [4, "merge", 12, 4, merged(102)]);
+    r.update("--landing-json", JSON.stringify(landing()));
+    assert.deepEqual(twice("--block-landing", "CI"), [5, "block", 0, 1, { reason: "CI" }]);
+    const blocked = rows().at(-1).ts;
+    r.update("--block-landing", "CI is red");
+    assert.deepEqual([rows().length, rows().at(-1).ts, rows().at(-1).payload_json], [5, blocked, '{"reason":"CI is red"}']);
+    assert.deepEqual(twice("--unblock-landing"), [6, "unblock", 0, 1, {}]);
+    assert.deepEqual(twice("--block-landing", "again"), [7, "block", 0, 2, { reason: "again" }]);
+    assert.deepEqual(twice("--unblock-landing"), [8, "unblock", 0, 2, {}]);
+    recoverRunFromLeaves(r.scope);
+    assert.equal(rows().length, 8);
+
+    // A lane that switches to this version in the middle of a block has no row for it.
+    const old = plan("older");
+    old.approve({ ...landing(), blocked: { reason: "CI" } });
+    const file = join(runsDir, "older");
+    for (const db of [join(file, "run.sqlite"), ...readdirSync(join(file, "leaves")).filter((n) => n.endsWith(".sqlite")).map((n) => join(file, "leaves", n))]) {
+      const open = new DatabaseSync(db);
+      open.exec("DELETE FROM tackle_rounds WHERE kind = 'block'");
+      open.close();
+    }
+    const last = () => readRun(old.scope).tackle_rounds.filter((row) => row.issue_num === 0).map((row) => [row.kind, row.round]);
+    old.update("--unblock-landing");
+    assert.deepEqual(last(), [["unblock", 1]]);
+    old.update("--block-landing", "again");
+    assert.deepEqual(last().sort(), [["block", 2], ["unblock", 1]]);
   });
 
   test("three strikes stop the run, abort renders all evidence, and reset survives recovery", (t) => {

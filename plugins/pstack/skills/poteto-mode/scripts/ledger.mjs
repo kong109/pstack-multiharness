@@ -955,6 +955,23 @@ export function mergeUpward({ runId, agentId, runsDir, worktree }) {
   return rollUp(ctx, ctx);
 }
 
+// Folds every agent into run.sqlite once a run ends. Agents pulled from
+// another host have rows there already but no leaf here.
+export function mergeLeaves({ runId, runsDir }) {
+  if (!sqliteAvailable()) return null;
+  const ctx = { runId, runsDir };
+  const failures = [];
+  for (const file of dbFiles(join(dirname(runDbPath(runId, ctx)), "leaves"))) {
+    try {
+      rollUp({ ...ctx, agentId: basename(file, ".sqlite") }, ctx);
+    } catch (error) {
+      failures.push(error.message);
+    }
+  }
+  if (failures.length)
+    throw new Error(`${failures.length} leaves not merged: ${failures[0]}`);
+}
+
 export function recoverRunFromLeaves({ runId, runsDir }) {
   if (!sqliteAvailable()) return null;
   const file = runDbPath(runId, { runsDir });
@@ -1061,9 +1078,9 @@ function subtree(tables, agentId) {
   return tables;
 }
 
-export function readRun(ctx) {
+export function readRun(ctx, { only } = {}) {
   if (!sqliteAvailable()) return null;
-  return snapshot(ctx);
+  return snapshot(ctx, { only });
 }
 
 function cursorParts(cursor) {
@@ -1091,10 +1108,7 @@ export function exportDelta({ runId, since, runsDir, agentId, limit = 1000 }) {
   if (!Number.isSafeInteger(limit) || limit <= 0)
     throw new Error("Invalid ledger delta limit");
   const start = since ? cursorParts(since) : null;
-  const ctx = { runId, agentId, runsDir };
-  for (const file of dbFiles(join(dirname(runDbPath(runId, ctx)), "leaves")))
-    checkpoint(file);
-  const data = snapshot(ctx, { since: start?.[0] });
+  const data = snapshot({ runId, agentId, runsDir }, { since: start?.[0] });
   const rows = [];
   for (const [name, records] of Object.entries(data)) {
     for (const row of records) {

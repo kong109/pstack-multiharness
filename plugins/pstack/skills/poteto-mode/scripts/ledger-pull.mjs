@@ -109,7 +109,7 @@ export function laneRuns(runsDir, lanes, keep = (file, read) => read()) {
   function read(file) {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
-      db.exec("PRAGMA trusted_schema=OFF");
+      db.exec("PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=5000");
       return db
         .prepare(
           `SELECT a.worktree, t.started_at, t.updated_at FROM tackle_runs t
@@ -127,7 +127,11 @@ export function laneRuns(runsDir, lanes, keep = (file, read) => read()) {
     try {
       const row = keep(file, () => read(file));
       const handle = row?.worktree?.split(/[\\/]/).at(-1);
-      if (Date.parse(row?.started_at) >= Date.parse(started.get(handle)))
+      // The lane's host keeps its own clock. Allow it to be 5 minutes behind.
+      if (
+        Date.parse(row?.started_at) + 300_000 >=
+        Date.parse(started.get(handle))
+      )
         found.push({
           runId: entry.name,
           handle,

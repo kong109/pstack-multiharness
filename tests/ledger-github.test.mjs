@@ -497,11 +497,39 @@ printf . >> "${marker}"
     assert.deepEqual(totals(ctx).firstPass, { passed: 1, n: 2 });
   });
 
+  test("a PR that the lead links is credited to the agent that worked on the issue", async (t) => {
+    const ctx = start(t);
+    const agent = (agentId, issueNum, role, from, to) => {
+      recordAgentStarted({ agentId, parentId: "root", kind: "pane", role, issueNum, startedAt: at(from) }, ctx);
+      if (to) recordAgentFinished({ agentId, finishedAt: at(to) }, ctx);
+    };
+    agent("owner", 7, "coordinators", 1);
+    agent("writer", 7, "feature, refactoring", 2, 5);
+    agent("reviewer", 7, "interrogate reviewers", 3, 4);
+    agent("fixer", 7, "bug-fix", 8, 9);
+    agent("checker", 8, "swarm workers", 2, 3);
+    agent("solo", 9, "coordinators", 2);
+    const link = (prNum, issueNum, round, minute) =>
+      record("pr.link", { prNum, issueNum, round, kind: "issue", ts: at(minute), writerAgentId: "root" }, ctx);
+    link(1, 7, 1, 6);
+    link(1, 7, 2, 10);
+    link(2, 8, 1, 6);
+    link(3, 9, 1, 6);
+    await sync(ctx, merged);
+    const writers = () => readRun(ctx).pr_links.map((l) => [l.pr_num, l.round, l.writer_agent_id]);
+    assert.deepEqual(writers(), [[1, 1, "writer"], [1, 2, "fixer"], [2, 1, "root"], [3, 1, "solo"]]);
+    // A link made once the writer is known needs no later correction.
+    assert.equal(linkPullRequest({ ...ctx, agentId: "root", prNum: 4, issueNum: 7, kind: "issue" }).writer_agent_id, "writer");
+    linkPullRequest({ ...ctx, agentId: "root", prNum: 4, issueNum: 7 });
+    assert.deepEqual(writers().slice(4), [[4, 1, "writer"]]);
+  });
+
   test("a run ends when its landing PR merges, whoever merges it", async (t) => {
     const ctx = start(t, { workflowTag: "tackle" });
     const end = () => { const [run] = readRun(ctx).runs; return [run.status, run.ended_at]; };
     record("tackle.run", { repo, runBranch: "tackle/x/base", startedAt: at(0), issues: [{ number: 5 }], landing: { pr: 2 } }, ctx);
     linkPullRequest({ ...ctx, prNum: 1 });
+    recordAgentStarted({ agentId: "late", parentId: "root", kind: "subagent" }, ctx);
     await sync(ctx, merged);
     assert.deepEqual(end(), ["active", null]);
     linkPullRequest({ ...ctx, prNum: 2, kind: "landing" });
@@ -509,5 +537,8 @@ printf . >> "${marker}"
     assert.deepEqual(end(), ["active", null]);
     await sync(ctx, { title: "Land", state: "MERGED", openedAt: at(10), mergedAt: at(20), closedAt: at(20) });
     assert.deepEqual(end(), ["completed", at(20)]);
+    const db = new DatabaseSync(runDbPath(ctx.runId, ctx), { readOnly: true });
+    t.after(() => db.close());
+    assert.ok(db.prepare("SELECT 1 FROM agents WHERE agent_id='late'").get(), "run.sqlite holds every agent");
   });
 }

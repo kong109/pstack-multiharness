@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   applyDelta,
-  mergeUpward,
+  mergeLeaves,
   readRun,
   recordAgentFinished,
   recordPrLink,
@@ -38,6 +38,52 @@ function resolveCoordinator(writerId, agents, rootAgentId) {
     parent = agent?.parent_id;
   }
   return rootAgentId ?? writerId;
+}
+
+const codeRoles = /^(feature|refactoring|bug-fix|perf-issue|hillclimb)\b/;
+
+// A lead links most pull requests itself, but the agent it gave the issue to
+// wrote them. Take the first one at work on the issue since the last round.
+function issueWriter(agents, links, link) {
+  const ms = (ts, fallback) => (ts ? Date.parse(ts) : fallback);
+  const before = links.find(
+    (row) =>
+      row.repo === link.repo &&
+      row.pr_num === link.pr_num &&
+      row.round === link.round - 1
+  );
+  const workers = agents
+    .filter(
+      (agent) =>
+        agent.issue_num === link.issue_num &&
+        ms(agent.started_at) <= ms(link.ts) &&
+        ms(agent.finished_at, Infinity) >= ms(before?.ts, -Infinity)
+    )
+    .sort((a, b) => ms(a.started_at) - ms(b.started_at));
+  return (
+    workers.find((agent) => codeRoles.test(agent.role)) ??
+    workers.find((agent) => agent.role === "coordinators")
+  )?.agent_id;
+}
+
+// Links made before the ledger knew who worked on the issue name the lead.
+function withWriters({ runs, agents, pr_links }, now) {
+  const rootId = runs[0].root_agent_id;
+  return pr_links.map((link) => {
+    const writer =
+      link.kind === "issue" &&
+      link.writer_agent_id === rootId &&
+      issueWriter(agents, pr_links, link);
+    return writer
+      ? {
+          ...link,
+          writer_agent_id: writer,
+          coordinator_agent_id: resolveCoordinator(writer, agents, rootId),
+          updated_at: now,
+          seq_ms: Date.parse(now),
+        }
+      : link;
+  });
 }
 
 export function linkPullRequest({
@@ -99,6 +145,7 @@ export function linkPullRequest({
   if (!writerAgentId) throw new Error("No ledger writer for this run");
 
   const round1 = links.find((link) => link.round === 1);
+  const byLead = !explicitWriter && writerAgentId === run?.root_agent_id;
   const round1Writer = round1
     ? agents.find((agent) => agent.agent_id === round1.writer_agent_id)
     : null;
@@ -118,7 +165,7 @@ export function linkPullRequest({
     if (
       round1 &&
       links.length === 1 &&
-      round1.writer_agent_id === writerAgentId &&
+      (byLead || round1.writer_agent_id === writerAgentId) &&
       sameOrMissingHead
     ) {
       return round1;
@@ -139,7 +186,18 @@ export function linkPullRequest({
     return previous;
   }
 
-  if (replacingRound1 && coordinatorAgentId == null) {
+  const author =
+    byLead &&
+    issueNum &&
+    issueWriter(agents, links, {
+      repo,
+      pr_num: prNum,
+      issue_num: issueNum,
+      round,
+      ts: new Date().toISOString(),
+    });
+  if (author) writerAgentId = author;
+  if ((author || replacingRound1) && coordinatorAgentId == null) {
     coordinatorAgentId = resolveCoordinator(
       writerAgentId,
       agents,
@@ -513,16 +571,15 @@ function closeLanded(ctx) {
     )
   );
   if (!landings.length || landings.some((pr) => !pr?.merged_at)) return;
-  const rootCtx = { ...ctx, agentId: run.root_agent_id };
   recordAgentFinished(
     {
       outcome: "merged",
       verdict: "merged",
       finishedAt: landings.map((pr) => pr.merged_at).sort().at(-1),
     },
-    rootCtx
+    { ...ctx, agentId: run.root_agent_id }
   );
-  mergeUpward(rootCtx);
+  mergeLeaves(ctx);
 }
 
 export async function syncPullRequests({
@@ -542,6 +599,7 @@ export async function syncPullRequests({
   const fetchedAt = new Date(
     typeof now === "function" ? now() : now
   ).toISOString();
+  data.pr_links = withWriters(data, new Date().toISOString());
   const links = new Map(data.pr_links.map((row) => [prKey(row), row]));
   const outcomes = new Map(data.pr_outcomes.map((row) => [prKey(row), row]));
   const flakes = new Map();

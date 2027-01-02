@@ -1,10 +1,9 @@
-import { existsSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, join } from "node:path";
 import { callerSession } from "../../../hooks/ledger-hook.mjs";
 import { files, getAdapter } from "./adapters/index.mjs";
 import {
-  leafDbPath,
+  mergeLeaves,
   mergeUpward,
   readRun,
   recordAgentFinished,
@@ -43,8 +42,11 @@ export function identifyLead(
   const root = agents.find((agent) => agent.agent_id === rootId);
   if (!root) return false;
   if (root.session_id || root.transcript_path) return true;
+  // Any other agent of the run can relay a command. Only a named session
+  // proves that the command speaks for the lead.
   const caller = env.PSTACK_AGENT_ID || env.PSTACK_AGENT;
-  if (caller && caller !== rootId) return Boolean(root.actual_harness);
+  if (!sessionId && caller && caller !== rootId)
+    return Boolean(root.actual_harness);
   harness ??= root.actual_harness ?? undefined;
   const found = callerSession(env, harness);
   const session = {
@@ -102,10 +104,6 @@ export async function captureRun(
         rootCtx,
       ),
     );
-  // Agents pulled from another host have rows here but no leaf to merge.
-  if (final)
-    for (const { agent_id: agentId, kind } of readRun(ctx).agents)
-      if (kind === "subagent" && existsSync(leafDbPath(ctx.runId, agentId, ctx)))
-        await attempt("merge", () => mergeUpward({ ...ctx, agentId }));
   await attempt("merge", () => mergeUpward(rootCtx));
+  if (final) await attempt("merge", () => mergeLeaves(ctx));
 }

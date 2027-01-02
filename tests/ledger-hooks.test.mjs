@@ -740,6 +740,41 @@ if (process.versions.bun) {
     );
   });
 
+  test("a pane that only timed out stays open, and its finish is the time of its latest result", async (t) => {
+    const f = fixture(t);
+    const root = f.root();
+    let at = 0;
+    let state = "working";
+    const deps = mux(f, () => ({ state, changedAt: new Date(++at).toISOString() }));
+    const opened = await panes.launch(launchOptions(f), deps);
+    const pane = () => {
+      const [row] = dbRows(ledger.runDbPath(root.runId, root), "SELECT outcome, verdict, finished_at FROM agents WHERE kind='pane'");
+      return [row.outcome, row.verdict, row.finished_at];
+    };
+    const report = (when) => {
+      const file = join(opened.run, "result.md");
+      writeFileSync(file, "ok");
+      utimesSync(file, new Date(when), new Date(when));
+    };
+    const read = async () => (await panes.waitFor("seat", { timeoutMs: 1 }, deps)).verdict;
+    assert.equal(await read(), "timeout");
+    assert.deepEqual(pane(), [null, null, null]);
+    state = "done";
+    const [first, second] = [60_000, 120_000].map((ms) => new Date(Date.now() + ms).toISOString());
+    report(first);
+    for (const again of [1, 2]) {
+      assert.equal(await read(), "done", String(again));
+      assert.deepEqual(pane(), ["done", "done", first]);
+    }
+    report(second);
+    assert.equal(await read(), "done");
+    assert.deepEqual(pane(), ["done", "done", second]);
+    report(first);
+    await read();
+    await panes.close("seat", {}, deps);
+    assert.deepEqual(pane(), ["done", "done", second]);
+  });
+
   for (const verdict of ["error", "no_result", "timeout"]) {
     test(
       "the " + verdict + " verdict has nullable usage and survives close",
@@ -767,7 +802,8 @@ if (process.versions.bun) {
             ledger.runDbPath(root.runId, root),
             "SELECT outcome,verdict FROM agents WHERE kind='pane'",
           ),
-          [{ outcome: verdict, verdict }],
+          // A timeout is no end, so the close is.
+          verdict === "timeout" ? [{ outcome: "closed", verdict: "closed" }] : [{ outcome: verdict, verdict }],
         );
       },
     );

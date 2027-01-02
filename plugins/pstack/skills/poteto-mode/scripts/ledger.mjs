@@ -1113,6 +1113,9 @@ export function exportDelta({ runId, since, runsDir, agentId, limit = 1000 }) {
   if (!Number.isSafeInteger(limit) || limit <= 0)
     throw new Error("Invalid ledger delta limit");
   const start = since ? cursorParts(since) : null;
+  // A row can land in a file after this read it and be older than the cursor.
+  // A puller must not remember a cursor past this time.
+  const horizon = new Date(Date.now() - 30_000).toISOString();
   const data = snapshot({ runId, agentId, runsDir }, { since: start?.[0] });
   const rows = [];
   for (const [name, records] of Object.entries(data)) {
@@ -1135,12 +1138,22 @@ export function exportDelta({ runId, since, runsDir, agentId, limit = 1000 }) {
     v: SCHEMA_VERSION,
     runId,
     cursor,
+    horizon,
     hasMore: rows.length > limit,
     tables,
   };
 }
 
-export function applyDelta({ runId, delta, runsDir, host }) {
+// A pull of several pages is partial: each page stores the cursor it may
+// resume from, and the pull itself records the success at its end.
+export function applyDelta({
+  runId,
+  delta,
+  runsDir,
+  host,
+  cursor = delta?.cursor,
+  partial = false,
+}) {
   if (!sqliteAvailable()) return null;
   if (delta?.v !== SCHEMA_VERSION || delta.runId !== runId || !delta.tables)
     throw new Error("Invalid ledger delta");
@@ -1167,18 +1180,19 @@ export function applyDelta({ runId, delta, runsDir, host }) {
             .prepare("SELECT * FROM sync_watermarks WHERE run_id=? AND host=?")
             .get(runId, host);
           const advance = compareParts(
-            cursorParts(delta.cursor),
+            cursorParts(cursor),
             cursorParts(prior?.last_cursor)
           );
-          if (
+          const row = { run_id: runId, host, last_cursor: cursor };
+          if (partial) {
+            if (advance > 0) save(db, "sync_watermarks", row);
+          } else if (
             !prior ||
             advance > 0 ||
             (advance === 0 && prior.status !== "ok")
           ) {
             save(db, "sync_watermarks", {
-              run_id: runId,
-              host,
-              last_cursor: delta.cursor,
+              ...row,
               last_sync_at: new Date().toISOString(),
               status: "ok",
               error: null,

@@ -662,7 +662,7 @@ if (process.versions.bun) {
     const pages = [];
     do {
       const page = exportDelta({ ...ctx, since, limit: 2 });
-      assert.deepEqual(exportDelta({ ...ctx, since, limit: 2 }), page);
+      assert.deepEqual({ ...exportDelta({ ...ctx, since, limit: 2 }), horizon: page.horizon }, page);
       pages.push(page);
       assert(Object.values(page.tables).flat().length <= 2);
       assert.notEqual(page.cursor, since);

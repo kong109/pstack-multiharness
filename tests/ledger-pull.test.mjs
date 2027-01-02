@@ -338,7 +338,7 @@ if (process.versions.bun) {
     };
   }
 
-  test("a stalled cursor on a later page preserves the previous poll and a retry finishes", async (t) => {
+  test("a stalled cursor on a later page keeps the applied page and the last success, and a retry finishes", async (t) => {
     const local = controller(t);
     const remote = store(t);
     events(remote, "jobs", "build");
@@ -357,10 +357,12 @@ if (process.versions.bun) {
     assert.equal(failure.status, "unreachable");
     assert.equal(failure.pages, 1);
     assert.match(failure.error, /cursor did not advance/);
-    assert.equal(wm(local, "build").last_cursor, since);
+    assert.equal(wm(local, "build").last_cursor, cursor);
     assert.equal(wm(local, "build").last_sync_at, at);
     const [retry] = await pullRemote({ ...options, ioFor: () => io });
     assert.equal(retry.status, "ok", retry.error);
+    for (const table of ["tool_calls", "errors", "decisions", "lane_status"])
+      assert.deepEqual(readRun(local)[table], readRun(remote)[table]);
     assert.equal(totals(local).subtree.input, 14);
     assert.deepEqual(totals(local).missingHosts, []);
     assert.equal(wm(local, "build").last_cursor, exportDelta(remote).cursor);
@@ -394,7 +396,6 @@ if (process.versions.bun) {
       assert.match(result.error, expected);
       assert.equal(result.leavesArchived, 0);
       assert.equal(wm(local, "build").last_sync_at, null);
-      assert.equal(wm(local, "build").last_cursor, null);
       assert.equal(existsSync(leaf(local, "safe")), false);
       assert.equal(existsSync(join(dirname(root(local)), "evil.sqlite")), false);
       assert.ok(!readdirSync(dirname(leaf(local, "safe"))).some((name) => name.includes(".tmp")));
@@ -452,6 +453,64 @@ if (process.versions.bun) {
     assert.equal(cli("--live", "--final").status, 1);
     assert.equal(cli("--limit", "0").status, 1);
     assert.deepEqual(JSON.parse(cli("--host", "local").stdout), []);
+  });
+
+  test("a row that lands in a file the export already read arrives with the next pull", async (t) => {
+    for (const ledgerInstalled of [true, false]) {
+      const local = controller(t);
+      const remote = store(t);
+      if (ledgerInstalled) installScripts(remote);
+      const now = () => new Date().toISOString();
+      const write = (agentId, callId, updatedAt) => record("tool.call",
+        { callId, toolName: "test", status: "pass", ts: updatedAt, updatedAt }, { ...remote, agentId });
+      write("a", "early", at);
+      const late = now();
+      write("b", "seen", now());
+      const options = { ...local, hosts: ["build"], ioFor: () => driver(remote) };
+      const [first] = await pullRemote(options);
+      assert.equal(first.status, "ok", first.error);
+      // Agent a stamped this row before b did, but saved it after the export read a's file.
+      write("a", "late", late);
+      const [second] = await pullRemote(options);
+      assert.equal(second.status, "ok", second.error);
+      assert.deepEqual(readRun(local).tool_calls.map((row) => row.call_id), ["early", "late", "seen"]);
+    }
+  });
+
+  test("a pull that fails keeps another pull's later success, its own cursor and the last success time", async (t) => {
+    const local = controller(t);
+    const remote = store(t);
+    events(remote, "jobs", "build");
+    const io = driver(remote);
+    const options = { ...local, hosts: ["build"] };
+    let other;
+    const [failure] = await pullRemote({
+      ...options,
+      async ioFor() {
+        [other] = await pullRemote({ ...options, ioFor: () => io });
+        throw new Error("connect timed out");
+      },
+    });
+    assert.equal(other.status, "ok", other.error);
+    assert.equal(failure.status, "unreachable");
+    const row = wm(local, "build");
+    assert.deepEqual([row.status, row.error, row.last_sync_at], ["ok", null, other.lastSyncAt]);
+    assert.equal(row.last_cursor, exportDelta(remote).cursor);
+    await pullRemote({ ...options, ioFor() { throw new Error("connect timed out"); } });
+    const down = wm(local, "build");
+    assert.deepEqual([down.status, down.last_sync_at, down.last_cursor], ["unreachable", other.lastSyncAt, row.last_cursor]);
+  });
+
+  test("a copied run pulls from the host it came from, also when that host gave the run its name", async (t) => {
+    const remote = startRun({ ...store(t), host: "build", rootAgentId: "worker", startedAt: at, updatedAt: at, writePointer: false });
+    const copy = store(t);
+    const options = { ...copy, hosts: ["build"], ioFor: () => driver(remote) };
+    assert.equal((await pullRemote(options))[0].status, "ok");
+    record("lane.status", { eventId: "news", handle: "x", kind: "BLOCKED" }, remote);
+    const [again] = await pullRemote(options);
+    assert.equal(again?.status, "ok");
+    assert.equal(readRun(copy).lane_status.length, 1);
+    assert.deepEqual(await pullRemote({ ...options, hosts: ["local", hostname()] }), []);
   });
 
   test("pullLanes copies each remote lane's own tackle run and reports a host it cannot reach", async (t) => {

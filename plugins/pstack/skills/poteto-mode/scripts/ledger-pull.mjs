@@ -151,6 +151,7 @@ function sqlitePage(runDir, runId, options) {
   const { existsSync } = require("node:fs");
   const { join } = require("node:path");
   const { keys, start, since, limit, v } = JSON.parse(options);
+  const horizon = new Date(Date.now() - 30_000).toISOString();
   const files = listLeaves(runDir).map((id) =>
     join(runDir, "leaves", id + ".sqlite")
   );
@@ -196,7 +197,7 @@ function sqlitePage(runDir, runId, options) {
     ? "v1." +
       Buffer.from(JSON.stringify(page.at(-1).split("\0"))).toString("base64url")
     : since;
-  return { v, runId, cursor, hasMore: rows.size > limit, tables };
+  return { v, runId, cursor, horizon, hasMore: rows.size > limit, tables };
 }
 
 function snapshotChunk(runDir, agentId, offset, chunkSize) {
@@ -288,6 +289,7 @@ async function pullPages(remote, paths, ctx, summary, since, limit) {
     });
   }
   let pageLimit = limit;
+  let horizon;
   for (;;) {
     const start = cursorParts(since);
     let delta;
@@ -348,7 +350,16 @@ async function pullPages(remote, paths, ctx, summary, since, limit) {
     for (const row of rows) {
       if (row.agent_id != null) leafDbPath(runId, row.agent_id, ctx);
     }
-    since = applyDelta({ ...ctx, delta, host: summary.host });
+    // Older hosts report no horizon.
+    if (delta.horizon && !(delta.horizon >= horizon)) horizon = delta.horizon;
+    const late = horizon && cursorParts(delta.cursor)[0] > horizon;
+    since = applyDelta({
+      ...ctx,
+      delta,
+      host: summary.host,
+      cursor: late ? horizon : delta.cursor,
+      partial: true,
+    });
     summary.pages++;
     summary.rowsApplied += rows.length;
     if (!delta.hasMore) return;
@@ -445,6 +456,17 @@ async function archiveLeaf(remote, runDir, ctx, agentId) {
   }
 }
 
+// Returns the last success. A pull that started later may have had one since,
+// and then this failure is old news.
+function recordFailure(ctx, host, startedAt, { status, error }) {
+  const { sync_watermarks } = readRun(ctx, { only: ["sync_watermarks"] });
+  const lastSyncAt =
+    sync_watermarks.find((row) => row.host === host)?.last_sync_at ?? null;
+  if (!(lastSyncAt > startedAt))
+    setSyncWatermark({ host, status, error }, ctx);
+  return lastSyncAt;
+}
+
 async function laneTransport(loadLaneApi) {
   const api = await loadLaneApi();
   const ctx = api.defaultContext();
@@ -488,7 +510,9 @@ export async function pullRemote({
   const ctx = { runId: current.runId, runsDir: current.runsDir };
   const data = readRun(ctx);
   ctx.rootAgentId = data.runs[0]?.root_agent_id;
-  const local = new Set(["local", hostname(), data.runs[0]?.host]);
+  const local = new Set(["local", hostname()]);
+  // A copied run names the machine it came from, so only a guess skips it.
+  if (!hosts?.length) local.add(data.runs[0]?.host);
   const names = hosts?.length
     ? [hosts].flat()
     : [...data.agents, ...data.lane_status, ...data.sync_watermarks].map(
@@ -510,6 +534,7 @@ export async function pullRemote({
       lastSyncAt: prior?.last_sync_at ?? null,
       error: null,
     };
+    const startedAt = new Date().toISOString();
     try {
       const connect = await transport;
       const remote = remoteNode(await connect(host));
@@ -542,16 +567,7 @@ export async function pullRemote({
     } catch (error) {
       summary.status = "unreachable";
       summary.error = scrubText(error?.message ?? String(error));
-      setSyncWatermark(
-        {
-          host,
-          status: summary.status,
-          error: summary.error,
-          lastSyncAt: summary.lastSyncAt,
-          lastCursor: prior?.last_cursor ?? null,
-        },
-        ctx
-      );
+      summary.lastSyncAt = recordFailure(ctx, host, startedAt, summary);
     }
     results.push(summary);
   }

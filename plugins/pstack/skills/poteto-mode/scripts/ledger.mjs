@@ -550,6 +550,22 @@ function coordinatorFor(db, writer, { runId, runsDir, parentId }) {
   return runs[0]?.root_agent_id ?? writer;
 }
 
+// A run copied from another host has its header in run.sqlite only. That copy
+// can also be newer than the leaf's, when the source sent its header again.
+function rootHeader(db, agentId, ctx) {
+  const own = db
+    .prepare("SELECT * FROM runs WHERE root_agent_id=?")
+    .get(agentId);
+  let central;
+  try {
+    central = rootInfo(ctx);
+  } catch {
+    // A damaged run.sqlite must not stop the finish. The leaf can rebuild it.
+  }
+  if (central?.root_agent_id !== agentId) return own;
+  return own && own.updated_at >= central.updated_at ? own : central;
+}
+
 function recordRow(db, name, kind, row, ctx) {
   const now = row.updated_at || new Date().toISOString();
   const defaults = {
@@ -574,16 +590,26 @@ function recordRow(db, name, kind, row, ctx) {
         kind: "agent",
         started_at: defaults.started_at,
       });
-      const root = db
-        .prepare("SELECT * FROM runs WHERE root_agent_id=?")
-        .get(row.agent_id);
-      if (root && agent.finished_at)
+      const root = rootHeader(db, row.agent_id, ctx);
+      const end = {
+        ended_at: agent.finished_at,
+        status: row.status || "completed",
+      };
+      if (
+        root &&
+        agent.finished_at &&
+        Object.keys(end).some((key) => root[key] !== end[key])
+      ) {
+        const after = Date.parse(root.updated_at) + 1;
+        const updated_at =
+          row.updated_at ?? new Date(Math.max(Date.now(), after)).toISOString();
         save(db, "runs", {
-          run_id: row.run_id,
-          ended_at: agent.finished_at,
-          status: row.status || "completed",
-          updated_at: row.updated_at,
+          ...root,
+          ...end,
+          updated_at,
+          seq_ms: Date.parse(updated_at),
         });
+      }
       return agent;
     }
     defaults.kind = "agent";

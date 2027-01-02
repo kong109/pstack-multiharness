@@ -215,7 +215,7 @@ if (process.versions.bun) {
       const row = db.prepare("SELECT * FROM tackle_runs").get();
       assert.equal(JSON.parse(row.issues_json)[0].merged.commit, sha("c"));
       assert.deepEqual(JSON.parse(row.noteworthy_json), []);
-      assert.equal(db.prepare("SELECT count(*) n FROM tackle_rounds").get().n, 4);
+      assert.equal(db.prepare("SELECT count(*) n FROM tackle_rounds").get().n, 5);
       const syn = db.prepare("SELECT * FROM issue_synopses").get();
       assert.deepEqual(
         [syn.issue_num, syn.agent_id, syn.repo, syn.title, syn.source],
@@ -526,6 +526,89 @@ if (process.versions.bun) {
       reject(r.write("review", 11, bad), pattern);
     assert.equal(readRun(r.scope).tackle_rounds.length, 1);
     assert.equal(r.verdict(review(1, "FAIL", [], failLane)).next, "rework");
+  });
+
+  test("init records which run launched it, from the environment or the worktree's pointer", (t) => {
+    const { cwd, env, plan } = fixture(t);
+    const init = (id, extra) => {
+      const r = plan(id, [11], extra);
+      r.init();
+      r.init();
+      assert.equal(r.status().next, "fix");
+      const meta = readRun(r.scope).tackle_rounds.find((row) => row.kind === "meta");
+      return meta && [meta.issue_num, meta.round, JSON.parse(meta.payload_json)];
+    };
+    const link = (runId, agentId) => ({ runId, agentId });
+    assert.equal(init("alone"), undefined);
+    Object.assign(env, { PSTACK_RUN: "wave", PSTACK_AGENT_ID: "sa11-a" });
+    assert.deepEqual(init("by-env"), [0, 0, { launcher: link("wave", "sa11-a") }]);
+    assert.deepEqual(init("with-id", { projectId: "x2" }), [0, 0, { projectId: "x2", launcher: link("wave", "sa11-a") }]);
+    mkdirSync(join(cwd, ".pstack"));
+    writeFileSync(join(cwd, ".pstack/run.json"), JSON.stringify({ v: 1, runId: "wave-2", agentId: "sa11-b" }));
+    env.PSTACK_RUN = "by-pointer";
+    assert.deepEqual(init("by-pointer"), [0, 0, { launcher: link("wave-2", "sa11-b") }]);
+    env.PSTACK_RUN = "";
+    assert.equal(init("wave-2"), undefined);
+  });
+
+  test("each transition leaves one dated row, and a repeated command neither adds nor moves one", (t) => {
+    const { runsDir, plan } = fixture(t);
+    const r = plan("dated", [11, 12]);
+    const kinds = ["merge", "abort", "reset", "block", "unblock"];
+    const rows = () => readRun(r.scope).tackle_rounds.filter((row) => kinds.includes(row.kind))
+      .sort((a, b) => a.ts.localeCompare(b.ts));
+    const twice = (...args) => {
+      const start = new Date().toISOString();
+      r.update(...args);
+      const first = rows();
+      r.update(...args);
+      assert.deepEqual(rows(), first);
+      const { ts, issue_num, round, kind, payload_json } = first.at(-1);
+      assert.ok(ts >= start && ts <= new Date().toISOString(), `${kind} ${ts}`);
+      return [first.length, kind, issue_num, round, JSON.parse(payload_json)];
+    };
+    const merged = (pr) => ({ pr, url: `https://github.com/${repo}/pull/${pr}`, commit: sha("c") });
+    r.init();
+    r.send();
+    r.verdict();
+    assert.deepEqual(twice(...merge()), [1, "merge", 11, 1, merged(101)]);
+    for (const k of [1, 2, 3]) {
+      r.send(handin(k, { pr: 102 }), 12);
+      r.verdict(review(k, "FAIL", [actOn]), 12);
+    }
+    assert.deepEqual(twice("--abort-issue", "12", "--reason", "stuck"), [2, "abort", 12, 3, { reason: "stuck" }]);
+    const stopped = rows().at(-1).ts;
+    r.update("--abort-issue", "12", "--reason", "needs a human");
+    assert.deepEqual([rows().at(-1).ts, JSON.parse(rows().at(-1).payload_json).reason], [stopped, "needs a human"]);
+    assert.deepEqual(twice("--reset-issue", "12", "--round", "3"), [3, "reset", 12, 3, {}]);
+    r.send(handin(4, { pr: 102 }), 12);
+    r.verdict(review(4), 12);
+    assert.deepEqual(twice(...merge(12, 102)), [4, "merge", 12, 4, merged(102)]);
+    r.update("--landing-json", JSON.stringify(landing()));
+    assert.deepEqual(twice("--block-landing", "CI"), [5, "block", 0, 1, { reason: "CI" }]);
+    const blocked = rows().at(-1).ts;
+    r.update("--block-landing", "CI is red");
+    assert.deepEqual([rows().length, rows().at(-1).ts, rows().at(-1).payload_json], [5, blocked, '{"reason":"CI is red"}']);
+    assert.deepEqual(twice("--unblock-landing"), [6, "unblock", 0, 1, {}]);
+    assert.deepEqual(twice("--block-landing", "again"), [7, "block", 0, 2, { reason: "again" }]);
+    assert.deepEqual(twice("--unblock-landing"), [8, "unblock", 0, 2, {}]);
+    recoverRunFromLeaves(r.scope);
+    assert.equal(rows().length, 8);
+
+    // A lane that switches to this version in the middle of a block has no row for it.
+    const old = plan("older");
+    old.approve({ ...landing(), blocked: { reason: "CI" } });
+    const file = join(runsDir, "older");
+    for (const db of [join(file, "run.sqlite"), ...readdirSync(join(file, "leaves")).filter((n) => n.endsWith(".sqlite")).map((n) => join(file, "leaves", n))]) {
+      const open = new DatabaseSync(db);
+      open.exec("DELETE FROM tackle_rounds WHERE kind = 'block'");
+      open.close();
+    }
+    const last = () => readRun(old.scope).tackle_rounds.filter((row) => row.issue_num === 0).map((row) => [row.kind, row.round]);
+    old.update("--unblock-landing");
+    assert.deepEqual(last(), [["unblock", 1]]);
+    old.update("--block-landing", "again");
+    assert.deepEqual(last().sort(), [["block", 2], ["unblock", 1]]);
   });
 
   test("three strikes stop the run, abort renders all evidence, and reset survives recovery", (t) => {

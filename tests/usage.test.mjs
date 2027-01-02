@@ -533,6 +533,41 @@ if (process.versions.bun) {
     assert.deepEqual([b.input, b.output, b.cacheRead, b.cacheWrite, b.calls], [8, 4, 2, null, 2]);
   });
 
+  test("Codex agents that reuse a checkout each get the session created during their lifetime", (t) => {
+    const ctx = run(t, "claude");
+    const home = ctx.worktree;
+    const first = install("codex", join(home, "sessions", "rollout-first.jsonl"));
+    const second = install("codex", join(home, "sessions", "rollout-second.jsonl"));
+    const at = (minute) => `2026-01-01T00:${minute}:00.500Z`;
+    const lone = join(home, "lone");
+    const db = new DatabaseSync(join(home, "state_5.sqlite"));
+    try {
+      db.exec("CREATE TABLE threads(id TEXT,rollout_path TEXT,cwd TEXT,created_at INTEGER,source TEXT)");
+      const add = db.prepare("INSERT INTO threads VALUES(?,?,?,?,?)");
+      const seconds = (minute) => Math.floor(Date.parse(at(minute)) / 1000);
+      add.run("old", first, lone, seconds("10"), "cli");
+      add.run("first", first, home, seconds("10"), "cli");
+      add.run("second", second, home, seconds("30"), "cli");
+      add.run("child", second, home, seconds("31"), '{"subagent":{"other":"x"}}');
+    } finally {
+      db.close();
+    }
+    const pane = (agentId, from, to) => {
+      const row = { agentId, parentId: "root", kind: "pane", harness: "codex", worktree: home };
+      record("agent.started", { ...row, startedAt: at(from) }, ctx);
+      record("agent.finished", { agentId, finishedAt: at(to) }, ctx);
+    };
+    pane("writer", "10", "20");
+    pane("fixer", "29", "40");
+    pane("unclear", "05", "50");
+    pane("early", "01", "02");
+    for (const agentId of ["early", "writer", "fixer", "unclear"]) collectAgent({ ...ctx, agentId, env: { CODEX_HOME: home } });
+    record("agent.started", { agentId: "late", parentId: "root", kind: "pane", harness: "codex", worktree: lone, startedAt: at("45") }, ctx);
+    collectAgent({ ...ctx, agentId: "late", env: { CODEX_HOME: home } });
+    const found = Object.fromEntries(readRun(ctx).agents.map((a) => [a.agent_id, a.transcript_path]));
+    assert.deepEqual([found.early, found.writer, found.fixer, found.unclear, found.late], [null, first, second, null, null]);
+  });
+
   test("collectRun never double-counts a Codex rollout or shared OpenCode directory across agents without session IDs", (t) => {
     const ctx = run(t, "codex");
     const home = ctx.worktree;

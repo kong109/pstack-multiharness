@@ -9,6 +9,11 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 
+import { getAdapter } from "../../poteto-mode/scripts/adapters/index.mjs";
+import {
+  captureRun,
+  identifyLead,
+} from "../../poteto-mode/scripts/ledger-capture.mjs";
 import { linkPullRequest } from "../../poteto-mode/scripts/ledger-github.mjs";
 import {
   scrubJson,
@@ -1435,7 +1440,7 @@ ${body}
 }
 
 const commands = {
-  init: ["run", "json", "file"],
+  init: ["run", "json", "file", "harness", "session"],
   handin: ["run", "issue", "json", "file"],
   review: ["run", "issue", "json", "file"],
   update: ["run", ...Object.keys(updates), ...Object.values(updates).flat()],
@@ -1448,7 +1453,7 @@ const commands = {
 
 function usage() {
   console.error(`usage: tackle.mjs <command> [--runs-dir <dir>]
-  init --run <id> [--file <file> | --json <json> | stdin]
+  init --run <id> [--harness <id>] [--session <id>] [--file <file> | --json <json> | stdin]
   handin|review --run <id> --issue <n> [--file <file> | --json <json> | stdin]
   update --run <id> --merge-issue <n> --pr <pr> --url <url> --commit <sha>
                     | --reset-issue <n> --round <k> | --abort-issue <n> --reason <text>
@@ -1560,6 +1565,8 @@ async function main([command, ...args]) {
       if (wrote) recorded(mergeUpward(ctx));
     };
     if (command === "init") {
+      if (flags.harness && !getAdapter(flags.harness))
+        fail("init", `unknown harness "${flags.harness}"`);
       // Validate before creating runsDir so rejected specs leave no directory behind.
       const pre = readRun(scope);
       if (!pre.tackle_runs.length) {
@@ -1581,7 +1588,27 @@ async function main([command, ...args]) {
       }
     }
     await withRunLock(current.runsDir, runOp);
-    return status(load(readRun(scope)));
+    const state = load(readRun(scope));
+    if (command === "init") {
+      const { harness, session: sessionId } = flags;
+      let known = false;
+      try {
+        known = identifyLead(scope, { harness, sessionId });
+      } catch (error) {
+        console.error(`tackle: ${scrubText(error.message)}`);
+      }
+      if (!known)
+        console.error(
+          "tackle: lead session unknown, so its usage will be missing. Rerun init with --harness <id> --session <id>.",
+        );
+    }
+    // Owners hand in from sandboxes that cannot write the lead's leaf.
+    if (command !== "handin")
+      await captureRun(scope, {
+        syncPrs: command !== "init",
+        final: state.run.final,
+      });
+    return status(state);
   }
   const locking = command === "claim" || command === "release";
   if (!target || positionals.length !== (locking ? 2 : 1)) return usage();

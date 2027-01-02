@@ -182,6 +182,9 @@ function events(path, ctx, state) {
     errors = new Map(),
     dirty = new Set();
   const launches = new Map(state.launches);
+  // A session can predate the run it leads. Earlier records still advance the
+  // parser's running totals, but they are not the run's work.
+  const early = (ts) => ctx.since && Date.parse(ts) < Date.parse(ctx.since);
   return {
     state,
     observe(model, effort) {
@@ -192,6 +195,7 @@ function events(path, ctx, state) {
       const model = u.model ?? state.model ?? ctx.model ?? "";
       const effort = u.effort ?? state.effort ?? ctx.effort ?? "";
       const ts = timestamp(u.ts, this.ts);
+      if (early(ts)) return;
       const hour = ts.slice(0, 13) + ":00:00.000Z";
       const key = JSON.stringify([model, effort, hour]);
       const b = buckets.get(key) ?? {
@@ -227,7 +231,7 @@ function events(path, ctx, state) {
         transcriptRef: this.ref,
       };
       pending.set(callId, call);
-      calls.set(callId, call);
+      if (!early(call.ts)) calls.set(callId, call);
     },
     hasPending(id) {
       return pending.has(String(id));
@@ -242,6 +246,7 @@ function events(path, ctx, state) {
           transcriptRef: this.ref,
         };
       pending.delete(callId);
+      if (early(call.ts)) return;
       const bad = failed || (Number.isInteger(exitCode) && exitCode !== 0);
       const errorPreview = bad ? preview(message) || "Tool failed" : null;
       const elapsed = Date.parse(this.ts) - Date.parse(call.ts);
@@ -255,6 +260,7 @@ function events(path, ctx, state) {
       if (bad) this.error(errorPreview, "tool", callId);
     },
     error(message, category = "harness", toolCallId) {
+      if (early(this.ts)) return;
       const errorId = toolCallId
         ? "tool:" + toolCallId
         : category + ":" + this.ref;
@@ -269,7 +275,7 @@ function events(path, ctx, state) {
     },
     spawn(child) {
       const key = child.agentId ?? child.toolUseId;
-      if (key) launches.set(key, { startedAt: this.ts, ...child });
+      if (key && !early(this.ts)) launches.set(key, { startedAt: this.ts, ...child });
     },
     result(byteOffset) {
       state.buckets = [...buckets];

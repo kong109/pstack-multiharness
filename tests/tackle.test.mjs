@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ if (process.versions.bun) {
   test("tackle SQLite lifecycle and CLI under Node", () => {
     const result = spawnSync("node", ["--test", fileURLToPath(import.meta.url)], { encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-  }, 60000);
+  }, 120000);
 } else {
   const { test } = await import("node:test");
   const { DatabaseSync } = await import("node:sqlite");
@@ -94,6 +94,13 @@ if (process.versions.bun) {
       PSTACK_RUN: "",
       PSTACK_AGENT: "",
       PSTACK_AGENT_ID: "",
+      CLAUDE_CODE_SESSION_ID: "",
+      CLAUDE_CONFIG_DIR: "",
+      CODEX_THREAD_ID: "",
+      // Keep the GitHub sync signed out and offline.
+      GH_TOKEN: "",
+      GITHUB_TOKEN: "",
+      GH_CONFIG_DIR: join(cwd, "gh"),
     };
     const run = (args, input = "") =>
       spawnSync(process.execPath, [script, ...args], { cwd, env, encoding: "utf8", input });
@@ -284,6 +291,103 @@ if (process.versions.bun) {
       readdirSync(runsDir, { recursive: true }).filter((name) => name.endsWith(".json")),
       [],
     );
+  });
+
+  const claudeLog = (file, id, timestamp = "2099-01-01T00:00:00Z") => {
+    mkdirSync(join(file, ".."), { recursive: true });
+    appendFileSync(
+      file,
+      JSON.stringify({
+        type: "assistant",
+        timestamp,
+        message: {
+          id,
+          role: "assistant",
+          model: "claude-opus-5-6",
+          content: [],
+          usage: { input_tokens: 3, output_tokens: 5, cache_read_input_tokens: 7, cache_creation_input_tokens: 2 },
+        },
+      }) + "\n",
+    );
+  };
+
+  test("a tackle run records its lead, the lead's subagents, PR outcomes and its own end", (t) => {
+    const { cwd, env, plan } = fixture(t);
+    const session = "0b0e6f0e-lead";
+    const project = join(cwd, ".claude", "projects", "-launched-elsewhere");
+    claudeLog(join(project, session + ".jsonl"), "m0", "2001-01-01T00:00:00Z");
+    claudeLog(join(project, session + ".jsonl"), "m1");
+    claudeLog(join(project, session, "subagents", "agent-before.jsonl"), "m3", "2001-01-01T00:00:00Z");
+    claudeLog(join(project, session, "subagents", "agent-helper.jsonl"), "m2");
+    env.CLAUDE_CODE_SESSION_ID = session;
+    if (process.platform !== "win32") {
+      const bin = join(cwd, "bin");
+      mkdirSync(bin);
+      const pullRequest = {
+        title: "Fix",
+        state: "MERGED",
+        baseRefName: "main",
+        createdAt: "2026-10-14T16:00:00Z",
+        mergedAt: "2026-10-14T17:00:00Z",
+        closedAt: "2026-10-14T17:00:00Z",
+        commits: { nodes: [] },
+        timelineItems: { nodes: [], pageInfo: { hasNextPage: false } },
+      };
+      const reply = JSON.stringify({ data: { repository: { pullRequest } } });
+      writeFileSync(join(bin, "gh"), `#!/bin/sh\ncat <<'JSON'\n${reply}\nJSON\n`, { mode: 0o755 });
+      env.PATH = bin + ":" + env.PATH;
+    }
+    const r = plan();
+    r.approve();
+    const open = readRun(r.scope);
+    const root = open.agents.find((a) => a.kind === "root");
+    assert.deepEqual([root.actual_harness, root.session_id], ["claude", session]);
+    assert.equal(open.runs[0].ended_at, null);
+    assert.deepEqual(open.agents.filter((a) => a.kind === "subagent").map((a) => a.agent_id), ["helper"]);
+    assert.equal(totals(r.scope).own.output, 5);
+    assert.equal(totals(r.scope).subtree.output, 10);
+    if (process.platform !== "win32") assert.equal(totals(r.scope).mergedPrs, 2);
+    rmSync(join(r.scope.runsDir, r.scope.runId, "leaves", "helper.sqlite"));
+    r.update("--final-json", JSON.stringify(final()));
+    r.update("--final-json", JSON.stringify(final()));
+    const db = new DatabaseSync(join(r.scope.runsDir, r.scope.runId, "run.sqlite"), { readOnly: true });
+    try {
+      assert.ok(db.prepare("SELECT ended_at FROM runs").get().ended_at);
+    } finally {
+      db.close();
+    }
+    const [done] = readRun(r.scope).runs;
+    assert.equal(Date.parse(done.ended_at), Date.parse(final().finishedAt));
+    assert.equal(done.status, "completed");
+    assert.equal(totals(r.scope).subtree.output, 10);
+  });
+
+  test("an unknown lead is reported, and rerunning init with flags fills it in", (t) => {
+    const { cwd, runsDir, env, plan, cli, reject } = fixture(t);
+    env.CLAUDE_CODE_SESSION_ID = "one";
+    env.CODEX_THREAD_ID = "two";
+    const r = plan();
+    const args = r.command("init", "--json", JSON.stringify(r.spec));
+    const first = spawnSync(process.execPath, [script, ...args, "--runs-dir", runsDir], { cwd, env, encoding: "utf8" });
+    assert.equal(first.status, 0);
+    assert.match(first.stderr, /lead session unknown/);
+    const root = () => readRun(r.scope).agents.find((a) => a.kind === "root");
+    assert.equal(root().session_id, null);
+    reject([...args, "--harness", "nope"], /unknown harness/);
+    env.CODEX_THREAD_ID = "";
+    cli(...args, "--harness", "codex");
+    assert.equal(root().session_id, null);
+    cli(...args, "--harness", "codex", "--session", "three");
+    assert.deepEqual([root().actual_harness, root().session_id], ["codex", "three"]);
+  });
+
+  test("finishing tackle leaves a joined session's run open", (t) => {
+    const { cwd, plan } = fixture(t);
+    const r = plan();
+    startRun({ ...r.scope, repo, rootAgentId: "root", cwd, workflowTag: "session-only", writePointer: false });
+    r.approve();
+    r.update("--final-json", JSON.stringify(final()));
+    assert.equal(readRun(r.scope).runs[0].ended_at, null);
   });
 
   test("default Run DB, project ID override and existing worktree paths survive resume", (t) => {

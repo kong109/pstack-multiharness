@@ -70,6 +70,19 @@ function ownershipKey(harness, path, sessionId) {
   return `file:${path}`;
 }
 
+// Reused checkouts hold one session per agent that ran there. Take the only one
+// created during this agent's own lifetime, and guess nothing when two fit.
+function sessionDuring(roots, agent) {
+  const from = Date.parse(agent?.started_at);
+  const to = agent?.finished_at ? Date.parse(agent.finished_at) : Infinity;
+  const matches = roots.filter(({ createdAt }) => {
+    const at = Date.parse(createdAt);
+    // Codex stores whole seconds.
+    return at >= Math.floor(from / 1000) * 1000 && at <= to;
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function discover(adapter, harness, context, item, queue, owned, reserved) {
   const id = item.agentId;
   const sessions =
@@ -80,7 +93,10 @@ function discover(adapter, harness, context, item, queue, owned, reserved) {
       ambient: Boolean(item.ambient),
     }) ?? [];
   const roots = sessions.filter((s) => !s.agentId);
-  let session = roots.length === 1 ? roots[0] : null;
+  let session =
+    roots.length === 1 && !roots[0].createdAt
+      ? roots[0]
+      : sessionDuring(roots, item.agent);
   if (!item.path && session) {
     const key = ownershipKey(harness, session.path, session.sessionId);
     const owner = key && owned.get(key);
@@ -167,6 +183,9 @@ function collector(options) {
     ])
   );
   const visited = new Set();
+  // One session can lead several tackle runs, one after another.
+  const [run] = data.runs;
+  const tackled = JSON.parse(run?.workflow_tags ?? "[]").includes("tackle");
 
   function collect(agentId, override = {}) {
     if (visited.has(agentId)) return;
@@ -178,12 +197,15 @@ function collector(options) {
     const cwd =
       override.cwd ?? root?.worktree ?? (isCurrent ? process.cwd() : undefined);
     const claimed = new Set();
+    const since =
+      tackled && agentId === run.root_agent_id ? run.started_at : undefined;
     const queue = [
       {
         agentId,
         path: override.transcriptPath ?? root?.transcript_path,
         sessionId: override.sessionId ?? root?.session_id,
         ambient: isCurrent,
+        agent: root,
       },
     ];
     const context = { cwd, home: options.home, env: options.env };
@@ -217,6 +239,7 @@ function collector(options) {
               agentId: id,
               sessionId,
               claimed,
+              since,
               claimedSeeded: Boolean(item.claimedSeeded),
               isFork: item.isFork,
               sessions: queue,
@@ -226,6 +249,11 @@ function collector(options) {
                 item.startedAt ?? prior?.started_at ?? root?.started_at,
             })
           : unavailable();
+      const idle =
+        result.nextCursor &&
+        !result.usageBuckets.length &&
+        !result.toolCalls.length;
+      if (since && id !== agentId && !prior && idle) continue;
       const ctx = { ...current, agentId: id, env: options.env, cwd };
       const started = record(
         "agent.started",

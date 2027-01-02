@@ -223,6 +223,7 @@ function github(repo, query, variables) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 32 * 1024 * 1024,
+      timeout: 30_000,
     })
   );
   if (result.errors?.length || !result.data?.repository)

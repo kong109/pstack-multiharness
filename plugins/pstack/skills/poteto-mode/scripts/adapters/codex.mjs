@@ -1,7 +1,14 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { files, json, parseLog, query, roleTag } from "./index.mjs";
+import {
+  files,
+  json,
+  parseLog,
+  query,
+  roleTag,
+  timestamp,
+} from "./index.mjs";
 
 export const id = "codex";
 export const capabilities = {
@@ -14,6 +21,12 @@ export const capabilities = {
   subagents: true,
   incremental: true,
 };
+
+// Subagent threads share their parent's folder but are not sessions of their own.
+function threadsIn(db, cwd) {
+  const rows = query(db, "SELECT * FROM threads WHERE cwd=?", cwd);
+  return rows.filter((row) => !String(row.source).startsWith('{"subagent"'));
+}
 
 export function locateSessions({
   cwd,
@@ -32,13 +45,20 @@ export function locateSessions({
     .reverse()) {
     const rows = sessionId
       ? query(db, "SELECT rollout_path FROM threads WHERE id=?", sessionId)
-      : query(db, "SELECT id, rollout_path FROM threads WHERE cwd=?", cwd);
+      : threadsIn(db, cwd);
     if (rows.length)
       return rows.flatMap((row) => {
         let path = row.rollout_path;
         if (!path?.match(/\.jsonl(\.zst)?$/)) return [];
         if (!existsSync(path) && existsSync(path + ".zst")) path += ".zst";
-        return [{ path, sessionId: row.id ?? sessionId }];
+        return [
+          {
+            path,
+            sessionId: row.id ?? sessionId,
+            // Only a folder search is a guess that needs checking.
+            createdAt: sessionId ? undefined : timestamp(row.created_at),
+          },
+        ];
       });
   }
   if (!sessionId) return [];

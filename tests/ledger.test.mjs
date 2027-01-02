@@ -693,6 +693,44 @@ if (process.versions.bun) {
     assert.throws(() => exportDelta({ ...ctx, limit: 0 }));
   });
 
+  test("applying a delta again writes nothing, and a later answer from GitHub wins whatever arrives last", () => {
+    const ctx = start({ startedAt: hour, updatedAt: hour });
+    const target = { runId: ctx.runId, runsDir: temp() };
+    recordUsageBucket({ ...bucket, updatedAt: hour }, ctx);
+    recordPrOutcome({ prNum: 9, state: "MERGED", mergedAt: later, fetchedAt: later, updatedAt: hour }, ctx);
+    const delta = exportDelta(ctx);
+    applyDelta({ ...target, delta });
+    const reader = new DatabaseSync(root(target));
+    try {
+      const version = () => reader.prepare("PRAGMA data_version").get().data_version;
+      const before = version();
+      applyDelta({ ...target, delta });
+      assert.equal(version(), before);
+      const stale = { ...delta.tables.pr_outcomes[0], state: "OPEN", fetched_at: hour, updated_at: "2030-01-01T00:00:00.000Z" };
+      applyDelta({ ...target, delta: { ...delta, tables: { pr_outcomes: [stale] } } });
+      assert.equal(readRun(target).pr_outcomes[0].state, "MERGED");
+      assert.equal(readRun(target).pr_outcomes[0].fetched_at, later);
+    } finally {
+      reader.close();
+    }
+  });
+
+  test("a live export leaves another process's database journal alone", () => {
+    const ctx = start();
+    const writer = new DatabaseSync(leaf(ctx));
+    try {
+      writer.exec("PRAGMA wal_autocheckpoint=0; SELECT count(*) FROM decisions");
+      recordDecision({ ...decision, decisionId: "late" }, ctx);
+      const files = [leaf(ctx), leaf(ctx) + "-wal"];
+      const before = files.map((file) => readFileSync(file));
+      assert(before[1].length > 0);
+      assert.equal(exportDelta(ctx).tables.decisions.length, 1);
+      assert.deepEqual(files.map((file) => readFileSync(file)), before);
+    } finally {
+      writer.close();
+    }
+  });
+
   test("a failed sync keeps the last successful timestamp and cursor", () => {
     const ctx = start();
     setSyncWatermark({ host: "build", lastSyncAt: hour, lastCursor: "a" }, ctx);

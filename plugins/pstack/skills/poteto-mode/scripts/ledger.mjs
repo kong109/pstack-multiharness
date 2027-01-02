@@ -278,7 +278,11 @@ const defaultLists = new Set([
 
 function conflict(name) {
   const { keys, columns } = TABLES[name];
-  const newer = `(excluded.updated_at, excluded.seq_ms) >= (${name}.updated_at, ${name}.seq_ms)`;
+  // Two syncs can overlap, so the later GitHub answer wins, not the later write.
+  const version = name === "pr_outcomes" ? ["fetched_at"] : [];
+  version.push("updated_at", "seq_ms");
+  const side = (table) => version.map((column) => `${table}.${column}`);
+  const newer = `(${side("excluded")}) >= (${side(name)})`;
   function value(column) {
     const incoming = "excluded." + column;
     if (!sharedTables.has(name)) return incoming;
@@ -297,11 +301,12 @@ function conflict(name) {
     }
     return `CASE WHEN ${newer} THEN ${prefer(incoming, current)} ELSE ${prefer(current, incoming)} END`;
   }
-  const updates = columns
-    .filter((c) => !keys.includes(c))
-    .map((c) => `${c}=${value(c)}`);
-  const where = sharedTables.has(name) ? "" : " WHERE " + newer;
-  return `ON CONFLICT (${keys}) DO UPDATE SET ${updates}${where}`;
+  const fields = columns.filter((c) => !keys.includes(c));
+  const updates = fields.map((c) => `${c}=${value(c)}`);
+  // Every write makes an open monitor page reload, so skip a row that matches.
+  const changed = `(${fields.map((c) => `${name}.${c}`)}) IS NOT (${fields.map(value)})`;
+  const where = sharedTables.has(name) ? changed : `${newer} AND ${changed}`;
+  return `ON CONFLICT (${keys}) DO UPDATE SET ${updates} WHERE ${where}`;
 }
 
 function upsert(db, name, row) {

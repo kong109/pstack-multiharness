@@ -220,7 +220,7 @@ export function currentRun(
     if (env.PSTACK_RUN === run.runId && env.PSTACK_PARENT_ID)
       run.parentId = env.PSTACK_PARENT_ID;
     if (!run.agentId) {
-      const root = ledger.readRun(run).runs[0];
+      const root = ledger.readRun(run, { only: ["runs"] }).runs[0];
       run.agentId = root?.root_agent_id;
       run.repo ??= root?.repo;
     }
@@ -385,7 +385,7 @@ function startSession(
   if (existed) {
     try {
       const existing = ledger
-        .readRun(run)
+        .readRun(run, { only: ["runs", "agents"] })
         .agents.find((agent) => agent.agent_id === run.agentId);
       if (existing?.worktree) recordWorktree = undefined;
     } catch {

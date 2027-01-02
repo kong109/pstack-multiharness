@@ -92,7 +92,12 @@ export async function captureRun(
   if (!root) return;
   const rootCtx = { ...ctx, agentId: root.agent_id };
   const known = root.session_id || root.transcript_path;
-  if (known && !run.ended_at && root.host === hostname())
+  // A GitHub sync can close the run at the landing merge, before the lander
+  // reports a later end. Collect and close again up to that end.
+  const done =
+    run.ended_at &&
+    !(Date.parse(final?.finishedAt) > Date.parse(run.ended_at));
+  if (known && !done && root.host === hostname())
     await attempt("lead usage", () =>
       collectAgent({
         ...rootCtx,
@@ -104,7 +109,7 @@ export async function captureRun(
     );
   if (syncPrs) await attempt("GitHub sync", () => syncPullRequests(ctx));
   // A run that tackle joined belongs to the session that started it.
-  if (final && !run.ended_at && run.workflow_tags === '["tackle"]')
+  if (final && !done && run.workflow_tags === '["tackle"]')
     await attempt("run close", () =>
       recordAgentFinished(
         { outcome: "merged", verdict: "merged", finishedAt: final.finishedAt },

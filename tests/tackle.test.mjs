@@ -342,7 +342,10 @@ if (process.versions.bun) {
     const open = readRun(r.scope);
     const root = open.agents.find((a) => a.kind === "root");
     assert.deepEqual([root.actual_harness, root.session_id], ["claude", session]);
-    assert.equal(open.runs[0].ended_at, null);
+    // The landing PR is already merged on GitHub, so the sync ends the run there.
+    // The lander's later report below moves the end.
+    const windows = process.platform === "win32";
+    assert.equal(open.runs[0].ended_at, windows ? null : "2026-10-14T17:00:00Z");
     assert.deepEqual(open.agents.filter((a) => a.kind === "subagent").map((a) => a.agent_id), ["helper"]);
     assert.equal(totals(r.scope).own.output, 5);
     assert.equal(totals(r.scope).subtree.output, 10);

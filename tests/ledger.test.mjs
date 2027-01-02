@@ -141,6 +141,24 @@ if (process.versions.bun) {
     assert.deepEqual(JSON.parse(readRun(ctx).runs[0].workflow_tags), ["tackle"]);
   });
 
+  test("a pointer to a runs folder from another machine falls back to this one and brings its drop-boxes along", () => {
+    const ctx = start();
+    const lane = { ...ctx, agentId: "lane" };
+    recordAgentStarted({ kind: "lane", parentId: "root" }, lane);
+    recordLaneStatus({ handle: "lane", kind: "BLOCKED", eventId: "before" }, lane);
+    recordDecision({ ...decision, decisionId: "child" }, { ...ctx, agentId: "child" });
+    const boxes = [lane, { ...ctx, agentId: "child" }].map(moveToDrop);
+    fs.renameSync(ctx.runsDir, ctx.runsDir + "-on-the-other-machine");
+    const home = temp();
+    const env = { ...process.env, HOME: home, USERPROFILE: home, PSTACK_RUN: "", PSTACK_RUNS_DIR: "", PSTACK_AGENT_ID: "lane", PSTACK_AGENT: "" };
+    execFileSync("node", [script, "status", "lane", "QUESTION", "which base?"], { cwd: ctx.worktree, env });
+    const rows = readRun({ runId: ctx.runId, runsDir: join(home, ".agents", "pstack", "runs") });
+    assert.deepEqual(rows.lane_status.map((row) => row.kind).sort(), ["BLOCKED", "QUESTION"]);
+    assert.deepEqual(rows.decisions.map((row) => row.decision_id), ["child"]);
+    assert.deepEqual(boxes.map((file) => existsSync(file)), [false, false]);
+    assert(!existsSync(ctx.runsDir));
+  });
+
   test("the root starts a versioned WAL ledger and finish preserves agent metadata", () => {
     assert.equal(sqliteAvailable(), true);
     const ctx = start({ harness: "codex", model: "gpt", effort: "high", role: "lead" });

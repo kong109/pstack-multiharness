@@ -74,12 +74,23 @@ function pointerAt(cwd) {
     if (existsSync(file)) {
       try {
         const pointer = JSON.parse(readFileSync(file, "utf8"));
-        if (pointer.v === 1 && pointer.runId) return pointer;
+        if (pointer.v === 1 && pointer.runId)
+          return { ...pointer, worktree: dir };
       } catch {
         return null;
       }
     }
     if (existsSync(join(dir, ".git")) || dirname(dir) === dir) return null;
+  }
+}
+
+// A lane's pointer can name the runs folder of the machine that launched it. A
+// folder that this process may not look at still counts as there.
+function missing(dir) {
+  try {
+    return !statSync(dir, { throwIfNoEntry: false });
+  } catch {
+    return false;
   }
 }
 
@@ -93,6 +104,8 @@ export function resolveCurrentRun({
   const current = runId || env.PSTACK_RUN || pointer?.runId;
   if (!current) return null;
   const match = current === pointer?.runId ? pointer : null;
+  const shared =
+    match?.runsDir && !missing(match.runsDir) ? match.runsDir : null;
   return {
     v: 1,
     runId: id(current),
@@ -103,8 +116,7 @@ export function resolveCurrentRun({
     parentId: match?.parentId ?? null,
     repo: match?.repo,
     host: match?.host,
-    runsDir:
-      runsDir || env.PSTACK_RUNS_DIR || match?.runsDir || defaultRoot(env),
+    runsDir: runsDir || env.PSTACK_RUNS_DIR || shared || defaultRoot(env),
   };
 }
 
@@ -679,6 +691,20 @@ function recordRow(db, name, kind, row, ctx) {
   return save(db, name, row, defaults);
 }
 
+// A lane whose pointer names a missing folder wrote to its drop-box until it
+// learned to use this machine's store. Nobody merges a lane on its own host, so
+// its next record brings the earlier ones along.
+function drainStranded(cwd, { runId, runsDir }) {
+  const pointer = pointerAt(cwd ?? process.cwd());
+  if (pointer?.runId !== runId || !pointer.runsDir || !missing(pointer.runsDir))
+    return;
+  try {
+    drainDropBoxes({ worktree: pointer.worktree, runId, runsDir });
+  } catch {
+    // A sandbox cannot write to the store. Its drop-box waits for the next one.
+  }
+}
+
 export function record(kind, payload, ctx = {}) {
   if (!sqliteAvailable()) return null;
   kind = kind.replace(/[_-]/g, ".");
@@ -715,10 +741,10 @@ export function record(kind, payload, ctx = {}) {
   };
   if (name === "sync_watermarks")
     return withDb(runDbPath(context.runId, context), write, context);
-  return withLeaf(
-    { ...context, agentId: row.agent_id, cwd: ctx.cwd ?? row.cwd },
-    write
-  );
+  const cwd = ctx.cwd ?? row.cwd;
+  const saved = withLeaf({ ...context, agentId: row.agent_id, cwd }, write);
+  drainStranded(cwd, context);
+  return saved;
 }
 
 const recorder = (kind) => (payload, ctx) => record(kind, payload, ctx);

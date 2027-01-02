@@ -448,6 +448,8 @@ export function frameAt(snapshot, at) {
           firstMergedAt: null,
           landingOpenedAt: landing?.openedAt ?? null,
           totalExpected: branchExpected.get(bKey) ?? 0,
+          lane: null,
+          waiting: [],
         });
       const entry = runBranchMap.get(bKey);
       entry.prKeys.push(pr.key);
@@ -476,28 +478,47 @@ export function frameAt(snapshot, at) {
   const working = [];
   const ended = snapshot.run.endedAt && snapshot.run.endedAt <= instant;
   for (const tr of tackleRuns) {
-    if (ended || tr.aborted) continue;
-    let startedAt = tr.startedAt;
-    for (const issue of tr.issues) {
-      const pr = [...prs.values()].find(
-        (p) =>
-          p.repo === tr.repo &&
-          p.kind !== "landing" &&
-          (p.number === issue.pr || p.issueNum === issue.number),
-      );
+    const landing = prs.get(tr.repo + "#" + tr.landingPr);
+    if (landing) landing.lane = tr.lane;
+    const waiting = [];
+    let inTurn = !ended && !tr.aborted,
+      startedAt = tr.startedAt;
+    for (const { number, title, pr: prNum } of tr.issues) {
+      let pr = null;
+      for (const p of prs.values()) {
+        if (
+          p.repo !== tr.repo ||
+          p.kind === "landing" ||
+          (p.number !== prNum && p.issueNum !== number)
+        )
+          continue;
+        p.lane = tr.lane;
+        p.issueNum ??= number;
+        p.issueTitle = title;
+        // A lane can close a PR and open another one for the same issue.
+        if (!pr || p.merged || (pr.closed && !pr.merged)) pr = p;
+      }
       if (pr?.merged) {
-        startedAt = pr.mergedAt;
+        if (inTurn) startedAt = pr.mergedAt;
         continue;
       }
-      if (!pr)
-        working.push({
-          key: tr.repo + "#" + (issue.pr ?? "issue-" + issue.number),
-          number: issue.number,
-          title: issue.title,
-          startedAt,
-        });
-      break;
+      if (pr?.closed) {
+        startedAt = pr.closedAt;
+        pr = null;
+      }
+      const issue = {
+        lane: tr.lane,
+        key: tr.repo + "#" + (prNum ?? "issue-" + number),
+        number,
+        title,
+        startedAt: inTurn && !pr ? startedAt : null,
+      };
+      if (issue.startedAt) working.push(issue);
+      waiting.push(pr ? { pr } : { issue });
+      inTurn = false;
     }
+    const branch = tr.branch && runBranchMap.get(rk(tr.repo, tr.branch));
+    if (branch) Object.assign(branch, { lane: tr.lane, waiting });
   }
 
   // Live workgraph counters and stage medians.
@@ -505,7 +526,6 @@ export function frameAt(snapshot, at) {
     gatesRunning = 0,
     waitingInRunBranch = 0,
     changesOnMain = 0;
-  const gateDurations = [];
   const openToBranch = [],
     waitingInBranch = [],
     landingToMain = [];
@@ -513,10 +533,6 @@ export function frameAt(snapshot, at) {
     for (const g of pr.gates) {
       gatesStarted++;
       if (g.result === "R" && !pr.merged && !pr.closed) gatesRunning++;
-      if (g.startedAt && g.endAt && g.result !== "R") {
-        const ms = Date.parse(g.endAt) - Date.parse(g.startedAt);
-        if (ms > 0) gateDurations.push(ms);
-      }
     }
     if (pr.inRunBranch) {
       const landing = pr.landingKey ? prs.get(pr.landingKey) : null;
@@ -564,7 +580,6 @@ export function frameAt(snapshot, at) {
     medianMs: percentile(arr, 0.5),
     p90Ms: percentile(arr, 0.9),
   });
-  const medianGateMs = percentile(gateDurations, 0.5) ?? 1800000;
 
   function usage(rows) {
     const sum = { calls: 0, unreportedFields: [], partialMissing: false };
@@ -715,7 +730,6 @@ export function frameAt(snapshot, at) {
       waitingInBranch: summarizeStage(waitingInBranch),
       landingToMain: summarizeStage(landingToMain),
     },
-    medianGateMs,
     hours: bins.map(({ buckets: b, vendorBuckets, ...slot }) => ({
       ...slot,
       tokens: usage(b),
@@ -725,6 +739,84 @@ export function frameAt(snapshot, at) {
     })),
     coordinators: attribution("coordinator"),
     writers: attribution("writer"),
+  };
+}
+
+// How full to draw a running gate. This also runs in the offline page. `full`
+// is the frame at the end of the run, so a replay knows when each gate ended.
+// A gate that is still running there fills by the typical length, never to 100%.
+export function gateClock(full) {
+  const ms = (value) => Date.parse(value);
+  const median = (list, fallback) =>
+    list.sort((a, b) => a - b)[list.length >> 1] ?? fallback;
+  const fill = (start, end, typical, now) =>
+    Number.isFinite(end)
+      ? Math.max(0, Math.min(1, (now - start) / (end - start || 1)))
+      : Math.max(0, Math.min(0.95, (now - start) / typical));
+
+  // A push starts a round of gates. Its ring fills over the whole round,
+  // because a short first check would fill it before the long one starts.
+  const rounds = new Map(),
+    roundLengths = [],
+    checkLengths = new Map();
+  for (const pr of full.prs.values()) {
+    const list = [];
+    for (const g of pr.gates) {
+      const start = ms(g.startedAt);
+      if (!Number.isFinite(start)) continue;
+      const end = g.endAt ? Math.max(start, ms(g.endAt)) : Infinity;
+      if (Number.isFinite(end) && end > start) {
+        if (!checkLengths.has(g.check)) checkLengths.set(g.check, []);
+        checkLengths.get(g.check).push(end - start);
+      }
+      if (g.isQueue) continue;
+      let round = list.at(-1);
+      if (
+        !round ||
+        round.headSha !== g.headSha ||
+        round.checks.has(g.check)
+      ) {
+        round = { headSha: g.headSha, start, end, checks: new Set() };
+        list.push(round);
+      }
+      round.checks.add(g.check);
+      round.start = Math.min(round.start, start);
+      round.end = Math.max(round.end, end);
+    }
+    for (const r of list)
+      if (Number.isFinite(r.end) && r.end > r.start)
+        roundLengths.push(r.end - r.start);
+    rounds.set(pr.key, list);
+  }
+  const typicalRound = median(roundLengths, 1800000);
+  const typicalCheck = new Map(
+    [...checkLengths].map(([check, list]) => [check, median(list)]),
+  );
+  return {
+    round(pr, now) {
+      const r = rounds.get(pr.key)?.findLast((item) => item.start <= now);
+      if (!r) return { fraction: 0, startedAt: now };
+      return {
+        fraction: fill(r.start, r.end, typicalRound, now),
+        startedAt: r.start,
+      };
+    },
+    check(pr, gate, now) {
+      const ended = full.prs
+        .get(pr.key)
+        ?.gates.find(
+          (g) =>
+            g.check === gate.check &&
+            g.headSha === gate.headSha &&
+            g.startedAt === gate.startedAt,
+        )?.endAt;
+      return fill(
+        ms(gate.startedAt),
+        ended ? ms(ended) : Infinity,
+        typicalCheck.get(gate.check) ?? typicalRound,
+        now,
+      );
+    },
   };
 }
 
@@ -742,6 +834,6 @@ export function renderWorkgraphHtml(
       liveMode ? block : "",
     )
     .replace("__CONNECT__", liveMode ? "'self'" : "'none'")
-    .replace("/*__FRAME__*/", () => frameAt.toString())
+    .replace("/*__FRAME__*/", () => frameAt + "\n" + gateClock)
     .replace("/*__SNAPSHOT__*/", () => json);
 }

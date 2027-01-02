@@ -10,7 +10,7 @@ Run [serve.mjs](scripts/serve.mjs) with Node 22.5 or newer with SQLite enabled. 
 1. Run `node <absolute skill path>/scripts/serve.mjs` in the background. Pass the user's flags. Translate a positional run ID to `--run <id>`.
 2. Open the URL after `PSTACK_MONITOR_READY` and give the user the full link, including its query string. Keep the server running. It listens on 127.0.0.1 and reuses the project's server. Use `--port 0` for a separate instance.
 3. Name the selected run and scope. The monitor starts at the calling agent, including its descendants. Use **Full run** to zoom out. The run selector switches runs.
-4. Drag the time slider back or press **Play** on a finished run. Space toggles playback. **LIVE** catches up after a pause. Select an agent, PR, or event to inspect it. **Copy CLI** copies text only.
+4. Drag the time slider back or press **Play** on a finished run. Space toggles playback. **LIVE** catches up after a pause. Point at a dot on the map to see its lane, issue, PR, state and writer, or click it to follow it. Select an agent or event to inspect it. **Copy CLI** copies text only.
 
 ## Choose a run
 

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, join } from "node:path";
+import { callerSession } from "../../../hooks/ledger-hook.mjs";
 import { files, getAdapter } from "./adapters/index.mjs";
 import {
   leafDbPath,
@@ -12,22 +13,6 @@ import {
 import { syncPullRequests } from "./ledger-github.mjs";
 import { scrubText } from "./ledger-redact.mjs";
 import { collectAgent } from "./usage.mjs";
-
-const SESSION_ENV = {
-  claude: "CLAUDE_CODE_SESSION_ID",
-  codex: "CODEX_THREAD_ID",
-};
-
-function leadSession({ harness, sessionId, env }) {
-  const found = Object.entries(SESSION_ENV).filter(
-    ([id, key]) => env[key] && (!harness || id === harness),
-  );
-  // A harness launched from another one inherits its parent's session ID.
-  if (!harness && found.length !== 1) return null;
-  harness ??= found[0][0];
-  sessionId ??= env[SESSION_ENV[harness]];
-  return sessionId ? { harness, sessionId } : null;
-}
 
 function transcriptFor({ harness, sessionId }, env) {
   // Claude files a transcript under its launch folder, which can differ from
@@ -60,12 +45,13 @@ export function identifyLead(
   if (root.session_id || root.transcript_path) return true;
   const caller = env.PSTACK_AGENT_ID || env.PSTACK_AGENT;
   if (caller && caller !== rootId) return Boolean(root.actual_harness);
-  const session = leadSession({
-    harness: harness ?? root.actual_harness ?? undefined,
-    sessionId,
-    env,
-  });
-  if (!session) return false;
+  harness ??= root.actual_harness ?? undefined;
+  const found = callerSession(env, harness);
+  const session = {
+    harness: harness ?? found?.harness,
+    sessionId: sessionId ?? found?.sessionId,
+  };
+  if (!session.harness || !session.sessionId) return false;
   recordAgentStarted(
     { ...session, transcriptPath: transcriptFor(session, env) },
     { ...ctx, agentId: rootId },

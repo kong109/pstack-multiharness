@@ -114,7 +114,10 @@ function withLanes(data, runsDir) {
     for (const [table, rows] of Object.entries(run))
       if (table !== "runs") merged[table] = [...merged[table], ...rows];
   }
-  return { data: merged, runIds: linked.map((entry) => entry.runId) };
+  return {
+    data: merged,
+    laneOf: new Map(linked.map(({ runId, handle }) => [runId, handle])),
+  };
 }
 
 export function listRuns({
@@ -449,9 +452,9 @@ export function buildSnapshot({
     throw new Error("Agent not found");
   const run = describe(data.runs[0]);
   if (repo && repo !== run.repo) throw new Error("Run not found");
-  let laneRunIds = [];
+  let laneOf = new Map();
   if (!agentId || agentId === run.rootAgentId)
-    ({ data, runIds: laneRunIds } = withLanes(data, ctx.runsDir));
+    ({ data, laneOf } = withLanes(data, ctx.runsDir));
   const events = timeline(data);
   const summary = totalsOf(data, ctx);
   const start = time(run.startedAt);
@@ -509,6 +512,11 @@ export function buildSnapshot({
     return {
       runId: tackle.run_id,
       repo: tackle.repo,
+      // A lane's own run names its branches tackle/<lane or run>/...
+      lane:
+        laneOf.get(tackle.run_id) ??
+        /^tackle\/([^/]+)\//.exec(tackle.run_branch ?? "")?.[1] ??
+        null,
       branch: tackle.run_branch || null,
       base: tackle.base_branch || null,
       startedAt: safeTime(tackle.started_at),
@@ -533,7 +541,7 @@ export function buildSnapshot({
     run,
     runs,
     tackleRuns,
-    laneRunIds,
+    laneRunIds: [...laneOf.keys()],
     fullRunAvailable: summary.agentId !== run.rootAgentId,
     startTs,
     endTs,

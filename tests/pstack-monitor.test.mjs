@@ -33,7 +33,7 @@ if (process.versions.bun) {
   const { test } = await import("node:test");
   const { startRun, record, mergeUpward } = await import(ledger);
   const { buildSnapshot, findActiveOrLatestRun, listRuns } = await import(join(scripts, "query.mjs"));
-  const { renderWorkgraphHtml, frameAt } = await import(join(scripts, "render.mjs"));
+  const { renderWorkgraphHtml, frameAt, gateClock } = await import(join(scripts, "render.mjs"));
 
   function fresh(t, overrides = {}) {
     const cwd = mkdtempSync(join(tmpdir(), "monitor-"));
@@ -202,38 +202,7 @@ if (process.versions.bun) {
 
   test("the embedded player keeps LIVE across refresh, buffers while paused, then catches up", async t => {
     const ctx = fresh(t);
-    const html = renderWorkgraphHtml(buildSnapshot(ctx), { liveMode: true });
-    const stream = {};
-    const elements = new Map();
-    class Element {
-      children = [];
-      dataset = {};
-      style = { setProperty() {} };
-      append(...nodes) { this.children.push(...nodes); }
-      replaceChildren(...nodes) { this.children = nodes; }
-      setAttribute(name, value) { this[name] = value; }
-      closest() { return this; }
-      querySelector() { return this; }
-      querySelectorAll() { return []; }
-      createTHead() { return this; }
-      createTBody() { return this; }
-      insertRow() { const row = new Element(); this.append(row); return row; }
-      insertCell() { return this.insertRow(); }
-    }
-    const get = id => {
-      if (!elements.has(id)) elements.set(id, new Element());
-      return elements.get(id);
-    };
-    get("snapshot").textContent = JSON.stringify(embedded(html));
-    let tick, now = Date.now();
-    new Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
-      document: { getElementById: get, createElement: () => new Element(), addEventListener() {} },
-      window: { addEventListener() {} }, performance: { now: () => now }, URLSearchParams, Option: Element,
-      Date: class extends Date { static now() { return now; } },
-      EventSource: class { constructor() { return stream; } },
-      fetch: async () => ({ ok: true, json: async () => buildSnapshot(ctx) }),
-      setInterval: fn => { tick = fn; },
-    });
+    const { get, stream, advance } = openPage(() => buildSnapshot(ctx));
     await stream.onopen();
     assert.equal(get("live").textContent, "LIVE");
     assert.equal(get("mode").textContent, "Following live");
@@ -241,7 +210,7 @@ if (process.versions.bun) {
     assert.equal(rows[1].children.at(-1).textContent, "not reported");
     get("play").onclick();
     const position = get("scrubber").value;
-    now += 5000;
+    advance(5000);
     record("decision", { phase: "debug", decision: "Check pause", why: "test", evidence: "events", result: "done" }, ctx);
     await stream.onmessage();
     assert.equal(get("badge").textContent, "1 new event");
@@ -249,8 +218,7 @@ if (process.versions.bun) {
     assert.ok(get("scrubber").max > position);
     get("speed").value = "60";
     get("play").onclick();
-    now += 1000;
-    tick();
+    advance(1000);
     assert.equal(get("mode").textContent, "Following live");
     assert.equal(get("badge").textContent, "");
     assert.equal(get("scrubber").value, get("scrubber").max);
@@ -348,6 +316,102 @@ if (process.versions.bun) {
     } finally {
       await reader.cancel();
     }
+  });
+
+  // Runs the page's own script on a stub document.
+  function openPage(snapshot, { liveMode = true, canvas } = {}) {
+    const html = renderWorkgraphHtml(snapshot(), { liveMode });
+    const stream = {};
+    const elements = new Map();
+    class Element {
+      children = [];
+      dataset = {};
+      style = { setProperty() {} };
+      get text() { return [this.textContent, ...this.children.map((node) => node?.text ?? node)].filter(Boolean).join(" "); }
+      append(...nodes) { this.children.push(...nodes); }
+      replaceChildren(...nodes) { this.children = nodes; }
+      remove() {}
+      setAttribute(name, value) { this[name] = value; }
+      closest() { return this; }
+      querySelector() { return this; }
+      querySelectorAll() { return []; }
+      createTHead() { return this; }
+      createTBody() { return this; }
+      insertRow() { const row = new Element(); this.append(row); return row; }
+      insertCell() { return this.insertRow(); }
+    }
+    const get = id => {
+      if (!elements.has(id)) elements.set(id, new Element());
+      return elements.get(id);
+    };
+    get("snapshot").textContent = JSON.stringify(embedded(html));
+    if (canvas) get("map").getContext = () => canvas;
+    let tick, now = Date.now();
+    new Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]).runInNewContext({
+      document: { getElementById: get, createElement: () => new Element(), addEventListener() {}, body: new Element() },
+      window: { addEventListener() {} }, performance: { now: () => now }, URLSearchParams, Option: Element,
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      Date: class extends Date { static now() { return now; } },
+      EventSource: class { constructor() { return stream; } },
+      fetch: async () => ({ ok: true, json: async () => snapshot() }),
+      setInterval: fn => { tick = fn; },
+    });
+    return { get, stream, advance(ms) { now += ms; tick?.(); } };
+  }
+
+  // Two issues in one lane: #10 went through a short gate and a long one, and
+  // #11 is halfway through its own. #12 has not started.
+  function laneWithGates(t) {
+    const ctx = fresh(t, { startedAt: time(0), updatedAt: time(0) });
+    record("tackle.run", {
+      repo: ctx.repo, baseBranch: "main", runBranch: "tackle/atlas10-a/base", startedAt: time(0), updatedAt: time(0),
+      issues: [{ number: 10, title: "Fast chart" }, { number: 11, title: "Fast axis" }, { number: 12, title: "Fast legend" }],
+    }, ctx);
+    const gates = (from) => [
+      { kind: "gate_passed", check: "quick", headSha: "a" + from, startedAt: time(from), ts: time(from + 1) },
+      { kind: "gate_passed", check: "slow", headSha: "a" + from, startedAt: time(from + 1), ts: time(from + 40) },
+    ];
+    for (const [prNum, issueNum, at] of [[101, 10, 5], [102, 11, 50]])
+      record("pr.linked", { prNum, issueNum, kind: "issue", writerAgentId: "root", ts: time(at) }, ctx);
+    record("pr.outcome", { prNum: 101, title: "perf: chart", state: "MERGED", openedAt: time(5), mergedAt: time(50), timeline: [
+      { kind: "opened", ts: time(5), baseBranch: "tackle/atlas10-a/base" }, ...gates(5), { kind: "merged", ts: time(50) }] }, ctx);
+    const [quick, slow] = gates(60);
+    record("pr.outcome", { prNum: 102, title: "perf: axis", state: "OPEN", openedAt: time(60), timeline: [
+      { kind: "opened", ts: time(60), baseBranch: "tackle/atlas10-a/base" }, quick,
+      { kind: "gate_started", check: "slow", headSha: slow.headSha, startedAt: slow.startedAt, ts: slow.startedAt }] }, ctx);
+    return ctx;
+  }
+
+  test("a gate ring fills over the whole push, and estimates a push that is still running", (t) => {
+    const snap = buildSnapshot(laneWithGates(t));
+    const clock = gateClock(frameAt(snap, snap.endTs));
+    const fill = (prNum, minute) =>
+      clock.round(frameAt(snap, time(minute)).prs.get("demo/atlas#" + prNum), Date.parse(time(minute))).fraction;
+    // The one-minute check must not fill the ring that the slow one shares.
+    assert.deepEqual([5, 6, 25, 45].map((minute) => fill(101, minute)), [0, 1 / 40, 0.5, 1]);
+    // No end yet, so the usual 40 minutes set the pace. It never looks done.
+    assert.deepEqual([60, 70, 200].map((minute) => fill(102, minute)), [0, 0.25, 0.95]);
+  });
+
+  test("pointing at a dot names its lane, issue and state", async (t) => {
+    const ctx = laneWithGates(t);
+    const nothing = () => {};
+    const canvas = new Proxy({}, { get: (_, key) => (key === "measureText" ? () => ({ width: 1 }) : nothing), set: () => true });
+    const { get, stream } = openPage(() => buildSnapshot(ctx), { canvas });
+    await stream.onopen();
+    const map = get("map");
+    const tips = new Set();
+    for (let y = 0; y < parseInt(map.style.height); y += 5)
+      for (let x = 0; x < 960; x += 5) {
+        map.onpointermove({ offsetX: x, offsetY: y });
+        if (!get("tip").hidden) tips.add(get("tip").text);
+      }
+    const tip = (issue) => [...tips].find((text) => text.includes("Issue #" + issue));
+    assert.match(tip(10), /^Fast chart Lane atlas10-a Issue #10 PR #101 PR title perf: chart Status Merged to the run branch/);
+    assert.match(tip(11), /^Fast axis Lane atlas10-a Issue #11 PR #102 PR title perf: axis Status slow running/);
+    assert.match(tip(12), /^Fast legend Lane atlas10-a Issue #12 Status Waiting for its turn/);
+    map.onpointerleave();
+    assert.equal(get("tip").hidden, true);
   });
 
   test("whole-run replay tracks running/cancelled gates, dismissed reviews, run branches, vendor tokens and stage medians", t => {

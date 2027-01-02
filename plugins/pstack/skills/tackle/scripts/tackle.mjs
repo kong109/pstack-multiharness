@@ -1589,7 +1589,9 @@ async function main([command, ...args]) {
     }
     await withRunLock(current.runsDir, runOp);
     const state = load(readRun(scope));
-    if (command === "init") {
+    // Each transition before the landing comes from the lead, so a run that
+    // missed it at init catches up. A lander can be any session.
+    if (command !== "handin" && !state.run.landing) {
       const { harness, session: sessionId } = flags;
       let known = false;
       try {
@@ -1597,7 +1599,7 @@ async function main([command, ...args]) {
       } catch (error) {
         console.error(`tackle: ${scrubText(error.message)}`);
       }
-      if (!known)
+      if (!known && command === "init")
         console.error(
           "tackle: lead session unknown, so its usage will be missing. Rerun init with --harness <id> --session <id>.",
         );

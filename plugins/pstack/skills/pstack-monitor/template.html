@@ -317,6 +317,36 @@
         cursor: pointer;
         border-radius: 6px;
       }
+      .map-wrap {
+        position: relative;
+      }
+      #tip {
+        position: absolute;
+        z-index: 5;
+        width: max-content;
+        max-width: min(320px, 90%);
+        padding: 10px 12px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--card);
+        color: var(--ink);
+        box-shadow: 0 4px 16px rgb(0 0 0 / 25%);
+        font-size: 13px;
+        pointer-events: none;
+      }
+      #tip dl {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 2px 10px;
+        margin: 6px 0 0;
+      }
+      #tip dt {
+        color: var(--muted);
+      }
+      #tip dd {
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
       .read {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -914,13 +944,17 @@
       <section class="panel">
         <h2>Replay &amp; agent tree</h2>
         <ul id="key" aria-label="Dot color by agent"></ul>
-        <canvas id="map" role="img" aria-label="Pull requests moving from work and PR gates through run branches, landing PRs, and the merge queue to main"></canvas>
+        <div class="map-wrap">
+          <canvas id="map" role="img" aria-label="Pull requests moving from work and PR gates through run branches, landing PRs, and the merge queue to main"></canvas>
+          <div id="tip" role="tooltip" hidden></div>
+        </div>
         <p class="hint" style="margin-top: 8px">
           Each circle is an issue PR; squares went straight to main. Color shows
-          the writer's model and role. A green ring or bar filling up is a
-          running gate; a red ring and number means a gate or review sent it
-          back. Hollow dots are changes a run branch is still waiting for. Click
-          any PR dot to follow it below.
+          the writer's model and role. A green ring fills while a push's gates
+          run. Until they finish, it shows an estimate from the usual time. A
+          red ring and number means a gate or review sent the PR back. Hollow
+          dots are changes a run branch is still waiting for. Point at a dot to
+          see its lane and issue, or click it to follow it below.
         </p>
         <div class="read" id="counters"></div>
         <div class="stats-inline" id="stats"></div>
@@ -1314,6 +1348,10 @@
         F: ["Main", "Done"],
       };
       const dotAnim = new Map();
+      let gates;
+      // What the last drawing put on the canvas, for the pointer to find.
+      let nodes = [];
+      let pointer = null;
       const slotCache = {
         prA: new Map(),
         branchC: new Map(),
@@ -1458,22 +1496,10 @@
         cx.fillRect(x + 34, y - 6, Math.max(10, w - 34) * f, 6);
         drawText(lab, x, y, col.ink, "600 12px");
       }
-      function gateProgress(g, nowMs, medianMs) {
-        const s = Date.parse(g.startedAt);
-        if (!Number.isFinite(s)) return 0.5;
-        if (g.endAt && g.result !== "R") {
-          const e = Date.parse(g.endAt);
-          return e > s ? Math.max(0.05, Math.min(1, (nowMs - s) / (e - s))) : 1;
-        }
-        return Math.max(
-          0.08,
-          Math.min(0.92, (nowMs - s) / Math.max(60000, medianMs)),
-        );
-      }
-
       function renderCanvas(dt) {
         if (!cx || !frame || !R.A) return;
         cx.clearRect(0, 0, W, H);
+        nodes = [];
         const TOP = 64;
         for (const k in R) {
           const r = R[k];
@@ -1527,7 +1553,7 @@
           const mergedCount = b.mergedKeys.length;
           const total = b.totalExpected;
           const labelText =
-            b.name.replace(/^tackle\/[^/]+\//, "") +
+            (b.lane || b.name.replace(/^tackle\/[^/]+\//, "")) +
             "  " +
             mergedCount +
             (total > mergedCount ? " of " + total : " so far");
@@ -1540,9 +1566,12 @@
           );
           cx.strokeStyle = col.mid;
           for (let i = mergedCount; i < total; i++) {
+            const x = R.C.x + 16 + i * sp;
             cx.beginPath();
-            cx.arc(R.C.x + 16 + i * sp, y + 20, 3.5, 0, Math.PI * 2);
+            cx.arc(x, y + 20, 3.5, 0, Math.PI * 2);
             cx.stroke();
+            const waiting = b.waiting[i - mergedCount];
+            if (waiting) nodes.push({ x, y: y + 20, ...waiting });
           }
         }
 
@@ -1557,6 +1586,7 @@
             const rows = Math.ceil(
               count / Math.max(3, Math.floor((R.E.w - 24) / 13)),
             );
+            nodes.push({ x: R.E.x + 27, y: y + 6, pr });
             drawText(
               "#" + pr.number,
               R.E.x + 11,
@@ -1575,7 +1605,7 @@
                 R.E.x + 11,
                 yy,
                 R.E.w - 24,
-                gateProgress(g, nowMs, frame.medianGateMs),
+                gates.check(pr, g, nowMs),
                 tag,
                 col.green,
               );
@@ -1589,6 +1619,7 @@
               Math.max(1, pr.kids.length) /
                 Math.max(3, Math.floor((R.D.w - 24) / 13)),
             );
+            nodes.push({ x: R.D.x + 27, y: y + 6, pr });
             drawText(
               "#" + pr.number,
               R.D.x + 11,
@@ -1601,7 +1632,7 @@
                 R.D.x + 11,
                 y + 22 + rows * 13 + 8,
                 R.D.w - 24,
-                gateProgress(pr.runningGate, nowMs, frame.medianGateMs),
+                gates.round(pr, nowMs).fraction,
                 "Gate",
                 col.green,
               );
@@ -1634,6 +1665,7 @@
           cx.arc(x, y, 5, 0, Math.PI * 2);
           cx.stroke();
           cx.lineWidth = 1;
+          nodes.push({ x, y, issue });
           if (lab)
             drawText("Issue " + issue.number, x + 12, y + 4, col.ink, "12px");
         }
@@ -1729,6 +1761,7 @@
           }
           pos.x += (target.x - pos.x) * ease;
           pos.y += (target.y - pos.y) * ease;
+          nodes.push({ x: pos.x, y: pos.y, pr });
           const wc = writerClassFor(
             frame.agents.get(pr.writer ?? pr.owner?.writer_agent_id),
           );
@@ -1736,7 +1769,7 @@
           const scale = pr.key === followedKey ? 1.45 : 1;
           const bad =
             (target.st === "A" || target.st === "B") &&
-            (pr.latestBad || pr.failed);
+            pr.latestBad;
           cx.fillStyle = fill;
           if (!pr.inRunBranch && pr.issueNum == null) {
             cx.fillRect(
@@ -1757,7 +1790,7 @@
             cx.fill();
           }
           if (target.g) {
-            const frac = gateProgress(target.g, nowMs, frame.medianGateMs);
+            const frac = gates.round(pr, nowMs).fraction;
             cx.strokeStyle = col.green;
             cx.lineWidth = 2.5;
             cx.beginPath();
@@ -1789,25 +1822,107 @@
           }
         }
         snapPos = false;
+        if (pointer) renderTip();
       }
+
+      function nodeAt(x, y, radius) {
+        let best = null,
+          dist = radius ** 2;
+        for (const node of nodes) {
+          const d = (node.x - x) ** 2 + (node.y - y) ** 2;
+          if (d < dist) {
+            dist = d;
+            best = node;
+          }
+        }
+        return best;
+      }
+
+      function prStatus(pr, since) {
+        const landing = pr.landingKey ? frame.prs.get(pr.landingKey) : null;
+        if (pr.landedAt && Date.parse(pr.landedAt) <= playhead)
+          return "On main for " + since(pr.landedAt);
+        if (pr.merged)
+          return landing?.openedAt && Date.parse(landing.openedAt) <= playhead
+            ? "In landing PR #" + landing.number
+            : "Merged to the run branch " + since(pr.mergedAt) + " ago";
+        if (pr.runningGate)
+          return (
+            (pr.runningGate.check || "Gate") +
+            " running, " +
+            since(gates.round(pr, playhead).startedAt) +
+            " since this push's gates started"
+          );
+        if (pr.queued) return "In the merge queue";
+        if (pr.latestBad) return "Sent back by a gate or a review";
+        return "PR open, no gate running";
+      }
+
+      function nodeDetails({ pr, issue }) {
+        const since = (from) =>
+          durMs(Math.max(0, playhead - new Date(from).getTime()));
+        if (issue)
+          return {
+            title: issue.title || "Issue " + issue.number,
+            rows: [
+              ["Lane", issue.lane],
+              ["Issue", "#" + issue.number],
+              [
+                "Status",
+                issue.startedAt
+                  ? "In work for " + since(issue.startedAt)
+                  : "Waiting for its turn in the lane",
+              ],
+            ],
+          };
+        const writer = frame.agents.get(pr.writer ?? pr.owner?.writer_agent_id);
+        return {
+          title: pr.issueTitle || pr.title || "PR #" + pr.number,
+          rows: [
+            ["Lane", pr.lane],
+            ["Issue", pr.issueNum && "#" + pr.issueNum],
+            [pr.kind === "landing" ? "Landing PR" : "PR", "#" + pr.number],
+            ["PR title", pr.issueTitle && pr.title],
+            ["Carries", pr.kind === "landing" && pr.kids.length + " changes"],
+            ["Status", prStatus(pr, since)],
+            ["Opened", pr.openedAt && since(pr.openedAt) + " ago"],
+            ["Writer", writer && writerClassFor(writer).label],
+          ],
+        };
+      }
+
+      function renderTip() {
+        const tip = $("tip");
+        const node = pointer && nodeAt(pointer.x, pointer.y, 14);
+        tip.hidden = !node;
+        if (!node) return;
+        const { title, rows } = nodeDetails(node);
+        const list = el("dl");
+        for (const [name, value] of rows)
+          if (value) list.append(el("dt", name), el("dd", value));
+        tip.replaceChildren(el("strong", title), list);
+        const right = node.x + 16;
+        tip.style.left =
+          (right + tip.offsetWidth > W
+            ? Math.max(0, node.x - 16 - tip.offsetWidth)
+            : right) + "px";
+        tip.style.top = node.y + 12 + "px";
+      }
+      cv.onpointermove = (e) => {
+        pointer = { x: e.offsetX, y: e.offsetY };
+        renderTip();
+      };
+      cv.onpointerleave = () => {
+        pointer = null;
+        renderTip();
+      };
 
       cv.onclick = (e) => {
         if (!cv.getBoundingClientRect) return;
-        const b = cv.getBoundingClientRect(),
-          x = e.clientX - b.left,
-          y = e.clientY - b.top;
-        let best = null,
-          dist = 400;
-        for (const [key, pos] of dotAnim) {
-          if (!frame.prs.has(key)) continue;
-          const d = (pos.x - x) ** 2 + (pos.y - y) ** 2;
-          if (d < dist) {
-            dist = d;
-            best = key;
-          }
-        }
-        if (best) {
-          followPr(best, true);
+        const b = cv.getBoundingClientRect();
+        const node = nodeAt(e.clientX - b.left, e.clientY - b.top, 20);
+        if (node?.pr) {
+          followPr(node.pr.key, true);
           $("follow").scrollIntoView?.({ behavior: "smooth" });
         }
       };
@@ -3045,6 +3160,7 @@
         const key = focused?.dataset?.key ?? focused?.textContent;
         const owner = focused?.closest?.("#timeline,#tree,#detail");
         fullFrame = frameAt(snapshot, end());
+        gates = gateClock(fullFrame);
         assignStableSlots(fullFrame);
         if (!W) resizeCanvas();
         frame = frameAt(snapshot, playhead);

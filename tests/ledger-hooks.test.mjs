@@ -68,6 +68,7 @@ if (process.versions.bun) {
       PSTACK_PANES_DIR: join(dir, "panes"),
       PSTACK_SESSION_HOOK: "on",
       CODEX_THREAD_ID: "",
+      CLAUDE_CODE_SESSION_ID: "",
       CODEX_HOME: join(dir, ".codex"),
       CLAUDE_PLUGIN_ROOT: plugin,
       CLAUDE_PROJECT_DIR: cwd,
@@ -946,6 +947,35 @@ if (process.versions.bun) {
         (a) => a.agent_id === t3Out.clientRequestId && a.parent_id === rootId,
       ),
     );
+  });
+
+  test("a pane joins its lead's tackle run, not another session's run in the same checkout", async (t) => {
+    const f = fixture(t);
+    const start = (runId, harness, sessionId, minutesAgo, extra = {}) => {
+      const startedAt = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+      const run = ledger.startRun({
+        runId,
+        runsDir: f.runsDir,
+        cwd: f.dir,
+        worktree: f.dir,
+        workflowTag: "session-only",
+        writePointer: false,
+        startedAt,
+        ...extra,
+      });
+      ledger.recordAgentStarted({ harness, sessionId, startedAt }, run);
+      ledger.mergeUpward(run);
+    };
+    start("tackle-run", "claude", "lead", 30, { workflowTag: "tackle" });
+    start("lead-chat", "claude", "lead", 5);
+    start("stray", "agy", "other", 1, { worktree: f.cwd });
+    for (const session of ["claude", undefined]) {
+      const deps = mux(f);
+      deps.env.CLAUDE_CODE_SESSION_ID = "lead";
+      await panes.launch({ ...launchOptions(f), session }, deps);
+      assert.equal(deps.pane.env.PSTACK_RUN, "tackle-run");
+      await panes.close("seat", {}, deps);
+    }
   });
 
   test("two hookless panes launched from one checkout share a single lazily started run", async (t) => {

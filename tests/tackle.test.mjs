@@ -384,6 +384,31 @@ if (process.versions.bun) {
     assert.deepEqual([root().actual_harness, root().session_id], ["codex", "three"]);
   });
 
+  test("a run that started without its lead learns it at the lead's next transition, never from an owner or the lander", (t) => {
+    const { env, plan } = fixture(t);
+    const learned = (runId, act) => {
+      const r = plan(runId);
+      env.CLAUDE_CODE_SESSION_ID = "";
+      r.init();
+      act(r);
+      return readRun(r.scope).agents.find((a) => a.kind === "root").session_id;
+    };
+    const as = (session, ...acts) => {
+      env.CLAUDE_CODE_SESSION_ID = session;
+      for (const act of acts) act();
+    };
+    assert.equal(learned("owner", (r) => as("owner", r.send)), null);
+    assert.equal(learned("lead", (r) => { r.send(); as("lead", r.verdict); }), "lead");
+    const landed = (r) => {
+      r.send();
+      r.verdict();
+      r.update(...merge());
+      r.update("--landing-json", JSON.stringify(landing()));
+      as("lander", () => r.update("--final-json", JSON.stringify(final())));
+    };
+    assert.equal(learned("landed", landed), null);
+  });
+
   test("finishing tackle leaves a joined session's run open", (t) => {
     const { cwd, plan } = fixture(t);
     const r = plan();

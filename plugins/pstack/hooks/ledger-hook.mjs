@@ -15,6 +15,10 @@ import { pathToFileURL } from "node:url";
 
 const HOOKLESS = new Set(["grok", "kimi", "dsh", "freehand", "prime"]);
 const SESSION_DISCOVERY_MS = 24 * 3600 * 1000;
+const SESSION_ENV = {
+  claude: "CLAUDE_CODE_SESSION_ID",
+  codex: "CODEX_THREAD_ID",
+};
 let SqliteDatabase;
 
 function validId(value) {
@@ -63,6 +67,18 @@ function sameWorktree(stored, target) {
   return worktreeKey(canon) === target;
 }
 
+// The session that runs this command, if its harness exports one. A harness
+// launched from another inherits that one's variable, so two are ambiguous
+// unless the caller names its harness.
+export function callerSession(env, harness) {
+  const found = Object.entries(SESSION_ENV).filter(
+    ([id, key]) => env[key] && (!harness || id === harness),
+  );
+  if (found.length !== 1) return null;
+  const [id, key] = found[0];
+  return { harness: id, sessionId: env[key] };
+}
+
 function findActiveSessionRun(
   runsDir,
   { cwd, harness, sessionId, byWorktree = false } = {},
@@ -104,7 +120,7 @@ function findActiveSessionRun(
       const row = db
         .prepare(
           `SELECT r.run_id, r.root_agent_id, r.repo, r.host, r.status,
-                  r.ended_at, r.updated_at, a.actual_harness, a.session_id,
+                  r.ended_at, r.updated_at, r.workflow_tags, a.actual_harness, a.session_id,
                   a.worktree, a.finished_at, a.updated_at AS agent_updated_at
            FROM runs r
            JOIN agents a ON a.agent_id = r.root_agent_id
@@ -135,8 +151,14 @@ function findActiveSessionRun(
       const sameHarness =
         !harness || !row.actual_harness || row.actual_harness === harness;
       if (sessionId && row.session_id === sessionId && sameHarness) {
-        if (!bestSession || stamp > bestSession.stamp) {
-          bestSession = { run: candidate, stamp };
+        // A tackle lead also has a plain session run. Its panes work for tackle.
+        const tackle = /"tackle"/.test(row.workflow_tags) ? 1 : 0;
+        if (
+          !bestSession ||
+          tackle > bestSession.tackle ||
+          (tackle === bestSession.tackle && stamp > bestSession.stamp)
+        ) {
+          bestSession = { run: candidate, stamp, tackle };
         }
       }
       if (
@@ -209,7 +231,7 @@ export function currentRun(
     const found = findActiveSessionRun(defaultRunsDir(env), {
       cwd,
       harness,
-      sessionId: sessionId || env.CODEX_THREAD_ID || undefined,
+      sessionId: sessionId || callerSession(env, harness)?.sessionId,
       byWorktree: true,
     });
     if (found) return found;

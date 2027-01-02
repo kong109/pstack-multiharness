@@ -295,6 +295,9 @@ function assess(meta, rounds) {
   };
 }
 
+const readTackle = (scope) =>
+  readRun(scope, { only: ["runs", "tackle_runs", "tackle_rounds", "pr_links"] });
+
 function load({ tackle_runs: [row], tackle_rounds: rows }) {
   if (!row)
     fail(
@@ -520,6 +523,58 @@ function saveRun(ctx, run, priorRow) {
   );
 }
 
+// What changed between two states of a run, as rows for its timeline.
+function transitions(run, next, { tackle_runs: [saved], tackle_rounds: rows }) {
+  const found = [];
+  const add = (kind, issueNum, round, payload) =>
+    found.push({ kind, issueNum, round, payload });
+  const count = (n) =>
+    rows.filter((row) => row.kind === "handin" && row.issue_num === n).length;
+  for (const [i, { number, merged, resets }] of next.issues.entries()) {
+    const before = run.issues[i];
+    if (merged && !before.merged) add("merge", number, count(number), merged);
+    for (const round of (resets ?? []).slice(before.resets?.length ?? 0))
+      add("reset", number, round, {});
+  }
+  if (next.abort && !isDeepStrictEqual(next.abort, run.abort))
+    add("abort", next.abort.issue, count(next.abort.issue), {
+      reason: next.abort.reason,
+    });
+
+  const was = run.landing?.blocked;
+  const is = next.landing?.blocked;
+  if (isDeepStrictEqual(was, is)) return found;
+  const blocks = rows.filter((r) => r.kind === "block" || r.kind === "unblock");
+  const last = Math.max(0, ...blocks.map((row) => row.round));
+  const has = (kind) =>
+    blocks.some((row) => row.kind === kind && row.round === last);
+  const open = has("block") && !has("unblock");
+  // An older version leaves no rows, so there can be a block without one.
+  if (was && is && !open) return found;
+  const kind = is ? "block" : "unblock";
+  // A row newer than the saved run is from an attempt that failed to save it.
+  const retried = blocks.find(
+    (row) => row.kind === kind && row.ts > saved.updated_at,
+  );
+  const round = retried?.round ?? (was && open ? last : last + 1);
+  add(kind, 0, round, is ? { reason: is.reason } : {});
+  return found;
+}
+
+// A row that is already there keeps its time.
+function recordTransitions(ctx, run, next, data) {
+  for (const row of transitions(run, next, data)) {
+    const prior = data.tackle_rounds.find(
+      (r) =>
+        r.kind === row.kind &&
+        r.issue_num === row.issueNum &&
+        r.round === row.round,
+    );
+    if (prior?.payload_json !== scrubJson(row.payload))
+      recorded(recordTackleRound({ ...row, ts: prior?.ts }, ctx));
+  }
+}
+
 function linkTacklePr(
   ctx,
   data,
@@ -565,6 +620,16 @@ function linkTacklePr(
   );
 }
 
+// The run that launched this one: the one this shell works for, or the one
+// that the worktree's pointer names.
+function launcherOf(runId) {
+  const { PSTACK_RUN, ...env } = process.env;
+  const launcher = [resolveCurrentRun(), resolveCurrentRun({ env })].find(
+    (run) => run && run.runId !== runId,
+  );
+  return launcher && { runId: launcher.runId, agentId: launcher.agentId };
+}
+
 function init(scope, data, spec) {
   need(spec, "init");
   const { runId } = scope;
@@ -601,14 +666,15 @@ function init(scope, data, spec) {
       writePointer: false,
     }),
   );
-  if (run.projectId !== undefined)
+  const launcher = launcherOf(runId);
+  if (run.projectId !== undefined || launcher)
     recorded(
       recordTackleRound(
         {
           issueNum: 0,
           round: 0,
           kind: "meta",
-          payload: { projectId: run.projectId },
+          payload: { projectId: run.projectId, launcher },
         },
         ctx,
       ),
@@ -816,7 +882,7 @@ async function queue(repo, runsDir) {
     if (!probe.ok) continue;
     if (probe.repo && probe.repo.toLowerCase() !== repo.toLowerCase()) continue;
     try {
-      const data = readRun({ runId, runsDir });
+      const data = readTackle({ runId, runsDir });
       const row = data.tackle_runs[0];
       if (
         !row ||
@@ -1524,7 +1590,7 @@ async function main([command, ...args]) {
       ? input(flags)
       : undefined;
     const runOp = () => {
-      const data = readRun(scope);
+      const data = readTackle(scope);
       if (command === "init") {
         init(scope, data, payload);
         return;
@@ -1549,6 +1615,7 @@ async function main([command, ...args]) {
           wrote = true;
         }
         if (!isDeepStrictEqual(run, state.run)) {
+          recordTransitions(ctx, state.run, run, data);
           saveRun(ctx, run, data.tackle_runs[0]);
           wrote = true;
         }
@@ -1568,7 +1635,7 @@ async function main([command, ...args]) {
       if (flags.harness && !getAdapter(flags.harness))
         fail("init", `unknown harness "${flags.harness}"`);
       // Validate before creating runsDir so rejected specs leave no directory behind.
-      const pre = readRun(scope);
+      const pre = readTackle(scope);
       if (!pre.tackle_runs.length) {
         need(payload, "init");
         const candidate = { runId, ...payload };
@@ -1588,7 +1655,7 @@ async function main([command, ...args]) {
       }
     }
     await withRunLock(current.runsDir, runOp);
-    const state = load(readRun(scope));
+    const state = load(readTackle(scope));
     // Each transition before the landing comes from the lead, so a run that
     // missed it at init catches up. A lander can be any session.
     if (command !== "handin" && !state.run.landing) {
@@ -1624,7 +1691,7 @@ async function main([command, ...args]) {
       : await queue(target, runsDir);
   }
   const scope = scopeFor(target, root);
-  const state = load(readRun(scope));
+  const state = load(readTackle(scope));
   if (command === "status") return status(state);
   const dir = dirname(runDbPath(scope.runId, scope));
   const out = resolve(flags.out ?? join(dir, "presentation.html"));

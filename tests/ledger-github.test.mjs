@@ -19,7 +19,8 @@ if (process.versions.bun) {
   const script = fileURLToPath(new URL("ledger-github.mjs", scripts));
   const { linkPullRequest, syncPullRequests, pullRequestTotals } = await import(new URL("ledger-github.mjs", scripts));
   const {
-    startRun, recordAgentStarted, recordAgentFinished, recordUsageBucket, readRun, totals, runDbPath, record,
+    startRun, recordAgentStarted, recordAgentFinished, recordUsageBucket, readRun, totals, runDbPath, leafDbPath, record,
+    applyDelta, exportDelta,
   } = await import(new URL("ledger.mjs", scripts));
   const { evaluateFlake, formatMarker } = await import(new URL("flake.mjs", scripts));
   const repo = "org/demo";
@@ -540,5 +541,75 @@ printf . >> "${marker}"
     const db = new DatabaseSync(runDbPath(ctx.runId, ctx), { readOnly: true });
     t.after(() => db.close());
     assert.ok(db.prepare("SELECT 1 FROM agents WHERE agent_id='late'").get(), "run.sqlite holds every agent");
+  });
+
+  test("a run copied from another host ends with its landing, also when only its lead had finished", async (t) => {
+    const source = start(t, { workflowTag: "tackle" });
+    record("tackle.run", { repo, runBranch: "tackle/x/base", startedAt: at(0), issues: [{ number: 5 }], landing: { pr: 2 } }, source);
+    linkPullRequest({ ...source, prNum: 2, kind: "landing" });
+    const landed = { title: "Land", state: "MERGED", openedAt: at(10), mergedAt: at(20), closedAt: at(20) };
+    const copyOf = (change = () => {}) => {
+      const ctx = { runId: source.runId, runsDir: mkdtempSync(join(source.cwd, "copy-")), cwd: source.cwd };
+      const delta = exportDelta(source);
+      change(delta.tables);
+      applyDelta({ ...ctx, delta });
+      return ctx;
+    };
+    const end = (ctx) => { const [run] = readRun(ctx).runs; return [run.status, run.ended_at, run.repo]; };
+    const copy = copyOf();
+    await sync(copy, landed);
+    assert.deepEqual(end(copy), ["completed", at(20), repo]);
+    assert.equal(readRun(copy).agents[0].kind, "root");
+
+    const half = copyOf((tables) => Object.assign(tables.agents[0], { finished_at: at(20), outcome: "merged", verdict: "merged" }));
+    await sync(half, landed);
+    assert.deepEqual(end(half), ["completed", at(20), repo]);
+
+    // The source still has the run open and sends its header again, stamped later.
+    const later = exportDelta(source);
+    for (const row of later.tables.runs) Object.assign(row, { updated_at: "2030-01-01T00:00:00.000Z", seq_ms: Date.parse("2030-01-01") });
+    applyDelta({ ...copy, delta: { ...later, tables: { runs: later.tables.runs } } });
+    assert.equal(end(copy)[0], "active");
+    await sync(copy, landed);
+    assert.deepEqual(end(copy), ["completed", at(20), repo]);
+
+    const joined = copyOf((tables) => { tables.runs[0].workflow_tags = '["session-only","tackle"]'; });
+    await sync(joined, landed);
+    assert.deepEqual(end(joined), ["active", null, repo]);
+  });
+
+  test("one unreadable PR and a failed flake lookup are reported and stop nothing else", async (t) => {
+    const ctx = start(t, { workflowTag: "tackle" });
+    record("tackle.run", { repo, runBranch: "tackle/x/base", startedAt: at(0), issues: [{ number: 5 }], landing: { pr: 3 } }, ctx);
+    for (const prNum of [1, 2, 3]) linkPullRequest({ ...ctx, prNum });
+    await assert.rejects(sync(ctx, null, {
+      fetchPr({ prNum }) {
+        if (prNum === 1) throw new Error("offline");
+        if (prNum === 2) return { state: "OPEN", openedAt: at(1), gates: [{ check: "build", conclusion: "FAILURE", ts: at(2) }] };
+        return merged;
+      },
+      fetchFlakes() { throw new Error("no flake list"); },
+    }), /org\/demo#1: offline.*org\/demo.*no flake list/);
+    assert.deepEqual(cached(ctx).map((pr) => [pr.pr_num, pr.state, pr.gate_failed]), [[2, "OPEN", 1], [3, "MERGED", 0]]);
+    assert.equal(readRun(ctx).runs[0].ended_at, merged.mergedAt);
+  });
+
+  test("a sync without news writes nothing, and each answer carries the time of its own request", async (t) => {
+    const ctx = start(t);
+    for (const prNum of [1, 2]) linkPullRequest({ ...ctx, prNum });
+    let minute = 30;
+    const now = () => at(minute++);
+    const open = { title: "token=abc", state: "OPEN", openedAt: at(1), gates: [{ check: "build", conclusion: "FAILURE", ts: at(2) }] };
+    await sync(ctx, open, { now });
+    assert.deepEqual(cached(ctx).map((pr) => pr.fetched_at), [at(30), at(31)]);
+    const files = [runDbPath(ctx.runId, ctx), leafDbPath(ctx.runId, "root", ctx)];
+    const readers = files.map((file) => new DatabaseSync(file));
+    t.after(() => readers.forEach((db) => db.close()));
+    const versions = () => readers.map((db) => db.prepare("PRAGMA data_version").get().data_version);
+    const before = versions();
+    await sync(ctx, open, { now });
+    assert.deepEqual(versions(), before);
+    await sync(ctx, { ...open, title: "New title" }, { now });
+    assert.deepEqual(cached(ctx).map((pr) => pr.title), ["New title", "New title"]);
   });
 }

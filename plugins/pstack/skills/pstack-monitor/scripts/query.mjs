@@ -193,7 +193,9 @@ function linkedRuns(data, runsDir) {
   );
   if (!lanes.size) return [];
   const started = [...lanes].map(([handle, lane]) => [handle, lane.started_at]);
-  return laneRuns(runsDir, JSON.stringify(started), (file, read) =>
+  const { run_id: runId, ended_at: endedAt } = data.runs[0];
+  const launcher = JSON.stringify({ runId, endedAt, lanes: started });
+  return laneRuns(runsDir, launcher, (file, read) =>
     keepHeader("lane\0" + file, [file], read),
   )
     .filter((run) => run.runId !== data.runs[0].run_id)

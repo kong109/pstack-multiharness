@@ -338,7 +338,7 @@ if (process.versions.bun) {
     };
   }
 
-  test("a stalled cursor on a later page preserves the previous poll and a retry finishes", async (t) => {
+  test("a stalled cursor on a later page keeps the applied page and the last success, and a retry finishes", async (t) => {
     const local = controller(t);
     const remote = store(t);
     events(remote, "jobs", "build");
@@ -357,10 +357,12 @@ if (process.versions.bun) {
     assert.equal(failure.status, "unreachable");
     assert.equal(failure.pages, 1);
     assert.match(failure.error, /cursor did not advance/);
-    assert.equal(wm(local, "build").last_cursor, since);
+    assert.equal(wm(local, "build").last_cursor, cursor);
     assert.equal(wm(local, "build").last_sync_at, at);
     const [retry] = await pullRemote({ ...options, ioFor: () => io });
     assert.equal(retry.status, "ok", retry.error);
+    for (const table of ["tool_calls", "errors", "decisions", "lane_status"])
+      assert.deepEqual(readRun(local)[table], readRun(remote)[table]);
     assert.equal(totals(local).subtree.input, 14);
     assert.deepEqual(totals(local).missingHosts, []);
     assert.equal(wm(local, "build").last_cursor, exportDelta(remote).cursor);
@@ -394,7 +396,6 @@ if (process.versions.bun) {
       assert.match(result.error, expected);
       assert.equal(result.leavesArchived, 0);
       assert.equal(wm(local, "build").last_sync_at, null);
-      assert.equal(wm(local, "build").last_cursor, null);
       assert.equal(existsSync(leaf(local, "safe")), false);
       assert.equal(existsSync(join(dirname(root(local)), "evil.sqlite")), false);
       assert.ok(!readdirSync(dirname(leaf(local, "safe"))).some((name) => name.includes(".tmp")));
@@ -454,25 +455,91 @@ if (process.versions.bun) {
     assert.deepEqual(JSON.parse(cli("--host", "local").stdout), []);
   });
 
-  test("pullLanes copies each remote lane's own tackle run and reports a host it cannot reach", async (t) => {
+  test("a row that lands in a file the export already read arrives with the next pull", async (t) => {
+    for (const ledgerInstalled of [true, false]) {
+      const local = controller(t);
+      const remote = store(t);
+      if (ledgerInstalled) installScripts(remote);
+      const now = () => new Date().toISOString();
+      const write = (agentId, callId, updatedAt) => record("tool.call",
+        { callId, toolName: "test", status: "pass", ts: updatedAt, updatedAt }, { ...remote, agentId });
+      write("a", "early", at);
+      const late = now();
+      write("b", "seen", now());
+      const options = { ...local, hosts: ["build"], ioFor: () => driver(remote) };
+      const [first] = await pullRemote(options);
+      assert.equal(first.status, "ok", first.error);
+      // Agent a stamped this row before b did, but saved it after the export read a's file.
+      write("a", "late", late);
+      const [second] = await pullRemote(options);
+      assert.equal(second.status, "ok", second.error);
+      assert.deepEqual(readRun(local).tool_calls.map((row) => row.call_id), ["early", "late", "seen"]);
+    }
+  });
+
+  test("a pull that fails keeps another pull's later success, its own cursor and the last success time", async (t) => {
     const local = controller(t);
     const remote = store(t);
+    events(remote, "jobs", "build");
+    const io = driver(remote);
+    const options = { ...local, hosts: ["build"] };
+    let other;
+    const [failure] = await pullRemote({
+      ...options,
+      async ioFor() {
+        [other] = await pullRemote({ ...options, ioFor: () => io });
+        throw new Error("connect timed out");
+      },
+    });
+    assert.equal(other.status, "ok", other.error);
+    assert.equal(failure.status, "unreachable");
+    const row = wm(local, "build");
+    assert.deepEqual([row.status, row.error, row.last_sync_at], ["ok", null, other.lastSyncAt]);
+    assert.equal(row.last_cursor, exportDelta(remote).cursor);
+    await pullRemote({ ...options, ioFor() { throw new Error("connect timed out"); } });
+    const down = wm(local, "build");
+    assert.deepEqual([down.status, down.last_sync_at, down.last_cursor], ["unreachable", other.lastSyncAt, row.last_cursor]);
+  });
+
+  test("a copied run pulls from the host it came from, also when that host gave the run its name", async (t) => {
+    const remote = startRun({ ...store(t), host: "build", rootAgentId: "worker", startedAt: at, updatedAt: at, writePointer: false });
+    const copy = store(t);
+    const options = { ...copy, hosts: ["build"], ioFor: () => driver(remote) };
+    assert.equal((await pullRemote(options))[0].status, "ok");
+    record("lane.status", { eventId: "news", handle: "x", kind: "BLOCKED" }, remote);
+    const [again] = await pullRemote(options);
+    assert.equal(again?.status, "ok");
+    assert.equal(readRun(copy).lane_status.length, 1);
+    assert.deepEqual(await pullRemote({ ...options, hosts: ["local", hostname()] }), []);
+  });
+
+  function laneStore(t) {
+    const local = controller(t);
     const lane = (handle, host) =>
       record("agent.started", { parentId: "lead", kind: "lane", host, lane: handle, ts: at, updatedAt: at },
         { ...local, agentId: handle, host });
+    return { local, lane };
+  }
+
+  function tackle(ctx, id, handle, { startedAt = newer, launcher, landing } = {}) {
+    const run = startRun({ runId: id, runsDir: ctx.runsDir, rootAgentId: id + "-lead", worktree: "/work/" + handle,
+      repo: "demo/atlas", startedAt, updatedAt: startedAt, workflowTag: "tackle", writePointer: false });
+    record("tackle.run", { repo: "demo/atlas", runBranch: id, startedAt, issues: [{ number: 7 }], landing }, run);
+    if (launcher) record("tackle.round", { issueNum: 0, round: 0, kind: "meta", payload: { launcher } }, run);
+    mergeDb(leaf(run, run.agentId), root(run));
+    return run;
+  }
+
+  test("pullLanes copies each remote lane's own tackle run and reports a host it cannot reach", async (t) => {
+    const { local, lane } = laneStore(t);
+    const remote = store(t);
     lane("atlas1-a", "build");
     lane("atlas2-b", "down");
     lane("atlas3-c", "mac");
-    const tackle = (ctx, id, handle, startedAt) => {
-      const run = startRun({ runId: id, runsDir: ctx.runsDir, rootAgentId: id + "-lead", worktree: "/work/" + handle,
-        repo: "demo/atlas", startedAt, updatedAt: startedAt, writePointer: false });
-      record("tackle.run", { repo: "demo/atlas", runBranch: id, startedAt, issues: [{ number: 7 }] }, run);
-      mergeDb(leaf(run, run.agentId), root(run));
-    };
-    tackle(remote, "mine", "atlas1-a", newer);
-    tackle(remote, "before-the-lane", "atlas1-a", "2025-12-01T00:00:00.000Z");
-    tackle(remote, "other", "atlas9-z", newer);
-    tackle(local, "here", "atlas3-c", newer);
+    tackle(remote, "mine", "atlas1-a");
+    tackle(remote, "before-the-lane", "atlas1-a", { startedAt: "2025-12-01T00:00:00.000Z" });
+    tackle(remote, "other", "atlas9-z");
+    tackle(local, "here", "atlas3-c");
 
     const synced = [];
     const results = await pullLanes({
@@ -484,12 +551,106 @@ if (process.versions.bun) {
       },
     });
     assert.deepEqual(results.map((r) => [r.host, r.runId, r.status]).sort(),
-      [["build", "mine", "ok"], ["down", undefined, "unreachable"]]);
+      [["build", "mine", "ok"], ["down", "demo", "unreachable"]]);
     assert.equal(readRun({ ...local, runId: "mine" }).tackle_runs.length, 1);
     assert.deepEqual(readdirSync(local.runsDir).filter((f) => ["other", "before-the-lane"].includes(f)), []);
     assert.deepEqual(synced.sort(), ["demo", "here", "mine"]);
     assert.equal(wm(local, "build").status, "ok");
     assert.equal(wm(local, "down").status, "unreachable");
+  });
+
+  test("pullLanes refreshes a copied run from its source and the wave's own records from its lanes' hosts", async (t) => {
+    const { local, lane } = laneStore(t);
+    lane("atlas1-a", "build");
+    lane("atlas2-b", "bare");
+    const remote = store(t);
+    const mine = tackle(remote, "mine", "atlas1-a");
+    record("lane.status", { eventId: "q1", handle: "atlas1-a", kind: "QUESTION" }, { ...remote, agentId: "atlas1-a" });
+    const hosts = { build: driver(remote), bare: driver(store(t)) };
+    const options = { runsDir: local.runsDir, syncPrs() {}, ioFor: (host) => hosts[host] };
+    const results = await pullLanes({ ...options, runId });
+    assert.deepEqual(results.map((r) => [r.runId, r.host, r.status]).sort(), [["demo", "build", "ok"], ["mine", "build", "ok"]]);
+    assert.equal(readRun(local).lane_status[0].kind, "QUESTION");
+    assert.equal(readRun(local).runs[0].root_agent_id, "lead");
+    assert.equal(wm(local, "bare").status, "ok");
+    assert.equal(hosts.bare.calls.length, 1);
+
+    record("lane.status", { eventId: "b1", handle: "atlas1-a", kind: "BLOCKED" }, mine);
+    hosts.build.calls.length = 0;
+    const [copy] = await pullLanes({ ...options, runId: "mine" });
+    assert.deepEqual([copy.runId, copy.host, copy.status], ["mine", "build", "ok"]);
+    assert.equal(readRun({ runsDir: local.runsDir, runId: "mine" }).lane_status[0].kind, "BLOCKED");
+    assert.ok(!hosts.build.calls.some((args) => args.includes("collect-run")));
+  });
+
+  test("a failed copy marks its host, and every failure is in the JSON that the command prints", async (t) => {
+    const { local, lane } = laneStore(t);
+    lane("atlas1-a", "build");
+    lane("atlas2-b", "build");
+    const remote = store(t);
+    tackle(remote, "good", "atlas1-a");
+    tackle(remote, "bad", "atlas2-b");
+    const io = driver(remote);
+    const flaky = { exec: (argv, opts) => argv.includes("bad") && !argv.at(-1).includes("lanes")
+      ? { code: 1, stderr: "disk image is malformed" } : io.exec(argv, opts) };
+    const pull = (host) => pullLanes({ ...local, ioFor: () => host, syncPrs({ runId: id }) { if (id === "good") throw new Error("gh offline"); } });
+    const results = await pull(flaky);
+    assert.deepEqual(results.map((r) => [r.runId, r.host, r.status, r.error]).sort(), [
+      ["bad", "build", "unreachable", "disk image is malformed"],
+      ["good", undefined, "sync-failed", "gh offline"],
+      ["good", "build", "ok", null],
+    ]);
+    assert.deepEqual([wm(local, "build").status, wm(local, "build").error], ["unreachable", "disk image is malformed"]);
+    await pull(io);
+    assert.equal(wm(local, "build").status, "ok");
+
+    mkdirSync(join(local.runsDir, "empty path"));
+    record("pr.linked", { prNum: 1, repo: "demo/atlas" }, { ...local, runId: "good" });
+    const printed = spawnSync(process.execPath, [ledger, "pull", "--lanes", "--json", "--run", runId, "--runs-dir", local.runsDir],
+      { encoding: "utf8", cwd: local.runsDir, env: { ...process.env, PATH: join(local.runsDir, "empty path"), PSTACK_RUN: "", PSTACK_RUNS_DIR: "" } });
+    assert.equal(printed.status, 0, printed.stderr);
+    const failures = JSON.parse(printed.stdout);
+    assert.deepEqual(failures.map((r) => [r.runId, r.host, r.status]), [["demo", "build", "unreachable"], ["good", undefined, "sync-failed"]]);
+    assert.ok(failures.every((r) => r.error));
+  });
+
+  test("a lane finds its own tackle run by the recorded launcher, or else by name within the launching run's time", async (t) => {
+    const { local, lane } = laneStore(t);
+    lane("atlas1-a", "mac");
+    lane("atlas2-b", "mac");
+    const after = "2026-01-03T00:00:00.000Z";
+    record("agent.finished", { finishedAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z" }, { ...local, agentId: "lead" });
+    tackle(local, "named", "atlas1-a");
+    tackle(local, "reused-later", "atlas1-a", { startedAt: after });
+    tackle(local, "reused-by-another", "atlas1-a", { launcher: { runId: "wave-2", agentId: "atlas1-a" } });
+    tackle(local, "linked-late", "atlas1-a", { startedAt: after, launcher: { runId, agentId: "atlas1-a" } });
+    tackle(local, "linked-elsewhere", "other-folder", { launcher: { runId, agentId: "atlas2-b" } });
+    const synced = [];
+    await pullLanes({ ...local, syncPrs: ({ runId: id }) => synced.push(id) });
+    assert.deepEqual(synced.sort(), ["demo", "linked-elsewhere", "linked-late", "named"]);
+  });
+
+  test("one pullLanes call asks GitHub once for a pull request or flake list that several runs need", async (t) => {
+    const { local, lane } = laneStore(t);
+    for (const handle of ["atlas1-a", "atlas2-b"]) {
+      lane(handle, "mac");
+      const run = tackle(local, "run-" + handle, handle);
+      record("pr.linked", { prNum: 1, repo: "demo/atlas" }, run);
+    }
+    const asked = [];
+    const results = await pullLanes({
+      ...local,
+      fetchPr(ref) {
+        asked.push(ref.prNum);
+        return { title: "Fix", state: "OPEN", openedAt: at, gates: [{ check: "build", conclusion: "FAILURE", ts: newer }] };
+      },
+      fetchFlakes(repo) { asked.push(repo); return []; },
+    });
+    assert.deepEqual(results, []);
+    assert.deepEqual(asked, [1, "demo/atlas"]);
+    const [a, b] = ["run-atlas1-a", "run-atlas2-b"].map((id) => readRun({ runsDir: local.runsDir, runId: id }).pr_outcomes[0]);
+    assert.equal(a.gate_failed, 1);
+    assert.equal(a.fetched_at, b.fetched_at);
   });
 
   test("oversized live delta pages automatically halve limit under a capped stdout stream", async (t) => {

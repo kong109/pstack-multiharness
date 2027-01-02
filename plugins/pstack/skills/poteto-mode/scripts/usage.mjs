@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   getAdapter,
   issueTag,
+  query,
   roleTag,
   unavailable,
 } from "./adapters/index.mjs";
@@ -164,12 +166,51 @@ function linkChildren(queue, id, launches) {
   }
 }
 
+// The next tackle run that this session leads takes over from its start.
+function nextRunStart({ runId, runsDir }, { started_at }, { session_id }) {
+  if (!session_id) return Infinity;
+  const startedAt = Date.parse(started_at);
+  const starts = readdirSync(runsDir, { withFileTypes: true }).flatMap(
+    (entry) => {
+      const file = join(runsDir, entry.name, "run.sqlite");
+      const stat =
+        entry.isDirectory() &&
+        entry.name !== runId &&
+        statSync(file, { throwIfNoEntry: false });
+      // A file that last changed before this run started is an older run.
+      if (!(stat?.mtimeMs >= startedAt)) return [];
+      return query(
+        file,
+        `SELECT r.started_at FROM runs r JOIN tackle_runs t USING (run_id)
+         JOIN agents a ON a.agent_id = r.root_agent_id WHERE a.session_id = ?`,
+        session_id
+      ).map((row) => Date.parse(row.started_at));
+    }
+  );
+  return Math.min(...starts.filter((start) => start > startedAt));
+}
+
+// The end of a tackle run's share of its lead's session. A run that tackle
+// joined belongs to that whole session, so it has no such end.
+function shareEnd(current, run, root, finishedAt) {
+  if (run.workflow_tags !== '["tackle"]') return;
+  const end = Math.max(
+    Date.parse(run.ended_at) || 0,
+    Date.parse(finishedAt) || 0
+  );
+  const until = Math.min(end || Infinity, nextRunStart(current, run, root) - 1);
+  return until === Infinity ? undefined : new Date(until).toISOString();
+}
+
 function collector(options) {
   if (!sqliteAvailable()) return;
   const current = resolveCurrentRun(options);
   if (!current) return;
   const { runId, runsDir } = current;
-  const data = readRun({ runId, runsDir });
+  const data = readRun(
+    { runId, runsDir },
+    { only: ["runs", "agents", "ingest_cursors"] }
+  );
   const agents = new Map(data.agents.map((a) => [a.agent_id, a]));
   const currentAgentId = current.agentId ?? data.runs[0]?.root_agent_id;
   const owned = new Map();
@@ -202,8 +243,11 @@ function collector(options) {
     const cwd =
       override.cwd ?? root?.worktree ?? (isCurrent ? process.cwd() : undefined);
     const claimed = new Set();
-    const since =
-      tackled && agentId === run.root_agent_id ? run.started_at : undefined;
+    const leads = tackled && root && agentId === run.root_agent_id;
+    const since = leads ? run.started_at : undefined;
+    const until = leads
+      ? shareEnd(current, run, root, options.finishedAt)
+      : undefined;
     const queue = [
       {
         agentId,
@@ -245,6 +289,7 @@ function collector(options) {
               sessionId,
               claimed,
               since,
+              until,
               claimedSeeded: Boolean(item.claimedSeeded),
               isFork: item.isFork,
               sessions: queue,
@@ -257,7 +302,9 @@ function collector(options) {
       const idle =
         result.nextCursor &&
         !result.usageBuckets.length &&
-        !result.toolCalls.length;
+        !result.toolCalls.length &&
+        !result.errors.length &&
+        !result.subagents.length;
       if (since && id !== agentId && !prior && idle) continue;
       const ctx = { ...current, agentId: id, env: options.env, cwd };
       const started = record(
@@ -281,7 +328,9 @@ function collector(options) {
       );
       persist(result, ctx, path, started ?? prior, cursor);
       const finishedAt =
-        item.meta?.finished === true && result.nextCursor?.extra.ts;
+        item.meta?.finished === true &&
+        !result.clipped &&
+        result.nextCursor?.extra.ts;
       if (finishedAt && finishedAt !== prior?.finished_at)
         record("agent.finished", { finishedAt }, ctx);
       if (id === agentId)

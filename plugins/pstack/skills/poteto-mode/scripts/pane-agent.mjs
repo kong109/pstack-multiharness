@@ -404,7 +404,7 @@ async function finishPane(state, deps, verdict, path = state.worktree?.path) {
     });
     if (drained.includes(ctx.agentId)) await flush();
     const collectDescendants = () => {
-      const { agents } = ledger.readRun(ctx);
+      const { agents } = ledger.readRun(ctx, { only: ["runs", "agents"] });
       const descendants = new Set();
       let grew = true;
       while (grew) {
@@ -442,15 +442,22 @@ async function finishPane(state, deps, verdict, path = state.worktree?.path) {
       }
     }
     const pane = agents.find((row) => row.agent_id === ctx.agentId);
-    if (!pane?.finished_at || (verdict && pane.verdict !== verdict)) {
-      const outcome =
-        verdict ??
-        (existsSync(join(state.run, "result.md")) ? "done" : "closed");
+    const resultAt = stamp(join(state.run, "result.md"));
+    const outcome = verdict ?? (resultAt === null ? "closed" : "done");
+    const recorded = Date.parse(pane?.finished_at) || 0;
+    const end =
+      outcome === "done" && resultAt !== null
+        ? Math.max(Math.trunc(resultAt), recorded)
+        : Date.now();
+    // A pane that outlasts one wait still works. A pane can also deliver
+    // another result after a later message, and then its end moves there.
+    const changed = verdict && pane?.verdict !== verdict;
+    const later = verdict === "done" && end > recorded;
+    if (verdict !== "timeout" && (!recorded || changed || later))
       ledger.recordAgentFinished(
-        { outcome, verdict: outcome, finishedAt: new Date().toISOString() },
+        { outcome, verdict: outcome, finishedAt: new Date(end).toISOString() },
         ctx
       );
-    }
     // collectAgent can discover new native descendants. Their records live
     // in separate leaves, so rolling up the pane alone would miss them.
     for (const childId of descendants) {

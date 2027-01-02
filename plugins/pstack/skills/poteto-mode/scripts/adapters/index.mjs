@@ -181,7 +181,7 @@ export function preview(value) {
 
 const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
 
-function events(path, ctx, state) {
+function events(path, ctx, state, until) {
   const buckets = new Map(state.buckets);
   const pending = new Map(state.pending);
   const calls = new Map(),
@@ -190,7 +190,9 @@ function events(path, ctx, state) {
   const launches = new Map(state.launches);
   // A session can predate the run it leads. Earlier records still advance the
   // parser's running totals, but they are not the run's work.
-  const early = (ts) => ctx.since && Date.parse(ts) < Date.parse(ctx.since);
+  const outside = (ts) =>
+    Date.parse(ts) < Date.parse(ctx.since) ||
+    Date.parse(ts) > Date.parse(until);
   return {
     state,
     observe(model, effort) {
@@ -201,7 +203,7 @@ function events(path, ctx, state) {
       const model = u.model ?? state.model ?? ctx.model ?? "";
       const effort = u.effort ?? state.effort ?? ctx.effort ?? "";
       const ts = timestamp(u.ts, this.ts);
-      if (early(ts)) return;
+      if (outside(ts)) return;
       const hour = ts.slice(0, 13) + ":00:00.000Z";
       const key = JSON.stringify([model, effort, hour]);
       const b = buckets.get(key) ?? {
@@ -237,7 +239,7 @@ function events(path, ctx, state) {
         transcriptRef: this.ref,
       };
       pending.set(callId, call);
-      if (!early(call.ts)) calls.set(callId, call);
+      if (!outside(call.ts)) calls.set(callId, call);
     },
     hasPending(id) {
       return pending.has(String(id));
@@ -252,7 +254,7 @@ function events(path, ctx, state) {
           transcriptRef: this.ref,
         };
       pending.delete(callId);
-      if (early(call.ts)) return;
+      if (outside(call.ts)) return;
       const bad = failed || (Number.isInteger(exitCode) && exitCode !== 0);
       const errorPreview = bad ? preview(message) || "Tool failed" : null;
       const elapsed = Date.parse(this.ts) - Date.parse(call.ts);
@@ -266,7 +268,7 @@ function events(path, ctx, state) {
       if (bad) this.error(errorPreview, "tool", callId);
     },
     error(message, category = "harness", toolCallId) {
-      if (early(this.ts)) return;
+      if (outside(this.ts)) return;
       const errorId = toolCallId
         ? "tool:" + toolCallId
         : category + ":" + this.ref;
@@ -281,7 +283,8 @@ function events(path, ctx, state) {
     },
     spawn(child) {
       const key = child.agentId ?? child.toolUseId;
-      if (key && !early(this.ts)) launches.set(key, { startedAt: this.ts, ...child });
+      if (key && !outside(this.ts))
+        launches.set(key, { startedAt: this.ts, ...child });
     },
     result(byteOffset) {
       state.buckets = [...buckets];
@@ -324,6 +327,8 @@ export function unavailable() {
 
 // JSON exports and database views replace their contents. Append-only logs
 // commit the byte after the last complete record, including its LF if present.
+// A log stops before the first record dated after `ctx.until`, so that a later
+// end can continue from there. `clipped` says that it did.
 export function parseLog(path, cursor, ctx, visit, { snapshot } = {}) {
   const full = snapshot || path.endsWith(".json");
   let offset = full ? 0 : (cursor?.byteOffset ?? cursor?.byte_offset ?? 0);
@@ -356,20 +361,22 @@ export function parseLog(path, cursor, ctx, visit, { snapshot } = {}) {
     ? ((typeof prior === "string" ? json(prior) : structuredClone(prior)) ?? {})
     : {};
   delete state.source;
-  const log = events(path, ctx, state);
+  const log = events(path, ctx, state, full ? ctx.until : undefined);
   if (offset) log.messageId = cursor?.lastMessageId ?? cursor?.last_message_id;
+  const dated = (row) =>
+    timestamp(
+      row?.timestamp ??
+        row?.ts ??
+        row?.created_at ??
+        row?.recorded_at ??
+        row?.time?.created
+    );
   function accept(row, ref) {
     if (!row || typeof row !== "object") return;
     log.ref = String(ref);
     // An undated record belongs with the one before it, not with the start.
-    log.ts = state.ts = timestamp(
-      row.timestamp ??
-        row.ts ??
-        row.created_at ??
-        row.recorded_at ??
-        row.time?.created,
-      state.ts ?? ctx.startedAt ?? "1970-01-01T00:00:00.000Z"
-    );
+    log.ts = state.ts =
+      dated(row) ?? state.ts ?? ctx.startedAt ?? "1970-01-01T00:00:00.000Z";
     visit(row, log);
   }
   if (full) {
@@ -377,13 +384,16 @@ export function parseLog(path, cursor, ctx, visit, { snapshot } = {}) {
     return log.result(data?.length ?? 0);
   }
   let start = 0;
+  let clipped = false;
   while (start < data.length) {
     const lf = data.indexOf(10, start);
     const line = data.toString("utf8", start, lf < 0 ? data.length : lf);
     const row = json(line);
     if (lf < 0 && row === undefined) break;
+    clipped = Date.parse(dated(row)) > Date.parse(ctx.until);
+    if (clipped) break;
     accept(row, offset + start);
     start = lf < 0 ? data.length : lf + 1;
   }
-  return log.result(offset + start);
+  return { ...log.result(offset + start), clipped };
 }

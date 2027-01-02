@@ -414,7 +414,31 @@ export function frameAt(snapshot, at) {
   }
   const isDefaultBase = (name) =>
     !name || defaultBases.has(String(name).toLowerCase());
+  // One entry per lane, from its start until its landing PR merges.
   const runBranchMap = new Map();
+  function runBranch(repo, name) {
+    const key = rk(repo, name);
+    if (!runBranchMap.has(key)) {
+      const landing = landingByBranch.get(key);
+      runBranchMap.set(key, {
+        key,
+        name,
+        repo,
+        startedAt: null,
+        landedAt: landing?.mergedAt ?? null,
+        landingKey: landing?.key ?? null,
+        prKeys: [],
+        mergedKeys: [],
+        totalExpected: branchExpected.get(key) ?? 0,
+        lane: null,
+        stopped: null,
+        waiting: [],
+      });
+    }
+    return runBranchMap.get(key);
+  }
+  for (const tr of tackleRuns)
+    if (tr.branch) runBranch(tr.repo, tr.branch).startedAt = tr.startedAt;
   for (const pr of prs.values()) {
     pr.failed = causes.some((cause) => pr.failures[cause]);
     if (pr.kind === "landing") continue;
@@ -432,35 +456,17 @@ export function frameAt(snapshot, at) {
     }
     pr.inRunBranch = Boolean(pr.baseBranch && !isDefaultBase(pr.baseBranch));
     if (pr.inRunBranch) {
-      const bKey = rk(pr.repo, pr.baseBranch);
-      const landing = landingByBranch.get(bKey) ?? null;
+      const entry = runBranch(pr.repo, pr.baseBranch);
+      const landing = prs.get(entry.landingKey);
       if (landing) {
         pr.landingKey = landing.key;
         if (pr.merged) landing.kids.push(pr.key);
       }
-      if (!runBranchMap.has(bKey))
-        runBranchMap.set(bKey, {
-          name: pr.baseBranch,
-          repo: pr.repo,
-          landingKey: landing?.key ?? null,
-          prKeys: [],
-          mergedKeys: [],
-          firstMergedAt: null,
-          landingOpenedAt: landing?.openedAt ?? null,
-          totalExpected: branchExpected.get(bKey) ?? 0,
-          lane: null,
-          waiting: [],
-        });
-      const entry = runBranchMap.get(bKey);
+      pr.row = entry.key;
+      if (pr.openedAt && !(entry.startedAt <= pr.openedAt))
+        entry.startedAt = pr.openedAt;
       entry.prKeys.push(pr.key);
-      if (pr.merged) {
-        entry.mergedKeys.push(pr.key);
-        if (
-          pr.mergedAt &&
-          (!entry.firstMergedAt || pr.mergedAt < entry.firstMergedAt)
-        )
-          entry.firstMergedAt = pr.mergedAt;
-      }
+      if (pr.merged) entry.mergedKeys.push(pr.key);
       entry.totalExpected = Math.max(entry.totalExpected, entry.prKeys.length);
     }
   }
@@ -468,6 +474,7 @@ export function frameAt(snapshot, at) {
     if (pr.inRunBranch) {
       const landing = pr.landingKey ? prs.get(pr.landingKey) : null;
       pr.landedAt = pr.merged && landing?.merged ? landing.mergedAt : null;
+      if (landing) landing.row = pr.row;
     } else {
       pr.landedAt = pr.merged ? pr.mergedAt : null;
     }
@@ -478,10 +485,11 @@ export function frameAt(snapshot, at) {
   const working = [];
   const ended = snapshot.run.endedAt && snapshot.run.endedAt <= instant;
   for (const tr of tackleRuns) {
+    const branch = tr.branch && runBranchMap.get(rk(tr.repo, tr.branch));
     const landing = prs.get(tr.repo + "#" + tr.landingPr);
-    if (landing) landing.lane = tr.lane;
+    if (landing) Object.assign(landing, { lane: tr.lane, row: branch?.key });
     const waiting = [];
-    let inTurn = !ended && !tr.aborted,
+    let inTurn = !ended && !tr.stopped,
       startedAt = tr.startedAt;
     for (const { number, title, pr: prNum } of tr.issues) {
       let pr = null;
@@ -508,6 +516,7 @@ export function frameAt(snapshot, at) {
       }
       const issue = {
         lane: tr.lane,
+        row: branch?.key,
         key: tr.repo + "#" + (prNum ?? "issue-" + number),
         number,
         title,
@@ -517,8 +526,8 @@ export function frameAt(snapshot, at) {
       waiting.push(pr ? { pr } : { issue });
       inTurn = false;
     }
-    const branch = tr.branch && runBranchMap.get(rk(tr.repo, tr.branch));
-    if (branch) Object.assign(branch, { lane: tr.lane, waiting });
+    if (branch)
+      Object.assign(branch, { lane: tr.lane, stopped: tr.stopped, waiting });
   }
 
   // Live workgraph counters and stage medians.

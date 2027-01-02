@@ -94,7 +94,8 @@ function listLeaves(runDir) {
 
 // Each lane's tackle run has its own run ID on the lane's host. Its root agent
 // works in the lane's worktree, whose folder name is the lane handle.
-export function laneRuns(runsDir, lanes) {
+// A caller that asks often can keep what `read` returned for an unchanged file.
+export function laneRuns(runsDir, lanes, keep = (file, read) => read()) {
   const { DatabaseSync } = require("node:sqlite");
   const { existsSync, readdirSync } = require("node:fs");
   const { join, resolve } = require("node:path");
@@ -105,30 +106,33 @@ export function laneRuns(runsDir, lanes) {
   const started = new Map(JSON.parse(lanes));
   const found = [];
   if (!existsSync(runsDir)) return found;
+  function read(file) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      db.exec("PRAGMA trusted_schema=OFF");
+      return db
+        .prepare(
+          `SELECT a.worktree, t.started_at, t.updated_at FROM tackle_runs t
+           JOIN runs r USING (run_id)
+           JOIN agents a ON a.agent_id = r.root_agent_id`
+        )
+        .get();
+    } finally {
+      db.close();
+    }
+  }
   for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
     const file = join(runsDir, entry.name, "run.sqlite");
     if (!entry.isDirectory() || !existsSync(file)) continue;
     try {
-      const db = new DatabaseSync(file, { readOnly: true });
-      try {
-        db.exec("PRAGMA trusted_schema=OFF");
-        const row = db
-          .prepare(
-            `SELECT a.worktree, t.started_at, t.updated_at FROM tackle_runs t
-             JOIN runs r USING (run_id)
-             JOIN agents a ON a.agent_id = r.root_agent_id`
-          )
-          .get();
-        const handle = row?.worktree?.split(/[\\/]/).at(-1);
-        if (Date.parse(row?.started_at) >= Date.parse(started.get(handle)))
-          found.push({
-            runId: entry.name,
-            handle,
-            updatedAt: row.updated_at,
-          });
-      } finally {
-        db.close();
-      }
+      const row = keep(file, () => read(file));
+      const handle = row?.worktree?.split(/[\\/]/).at(-1);
+      if (Date.parse(row?.started_at) >= Date.parse(started.get(handle)))
+        found.push({
+          runId: entry.name,
+          handle,
+          updatedAt: row.updated_at,
+        });
     } catch {
       // One damaged or older run must not hide the others.
     }

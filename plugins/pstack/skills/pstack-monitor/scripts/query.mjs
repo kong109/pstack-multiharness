@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   agentDbPath,
@@ -31,11 +31,71 @@ function safeTime(value, fallback) {
   return null;
 }
 
+// The databases that hold a run: the run, a scoped agent, and every live leaf.
+export function runFiles({ runId, agentId, runsDir }) {
+  const root = runDbPath(runId, { runsDir });
+  const leaves = join(dirname(root), "leaves");
+  const live = existsSync(leaves) ? readdirSync(leaves) : [];
+  return [
+    root,
+    ...(agentId ? [agentDbPath(runId, agentId, { runsDir })] : []),
+    ...live
+      .filter((name) => name.endsWith(".sqlite"))
+      .sort()
+      .map((name) => join(leaves, name)),
+  ];
+}
+
+// Changes whenever one of these databases, or its write-ahead log, does.
+export function fileVersion(files) {
+  return files
+    .flatMap((file) => [file, file + "-wal"])
+    .map((path) => {
+      const stat = statSync(path, { throwIfNoEntry: false });
+      return stat?.size
+        ? [path, stat.ino, stat.size, stat.mtimeMs].join(":")
+        : "";
+    })
+    .join("|");
+}
+
+// A page asks again every few seconds while most runs have long stopped
+// changing. Keep what was read from a set of files until one of them changes.
+function keeper(limit) {
+  const kept = new Map();
+  return (key, files, read) => {
+    const version = fileVersion(files);
+    const prior = kept.get(key);
+    const entry =
+      prior?.version === version ? prior : { version, value: read() };
+    kept.delete(key);
+    kept.set(key, entry);
+    if (kept.size > limit) kept.delete(kept.keys().next().value);
+    return entry.value;
+  };
+}
+const keepRun = keeper(32),
+  keepHeader = keeper(4000);
+
+// A run's rows and its sorted events. Callers share them, so never change them.
+function loadRun({ runId, agentId, runsDir, parentId }) {
+  const ctx = { runId, agentId, runsDir };
+  const key = [runsDir, runId, agentId, parentId].join("\0");
+  return keepRun(key, runFiles(ctx), () => {
+    const data = readRun(ctx);
+    if (!data) return null;
+    const rootId = data.runs[0]?.root_agent_id;
+    const root = data.agents.find((agent) => agent.agent_id === rootId);
+    if (root && parentId) root.parent_id ??= parentId;
+    return { data, events: timeline(data) };
+  });
+}
+
 function existingAgentScope(runId, candidate, runsDir) {
   if (!candidate) return undefined;
   try {
-    const data = readRun({ runId, runsDir });
-    if (data?.agents?.some((a) => a.agent_id === candidate)) return candidate;
+    const { data } = loadRun({ runId, runsDir });
+    if (data.agents.some((a) => a.agent_id === candidate)) return candidate;
   } catch {
     // Fall back to full run when an inherited agent ID is not recorded yet.
   }
@@ -81,42 +141,62 @@ function linkedRuns(data, runsDir) {
   );
   if (!lanes.size) return [];
   const started = [...lanes].map(([handle, lane]) => [handle, lane.started_at]);
-  return laneRuns(runsDir, JSON.stringify(started))
+  return laneRuns(runsDir, JSON.stringify(started), (file, read) =>
+    keepHeader("lane\0" + file, [file], read),
+  )
     .filter((run) => run.runId !== data.runs[0].run_id)
     .map((run) => ({ ...run, lane: lanes.get(run.handle) }));
 }
 
 export function laneRunIds({ runId, runsDir }) {
-  return linkedRuns(readRun({ runId, runsDir }), runsDir).map(
+  return linkedRuns(loadRun({ runId, runsDir }).data, runsDir).map(
     (run) => run.runId,
   );
 }
 
-function withLanes(data, runsDir) {
-  const merged = { ...data };
+const byTime = (a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0);
+
+// Adds the runs of this run's lanes to its rows and events.
+function withLanes({ data, events }, runsDir) {
   // A lane that started over has several tackle runs. Keep the one updated last.
   const latest = new Map();
   for (const run of linkedRuns(data, runsDir)) {
     const prior = latest.get(run.handle);
     if (!prior || run.updatedAt > prior.updatedAt) latest.set(run.handle, run);
   }
-  const linked = [...latest.values()];
-  for (const { runId, lane } of linked) {
-    const run = readRun({ runId, runsDir });
-    const rootId = run.runs[0].root_agent_id;
-    const root = run.agents.find((agent) => agent.agent_id === rootId);
+  const laneOf = new Map(),
+    countedTwice = new Set(),
+    runs = [];
+  for (const { runId, handle, lane } of latest.values()) {
+    const run = loadRun({ runId, runsDir, parentId: lane.agent_id });
+    const rootId = run.data.runs[0].root_agent_id;
+    const root = run.data.agents.find((agent) => agent.agent_id === rootId);
     // The lane and its tackle lead can be one session, counted once.
     if (root.session_id && root.session_id === lane.session_id)
-      merged.usage_buckets = merged.usage_buckets.filter(
-        (row) => row.agent_id !== lane.agent_id,
-      );
-    root.parent_id ??= lane.agent_id;
-    for (const [table, rows] of Object.entries(run))
-      if (table !== "runs") merged[table] = [...merged[table], ...rows];
+      countedTwice.add(lane.agent_id);
+    laneOf.set(runId, handle);
+    runs.push(run);
   }
+  if (!runs.length) return { data, events, laneOf };
+  const merged = {
+    ...data,
+    usage_buckets: data.usage_buckets.filter(
+      (row) => !countedTwice.has(row.agent_id),
+    ),
+  };
+  for (const table of Object.keys(data))
+    if (table !== "runs")
+      merged[table] = merged[table].concat(
+        ...runs.map((run) => run.data[table]),
+      );
+  const own = events.filter(
+    (event) =>
+      event.type !== "usage.bucket" || !countedTwice.has(event.data.agent_id),
+  );
   return {
     data: merged,
-    laneOf: new Map(linked.map(({ runId, handle }) => [runId, handle])),
+    events: own.concat(...runs.map((run) => run.events)).sort(byTime),
+    laneOf,
   };
 }
 
@@ -134,12 +214,14 @@ export function listRuns({
   for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
     if (!entry.isDirectory() || !/^[\w.-]+$/.test(entry.name)) continue;
     const runId = entry.name;
+    const header = (file) =>
+      keepHeader("run\0" + file, [file], () => runHeader(file, runId));
     try {
-      const root = runHeader(runDbPath(runId, { runsDir }), runId);
+      const root = header(runDbPath(runId, { runsDir }));
       if (!root) continue;
       const leaf =
         root.root_agent_id &&
-        runHeader(leafDbPath(runId, root.root_agent_id, { runsDir }), runId);
+        header(leafDbPath(runId, root.root_agent_id, { runsDir }));
       const run = describe(
         leaf && leaf.updated_at >= root.updated_at ? leaf : root,
       );
@@ -202,10 +284,9 @@ export function findActiveOrLatestRun({
     runs.find(
       (run) =>
         run.active &&
-        linkedRuns(
-          readRun({ runId: run.runId, runsDir: directory }),
-          directory,
-        ).some((linked) => linked.runId === newest.runId),
+        laneRunIds({ runId: run.runId, runsDir: directory }).includes(
+          newest.runId,
+        ),
     );
   const latest = launcher || newest;
   return latest
@@ -226,9 +307,6 @@ export function findActiveOrLatestRun({
 }
 
 const eventTables = {
-  usage_buckets: "usage.bucket",
-  tool_calls: "tool.call",
-  errors: "error",
   hook_events: "hook.event",
   issue_synopses: "issue.synopsis",
   pr_links: "pr.linked",
@@ -252,11 +330,22 @@ function spentAt(bucket, endedAt) {
 
 function timeline(data) {
   const events = [];
+  const endedAt = data.runs[0]?.ended_at;
+  const transcripts = new Map(
+    data.agents.map((agent) => [agent.agent_id, agent.transcript_path]),
+  );
   function add(type, ts, record) {
     const { seq_ms, updated_at, ...fields } = record;
     const iso = safeTime(ts, updated_at);
     if (!iso) return;
     events.push({ ts: iso, type, data: fields });
+  }
+  // Nine in ten events are tool calls, so send only what says something.
+  function addCall({ call_id, run_id, ts, transcript_path, ...call }) {
+    const known = transcripts.get(call.agent_id) === transcript_path;
+    add("tool.call", ts, { ...call, ...(!known && { transcript_path }) });
+    const { data } = events.at(-1);
+    for (const key in data) if (data[key] == null) delete data[key];
   }
   for (const row of data.agents) {
     const { finished_at, outcome, verdict, ...start } = row;
@@ -269,16 +358,16 @@ function timeline(data) {
         verdict,
       });
   }
-  for (const [table, type] of Object.entries(eventTables)) {
-    for (const row of data[table])
-      add(
-        type,
-        table === "usage_buckets"
-          ? spentAt(row, data.runs[0].ended_at)
-          : (row.ts ?? row.updated_at),
-        row,
-      );
-  }
+  for (const row of data.usage_buckets)
+    add("usage.bucket", spentAt(row, endedAt), row);
+  for (const row of data.tool_calls) addCall(row);
+  // A failed call is also stored as an error. Its tool call already shows it.
+  const calls = new Set(data.tool_calls.map((call) => call.call_id));
+  for (const row of data.errors)
+    if (row.category !== "tool" || !calls.has(row.tool_call_id))
+      add("error", row.ts, row);
+  for (const [table, type] of Object.entries(eventTables))
+    for (const row of data[table]) add(type, row.ts ?? row.updated_at, row);
   for (const row of data.pr_outcomes) {
     const {
       repo,
@@ -342,7 +431,7 @@ function timeline(data) {
       kind: "summary",
     });
   }
-  return events.sort((a, b) => a.ts.localeCompare(b.ts));
+  return events.sort(byTime);
 }
 
 function commandsFor(event, agents, ctx) {
@@ -444,9 +533,10 @@ export function buildSnapshot({
   includeAll,
 } = {}) {
   const ctx = { runId, agentId, runsDir: resolve(runsDir) };
-  let data = readRun(ctx);
-  if (!data)
+  const loaded = loadRun(ctx);
+  if (!loaded)
     throw new Error("Use Node 22.5 or newer with node:sqlite enabled.");
+  let { data, events } = loaded;
   if (!data.runs.length) throw new Error("Run not found");
   if (agentId && !data.agents.some((a) => a.agent_id === agentId))
     throw new Error("Agent not found");
@@ -454,8 +544,7 @@ export function buildSnapshot({
   if (repo && repo !== run.repo) throw new Error("Run not found");
   let laneOf = new Map();
   if (!agentId || agentId === run.rootAgentId)
-    ({ data, laneOf } = withLanes(data, ctx.runsDir));
-  const events = timeline(data);
+    ({ data, events, laneOf } = withLanes(loaded, ctx.runsDir));
   const summary = totalsOf(data, ctx);
   const start = time(run.startedAt);
   const end = time(
@@ -490,25 +579,19 @@ export function buildSnapshot({
       .filter((link) => link.issue_num != null)
       .map((link) => [link.repo + "#" + link.issue_num, link.pr_num]),
   );
+  const parsed = (json) => {
+    try {
+      return JSON.parse(json);
+    } catch {
+      return null;
+    }
+  };
   const tackleRuns = (data.tackle_runs ?? []).map((tackle) => {
-    let issues = [],
-      landing = null,
-      final = null;
-    try {
-      issues = JSON.parse(tackle.issues_json ?? "[]");
-    } catch {
-      issues = [];
-    }
-    try {
-      landing = tackle.landing_json ? JSON.parse(tackle.landing_json) : null;
-    } catch {
-      landing = null;
-    }
-    try {
-      final = tackle.final_json ? JSON.parse(tackle.final_json) : null;
-    } catch {
-      final = null;
-    }
+    const issues = parsed(tackle.issues_json);
+    const landing = parsed(tackle.landing_json);
+    const final = parsed(tackle.final_json);
+    // Tackle clears a stop by storing JSON null.
+    const abort = parsed(tackle.abort_json);
     return {
       runId: tackle.run_id,
       repo: tackle.repo,
@@ -520,7 +603,12 @@ export function buildSnapshot({
       branch: tackle.run_branch || null,
       base: tackle.base_branch || null,
       startedAt: safeTime(tackle.started_at),
-      aborted: tackle.abort_json != null,
+      stopped:
+        (abort && "Stopped at #" + abort.issue + ": " + abort.reason) ||
+        (!final &&
+          landing?.blocked &&
+          "Landing blocked: " + landing.blocked.reason) ||
+        null,
       landingPr: landing?.pr ?? final?.pr ?? null,
       issues: Array.isArray(issues)
         ? issues.map((it) => ({

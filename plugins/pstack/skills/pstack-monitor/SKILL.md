@@ -8,9 +8,11 @@ description: Opens a read-only replay of a pstack run. Use /pstack-monitor to fo
 Run [serve.mjs](scripts/serve.mjs) with Node 22.5 or newer with SQLite enabled. Stay in the caller's working directory. The monitor reads the [local ledger](../poteto-mode/references/ledger.md) without contacting a model.
 
 1. Run `node <absolute skill path>/scripts/serve.mjs` in the background. Pass the user's flags. Translate a positional run ID to `--run <id>`.
-2. Open the URL after `PSTACK_MONITOR_READY` and give the user the full link, including its query string. Keep the server running. It listens on 127.0.0.1 and reuses the project's server. Use `--port 0` for a separate instance.
+2. Open the URL after `PSTACK_MONITOR_READY` and give the user the full link, including its query string. Keep the server running. It listens on 127.0.0.1 and reuses the project's server while that runs the same version. After an upgrade it opens a second port, so always give the printed link. Use `--port 0` for a separate instance.
 3. Name the selected run and scope. The monitor starts at the calling agent, including its descendants. Use **Full run** to zoom out. The run selector switches runs.
-4. Drag the time slider back or press **Play** on a finished run. Space toggles playback. **LIVE** catches up after a pause. Point at a dot on the map to see its lane, issue, PR, state and writer, or click it to follow it. Select an agent or event to inspect it. **Copy CLI** copies text only.
+4. Read the lanes at the top first. Each has one row with its step, its age and its last activity, and those that need the user come first. Select a row to open that lane on the map, with its question and its current change. **Alerts** lists everything that waits for the user. A note under the time slider names a lane or host that did not answer.
+5. Drag the time slider back or press **Play**. Space toggles playback, and `[` and `]` jump between milestones such as an opened PR, a failed gate or a landing. **Skip quiet times** shortens a long run. **LIVE** catches up after a pause. Times are in the browser's time zone.
+6. Click a dot on the map, or focus the map and use the arrow keys, to keep its lane, issue, PR, state and writer open. Select an agent or event to inspect it. **Tool calls** adds the calls that succeeded, which the page leaves out at first. **Copy CLI** copies text only.
 
 ## Choose a run
 
